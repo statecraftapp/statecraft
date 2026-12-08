@@ -28,10 +28,9 @@ window.addEventListener('unhandledrejection', (event) => {
 
 const convex = convexClient
 
-// `play.*` hosts the unauthenticated public preview viewer. Same SPA bundle,
-// different subdomain, so it is a distinct origin from the editor and editor
-// auth state never reaches it. Every other host serves the editor. A team
-// server says which origin is its viewer; `play.*` covers `npm run dev`.
+// Unauthenticated public preview viewer (`/p/<shareSlug>/s/<stateId>`). Same SPA
+// bundle, distinct origin from the editor (`canvas.*` on a team server,
+// `play.localhost` on one machine) so editor auth state never reaches it.
 function isPlayHost(): boolean {
   const playOrigin = runtimeConfig().playOrigin;
   if (playOrigin) return window.location.origin === playOrigin;

@@ -91,8 +91,9 @@ inputs:
     default: 'false'
   statecraft-url:
     description: >
-      Site URL of your Statecraft server. Without it, the CLI uses its default
-      server, which on a CI runner is not reachable.
+      Editor URL of your Statecraft server (for example
+      https://editor.statecraft.example.com). Without it, the CLI uses its
+      default local address, which on a CI runner is not reachable.
     required: false
     default: ''
   statecraft-cli-version:

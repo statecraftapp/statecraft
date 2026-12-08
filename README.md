@@ -104,18 +104,44 @@ They can join a team server or publish a design system from CI.
 
 ### Team server
 
-You need a server with Docker and a domain you control.
+Run a shared server on **Fly.io**, **Railway**, or any Linux host with
+**Docker Compose**. Set `SIGN_UP_EMAILS` (for example `@example.com`) before
+sharing the address; without it, anyone who can reach the server can sign up.
+To connect the command line, run `statecraft login --server <editor URL>`.
 
-1. Point 6 DNS names at the server: `editor`, `canvas`, `play`, `api`, `site`
-   and `relay`. A wildcard record such as `*.example.com` covers all 6.
+#### Fly.io (no custom domain)
+
+[`fly.toml`](https://github.com/statecraftapp/statecraft/blob/main/fly.toml)
+runs one Machine with a persistent `/data` volume and exposes the editor on
+`https://<app>.fly.dev` and the sandboxed canvas on
+`https://<app>.fly.dev:8443` (port `8443` requires a dedicated IPv4 on Fly):
+
+```sh
+fly launch --from https://github.com/statecraftapp/statecraft --ha=false
+fly ips allocate-v4 --yes
+# Optional: restrict sign-ups to specific emails or @domains
+fly secrets set SIGN_UP_EMAILS=@example.com
+```
+
+#### Railway
+
+[`railway.json`](https://github.com/statecraftapp/statecraft/blob/main/railway.json)
+and [`deploy/canvas-proxy`](https://github.com/statecraftapp/statecraft/tree/main/deploy/canvas-proxy)
+let you run Statecraft on two Railway-generated `*.up.railway.app` URLs with no
+custom domain, or on a single service with two custom domains. See
+[`deploy/railway/README.md`](https://github.com/statecraftapp/statecraft/blob/main/deploy/railway/README.md).
+
+#### Docker Compose (your own server and domain)
+
+1. Point 2 DNS names at the server: `editor` and `canvas` (for example
+   `editor.statecraft.example.com` and `canvas.statecraft.example.com`). No
+   wildcard DNS record is needed.
 2. Copy the settings file with `cp .env.example .env`.
-3. Set `STATECRAFT_DOMAIN` in `.env`.
+3. Set `STATECRAFT_DOMAIN` and `SIGN_UP_EMAILS` in `.env` (or set
+   `STATECRAFT_EDITOR_URL` and `STATECRAFT_CANVAS_URL` if your host assigns its
+   own URLs).
 4. Run `docker compose up -d`.
 5. Open `https://editor.<your domain>` and create an account.
-
-Set `SIGN_UP_EMAILS` in `.env` before you share the address. Without it,
-anyone who can reach the server can sign up. To connect the command line, run
-`statecraft login --server https://editor.<your domain>`.
 
 ## Connect your coding agent
 

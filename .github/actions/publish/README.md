@@ -26,7 +26,7 @@ jobs:
       - uses: statecraftapp/statecraft/.github/actions/publish@v1
         with:
           statecraft-token: ${{ secrets.STATECRAFT_TOKEN }}
-          statecraft-url: https://site.statecraft.example.com
+          statecraft-url: https://editor.statecraft.example.com
           manifest: packages/ui/statecraft.yaml
 ```
 
@@ -47,7 +47,7 @@ a build step before publishing — turn the relevant half off:
       - uses: statecraftapp/statecraft/.github/actions/publish@v1
         with:
           statecraft-token: ${{ secrets.STATECRAFT_TOKEN }}
-          statecraft-url: https://site.statecraft.example.com
+          statecraft-url: https://editor.statecraft.example.com
           checkout: false
           skip-install: true
 ```
@@ -78,7 +78,7 @@ manifest; later publishes rotate its bundle.
 | `node-version` | detected | Override Node, if `.nvmrc` / `engines.node` detection misfires. |
 | `package-manager` | detected | Override pnpm/npm/yarn, if `packageManager` / lockfile detection misfires. |
 | `dry-run` | `false` | Validate the manifest and stop — no install, no build, no upload. |
-| `statecraft-url` | production | Convex site URL, for non-production deployments. |
+| `statecraft-url` | local default | Editor URL of your Statecraft server (for example `https://editor.statecraft.example.com`). |
 | `statecraft-cli-version` | `latest` | Pin the CLI version. |
 
 ### Output

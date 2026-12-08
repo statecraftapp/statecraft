@@ -66,10 +66,10 @@ as you can read them.
   token and any shared `ANTHROPIC_API_KEY`. Closing this needs each build to
   run under a separate user or in a sandbox.
 - Design-system bundles, `additionalModules` and state code never run in the
-  editor's origin (`editor.<domain>`). The canvas and single-frame previews
-  (Play, the component palette and the design-system viewer/gallery) run on
-  `canvas.<domain>`, and share links run on `play.<domain>`, neither of which
-  holds a Convex auth session.
+  editor's origin (`editor.<domain>`). The canvas, single-frame previews
+  (Play, the component palette and the design-system viewer/gallery) and public
+  `/p/...` share links all run on `canvas.<domain>`, which holds no Convex auth
+  session.
 - `SIGN_UP_EMAILS` limits who can create an account. Without it, anyone who
   can reach the server can sign up and start agent runs.
 

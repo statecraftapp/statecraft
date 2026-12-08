@@ -43,13 +43,9 @@ fi
 source "$SC_ADAPTER_DIR/$SC_ADAPTER.sh"
 
 require STATECRAFT_TOKEN
-# There is no hosted Statecraft service, so these have no default.
+# There is no hosted Statecraft service, so statecraft-base-url has no default.
 if [[ -z "${STATECRAFT_BASE_URL:-}" ]]; then
-  echo "::error::Set statecraft-base-url to your Statecraft server's site URL, for example https://site.statecraft.example.com."
-  exit 1
-fi
-if [[ -z "${STATECRAFT_WEB_ORIGIN:-}" ]]; then
-  echo "::error::Set statecraft-web-origin to your Statecraft server's editor URL, for example https://editor.statecraft.example.com."
+  echo "::error::Set statecraft-base-url to your Statecraft server's editor URL, for example https://editor.statecraft.example.com."
   exit 1
 fi
 
@@ -57,7 +53,8 @@ sc_validate_trigger
 sc_read_change_context
 
 base_url="${STATECRAFT_BASE_URL%/}"
-web_origin="${STATECRAFT_WEB_ORIGIN%/}"
+web_origin="${STATECRAFT_WEB_ORIGIN:-$base_url}"
+web_origin="${web_origin%/}"
 
 echo "::group::Submitting PR-review run"
 echo "Repository: $repo_path"
@@ -176,6 +173,7 @@ if [[ "$needs_build" == "true" ]]; then
   # customer's lockfile + their PM. `--status-file` lets us read a clean
   # JSON outcome regardless of the CLI's textual log output.
   if ! STATECRAFT_TOKEN="$ephemeral_token" statecraft publish \
+        --url "$base_url" \
         --slug "$ephemeral_ds_slug" \
         --manifest "$repo_root/statecraft.yaml" \
         --skip-install \

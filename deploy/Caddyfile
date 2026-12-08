@@ -1,6 +1,6 @@
-# Every Statecraft host goes to the one container port; the container routes
-# by Host header. Caddy keeps the Host header and handles WebSocket upgrades.
-editor.{$STATECRAFT_DOMAIN}, canvas.{$STATECRAFT_DOMAIN}, play.{$STATECRAFT_DOMAIN}, api.{$STATECRAFT_DOMAIN}, site.{$STATECRAFT_DOMAIN}, relay.{$STATECRAFT_DOMAIN} {
+# Both Statecraft origins go to the one container port; the container routes by
+# Host header. Caddy keeps the Host header and handles WebSocket upgrades.
+editor.{$STATECRAFT_DOMAIN}, canvas.{$STATECRAFT_DOMAIN} {
 	request_body {
 		max_size 32MB
 	}

@@ -18,11 +18,13 @@
 //                          State in `~/.statecraft/local/` (--data-dir).
 //   --server               a team server. Every process stays on loopback
 //                          except one front port (PORT, default 8080) that
-//                          routes by Host header to the editor, canvas, play
-//                          viewer, backend API, backend HTTP actions and relay.
-//                          Public URLs come from STATECRAFT_DOMAIN or the
-//                          STATECRAFT_*_URL overrides. People sign in with a
-//                          password, or GitHub / Google if configured.
+//                          routes by Host header across two public origins:
+//                          editor (SPA, Convex API, HTTP actions and `/relay`)
+//                          and canvas (sandboxed canvas and `/p/...` previews).
+//                          Public URLs come from STATECRAFT_DOMAIN or
+//                          STATECRAFT_EDITOR_URL + STATECRAFT_CANVAS_URL.
+//                          People sign in with a password, or GitHub / Google
+//                          if configured.
 //
 // Output contract for the processes that wrap this one (the Rust CLI and the
 // desktop app): human-readable progress lines on stderr, and exactly one line
@@ -44,7 +46,13 @@ import { defaultDataDir, layout } from './lib/paths.mjs';
 import { securityHeaders } from './lib/csp.mjs';
 import { createLocalApi } from './lib/localApi.mjs';
 import { scrubArgv } from './lib/scrubArgv.mjs';
-import { createStaticHandler, startRouter, startStaticServer } from './lib/server.mjs';
+import {
+  createServerCanvasRoute,
+  createServerEditorRoute,
+  resolveServerUrls,
+  startRouter,
+  startStaticServer,
+} from './lib/server.mjs';
 
 const INSTANCE_NAME = 'statecraft-local';
 const MIN_NODE_MAJOR = 22;
@@ -99,7 +107,7 @@ function parseArgs(argv) {
   const opts = {
     bundle: null,
     dataDir: defaultDataDir(),
-    backendPort: 3290,
+    backendPort: null,
     editorPort: 6310,
     canvasPort: 6311,
     backendOnly: false,
@@ -176,34 +184,12 @@ async function loadOrCreateSecrets(file) {
   return secrets;
 }
 
-// Public URLs for a team server. STATECRAFT_DOMAIN=example.com gives
-// editor.example.com, canvas.example.com, play.example.com, api.example.com,
-// site.example.com and relay.example.com; any of them can be overridden.
 function serverUrls(env) {
-  const scheme = env.STATECRAFT_SCHEME || 'https';
-  const domain = env.STATECRAFT_DOMAIN?.trim();
-  const pick = (role, name) => {
-    const v = env[name]?.trim() || (domain ? `${scheme}://${role}.${domain}` : '');
-    if (!v) return null;
-    try {
-      return new URL(v).origin;
-    } catch {
-      fail(`${name} is not a URL: ${v}`);
-    }
-  };
-  const urls = {
-    editor: pick('editor', 'STATECRAFT_EDITOR_URL'),
-    canvas: pick('canvas', 'STATECRAFT_CANVAS_URL'),
-    play: pick('play', 'STATECRAFT_PLAY_URL'),
-    api: pick('api', 'STATECRAFT_API_URL'),
-    site: pick('site', 'STATECRAFT_SITE_URL'),
-    relay: pick('relay', 'STATECRAFT_RELAY_URL'),
-  };
-  const unset = Object.entries(urls).filter(([, v]) => !v).map(([k]) => `STATECRAFT_${k.toUpperCase()}_URL`);
-  if (unset.length) fail(`Set STATECRAFT_DOMAIN, or all of: ${unset.join(', ')}.`);
-  const hosts = new Set(Object.values(urls).map((u) => new URL(u).host));
-  if (hosts.size !== 6) fail('The editor, canvas, play, api, site and relay URLs must each have their own host name.');
-  return urls;
+  try {
+    return resolveServerUrls(env);
+  } catch (err) {
+    fail(err instanceof Error ? err.message : String(err));
+  }
 }
 
 function writeSecrets(file, secrets) {
@@ -495,21 +481,25 @@ async function main() {
 
   // Internal ports. On one machine the backend's are also the public URLs.
   // On a server they sit behind the front port and stay on loopback.
-  const backendPort = server ? 3210 : opts.backendPort;
+  const backendPort = opts.backendPort ?? (server ? 3210 : 3290);
   const sitePort = backendPort + 1;
   const relayPort = backendPort + 2;
   const internalConvexUrl = `http://127.0.0.1:${backendPort}`;
   const internalSiteUrl = `http://127.0.0.1:${sitePort}`;
   const internalRelayUrl = `ws://127.0.0.1:${relayPort}`;
 
-  const convexUrl = server ? urls.api : internalConvexUrl;
-  const convexSiteUrl = server ? urls.site : internalSiteUrl;
+  // On a team server, the editor origin also serves the Convex API, Convex HTTP
+  // actions and `/relay` WebSocket, while the canvas origin also serves public
+  // `/p/<shareSlug>/s/<stateId>` share links.
+  const convexUrl = server ? urls.editor : internalConvexUrl;
+  const convexSiteUrl = server ? urls.editor : internalSiteUrl;
   const editorOrigin = server ? urls.editor : `http://editor.localhost:${opts.editorPort}`;
   const canvasOrigin = server ? urls.canvas : `http://canvas.localhost:${opts.canvasPort}`;
-  // On one machine the viewer is the editor's own server on another name.
-  const playOrigin = server ? urls.play : `http://play.localhost:${opts.editorPort}`;
+  // On one machine the viewer is the editor's own server on another name; on a
+  // team server it shares the unauthenticated canvas origin.
+  const playOrigin = server ? urls.canvas : `http://play.localhost:${opts.editorPort}`;
   // Daemons on people's own machines dial this; the worker uses the internal one.
-  const publicRelayUrl = server ? urls.relay.replace(/^http/, 'ws') : internalRelayUrl;
+  const publicRelayUrl = server ? `${urls.editor.replace(/^http/, 'ws')}/relay` : internalRelayUrl;
 
   const secrets = await loadOrCreateSecrets(p.secrets);
   const adminKey = issueAdminKey(INSTANCE_NAME, secrets.instanceSecret);
@@ -669,25 +659,38 @@ async function main() {
     const editorRoot = path.join(bundle, 'editor');
     const canvasRoot = path.join(bundle, 'canvas');
     if (server) {
-      const page = (root, indexFile, kind) =>
-        createStaticHandler({
-          root,
-          indexFile,
-          config: shared,
-          siteUrl: internalSiteUrl,
-          headers: securityHeaders(kind, origins),
-        });
-      const host = (u) => new URL(u).hostname;
+      const editorUrl = new URL(urls.editor);
+      const canvasUrl = new URL(urls.canvas);
+      // Match by `hostname:port` when both URLs share a hostname on distinct
+      // external ports; otherwise match by hostname so reverse proxies that
+      // include or omit `:443` both hit the route.
+      const routeKey =
+        editorUrl.hostname.toLowerCase() === canvasUrl.hostname.toLowerCase()
+          ? (u) => u.host
+          : (u) => u.hostname;
       const front = await startRouter({
         port: Number(process.env.PORT || 8080),
-        address: process.env.HOST || '0.0.0.0',
+        // Omit address when HOST is unset so Node binds dual-stack IPv6 + IPv4
+        // (`::` and `0.0.0.0`), required for IPv6 private networks such as
+        // Railway (`*.railway.internal`) and Fly (`fly-local-6pn`).
+        address: process.env.HOST || undefined,
         routes: {
-          [host(urls.editor)]: page(editorRoot, 'index.html', 'editor'),
-          [host(urls.play)]: page(editorRoot, 'index.html', 'editor'),
-          [host(urls.canvas)]: page(canvasRoot, 'canvas.html', 'canvas'),
-          [host(urls.api)]: { upstream: internalConvexUrl },
-          [host(urls.site)]: { upstream: internalSiteUrl },
-          [host(urls.relay)]: { upstream: `http://127.0.0.1:${relayPort}` },
+          [routeKey(editorUrl)]: createServerEditorRoute({
+            editorRoot,
+            config: shared,
+            headers: securityHeaders('editor', origins),
+            convexUrl: internalConvexUrl,
+            siteUrl: internalSiteUrl,
+            relayUrl: `http://127.0.0.1:${relayPort}`,
+          }),
+          [routeKey(canvasUrl)]: createServerCanvasRoute({
+            canvasRoot,
+            editorRoot,
+            config: shared,
+            canvasHeaders: securityHeaders('canvas', origins),
+            playHeaders: securityHeaders('play', origins),
+            siteUrl: internalSiteUrl,
+          }),
         },
       });
       closeServers = [front.close];
@@ -710,14 +713,21 @@ async function main() {
         root: editorRoot,
         indexFile: 'index.html',
         siteUrl: internalSiteUrl,
-        headers: securityHeaders('editor', origins),
       };
       const editor = await startStaticServer({
         api: localApi.handler,
         port: opts.editorPort,
         sites: {
-          'editor.localhost': { ...editorPage, config: { ...shared, localSignInSecret: secrets.localSignInSecret } },
-          'play.localhost': { ...editorPage, config: shared },
+          'editor.localhost': {
+            ...editorPage,
+            headers: securityHeaders('editor', origins),
+            config: { ...shared, localSignInSecret: secrets.localSignInSecret },
+          },
+          'play.localhost': {
+            ...editorPage,
+            headers: securityHeaders('play', origins),
+            config: shared,
+          },
         },
       });
       const canvas = await startStaticServer({

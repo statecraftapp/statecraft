@@ -68,8 +68,7 @@ jobs:
       - uses: statecraftapp/statecraft/.github/actions/pr-review@v1
         with:
           statecraft-token: ${{ secrets.STATECRAFT_PR_REVIEW_TOKEN }}
-          statecraft-base-url: https://site.statecraft.example.com
-          statecraft-web-origin: https://editor.statecraft.example.com
+          statecraft-base-url: https://editor.statecraft.example.com
           # Optional: narrow what the survey agent considers.
           # scope: "checkout flow"
           # Optional: override slug if your statecraft.yaml doesn't have one.
@@ -93,8 +92,8 @@ Starting with `@v2`, the action runs your design system's build **on the GitHub 
 | `node-version` | no | (heuristic) | Override the Node.js version installed on the runner. Default reads `.nvmrc`, then `package.json#engines.node`, falls back to `lts/*`. |
 | `package-manager` | no | (heuristic) | Override the package manager (`pnpm` / `npm` / `yarn`). Default reads `package.json#packageManager`, then falls back to lockfile detection. |
 | `statecraft-cli-version` | no | `latest` | Statecraft CLI version installed for the DS-build step. Pin to lock against breaking changes between minor action releases. |
-| `statecraft-base-url` | yes | — | Your Statecraft server's site URL, for example `https://site.statecraft.example.com`. |
-| `statecraft-web-origin` | yes | — | Your Statecraft server's editor URL, used to build the preview links in the PR comment. |
+| `statecraft-base-url` | yes | - | Your Statecraft server's editor URL, for example `https://editor.statecraft.example.com`. |
+| `statecraft-web-origin` | no | `statecraft-base-url` | Optional override for the editor URL used to build preview links in the PR comment. |
 | `scope` | no | `""` | Free-text hint passed to the survey agent to narrow what it enumerates. |
 | `design-system` | no | (read from `statecraft.yaml`) | DS slug override. |
 | `poll-timeout-seconds` | no | `1800` | Max seconds to wait for the run to reach a terminal status. |
@@ -141,4 +140,4 @@ push's slug (see the `previousJourneys` plumbing in `prReviewRuns`).
 | `400 Design system with slug "…" not found in this workspace.` | The slug resolved (from input or `statecraft.yaml`) doesn't match a DS in the workspace your token is scoped to. `statecraft design-system ls` shows what exists where. Align the slug, override it via the workflow input, or import the DS into the right workspace. |
 | `401 Missing/invalid Authorization` | The `statecraft-token` secret is empty, malformed, or was minted on a different server from the one in `statecraft-base-url`. Mint a fresh token with the `pr-review:run` scope in the target workspace. |
 | `402 Agent credit limit reached` | Account hit its per-period agent-credit ceiling. Upgrade or add an Anthropic API key on the Account page (BYO-key bypasses metering). |
-| `404` | The action is not reaching your Statecraft server. Check that `statecraft-base-url` is the site URL, not the editor URL. |
+| `404` | The action is not reaching your Statecraft server. Check that `statecraft-base-url` points at your Statecraft editor URL (for example `https://editor.statecraft.example.com`). |

@@ -15,12 +15,11 @@
 #                            `pr-review:run` scope. Mint it in Statecraft under
 #                            workspace Settings → API tokens. Mark it MASKED.
 #
-#   STATECRAFT_BASE_URL      Your Statecraft server's site URL, for example
-#                            https://site.statecraft.example.com.
-#
-#   STATECRAFT_WEB_ORIGIN    Your Statecraft server's editor URL, used for the
-#                            preview links, for example
+#   STATECRAFT_BASE_URL      Your Statecraft server's editor URL, for example
 #                            https://editor.statecraft.example.com.
+#
+#   STATECRAFT_WEB_ORIGIN    Optional override for the editor URL used in
+#                            preview links (defaults to STATECRAFT_BASE_URL).
 #
 #   STATECRAFT_GITLAB_TOKEN  Posts the sticky note. On GitLab 19.2+ a
 #                            fine-grained token scoped to this project with

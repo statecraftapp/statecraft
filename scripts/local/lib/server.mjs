@@ -7,9 +7,13 @@
 //   one machine   http://editor.localhost:6310 (with the play viewer on
 //                 http://play.localhost:6310) and http://canvas.localhost:6311,
 //                 one loopback server per port (`startStaticServer`)
-//   team server   editor.<domain>, canvas.<domain>, play.<domain> and the
-//                 backend's own hosts, all on one port, routed by Host header
-//                 (`startRouter`)
+//   team server   two origins (`editor.<domain>` and `canvas.<domain>`, or
+//                 `STATECRAFT_EDITOR_URL` and `STATECRAFT_CANVAS_URL`), all on
+//                 one port, routed by Host header (`startRouter`). The editor
+//                 origin also proxies Convex HTTP actions, the Convex API +
+//                 sync WebSocket and the `/relay` WebSocket; the canvas origin
+//                 also serves unauthenticated `/p/<shareSlug>/s/<stateId>`
+//                 share links.
 //
 // Every page server:
 //
@@ -66,6 +70,12 @@ function siteFor(hostHeader, port, hostnames) {
 // and nothing secret.
 const PUBLIC_CONFIG_KEYS = ['convexUrl', 'convexSiteUrl', 'editorOrigin', 'canvasOrigin', 'playOrigin', 'version'];
 
+function publicConfigJson(config) {
+  return JSON.stringify(
+    Object.fromEntries(PUBLIC_CONFIG_KEYS.filter((k) => config[k] != null).map((k) => [k, config[k]])),
+  );
+}
+
 function injectConfig(html, config) {
   // `<` is escaped so no config value can close the script element.
   const json = JSON.stringify(config).replace(/</g, '\\u003c');
@@ -73,9 +83,85 @@ function injectConfig(html, config) {
   return html.includes('<head>') ? html.replace('<head>', `<head>${tag}`) : tag + html;
 }
 
+// Routes handled by Convex HTTP actions (`convex/http.ts` and
+// `@convex-dev/auth`'s `auth.addHttpRoutes`) on `--site-proxy-port`. On a
+// two-origin team server these share the editor origin alongside the Convex
+// query/mutation/storage/sync endpoints (`/api/*`, `/version`).
+const CONVEX_SITE_PREFIXES = [
+  '/.well-known/',
+  '/oauth/',
+  '/api/auth/',
+  '/api/agent-docs/',
+  '/api/pr-reviews/',
+  '/api/folder-relay/',
+  '/api/github/',
+  '/api/figma/',
+  '/api/gitlab/',
+  '/api/editor-agent/',
+  '/api/ds-assets/',
+];
+
+export function isConvexSitePath(pathname) {
+  return (
+    pathname === '/api/unsubscribe' ||
+    pathname.startsWith('/api/unsubscribe/') ||
+    CONVEX_SITE_PREFIXES.some((prefix) => pathname.startsWith(prefix))
+  );
+}
+
+// Public URLs for a team server. STATECRAFT_DOMAIN=example.com gives
+// editor.example.com and canvas.example.com; either can be set directly with
+// STATECRAFT_EDITOR_URL and STATECRAFT_CANVAS_URL when the two hosts do not
+// share a parent domain (for example, two platform-assigned container URLs).
+// On Fly.io (FLY_APP_NAME) or a two-service Railway project (`statecraft` +
+// `canvas`, via RAILWAY_PUBLIC_DOMAIN and RAILWAY_SERVICE_CANVAS_URL), both
+// URLs derive automatically when unset.
+export function resolveServerUrls(env) {
+  const scheme = env.STATECRAFT_SCHEME || 'https';
+  const domain = env.STATECRAFT_DOMAIN?.trim();
+  const hasExplicit = Boolean(
+    domain || env.STATECRAFT_EDITOR_URL?.trim() || env.STATECRAFT_CANVAS_URL?.trim(),
+  );
+  const flyApp = !hasExplicit ? env.FLY_APP_NAME?.trim() : '';
+  const railwayEditor = !hasExplicit ? env.RAILWAY_PUBLIC_DOMAIN?.trim() : '';
+  const railwayCanvas = !hasExplicit ? env.RAILWAY_SERVICE_CANVAS_URL?.trim() : '';
+  const platformDefault = (role) => {
+    if (flyApp) {
+      return role === 'editor' ? `https://${flyApp}.fly.dev` : `https://${flyApp}.fly.dev:8443`;
+    }
+    if (railwayEditor && railwayCanvas) {
+      return role === 'editor' ? `https://${railwayEditor}` : `https://${railwayCanvas}`;
+    }
+    return '';
+  };
+  const pick = (role, name) => {
+    const v = env[name]?.trim() || (domain ? `${scheme}://${role}.${domain}` : platformDefault(role));
+    if (!v) return null;
+    try {
+      return new URL(v).origin;
+    } catch {
+      throw new Error(`${name} is not a URL: ${v}`);
+    }
+  };
+  const urls = {
+    editor: pick('editor', 'STATECRAFT_EDITOR_URL'),
+    canvas: pick('canvas', 'STATECRAFT_CANVAS_URL'),
+  };
+  const unset = Object.entries(urls)
+    .filter(([, v]) => !v)
+    .map(([k]) => `STATECRAFT_${k.toUpperCase()}_URL`);
+  if (unset.length) {
+    throw new Error(`Set STATECRAFT_DOMAIN, or both of: ${unset.join(', ')}.`);
+  }
+  if (new URL(urls.editor).host.toLowerCase() === new URL(urls.canvas).host.toLowerCase()) {
+    throw new Error('The editor and canvas URLs must have distinct hosts.');
+  }
+  return urls;
+}
+
 // Single-file cap on `/api/storage/upload` when proxied through the team
 // server's router. Every `record` mutation enforces a tighter per-feature cap
-// (2 MB–30 MB), and `convex/storageSweep.ts` reaps blobs whose `record` never
+// (2 MB-30 MB), and `convex/storageSweep.ts` reaps blobs whose `record` never
 // arrives; this stops a single unrecorded upload from writing gigabytes to disk
 // before the sweep runs.
 export const MAX_STORAGE_UPLOAD_BYTES = 32 * 1024 * 1024;
@@ -83,8 +169,8 @@ export const MAX_STORAGE_UPLOAD_BYTES = 32 * 1024 * 1024;
 // Host is rewritten to the upstream's. The Convex backend builds absolute URLs
 // (storage, auth redirects) from its `--convex-origin` / `--convex-site` flags,
 // not from Host, so nothing depends on the public one surviving.
-function proxy(req, res, upstreamOrigin, { maxUploadBytes = 0 } = {}) {
-  const target = new URL(req.url, upstreamOrigin);
+function proxy(req, res, upstreamOrigin, { maxUploadBytes = 0, targetPath } = {}) {
+  const target = new URL(targetPath ?? req.url, upstreamOrigin);
   const cap = maxUploadBytes > 0 && target.pathname.startsWith('/api/storage/upload') ? maxUploadBytes : 0;
   if (cap > 0) {
     const declared = Number(req.headers['content-length']);
@@ -168,6 +254,56 @@ function portError(err, port) {
   return err;
 }
 
+function safeDecodePath(pathname) {
+  try {
+    return decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+}
+
+function resolveFileInRoot(rootAbs, rel) {
+  const file = path.resolve(rootAbs, '.' + rel);
+  if (file !== rootAbs && !file.startsWith(rootAbs + path.sep)) return null;
+  try {
+    return fs.statSync(file).isFile() ? file : null;
+  } catch {
+    return null;
+  }
+}
+
+function serveConfigJson(req, res, publicConfig) {
+  res.writeHead(200, {
+    'Content-Type': MIME['.json'],
+    'Cache-Control': 'no-cache',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(req.method === 'HEAD' ? undefined : publicConfig);
+}
+
+function serveHtml(req, res, html, headers) {
+  res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache', ...headers });
+  res.end(req.method === 'HEAD' ? undefined : html);
+}
+
+function serveStaticFile(req, res, file, rel, config, htmlHeaders) {
+  const ext = path.extname(file).toLowerCase();
+  const isHtml = ext === '.html';
+  res.writeHead(200, {
+    'Content-Type': MIME[ext] ?? 'application/octet-stream',
+    // Vite fingerprints everything under assets/, so it can be cached hard.
+    'Cache-Control': rel.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+    ...(isHtml ? htmlHeaders : { 'X-Content-Type-Options': 'nosniff' }),
+  });
+  if (req.method === 'HEAD') {
+    res.end();
+  } else if (isHtml) {
+    res.end(injectConfig(fs.readFileSync(file, 'utf8'), config));
+  } else {
+    fs.createReadStream(file).pipe(res);
+  }
+}
+
 /**
  * A request handler for one page origin (editor, play or canvas).
  *
@@ -180,10 +316,9 @@ function portError(err, port) {
  */
 export function createStaticHandler({ root, indexFile, config, siteUrl, headers = {} }) {
   const rootAbs = path.resolve(root);
-  const indexHtml = injectConfig(fs.readFileSync(path.join(rootAbs, indexFile), 'utf8'), config);
-  const publicConfig = JSON.stringify(
-    Object.fromEntries(PUBLIC_CONFIG_KEYS.filter((k) => config[k] != null).map((k) => [k, config[k]])),
-  );
+  const indexAbs = path.join(rootAbs, indexFile);
+  const indexHtml = injectConfig(fs.readFileSync(indexAbs, 'utf8'), config);
+  const publicConfig = publicConfigJson(config);
 
   return (req, res) => {
     const url = new URL(req.url ?? '/', 'http://local');
@@ -196,53 +331,138 @@ export function createStaticHandler({ root, indexFile, config, siteUrl, headers 
       return;
     }
     if (url.pathname === '/config.json') {
-      res.writeHead(200, {
-        'Content-Type': MIME['.json'],
-        'Cache-Control': 'no-cache',
-        'Access-Control-Allow-Origin': '*',
-      });
-      res.end(req.method === 'HEAD' ? undefined : publicConfig);
+      serveConfigJson(req, res, publicConfig);
       return;
     }
-    const rel = decodeURIComponent(url.pathname);
-    const file = path.resolve(rootAbs, '.' + rel);
-    const inRoot = file === rootAbs || file.startsWith(rootAbs + path.sep);
-    let isFile = false;
-    if (inRoot) {
-      try {
-        isFile = fs.statSync(file).isFile();
-      } catch {
-        isFile = false;
-      }
+    const rel = safeDecodePath(url.pathname);
+    if (rel === null) {
+      res.writeHead(400).end('Bad request');
+      return;
     }
-    const servesIndex = !isFile || file === path.join(rootAbs, indexFile);
+    const file = resolveFileInRoot(rootAbs, rel);
+    const servesIndex = !file || file === indexAbs;
     if (servesIndex) {
       // Unknown paths are client-side routes. A path that looks like a file
       // (has an extension) and is missing is a real 404, so a broken asset
       // reference does not come back as HTML with a 200.
-      if (!isFile && path.extname(rel) && rel !== '/') {
+      if (!file && path.extname(rel) && rel !== '/') {
         res.writeHead(404).end('Not found');
         return;
       }
-      res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache', ...headers });
-      res.end(req.method === 'HEAD' ? undefined : indexHtml);
+      serveHtml(req, res, indexHtml, headers);
       return;
     }
-    const ext = path.extname(file).toLowerCase();
-    const isHtml = ext === '.html';
-    res.writeHead(200, {
-      'Content-Type': MIME[ext] ?? 'application/octet-stream',
-      // Vite fingerprints everything under assets/, so it can be cached hard.
-      'Cache-Control': rel.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
-      ...(isHtml ? headers : { 'X-Content-Type-Options': 'nosniff' }),
-    });
-    if (req.method === 'HEAD') {
-      res.end();
-    } else if (isHtml) {
-      res.end(injectConfig(fs.readFileSync(file, 'utf8'), config));
-    } else {
-      fs.createReadStream(file).pipe(res);
+    serveStaticFile(req, res, file, rel, config, headers);
+  };
+}
+
+/**
+ * Team-server handler for the `editor` origin. Serves the editor SPA while
+ * path-routing Convex HTTP actions (`isConvexSitePath`), the Convex API +
+ * reactive WebSocket (`/api/*`, `/version`), and the folder relay (`/relay`).
+ */
+export function createServerEditorRoute({ editorRoot, config, headers = {}, convexUrl, siteUrl, relayUrl }) {
+  const staticEditor = createStaticHandler({
+    root: editorRoot,
+    indexFile: 'index.html',
+    config,
+    siteUrl,
+    headers,
+  });
+
+  return {
+    handle(req, res) {
+      const url = new URL(req.url ?? '/', 'http://local');
+      if (url.pathname === '/relay/healthz' && (req.method === 'GET' || req.method === 'HEAD')) {
+        proxy(req, res, relayUrl, { targetPath: '/healthz' });
+        return;
+      }
+      if (isConvexSitePath(url.pathname)) {
+        proxy(req, res, siteUrl);
+        return;
+      }
+      if (url.pathname === '/version' || url.pathname.startsWith('/api/')) {
+        proxy(req, res, convexUrl, { maxUploadBytes: MAX_STORAGE_UPLOAD_BYTES });
+        return;
+      }
+      staticEditor(req, res);
+    },
+    upgrade(req, socket, head) {
+      const url = new URL(req.url ?? '/', 'http://local');
+      if (url.pathname === '/relay' || url.pathname.startsWith('/relay/')) {
+        proxyUpgrade(req, socket, head, relayUrl);
+        return;
+      }
+      if (url.pathname.startsWith('/api/')) {
+        proxyUpgrade(req, socket, head, convexUrl);
+        return;
+      }
+      socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+    },
+  };
+}
+
+/**
+ * Team-server handler for the `canvas` origin. Serves both the framed
+ * cross-origin `canvas.html` sandbox (`/?projectId=…`, `/?surface=…`,
+ * `/canvas.html`) and top-level public Play links (`/p/<shareSlug>/s/<stateId>`),
+ * which hold no editor auth session.
+ */
+export function createServerCanvasRoute({
+  canvasRoot,
+  editorRoot,
+  config,
+  canvasHeaders = {},
+  playHeaders = {},
+  siteUrl,
+}) {
+  const canvasRootAbs = path.resolve(canvasRoot);
+  const editorRootAbs = path.resolve(editorRoot);
+  const canvasIndexAbs = path.join(canvasRootAbs, 'canvas.html');
+  const editorIndexAbs = path.join(editorRootAbs, 'index.html');
+  const canvasIndexHtml = injectConfig(fs.readFileSync(canvasIndexAbs, 'utf8'), config);
+  const playIndexHtml = injectConfig(fs.readFileSync(editorIndexAbs, 'utf8'), config);
+  const publicConfig = publicConfigJson(config);
+
+  return (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://local');
+    if (url.pathname.startsWith('/api/ds-assets/')) {
+      proxy(req, res, siteUrl);
+      return;
     }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405).end();
+      return;
+    }
+    if (url.pathname === '/config.json') {
+      serveConfigJson(req, res, publicConfig);
+      return;
+    }
+    const rel = safeDecodePath(url.pathname);
+    if (rel === null) {
+      res.writeHead(400).end('Bad request');
+      return;
+    }
+    const isPlayNavigation =
+      url.pathname === '/p' ||
+      url.pathname.startsWith('/p/') ||
+      (url.pathname === '/' && url.search === '' && req.headers['sec-fetch-dest'] === 'document');
+    if (isPlayNavigation) {
+      serveHtml(req, res, playIndexHtml, playHeaders);
+      return;
+    }
+    const canvasFile = resolveFileInRoot(canvasRootAbs, rel);
+    const editorFile = canvasFile ? null : resolveFileInRoot(editorRootAbs, rel);
+    const file = canvasFile ?? (editorFile && editorFile !== editorIndexAbs ? editorFile : null);
+    if (!file || file === canvasIndexAbs) {
+      if (!file && path.extname(rel) && rel !== '/') {
+        res.writeHead(404).end('Not found');
+        return;
+      }
+      serveHtml(req, res, canvasIndexHtml, canvasHeaders);
+      return;
+    }
+    serveStaticFile(req, res, file, rel, config, canvasHeaders);
   };
 }
 
@@ -254,7 +474,7 @@ export function createStaticHandler({ root, indexFile, config, siteUrl, headers 
  *
  * @param {object} opts
  * @param {number} opts.port
- * @param {Record<string, object>} opts.sites  hostname → `createStaticHandler`
+ * @param {Record<string, object>} opts.sites  hostname -> `createStaticHandler`
  *        options. The first also answers `localhost`, `127.0.0.1` and `[::1]`.
  * @param {(req, res) => boolean} [opts.api]  for the first site only, tried
  *        after the Host check; returns true if it handled the request
@@ -315,22 +535,35 @@ export function startStaticServer({ port, sites, api }) {
  * @param {object} opts
  * @param {number} opts.port
  * @param {string} opts.address   interface to bind, usually 0.0.0.0
- * @param {Record<string, ((req, res) => void) | { upstream: string }>} opts.routes
- *        hostname (no port) → a page handler, or an origin to proxy to,
- *        WebSockets included
+ * @param {Record<string, ((req, res) => void) | { handle: (req, res) => void, upgrade?: (req, socket, head) => void } | { upstream: string }>} opts.routes
+ *        host (with or without `:port`) -> handler, `{ handle, upgrade }`, or
+ *        `{ upstream }`
  */
 export function startRouter({ port, address, routes }) {
   const table = new Map(Object.entries(routes).map(([h, r]) => [h.toLowerCase(), r]));
+  const hasPortRoutes = [...table.keys()].some((k) => k.includes(':'));
   const lookup = (req) => {
-    const host = (req.headers.host ?? '').toLowerCase().replace(/:\d+$/, '');
-    return table.get(host);
+    let rawHost = (req.headers.host ?? '').toLowerCase();
+    const flyPort = String(req.headers['fly-forwarded-port'] ?? '').trim();
+    if (flyPort && flyPort !== '80' && flyPort !== '443' && rawHost && !rawHost.includes(':')) {
+      rawHost = `${rawHost}:${flyPort}`;
+    }
+    const stripped = hasPortRoutes ? rawHost.replace(/:(80|443)$/, '') : rawHost.replace(/:\d+$/, '');
+    return table.get(rawHost) ?? table.get(stripped);
   };
   const server = http.createServer((req, res) => {
+    if ((req.method === 'GET' || req.method === 'HEAD') && (req.url === '/healthz' || req.url?.startsWith('/healthz?'))) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(req.method === 'HEAD' ? undefined : 'ok');
+      return;
+    }
     const route = lookup(req);
     if (!route) {
       res.writeHead(421, { 'Content-Type': 'text/plain' }).end('Misdirected request');
     } else if (typeof route === 'function') {
       route(req, res);
+    } else if (typeof route.handle === 'function') {
+      route.handle(req, res);
     } else {
       proxy(req, res, route.upstream, { maxUploadBytes: MAX_STORAGE_UPLOAD_BYTES });
     }
@@ -339,14 +572,22 @@ export function startRouter({ port, address, routes }) {
     const route = lookup(req);
     if (!route || typeof route === 'function') {
       socket.end('HTTP/1.1 421 Misdirected Request\r\n\r\n');
-      return;
+    } else if (typeof route.upgrade === 'function') {
+      route.upgrade(req, socket, head);
+    } else if (route.upstream) {
+      proxyUpgrade(req, socket, head, route.upstream);
+    } else {
+      socket.end('HTTP/1.1 421 Misdirected Request\r\n\r\n');
     }
-    proxyUpgrade(req, socket, head, route.upstream);
   });
   return new Promise((resolve, reject) => {
     server.once('error', (err) => reject(portError(err, port)));
-    server.listen(port, address, () =>
-      resolve({ close: () => new Promise((r) => server.close(r)) }),
-    );
+    const onListening = () =>
+      resolve({
+        port: server.address()?.port ?? port,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    if (address) server.listen(port, address, onListening);
+    else server.listen(port, onListening);
   });
 }

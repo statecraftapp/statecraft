@@ -14,18 +14,17 @@ COPY daemon daemon
 # The CLI compiles in two files from outside daemon/.
 COPY src/utils/tailwind/utilitySurface.json src/utils/tailwind/utilitySurface.json
 COPY scripts/validate-ds-loader.mjs scripts/validate-ds-loader.mjs
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/daemon/target \
-    cd daemon \
+RUN cd daemon \
  && cargo build --release --locked -p statecraft \
- && cp target/release/statecraft /statecraft
+ && cp target/release/statecraft /statecraft \
+ && cargo clean
 
 # --- The bundle: editor, canvas, recorded backend functions, worker, relay.
 FROM node:24-bookworm AS bundle
 RUN apt-get update && apt-get install -y --no-install-recommends unzip && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY package.json package-lock.json ./
-RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+RUN npm ci --no-audit --no-fund
 COPY . .
 ARG STATECRAFT_VERSION=docker
 ENV STATECRAFT_VERSION=${STATECRAFT_VERSION}
@@ -81,7 +80,6 @@ ENV STATECRAFT_BIN=/usr/local/bin/statecraft \
     STATECRAFT_RELAY_UID=1501 \
     STATECRAFT_RELAY_GID=1501 \
     PORT=8080
-VOLUME /data
 EXPOSE 8080
 ENTRYPOINT ["tini", "--"]
 CMD ["node", "/app/stack.mjs", "--server", "--bundle", "/app", "--data-dir", "/data"]

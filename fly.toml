@@ -1,0 +1,63 @@
+# Fly.io configuration for a Statecraft team server.
+#
+# Deploy (no custom domain required):
+#   fly launch --from https://github.com/statecraftapp/statecraft --ha=false
+#   fly ips allocate-v4 --yes   # required by Fly to route port 8443 ($2/mo)
+#
+# Fly terminates TLS on both https://<app>.fly.dev (editor, API and relay)
+# and https://<app>.fly.dev:8443 (sandboxed canvas and public Play links),
+# and Statecraft derives both URLs automatically from FLY_APP_NAME.
+#
+# Lock sign-ups to your team before sharing the URL:
+#   fly secrets set SIGN_UP_EMAILS=@example.com
+
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PORT = "8080"
+
+# Statecraft stores SQLite + uploaded files on /data and pairs folder-relay
+# sockets in memory, so run a single Machine attached to one volume.
+[[mounts]]
+  source = "statecraft_data"
+  destination = "/data"
+  initial_size = "10GB"
+  auto_extend_size_threshold = 80
+  auto_extend_size_increment = "5GB"
+  auto_extend_size_limit = "50GB"
+
+[[services]]
+  protocol = "tcp"
+  internal_port = 8080
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  # Editor, Convex API, HTTP actions and /relay WebSocket (https://<app>.fly.dev)
+  [[services.ports]]
+    port = 80
+    handlers = ["http"]
+    force_https = true
+
+  [[services.ports]]
+    port = 443
+    handlers = ["tls", "http"]
+
+  # Sandboxed canvas and /p/... public Play links (https://<app>.fly.dev:8443)
+  [[services.ports]]
+    port = 8443
+    handlers = ["tls", "http"]
+
+  [[services.http_checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "30s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "4gb"

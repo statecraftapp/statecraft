@@ -50,9 +50,10 @@ worker (`services/journey-worker/src/remoteSource.ts`) and daemon
 | `PAIR_TIMEOUT_MS` | no | `120000` | How long a first-arriving side waits for its peer |
 
 Also set, elsewhere, so the two ends know where to dial:
-- Convex: `FOLDER_RELAY_URL=wss://<relay-host>` (read by `authorizeFolderServe`
-  and handed to the daemon).
-- Worker: `FOLDER_RELAY_URL=wss://<relay-host>` (read by `config.ts`).
+- Convex: `FOLDER_RELAY_URL=wss://<editor-host>/relay` (read by
+  `authorizeFolderServe` and handed to the daemon).
+- Worker: `FOLDER_RELAY_URL=ws://127.0.0.1:3212` inside the container (read by
+  `config.ts`).
 
 ## Run
 

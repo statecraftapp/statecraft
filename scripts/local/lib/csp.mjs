@@ -13,17 +13,18 @@ function wsOrigin(httpOrigin) {
 }
 
 function join(directives) {
-  return directives.map((d) => d.filter(Boolean).join(' ')).join('; ');
+  return directives.map((d) => [...new Set(d.filter(Boolean))].join(' ')).join('; ');
 }
 
 /**
- * @param {'editor' | 'canvas'} page
+ * @param {'editor' | 'canvas' | 'play'} page
  * @param {{ convexUrl: string, convexSiteUrl: string, editorOrigin: string,
  *           canvasOrigin: string, playOrigin?: string | null, localMode?: boolean }} o
  */
 export function securityHeaders(page, o) {
   const convex = [o.convexUrl, o.convexSiteUrl];
   const ancestors = page === 'canvas' ? [o.editorOrigin] : ["'none'"];
+  const rendersStates = page === 'canvas' || page === 'play';
   const enforced = join([
     ['frame-ancestors', ...ancestors],
     ['object-src', "'none'"],
@@ -42,7 +43,7 @@ export function securityHeaders(page, o) {
       ...convex,
       wsOrigin(o.convexUrl),
       'https://esm.sh',
-      ...(page === 'canvas'
+      ...(rendersStates
         ? [
             'https://fonts.googleapis.com',
             'https://fonts.gstatic.com',
@@ -53,7 +54,7 @@ export function securityHeaders(page, o) {
       ...(o.localMode && page === 'editor' ? ['ipc:', 'http://ipc.localhost'] : []),
     ],
     ['frame-src', "'self'", page === 'editor' ? o.canvasOrigin : null],
-    ['form-action', page === 'canvas' ? "'none'" : "'self'"],
+    ['form-action', page === 'editor' ? "'self'" : "'none'"],
     ['base-uri', "'self'"],
     ['worker-src', "'self'", 'blob:', o.convexSiteUrl],
     ['manifest-src', "'self'"],
@@ -62,7 +63,7 @@ export function securityHeaders(page, o) {
   return {
     'Content-Security-Policy': enforced,
     'Content-Security-Policy-Report-Only': full,
-    'Referrer-Policy': page === 'canvas' ? 'no-referrer' : 'strict-origin-when-cross-origin',
+    'Referrer-Policy': page === 'editor' ? 'strict-origin-when-cross-origin' : 'no-referrer',
     'X-Content-Type-Options': 'nosniff',
   };
 }

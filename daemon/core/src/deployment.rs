@@ -129,10 +129,10 @@ mod discover_tests {
     #[test]
     fn server_config_reads_the_public_keys() {
         let cfg: ServerConfig = serde_json::from_str(
-            r#"{"convexUrl":"https://api.example.com","convexSiteUrl":"https://site.example.com","editorOrigin":"https://editor.example.com","canvasOrigin":"https://canvas.example.com","playOrigin":"https://play.example.com","version":"x"}"#,
+            r#"{"convexUrl":"https://editor.example.com","convexSiteUrl":"https://editor.example.com","editorOrigin":"https://editor.example.com","canvasOrigin":"https://canvas.example.com","playOrigin":"https://canvas.example.com","version":"x"}"#,
         )
         .unwrap();
-        assert_eq!(cfg.convex_url, "https://api.example.com");
+        assert_eq!(cfg.convex_url, "https://editor.example.com");
         assert_eq!(cfg.editor_origin, "https://editor.example.com");
         assert_eq!(cfg.canvas_origin, "https://canvas.example.com");
     }

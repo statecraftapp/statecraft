@@ -19,15 +19,16 @@ inputs:
     required: true
   statecraft-base-url:
     description: >
-      Site URL of your Statecraft server, where the HTTP routes are served
-      (for example https://site.statecraft.example.com). There is no default.
+      Editor URL of your Statecraft server (for example
+      https://editor.statecraft.example.com). Serves both the HTTP routes and
+      the editor UI. There is no default.
     required: true
   statecraft-web-origin:
     description: >
-      Editor URL of your Statecraft server, used to build the preview links in
-      the PR comment (for example https://editor.statecraft.example.com). There
-      is no default.
-    required: true
+      Optional override for the editor URL used to build preview links in the
+      PR comment. Defaults to `statecraft-base-url`.
+    required: false
+    default: ''
   scope:
     description: >
       Optional free-text hint passed to the survey agent to narrow which

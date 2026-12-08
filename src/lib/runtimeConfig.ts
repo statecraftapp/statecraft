@@ -20,7 +20,7 @@ export interface RuntimeConfig {
   convexSiteUrl?: string
   editorOrigin?: string
   canvasOrigin?: string
-  /** The public `play.*` viewer's origin (`play.localhost:<editor port>` on one machine). */
+  /** The public Play viewer's origin (`canvasOrigin` on a team server, `play.localhost:<editor port>` on one machine). */
   playOrigin?: string
   /** A local single-user install: sign in automatically, no accounts. */
   localMode?: boolean
