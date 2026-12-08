@@ -48,6 +48,16 @@
 .meta + .note {
   margin-top: var(--space-1);
 }
+.dismiss {
+  flex-shrink: 0;
+  /* Line the button up with the title, not the padding edge. */
+  margin: calc(-1 * var(--space-1)) calc(-1 * var(--space-2)) 0 0;
+  color: var(--text-2);
+}
+.dismissMark {
+  font-size: var(--fs-lg);
+  line-height: 1;
+}
 .actions {
   display: flex;
   gap: var(--space-3);

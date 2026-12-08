@@ -168,7 +168,7 @@ export function SettingsRoute() {
 
           {/* Delete workspace — danger zone */}
           {isOwner && (
-            <SettingsSection danger title="Delete workspace" help="This can't be undone.">
+            <SettingsSection danger title="Delete workspace" help="This cannot be undone.">
               <Stack gap={4}>
                 <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={420}>
                   {localMode

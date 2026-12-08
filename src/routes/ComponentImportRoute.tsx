@@ -219,10 +219,10 @@ function RunDetail({
     const canServe = canImportFolder();
     const reason =
       firstLine(run.lastError) ??
-      `Statecraft couldn't read this design system from ${folderImportPlace()}.`;
+      `Statecraft could not read this design system from ${folderImportPlace()}.`;
     cardStatus = {
       tone: 'error',
-      lead: "Couldn't reach your folder.",
+      lead: "Could not reach your folder.",
       text: canServe
         ? reason
         : `${reason} Run Statecraft locally or open the desktop app on the machine that has this folder, then try again.`,

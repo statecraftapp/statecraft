@@ -36,7 +36,7 @@ export function FrameErrorCard({
       }}
     >
       <div style={{ fontWeight: 600 }}>
-        {offendingComponent ? `\`<${offendingComponent}>\` can't render` : "This state can't render"}
+        {offendingComponent ? `\`<${offendingComponent}>\` cannot render` : "This state cannot render"}
       </div>
       {hint && (
         <div>

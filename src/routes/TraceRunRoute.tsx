@@ -64,7 +64,7 @@ function NotFound({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
           Run not found
         </Text>
         <Text as="p" tone="secondary">
-          This Trace run doesn't exist or you don't have access to it.
+          This Trace run does not exist or you do not have access to it.
         </Text>
       </Stack>
       {/* A plain block keeps the link inline, so its hit area stays the text. */}

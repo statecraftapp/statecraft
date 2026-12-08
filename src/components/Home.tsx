@@ -119,7 +119,7 @@ export const Home: React.FC = () => {
     try {
       await createBlankScratchProject();
     } catch (err) {
-      createErr.handleError(err, "Couldn't create project");
+      createErr.handleError(err, "Could not create project");
       setIsCreatingProject(false);
     }
     // On success we navigate to the editor, so no need to reset the flag.

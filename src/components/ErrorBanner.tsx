@@ -1,5 +1,5 @@
 import type { AppErrorAction, TranslatedError } from '../utils/errorMessages';
-import { Button, Callout, IconButton, Row } from '../ui';
+import { Button, Callout } from '../ui';
 
 interface ErrorBannerProps {
   error: TranslatedError | null;
@@ -56,21 +56,14 @@ export function ErrorBanner({
       title={error.title}
       note={error.message}
       actions={
-        error.action || showDismiss ? (
-          <Row gap={2}>
-            {error.action && (
-              <Button size="sm" onClick={handleAction}>
-                {error.action.label}
-              </Button>
-            )}
-            {showDismiss && (
-              <IconButton label="Dismiss error" size="sm" tone="danger" onClick={onDismiss}>
-                ×
-              </IconButton>
-            )}
-          </Row>
+        error.action ? (
+          <Button size="sm" onClick={handleAction}>
+            {error.action.label}
+          </Button>
         ) : undefined
       }
+      onDismiss={showDismiss ? onDismiss : undefined}
+      dismissLabel="Dismiss error"
     />
   );
 }

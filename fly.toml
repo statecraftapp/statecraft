@@ -8,13 +8,13 @@
 # and https://<app>.fly.dev:8443 (sandboxed canvas and public Play links),
 # and Statecraft derives both URLs automatically from FLY_APP_NAME.
 #
-# Lock sign-ups to your team before sharing the URL:
+# Sign-up needs an invite. To let anyone at your company sign up without one:
 #   fly secrets set SIGN_UP_EMAILS=@example.com
 
 primary_region = "iad"
 
 [build]
-  image = "ghcr.io/statecraftapp/statecraft:latest"
+  image = "ghcr.io/statecraftapp/statecraft:1"
 
 [env]
   PORT = "8080"

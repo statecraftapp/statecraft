@@ -89,7 +89,7 @@ export function describeFigmaFailure(phase: string | null | undefined): FigmaFai
       };
     case 'node_not_found':
       return {
-        headline: "That link points at something we couldn't find",
+        headline: "That link points at something we could not find",
         detail:
           'The frame or page in the URL no longer exists, or your Figma account cannot see it.',
       };
@@ -101,7 +101,7 @@ export function describeFigmaFailure(phase: string | null | undefined): FigmaFai
       };
     case 'survey_failed':
       return {
-        headline: "We couldn't read the Figma file",
+        headline: "We could not read the Figma file",
         detail: 'The file could not be fetched. It may be private, moved, or too large.',
       };
     case 'build_failed':

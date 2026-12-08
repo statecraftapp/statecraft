@@ -97,7 +97,7 @@ function NotFound({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
           Run not found
         </Text>
         <Text as="p" tone="secondary">
-          This design-system import run doesn't exist or you don't have access to it.
+          This design-system import run does not exist or you do not have access to it.
         </Text>
       </Stack>
       <TextLink asChild>
@@ -371,10 +371,10 @@ function DsRunCard({ run, workspaceId }: { run: Run; workspaceId: Id<'workspaces
     // the right outcome. The user can still refine below.
     status = {
       tone: 'error',
-      lead: "This design system doesn't render.",
+      lead: "This design system does not render.",
       text:
         firstLine(run.lastError, 240) ??
-        "The agent built the bundle, but none of the components render — so it wasn't staged for publish. Refine via the chat input (e.g. point at a different entry/package, or describe the missing context) to try again.",
+        "The agent built the bundle, but none of the components render — so it was not staged for publish. Refine via the chat input (e.g. point at a different entry/package, or describe the missing context) to try again.",
     };
     actions = (
       <Button asChild>

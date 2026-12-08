@@ -1540,7 +1540,7 @@ export const PropertiesPanel: React.FC<{
           <Stack paddingY={3} gap={1}>
             <SectionHeader
               title="Other classes"
-              description="Variants aren't editable here yet. They're preserved exactly as written."
+              description="Variants are not editable here yet. They're preserved exactly as written."
             />
             <ChipRow>
               {parsedClasses.passthrough.map((token) => (

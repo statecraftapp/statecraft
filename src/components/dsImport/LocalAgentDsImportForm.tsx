@@ -155,7 +155,7 @@ export function LocalAgentDsImportForm({
       <Stack gap={6} width="100%" maxWidth={680}>
         <PageHeader
           title="Import a design system"
-          description="Choose a React or Vue repository on this computer and let your coding agent bundle its real components locally — reusing existing dependencies with no extra API key."
+          description="Choose a React or Vue repository on this computer. Your coding agent reads it and brings in its real components."
           spaceBelow={0}
         />
 
@@ -183,7 +183,7 @@ export function LocalAgentDsImportForm({
         {!source && !isLocalOnly && remoteRows.length > 0 ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Background worker"
+            meta="Runs on the server"
           >
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>

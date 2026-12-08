@@ -217,8 +217,8 @@ function OnThisMacChip({
   if (palette.kind === 'unresolved') {
     return tile(
       palette.message
-        ? `No preview — this design system didn't load: ${palette.message}`
-        : "No preview — this design system didn't load in the editor. Its bundle published fine, so try reloading.",
+        ? `No preview — this design system did not load: ${palette.message}`
+        : "No preview — this design system did not load in the editor. Its bundle published fine, so try reloading.",
       <Text size="md" tone="warning">?</Text>,
     )
   }
@@ -508,7 +508,7 @@ function OnThisMacRow({
     status.variant === 'failed'
       ? status.label
       : paletteFailed
-        ? `${fwPrefix}${status.label} · didn't load in the editor`
+        ? `${fwPrefix}${status.label} · did not load in the editor`
         : `${fwPrefix}${status.label}${
             status.variant === 'building'
               ? ' · preview appears when it publishes'

@@ -109,8 +109,8 @@ export function isConvexSitePath(pathname) {
   );
 }
 
-// Public URLs for a team server. STATECRAFT_DOMAIN=example.com gives
-// editor.example.com and canvas.example.com; either can be set directly with
+// Public URLs for a team server. STATECRAFT_DOMAIN=acme.com gives
+// editor.acme.com and canvas.acme.com; either can be set directly with
 // STATECRAFT_EDITOR_URL and STATECRAFT_CANVAS_URL when the two hosts do not
 // share a parent domain (for example, two platform-assigned container URLs).
 // On Fly.io (FLY_APP_NAME) or a two-service Railway project (`statecraft` +
@@ -119,6 +119,11 @@ export function isConvexSitePath(pathname) {
 export function resolveServerUrls(env) {
   const scheme = env.STATECRAFT_SCHEME || 'https';
   const domain = env.STATECRAFT_DOMAIN?.trim();
+  if (domain && /(^|\.)example\.(com|org|net)$/i.test(domain)) {
+    throw new Error(
+      `STATECRAFT_DOMAIN is ${domain}, the example value. Set it to your own domain, such as statecraft.yourcompany.com.`,
+    );
+  }
   const hasExplicit = Boolean(
     domain || env.STATECRAFT_EDITOR_URL?.trim() || env.STATECRAFT_CANVAS_URL?.trim(),
   );
@@ -529,6 +534,29 @@ export function startStaticServer({ port, sites, api }) {
   })();
 }
 
+const escapeHtml = (v) =>
+  String(v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+
+// What someone sees when they open the server at an address it does not serve,
+// such as a platform's default URL, a raw IP or a mistyped domain.
+export function misdirectedPage(host, expectedOrigins) {
+  const [editor] = expectedOrigins;
+  const list = expectedOrigins.length
+    ? `<p>This Statecraft server answers at:</p><ul>${expectedOrigins
+        .map((o) => `<li><code>${escapeHtml(o)}</code></li>`)
+        .join('')}</ul>`
+    : '';
+  const open = editor ? `<p>To use Statecraft, open <a href="${escapeHtml(editor)}">${escapeHtml(editor)}</a>.</p>` : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Wrong address for this server</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:4rem auto;padding:0 1rem;color:#1a1a1a}code{background:#f2f2f2;padding:0 .25rem}</style>
+</head><body><h1>Wrong address for this server</h1>
+<p>You opened <code>${escapeHtml(host || 'this server')}</code>.</p>
+${list}${open}
+<p>If you run this server and these addresses are wrong, change <code>STATECRAFT_DOMAIN</code>, or <code>STATECRAFT_EDITOR_URL</code> and <code>STATECRAFT_CANVAS_URL</code>, and restart it.</p>
+</body></html>`;
+}
+
 /**
  * The team server's single front door: one port, routed by Host header.
  *
@@ -538,8 +566,12 @@ export function startStaticServer({ port, sites, api }) {
  * @param {Record<string, ((req, res) => void) | { handle: (req, res) => void, upgrade?: (req, socket, head) => void } | { upstream: string }>} opts.routes
  *        host (with or without `:port`) -> handler, `{ handle, upgrade }`, or
  *        `{ upstream }`
+ * @param {string[]} [opts.expectedOrigins] public origins, named on the page a
+ *        request for any other host gets
+ * @param {() => Promise<Record<string, boolean>>} [opts.deepHealth] each
+ *        part's state, for `/healthz?deep=1`
  */
-export function startRouter({ port, address, routes }) {
+export function startRouter({ port, address, routes, expectedOrigins = [], deepHealth }) {
   const table = new Map(Object.entries(routes).map(([h, r]) => [h.toLowerCase(), r]));
   const hasPortRoutes = [...table.keys()].some((k) => k.includes(':'));
   const lookup = (req) => {
@@ -553,13 +585,25 @@ export function startRouter({ port, address, routes }) {
   };
   const server = http.createServer((req, res) => {
     if ((req.method === 'GET' || req.method === 'HEAD') && (req.url === '/healthz' || req.url?.startsWith('/healthz?'))) {
-      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(req.method === 'HEAD' ? undefined : 'ok');
+      const deep = deepHealth && new URLSearchParams(req.url.split('?')[1] ?? '').get('deep') === '1';
+      if (!deep) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(req.method === 'HEAD' ? undefined : 'ok');
+        return;
+      }
+      deepHealth()
+        .catch(() => ({ router: true }))
+        .then((parts) => {
+          const ok = Object.values(parts).every(Boolean);
+          res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(req.method === 'HEAD' ? undefined : JSON.stringify({ ok, ...parts }));
+        });
       return;
     }
     const route = lookup(req);
     if (!route) {
-      res.writeHead(421, { 'Content-Type': 'text/plain' }).end('Misdirected request');
+      res.writeHead(421, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(misdirectedPage(req.headers.host ?? '', expectedOrigins));
     } else if (typeof route === 'function') {
       route(req, res);
     } else if (typeof route.handle === 'function') {

@@ -101,7 +101,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
       {createdPlaintext && (
         <Callout
           tone="warning"
-          title="Save this token now — it won't be shown again."
+          title="Save this token now — it will not be shown again."
           note={
             <CopyField
               value={createdPlaintext}

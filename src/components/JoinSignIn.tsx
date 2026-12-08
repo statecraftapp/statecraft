@@ -1,6 +1,8 @@
+import { useEffect } from 'react'
 import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import { SignInScreen } from './SignInScreen'
+import { rememberAutoAccept } from '../lib/inviteLinks'
 import { Card, Heading, Stack, Text } from '../ui'
 
 /**
@@ -22,6 +24,7 @@ import { Card, Heading, Stack, Text } from '../ui'
  */
 export function JoinSignIn({ token }: { token: string }) {
   const link = useQuery(api.workspaces.lookupJoinLink, { token })
+  useEffect(() => rememberAutoAccept(token), [token])
 
   // A dead link is not a reason to push someone into a sign-up they didn't
   // come here for. Say so and stop.
@@ -51,7 +54,7 @@ export function JoinSignIn({ token }: { token: string }) {
         Join {link.workspaceName}
       </Text>
       <Text as="p" size="sm" tone="secondary" align="center">
-        Sign in or create an account to join as a {link.role}.
+        Create an account, or sign in, to join as {link.role === 'editor' ? 'an editor' : 'a viewer'}.
       </Text>
     </Stack>
   ) : undefined
@@ -61,6 +64,8 @@ export function JoinSignIn({ token }: { token: string }) {
       redirectTo={window.location.pathname + window.location.search}
       hideWorkspaceName
       intro={intro}
+      signUpToken={token}
+      passwordOnlySignUp
     />
   )
 }

@@ -18,8 +18,8 @@ type Mode = 'signIn' | 'signUp' | 'forgot' | 'reset' | 'verify'
 function friendlyAuthError(err: unknown, mode: Mode): string {
   const raw = err instanceof Error ? err.message : String(err ?? '')
   if (/InvalidAccountId/.test(raw)) {
-    if (mode === 'signIn') return 'No account found for that email. Sign up instead?'
-    if (mode === 'forgot') return "We couldn't find an account for that email."
+    if (mode === 'signIn') return 'No account found for that email address.'
+    if (mode === 'forgot') return 'No account found for that email address.'
     return 'No account found for that email.'
   }
   if (/InvalidSecret/.test(raw)) {
@@ -39,11 +39,11 @@ function friendlyAuthError(err: unknown, mode: Mode): string {
   if (/Connection lost/i.test(raw)) {
     return 'Lost connection to the server. Please try again.'
   }
-  // Transactional email down (e.g. MailerSend returns 401): sendMail throws an
-  // EXTERNAL_SERVICE/mailersend ConvexError during sign-up/reset verification.
-  // Don't leak the raw provider status to the user.
+  // Email failed (SMTP refused, MailerSend returned 401): sendMail throws an
+  // EXTERNAL_SERVICE ConvexError during sign-up or reset. The provider's
+  // reason goes to the server log, not to the person signing in.
   if (/mailersend|EXTERNAL_SERVICE/i.test(raw)) {
-    return "We couldn't send your verification email just now — please try again shortly."
+    return 'The server could not send the email. Try again later, or ask whoever runs this server to check its email settings.'
   }
   // Our own refusals (`throwAppError` in convex/auth.ts) arrive as a
   // ConvexError serialised into the message. Show the sentence written for it.
@@ -51,17 +51,17 @@ function friendlyAuthError(err: unknown, mode: Mode): string {
   if (appMessage) return JSON.parse(`"${appMessage[1]}"`)
   if (mode === 'signIn') return raw || 'Sign-in failed'
   if (mode === 'signUp') return raw || 'Sign-up failed'
-  if (mode === 'forgot') return raw || "Couldn't send reset email"
+  if (mode === 'forgot') return raw || "Could not send reset email"
   if (mode === 'verify') return raw || 'Verification failed'
   return raw || 'Reset failed'
 }
 
 const headlineFor: Record<Mode, string> = {
-  signIn: 'Welcome back.',
-  signUp: 'Get started.',
-  forgot: 'Forgot your password?',
-  reset: 'Enter your new password.',
-  verify: 'Confirm your email.',
+  signIn: 'Sign in',
+  signUp: 'Create an account',
+  forgot: 'Reset your password',
+  reset: 'Enter a new password',
+  verify: 'Confirm your email address',
 }
 
 interface SignInScreenProps {
@@ -79,17 +79,34 @@ interface SignInScreenProps {
    * overlap the form on a short viewport. Used to say which workspace an
    * invite link is for. */
   intro?: ReactNode
+  /** The invite or join link token the person arrived with. Sent with a
+   * password sign-up so a server that only accepts invited people lets them
+   * in, and makes the form open on "Create an account". */
+  signUpToken?: string
+  /** Pre-fills the email field, for an invite sent to a known address. */
+  initialEmail?: string
+  /** Hide GitHub and Google on the sign-up form. A join link's token cannot
+   * travel through their sign-in, so a new account made that way is refused.
+   * People who already have an account can still use them to sign in. */
+  passwordOnlySignUp?: boolean
 }
 
-export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScreenProps = {}) {
+export function SignInScreen({
+  redirectTo,
+  hideWorkspaceName,
+  intro,
+  signUpToken,
+  initialEmail,
+  passwordOnlySignUp,
+}: SignInScreenProps = {}) {
   const { signIn } = useAuthActions()
   // Which ways in this server offers. Hidden until known, so no button
   // flashes in and then disappears.
   const options = useQuery(api.signInOptions.get, {})
   const showGoogle = options?.google === true
   const showGithub = options?.github === true
-  const [mode, setMode] = useState<Mode>('signIn')
-  const [email, setEmail] = useState('')
+  const [mode, setMode] = useState<Mode>(signUpToken ? 'signUp' : 'signIn')
+  const [email, setEmail] = useState(initialEmail ?? '')
   const [password, setPassword] = useState('')
   const [name, setName] = useState('')
   const [workspaceName, setWorkspaceName] = useState('')
@@ -103,7 +120,20 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
   const oauthUnlistenRef = useRef<null | (() => void)>(null)
   useEffect(() => () => oauthUnlistenRef.current?.(), [])
 
-  const defaultWorkspaceName = name.trim() ? `${name.trim()}'s Project` : ''
+  // The first account on a server opens on "Create an account", once known.
+  const firstAccount = options?.firstAccount === true
+  const openedFirstAccount = useRef(false)
+  useEffect(() => {
+    if (firstAccount && !openedFirstAccount.current) {
+      openedFirstAccount.current = true
+      setMode('signUp')
+    }
+  }, [firstAccount])
+  // Someone with no invite or join link can only sign up if the server lets
+  // them (SIGN_UP_EMAILS), or if they are the first person on it.
+  const canSignUp = firstAccount || Boolean(signUpToken) || options?.openSignUp === true
+
+  const defaultWorkspaceName = name.trim() ? `${name.trim()}'s space` : ''
   const displayedWorkspaceName = workspaceNameTouched ? workspaceName : defaultWorkspaceName
 
   function switchMode(next: Mode) {
@@ -132,6 +162,7 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
         formData.set('password', password)
         formData.set('flow', mode === 'signIn' ? 'signIn' : 'signUp')
         if (mode === 'signUp' && name) formData.set('name', name)
+        if (mode === 'signUp' && signUpToken) formData.set('signUpToken', signUpToken)
         if (mode === 'signUp') {
           const chosen = hideWorkspaceName
             ? ''
@@ -275,7 +306,9 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
   const showPassword = mode === 'signIn' || mode === 'signUp' || mode === 'reset'
   const showCode = mode === 'reset' || mode === 'verify'
   const showName = mode === 'signUp'
-  const showWorkspace = mode === 'signUp' && !hideWorkspaceName
+  // Only the first person names a workspace. Everyone after joins one through
+  // a link, or gets their own named after them.
+  const showWorkspace = mode === 'signUp' && !hideWorkspaceName && firstAccount
   const showEmailInput = mode !== 'verify'
   const emailDisabled = mode === 'reset'
 
@@ -283,7 +316,7 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
     mode === 'signIn'
       ? 'Sign in'
       : mode === 'signUp'
-        ? 'Sign up'
+        ? 'Create account'
         : mode === 'forgot'
           ? 'Send reset code'
           : mode === 'reset'
@@ -337,27 +370,33 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
               <Text as="h1" size="2xl" weight="semibold" lineHeight="none">
                 {headlineFor[mode]}
               </Text>
+              {mode === 'signUp' && firstAccount && (
+                <Text as="p" size="sm" lineHeight="normal" tone="secondary">
+                  You are the first person on this server, so your account will be its admin.
+                </Text>
+              )}
               {mode === 'forgot' && (
                 <Text as="p" size="sm" lineHeight="normal" tone="secondary">
-                  Enter the email you signed up with and we'll send you a code to set
-                  a new password.
+                  Enter the email address you signed up with. You will get a code to set a
+                  new password.
                 </Text>
               )}
               {mode === 'reset' && (
                 <Text as="p" size="sm" lineHeight="normal" tone="secondary">
-                  We sent a code to <strong>{email}</strong>. It's valid for 15
+                  A code has been sent to <strong>{email}</strong>. It works for 15
                   minutes.
                 </Text>
               )}
               {mode === 'verify' && (
                 <Text as="p" size="sm" lineHeight="normal" tone="secondary">
-                  We sent a verification code to <strong>{email}</strong>. It's valid
-                  for 15 minutes.
+                  A code has been sent to <strong>{email}</strong>. It works for 15
+                  minutes.
                 </Text>
               )}
             </Stack>
             <Stack gap={3.5}>
-              {(mode === 'signIn' || mode === 'signUp') && (showGoogle || showGithub) && (
+              {(mode === 'signIn' || (mode === 'signUp' && !passwordOnlySignUp)) &&
+                (showGoogle || showGithub) && (
                 <>
                   <Stack gap={2}>
                     {showGoogle && (
@@ -453,16 +492,20 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
                   Forgot your password?
                 </Button>
               )}
-              {(mode === 'signIn' || mode === 'signUp') && (
-                <Button
-                  variant="link"
-                  size="sm"
-                  onClick={() => switchMode(mode === 'signIn' ? 'signUp' : 'signIn')}
-                >
-                  {mode === 'signIn'
-                    ? "Don't have an account? Sign up"
-                    : 'Already have an account? Sign in'}
+              {mode === 'signUp' && (
+                <Button variant="link" size="sm" onClick={() => switchMode('signIn')}>
+                  Already have an account? Sign in
                 </Button>
+              )}
+              {mode === 'signIn' && canSignUp && (
+                <Button variant="link" size="sm" onClick={() => switchMode('signUp')}>
+                  New here? Create an account
+                </Button>
+              )}
+              {mode === 'signIn' && options !== undefined && !canSignUp && (
+                <Text as="p" size="xs" tone="secondary" align="center" lineHeight="normal">
+                  New to this server? Ask your team for an invite link.
+                </Text>
               )}
               {mode === 'verify' && (
                 <Button variant="link" size="sm" onClick={handleResendVerification} disabled={submitting}>

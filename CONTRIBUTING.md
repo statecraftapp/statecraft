@@ -109,6 +109,22 @@ tests together.
 Report security problems privately. Do not open a pull request or issue for
 them. See [`SECURITY.md`](./SECURITY.md).
 
+## Publish the Railway template
+
+The **Deploy on Railway** button in `README.md` opens a Railway template. To
+publish a new one:
+
+1. Create a Railway project with the `statecraft` and `canvas` services, set up
+   as [`deploy/railway/README.md`](deploy/railway/README.md) describes (leave `SIGN_UP_EMAILS` and
+   `ANTHROPIC_API_KEY` as optional template prompts).
+2. In Railway **Project Settings -> Convert to Template** (or **Workspace
+   Settings -> Templates -> New Template**), publish the template and copy its
+   template URL (`https://railway.com/new/template/<TEMPLATE_ID>`).
+3. Add the badge to `README.md`:
+   ```markdown
+   [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/<TEMPLATE_ID>)
+   ```
+
 ## Developer Certificate of Origin
 
 There is no contributor licence agreement. Instead, every commit must be

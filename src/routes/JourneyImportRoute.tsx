@@ -72,7 +72,7 @@ function NotFound({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
       <Text as="h1" size="2xl" weight="semibold">Run not found</Text>
       <Stack gap={4} align="start">
         <Text as="p" tone="secondary">
-          This journey-import run doesn't exist or you don't have access to it.
+          This journey-import run does not exist or you do not have access to it.
         </Text>
         <TextLink asChild>
           <Link to="/w/$workspaceId/activity" params={{ workspaceId }}>

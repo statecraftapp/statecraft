@@ -36,16 +36,19 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { exportJWK, exportPKCS8, generateKeyPair } from 'jose';
 import { issueAdminKey } from './lib/adminKey.mjs';
 import { ensureBackendBinary } from './lib/backendBinary.mjs';
-import { pushFunctions, runMutation, setEnv, waitForBackend } from './lib/convexApi.mjs';
+import { pushFunctions, runMutation, runQuery, setEnv, waitForBackend } from './lib/convexApi.mjs';
 import { defaultDataDir, layout } from './lib/paths.mjs';
 import { securityHeaders } from './lib/csp.mjs';
 import { createLocalApi } from './lib/localApi.mjs';
 import { scrubArgv } from './lib/scrubArgv.mjs';
+import { runSelfCheck } from './lib/selfCheck.mjs';
+import { followFunctionLogs } from './lib/functionLogs.mjs';
 import {
   createServerCanvasRoute,
   createServerEditorRoute,
@@ -63,10 +66,13 @@ const MIN_NODE_MAJOR = 22;
 const OPERATOR_ENV = [
   'ANTHROPIC_API_KEY',
   'SIGN_UP_EMAILS',
+  'ADMIN_EMAILS',
   'AUTH_GITHUB_ID',
   'AUTH_GITHUB_SECRET',
   'AUTH_GOOGLE_ID',
   'AUTH_GOOGLE_SECRET',
+  'EMAIL_FROM',
+  'SMTP_URL',
   'MAILERSEND_API_KEY',
   'MAILERSEND_FROM',
   'GITHUB_APP_ID',
@@ -217,9 +223,50 @@ function writeState() {
   fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
 }
 
-function logStream(dir, name) {
+// Each child's log is kept to about 20 MB, plus one older file (`.log.1`).
+// One machine rotates on each start. A server also rotates as it writes,
+// since a server's children can run for months.
+const LOG_MAX_BYTES = 20 * 1024 * 1024;
+
+function openLog(dir, name) {
   fs.mkdirSync(dir, { recursive: true });
-  return fs.openSync(path.join(dir, `${name}.log`), 'a');
+  const file = path.join(dir, `${name}.log`);
+  const rotate = () => {
+    try {
+      fs.renameSync(file, `${file}.1`);
+    } catch {
+      // No log yet.
+    }
+  };
+  try {
+    if (fs.statSync(file).size > LOG_MAX_BYTES) rotate();
+  } catch {
+    // No log yet.
+  }
+  let fd = fs.openSync(file, 'a');
+  let size = fs.fstatSync(fd).size;
+  let closed = false;
+  return {
+    get fd() {
+      return fd;
+    },
+    write(chunk) {
+      if (closed) return;
+      fs.writeSync(fd, chunk);
+      size += chunk.length;
+      if (size > LOG_MAX_BYTES) {
+        fs.closeSync(fd);
+        rotate();
+        fd = fs.openSync(file, 'a');
+        size = 0;
+      }
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      fs.closeSync(fd);
+    },
+  };
 }
 
 // `restart`: the worker and relay are restarted with backoff if they die.
@@ -231,12 +278,12 @@ let mirrorChildLogs = false;
 
 // The backend logs every request at info, so only its warnings and errors
 // are copied; its full log stays in logs/backend.log.
-function mirror(name, stream, fd) {
+function mirror(name, stream, out) {
   const keep = name === 'backend' ? (line) => /\b(WARN|ERROR)\b|panick/i.test(line) : () => true;
   let pending = '';
   stream.on('data', (chunk) => {
     try {
-      fs.writeSync(fd, chunk);
+      out.write(chunk);
     } catch {
       // The file closed as the child exited; stderr still gets the line.
     }
@@ -292,12 +339,12 @@ function startChild(name, command, args, { cwd, env, logsDir, restart, identity 
   let attempts = 0;
   const run = () => {
     if (shuttingDown) return;
-    const out = logStream(logsDir, name);
+    const out = openLog(logsDir, name);
     const child = spawn(command, args, {
       cwd,
       env: { ...baseEnv(), ...(identity.home ? { HOME: identity.home } : {}), ...env },
       ...(identity.uid !== undefined ? { uid: identity.uid, gid: identity.gid } : {}),
-      stdio: mirrorChildLogs ? ['ignore', 'pipe', 'pipe'] : ['ignore', out, out],
+      stdio: mirrorChildLogs ? ['ignore', 'pipe', 'pipe'] : ['ignore', out.fd, out.fd],
     });
     if (mirrorChildLogs) {
       mirror(name, child.stdout, out);
@@ -312,7 +359,7 @@ function startChild(name, command, args, { cwd, env, logsDir, restart, identity 
     const onGone = (why) => {
       if (gone) return;
       gone = true;
-      fs.closeSync(out);
+      out.close();
       if (shuttingDown) return;
       log(`${name} stopped (${why}). Its log is ${path.join(logsDir, `${name}.log`)}.`);
       if (!restart) {
@@ -418,6 +465,28 @@ async function stopLeftovers(recorded) {
   }
 }
 
+// The memory this process may use: the container's limit when there is one,
+// otherwise the machine's.
+function memoryLimitBytes() {
+  const total = os.totalmem();
+  for (const file of ['/sys/fs/cgroup/memory.max', '/sys/fs/cgroup/memory/memory.limit_in_bytes']) {
+    try {
+      const n = Number(fs.readFileSync(file, 'utf8').trim());
+      if (Number.isFinite(n) && n > 0 && n < total) return n;
+    } catch {
+      // No such file, or "max".
+    }
+  }
+  return total;
+}
+
+// One agent run for each 2 GB, between 2 and 4. At least 2, so a parent run
+// that waits on a child run it spawned cannot hold the only slot.
+function defaultParallelRuns() {
+  const gb = memoryLimitBytes() / 2 ** 30;
+  return Math.max(2, Math.min(4, Math.floor(gb / 2)));
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -478,6 +547,7 @@ async function main() {
 
   const server = opts.server;
   mirrorChildLogs = server;
+  let parallelRunsUsed = '0';
   const urls = server ? serverUrls(process.env) : null;
 
   // Internal ports. On one machine the backend's are also the public URLs.
@@ -549,6 +619,12 @@ async function main() {
     }
   }
 
+  // On a server, functions' warnings and errors go to the container log too.
+  if (server) {
+    const follower = followFunctionLogs({ convexUrl: internalConvexUrl, adminKey, log });
+    closeServers.push(async () => follower.stop());
+  }
+
   // 2. Deployment settings. Written every start, because ports and the
   // operator's settings can change. `null` removes a setting. Before the
   // functions, so code evaluated at push time sees them.
@@ -585,6 +661,14 @@ async function main() {
     fs.writeFileSync(deployedFile, JSON.stringify({ functionsHash: manifest.functionsHash, version: manifest.version }));
   }
 
+  // Password accounts made while email is off keep working when email is set
+  // up later. See convex/passwordAccounts.ts. Does nothing while email is on.
+  if (server) {
+    await runMutation(internalConvexUrl, adminKey, 'passwordAccounts:exemptAllWhileEmailOff', {}).catch((err) =>
+      log(`Could not update password accounts: ${err?.message ?? err}`),
+    );
+  }
+
   // 4. A fresh service token for the worker, revoking the last one.
   if (!opts.backendOnly) {
     if (secrets.serviceTokenId) {
@@ -600,6 +684,11 @@ async function main() {
     writeSecrets(p.secrets, secrets);
 
     // 5. Relay and worker.
+    const parallelRuns = process.env.MAX_PARALLEL_RUNS?.trim() || String(defaultParallelRuns());
+    parallelRunsUsed = parallelRuns;
+    if (server && !process.env.MAX_PARALLEL_RUNS?.trim()) {
+      log(`Running up to ${parallelRuns} agent runs at once, based on this server's memory. Set MAX_PARALLEL_RUNS to change it.`);
+    }
     // The worker and relay preload exit-with-parent.mjs, so they stop on
     // their own if this launcher dies without stopping them.
     const exitWithParent = path.join(bundle, 'exit-with-parent.mjs');
@@ -623,9 +712,7 @@ async function main() {
       env: {
         CONVEX_URL: internalConvexUrl,
         CONVEX_SERVICE_TOKEN: minted.token,
-        // More than one, so a parent run that waits on a child run it spawned
-        // cannot hold the only slot.
-        MAX_PARALLEL_RUNS: process.env.MAX_PARALLEL_RUNS ?? '4',
+        MAX_PARALLEL_RUNS: parallelRuns,
         WORKER_NAME: server ? 'server' : 'local',
         FOLDER_RELAY_URL: internalRelayUrl,
         STATECRAFT_APP_URL: editorOrigin,
@@ -682,6 +769,20 @@ async function main() {
         // (`::` and `0.0.0.0`), required for IPv6 private networks such as
         // Railway (`*.railway.internal`) and Fly (`fly-local-6pn`).
         address: process.env.HOST || undefined,
+        expectedOrigins: [urls.editor, urls.canvas],
+        deepHealth: async () => {
+          const running = (name) => {
+            const c = children.get(name);
+            return Boolean(c && c.exitCode === null && c.signalCode === null);
+          };
+          let backend = false;
+          try {
+            backend = (await fetch(`${internalConvexUrl}/version`, { signal: AbortSignal.timeout(5000) })).ok;
+          } catch {
+            // Not answering.
+          }
+          return { backend, worker: running('worker'), relay: running('relay') };
+        },
         routes: {
           [routeKey(editorUrl)]: createServerEditorRoute({
             editorRoot,
@@ -701,7 +802,7 @@ async function main() {
           }),
         },
       });
-      closeServers = [front.close];
+      closeServers.push(front.close);
     } else {
       // Folder imports from a browser: the editor asks this server to list
       // folders and to serve one to a run. One machine only. See localApi.mjs.
@@ -750,7 +851,7 @@ async function main() {
           },
         },
       });
-      closeServers = [editor.close, canvas.close, localApi.close];
+      closeServers.push(editor.close, canvas.close, localApi.close);
     }
   }
 
@@ -767,6 +868,64 @@ async function main() {
   writeState();
   process.stdout.write(`ready ${JSON.stringify(ready)}\n`);
   log(opts.backendOnly ? `Backend ready at ${convexUrl}.` : `Statecraft is running at ${editorOrigin}.`);
+  if (server && !opts.backendOnly) {
+    watchSetup({ urls, internalConvexUrl, adminKey, version: manifest.version, parallelRuns: Number(parallelRunsUsed) });
+  }
+}
+
+// Runs the setup check once at start, then again whenever a server admin
+// presses "Check again" on the Server setup page. Each result is saved for
+// that page.
+function watchSetup({ urls, internalConvexUrl, adminKey, version, parallelRuns }) {
+  const running = (name) => {
+    const c = children.get(name);
+    return Boolean(c && c.exitCode === null && c.signalCode === null);
+  };
+  const check = async (retry) => {
+    try {
+      const report = await runSelfCheck({
+        urls,
+        env: process.env,
+        log,
+        retry,
+        version,
+        parallelRuns,
+        processes: () => ({ worker: running('worker'), relay: running('relay') }),
+      });
+      await runMutation(internalConvexUrl, adminKey, 'serverSetup:report', { report });
+    } catch (err) {
+      log(`Setup check failed: ${err?.message ?? err}`);
+    }
+  };
+  let handled = 0;
+  let busy = false;
+  const poll = async () => {
+    if (busy || shuttingDown) return;
+    busy = true;
+    try {
+      const requested = await runQuery(internalConvexUrl, adminKey, 'serverSetup:recheckRequestedAt', {});
+      if (requested > handled) {
+        handled = requested;
+        await check(false);
+      }
+    } catch {
+      // The backend is restarting or busy. Try again on the next tick.
+    } finally {
+      busy = false;
+    }
+  };
+  // A request left from before this start is answered by the first check.
+  busy = true;
+  runQuery(internalConvexUrl, adminKey, 'serverSetup:recheckRequestedAt', {})
+    .then((t) => {
+      handled = t;
+    })
+    .catch(() => {})
+    .then(() => check(true))
+    .finally(() => {
+      busy = false;
+    });
+  setInterval(poll, 5000).unref();
 }
 
 process.on('SIGINT', () => shutdown(0));

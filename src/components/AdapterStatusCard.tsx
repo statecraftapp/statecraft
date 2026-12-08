@@ -36,7 +36,7 @@ export const AdapterStatusCard: React.FC<AdapterStatusCardProps> = ({ status, co
                 title="Design system not found"
                 note={
                     <>
-                        This project references <code>{status.requestedId}</code>, which isn't in the
+                        This project references <code>{status.requestedId}</code>, which is not in the
                         workspace. Pick a different design system in the sidebar, or restore the
                         original from the Design Systems page.
                     </>

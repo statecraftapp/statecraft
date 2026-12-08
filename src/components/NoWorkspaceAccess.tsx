@@ -9,7 +9,7 @@ export function NoWorkspaceAccess() {
     <Stack align="center" justify="center" gap={6} padding={8} minHeight="100vh">
       <Stack align="center" gap={4}>
         <Heading level={2} as="h1" weight="medium">
-          {localMode ? 'This workspace no longer exists' : "You don't have access to this workspace"}
+          {localMode ? 'This workspace no longer exists' : "You do not have access to this workspace"}
         </Heading>
         <Text as="p" tone="secondary" size="md" lineHeight="normal" maxWidth={480} align="center">
           {localMode

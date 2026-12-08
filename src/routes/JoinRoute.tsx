@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
+import { takeAutoAccept } from '../lib/inviteLinks';
 import { Button, Card, Heading, Row, Stack, Text } from '../ui';
 
 const ROLE_BLURB: Record<string, string> = {
@@ -26,6 +27,17 @@ export function JoinRoute() {
   useEffect(() => {
     sessionStorage.removeItem('statecraft:pendingWorkspaceName');
   }, []);
+
+  // Someone who opened this link signed out has just signed in or signed up
+  // for it. Join for them rather than asking again.
+  const autoTried = useRef(false);
+  useEffect(() => {
+    if (!link || autoTried.current) return;
+    autoTried.current = true;
+    if (takeAutoAccept(token)) void handleJoin();
+    // handleJoin is recreated each render; the ref makes this run once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [link, token]);
 
   const handleJoin = async () => {
     setSubmitting(true);

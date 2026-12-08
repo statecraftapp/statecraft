@@ -260,7 +260,7 @@ export function LocalAgentJourneyImportForm({
       <Stack gap={6} width="100%" maxWidth={680}>
         <PageHeader
           title="Import a journey"
-          description="Point your coding agent at a local repository to rebuild a real user flow as an editable, interactive Statecraft project — no extra API key required."
+          description="Choose a repository on this computer. Your coding agent rebuilds one of its user flows as a Statecraft project you can edit and click through."
           spaceBelow={0}
         />
 
@@ -373,7 +373,7 @@ export function LocalAgentJourneyImportForm({
         {!source && !isLocalOnly && remoteRows.length > 0 ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Background worker"
+            meta="Runs on the server"
           >
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>

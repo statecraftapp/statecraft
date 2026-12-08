@@ -134,7 +134,7 @@ export function RepoCombobox({
   const headerLabel = loading
     ? `Loading ${noun.plural}…`
     : error
-      ? `Couldn't load ${noun.plural}: ${error}`
+      ? `Could not load ${noun.plural}: ${error}`
       : totalCount === 0
         ? emptyLabel
         : q

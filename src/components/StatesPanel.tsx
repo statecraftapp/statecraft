@@ -48,7 +48,7 @@ const SortableStateItem: React.FC<SortableStateItemProps> = ({
   const errorTooltip = parseError
     ? `Syntax error${parseError.line ? ` on line ${parseError.line}` : ''}: ${parseError.message}`
     : runtimeError
-      ? `Won't render: ${runtimeError.message}`
+      ? `Will not render: ${runtimeError.message}`
       : null;
 
   const [editing, setEditing] = useState(false);

@@ -15,9 +15,9 @@ import {
 } from '../lib/server.mjs';
 
 test('resolveServerUrls derives two origins from STATECRAFT_DOMAIN or explicit URLs', () => {
-  assert.deepEqual(resolveServerUrls({ STATECRAFT_DOMAIN: 'statecraft.example.com' }), {
-    editor: 'https://editor.statecraft.example.com',
-    canvas: 'https://canvas.statecraft.example.com',
+  assert.deepEqual(resolveServerUrls({ STATECRAFT_DOMAIN: 'statecraft.acme.com' }), {
+    editor: 'https://editor.statecraft.acme.com',
+    canvas: 'https://canvas.statecraft.acme.com',
   });
 
   assert.deepEqual(
@@ -80,6 +80,8 @@ test('resolveServerUrls derives two origins from STATECRAFT_DOMAIN or explicit U
   );
 
   assert.throws(() => resolveServerUrls({}), /Set STATECRAFT_DOMAIN/);
+  // The value in .env.example's comments, left unchanged.
+  assert.throws(() => resolveServerUrls({ STATECRAFT_DOMAIN: 'statecraft.example.com' }), /the example value/);
   assert.throws(
     () =>
       resolveServerUrls({
@@ -468,4 +470,46 @@ test('startRouter routes Fly.io port 443 and 8443 via Host or Fly-Forwarded-Port
     path: '/',
   });
   assert.equal(unmappedPort.status, 421);
+});
+
+test('startRouter names the expected addresses when a request uses another host', async (t) => {
+  const router = await startRouter({
+    port: 0,
+    address: '127.0.0.1',
+    routes: { 'editor.acme.com': (_req, res) => res.writeHead(200).end('editor') },
+    expectedOrigins: ['https://editor.acme.com', 'https://canvas.acme.com'],
+  });
+  t.after(() => router.close());
+
+  const wrong = await requestHttp(router.port, { host: '<b>203.0.113.9</b>', path: '/' });
+  assert.equal(wrong.status, 421);
+  assert.match(wrong.text, /Wrong address for this server/);
+  assert.match(wrong.text, /https:\/\/editor\.acme\.com/);
+  assert.match(wrong.text, /https:\/\/canvas\.acme\.com/);
+  assert.match(wrong.text, /&lt;b&gt;203\.0\.113\.9/);
+  assert.doesNotMatch(wrong.text, /<b>203/);
+});
+
+test('startRouter reports each part on /healthz?deep=1', async (t) => {
+  let workerUp = true;
+  const router = await startRouter({
+    port: 0,
+    address: '127.0.0.1',
+    routes: {},
+    deepHealth: async () => ({ backend: true, worker: workerUp }),
+  });
+  t.after(() => router.close());
+
+  const shallow = await requestHttp(router.port, { host: 'any', path: '/healthz' });
+  assert.equal(shallow.status, 200);
+  assert.equal(shallow.text, 'ok');
+
+  const healthy = await requestHttp(router.port, { host: 'any', path: '/healthz?deep=1' });
+  assert.equal(healthy.status, 200);
+  assert.deepEqual(JSON.parse(healthy.text), { ok: true, backend: true, worker: true });
+
+  workerUp = false;
+  const sick = await requestHttp(router.port, { host: 'any', path: '/healthz?deep=1' });
+  assert.equal(sick.status, 503);
+  assert.deepEqual(JSON.parse(sick.text), { ok: false, backend: true, worker: false });
 });

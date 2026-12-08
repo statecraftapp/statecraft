@@ -3,7 +3,9 @@ import { Authenticated, Unauthenticated, AuthLoading } from 'convex/react'
 import { useAuthActions } from '@convex-dev/auth/react'
 import { SignInScreen } from './SignInScreen'
 import { JoinSignIn } from './JoinSignIn'
-import { joinTokenFromPath } from '../lib/inviteLinks'
+import { InviteSignIn } from './InviteSignIn'
+import { ResetPasswordLink } from './ResetPasswordLink'
+import { inviteTokenFromPath, joinTokenFromPath, resetTokenFromPath } from '../lib/inviteLinks'
 import { CanvasLoadingOverlay } from './CanvasLoadingOverlay'
 import { DesktopDaemonSync } from './DesktopDaemonSync'
 import { SyncFolderFirstRun } from './desktop/SyncFolderFirstRun'
@@ -16,6 +18,13 @@ export function AuthGate({ children }: { children: ReactNode }) {
   // below this gate and so isn't available to a signed-out visitor.
   const joinToken =
     typeof window === 'undefined' ? null : joinTokenFromPath(window.location.pathname)
+  const inviteToken =
+    typeof window === 'undefined' ? null : inviteTokenFromPath(window.location.pathname)
+  const resetToken =
+    typeof window === 'undefined' ? null : resetTokenFromPath(window.location.pathname)
+
+  // A reset link works the same signed in or out.
+  if (resetToken && !runtimeConfig().localMode) return <ResetPasswordLink token={resetToken} />
 
   return (
     <>
@@ -27,6 +36,8 @@ export function AuthGate({ children }: { children: ReactNode }) {
           <LocalAutoSignIn />
         ) : joinToken ? (
           <JoinSignIn token={joinToken} />
+        ) : inviteToken ? (
+          <InviteSignIn token={inviteToken} />
         ) : (
           <SignInScreen />
         )}

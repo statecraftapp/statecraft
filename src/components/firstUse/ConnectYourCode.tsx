@@ -103,7 +103,7 @@ export function ConnectYourCode({
       const { runId } = await create({ workspaceId, repoSource });
       onStarted(runId);
     } catch (err) {
-      handleError(err, "Couldn't start the import");
+      handleError(err, "Could not start the import");
       setSubmitting(false);
     }
   };

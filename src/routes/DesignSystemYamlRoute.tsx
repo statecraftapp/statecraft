@@ -75,7 +75,7 @@ export function DesignSystemYamlRoute() {
         <Page>
           <Stack paddingY={6}>
             <Text as="p" size="sm" tone="secondary">
-              This design system doesn't exist in this workspace.
+              This design system does not exist in this workspace.
             </Text>
           </Stack>
         </Page>

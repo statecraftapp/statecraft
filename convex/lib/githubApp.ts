@@ -117,6 +117,8 @@ function pemToPkcs8Der(pem: string): ArrayBuffer {
     });
   }
   const body = pem
+    // A key pasted into a one-line setting often has literal "\n" sequences.
+    .replace(/\\n/g, '\n')
     .replace(/-----BEGIN [^-]+-----/g, '')
     .replace(/-----END [^-]+-----/g, '')
     .replace(/\s+/g, '');

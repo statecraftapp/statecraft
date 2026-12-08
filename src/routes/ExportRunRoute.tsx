@@ -164,7 +164,7 @@ function NotFound({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
   return (
     <div>
       <Text as="h1" size="2xl" weight="semibold">Run not found</Text>
-      <Text as="p" tone="secondary">This export run doesn't exist or you don't have access.</Text>
+      <Text as="p" tone="secondary">This export run does not exist or you do not have access.</Text>
       <TextLink asChild>
         <Link to="/w/$workspaceId/activity" params={{ workspaceId }}>
           ← Back to activity

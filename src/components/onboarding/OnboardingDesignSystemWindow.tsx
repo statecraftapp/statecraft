@@ -30,7 +30,9 @@ export const OnboardingDesignSystemWindow: React.FC<Props> = ({
   const [busy, setBusy] = useState(false);
   // Selected dropdown value: "adapter:<id>" for a workspace DS, "builtin:<key>"
   // for a gallery template, or "" for the placeholder.
-  const [selected, setSelected] = useState("");
+  // null until the person picks something. Until then the dropdown shows the
+  // design system imported most recently, so most new projects need one click.
+  const [picked, setSelected] = useState<string | null>(null);
   const err = useErrorState();
 
   // "Your design systems" — only what the user actually created/imported.
@@ -56,6 +58,8 @@ export const OnboardingDesignSystemWindow: React.FC<Props> = ({
         .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)),
     [adapters, activeAdapter.id],
   );
+  const newest = yourDs[yourDs.length - 1];
+  const selected = picked ?? (newest ? `adapter:${newest.id}` : "");
 
   // Gallery templates grouped by section, minus Plain HTML (that's the
   // "Start from scratch" path).
@@ -78,7 +82,7 @@ export const OnboardingDesignSystemWindow: React.FC<Props> = ({
       await onSelect(choice);
       // On success the window is dismissed (or the page reloads) by the caller.
     } catch (e) {
-      err.handleError(e, "Couldn't apply that design system");
+      err.handleError(e, "Could not apply that design system");
       setBusy(false);
     }
   };

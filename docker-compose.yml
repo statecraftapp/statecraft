@@ -3,14 +3,15 @@
 #   1. Point two DNS names at the server: editor.<domain> and canvas.<domain>.
 #   2. cp .env.example .env, then set STATECRAFT_DOMAIN.
 #   3. docker compose up -d
+#   4. docker compose logs statecraft, and fix any "Setup check:" lines.
 #
-# Caddy gets the HTTPS certificates. If something else already terminates TLS
-# in front of this server, drop the caddy service and send both names (or set
-# STATECRAFT_EDITOR_URL and STATECRAFT_CANVAS_URL) to the statecraft container's
-# port 8080.
+# Caddy gets the HTTPS certificates. If something else already handles HTTPS
+# in front of this server, remove the caddy service and send both names to the
+# statecraft container's port 8080. The container must still be able to open
+# its own editor address, because sign-in depends on it.
 services:
   statecraft:
-    image: ghcr.io/statecraftapp/statecraft:latest
+    image: ghcr.io/statecraftapp/statecraft:1
     build: .
     restart: unless-stopped
     env_file: .env

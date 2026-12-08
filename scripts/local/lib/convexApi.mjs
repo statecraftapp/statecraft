@@ -79,3 +79,9 @@ export async function runMutation(url, adminKey, path, args) {
   return res.value;
 }
 
+
+export async function runQuery(url, adminKey, path, args) {
+  const res = await post(url, adminKey, '/api/query', { path, args, format: 'json' });
+  if (res?.status !== 'success') throw new Error(`${path}: ${res?.errorMessage ?? JSON.stringify(res)}`);
+  return res.value;
+}

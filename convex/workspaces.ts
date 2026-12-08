@@ -139,11 +139,11 @@ export const ensurePersonal = mutation({
     const requested = name?.trim();
     const user = await ctx.db.get(userId);
     const userName = user?.name?.trim();
-    // The local single user is called "You", and "You's Project" reads badly.
+    // The local single user is called "You", and "You's space" reads badly.
     const baseName =
       requested ||
       (localSingleUserEnabled() ? 'My workspace' : null) ||
-      (userName ? `${userName}'s Project` : user?.email) ||
+      (userName ? `${userName}'s space` : null) ||
       'My workspace';
     const slug = await findAvailableWorkspaceSlug(ctx, slugify(baseName) || 'workspace');
     const workspaceId = await ctx.db.insert('workspaces', {
@@ -288,6 +288,10 @@ export const invitesForMe = query({
     if (!userId) return [];
     const user = await ctx.db.get(userId);
     if (!user?.email) return [];
+    // Only someone who has proved the address sees what was sent to it. On a
+    // server without email, anyone can make a password account for any
+    // address, so an unproved one must use the invite link itself.
+    if (user.emailVerificationTime === undefined) return [];
     const invites = await ctx.db
       .query('workspaceInvites')
       .withIndex('by_email', (q) => q.eq('email', user.email as string))
@@ -506,9 +510,6 @@ export const redeemJoinLink = mutation({
       role: link.role,
       invitedBy: link.createdBy,
     });
-    // No `assertWorkspaceWritable` here, matching `acceptInvite`: joining a
-    // read-only workspace should put you in it and show the upgrade banner,
-    // not throw.
     return link.workspaceId;
   },
 });

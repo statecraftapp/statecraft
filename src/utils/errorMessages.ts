@@ -68,7 +68,7 @@ function fromAppErrorData(data: AppErrorData, raw?: unknown): TranslatedError {
       return {
         code,
         title: 'No access',
-        message: `You're not a member of this ${resource ?? 'workspace'}.`,
+        message: `You are not a member of this ${resource ?? 'workspace'}.`,
         raw,
       };
     case 'FORBIDDEN_ROLE': {
@@ -76,7 +76,7 @@ function fromAppErrorData(data: AppErrorData, raw?: unknown): TranslatedError {
       return {
         code,
         title: 'Higher role required',
-        message: `This action needs the ${role} role. Ask an owner to upgrade your access.`,
+        message: `You need the ${role} role to do this. Ask a workspace owner to change your role.`,
         raw,
       };
     }
@@ -105,16 +105,24 @@ function fromAppErrorData(data: AppErrorData, raw?: unknown): TranslatedError {
           message: 'Ask the workspace owner to send a new one.',
         },
         'self-remove': {
-          title: "Can't remove yourself",
+          title: "Cannot remove yourself",
           message: 'Use "Leave workspace" to remove yourself instead.',
         },
         'only-owner': {
-          title: "Can't remove the only owner",
+          title: "Cannot remove the only owner",
           message: 'Promote another member to owner first.',
         },
         'only-owner-demote': {
-          title: "Can't demote the only owner",
+          title: "Cannot demote the only owner",
           message: 'Promote another member to owner first.',
+        },
+        'only-owner-shared': {
+          title: 'Make someone else an owner first',
+          message: data.message ?? 'You are the only owner of a workspace other people use.',
+        },
+        'server-owner': {
+          title: 'You are the server owner',
+          message: 'Hand over ownership to someone else on the Server setup page before you delete your account.',
         },
         'only-owner-leave': {
           title: "You're the only owner",
@@ -123,7 +131,7 @@ function fromAppErrorData(data: AppErrorData, raw?: unknown): TranslatedError {
       };
       const entry = (hint && map[hint]) || {
         title: 'Conflict',
-        message: data.message ?? "That action can't be completed in the current state.",
+        message: data.message ?? "That action cannot be completed in the current state.",
       };
       return { code, ...entry, raw };
     }

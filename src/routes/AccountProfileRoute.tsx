@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { runtimeConfig } from '../lib/runtimeConfig';
-import { useMutation, useQuery } from 'convex/react';
+import { useAction, useMutation, useQuery } from 'convex/react';
 import { useUnifiedSignOut } from '../lib/useUnifiedSignOut';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
@@ -20,6 +20,11 @@ export function AccountProfileRoute() {
   const me = useQuery(api.users.me);
   const connectedAccounts = useQuery(api.users.myConnectedAccounts);
   const serverOptions = useQuery(api.signInOptions.get, {});
+  const serverViewer = useQuery(api.serverSetup.viewer, runtimeConfig().localMode ? 'skip' : {});
+  const ownedAloneShared = useQuery(
+    api.users.mySharedWorkspacesOwnedAlone,
+    runtimeConfig().localMode ? 'skip' : {},
+  );
   const updateProfile = useMutation(api.users.updateProfile);
   const generateUploadUrl = useMutation(api.users.generateAvatarUploadUrl);
   const setAvatar = useMutation(api.users.setAvatar);
@@ -227,18 +232,50 @@ export function AccountProfileRoute() {
             />
           )}
 
+          {connectedAccounts?.some((a) => a.provider === 'password') && <ChangePasswordSection />}
+
           {/* Email settings only mean something where the server sends email. */}
           {serverOptions?.email === true && <NotificationSettingsSection />}
 
           {/* A local install has one user; deleting it would delete everything. */}
           {!runtimeConfig().localMode && (
-          <SettingsSection danger title="Delete account" help="This can't be undone.">
+          <SettingsSection danger title="Delete account" help="This cannot be undone.">
+            {serverViewer?.mustHandOver ? (
+              <Stack gap={4} align="start">
+                <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={460}>
+                  You are the server owner, so you cannot delete your account while other people
+                  use this server. Make someone else the server owner first.
+                </Text>
+                <Button onClick={() => navigate({ to: '/server' })}>Go to Server setup</Button>
+              </Stack>
+            ) : ownedAloneShared && ownedAloneShared.length > 0 ? (
+              <Stack gap={4} align="start">
+                <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={460}>
+                  You are the only owner of{' '}
+                  {ownedAloneShared.length === 1 ? 'a workspace' : 'workspaces'} other people use.
+                  Deleting your account would delete{' '}
+                  {ownedAloneShared.length === 1 ? 'it' : 'them'} and their work. Make someone else an
+                  owner first.
+                </Text>
+                <Stack gap={2} align="start">
+                  {ownedAloneShared.map((w) => (
+                    <Button
+                      key={w._id}
+                      onClick={() =>
+                        navigate({ to: '/w/$workspaceId/members', params: { workspaceId: w._id } })
+                      }
+                    >
+                      {`Go to ${w.name} members`}
+                    </Button>
+                  ))}
+                </Stack>
+              </Stack>
+            ) : (
             <Stack gap={4}>
               <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={460}>
-                Permanently removes your account, any workspaces you solely own
-                (and all projects, snapshots, and design systems inside them),
-                and your sign-in credentials. Workspaces with other owners stay
-                intact — you'll just be removed from them. This cannot be undone.
+                Deletes your account and your sign-in details. Workspaces only you
+                are in are deleted, with all their projects and design systems. You
+                are removed from every other workspace.
               </Text>
               <Field
                 labelStyle="sentence"
@@ -277,6 +314,7 @@ export function AccountProfileRoute() {
                 </Button>
               </Row>
             </Stack>
+            )}
           </SettingsSection>
           )}
         </Stack>
@@ -386,6 +424,53 @@ function ConnectedAccountsSection({
           ))}
         </Table>
       )}
+    </SettingsSection>
+  );
+}
+
+function ChangePasswordSection() {
+  const change = useAction(api.passwordAccounts.changePassword);
+  const [current, setCurrent] = useState('');
+  const [next, setNext] = useState('');
+  const [working, setWorking] = useState(false);
+  const [done, setDone] = useState(false);
+  const { error, handleError, clearError } = useErrorState();
+  return (
+    <SettingsSection title="Password">
+      <Stack
+        as="form"
+        gap={4}
+        onSubmit={async (e) => {
+          e.preventDefault();
+          setWorking(true);
+          setDone(false);
+          clearError();
+          try {
+            await change({ currentPassword: current, newPassword: next });
+            setCurrent('');
+            setNext('');
+            setDone(true);
+          } catch (err) {
+            handleError(err, 'Could not change your password');
+          } finally {
+            setWorking(false);
+          }
+        }}
+      >
+        <Field label="Current password">
+          <Input type="password" required value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" />
+        </Field>
+        <Field label="New password" hint="At least 8 characters.">
+          <Input type="password" required minLength={8} value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" />
+        </Field>
+        {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
+        {done ? <Text as="p" size="sm" tone="success">Your password has been changed.</Text> : null}
+        <Row>
+          <Button type="submit" disabled={working}>
+            {working ? 'Changing…' : 'Change password'}
+          </Button>
+        </Row>
+      </Stack>
     </SettingsSection>
   );
 }

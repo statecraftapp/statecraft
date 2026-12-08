@@ -105,10 +105,15 @@ They can join a team server or publish a design system from CI.
 ### Team server
 
 Run a shared server on **Railway**, **Fly.io**, **Render**, or any Linux host
-with **Docker Compose**. Optionally set `SIGN_UP_EMAILS` (for example
-`@example.com`) before sharing the address; without it, anyone who can reach
-the server can sign up. To connect the command line, run
+with **Docker Compose**. The first person to sign up becomes the server admin.
+After that, people need an email invite or a join link to create an account.
+To let your whole company sign up without one, set `SIGN_UP_EMAILS` (for
+example `@yourcompany.com`). To connect the command line, run
 `statecraft login --server <editor URL>`.
+
+[`.env.example`](https://github.com/statecraftapp/statecraft/blob/main/.env.example)
+lists every setting, including email, sign-in with GitHub or Google, and the
+GitHub App.
 
 #### Railway (one click, no custom domain)
 
@@ -133,26 +138,74 @@ provisions the prebuilt container and a persistent `/data` disk; enter
 [`fly.toml`](https://github.com/statecraftapp/statecraft/blob/main/fly.toml)
 runs one Machine with a persistent `/data` volume and exposes the editor on
 `https://<app>.fly.dev` and the sandboxed canvas on
-`https://<app>.fly.dev:8443` (port `8443` requires a dedicated IPv4 on Fly):
+`https://<app>.fly.dev:8443`. Port `8443` needs a dedicated IPv4 address on
+Fly. Some company networks block port `8443`, so people on them cannot see the
+canvas. Add a custom domain if that happens.
 
 ```sh
 fly launch --from https://github.com/statecraftapp/statecraft --ha=false
 fly ips allocate-v4 --yes
-# Optional: restrict sign-ups to specific emails or @domains
-fly secrets set SIGN_UP_EMAILS=@example.com
+# Optional: let anyone at your company sign up without an invite
+fly secrets set SIGN_UP_EMAILS=@yourcompany.com
 ```
 
 #### Docker Compose (your own server and domain)
 
 1. Point 2 DNS names at the server: `editor` and `canvas` (for example
-   `editor.statecraft.example.com` and `canvas.statecraft.example.com`). No
-   wildcard DNS record is needed.
-2. Copy the settings file with `cp .env.example .env`.
-3. Set `STATECRAFT_DOMAIN` and `SIGN_UP_EMAILS` in `.env` (or set
-   `STATECRAFT_EDITOR_URL` and `STATECRAFT_CANVAS_URL` if your host assigns its
-   own URLs).
-4. Run `docker compose up -d`.
-5. Open `https://editor.<your domain>` and create an account.
+   `editor.statecraft.yourcompany.com` and `canvas.statecraft.yourcompany.com`).
+   No wildcard DNS record is needed.
+2. Download the repository with
+   `git clone https://github.com/statecraftapp/statecraft && cd statecraft`.
+3. Copy the settings file with `cp .env.example .env`.
+4. Set `STATECRAFT_DOMAIN` in `.env`.
+5. Run `docker compose up -d`.
+6. Run `docker compose logs statecraft` and look for lines that start with
+   `Setup check:`. Each one names a setting to fix.
+7. Open `https://editor.<your domain>` and create an account. The first
+   account is the server admin.
+
+If something else already handles HTTPS on your server, remove the `caddy`
+service from `docker-compose.yml`. Then send both names to port `8080` of the
+`statecraft` container. The container must be able to open its own editor
+address, because sign-in depends on it.
+
+#### Check a running server
+
+- The first account on the server opens **Server setup** (`/server`) after it
+  signs in. Server admins also find it in the workspace menu. It shows which settings are set up, with the
+  URLs to paste into GitHub, Google, GitLab and Figma. Add more admins with
+  `ADMIN_EMAILS`.
+- The server logs a `Setup check:` line for each problem it finds when it
+  starts. Examples are a missing setting, an email server it cannot reach, or
+  an address that does not point at it.
+- `/healthz` answers `ok` while the server accepts requests. Platforms use it
+  to restart a stuck server.
+- `/healthz?deep=1` also checks the database, the worker that runs imports, and
+  the folder relay. It answers `503` and names the part that is down.
+
+#### Back up and upgrade
+
+Everything is in the `/data` volume: the database, uploaded files and
+`secrets.json`. Back them up together. Without `secrets.json`, the server
+cannot read the tokens it has stored.
+
+To back up with Docker Compose:
+
+```sh
+docker compose stop statecraft
+docker compose cp statecraft:/data ./statecraft-backup-$(date +%F)
+docker compose start statecraft
+```
+
+On Railway, Render and Fly, use the platform's volume snapshots.
+
+The deploy files use the `ghcr.io/statecraftapp/statecraft:1` image, which
+moves to each 1.x release. To upgrade, back up, then pull the new image and
+restart (`docker compose pull && docker compose up -d`). The server updates
+its database on start. Read the
+[release notes](https://github.com/statecraftapp/statecraft/releases) before
+you move to a new major version. To stay on one release, use its full tag, such
+as `ghcr.io/statecraftapp/statecraft:1.0.3`.
 
 ## Connect your coding agent
 

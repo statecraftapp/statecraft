@@ -62,7 +62,7 @@ const RUNTIME_HINTS: Array<{
                 ? ` Available components include: ${sample.join(', ')}${sample.length >= 6 ? ', …' : ''}.`
                 : '';
             return {
-                title: `\`${name}\` isn't available in this design system.`,
+                title: `\`${name}\` is not available in this design system.`,
                 suggestion: `Check the spelling, or pick a different component.${didYouMean}${available}`,
             };
         },
@@ -108,7 +108,7 @@ const RUNTIME_HINTS: Array<{
         build: (m) => ({
             title: `A required value is missing — \`.${m[1]}\` was read on \`undefined\`.`,
             suggestion:
-                `Probably a missing prop or an array item that wasn't provided. Check the component where \`${m[1]}\` is used and make sure the parent passes it in.`,
+                `Probably a missing prop or an array item that was not provided. Check the component where \`${m[1]}\` is used and make sure the parent passes it in.`,
         }),
     },
     {

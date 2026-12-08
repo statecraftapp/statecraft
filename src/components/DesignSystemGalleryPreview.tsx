@@ -131,7 +131,7 @@ export function DesignSystemGalleryPreview({
     return (
       <Stack as="p" paddingY={6}>
         <Text size="sm" tone="secondary">
-          This gallery template doesn't exist.
+          This gallery template does not exist.
         </Text>
       </Stack>
     );

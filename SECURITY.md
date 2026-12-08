@@ -70,8 +70,10 @@ as you can read them.
   (Play, the component palette and the design-system viewer/gallery) and public
   `/p/...` share links all run on `canvas.<domain>`, which holds no Convex auth
   session.
-- `SIGN_UP_EMAILS` limits who can create an account. Without it, anyone who
-  can reach the server can sign up and start agent runs.
+- Sign-up is invite-only. After the first account, a new account needs an
+  email invite, a join link, or an address that matches `SIGN_UP_EMAILS`.
+  Setting `SIGN_UP_EMAILS=*` lets anyone who can reach the server sign up and
+  start agent runs.
 
 ### Known limitations
 

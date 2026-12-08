@@ -337,7 +337,7 @@ function PreviewSection({
 
   let body: React.ReactNode;
   if (resolveError) {
-    body = <PreviewNote>Couldn't load this design system — fix the YAML to preview it.</PreviewNote>;
+    body = <PreviewNote>Could not load this design system — fix the YAML to preview it.</PreviewNote>;
   } else if (!adapter || resolvePending) {
     body = <PreviewNote>Resolving the design system…</PreviewNote>;
   } else if (components.length === 0 || !selected) {

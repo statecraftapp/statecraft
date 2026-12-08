@@ -40,7 +40,7 @@ const RESOLVE_ERROR_HINTS: Array<{
     // doesn't provide an export named: 'FastColor'"
     pattern: /doesn't provide an export named:\s*['"]?([\w$]+)['"]?/,
     build: (m) => ({
-      title: `esm.sh can't see a named export for \`${m[1]}\` on one of your transitive dependencies.`,
+      title: `esm.sh cannot see a named export for \`${m[1]}\` on one of your transitive dependencies.`,
       suggestion:
         `This is the CJS→ESM conversion gap where dynamic re-exports are invisible to static analysis. ` +
         `Add the owning package to \`source.external\` in your YAML, then register an importmap entry for it ` +
@@ -54,7 +54,7 @@ const RESOLVE_ERROR_HINTS: Array<{
     // scope-miss message and emits a misleading 404 hint.
     pattern: /Named exports? not found in[^:]+:\s*(.+)$/,
     build: (m) => ({
-      title: `The package you loaded doesn't export \`${m[1].trim()}\`.`,
+      title: `The package you loaded does not export \`${m[1].trim()}\`.`,
       suggestion:
         "Check the name against the package's public API. If the name only exists on the default " +
         'export, try `scope: ["default as <Name>"]` to alias the default.',

@@ -1,6 +1,6 @@
 import { v } from 'convex/values';
 import { internal } from './_generated/api';
-import { internalAction, internalQuery } from './_generated/server';
+import { internalAction, internalQuery, type ActionCtx } from './_generated/server';
 import { inviteTemplate, commentTemplate, runFinishedTemplate } from './emailTemplates';
 import { throwAppError } from './lib/appErrors';
 import { getRunOfKind } from './lib/runs';
@@ -30,19 +30,28 @@ function parseFromAddress(raw: string): Sender {
   return { email: raw.trim() };
 }
 
-export async function sendMail(params: {
-  to: string;
-  subject: string;
-  html: string;
-  text: string;
-}): Promise<void> {
+// The sending address: EMAIL_FROM, or MAILERSEND_FROM from older setups.
+function fromAddress(): string | undefined {
+  return process.env.EMAIL_FROM?.trim() || process.env.MAILERSEND_FROM?.trim() || undefined;
+}
+
+type MailParams = { to: string; subject: string; html: string; text: string };
+
+// Sends through SMTP when SMTP_URL is set, otherwise through MailerSend.
+// `emailConfigured()` in lib/signInConfig.ts decides whether email is on.
+export async function sendMail(ctx: Pick<ActionCtx, 'runAction'>, params: MailParams): Promise<void> {
+  const fromRaw = fromAddress();
+  const smtpUrl = process.env.SMTP_URL?.trim();
   const apiKey = process.env.MAILERSEND_API_KEY;
-  const fromRaw = process.env.MAILERSEND_FROM;
-  if (!apiKey || !fromRaw) {
-    // Explicit no-op in unconfigured environments (e.g. first-run dev before
-    // `npx convex env set` is called). We log once per send so the missing
-    // config is visible without blocking invite / comment flows.
-    console.warn('[email] MAILERSEND_API_KEY or MAILERSEND_FROM not set — skipping send');
+  if (!fromRaw || (!smtpUrl && !apiKey)) {
+    console.warn('[email] Email is not set up (EMAIL_FROM and SMTP_URL or MAILERSEND_API_KEY). Skipping send.');
+    return;
+  }
+  if (smtpUrl) {
+    const result = await ctx.runAction(internal.smtp.send, { from: fromRaw, ...params });
+    if (!result.ok) {
+      throwAppError('EXTERNAL_SERVICE', { hint: 'email', message: 'SMTP send failed. The server log has the reason.' });
+    }
     return;
   }
   const from = parseFromAddress(fromRaw);
@@ -63,8 +72,9 @@ export async function sendMail(params: {
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
+    console.error(`[email] MailerSend send failed: ${res.status} ${res.statusText} ${body}`);
     throwAppError('EXTERNAL_SERVICE', {
-      hint: 'mailersend',
+      hint: 'email',
       message: `MailerSend send failed: ${res.status} ${res.statusText} ${body}`,
     });
   }
@@ -99,7 +109,7 @@ export const sendInviteEmail = internalAction({
       role: payload.role,
       acceptUrl,
     });
-    await sendMail({ to: payload.email, subject, html, text });
+    await sendMail(ctx, { to: payload.email, subject, html, text });
   },
 });
 
@@ -175,7 +185,7 @@ export const sendCommentEmail = internalAction({
       unsubscribeUrl: unsubscribeUrl(token, 'comments'),
     });
 
-    await sendMail({ to: payload.recipientEmail, subject, html, text });
+    await sendMail(ctx, { to: payload.recipientEmail, subject, html, text });
   },
 });
 
@@ -249,6 +259,6 @@ export const sendRunFinishedEmail = internalAction({
       unsubscribeUrl: unsubscribeUrl(token, 'runs'),
     });
 
-    await sendMail({ to: payload.recipientEmail, subject, html, text });
+    await sendMail(ctx, { to: payload.recipientEmail, subject, html, text });
   },
 });

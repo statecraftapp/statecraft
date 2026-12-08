@@ -103,7 +103,7 @@ export function phasesForDsRun(run: Run): {
       // review phase failed so the stepper doesn't read as "ready to publish".
       currentKey = 'review';
       failedKey = 'review';
-      description = "This design system doesn't render — refine to retry";
+      description = "This design system does not render — refine to retry";
       descriptionTone = 'error';
     } else if (canPublishDsImportRun(run)) {
       currentKey = 'publish';

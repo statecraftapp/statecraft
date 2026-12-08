@@ -4,6 +4,22 @@ import { authTables } from '@convex-dev/auth/server';
 import { gitRepoSourceFields } from './repoSourceFields';
 import { runsTableValidator, runTurnFields } from './runFields';
 
+const reachCheck = v.object({ ok: v.boolean(), detail: v.optional(v.string()) });
+
+// What the launcher found when it last checked the server. See serverSetup.ts.
+export const serverSetupReport = v.object({
+  checkedAt: v.number(),
+  version: v.string(),
+  // Plain sentences, the same as the "Setup check:" lines in the server log.
+  problems: v.array(v.string()),
+  editor: reachCheck,
+  canvas: reachCheck,
+  smtp: v.optional(reachCheck),
+  worker: v.boolean(),
+  relay: v.boolean(),
+  parallelRuns: v.number(),
+});
+
 export default defineSchema({
   ...authTables,
 
@@ -1231,6 +1247,32 @@ export default defineSchema({
     .index('by_user', ['userId'])
     .index('by_user_host', ['userId', 'host'])
     .index('by_user_host_repo', ['userId', 'host', 'repoPath']),
+
+  // One row: the team server's latest setup check, written by the launcher
+  // (scripts/local/lib/selfCheck.mjs) and shown on the Server setup page.
+  serverSetup: defineTable({
+    report: v.optional(serverSetupReport),
+    // Set by "Check again". The launcher polls for it and checks again.
+    recheckRequestedAt: v.optional(v.number()),
+    // When a server admin first opened the setup page. Until then, the first
+    // admin is sent there after signing in.
+    setupVisitedAt: v.optional(v.number()),
+    // Set when the server owner hands ownership to someone else. Until then
+    // the owner is the first account. See convex/lib/serverAdmin.ts.
+    ownerId: v.optional(v.id('users')),
+  }),
+
+  // One-time links a server admin makes so someone can choose a new password
+  // on a server that cannot send reset emails. Only the hash of the token is
+  // stored. See convex/passwordResetLinks.ts.
+  passwordResetLinks: defineTable({
+    userId: v.id('users'),
+    tokenHash: v.string(),
+    expiresAt: v.number(),
+    createdBy: v.id('users'),
+  })
+    .index('by_token_hash', ['tokenHash'])
+    .index('by_user', ['userId']),
 
   // Single-row watermark for `convex/storageSweep.ts`, so each `_storage` blob
   // is checked once once it passes the grace window rather than re-scanning all

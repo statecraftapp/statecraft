@@ -51,9 +51,9 @@ export function describePreviewFailure(phase: string | null | undefined): Previe
   switch (phase) {
     case 'verify_failed':
       return {
-        headline: "The change didn't pass your repo's checks",
+        headline: "The change did not pass your repo's checks",
         detail:
-          "Your edits couldn't be expressed in a way that passes the repository's own typecheck and lint.",
+          "Your edits could not be expressed in a way that passes the repository's own typecheck and lint.",
       };
     case 'preview_build_failed':
     case 'preview_build_timeout':
@@ -66,13 +66,13 @@ export function describePreviewFailure(phase: string | null | undefined): Previe
       };
     case 'connecting_folder':
       return {
-        headline: "Couldn't reach the folder on your computer",
+        headline: "Could not reach the folder on your computer",
         detail:
           'Statecraft was not running on the computer that has the repository while the build was waiting for it.',
       };
     default:
       return {
-        headline: "The build didn't finish",
+        headline: "The build did not finish",
         detail: 'It stopped before it produced anything.',
       };
   }
@@ -159,7 +159,7 @@ export function describePreviewState(input: {
       meta: builtAgo ? `built ${builtAgo}` : null,
       body: somethingWaiting
         ? `Covers ${formatList(covered)}. ${formatList(waiting)} ${
-            waiting.length === 1 ? "isn't" : "aren't"
+            waiting.length === 1 ? "is not" : "are not"
           } in it yet — rebuild to include ${waiting.length === 1 ? 'it' : 'them'}.`
         : `Covers all ${totalEdits} pending edit${totalEdits === 1 ? '' : 's'}.`,
       quietNote: somethingWaiting
@@ -196,7 +196,7 @@ export function describePreviewState(input: {
     meta: `${totalEdits} component${totalEdits === 1 ? '' : 's'} waiting`,
     body: 'See these changes in every project that uses this design system, rather than one component at a time.',
     quietNote:
-      "It applies your edits to a real copy of the repo and runs the repo's own typecheck and lint — so it costs an agent run, and it doesn't rebuild on its own.",
+      "It applies your edits to a real copy of the repo and runs the repo's own typecheck and lint — so it costs an agent run, and it does not rebuild on its own.",
     link: null,
     primary: { label: 'Build preview', action: 'build', emphasis: 'primary' },
     showDiscard: false,

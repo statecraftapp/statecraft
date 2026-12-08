@@ -22,6 +22,7 @@ import { SettingsRoute } from './routes/SettingsRoute';
 import { AccountProfileRoute } from './routes/AccountProfileRoute';
 import { AccountIntegrationsRoute } from './routes/AccountIntegrationsRoute';
 import { AccountDesktopRoute } from './routes/AccountDesktopRoute';
+import { ServerSetupRoute } from './routes/ServerSetupRoute';
 import { GithubInstalledRoute } from './routes/GithubInstalledRoute';
 import { DesignSystemsRoute } from './routes/DesignSystemsRoute';
 import { DesignSystemGalleryRoute } from './routes/DesignSystemGalleryRoute';
@@ -355,6 +356,16 @@ const accountDesktopRoute = createRoute({
   component: AccountDesktopRoute,
 });
 
+const serverSetupRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'server',
+  // Local mode has no server to run.
+  beforeLoad: () => {
+    if (runtimeConfig().localMode) throw redirect({ to: '/account/profile' });
+  },
+  component: ServerSetupRoute,
+});
+
 const routeTree = rootRoute.addChildren([
   indexRoute,
   workspaceRoute.addChildren([
@@ -386,6 +397,7 @@ const routeTree = rootRoute.addChildren([
   accountProfileRoute,
   accountIntegrationsRoute,
   accountDesktopRoute,
+  serverSetupRoute,
   githubInstalledRoute,
 ]);
 

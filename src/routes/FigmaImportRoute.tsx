@@ -123,7 +123,7 @@ function NotFound({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
       <Stack gap={2} paddingBottom={4}>
         <Text as="h1" size="2xl" weight="semibold">Run not found</Text>
         <Text as="p" tone="secondary">
-          This Figma-import run doesn't exist or you don't have access to it.
+          This Figma-import run does not exist or you do not have access to it.
         </Text>
       </Stack>
       <TextLink asChild>

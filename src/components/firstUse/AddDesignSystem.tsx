@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
 import { useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
@@ -9,6 +9,7 @@ import { desktopImportComponentsLink } from '../../lib/desktop';
 import {
   buildMcpImportOneLiner,
   canManageLocalMachine,
+  getLocalAgentImport,
   pickImportFolder,
   startLocalAgentImport,
   type LocalAgentRunSnapshot,
@@ -51,7 +52,15 @@ import { ChoiceRow } from '../../ui/FirstUse/FirstUse';
  * user's installed coding agent (`Claude Code` or `Codex`) directly in-app
  * with a live Chalk `RunCard` + `ActivityLog`, reusing existing `node_modules`
  * and existing CLI credentials (zero `ANTHROPIC_API_KEY` and zero copy/paste).
+ *
+ * The run lives in the desktop app or launcher, not in Convex, so its ID is
+ * kept in localStorage. After a reload this screen finds the run again rather
+ * than offering to start a second import.
  */
+function localRunKey(workspaceId: string): string {
+  return `statecraft:firstUseLocalRun:${workspaceId}`;
+}
+
 export function AddDesignSystem({
   workspaceId,
   onPickSource,
@@ -67,8 +76,42 @@ export function AddDesignSystem({
   const workspaces = useQuery(api.workspaces.list);
 
   const [busyClientId, setBusyClientId] = useState<string | null>(null);
-  const [activeRun, setActiveRun] = useState<LocalAgentRunSnapshot | null>(null);
+  const [activeRun, setActiveRunState] = useState<LocalAgentRunSnapshot | null>(null);
+  const [restoring, setRestoring] = useState(
+    () => localMachine && localStorage.getItem(localRunKey(workspaceId)) !== null,
+  );
   const { error, handleError, clearError } = useErrorState();
+
+  const setActiveRun = (snap: LocalAgentRunSnapshot | null) => {
+    if (snap) localStorage.setItem(localRunKey(workspaceId), snap.runId);
+    else localStorage.removeItem(localRunKey(workspaceId));
+    setActiveRunState(snap);
+  };
+
+  useEffect(() => {
+    const runId = localMachine ? localStorage.getItem(localRunKey(workspaceId)) : null;
+    if (!runId) return;
+    let cancelled = false;
+    getLocalAgentImport(runId)
+      .then((snap) => {
+        if (cancelled) return;
+        // Gone (the app restarted), cancelled or finished: start again from
+        // this screen. A finished import has published, so StartRoute will
+        // already have moved on if its design system still exists.
+        if (snap && (snap.state === 'running' || snap.state === 'failed' || snap.state === 'launched_external')) {
+          setActiveRunState(snap);
+        } else {
+          localStorage.removeItem(localRunKey(workspaceId));
+        }
+      })
+      .catch(() => localStorage.removeItem(localRunKey(workspaceId)))
+      .finally(() => {
+        if (!cancelled) setRestoring(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [localMachine, workspaceId]);
 
   const workspaceRef =
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
@@ -116,6 +159,9 @@ export function AddDesignSystem({
     }
   };
 
+  // A beat of blank while looking for a run started before a reload.
+  if (restoring) return null;
+
   if (activeRun) {
     return (
       <LocalAgentImportRun
@@ -136,12 +182,12 @@ export function AddDesignSystem({
   const terminalSteps = (
     <Stack gap={2.5} paddingTop={onMac ? 2 : 0}>
       <Text size="xs" tone="secondary">
-        Run once on your development machine to sign in and register{' '}
-        <code>statecraft mcp</code>:
+        On the computer that has your repository, run this once. It signs in and
+        connects your coding agent to Statecraft:
       </Text>
       <CopyField size="sm" label="MCP install command" value={serverSetupCmd} />
       <Text size="xs" tone="secondary">
-        Then open your component repository in Claude Code, Codex, or Cursor and ask:
+        Then open the repository in Claude Code, Codex or Cursor and ask:
       </Text>
       <CopyField size="sm" label="Ask your coding agent" value={oneLiner} />
     </Stack>
@@ -150,11 +196,15 @@ export function AddDesignSystem({
   return (
     <FirstUseShell
       heading="Import your components"
-      lede="Choose a React or Vue repository and let your coding agent bundle its real components locally — reusing existing dependencies with no extra API key."
+      lede="Statecraft uses a coding agent on your computer to read a React or Vue repository and bring in its real components."
     >
       <Stack gap={7}>
         <Stack gap={3}>
           <Eyebrow>Import with a coding agent</Eyebrow>
+          <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+            You need Claude Code, Codex or Cursor installed on the computer that has your
+            repository. The import uses that agent and its sign-in. It takes about 10 minutes.
+          </Text>
 
           {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
 
@@ -167,8 +217,8 @@ export function AddDesignSystem({
               <Disclosure summary="Already working in an open terminal or another MCP client?">
                 <Stack gap={2} paddingTop={2}>
                   <Text size="xs" tone="secondary">
-                    Run <code>statecraft mcp install</code> once if needed, then
-                    ask inside your repository:
+                    Run <code>statecraft mcp install</code> once. Then ask your
+                    agent, inside your repository:
                   </Text>
                   <CopyField
                     size="sm"
@@ -230,10 +280,9 @@ export function AddDesignSystem({
                       Import a local repository with Statecraft Desktop
                     </Text>
                     <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-                      Pick a repository folder on your Mac and run Claude Code,
-                      Codex, Cursor, or Claude Desktop — reusing existing local
-                      dependencies with no extra API key. This page advances to
-                      Projects automatically as soon as publish completes.
+                      Choose a repository folder on your Mac. Statecraft Desktop runs
+                      your coding agent on it. This page moves on to Projects when
+                      the import finishes.
                     </Text>
                   </Stack>
                 </Stack>
@@ -249,7 +298,7 @@ export function AddDesignSystem({
         {!isLocalFirstUse ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Background worker"
+            meta="Runs on the server"
           >
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>

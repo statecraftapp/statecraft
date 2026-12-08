@@ -99,11 +99,11 @@ export function RefField({
           // typeable, and an empty branch means "the default branch" anyway.
           setError(
             res.error === 'unauthorized'
-              ? "this credential can't read that repo"
+              ? "this credential cannot read that repo"
               : res.error === 'not_found'
                 ? 'no repo at that path'
                 : res.error
-                  ? "couldn't reach the host"
+                  ? "could not reach the host"
                   : null,
           );
         })
@@ -144,7 +144,7 @@ export function RefField({
         // NOT "this repo has no branches" — every repo with a commit has one.
         // Landing here means we couldn't read them, and saying so keeps the
         // empty field from looking like a broken picker.
-        emptyLabel="Couldn't list branches — type any branch, tag or SHA"
+        emptyLabel="Could not list branches — type any branch, tag or SHA"
         // Filtering happens client-side, so a ref cut by the cap can't be
         // reached by typing more of its name. Saying the list is partial is the
         // difference between "type it in full" and "that branch doesn't exist".

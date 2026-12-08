@@ -579,7 +579,7 @@ export async function resolveCustomAdapter(
   if (isLocalSource) {
     if (!fetchBundleUrls) {
       throw new ResolveError(
-        `Design system "${displayName}" is kind: live but the host app didn't provide a bundle URL resolver.`,
+        `Design system "${displayName}" is kind: live but the host app did not provide a bundle URL resolver.`,
       );
     }
     const fetched = await fetchBundleUrls(convexId);

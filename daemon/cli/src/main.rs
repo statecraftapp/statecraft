@@ -10213,7 +10213,12 @@ async fn cmd_local_stack_start(bundle: Option<PathBuf>, no_open: bool, port: Opt
     local_stack::adopt(&ready).await?;
     let editor = ready.editor_url.clone().unwrap_or_default();
     // The launcher has already printed the address on stderr.
-    println!("Signed in. This machine now uses the local deployment.");
+    println!("Statecraft is running at {editor}. The statecraft command now uses it.");
+    println!();
+    println!("Next, import your components:");
+    println!("  1. Run `statecraft mcp install` to connect Claude Code, Codex or Cursor.");
+    println!("  2. Open your component repository in that agent.");
+    println!("  3. Ask it: \"Import this repo's components into Statecraft\"");
     if !no_open {
         let _ = std::process::Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" })
             .arg(&editor)

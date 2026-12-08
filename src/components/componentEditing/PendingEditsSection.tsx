@@ -371,9 +371,8 @@ export function PendingEditsSection({
                     Apply &amp; publish locally
                   </Text>
                   <Text as="p" size="sm" tone="secondary">
-                    Port all {editRows.length} component edit{editRows.length === 1 ? '' : 's'} into
-                    the local repository with a coding agent, verify the bundle, and republish Live
-                    with no extra API key.
+                    Your coding agent copies {editRows.length === 1 ? 'this component edit' : `all ${editRows.length} component edits`}{' '}
+                    into the repository on this computer, checks the build and publishes it again.
                   </Text>
                 </Stack>
                 <Stack noShrink>

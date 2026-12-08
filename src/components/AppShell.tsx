@@ -173,6 +173,9 @@ function MobileNavMenu({
 
 function WorkspaceSwitcher({ currentId }: { currentId: string | undefined }) {
   const workspaces = useQuery(api.workspaces.list);
+  // Server admins reach the server's settings from here, the menu that already
+  // spans every workspace on the server.
+  const serverAdmin = useQuery(api.serverSetup.viewer, runtimeConfig().localMode ? 'skip' : {});
   const createWorkspace = useMutation(api.workspaces.create);
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
@@ -321,6 +324,21 @@ function WorkspaceSwitcher({ currentId }: { currentId: string | undefined }) {
           >
             New workspace
           </MenuItem>
+        )}
+        {serverAdmin?.isAdmin && (
+          <>
+            <MenuSeparator />
+            <MenuItem
+              tone="muted"
+              onClick={() => {
+                setOpen(false);
+                navigate({ to: '/server' });
+              }}
+              icon={<Stack as="span" width={24} aria-hidden />}
+            >
+              Server setup
+            </MenuItem>
+          </>
         )}
       </Popover>
     </Row>

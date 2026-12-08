@@ -15,8 +15,8 @@ interface RuntimeErrorCardProps {
 // in the admin design system. Sits centred in the space the state would fill.
 export const RuntimeErrorCard: React.FC<RuntimeErrorCardProps> = ({ message, hint, offendingComponent }) => {
     const title = offendingComponent
-        ? `\`<${offendingComponent}>\` can't render`
-        : "This state can't render";
+        ? `\`<${offendingComponent}>\` cannot render`
+        : "This state cannot render";
 
     return (
         <Stack minHeight="100%" justify="center">

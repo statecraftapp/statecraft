@@ -5,12 +5,13 @@ import { ConvexCredentials } from '@convex-dev/auth/providers/ConvexCredentials'
 import GitHub from '@auth/core/providers/github';
 import Google from '@auth/core/providers/google';
 import type { GenericMutationCtx } from 'convex/server';
-import type { DataModel } from './_generated/dataModel';
+import type { DataModel, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { sendMail } from './email';
+import type { ActionCtx } from './_generated/server';
 import { localSignInSecretMatches, localSingleUserEnabled } from './localUser';
 import { throwAppError } from './lib/appErrors';
-import { emailConfigured, signUpAllowed } from './lib/signInConfig';
+import { emailConfigured, signUpListMatches } from './lib/signInConfig';
 import {
   emailVerificationTemplate,
   passwordResetTemplate,
@@ -34,16 +35,25 @@ async function generateNumericCode(): Promise<string> {
   return Array.from(bytes, (b) => (b % 10).toString()).join('');
 }
 
+// @convex-dev/auth passes the action context as a second argument that its
+// own types leave out.
+function authActionCtx(ctx: unknown): Pick<ActionCtx, 'runAction'> {
+  if (!ctx || typeof (ctx as ActionCtx).runAction !== 'function') {
+    throwAppError('INTERNAL', { message: 'Sign-in email sent without an action context.' });
+  }
+  return ctx as ActionCtx;
+}
+
 const PasswordResetEmail = Email({
   id: 'password-reset',
   maxAge: RESET_CODE_TTL_SECONDS,
   generateVerificationToken: generateNumericCode,
-  async sendVerificationRequest({ identifier: email, token }) {
+  async sendVerificationRequest({ identifier: email, token }, ctx?: unknown) {
     const { subject, html, text } = passwordResetTemplate({
       code: token,
       expiresInMinutes: Math.round(RESET_CODE_TTL_SECONDS / 60),
     });
-    await sendMail({ to: email, subject, html, text });
+    await sendMail(authActionCtx(ctx), { to: email, subject, html, text });
   },
 });
 
@@ -51,12 +61,12 @@ const EmailVerification = Email({
   id: 'email-verification',
   maxAge: VERIFY_CODE_TTL_SECONDS,
   generateVerificationToken: generateNumericCode,
-  async sendVerificationRequest({ identifier: email, token }) {
+  async sendVerificationRequest({ identifier: email, token }, ctx?: unknown) {
     const { subject, html, text } = emailVerificationTemplate({
       code: token,
       expiresInMinutes: Math.round(VERIFY_CODE_TTL_SECONDS / 60),
     });
-    await sendMail({ to: email, subject, html, text });
+    await sendMail(authActionCtx(ctx), { to: email, subject, html, text });
   },
 });
 
@@ -109,14 +119,88 @@ const GitHubSignIn = GitHub({
   },
 });
 
+/**
+ * Who may create an account on a team server:
+ *
+ * - the first person, who becomes its admin
+ * - an address that matches SIGN_UP_EMAILS (`*` matches anyone)
+ * - an address with a pending email invite, if the sign-up proves the
+ *   address (GitHub, Google, or a password on a server that sends codes)
+ * - anyone signing up with a password from a valid invite or join link
+ *
+ * A join link cannot reach this check through GitHub or Google, because the
+ * OAuth flow does not carry it, so those sign-ups need one of the others.
+ */
+async function signUpPermitted(
+  ctx: GenericMutationCtx<DataModel>,
+  email: string | undefined,
+  signUpToken: string | undefined,
+  addressProved: boolean,
+): Promise<boolean> {
+  if ((await ctx.db.query('users').first()) === null) return true;
+  if (signUpListMatches(email)) return true;
+  if (email && addressProved) {
+    for (const address of new Set([email, email.trim().toLowerCase()])) {
+      const invites = await ctx.db
+        .query('workspaceInvites')
+        .withIndex('by_email', (q) => q.eq('email', address))
+        .collect();
+      if (invites.some((i) => !i.acceptedAt)) return true;
+    }
+  }
+  if (signUpToken) {
+    const link = await ctx.db
+      .query('workspaceJoinLinks')
+      .withIndex('by_token', (q) => q.eq('token', signUpToken))
+      .unique();
+    if (link) return true;
+    const invite = await ctx.db
+      .query('workspaceInvites')
+      .withIndex('by_token', (q) => q.eq('token', signUpToken))
+      .unique();
+    if (invite && !invite.acceptedAt) return true;
+  }
+  return false;
+}
+
+/**
+ * True when an unproved account has no way in that skips proving the
+ * address: email is configured and none of its password accounts is marked
+ * as not needing a code.
+ */
+async function unusableUntilProved(ctx: GenericMutationCtx<DataModel>, userId: Id<'users'>): Promise<boolean> {
+  if (!emailConfigured()) return false;
+  const accounts = await ctx.db
+    .query('authAccounts')
+    .withIndex('userIdAndProvider', (q) => q.eq('userId', userId).eq('provider', 'password'))
+    .collect();
+  return accounts.every((a) => !a.emailVerified);
+}
+
 export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth({
   providers: [
     GitHubSignIn,
     Google,
     // Without an email service there is no way to deliver a code, so a
-    // password account is usable straight away and cannot be reset (an owner
-    // can remove it and the person signs up again).
-    Password(emailConfigured() ? { reset: PasswordResetEmail, verify: EmailVerification } : {}),
+    // password account is usable straight away and cannot be reset. Such an
+    // account is also marked so that setting up email later does not ask it
+    // for a code (convex/passwordAccounts.ts).
+    Password({
+      // The default keeps only the email address. Keep the name from the
+      // sign-up form too.
+      // `signUpToken` is the invite or join link the person signed up from.
+      // `signUpPermitted` reads it and it is never stored.
+      profile: (params) => {
+        const name = typeof params.name === 'string' ? params.name.trim() : '';
+        const token = typeof params.signUpToken === 'string' ? params.signUpToken.trim() : '';
+        return {
+          email: params.email as string,
+          ...(name ? { name } : {}),
+          ...(token ? { signUpToken: token } : {}),
+        };
+      },
+      ...(emailConfigured() ? { reset: PasswordResetEmail, verify: EmailVerification } : {}),
+    }),
     DesktopTicket,
     LocalUser,
   ],
@@ -159,14 +243,14 @@ export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth({
           .query('users')
           .withIndex('email', (q) => q.eq('email', email))
           .take(2);
-        // With email configured, an unverified password account cannot be
-        // signed into until its code is entered, so handing it to whoever
-        // proves the address is safe. Without email, anyone can create a
-        // usable password account for any address, so linking an OAuth
-        // sign-in to it would give the person who typed that password the
-        // OAuth user's account. Only verified rows link there.
+        // Link only to an account nobody else can be using. A proved address
+        // is safe. So is an unproved one that cannot be signed into: with
+        // email configured, a password account needs its code first. But a
+        // password account made while email was off is exempt from the code
+        // (convex/passwordAccounts.ts), so whoever typed that password can
+        // still sign in. Linking would give them this person's account.
         const match = matches.length === 1 ? matches[0] : null;
-        if (match && (emailConfigured() || match.emailVerificationTime !== undefined)) {
+        if (match && (match.emailVerificationTime !== undefined || (await unusableUntilProved(ctx, match._id)))) {
           userId = match._id;
         }
       }
@@ -184,11 +268,11 @@ export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth({
         return userId;
       }
 
-      if (provider.id !== 'local-user' && !signUpAllowed(email)) {
+      const signUpToken = typeof profile.signUpToken === 'string' ? profile.signUpToken : undefined;
+      if (provider.id !== 'local-user' && !(await signUpPermitted(ctx, email, signUpToken, isEmailVerified || emailConfigured()))) {
         throwAppError('PRECONDITION', {
           hint: 'sign-up-not-allowed',
-          message:
-            'This server does not accept new accounts for that email address. Ask whoever runs it to add you.',
+          message: 'This server only accepts people who have been invited. Ask your team for an invite link.',
         });
       }
       const insertData: Record<string, unknown> = {};
@@ -197,6 +281,11 @@ export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth({
       if (profileImage) insertData.image = profileImage;
       if (isEmailVerified) insertData.emailVerificationTime = Date.now();
       const newUserId = await ctx.db.insert('users', insertData);
+      // The account row is written after this callback returns, so mark it
+      // once this transaction has committed.
+      if (provider.id === 'password' && email && !emailConfigured()) {
+        await ctx.scheduler.runAfter(0, internal.passwordAccounts.exemptNewAccount, { email });
+      }
       return newUserId;
     },
   },

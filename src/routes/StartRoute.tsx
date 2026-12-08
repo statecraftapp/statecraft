@@ -14,6 +14,8 @@ import { ConnectAFolder } from '../components/firstUse/ConnectAFolder';
 import { ConnectYourCode } from '../components/firstUse/ConnectYourCode';
 import { NeedsApproval } from '../components/firstUse/NeedsApproval';
 import { FolderFromTheTerminal } from '../components/firstUse/FolderFromTheTerminal';
+import { runtimeConfig } from '../lib/runtimeConfig';
+import { PendingInvitesBanner } from './HomeRoute';
 
 /**
  * First use — a full-screen flow that lives outside the app IA.
@@ -187,11 +189,16 @@ export function StartRoute() {
     );
   }
 
+  // Someone invited to a team after they signed up may land here in their
+  // own empty workspace. Show the invite before asking them to import.
   return (
-    <AddDesignSystem
-      workspaceId={wsId}
-      onPickSource={(source) => go({ source })}
-      onPickLibrary={() => go({ view: 'library' })}
-    />
+    <>
+      {!runtimeConfig().localMode && <PendingInvitesBanner />}
+      <AddDesignSystem
+        workspaceId={wsId}
+        onPickSource={(source) => go({ source })}
+        onPickLibrary={() => go({ view: 'library' })}
+      />
+    </>
   );
 }

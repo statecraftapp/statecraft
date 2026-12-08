@@ -8,8 +8,9 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { Home } from '../components/Home';
 import { isSelectableDesignSystem } from '../adapters/designSystemVisibility';
 import { useErrorState } from '../hooks/useErrorState';
+import { useWorkspaceRole } from '../hooks/useWorkspaceRole';
 import { runtimeConfig } from '../lib/runtimeConfig';
-import { Band, Button, Card, Eyebrow, Row, Stack, Text } from '../ui';
+import { Band, Button, Card, Eyebrow, Heading, Row, Stack, Text } from '../ui';
 
 export function HomeRoute() {
   const firstUse = useFirstUseGate();
@@ -17,7 +18,26 @@ export function HomeRoute() {
   // Render nothing while the answer is unknown. A short blank avoids flashing
   // Projects and then redirecting, and avoids flashing first use at an
   // existing user.
-  if (firstUse !== false) return null;
+  if (firstUse === undefined || firstUse === true) return null;
+
+  // A viewer cannot add a design system, so first use has nothing for them.
+  if (firstUse === 'viewer') {
+    return (
+      <AppShell>
+        <Stack grow align="center" justify="center" padding={8}>
+          <Stack gap={2} align="center" maxWidth="28rem">
+            <Heading level={2} as="h1">
+              No design system yet
+            </Heading>
+            <Text as="p" tone="secondary" align="center">
+              An editor needs to add a design system to this workspace first. You can view
+              projects once they have.
+            </Text>
+          </Stack>
+        </Stack>
+      </AppShell>
+    );
+  }
 
   return (
     <AppShell>
@@ -34,7 +54,8 @@ export function HomeRoute() {
  * Sends a workspace with no design system to first use.
  *
  * Returns `undefined` while undecided, `true` once redirecting, `false` when
- * Projects should render.
+ * Projects should render, and `'viewer'` when there is no design system but
+ * the person cannot add one.
  *
  * Three things this deliberately does not do:
  *
@@ -53,16 +74,21 @@ export function HomeRoute() {
  * No dismissal flag: the gate is stateless, so it stops firing the moment a
  * design system exists and cannot get stuck on either side.
  */
-function useFirstUseGate(): boolean | undefined {
+function useFirstUseGate(): boolean | 'viewer' | undefined {
   const { workspaceId } = useParams({ from: '/w/$workspaceId' });
   const navigate = useNavigate();
   const rows = useQuery(api.designSystems.listSlimForWorkspace, {
     workspaceId: workspaceId as Id<'workspaces'>,
   });
+  const role = useWorkspaceRole(workspaceId as Id<'workspaces'>);
 
   // PR-review ephemerals and component-edit previews are real rows the user
   // never chose; counting them would read as "has a design system".
-  const needsFirstUse = rows === undefined ? undefined : !rows.some(isSelectableDesignSystem);
+  const noDesignSystem = rows === undefined ? undefined : !rows.some(isSelectableDesignSystem);
+  const needsFirstUse =
+    noDesignSystem === undefined || (noDesignSystem && role === undefined)
+      ? undefined
+      : noDesignSystem && role !== 'viewer';
 
   useEffect(() => {
     if (!needsFirstUse) return;
@@ -73,10 +99,11 @@ function useFirstUseGate(): boolean | undefined {
     });
   }, [needsFirstUse, navigate, workspaceId]);
 
+  if (noDesignSystem && role === 'viewer') return 'viewer';
   return needsFirstUse;
 }
 
-function PendingInvitesBanner() {
+export function PendingInvitesBanner() {
   const invites = useQuery(api.workspaces.invitesForMe);
   const accept = useMutation(api.workspaces.acceptInvite);
   const navigate = useNavigate();

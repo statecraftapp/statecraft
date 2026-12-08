@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
+import { takeAutoAccept } from '../lib/inviteLinks';
 import { Button, Callout, Card, Heading, Row, Stack, Text } from '../ui';
 
 export function InviteRoute() {
@@ -14,6 +15,20 @@ export function InviteRoute() {
   const accept = useMutation(api.workspaces.acceptInvite);
   const [submitting, setSubmitting] = useState(false);
   const { error, handleError, clearError } = useErrorState();
+
+  // Someone who opened this invite signed out has just signed in or signed up
+  // for it. Accept for them, unless they used a different address, which the
+  // page below points out.
+  const autoTried = useRef(false);
+  useEffect(() => {
+    if (!invite || !me || autoTried.current) return;
+    autoTried.current = true;
+    if (!takeAutoAccept(token)) return;
+    const sameAddress = me.email?.trim().toLowerCase() === invite.email.trim().toLowerCase();
+    if (!invite.acceptedAt && invite.workspace && sameAddress) void handleAccept();
+    // handleAccept is recreated each render; the ref makes this run once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [invite, me, token]);
 
   const handleAccept = async () => {
     setSubmitting(true);
@@ -86,8 +101,8 @@ export function InviteRoute() {
                   size="sm"
                   title={
                     <>
-                      You're signed in as {me.email}, but this invite was for {invite.email}.
-                      Accepting will still add your current account.
+                      You are signed in as {me.email}, but this invite was for {invite.email}.
+                      Accepting adds the account you are signed in with.
                     </>
                   }
                 />

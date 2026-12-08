@@ -297,7 +297,7 @@ function DownloadYamlItem({
           ? "Loading…"
           : yaml
             ? undefined
-            : "This design system has no statecraft.yaml — it wasn't imported from a repo."
+            : "This design system has no statecraft.yaml — it was not imported from a repo."
       }
       onClick={() => {
         close();
