@@ -1,10 +1,14 @@
 # Deploy Statecraft on Railway
 
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)
+
 Statecraft needs two distinct browser origins: one for the **editor** (which
 also serves the Convex API, HTTP actions and `/relay` WebSocket) and one for
 the sandboxed **canvas** (which also serves public `/p/...` share links).
 
-Railway supports two ways to provide those two origins:
+Click **Deploy on Railway** above to provision both origins and a persistent
+`/data` volume in one click with no custom domain required, or configure a
+project manually below.
 
 ## Option A: Zero custom domain (`*.up.railway.app`)
 

@@ -123,12 +123,13 @@ fly ips allocate-v4 --yes
 fly secrets set SIGN_UP_EMAILS=@example.com
 ```
 
-#### Railway
+#### Railway (one click, no custom domain)
 
-[`railway.json`](https://github.com/statecraftapp/statecraft/blob/main/railway.json)
-and [`deploy/canvas-proxy`](https://github.com/statecraftapp/statecraft/tree/main/deploy/canvas-proxy)
-let you run Statecraft on two Railway-generated `*.up.railway.app` URLs with no
-custom domain, or on a single service with two custom domains. See
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)
+
+Provisions the `statecraft` server (with a persistent `/data` volume) and the
+isolated `canvas` origin on two `*.up.railway.app` HTTPS domains. For manual or
+custom-domain setups, see
 [`deploy/railway/README.md`](https://github.com/statecraftapp/statecraft/blob/main/deploy/railway/README.md).
 
 #### Docker Compose (your own server and domain)
