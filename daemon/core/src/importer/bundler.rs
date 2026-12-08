@@ -1393,6 +1393,86 @@ where
 }
 
 
+/// The repo's own PostCSS config file, when it has one at the repo root in a
+/// form Node can import without a TypeScript loader.
+///
+/// Vite and Next.js read this file differently. Next.js accepts a plugins
+/// array of package names (`plugins: ["@tailwindcss/postcss"]`, the shape
+/// `create-next-app` writes) and `[name, options]` pairs. Vite reads it with
+/// postcss-load-config, which accepts only an object keyed by package name
+/// or an array of plugin functions, and fails the whole build on a string
+/// with "Invalid PostCSS Plugin found at: plugins[0]".
+fn find_repo_postcss_config(repo_root: &Path) -> Option<PathBuf> {
+    ["postcss.config.mjs", "postcss.config.js", "postcss.config.cjs"]
+        .iter()
+        .map(|name| repo_root.join(name))
+        .find(|p| p.is_file())
+}
+
+/// A scratch `postcss.config.js` that loads the repo's own PostCSS config and
+/// hands Vite a plugins array it accepts.
+///
+/// Every plugin is resolved from the repo config's own directory, so a
+/// scratch outside the repo's `node_modules` tree still finds it. Package
+/// names, `[name, options]` pairs and the object form all become plugin
+/// instances. An option of `false` disables a plugin, as it does in both
+/// Next.js and postcss-load-config. A config that exports a function is
+/// passed through unchanged, because only the repo knows what it returns.
+///
+/// In Tailwind v4 mode the scratch build already runs `@tailwindcss/vite`,
+/// so the repo's own Tailwind PostCSS plugin is left out. Running both would
+/// compile Tailwind twice, and only the Vite plugin's run carries the
+/// utility safelist.
+fn synthesise_repo_postcss_wrapper(repo_config: &Path, tailwind_mode: TailwindMode) -> String {
+    let path = repo_config.to_string_lossy().replace('\\', "/");
+    let skipped: &[&str] = if matches!(tailwind_mode, TailwindMode::V4) {
+        &["@tailwindcss/postcss", "tailwindcss"]
+    } else {
+        &[]
+    };
+    let skipped = format!("{skipped:?}");
+    format!(
+        r#"import {{ createRequire }} from 'node:module';
+import {{ pathToFileURL }} from 'node:url';
+
+const repoConfig = {path:?};
+const require = createRequire(repoConfig);
+const mod = await import(pathToFileURL(repoConfig).href);
+const config = mod.default ?? mod;
+const skipped = new Set({skipped});
+
+async function load(name, options) {{
+  const m = await import(pathToFileURL(require.resolve(name)).href);
+  const plugin = m.default ?? m;
+  if (typeof plugin === 'function' && plugin.postcss === true) {{
+    return options === undefined || options === true ? plugin() : plugin(options);
+  }}
+  return plugin;
+}}
+
+async function normalise(plugins) {{
+  const entries = Array.isArray(plugins)
+    ? plugins.map((p) => (typeof p === 'string' ? [p, undefined] : p))
+    : Object.entries(plugins ?? {{}});
+  const out = [];
+  for (const entry of entries) {{
+    if (Array.isArray(entry) && typeof entry[0] === 'string') {{
+      if (entry[1] === false || skipped.has(entry[0])) continue;
+      out.push(await load(entry[0], entry[1]));
+    }} else if (entry) {{
+      out.push(entry);
+    }}
+  }}
+  return out;
+}}
+
+export default typeof config === 'function'
+  ? config
+  : {{ ...config, plugins: await normalise(config.plugins) }};
+"#
+    )
+}
+
 /// Derive a safe JS identifier from an npm package name.
 ///
 /// `@pandacss/postcss` → `pandacss_postcss`, `tailwindcss` → `tailwindcss`,
@@ -9190,6 +9270,15 @@ fn write_local_scratch_files(
         fs::write(scratch.join("postcss.config.js"), body).map_err(|e| {
             ImportError::plain("Couldn't write postcss.config.js", e.to_string())
         })?;
+    } else if let Some(repo_config) = find_repo_postcss_config(repo_root) {
+        // Neither Tailwind v3 nor a CSS engine owns PostCSS, so the repo's own
+        // config applies. Vite would otherwise load it directly and reject the
+        // Next.js plugin shapes, so load it through a wrapper that converts them.
+        fs::write(
+            scratch.join("postcss.config.js"),
+            synthesise_repo_postcss_wrapper(&repo_config, tailwind_mode),
+        )
+        .map_err(|e| ImportError::plain("Couldn't write postcss.config.js", e.to_string()))?;
     }
 
     // For local builds we don't have an importer-detected components_dirs
@@ -10394,8 +10483,11 @@ fn synthesise_vite_config_with_peers(
     // scratch dir, so the upward search finds the config on its own.
     let engine_postcss_plugins: &[&str] =
         css_engine.map(|e| e.postcss_plugins).unwrap_or(&[]);
-    let needs_scratch_postcss =
-        matches!(tailwind_mode, TailwindMode::V3) || !engine_postcss_plugins.is_empty();
+    // A repo PostCSS config is loaded through the scratch wrapper too
+    // (`synthesise_repo_postcss_wrapper`).
+    let needs_scratch_postcss = matches!(tailwind_mode, TailwindMode::V3)
+        || !engine_postcss_plugins.is_empty()
+        || find_repo_postcss_config(repo_root).is_some();
     let postcss_inner = if needs_scratch_postcss {
         "\x20   postcss: __dirname,\n".to_string()
     } else {

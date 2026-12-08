@@ -734,6 +734,34 @@ pub fn classify(
         return Some(unresolved_import_error(spec, importer, workspace, extra_packages));
     }
 
+    // The repo's own PostCSS config failed to load. The bundler loads a
+    // root `postcss.config.{mjs,js,cjs}` through a wrapper that accepts the
+    // Next.js plugin shapes, so this is a config it could not convert: a
+    // `.ts` config, one in a parent folder, one that exports a function, or
+    // a plugin that throws while loading.
+    if let Some(at) = log.find("Failed to load PostCSS config") {
+        let config = extract_between(&log[at..], "(@", ")")
+            .map(|p| format!("`{p}`"))
+            .unwrap_or_else(|| "the repo's PostCSS config".to_string());
+        // Vite's own reason: `… config (searchPath: /repo): [TypeError] Invalid …`.
+        let reason = log[at..]
+            .lines()
+            .next()
+            .and_then(|line| line.split_once("): "))
+            .map(|(_, r)| format!(" Vite said: {}.", r.trim().trim_end_matches('.')))
+            .unwrap_or_default();
+        return Some(ImportError {
+            title: "The repo's PostCSS config could not be loaded".to_string(),
+            detail: format!(
+                "Vite found {config} and failed to load it.{reason} Statecraft converts the plugin formats Next.js accepts in a root `postcss.config.mjs`, `.js` or `.cjs`. It cannot convert a `.ts` config, a config in a parent folder, a config that exports a function, or a plugin package that is not installed."
+            ),
+            suggestion: Some(
+                "If the config only runs Tailwind and the manifest sets `tailwind.build.mode`, Statecraft already runs Tailwind itself. Tell Vite to skip the repo's config by adding this under `build:` in statecraft.yaml:\n\n  pluginsSource: |\n    export default [{\n      name: 'ignore-repo-postcss',\n      config: () => ({ css: { postcss: { plugins: [] } } }),\n    }];\n\nIf the config runs other plugins the components need, list them in that `plugins: []` array as imported plugin functions instead.".to_string(),
+            ),
+            log_path: None,
+        });
+    }
+
     // Tailwind/PostCSS parse error.
     if log.contains("postcss") && log.contains("CssSyntaxError") {
         return Some(ImportError {
@@ -1218,6 +1246,25 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_postcss_config_vite_rejects_names_the_file_and_the_bypass() {
+        // The Vite message from a Next.js `postcss.config.mjs` whose plugins
+        // are plain package names. It previously fell through to the generic
+        // "Vite build failed" advice, which named none of this.
+        let log = "error during build:\n[vite:css] Failed to load PostCSS config (searchPath: /repo): [TypeError] Invalid PostCSS Plugin found at: plugins[0]\n\n(@/repo/postcss.config.mjs)\nTypeError: Invalid PostCSS Plugin found at: plugins[0]\n";
+        let err = classify(log, None, &BTreeSet::new()).expect("should classify");
+        assert!(err.title.contains("PostCSS config"), "got {}", err.title);
+        assert!(err.detail.contains("`/repo/postcss.config.mjs`"), "got {}", err.detail);
+        assert!(
+            err.detail.contains("Vite said: [TypeError] Invalid PostCSS Plugin found at: plugins[0]."),
+            "got {}",
+            err.detail
+        );
+        let suggestion = err.suggestion.unwrap();
+        assert!(suggestion.contains("pluginsSource"), "{suggestion}");
+        assert!(suggestion.contains("css: { postcss: { plugins: [] } }"), "{suggestion}");
+    }
 
     #[test]
     fn a_dropped_host_pin_says_what_moved() {
