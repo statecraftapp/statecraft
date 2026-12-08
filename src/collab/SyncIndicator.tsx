@@ -2,7 +2,21 @@ import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
-import { CodeBlock, List, ListItem, PopoverSurface, Row, Stack, StatusDot, Tag, Text } from '../ui'
+import { isDesktop } from '../lib/desktop'
+import { runtimeConfig } from '../lib/runtimeConfig'
+import {
+  Button,
+  CodeBlock,
+  Divider,
+  List,
+  ListItem,
+  PopoverSurface,
+  Row,
+  Stack,
+  StatusDot,
+  Tag,
+  Text,
+} from '../ui'
 
 type SyncIndicatorProps =
   | { kind: 'project'; projectId: Id<'projects'> | null }
@@ -11,6 +25,7 @@ type SyncIndicatorProps =
 // Tooltip flips to right-anchored when the left-anchored default would
 // overflow the viewport. Margin keeps it off the very edge.
 const VIEWPORT_EDGE_MARGIN = 16
+const TOOLTIP_ESTIMATED_WIDTH = 336 // 21rem ≈ 336px
 
 // Where a tip hangs from its trigger: below it, flipped to the right edge when
 // the measured left-anchored position would overflow the viewport.
@@ -40,6 +55,20 @@ function useTooltipAlignment(active: boolean, estimatedWidth: number) {
   return { anchorRef, alignRight }
 }
 
+function resolveServerHost(editorOrigin?: string): string | null {
+  if (editorOrigin) {
+    try {
+      return new URL(editorOrigin).host
+    } catch {
+      // Fall back to current location host below.
+    }
+  }
+  if (typeof window !== 'undefined' && window.location.host) {
+    return window.location.host
+  }
+  return null
+}
+
 export function SyncIndicator(props: SyncIndicatorProps) {
   const projectArg =
     props.kind === 'project' && props.projectId ? { projectId: props.projectId } : 'skip'
@@ -50,89 +79,192 @@ export function SyncIndicator(props: SyncIndicatorProps) {
   const workspaceDaemons = useQuery(api.attendance.daemonsForWorkspace, workspaceArg)
   const daemons = props.kind === 'project' ? projectDaemons : workspaceDaemons
 
-  const me = useQuery(api.users.me)
+  const viewer = useQuery(api.users.me)
   const [hover, setHover] = useState(false)
-  const syncedTip = useTooltipAlignment(hover, 224) // 14rem ≈ 224px min width
-  const disabledTip = useTooltipAlignment(hover, 320) // 20rem ≈ 320px fixed width
+  const tip = useTooltipAlignment(hover, TOOLTIP_ESTIMATED_WIDTH)
 
   if (props.kind === 'project' && !props.projectId) return null
-  if (daemons === undefined || me === undefined) return null
-  if (me === null) return null
+  if (!viewer) return null
 
-  const myDaemons = daemons.filter((d) => d.userId === me._id)
-  const mySyncActive = myDaemons.length > 0
-
-  if (mySyncActive) {
-    const count = daemons.length
-    return (
-      <Stack
-        ref={syncedTip.anchorRef}
-        onMouseEnter={() => setHover(true)}
-        onMouseLeave={() => setHover(false)}
-        style={{ position: 'relative' }}
-      >
-        <Tag outline>
-          <StatusDot tone="success">
-            Synced
-            {count > 1 && <Text tone="tertiary">&middot; {count}</Text>}
-          </StatusDot>
-        </Tag>
-        {hover && (
-          <Stack style={tipPosition(syncedTip.alignRight)}>
-            <PopoverSurface width="max-content">
-              <Stack minWidth="14rem" gap={1.5}>
-                <Text as="div" size="xs" tone="secondary">
-                  {count === 1
-                    ? 'Synced to 1 computer'
-                    : `Synced to ${count} computers`}
-                </Text>
-                <List marker="none" gap={0} size="xs">
-                  {daemons.map((d) => (
-                    <ListItem key={d.sessionId}>
-                      <Row gap={2} paddingY={0.5}>
-                        <StatusDot tone="success" />
-                        <Text weight="medium">{d.name}</Text>
-                        {d.email && d.name !== d.email && (
-                          <Text tone="secondary">{d.email}</Text>
-                        )}
-                      </Row>
-                    </ListItem>
-                  ))}
-                </List>
-              </Stack>
-            </PopoverSurface>
-          </Stack>
-        )}
-      </Stack>
-    )
-  }
+  const cfg = runtimeConfig()
+  const localMode = cfg.localMode
+  const desktop = isDesktop()
+  const daemonList = daemons ?? []
+  const viewerSyncActive = daemonList.some((d) => d.userId === viewer._id)
+  const serverHost = localMode ? null : resolveServerHost(cfg.editorOrigin)
 
   return (
     <Stack
-      ref={disabledTip.anchorRef}
+      ref={tip.anchorRef}
+      align="start"
       onMouseEnter={() => setHover(true)}
       onMouseLeave={() => setHover(false)}
       style={{ position: 'relative' }}
     >
       <Tag outline>
-        <StatusDot tone="warning" quiet>Local sync disabled</StatusDot>
+        <StatusDot tone={localMode ? 'neutral' : 'success'}>
+          {localMode ? 'Local mode' : 'Team mode'}
+        </StatusDot>
       </Tag>
       {hover && (
-        <Stack style={tipPosition(disabledTip.alignRight, true)}>
-          <PopoverSurface flush width="20rem">
-            <Stack paddingY={3} paddingX={3.5} gap={2.5} align="start">
-              <Stack gap={1.5}>
-                <Text as="div" size="xs" weight="semibold" lineHeight="normal">
-                  Local sync disabled
-                </Text>
-                <Text as="div" size="xs" tone="secondary" lineHeight="normal">
-                  Your project changes are not being written to your computer.
-                  To write them to a folder, run this in a terminal, or open the
-                  desktop app.
-                </Text>
+        <Stack style={tipPosition(tip.alignRight, true)}>
+          <PopoverSurface flush width="21rem">
+            {localMode ? (
+              <Stack paddingY={3} paddingX={3.5} gap={2.5}>
+                <Stack gap={1}>
+                  <Row justify="between" gap={2}>
+                    <Text as="div" size="xs" weight="semibold" lineHeight="normal">
+                      Local mode
+                    </Text>
+                    <Text as="div" size="2xs" mono tone="tertiary">
+                      This computer
+                    </Text>
+                  </Row>
+                  <Text as="div" size="xs" tone="secondary" lineHeight="normal">
+                    Projects and design systems live only on this machine:
+                  </Text>
+                </Stack>
+
+                <List size="xs" tone="secondary" gap={1.5}>
+                  <ListItem>
+                    <Text weight="medium" tone="strong">
+                      No shareable links:
+                    </Text>{' '}
+                    Play previews and project URLs only open on this computer.
+                  </ListItem>
+                  <ListItem>
+                    <Text weight="medium" tone="strong">
+                      No comments from others:
+                    </Text>{' '}
+                    single-user workspace with no invites or multiplayer presence.
+                  </ListItem>
+                  <ListItem>
+                    <Text weight="medium" tone="strong">
+                      No CI previews:
+                    </Text>{' '}
+                    GitHub Actions cannot publish design systems or pull-request previews here.
+                  </ListItem>
+                </List>
+
+                <Divider />
+
+                <Stack gap={2}>
+                  {daemons !== undefined && (
+                    <StatusDot tone={viewerSyncActive ? 'success' : 'muted'} quiet>
+                      {viewerSyncActive
+                        ? 'Syncing project files to a local folder'
+                        : 'Local folder sync is off'}
+                    </StatusDot>
+                  )}
+                  {desktop ? (
+                    <Row>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setHover(false)
+                          void import('../lib/desktopBridge').then((m) =>
+                            m.showJoinTeamServer(),
+                          )
+                        }}
+                      >
+                        Join a team server…
+                      </Button>
+                    </Row>
+                  ) : (
+                    <Text as="div" size="2xs" tone="tertiary" lineHeight="normal">
+                      Deploy a team server when you need shared links, comments from teammates,
+                      or CI previews.
+                    </Text>
+                  )}
+                </Stack>
               </Stack>
-              <CodeBlock wrap>statecraft sync ~/Statecraft</CodeBlock>
-            </Stack>
+            ) : (
+              <Stack paddingY={3} paddingX={3.5} gap={2.5}>
+                <Stack gap={1}>
+                  <Row justify="between" gap={2}>
+                    <Text as="div" size="xs" weight="semibold" lineHeight="normal">
+                      Team mode
+                    </Text>
+                    {serverHost && (
+                      <Text
+                        as="div"
+                        size="2xs"
+                        mono
+                        tone="tertiary"
+                        truncate
+                        maxWidth="12rem"
+                      >
+                        {serverHost}
+                      </Text>
+                    )}
+                  </Row>
+                  <Text as="div" size="xs" tone="secondary" lineHeight="normal">
+                    Connected to a shared workspace server:
+                  </Text>
+                </Stack>
+
+                <List size="xs" tone="secondary" gap={1.5}>
+                  <ListItem>
+                    <Text weight="medium" tone="strong">
+                      Shareable links:
+                    </Text>{' '}
+                    anyone with a Play link can open interactive prototypes in their browser.
+                  </ListItem>
+                  <ListItem>
+                    <Text weight="medium" tone="strong">
+                      Multiplayer &amp; comments:
+                    </Text>{' '}
+                    invite teammates, see live presence, and leave comments on states.
+                  </ListItem>
+                  <ListItem>
+                    <Text weight="medium" tone="strong">
+                      CI &amp; PR previews:
+                    </Text>{' '}
+                    publish design-system updates and pull-request previews from GitHub Actions.
+                  </ListItem>
+                </List>
+
+                {daemons !== undefined && (
+                  <>
+                    <Divider />
+                    {daemonList.length > 0 ? (
+                      <Stack gap={1.5}>
+                        <Text as="div" size="2xs" tone="tertiary">
+                          {daemonList.length === 1
+                            ? 'Folder sync active on 1 computer'
+                            : `Folder sync active on ${daemonList.length} computers`}
+                        </Text>
+                        <List marker="none" gap={0} size="xs">
+                          {daemonList.map((d) => (
+                            <ListItem key={d.sessionId}>
+                              <Row gap={2} paddingY={0.5}>
+                                <StatusDot tone="success" />
+                                <Text weight="medium" truncate>
+                                  {d.name}
+                                </Text>
+                                {d.email && d.name !== d.email && (
+                                  <Text tone="secondary" truncate>
+                                    {d.email}
+                                  </Text>
+                                )}
+                              </Row>
+                            </ListItem>
+                          ))}
+                        </List>
+                      </Stack>
+                    ) : (
+                      <Stack gap={1.5}>
+                        <Text as="div" size="2xs" tone="tertiary" lineHeight="normal">
+                          Optional: mirror projects to a local folder for coding agents:
+                        </Text>
+                        <CodeBlock wrap>statecraft sync ~/Statecraft</CodeBlock>
+                      </Stack>
+                    )}
+                  </>
+                )}
+              </Stack>
+            )}
           </PopoverSurface>
         </Stack>
       )}

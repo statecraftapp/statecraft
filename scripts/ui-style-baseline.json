@@ -50,7 +50,7 @@
   "src/collab/SyncIndicator.tsx": {
     "cssImports": 0,
     "className": 0,
-    "style": 4,
+    "style": 2,
     "colour": 0
   },
   "src/components/AppShell.tsx": {
