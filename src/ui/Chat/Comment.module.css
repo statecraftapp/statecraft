@@ -1,0 +1,92 @@
+/* A comment in the Comments list: a left-edged card. */
+.card {
+  padding: var(--space-2-5);
+  background: var(--ink-1);
+  border-left: 3px solid var(--accent);
+  border-radius: 0 var(--r-btn) var(--r-btn) 0;
+  transition: background-color 0.15s ease;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+.warning {
+  border-left-color: var(--warning);
+}
+.interactive {
+  cursor: pointer;
+}
+.interactive:hover {
+  background: var(--ink-2);
+}
+
+/* A comment inside a thread. */
+.entry {
+  padding: var(--space-2);
+  background: var(--ink-1);
+  border-radius: var(--r-chip);
+}
+.reply {
+  margin-left: var(--space-4);
+  margin-top: var(--space-1-5);
+  padding: var(--space-1-5) var(--space-2);
+  border-left: 2px solid var(--border-muted);
+}
+.head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: var(--space-1);
+}
+.reply .head {
+  margin-bottom: var(--space-0-5);
+}
+.author {
+  font-weight: var(--fw-semibold);
+  font-size: var(--fs-xs);
+}
+.reply .author {
+  font-size: var(--fs-2xs);
+}
+.time {
+  font-size: var(--fs-3xs);
+  color: var(--text-2);
+}
+.text {
+  font-size: var(--fs-sm);
+  margin: 0;
+  word-break: break-word;
+}
+.withActions .text {
+  margin-bottom: var(--space-1-5);
+}
+.actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+/* The numbered teardrop pinned to a commented element. Amber until opened. */
+.pin {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 50% 50% 50% 0;
+  background-color: var(--accent-secondary, #f59e0b);
+  color: var(--white);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-bold);
+  cursor: pointer;
+  z-index: 50;
+  transform: translate(-4px, -24px) rotate(-45deg);
+  box-shadow: var(--shadow-drop-sm);
+  transition: background-color 0.15s ease;
+  pointer-events: auto;
+}
+.active {
+  background-color: var(--accent);
+}
+.pinNumber {
+  transform: rotate(45deg);
+}

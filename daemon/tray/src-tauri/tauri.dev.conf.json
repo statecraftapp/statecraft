@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Statecraft Dev",
+  "identifier": "app.statecraft.sync.dev",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Statecraft Dev"
+      }
+    ]
+  },
+  "bundle": {
+    "shortDescription": "Local sync daemon for Statecraft (dev build)",
+    "longDescription": "Statecraft tray app, dev variant — points at the development Convex deployment and uses an isolated state directory so it can coexist with the production install.",
+    "macOS": {
+      "exceptionDomain": "localhost"
+    }
+  },
+  "plugins": {
+    "deep-link": {
+      "mobile": [],
+      "desktop": {
+        "schemes": ["statecraft-dev"]
+      }
+    }
+  }
+}

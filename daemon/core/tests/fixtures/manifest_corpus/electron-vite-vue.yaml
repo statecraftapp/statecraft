@@ -1,0 +1,31 @@
+name: electron-vite-vue
+slug: electron-vite-vue
+framework: vue
+
+source:
+  live: true
+
+aliases:
+  - name: "@/"
+    path: src/
+
+# The control case for the Electron axis. The repo's Vite config runs
+# `vite-plugin-electron`, which builds a main and a preload process alongside the
+# renderer; our bundler emits its own config and runs none of that. The question
+# this repo answers is whether the RENDERER half — an ordinary Vue SFC tree — is
+# reachable at all when the repo's build is not a web build. Two components is a
+# thin palette and that is the honest size of this repo, not a shortcut.
+build:
+  framework: vue
+  entrySource: |
+    import '@/style.css';
+    export { default as HelloWorld } from '@/components/HelloWorld.vue';
+
+scope:
+  - HelloWorld
+
+components:
+  - label: Hello world
+    tagName: HelloWorld
+    category: Content
+    snippet: "<hello-world msg=\"Vite + Vue in an Electron renderer\" />"

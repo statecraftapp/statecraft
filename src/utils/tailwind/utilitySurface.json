@@ -1,0 +1,180 @@
+{
+  "version": 1,
+  "note": "Canonical Tailwind utility surface for Statecraft states. SINGLE SOURCE OF TRUTH, read by two consumers: (1) the Rust daemon's bundler, which turns it into `@source inline(...)` directives (v4) / a `safelist` (v3) so these utilities are guaranteed to have CSS even though state JSX lives in Convex and is never scanned by Tailwind's JIT; (2) the editor's Properties inspector, which uses it as the candidate list when probing the frame for resolved values. Because both sides read this file, the inspector can never offer a class the build didn't emit. Adding an entry here costs bundle size in every Tailwind design system, so add deliberately.",
+  "scales": {
+    "spacing": [
+      "0", "px", "0.5", "1", "1.5", "2", "2.5", "3", "3.5", "4", "5", "6", "7",
+      "8", "9", "10", "11", "12", "14", "16", "20", "24", "28", "32", "36",
+      "40", "44", "48", "52", "56", "60", "64", "72", "80", "96"
+    ],
+    "fontSize": [
+      "xs", "sm", "base", "lg", "xl", "2xl", "3xl", "4xl", "5xl", "6xl", "7xl",
+      "8xl", "9xl"
+    ],
+    "fontWeight": [
+      "thin", "extralight", "light", "normal", "medium", "semibold", "bold",
+      "extrabold", "black"
+    ],
+    "radius": ["none", "xs", "sm", "md", "lg", "xl", "2xl", "3xl", "4xl", "full"],
+    "borderWidth": ["0", "2", "4", "8"],
+    "namedWidth": [
+      "3xs", "2xs", "xs", "sm", "md", "lg", "xl", "2xl", "3xl", "4xl", "5xl",
+      "6xl", "7xl"
+    ],
+    "gridCount": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"],
+    "opacity": [
+      "0", "5", "10", "20", "25", "30", "40", "50", "60", "70", "75", "80",
+      "90", "95", "100"
+    ],
+    "zIndex": ["0", "10", "20", "30", "40", "50", "auto"]
+  },
+  "expansions": [
+    {
+      "id": "padding",
+      "prefixes": ["p", "px", "py", "pt", "pr", "pb", "pl", "ps", "pe"],
+      "scale": "spacing"
+    },
+    {
+      "id": "margin",
+      "prefixes": ["m", "mx", "my", "mt", "mr", "mb", "ml", "ms", "me"],
+      "scale": "spacing",
+      "extraValues": ["auto"],
+      "negatable": true
+    },
+    {
+      "id": "gap",
+      "prefixes": ["gap", "gap-x", "gap-y"],
+      "scale": "spacing"
+    },
+    {
+      "id": "sizeNumeric",
+      "prefixes": ["w", "h", "size", "min-w", "min-h", "max-w", "max-h"],
+      "scale": "spacing"
+    },
+    {
+      "id": "sizeKeyword",
+      "prefixes": ["w", "h", "size", "min-w", "min-h", "max-w", "max-h"],
+      "values": ["auto", "full", "screen", "min", "max", "fit", "none", "dvh", "dvw", "svh", "lvh"]
+    },
+    {
+      "id": "sizeFraction",
+      "prefixes": ["w", "h"],
+      "values": [
+        "1/2", "1/3", "2/3", "1/4", "2/4", "3/4", "1/5", "2/5", "3/5", "4/5",
+        "1/6", "5/6", "1/12", "5/12", "7/12", "11/12"
+      ]
+    },
+    {
+      "id": "widthNamed",
+      "prefixes": ["max-w", "w", "min-w"],
+      "scale": "namedWidth"
+    },
+    { "id": "fontSize", "prefixes": ["text"], "scale": "fontSize" },
+    { "id": "fontWeight", "prefixes": ["font"], "scale": "fontWeight" },
+    { "id": "fontFamily", "prefixes": ["font"], "values": ["sans", "serif", "mono"] },
+    {
+      "id": "leading",
+      "prefixes": ["leading"],
+      "values": ["none", "tight", "snug", "normal", "relaxed", "loose", "3", "4", "5", "6", "7", "8", "9", "10"]
+    },
+    {
+      "id": "tracking",
+      "prefixes": ["tracking"],
+      "values": ["tighter", "tight", "normal", "wide", "wider", "widest"]
+    },
+    {
+      "id": "radius",
+      "prefixes": [
+        "rounded", "rounded-t", "rounded-r", "rounded-b", "rounded-l",
+        "rounded-tl", "rounded-tr", "rounded-br", "rounded-bl"
+      ],
+      "scale": "radius"
+    },
+    {
+      "id": "borderWidth",
+      "prefixes": ["border", "border-t", "border-r", "border-b", "border-l", "border-x", "border-y"],
+      "scale": "borderWidth"
+    },
+    { "id": "gridCols", "prefixes": ["grid-cols", "grid-rows"], "scale": "gridCount" },
+    {
+      "id": "gridSpan",
+      "prefixes": ["col-span", "row-span", "col-start", "col-end", "row-start", "row-end"],
+      "scale": "gridCount"
+    },
+    { "id": "opacity", "prefixes": ["opacity"], "scale": "opacity" },
+    { "id": "zIndex", "prefixes": ["z"], "scale": "zIndex" },
+    {
+      "id": "shadow",
+      "prefixes": ["shadow"],
+      "values": ["none", "xs", "sm", "md", "lg", "xl", "2xl", "inner"]
+    },
+    {
+      "id": "inset",
+      "prefixes": ["top", "right", "bottom", "left", "inset", "inset-x", "inset-y"],
+      "scale": "spacing",
+      "extraValues": ["auto", "full"],
+      "negatable": true
+    },
+    { "id": "flexGrowShrink", "prefixes": ["grow", "shrink"], "values": ["0", "1"] },
+    { "id": "order", "prefixes": ["order"], "scale": "gridCount" }
+  ],
+  "literals": [
+    "block", "inline-block", "inline", "flex", "inline-flex", "grid",
+    "inline-grid", "contents", "hidden", "table", "table-cell", "table-row",
+
+    "flex-row", "flex-row-reverse", "flex-col", "flex-col-reverse",
+    "flex-wrap", "flex-wrap-reverse", "flex-nowrap",
+    "flex-1", "flex-auto", "flex-initial", "flex-none",
+    "grow", "shrink", "shrink-0", "grow-0",
+
+    "justify-start", "justify-end", "justify-center", "justify-between",
+    "justify-around", "justify-evenly", "justify-stretch",
+    "items-start", "items-end", "items-center", "items-baseline", "items-stretch",
+    "content-start", "content-end", "content-center", "content-between",
+    "content-around", "content-evenly", "content-stretch",
+    "self-auto", "self-start", "self-end", "self-center", "self-stretch",
+    "justify-items-start", "justify-items-end", "justify-items-center",
+    "justify-self-start", "justify-self-end", "justify-self-center",
+    "place-items-center", "place-content-center",
+
+    "static", "relative", "absolute", "fixed", "sticky",
+
+    "text-left", "text-center", "text-right", "text-justify", "text-start", "text-end",
+    "uppercase", "lowercase", "capitalize", "normal-case",
+    "underline", "overline", "line-through", "no-underline",
+    "italic", "not-italic",
+    "truncate", "text-ellipsis", "text-clip", "text-wrap", "text-nowrap", "text-balance", "text-pretty",
+    "whitespace-normal", "whitespace-nowrap", "whitespace-pre", "whitespace-pre-line", "whitespace-pre-wrap",
+    "break-words", "break-all", "break-keep",
+    "align-baseline", "align-top", "align-middle", "align-bottom",
+
+    "border", "border-solid", "border-dashed", "border-dotted", "border-double", "border-none",
+    "rounded", "rounded-full",
+
+    "overflow-auto", "overflow-hidden", "overflow-visible", "overflow-scroll",
+    "overflow-x-auto", "overflow-y-auto", "overflow-x-hidden", "overflow-y-hidden",
+
+    "cursor-auto", "cursor-default", "cursor-pointer", "cursor-text",
+    "cursor-move", "cursor-not-allowed", "cursor-grab", "cursor-wait",
+    "pointer-events-none", "pointer-events-auto",
+    "select-none", "select-text", "select-all",
+    "resize", "resize-none",
+
+    "mx-auto", "my-auto", "ml-auto", "mr-auto",
+    "w-full", "h-full", "w-auto", "h-auto", "w-fit", "h-fit",
+    "min-h-screen", "min-h-full", "min-w-0", "max-w-full", "max-w-none", "max-w-prose",
+    "aspect-square", "aspect-video", "aspect-auto",
+    "object-contain", "object-cover", "object-fill", "object-none",
+    "sr-only", "not-sr-only",
+    "isolate", "antialiased", "subpixel-antialiased"
+  ],
+  "themeColorPrefixes": ["text", "bg", "border", "ring", "fill", "stroke", "decoration", "outline", "divide", "accent", "caret", "shadow"],
+  "defaultPaletteFamilies": [
+    "slate", "gray", "zinc", "neutral", "stone", "red", "orange", "amber",
+    "yellow", "lime", "green", "emerald", "teal", "cyan", "sky", "blue",
+    "indigo", "violet", "purple", "fuchsia", "pink", "rose"
+  ],
+  "defaultPaletteShades": ["50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"],
+  "defaultPaletteKeywords": ["transparent", "current", "inherit", "black", "white"],
+  "defaultPalettePrefixes": ["text", "bg", "border"]
+}

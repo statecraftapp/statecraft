@@ -1,0 +1,72 @@
+# Folder-import relay
+
+The rendezvous point for **folder import** (issue #223). It lets a folder-import
+run's Fly worker and the user's desktop daemon exchange files even though
+neither can reach the other directly: the daemon dials out (no public ingress),
+and the ephemeral Fly worker has no fixed address. Both dial this relay, name
+the same `runId`, authenticate, and the relay bridges their sockets.
+
+## What it does
+
+1. A socket connects and sends one `hello` frame:
+   - **serve** (daemon): `{ type:'hello', role:'serve', runId, secret }`
+   - **worker** (Fly): `{ type:'hello', role:'worker', runId, serviceToken, attemptId }`
+2. The relay POSTs the presented credentials to Convex
+   `POST /api/folder-relay/verify`. Convex checks the run is a `kind:'folder'`
+   run and that:
+   - **serve** — `secret` hashes to the run's stored `folderRendezvous` secret
+     and hasn't expired (minted by `authorizeFolderServe`);
+   - **worker** — the service token carries the `journey:run` scope and
+     `attemptId` matches the run's current claim (fences out a stale worker).
+3. When a verified **serve** and **worker** for the same `runId` are both
+   present, the relay sends each `{ type:'paired' }` and forwards every
+   subsequent frame verbatim between them. Closing either closes both.
+
+The relay **stores nothing** and **holds no secrets**. File bytes pass through
+but are never written to disk, and the only thing that ever touches Convex is
+the one-time per-connection auth check — per-file traffic never does (that's the
+whole reason a direct socket is used instead of Convex as the message bus).
+
+## The wire protocol (post-pairing)
+
+Forwarded verbatim; the relay doesn't parse it. For reference, the frames the
+worker (`services/journey-worker/src/remoteSource.ts`) and daemon
+(`daemon/core/src/folder_serve.rs`) speak:
+
+- daemon → worker, once after `paired`:
+  `{ type:'manifest', files:[{path,size}], truncated? }`
+- worker → daemon: `{ type:'read', id, rel, offset }` /
+  `{ type:'grep', id, pattern, glob?, flags? }`
+- daemon → worker:
+  `{ type:'read_result', id, status:'ok'|'denied'|'not_found'|'not_file'|'too_large'|'error', content?, totalChars?, truncated?, size?, message? }` /
+  `{ type:'grep_result', id, status:'ok'|'error', hits?, capped?, message? }`
+
+## Config
+
+| Env | Required | Default | Meaning |
+|-----|----------|---------|---------|
+| `CONVEX_SITE_URL` | yes | — | Convex HTTP-Actions origin (the `.site` domain) where `/api/folder-relay/verify` lives |
+| `PORT` | no | `8787` (`8080` in Docker) | Listen port |
+| `PAIR_TIMEOUT_MS` | no | `120000` | How long a first-arriving side waits for its peer |
+
+Also set, elsewhere, so the two ends know where to dial:
+- Convex: `FOLDER_RELAY_URL=wss://<relay-host>` (read by `authorizeFolderServe`
+  and handed to the daemon).
+- Worker: `FOLDER_RELAY_URL=wss://<relay-host>` (read by `config.ts`).
+
+## Run
+
+```bash
+npm install
+CONVEX_SITE_URL=https://<deployment>.convex.site npm run dev
+```
+
+## Deploy
+
+The relay runs as part of the one-machine stack (`npm run local`) and inside
+the team-server container. Run one instance only.
+
+Pairing is in-memory per process, so a run's serve (daemon) and worker sockets
+must reach the same process. Two instances behind one host name split them
+(`waiting for peer`, then `pair timeout`, and the import fails with "timed out
+waiting for your machine to connect").

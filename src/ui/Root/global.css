@@ -1,0 +1,177 @@
+/* src/ui/Root/global.css
+   The document layer of Statecraft's UI: fonts, the Chalk/Iron design tokens,
+   element resets, scrollbars and the body-level cursor modes. Imported only by
+   <UiRoot> (Root.tsx). Nothing else in src/ imports CSS for the app; components
+   carry their own CSS Modules. See .claude/docs/ui-library.md. */
+
+@import url('https://api.fontshare.com/v2/css?f[]=switzer@300,400,500,600,700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&display=swap');
+/* Shared Chalk/Iron palette + spacing + type + vibrancy materials (issue #192).
+   Also imported by src/marketing/landing.css and inlined by the Trace extension
+   (extension/build.mjs). */
+@import './chalk-tokens.css';
+/* Chrome layer: radii, line weight, label-opacity contrast overrides, elevation,
+   status colours. MUST come after chalk-tokens.css — it overrides --text-2/-3. */
+@import './chalk-chrome.css';
+
+:root {
+  /* The Chalk/Iron palette, type scale, spacing + fonts come from
+     chalk-tokens.css; the radii, contrast overrides, elevation ladder and
+     status colours from chalk-chrome.css. Everything below is editor-only:
+     the flat shadow defaults, the greyscale ramp, and the syntax palette. */
+
+  /* Syntax palette — mirrors the landing's code-block tokens so the in-app
+     editor reads as the same brand. Cool slate for tags, ochre attrs,
+     forest strings. */
+  --syn-tag: #3a4a5a;
+  --syn-attr: #8a6b1f;
+  --syn-str: #2f6b48;
+
+  /* Selection-chrome colour for the canvas render path. A bright International
+     Klein Blue (#3d63ff) so selection/focus reads on both the white (light) and
+     black (dark) canvas stage and stays on-brand with --accent. Deliberately
+     theme-independent — NOT overridden in the dark block below. */
+  --sc-selection: #3d63ff;
+
+
+  /* Neutral greyscale — fixed white→black ramp (theme-independent). Absorbs the
+     ad-hoc #fff/#000/#666/#ccc/#0b0b0f literals from inline styles so a rebrand
+     retunes neutrals in one place. */
+  --white: #ffffff;
+  --grey-100: #e5e5ea;
+  --grey-300: #cccccc;
+  --grey-600: #666666;
+  --grey-800: #1c1c22;
+  --grey-900: #0b0b0f;
+  --black: #000000;
+
+  /* Flat by default — the language is line-weight, not drop shadow. */
+  --shadow-sm: none;
+  --shadow-md: none;
+  --shadow-lg: 0 0 0 var(--bw) var(--line);
+
+  /* The real elevation ladder (--shadow-popover/-overlay/-window/-chrome, the
+     --shadow-drop-* rungs, --shadow-modal and the scrims) lives in
+     chalk-chrome.css alongside the radii. */
+
+  /* Fully rounded — avatars, pills, dots. */
+  --r-pill: 999px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* "Iron" palette comes from chalk-tokens.css; the dark contrast overrides,
+       status colours and the deepened elevation ladder from chalk-chrome.css.
+       Editor-only overrides below. */
+    --syn-tag: #b8c0d0;
+    --syn-attr: #d8c888;
+    --syn-str: #a8c8b0;
+
+    --shadow-lg: 0 0 0 var(--bw) var(--line);
+  }
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+/* Set on html too (not just body) so the iOS overscroll / rubber-band area
+   above the content shows the page background rather than a stray default. */
+html {
+  background-color: var(--ink-0);
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--ink-0);
+  color: var(--text-0);
+  line-height: 1.5;
+  letter-spacing: -0.005em;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  transition: background-color 220ms ease, color 220ms ease;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-display);
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  color: var(--text-0);
+}
+
+h1 { letter-spacing: -0.035em; }
+h2 { letter-spacing: -0.03em; }
+
+button {
+  font-family: inherit;
+  /* Inherit the themed text colour instead of the UA `buttontext` system
+     colour, which stays black in dark mode (we never declare `color-scheme`).
+     The styled `.btn*` classes set their own colour, so they're unaffected. */
+  color: inherit;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+input, textarea, select {
+  font-family: inherit;
+}
+
+#root {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Auto-hiding scrollbars for host-shell scroll containers. Thumb is invisible
+   at rest and fades in when the user hovers the container or interacts with
+   the scrollbar itself. Firefox gets the thin/transparent fallback via
+   scrollbar-width/scrollbar-color. Applies to the host document only —
+   iframe state frames have their own document and are unaffected. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+*:hover {
+  scrollbar-color: var(--text-3) transparent;
+}
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+  transition: background-color 200ms ease;
+}
+*:hover::-webkit-scrollbar-thumb,
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background-color: var(--text-3);
+}
+
+/* Placement mode cursor */
+body.placement-mode,
+body.placement-mode * {
+  cursor: crosshair !important;
+}
+
+/* Comment placement mode cursor: chat-bubble SVG */
+body.comment-placement-mode,
+body.comment-placement-mode * {
+  cursor: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 15 15' fill='none'><g transform='scale(1,-1) translate(0,-15)'><path fill='%23ffffff' stroke='%23000000' stroke-width='0.8' d='M1.5 3a1.5 1.5 0 0 1 1.5-1.5h9A1.5 1.5 0 0 1 13.5 3v6a1.5 1.5 0 0 1-1.5 1.5H7.5l-3.5 3V10.5H3A1.5 1.5 0 0 1 1.5 9V3z'/></g></svg>") 6 2, pointer !important;
+}
+
+/* Sticky note placement cursor */
+body.sticky-placement-mode,
+body.sticky-placement-mode * {
+  cursor: crosshair !important;
+}
+

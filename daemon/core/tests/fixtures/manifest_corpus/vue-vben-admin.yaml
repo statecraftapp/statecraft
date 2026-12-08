@@ -1,0 +1,64 @@
+name: Vue Vben Admin
+slug: vue-vben-admin
+framework: vue
+
+source:
+  live: true
+
+build:
+  framework: vue
+  # The shadcn-vue ui-kit package maintains its own barrel, so plain `entry`
+  # works — the third repo in the sweep (with jellyfin-vue and halo) where the
+  # repo already keeps a component index.
+  entry: packages/@core/ui-kit/shadcn-ui/src/index.ts
+
+install:
+  installCwd: .
+  # Two overrides. The repo's .npmrc pins `registry=https://registry.npmmirror.com`,
+  # and the 120 MB `@iconify/json` tarball times out from outside China — so the
+  # registry is overridden. `--ignore-scripts` because the postinstall builds
+  # every internal package and none of them are needed to bundle the ui-kit.
+  installCommand: pnpm install --ignore-scripts --registry=https://registry.npmjs.org
+
+# THE DETAIL THE TABLE FLAGS: this repo is Tailwind v4, and the only place that
+# is visible is `internal/tailwind-config/src/theme.css` — the app's own CSS
+# imports `@vben/tailwind-config/theme` rather than `tailwindcss` directly, so
+# nothing in package.json or a config file says "v4".
+tailwind:
+  build:
+    mode: v4
+    globalsCss:
+      - internal/tailwind-config/src/theme.css
+
+docs: |
+  Vben Admin — shadcn-vue over reka-ui, Tailwind v4.
+
+  Principles
+  - Components are the shadcn-vue set: `<Button>`, `<Card>`, `<Badge>`,
+    `<Input>`, `<Alert>`.
+  - Variants are props, not classes.
+  - Layout and spacing are Tailwind utilities.
+
+  Don'ts
+  - Do not write raw `<button>`; use `<Button>`.
+
+scope:
+  - VbenButton
+  - AlertDialog
+  - VbenAvatar
+  - Input
+  - VbenSpinner
+
+components:
+  - label: Button
+    tagName: VbenButton
+    category: Form
+    snippet: "<VbenButton>Sign in</VbenButton>"
+  - label: Alert dialog
+    tagName: AlertDialog
+    category: Feedback
+    snippet: "<AlertDialog />"
+  - label: Avatar
+    tagName: VbenAvatar
+    category: Data
+    snippet: "<VbenAvatar />"

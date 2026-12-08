@@ -1,0 +1,44 @@
+.step {
+  flex: 1;
+  display: flex;
+  justify-content: center;
+  padding: var(--space-10) var(--space-8) var(--space-16);
+}
+.column {
+  max-width: 100%;
+}
+/* The ghost button's text lines up with the title's left edge. */
+.back {
+  display: inline-block;
+  margin-left: calc(var(--space-2-5) * -1);
+}
+.heading {
+  margin: var(--space-4) 0 var(--space-3);
+  font-family: var(--font-display);
+  font-size: 34px;
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.03em;
+  line-height: 1.12;
+  color: var(--text-0);
+}
+.lede {
+  margin: 0 0 var(--space-8);
+  font-size: var(--fs-md);
+  line-height: var(--lh-normal);
+  color: var(--text-2);
+}
+
+/* Indented past a GroupedRow's padding, 36px tile and gap, so it starts under the titles. */
+.note {
+  margin: 0;
+  padding-left: calc(var(--space-5) + 36px + 14px);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.path {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}

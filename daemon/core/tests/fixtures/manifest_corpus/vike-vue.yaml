@@ -1,0 +1,31 @@
+name: vike-vue example
+slug: vike-vue
+framework: vue
+
+source:
+  live: true
+
+# The Vike axis. `examples/full` is a real Vike app in a pnpm workspace: the
+# components are ordinary SFCs, but two of the three reach for Vike's own runtime
+# — `useHydrated()` and `usePageContext()` — which exist only inside a Vike render.
+# They are in the palette deliberately: a component that cannot work outside its
+# meta-framework should say so out loud, and the pair sheet is where that shows.
+build:
+  framework: vue
+  entrySource: |
+    export { default as Counter } from './components/Counter.vue';
+    export { default as Toggler } from './components/Toggler.vue';
+
+scope:
+  - Counter
+  - Toggler
+
+components:
+  - label: Counter
+    tagName: Counter
+    category: Form
+    snippet: "<counter />"
+  - label: Toggler
+    tagName: Toggler
+    category: Form
+    snippet: "<toggler />"

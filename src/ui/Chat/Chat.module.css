@@ -1,0 +1,100 @@
+/* One turn in the editor chat: a bubble, plus an optional row under it. */
+.message {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+}
+.fromUser {
+  align-items: flex-end;
+}
+.bubble {
+  max-width: 92%;
+  background: var(--ink-2);
+  color: var(--text-0);
+  border-radius: var(--r-chip);
+  padding: var(--space-2) var(--space-2-5);
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.fromUser .bubble {
+  background: var(--ink-3);
+}
+.status {
+  margin-top: var(--space-1);
+}
+.footer {
+  align-self: stretch;
+}
+
+/* "Working" / "Page closed" line: a dot and a muted label. */
+.chatStatus {
+  align-self: flex-start;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  color: var(--text-3);
+  font-size: var(--fs-xs);
+}
+.interrupted {
+  font-style: italic;
+}
+.hollowDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--text-3);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.thought {
+  color: var(--text-3);
+  font-style: italic;
+  font-size: var(--fs-xs);
+  margin: var(--space-0-5) 0;
+}
+.error {
+  color: var(--warning);
+  font-size: var(--fs-xs);
+  margin: var(--space-1) 0;
+}
+
+.tool {
+  display: flex;
+  gap: var(--space-1-5);
+  align-items: baseline;
+  font-size: var(--fs-xs);
+  margin: 3px 0;
+  color: var(--text-3);
+}
+.toolOk {
+  color: var(--text-2);
+}
+.toolError {
+  color: var(--error);
+}
+.toolName {
+  font-family: var(--font-mono);
+}
+.toolSummary {
+  color: var(--text-3);
+}
+
+/* A ruled strip in the chat window: header, status line, composer. */
+.bar {
+  border-top: 1px solid var(--border-muted);
+  padding: var(--space-2) var(--space-3);
+}
+.bottom {
+  border-top: none;
+  border-bottom: 1px solid var(--border-muted);
+}
+.compact {
+  padding: var(--space-1-5) var(--space-3);
+}
+.highlight {
+  background: var(--ink-2);
+}

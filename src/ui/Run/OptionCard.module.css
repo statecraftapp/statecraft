@@ -1,0 +1,68 @@
+/* A card you select: an import mode, a proposed journey. A white raised card;
+   selecting it draws an accent ring and halo, which take no layout space. */
+.card {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-4) 18px;
+  background: var(--ink-0);
+  border: 0;
+  border-radius: 12px;
+  box-shadow: var(--shadow-raised);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: box-shadow 0.15s;
+}
+/* Kept for callers on a recessed panel: the card is already the page surface. */
+.onPanel {
+  background: var(--ink-0);
+}
+.selected {
+  box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 5px var(--tint-accent);
+}
+.grow {
+  flex: 1 1 0%;
+}
+.card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 4px;
+}
+.control {
+  display: flex;
+  flex-shrink: 0;
+  padding-top: var(--space-1);
+}
+.body {
+  flex: 1;
+  min-width: 0;
+}
+.indicator {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  box-shadow: inset 0 0 0 1.5px var(--hairline-strong);
+  color: var(--accent-on);
+}
+.radio {
+  border-radius: 50%;
+}
+.radio.on {
+  box-shadow: inset 0 0 0 6px var(--accent);
+}
+.checkbox {
+  border-radius: 6px;
+}
+.checkbox.on {
+  background: var(--accent);
+  box-shadow: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .card { transition: none; }
+}

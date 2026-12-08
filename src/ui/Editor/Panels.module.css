@@ -1,0 +1,343 @@
+/* Content pieces for the editor's dock windows and the details card. */
+
+/* ---- Panel regions ---- */
+.area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.areaScroll {
+  overflow-y: auto;
+}
+.recessed {
+  background-color: var(--ink-1);
+}
+/* Stale content shown under an error (layers from the last version that parsed). */
+.dimmed {
+  opacity: 0.55;
+}
+.header {
+  flex-shrink: 0;
+  padding: var(--space-2-5) var(--space-3);
+  border-bottom: 1px solid var(--border-muted);
+}
+.footer {
+  flex-shrink: 0;
+  display: flex;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-top: 1px solid var(--line-soft);
+  background: var(--ink-1);
+}
+.footerColumn {
+  flex-direction: column;
+}
+
+/* ---- Details sections ---- */
+.section {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: var(--space-5);
+  border-bottom: 1px solid var(--line-soft);
+}
+.section:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.sectionEnd {
+  margin-top: auto;
+}
+.sectionHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: var(--space-2);
+}
+.sectionHeading {
+  margin-bottom: var(--space-3);
+}
+.sectionLabel {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-2);
+}
+
+/* ---- State chip (States panel) ---- */
+.chip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--r-chip);
+  font-family: var(--font-mono);
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background-color: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--line-soft);
+  cursor: pointer;
+}
+.chipActive {
+  background-color: var(--accent);
+  color: var(--accent-on);
+  border-color: var(--accent);
+}
+.chipEditing {
+  cursor: text;
+}
+.chipHandle {
+  cursor: grab;
+  display: flex;
+  align-items: center;
+  padding: 0 var(--space-0-5);
+}
+.chipHandle > svg {
+  opacity: 0.5;
+}
+.chipEditing .chipHandle {
+  cursor: default;
+  opacity: 0.3;
+  pointer-events: none;
+}
+.chipDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background-color: var(--error);
+}
+.chipDotWarning {
+  background-color: var(--warning);
+}
+.chipName {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+.chipInput {
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: none;
+  outline: none;
+  padding: 0;
+  margin: 0;
+  flex: 1;
+  min-width: 0;
+}
+.chipActions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  margin-left: var(--space-1-5);
+}
+.chipAction {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  color: inherit;
+  opacity: 0.6;
+  cursor: pointer;
+}
+
+/* ---- Layer row (Layers panel) ---- */
+.treeRow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-1) 8px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--border-muted);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  background-color: transparent;
+}
+.treeRowActive {
+  background-color: var(--ink-3);
+  color: var(--text-0);
+}
+.treeHandle {
+  cursor: grab;
+  display: flex;
+  align-items: center;
+  opacity: 0.5;
+}
+.treeRowActive .treeHandle {
+  opacity: 1;
+}
+.treeIcon {
+  display: inline-flex;
+  opacity: 0.8;
+}
+.treeRowActive .treeIcon {
+  color: var(--syn-tag);
+}
+.treeLabel {
+  font-weight: 400;
+}
+.treeRowActive .treeLabel {
+  font-weight: 600;
+}
+
+/* ---- Palette tile (Components panel) ---- */
+.tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: transparent;
+  border: 1px solid var(--border-muted);
+  color: var(--text-2);
+  padding: var(--space-2);
+  border-radius: var(--r-btn);
+  cursor: grab;
+  gap: var(--space-1-5);
+  transition: all 0.15s;
+}
+.tile:hover {
+  background-color: var(--ink-2);
+  border-color: var(--accent);
+}
+.tileLabel {
+  align-self: flex-start;
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+
+/* ---- Design-system preview slot ---- */
+.slot {
+  position: relative;
+  border-radius: var(--r-card);
+  overflow: hidden;
+}
+.slotInert {
+  pointer-events: none;
+}
+.shot {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+.placeholder {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.placeholderRing {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2px solid var(--border-muted);
+  border-top-color: var(--text-2);
+  opacity: 0.35;
+}
+.placeholderSpinning {
+  animation: spin 0.7s linear infinite;
+  opacity: 0.7;
+}
+
+/* ---- Code panel ---- */
+.codeScroll {
+  flex: 1;
+  overflow: auto;
+  position: relative;
+}
+.codeError {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-3);
+  font-family: "Fira Code", monospace, "JetBrains Mono", Consolas;
+  font-size: var(--fs-xs);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+}
+.codeErrorWhere {
+  font-weight: var(--fw-semibold);
+}
+.codeErrorMessage {
+  opacity: 0.85;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@keyframes codeFlash {
+  0% { opacity: 0.3; }
+  60% { opacity: 0.22; }
+  100% { opacity: 0; }
+}
+.codeFlash {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background-color: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+  animation: codeFlash 600ms ease-out forwards;
+  border-radius: 2px;
+}
+
+/* ---- Keyboard shortcut sheet ---- */
+.sheet {
+  padding: var(--space-5);
+  overflow-y: auto;
+}
+.sheetGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-6) var(--space-7);
+}
+.groupTitle {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.shortcutRow {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1-5) 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.shortcutRow:last-child {
+  border-bottom: none;
+}
+.shortcutKeys {
+  flex: none;
+}
+.shortcutAction {
+  margin: 0;
+  min-width: 0;
+  text-align: right;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.footnote {
+  margin: var(--space-5) 0 0;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}

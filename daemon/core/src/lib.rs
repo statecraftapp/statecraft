@@ -1,0 +1,55 @@
+//! statecraft-sync-core — Rust port of the Phase-1 Node spike.
+//!
+//! Layered as:
+//!   convex_client — HTTP transport, encoding/decoding convex_encoded_json
+//!   auth          — token storage (plaintext file for v0; keyring in Tauri)
+//!   yjs_schema    — mirrors src/collab/yjsSchema.ts via yrs
+//!   serializer    — folder-per-project ↔ Y.Doc
+//!   watcher       — notify-debouncer-full per project folder
+//!   sync_engine   — per-project Y.Doc, polled sync against Convex
+
+pub mod agent_docs;
+pub mod auth;
+pub mod auth_lock;
+pub mod build_info;
+pub mod convex_client;
+pub mod daemon_status;
+pub mod bundle_load_check;
+pub mod render_check;
+pub mod design_system_templates;
+pub mod embedded_node;
+pub mod folder_claims;
+pub mod folder_apply;
+pub mod folder_serve;
+pub mod folder_sources;
+pub mod importer;
+pub mod jsx_sanitize;
+pub mod live_source;
+pub mod live_status;
+pub mod sync_tuning;
+pub mod locks;
+pub mod fd_limit;
+pub mod macos_env;
+pub mod mcp_config;
+pub mod node_manager;
+pub mod panic_log;
+pub mod pkce;
+pub mod process_registry;
+pub mod publish;
+pub mod relay_client;
+pub mod serializer;
+pub mod session;
+pub mod settings;
+pub mod deployment;
+pub mod local_agent_run;
+pub mod local_stack;
+pub mod state_status;
+pub mod state_validator;
+pub mod sync_daemon;
+pub mod sync_engine;
+pub mod sync_lock;
+pub mod validator;
+pub mod watcher;
+pub mod workspace_sync_engine;
+pub mod workspace_watcher;
+pub mod yjs_schema;

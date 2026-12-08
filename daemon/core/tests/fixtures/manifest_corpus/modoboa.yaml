@@ -1,0 +1,91 @@
+name: Modoboa
+slug: modoboa
+framework: vue
+
+source:
+  live: true
+
+# The app is in `frontend/`, and its `@/*` mapping lives in jsconfig.json —
+# jsconfig, not tsconfig, so vite-tsconfig-paths never sees it.
+aliases:
+  - name: "@"
+    path: frontend/src
+
+build:
+  framework: vue
+  entrySource: |
+    import 'vuetify/styles';
+    export {
+      VApp, VMain, VCard, VCardTitle, VCardText, VCardActions,
+      VBtn, VTextField, VSelect, VList, VListItem, VDivider,
+      VIcon, VRow, VCol, VSheet, VAlert, VChip, VToolbar, VProgressCircular,
+    } from 'vuetify/components';
+
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createVuetify } from 'vuetify';
+    export default function installFrame(app: App) {
+      app.use(createVuetify());
+    }
+
+  frameSource: |
+    <template>
+      <v-app>
+        <v-main>
+          <slot />
+        </v-main>
+      </v-app>
+    </template>
+
+# The subdirectory case: install runs in `frontend/`, and the build scratch
+# nests under it, so the synthesised modules' bare imports resolve from
+# `frontend/node_modules` first and the repo root after.
+install:
+  installCwd: frontend
+
+docs: |
+  Modoboa — a mail-hosting admin UI on Vuetify 4.
+
+  Principles
+  - Vuetify is the design system. Every frame is already inside `<v-app>`.
+  - Build from `<v-card>`, `<v-text-field>`, `<v-btn>`, `<v-list>`.
+  - Spacing and colour are props: `class="pa-4"`, `color="primary"`.
+
+  Don'ts
+  - Do not add another `<v-app>`; the frame supplies it.
+  - Do not write raw `<button>` / `<input>`.
+
+scope:
+  - VCard
+  - VCardTitle
+  - VCardText
+  - VCardActions
+  - VBtn
+  - VTextField
+  - VSelect
+  - VList
+  - VListItem
+  - VDivider
+  - VIcon
+  - VRow
+  - VCol
+  - VAlert
+  - VProgressCircular
+
+components:
+  - label: Button
+    tagName: VBtn
+    category: Form
+    snippet: "<v-btn color=\"primary\">Log in</v-btn>"
+  - label: Text field
+    tagName: VTextField
+    category: Form
+    snippet: "<v-text-field label=\"Username\" />"
+  - label: Card
+    tagName: VCard
+    category: Layout
+    snippet: "<v-card><v-card-title>Title</v-card-title><v-card-text>Body</v-card-text></v-card>"
+  - label: Alert
+    tagName: VAlert
+    category: Feedback
+    snippet: "<v-alert type=\"error\">Could not reach the server</v-alert>"

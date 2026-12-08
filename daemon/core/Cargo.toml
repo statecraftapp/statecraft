@@ -1,0 +1,45 @@
+[package]
+name = "statecraft-sync-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+command-group.workspace = true
+directories.workspace = true
+nix.workspace = true
+notify.workspace = true
+notify-debouncer-full.workspace = true
+reqwest.workspace = true
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+ignore.workspace = true
+globset.workspace = true
+regex.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+yrs.workspace = true
+serde_ignored = "0.1.14"
+
+[features]
+# Default build targets the production Convex deployment and uses
+# `~/.statecraft/` for auth + session + settings. Enable `dev` to point at
+# the development deployment and isolate state under `~/.statecraft-dev/`,
+# so a dev install can coexist with a prod install on the same machine.
+default = []
+dev = []
+
+[dev-dependencies]
+tempfile.workspace = true

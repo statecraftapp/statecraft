@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-start-component-apply"
+description = "Enables the start_component_apply command without any pre-configured scope."
+commands.allow = ["start_component_apply"]
+
+[[permission]]
+identifier = "deny-start-component-apply"
+description = "Denies the start_component_apply command without any pre-configured scope."
+commands.deny = ["start_component_apply"]

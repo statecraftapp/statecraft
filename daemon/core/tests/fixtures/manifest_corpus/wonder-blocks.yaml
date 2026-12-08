@@ -1,0 +1,1132 @@
+name: Wonder Blocks
+slug: wonder-blocks
+
+source:
+  live: true
+
+docs: |
+  Wonder Blocks is Khan Academy's design system (`@khanacademy/wonder-blocks-*`).
+  It is React + Aphrodite (CSS-in-JS). There is no utility-class layer: no
+  Tailwind, no Bootstrap, no `className` styling of any kind.
+
+  ## How you style things
+
+  - Every layout box is `<View>`. `View` is a `div` that is already
+    `display: flex; flex-direction: column`. A row is
+    `<View style={{flexDirection: "row"}}>`. Do not wrap a `View` in a plain
+    `div` to get flex — it already is one.
+  - Pass styles as a plain object on `style`. Arrays work too
+    (`style={[a, b]}`). Aphrodite turns them into real classes.
+  - Colours, sizes, radii and shadows are **CSS custom properties**. Write
+    `var(--wb-semanticColor-core-background-instructive-default)`, never a hex
+    value. The full variable set is generated from the token theme and injected
+    into every frame.
+
+  ## The colour vocabulary
+
+  Primitives (Khan brand): blue `#1865f2`, dark blue `#0b2149`, green
+  `#00a60e`, gold `#ffb100`, red `#d92916`, purple `#9059ff`, teal `#14bf96`,
+  offBlack `#21242c`, offWhite `#f7f8fa`.
+
+  Use the semantic layer, not the primitives. The shape is
+  `--wb-semanticColor-<group>-<role>-<intent>-<state>`:
+
+  - Backgrounds: `--wb-semanticColor-core-background-base-default` (white),
+    `-base-subtle` (offWhite), `-base-strong` (dark blue),
+    `-instructive-default` (blue), `-instructive-subtle`,
+    `-success-default` (green), `-success-subtle`, `-critical-default` (red),
+    `-warning-default` (gold), `-disabled-default`.
+  - Foreground: `--wb-semanticColor-core-foreground-neutral-strong`,
+    `-neutral-default`, `-neutral-subtle`, `-instructive-default` (blue link),
+    `-success-default`, `-critical-default`. **White text on a dark background
+    is `-knockout-default`** — there is no `inverse` group.
+  - Borders: `--wb-semanticColor-core-border-neutral-subtle`,
+    `-neutral-default`, `-instructive-default`, `-success-default`,
+    `-critical-default`, `-knockout-default` (white).
+  - The three intents under every group are always `subtle` / `default` /
+    `strong`, and the groups are `instructive` / `neutral` / `critical` /
+    `success` / `warning` / `disabled` / `knockout` (+ `base` and `overlay` on
+    background only). Nothing else exists; reaching for a fourth name throws.
+  - Sizes: `--wb-sizing-size_010` … `size_1000`. The number is tenths of a
+    pixel-16 step: `size_160` = 16px, `size_240` = 24px, `size_080` = 8px.
+  - Radii: `--wb-border-radius-radius_040` (4px), `_080` (8px), `_120` (12px),
+    `_240` (24px). `radius_full` is `50%`, so it rounds a square into a circle
+    — it does not make a pill.
+  - The raw Khan palette is also exported as `color` (`color.teal`,
+    `color.darkBlue`, `color.blue`) for the few places a brand mark needs it.
+
+  ## Typography is a component, never a font-size
+
+  `<Heading size="xxlarge|xlarge|large|medium|small">` and
+  `<BodyText size="medium|small|xsmall">`. Both take `weight="medium|semi|bold"`
+  and `tag` to pick the element. Never set `fontSize` by hand and never use a
+  bare `<h1>` / `<p>` for body copy.
+
+  ## Don'ts
+
+  - **Do not use `className` for styling.** There is no utility CSS. A
+    `className` on a Wonder Blocks component is passed through to the DOM and
+    does nothing.
+  - **Do not write hex colours or raw pixel font sizes.** Use the `var(--wb-…)`
+    tokens. If a token does not exist for what you want, you are probably
+    reaching for something the design system does not have.
+  - **`Button`'s children must be a plain string.** `<Button>Check</Button>`,
+    not `<Button><span>Check</span></Button>`. Icons go on `startIcon` /
+    `endIcon`, which take an icon *value*: `startIcon={IconCheck}`, not
+    `startIcon="check"`.
+  - **`Strut` is deprecated and is not in scope.** For spacing use a `gap` on
+    the parent `View`, or margin on the child.
+  - **Do not use the `disabled` HTML attribute.** Wonder Blocks components take
+    a `disabled` prop and render `aria-disabled` so the control stays
+    focusable.
+  - Do not nest a `Button` inside a `Link` or vice versa.
+  - `PhosphorIcon` takes `icon={…}` as a value and `size="small|medium|large|
+    xlarge"`. The `Icon*` names exported here are the icon values.
+  - Do not use `Popover`, `Tooltip`, `Modal` or the dropdown family for a
+    static frame — they are launcher-driven and render nothing until opened.
+    Compose the panel out of `View` instead.
+
+  ## Buttons
+
+  `<Button kind="primary|secondary|tertiary" actionType="progressive|
+  destructive|neutral" size="small|medium|large" disabled spinner
+  startIcon={…} endIcon={…} href="…">Label</Button>`.
+  `primary` + `progressive` is the Khan blue filled button. `tertiary` is the
+  text-only button.
+
+# NOTE ON THE `css_empty` BUILD WARNING (expected — do not "fix" it).
+#
+# Wonder Blocks styles with **Aphrodite**, Khan Academy's own CSS-in-JS runtime.
+# It buffers rules and flushes them into `document.head` at render time, so a
+# 0 KB `bundle.css` is the correct output, not a broken one. There is no
+# `cssEngine: aphrodite` in Statecraft's registry (`daemon/core/src/importer/
+# css_engines.rs` knows emotion / styled-components / stitches / goober / jss /
+# theme-ui / fela / compiled / kuma-ui and nothing else), and every one of those
+# entries is a no-op whose only effect is suppressing this warning — so naming
+# one of them here would silence a real signal under a false label. The key is
+# deliberately left unset.
+#
+# Measured rather than assumed, in the Play viewer on 2026-09-08:
+#   parent document        0 `<style data-aphrodite>` tags  (nothing leaks out)
+#   about:srcdoc frame     1 tag, 74,031 bytes of generated CSS
+#                          88 nodes carrying Aphrodite hash classes
+#   Sign up button         background rgb(24,101,242) = #1865f2, radius 4px
+#   Heading size="large"   Lato 700 / 24px  (= --wb-font-heading-size-large)
+#   --wb-semanticColor-core-background-success-default  ->  #00a60e
+# Aphrodite's instance runs inside the frame realm and its styles land there.
+
+build:
+  framework: react
+
+  # The repo's own `vite.config.ts` aliases `@khanacademy/wonder-blocks-*` to
+  # `packages/wonder-blocks-*/src` so a consumer builds from source rather than
+  # from `dist/` (which only exists after `pnpm build`). The `aliases:` block
+  # below is that same rule, written out one package at a time because our
+  # alias entries are exact specifiers rather than a regex.
+  entrySource: |
+    // Layout + primitives
+    export {default as View, default as Box} from "./packages/wonder-blocks-core/src/components/view";
+    export {default as Text} from "./packages/wonder-blocks-core/src/components/text";
+    export {default as addStyle} from "./packages/wonder-blocks-core/src/util/add-style";
+    export {RenderStateRoot} from "./packages/wonder-blocks-core/src/components/render-state-root";
+    export {default as Spring} from "./packages/wonder-blocks-layout/src/components/spring";
+
+    // Typography
+    export {Heading, BodyText, BodyMonospace} from "./packages/wonder-blocks-typography/src/index";
+
+    // Actions
+    export {default as Button, ActivityButton} from "./packages/wonder-blocks-button/src/index";
+    export {default as IconButton, ActivityIconButton} from "./packages/wonder-blocks-icon-button/src/index";
+    export {default as Link} from "./packages/wonder-blocks-link/src/index";
+    export {default as Clickable} from "./packages/wonder-blocks-clickable/src/index";
+
+    // Surfaces
+    export {Card} from "./packages/wonder-blocks-card/src/index";
+    export {CompactCell, DetailCell} from "./packages/wonder-blocks-cell/src/index";
+    export {default as Banner} from "./packages/wonder-blocks-banner/src/index";
+    export {Accordion, AccordionSection} from "./packages/wonder-blocks-accordion/src/index";
+    export {default as Toolbar} from "./packages/wonder-blocks-toolbar/src/index";
+
+    // Status
+    export {Badge, StatusBadge, GemBadge, StreakBadge, DueBadge, NeutralBadge} from "./packages/wonder-blocks-badge/src/index";
+    export {default as Pill} from "./packages/wonder-blocks-pill/src/index";
+    export {default as CircularSpinner} from "./packages/wonder-blocks-progress-spinner/src/components/circular-spinner";
+
+    // Navigation
+    export {Breadcrumbs, BreadcrumbsItem} from "./packages/wonder-blocks-breadcrumbs/src/index";
+    export {Tabs, Tab, NavigationTabs, NavigationTabItem} from "./packages/wonder-blocks-tabs/src/index";
+
+    // Forms
+    export {Checkbox, Choice, CheckboxGroup, RadioGroup, TextField, TextArea} from "./packages/wonder-blocks-form/src/index";
+    export {LabeledField} from "./packages/wonder-blocks-labeled-field/src/index";
+    export {default as SearchField} from "./packages/wonder-blocks-search-field/src/index";
+    export {default as Switch} from "./packages/wonder-blocks-switch/src/index";
+
+    // Icons
+    export {Icon, PhosphorIcon, GemIcon, StreakIcon} from "./packages/wonder-blocks-icon/src/index";
+
+    // Tokens, for the rare case a state needs a raw value in JS
+    export {semanticColor, sizing, border, boxShadow, font, spacing, color} from "./packages/wonder-blocks-tokens/src/index";
+    export {focusStyles, actionStyles} from "./packages/wonder-blocks-styles/src/index";
+
+    // Phosphor icon assets. `PhosphorIcon` takes a URL string and paints it as
+    // a mask, so these resolve to inlined data URIs at build time.
+    export {default as IconSearch} from "@phosphor-icons/core/regular/magnifying-glass.svg";
+    export {default as IconCaretDown} from "@phosphor-icons/core/regular/caret-down.svg";
+    export {default as IconCaretRight} from "@phosphor-icons/core/regular/caret-right.svg";
+    export {default as IconCaretLeft} from "@phosphor-icons/core/regular/caret-left.svg";
+    export {default as IconCaretUp} from "@phosphor-icons/core/regular/caret-up.svg";
+    export {default as IconPlay} from "@phosphor-icons/core/regular/play.svg";
+    export {default as IconPlayCircle} from "@phosphor-icons/core/regular/play-circle.svg";
+    export {default as IconPencil} from "@phosphor-icons/core/regular/pencil-simple.svg";
+    export {default as IconLightbulb} from "@phosphor-icons/core/regular/lightbulb.svg";
+    export {default as IconCheck} from "@phosphor-icons/core/regular/check.svg";
+    export {default as IconCheckCircle} from "@phosphor-icons/core/fill/check-circle-fill.svg";
+    export {default as IconX} from "@phosphor-icons/core/regular/x.svg";
+    export {default as IconXCircle} from "@phosphor-icons/core/regular/x-circle.svg";
+    export {default as IconArrowRight} from "@phosphor-icons/core/regular/arrow-right.svg";
+    export {default as IconArrowLeft} from "@phosphor-icons/core/regular/arrow-left.svg";
+    export {default as IconHouse} from "@phosphor-icons/core/fill/house-fill.svg";
+    export {default as IconFlame} from "@phosphor-icons/core/fill/flame-fill.svg";
+    export {default as IconStar} from "@phosphor-icons/core/fill/star-fill.svg";
+    export {default as IconLightning} from "@phosphor-icons/core/fill/lightning-fill.svg";
+    export {default as IconInfo} from "@phosphor-icons/core/regular/info.svg";
+    export {default as IconLink} from "@phosphor-icons/core/regular/link-simple.svg";
+    export {default as IconListNumbers} from "@phosphor-icons/core/regular/list-numbers.svg";
+    export {default as IconBookOpen} from "@phosphor-icons/core/regular/book-open.svg";
+    export {default as IconGraduationCap} from "@phosphor-icons/core/regular/graduation-cap.svg";
+    export {default as IconCrown} from "@phosphor-icons/core/fill/crown-simple-fill.svg";
+    export {default as IconTrophy} from "@phosphor-icons/core/regular/trophy.svg";
+    export {default as IconReset} from "@phosphor-icons/core/regular/clock-counter-clockwise.svg";
+    export {default as IconPlus} from "@phosphor-icons/core/regular/plus.svg";
+    export {default as IconFlag} from "@phosphor-icons/core/regular/flag.svg";
+    export {default as IconFileText} from "@phosphor-icons/core/regular/file-text.svg";
+    export {default as IconSparkle} from "@phosphor-icons/core/fill/sparkle-fill.svg";
+    export {default as IconTeams} from "@phosphor-icons/core/regular/microsoft-teams-logo.svg";
+    export {default as IconSealCheck} from "@phosphor-icons/core/fill/seal-check-fill.svg";
+    export {default as IconCircle} from "@phosphor-icons/core/regular/circle.svg";
+
+  # `@phosphor-icons/core` is a catalog dependency of the individual WB
+  # packages, so pnpm's strict layout keeps it under
+  # `packages/wonder-blocks-icon/node_modules/` and the generated barrel — which
+  # lives in the build scratch — cannot see it. Installing it into the scratch
+  # gives the barrel a resolution without touching the repo's own tree.
+  # Wonder Blocks draws every glyph as a CSS mask:
+  # `maskImage: url(${icon})`, UNQUOTED (phosphor-icon.tsx). Vite's default
+  # `.svg` asset transform emits
+  # `data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' …`, and a raw
+  # single quote is not a legal character inside an unquoted CSS url() token, so
+  # the browser drops the whole declaration and every icon renders as a solid
+  # coloured box. This has to be a build-wide rule rather than something the
+  # entry does, because most of the icons are imported from inside the Wonder
+  # Blocks packages themselves (Banner's info glyph, IconButton's, SearchField's
+  # magnifier) and the repo is not ours to edit. Percent-encoding the whole file
+  # leaves no quotes, parens or spaces in the value.
+  pluginsSource: |
+    import fs from "node:fs";
+
+    export default [
+      {
+        name: "statecraft-svg-as-encoded-data-uri",
+        enforce: "pre",
+        load(id) {
+          const [file, query] = id.split("?");
+          if (!file.endsWith(".svg") || query) {
+            return null;
+          }
+          const raw = fs.readFileSync(file, "utf8");
+          const uri = "data:image/svg+xml," + encodeURIComponent(raw);
+          return `export default ${JSON.stringify(uri)};`;
+        },
+      },
+    ];
+
+  extraPackages:
+    "@phosphor-icons/core": "^2.1.1"
+
+  # Wonder Blocks reads every token through a CSS custom property
+  # (`semanticColor.core.background.base.default` is literally the string
+  # `var(--wb-semanticColor-core-background-base-default)`). Those variables are
+  # generated by `pnpm build:css` into each package's `dist/css/vars.css`, which
+  # only exists after a full repo build. Rather than make the frame depend on a
+  # build artefact, the wrapper runs the repo's OWN generator
+  # (`internal/generate-tokens`) over the repo's OWN theme objects at render
+  # time and writes the result into a `<style>` tag. Same source, same prefixes,
+  # no build step, nothing written into the repo.
+  frameSource: |
+    import * as React from "react";
+
+    // A state frame is `about:srcdoc`, which has an opaque origin, so
+    // `window.location.origin` is the STRING "null" and
+    // `new URL(href, window.location.origin)` throws `Invalid base URL`.
+    // `wonder-blocks-link/src/components/link-core.tsx:74` does exactly that on
+    // every render, so before this shim every `<Link>` on the canvas took down
+    // the whole frame. Falling back to `document.baseURI` (the real page URL,
+    // which a srcdoc document does inherit) keeps the call total. The value
+    // only feeds `isExternalLink`, which is itself gated on `target="_blank"`,
+    // so the comparison coming out unequal costs nothing visually.
+    if (typeof window !== "undefined" && !(window as any).__wbUrlBaseShim) {
+        const NativeURL = window.URL;
+        const PatchedURL: any = function (url: any, base?: any) {
+            try {
+                return new NativeURL(url, base);
+            } catch (e) {
+                return new NativeURL(url, document.baseURI);
+            }
+        };
+        PatchedURL.prototype = NativeURL.prototype;
+        for (const key of ["createObjectURL", "revokeObjectURL", "canParse", "parse"]) {
+            const fn = (NativeURL as any)[key];
+            if (typeof fn === "function") {
+                PatchedURL[key] = fn.bind(NativeURL);
+            }
+        }
+        (window as any).URL = PatchedURL;
+        (window as any).__wbUrlBaseShim = true;
+    }
+
+    import {generateTokens} from "./packages/wonder-blocks-tokens/src/internal/generate-tokens";
+    import globalTheme from "./packages/wonder-blocks-tokens/src/theme/default";
+    import bannerTheme from "./packages/wonder-blocks-banner/src/theme/default";
+    import buttonTheme from "./packages/wonder-blocks-button/src/theme/default";
+    import cellTheme from "./packages/wonder-blocks-cell/src/theme/default";
+    import dropdownTheme from "./packages/wonder-blocks-dropdown/src/theme/default";
+    import formTheme from "./packages/wonder-blocks-form/src/theme/default";
+    import iconButtonTheme from "./packages/wonder-blocks-icon-button/src/theme/default";
+    import labeledFieldTheme from "./packages/wonder-blocks-labeled-field/src/theme/default";
+    import linkTheme from "./packages/wonder-blocks-link/src/theme/default";
+    import modalTheme from "./packages/wonder-blocks-modal/src/theme/default";
+    import switchTheme from "./packages/wonder-blocks-switch/src/theme/default";
+
+    const componentThemes: Array<[string, unknown]> = [
+        ["banner", bannerTheme],
+        ["button", buttonTheme],
+        ["cell", cellTheme],
+        ["dropdown", dropdownTheme],
+        ["form", formTheme],
+        ["icon-button", iconButtonTheme],
+        ["labeled-field", labeledFieldTheme],
+        ["link", linkTheme],
+        ["modal", modalTheme],
+        ["switch", switchTheme],
+    ];
+
+    function declarations(theme: unknown, prefix: string): string {
+        const tokens = generateTokens(theme as any, prefix);
+        return Object.entries(tokens)
+            .map(([name, value]) => `${name}: ${value};`)
+            .join("\n");
+    }
+
+    const rootCss = [
+        declarations(globalTheme, "--wb-"),
+        ...componentThemes.map(([name, theme]) =>
+            declarations(theme, `--wb-c-${name}-`),
+        ),
+    ].join("\n");
+
+    const CSS = `
+    :root, [data-wb-theme="default"] {
+    ${rootCss}
+    }
+    /* Wonder Blocks' size tokens are rem values computed against a 10px
+       baseline: pxToRem in wonder-blocks-tokens/src/util/sizing-utils.ts
+       divides by 10, not 16, so font.body.size.medium is 1.6rem. The host app
+       has to set the 62.5% root -- Khan's own Storybook does it in
+       static/sb-styles/preview.css. Without it every token renders 1.6x too
+       large. */
+    /* Only body gets the token size. Putting it on html too makes rem resolve
+       against the root's OWN size, which feeds back into itself and scales the
+       whole document by 1.6. */
+    html { font-size: 62.5%; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: var(--wb-font-family-sans);
+      color: var(--wb-semanticColor-core-foreground-neutral-strong);
+      background: var(--wb-semanticColor-core-background-base-default);
+    }
+    body { font-size: var(--wb-font-body-size-medium); }
+    * { box-sizing: border-box; }
+    `;
+
+    const Frame = ({children}: {children?: React.ReactNode}) => (
+        <>
+            <style dangerouslySetInnerHTML={{__html: CSS}} />
+            {children}
+        </>
+    );
+
+    export default Frame;
+
+# `react-router-dom-v5-compat` is a peerDependency of half the packages, but
+# the only surface Wonder Blocks touches is `useInRouterContext()` (false → a
+# plain `<a>`), `useNavigate()` and `Link`. A canvas frame has no Router, so
+# every component takes the `<a>` branch. Shimming it here rather than
+# resolving the real package avoids pairing v5-compat against the host's
+# externalised react-router-dom v6.
+aliases:
+  - name: react-router-dom-v5-compat
+    source: |
+      import * as React from "react";
+      export const useInRouterContext = () => false;
+      export const useNavigate = () => () => {};
+      export const useLocation = () => ({pathname: "/", search: "", hash: "", state: null, key: "default"});
+      export const Link = React.forwardRef(function Link({to, children, ...rest}: any, ref: any) {
+        return React.createElement("a", {...rest, href: typeof to === "string" ? to : "#", ref}, children);
+      });
+      export const CompatRouter = ({children}: any) => children;
+  - name: "@khanacademy/wonder-blocks-accordion"
+    path: packages/wonder-blocks-accordion/src
+  - name: "@khanacademy/wonder-blocks-announcer"
+    path: packages/wonder-blocks-announcer/src
+  - name: "@khanacademy/wonder-blocks-badge"
+    path: packages/wonder-blocks-badge/src
+  - name: "@khanacademy/wonder-blocks-banner"
+    path: packages/wonder-blocks-banner/src
+  - name: "@khanacademy/wonder-blocks-breadcrumbs"
+    path: packages/wonder-blocks-breadcrumbs/src
+  - name: "@khanacademy/wonder-blocks-button"
+    path: packages/wonder-blocks-button/src
+  - name: "@khanacademy/wonder-blocks-card"
+    path: packages/wonder-blocks-card/src
+  - name: "@khanacademy/wonder-blocks-cell"
+    path: packages/wonder-blocks-cell/src
+  - name: "@khanacademy/wonder-blocks-clickable"
+    path: packages/wonder-blocks-clickable/src
+  - name: "@khanacademy/wonder-blocks-core"
+    path: packages/wonder-blocks-core/src
+  - name: "@khanacademy/wonder-blocks-data"
+    path: packages/wonder-blocks-data/src
+  - name: "@khanacademy/wonder-blocks-dropdown"
+    path: packages/wonder-blocks-dropdown/src
+  - name: "@khanacademy/wonder-blocks-form"
+    path: packages/wonder-blocks-form/src
+  - name: "@khanacademy/wonder-blocks-grid"
+    path: packages/wonder-blocks-grid/src
+  - name: "@khanacademy/wonder-blocks-icon"
+    path: packages/wonder-blocks-icon/src
+  - name: "@khanacademy/wonder-blocks-icon-button"
+    path: packages/wonder-blocks-icon-button/src
+  - name: "@khanacademy/wonder-blocks-labeled-field"
+    path: packages/wonder-blocks-labeled-field/src
+  - name: "@khanacademy/wonder-blocks-layout"
+    path: packages/wonder-blocks-layout/src
+  - name: "@khanacademy/wonder-blocks-link"
+    path: packages/wonder-blocks-link/src
+  - name: "@khanacademy/wonder-blocks-modal"
+    path: packages/wonder-blocks-modal/src
+  - name: "@khanacademy/wonder-blocks-pill"
+    path: packages/wonder-blocks-pill/src
+  - name: "@khanacademy/wonder-blocks-popover"
+    path: packages/wonder-blocks-popover/src
+  - name: "@khanacademy/wonder-blocks-progress-spinner"
+    path: packages/wonder-blocks-progress-spinner/src
+  - name: "@khanacademy/wonder-blocks-search-field"
+    path: packages/wonder-blocks-search-field/src
+  - name: "@khanacademy/wonder-blocks-styles"
+    path: packages/wonder-blocks-styles/src
+  - name: "@khanacademy/wonder-blocks-tabs"
+    path: packages/wonder-blocks-tabs/src
+  - name: "@khanacademy/wonder-blocks-theming"
+    path: packages/wonder-blocks-theming/src
+  - name: "@khanacademy/wonder-blocks-timing"
+    path: packages/wonder-blocks-timing/src
+  - name: "@khanacademy/wonder-blocks-tokens"
+    path: packages/wonder-blocks-tokens/src
+  - name: "@khanacademy/wonder-blocks-toolbar"
+    path: packages/wonder-blocks-toolbar/src
+  - name: "@khanacademy/wonder-blocks-tooltip"
+    path: packages/wonder-blocks-tooltip/src
+  - name: "@khanacademy/wonder-blocks-typography"
+    path: packages/wonder-blocks-typography/src
+
+# Wonder Blocks ships Lato + Noto Sans as its sans stack (`font.family.sans`).
+stylesheets:
+  - "https://fonts.googleapis.com/css2?family=Lato:wght@300;400;700;900&family=Noto+Sans:wght@400;500;600;700&display=swap"
+
+# The repo's `.nvmrc` pins Node 16, which predates both this pnpm and this
+# Vite. `installCwd` points at a workspace package with no pin so the build
+# runs on the daemon's own Node; `skipInstall` is set because the workspace
+# install is a `pnpm install --frozen-lockfile` at the repo root, done once by
+# hand — running it from a subdirectory would be the only other way to dodge
+# the `.nvmrc`, and it would rewrite state in a repo we do not own.
+install:
+  packageManager: pnpm
+  installCwd: build-settings
+  skipInstall: true
+
+scope:
+  - View
+  - Box
+  - Text
+  - Spring
+  - Heading
+  - BodyText
+  - BodyMonospace
+  - Button
+  - ActivityButton
+  - IconButton
+  - ActivityIconButton
+  - Link
+  - Clickable
+  - Card
+  - CompactCell
+  - DetailCell
+  - Banner
+  - Accordion
+  - AccordionSection
+  - Toolbar
+  - Badge
+  - StatusBadge
+  - GemBadge
+  - StreakBadge
+  - DueBadge
+  - NeutralBadge
+  - Pill
+  - CircularSpinner
+  - Breadcrumbs
+  - BreadcrumbsItem
+  - Tabs
+  - Tab
+  - NavigationTabs
+  - NavigationTabItem
+  - Checkbox
+  - Choice
+  - CheckboxGroup
+  - RadioGroup
+  - TextField
+  - TextArea
+  - LabeledField
+  - SearchField
+  - Switch
+  - Icon
+  - PhosphorIcon
+  - GemIcon
+  - StreakIcon
+  - semanticColor
+  - sizing
+  - border
+  - boxShadow
+  - font
+  - spacing
+  - color
+  - IconSearch
+  - IconCaretDown
+  - IconCaretRight
+  - IconCaretLeft
+  - IconCaretUp
+  - IconPlay
+  - IconPlayCircle
+  - IconPencil
+  - IconLightbulb
+  - IconCheck
+  - IconCheckCircle
+  - IconX
+  - IconXCircle
+  - IconArrowRight
+  - IconArrowLeft
+  - IconHouse
+  - IconFlame
+  - IconStar
+  - IconLightning
+  - IconInfo
+  - IconLink
+  - IconListNumbers
+  - IconBookOpen
+  - IconGraduationCap
+  - IconCrown
+  - IconTrophy
+  - IconReset
+  - IconPlus
+  - IconFlag
+  - IconFileText
+  - IconSparkle
+  - IconTeams
+  - IconSealCheck
+  - IconCircle
+
+components:
+  - label: View
+    tagName: View
+    category: Layout
+    description: The layout primitive. A div that is already display:flex, flex-direction:column.
+    snippet: |
+      <View style={{gap: 16}}>
+        <BodyText>Content</BodyText>
+      </View>
+    props:
+      - name: tag
+        type: string
+        label: Tag
+        group: layout
+        options:
+          - {label: div, value: div}
+          - {label: section, value: section}
+          - {label: header, value: header}
+          - {label: nav, value: nav}
+          - {label: main, value: main}
+          - {label: aside, value: aside}
+          - {label: footer, value: footer}
+          - {label: ul, value: ul}
+          - {label: li, value: li}
+
+  - label: Heading
+    tagName: Heading
+    category: Typography
+    description: Page and section titles. Picks its own tag from `size` unless you set `tag`.
+    snippet: |
+      <Heading size="xlarge">Unit 15: Irrational numbers</Heading>
+    props:
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: xxlarge, value: xxlarge}
+          - {label: xlarge, value: xlarge}
+          - {label: large, value: large}
+          - {label: medium, value: medium}
+          - {label: small, value: small}
+      - name: weight
+        type: string
+        label: Weight
+        group: appearance
+        options:
+          - {label: medium, value: medium}
+          - {label: semi, value: semi}
+          - {label: bold, value: bold}
+      - name: tag
+        type: string
+        label: Tag
+        group: appearance
+        options:
+          - {label: h1, value: h1}
+          - {label: h2, value: h2}
+          - {label: h3, value: h3}
+          - {label: h4, value: h4}
+
+  - label: Body text
+    tagName: BodyText
+    category: Typography
+    description: All non-heading copy.
+    snippet: |
+      <BodyText size="medium">What does it mean for a number to be irrational?</BodyText>
+    props:
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: medium, value: medium}
+          - {label: small, value: small}
+          - {label: xsmall, value: xsmall}
+      - name: weight
+        type: string
+        label: Weight
+        group: appearance
+        options:
+          - {label: medium, value: medium}
+          - {label: semi, value: semi}
+          - {label: bold, value: bold}
+      - name: tag
+        type: string
+        label: Tag
+        group: appearance
+        options:
+          - {label: p, value: p}
+          - {label: span, value: span}
+          - {label: div, value: div}
+
+  - label: Button
+    tagName: Button
+    category: Actions
+    description: "Children must be a plain string. Icons go on startIcon / endIcon."
+    snippet: |
+      <Button kind="primary" actionType="progressive">Check</Button>
+    props:
+      - name: kind
+        type: string
+        label: Kind
+        group: appearance
+        options:
+          - {label: primary, value: primary}
+          - {label: secondary, value: secondary}
+          - {label: tertiary, value: tertiary}
+      - name: actionType
+        type: string
+        label: Action type
+        group: appearance
+        options:
+          - {label: progressive, value: progressive}
+          - {label: destructive, value: destructive}
+          - {label: neutral, value: neutral}
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: small, value: small}
+          - {label: medium, value: medium}
+          - {label: large, value: large}
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: spinner
+        type: boolean
+        label: Spinner
+        group: state
+      - name: href
+        type: string
+        label: Href
+        group: state
+
+  - label: Icon button
+    tagName: IconButton
+    category: Actions
+    description: A single-icon button. `icon` takes an icon value, not a name.
+    snippet: |
+      <IconButton icon={IconX} aria-label="Close" kind="tertiary" />
+    props:
+      - name: kind
+        type: string
+        label: Kind
+        group: appearance
+        options:
+          - {label: primary, value: primary}
+          - {label: secondary, value: secondary}
+          - {label: tertiary, value: tertiary}
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: xsmall, value: xsmall}
+          - {label: small, value: small}
+          - {label: medium, value: medium}
+          - {label: large, value: large}
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Link
+    tagName: Link
+    category: Actions
+    description: A text link. Khan blue by default; `kind="visited"` and `inline` change it.
+    snippet: |
+      <Link href="#">See a step-by-step solution.</Link>
+    props:
+      - name: href
+        type: string
+        label: Href
+        group: state
+      - name: inline
+        type: boolean
+        label: Inline
+        group: appearance
+      - name: kind
+        type: string
+        label: Kind
+        group: appearance
+        options:
+          - {label: primary, value: primary}
+          - {label: secondary, value: secondary}
+
+  - label: Card
+    tagName: Card
+    category: Surfaces
+    description: A bordered, rounded panel.
+    snippet: |
+      <Card>
+        <Heading size="medium">About this unit</Heading>
+        <BodyText size="small">What does it mean for a number to be irrational?</BodyText>
+      </Card>
+
+  - label: Compact cell
+    tagName: CompactCell
+    category: Surfaces
+    description: A single-line list row with optional left/right accessories.
+    snippet: |
+      <CompactCell
+        title="Intro to rational & irrational numbers"
+        leftAccessory={<PhosphorIcon icon={IconPlay} size="medium" />}
+        horizontalRule="full-width"
+      />
+    props:
+      - name: title
+        type: string
+        label: Title
+        group: content
+      - name: horizontalRule
+        type: string
+        label: Horizontal rule
+        group: appearance
+        options:
+          - {label: full-width, value: full-width}
+          - {label: inset, value: inset}
+          - {label: none, value: none}
+      - name: active
+        type: boolean
+        label: Active
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Detail cell
+    tagName: DetailCell
+    category: Surfaces
+    description: A list row with a subtitle and optional eyebrow above the title.
+    snippet: |
+      <DetailCell
+        title="Classify numbers: rational & irrational"
+        subtitle1="7 questions"
+        leftAccessory={<PhosphorIcon icon={IconPencil} size="medium" />}
+        horizontalRule="full-width"
+      />
+    props:
+      - name: title
+        type: string
+        label: Title
+        group: content
+      - name: subtitle1
+        type: string
+        label: Subtitle
+        group: content
+      - name: horizontalRule
+        type: string
+        label: Horizontal rule
+        group: appearance
+        options:
+          - {label: full-width, value: full-width}
+          - {label: inset, value: inset}
+          - {label: none, value: none}
+
+  - label: Banner
+    tagName: Banner
+    category: Surfaces
+    description: The full-width page notice. `text` is a prop, not children.
+    snippet: |
+      <Banner kind="info" text="Log in or sign up to save your progress. All content is 100% free." />
+    props:
+      - name: kind
+        type: string
+        label: Kind
+        group: appearance
+        options:
+          - {label: info, value: info}
+          - {label: success, value: success}
+          - {label: warning, value: warning}
+          - {label: critical, value: critical}
+      - name: text
+        type: string
+        label: Text
+        group: content
+
+  - label: Pill
+    tagName: Pill
+    category: Status
+    description: A small rounded label. Children must be a string.
+    snippet: |
+      <Pill kind="info" size="small">EXERCISE</Pill>
+    props:
+      - name: kind
+        type: string
+        label: Kind
+        group: appearance
+        options:
+          - {label: neutral, value: neutral}
+          - {label: accent, value: accent}
+          - {label: info, value: info}
+          - {label: success, value: success}
+          - {label: warning, value: warning}
+          - {label: critical, value: critical}
+          - {label: transparent, value: transparent}
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: small, value: small}
+          - {label: medium, value: medium}
+          - {label: large, value: large}
+
+  - label: Badge
+    tagName: Badge
+    category: Status
+    snippet: |
+      <Badge label="7 questions" />
+    props:
+      - name: label
+        type: string
+        label: Label
+        group: content
+      - name: showBorder
+        type: boolean
+        label: Show border
+        group: appearance
+
+  - label: Status badge
+    tagName: StatusBadge
+    category: Status
+    snippet: |
+      <StatusBadge kind="success" label="Mastered" />
+    props:
+      - name: kind
+        type: string
+        label: Kind
+        group: appearance
+        options:
+          - {label: info, value: info}
+          - {label: success, value: success}
+          - {label: warning, value: warning}
+          - {label: critical, value: critical}
+      - name: label
+        type: string
+        label: Label
+        group: content
+
+  - label: Streak badge
+    tagName: StreakBadge
+    category: Status
+    description: Khan's weekly-streak flame counter.
+    snippet: |
+      <StreakBadge label="0" />
+
+  - label: Spinner
+    tagName: CircularSpinner
+    category: Status
+    snippet: |
+      <CircularSpinner size="medium" />
+    props:
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: xsmall, value: xsmall}
+          - {label: small, value: small}
+          - {label: medium, value: medium}
+          - {label: large, value: large}
+
+  - label: Breadcrumbs
+    tagName: Breadcrumbs
+    category: Navigation
+    snippet: |
+      <Breadcrumbs>
+        <BreadcrumbsItem><Link href="#">Math</Link></BreadcrumbsItem>
+        <BreadcrumbsItem><Link href="#">Algebra 1</Link></BreadcrumbsItem>
+        <BreadcrumbsItem>Irrational numbers</BreadcrumbsItem>
+      </Breadcrumbs>
+
+  - label: Breadcrumbs item
+    tagName: BreadcrumbsItem
+    category: Navigation
+    snippet: |
+      <BreadcrumbsItem><Link href="#">Algebra 1</Link></BreadcrumbsItem>
+
+  - label: Search field
+    tagName: SearchField
+    category: Forms
+    description: Controlled. Give it a `value` and an `onChange`.
+    snippet: |
+      <SearchField value="quadratic formula" onChange={() => {}} placeholder="Search for courses, skills, and videos" />
+    props:
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: placeholder
+        type: string
+        label: Placeholder
+        group: content
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Text field
+    tagName: TextField
+    category: Forms
+    snippet: |
+      <TextField value="" onChange={() => {}} placeholder="Your answer" />
+    props:
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: placeholder
+        type: string
+        label: Placeholder
+        group: content
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: error
+        type: boolean
+        label: Error
+        group: state
+
+  - label: Choice
+    tagName: Choice
+    category: Forms
+    description: A single radio or checkbox with a label.
+    snippet: |
+      <Choice label="Rational" value="rational" checked={false} onChange={() => {}} />
+    props:
+      - name: label
+        type: string
+        label: Label
+        group: content
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: variant
+        type: string
+        label: Variant
+        group: appearance
+        options:
+          - {label: radio, value: radio}
+          - {label: checkbox, value: checkbox}
+      - name: checked
+        type: boolean
+        label: Checked
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Checkbox
+    tagName: Checkbox
+    category: Forms
+    snippet: |
+      <Checkbox checked={false} onChange={() => {}} />
+    props:
+      - name: checked
+        type: boolean
+        label: Checked
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Switch
+    tagName: Switch
+    category: Forms
+    snippet: |
+      <Switch checked={false} onChange={() => {}} aria-label="Autoplay" />
+    props:
+      - name: checked
+        type: boolean
+        label: Checked
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Icon
+    tagName: PhosphorIcon
+    category: Media
+    description: "`icon` takes an icon value (one of the Icon* names), not a string."
+    snippet: |
+      <PhosphorIcon icon={IconSearch} size="medium" />
+    props:
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - {label: small, value: small}
+          - {label: medium, value: medium}
+          - {label: large, value: large}
+          - {label: xlarge, value: xlarge}
+      - name: color
+        type: string
+        label: Colour
+        group: appearance
+
+  - label: Accordion
+    tagName: Accordion
+    category: Surfaces
+    snippet: |
+      <Accordion>
+        <AccordionSection header="About this unit">
+          <BodyText size="small">What does it mean for a number to be irrational?</BodyText>
+        </AccordionSection>
+      </Accordion>
+
+  - label: Accordion section
+    tagName: AccordionSection
+    category: Surfaces
+    snippet: |
+      <AccordionSection header="About this unit">
+        <BodyText size="small">Body</BodyText>
+      </AccordionSection>
+
+  - label: Navigation tabs
+    tagName: NavigationTabs
+    category: Navigation
+    snippet: |
+      <NavigationTabs>
+        <NavigationTabItem current><Link href="#">About</Link></NavigationTabItem>
+        <NavigationTabItem><Link href="#">Transcript</Link></NavigationTabItem>
+      </NavigationTabs>
+
+  - label: Navigation tab item
+    tagName: NavigationTabItem
+    category: Navigation
+    snippet: |
+      <NavigationTabItem><Link href="#">Transcript</Link></NavigationTabItem>
+    props:
+      - name: current
+        type: boolean
+        label: Current
+        group: state
+
+tokens:
+  color:
+    background-base: "var(--wb-semanticColor-core-background-base-default)"
+    background-subtle: "var(--wb-semanticColor-core-background-base-subtle)"
+    background-strong: "var(--wb-semanticColor-core-background-base-strong)"
+    background-instructive: "var(--wb-semanticColor-core-background-instructive-default)"
+    background-instructive-subtle: "var(--wb-semanticColor-core-background-instructive-subtle)"
+    background-success: "var(--wb-semanticColor-core-background-success-default)"
+    background-success-subtle: "var(--wb-semanticColor-core-background-success-subtle)"
+    background-critical: "var(--wb-semanticColor-core-background-critical-default)"
+    background-warning: "var(--wb-semanticColor-core-background-warning-default)"
+    foreground-strong: "var(--wb-semanticColor-core-foreground-neutral-strong)"
+    foreground-default: "var(--wb-semanticColor-core-foreground-neutral-default)"
+    foreground-subtle: "var(--wb-semanticColor-core-foreground-neutral-subtle)"
+    foreground-instructive: "var(--wb-semanticColor-core-foreground-instructive-default)"
+    foreground-success: "var(--wb-semanticColor-core-foreground-success-default)"
+    foreground-critical: "var(--wb-semanticColor-core-foreground-critical-default)"
+    foreground-inverse: "var(--wb-semanticColor-core-foreground-inverse-strong)"
+    border-subtle: "var(--wb-semanticColor-core-border-neutral-subtle)"
+    border-default: "var(--wb-semanticColor-core-border-neutral-default)"
+    border-instructive: "var(--wb-semanticColor-core-border-instructive-default)"
+    border-success: "var(--wb-semanticColor-core-border-success-default)"
+  spacing:
+    "4": "var(--wb-sizing-size_040)"
+    "8": "var(--wb-sizing-size_080)"
+    "12": "var(--wb-sizing-size_120)"
+    "16": "var(--wb-sizing-size_160)"
+    "24": "var(--wb-sizing-size_240)"
+    "32": "var(--wb-sizing-size_320)"
+    "48": "var(--wb-sizing-size_480)"
+  radii:
+    "4": "var(--wb-border-radius-radius_040)"
+    "8": "var(--wb-border-radius-radius_080)"
+    "12": "var(--wb-border-radius-radius_120)"
+    full: "var(--wb-border-radius-radius_full)"
+  fontFamily:
+    sans: "var(--wb-font-family-sans)"
+    serif: "var(--wb-font-family-serif)"
+    mono: "var(--wb-font-family-mono)"

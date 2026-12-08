@@ -1,0 +1,12 @@
+{
+  "//": "The Convex open-source backend the local stack runs. Pinned, and verified by sha256 before it is ever executed. Digests are GitHub's own release-asset digests (`gh api repos/get-convex/convex-backend/releases/tags/<tag> --jq '.assets[] | {name, digest}'`). Bump the tag and all five digests together.",
+  "repo": "get-convex/convex-backend",
+  "tag": "precompiled-2026-11-21-cf39368",
+  "assets": {
+    "darwin-arm64": { "file": "convex-local-backend-aarch64-apple-darwin.zip", "sha256": "32530173dcd215b16e296a09f07e17e71f41f3b261136c8469fcb76af6445119" },
+    "darwin-x64": { "file": "convex-local-backend-x86_64-apple-darwin.zip", "sha256": "7e6342aa9fba2d633fbc1f08c282d7b2adaf6dade20683b76292adba65b0c7b5" },
+    "linux-arm64": { "file": "convex-local-backend-aarch64-unknown-linux-gnu.zip", "sha256": "309cab736b37e5af742cf002732d920d453681cc721934c31ff0962a0806a1d7" },
+    "linux-x64": { "file": "convex-local-backend-x86_64-unknown-linux-gnu.zip", "sha256": "a7bf39daa91535b93a4c59943bcf5c963c3852b021f02be132145500904b5f1d" },
+    "win32-x64": { "file": "convex-local-backend-x86_64-pc-windows-msvc.zip", "sha256": "466f1544fcde500ca6f23ba7558ccf99fc2d10ec9cc533b1c02b215d35783080" }
+  }
+}

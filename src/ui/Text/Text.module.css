@@ -1,0 +1,67 @@
+.text {
+  margin: 0;
+}
+.mono {
+  font-family: var(--font-mono);
+}
+.truncate {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.preWrap {
+  white-space: pre-wrap;
+}
+.heading {
+  margin: 0;
+  font-family: var(--font-display);
+  color: var(--text-0);
+}
+/* Page title — the admin pages' h1. */
+.h1 {
+  font-size: var(--fs-3xl);
+  font-weight: var(--fw-medium);
+  letter-spacing: -0.025em;
+  line-height: 1.1;
+}
+.h2 {
+  font-size: var(--fs-xl);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.02em;
+  line-height: var(--lh-tight);
+}
+.h3 {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+  line-height: var(--lh-tight);
+}
+.h4 {
+  font-size: var(--fs-base);
+  font-weight: var(--fw-semibold);
+  letter-spacing: 0;
+  line-height: var(--lh-tight);
+}
+/* Small uppercase mono label above a section or field (was .eyebrow). */
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+.tight {
+  letter-spacing: -0.01em;
+}
+.clamp {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.breakAll {
+  word-break: break-all;
+}

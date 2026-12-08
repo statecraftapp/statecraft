@@ -1,0 +1,88 @@
+name: Halo UI
+slug: halo-ui
+framework: vue
+
+source:
+  live: true
+
+# THE ALIAS TRAP THE TABLE FLAGS. `@` means two different directories in this
+# repo: `ui/src` in the app's own vite.config.ts, and `packages/components/src`
+# in the component package's. We are bundling the PACKAGE, so `@` must point at
+# the package's src — pointing it at ui/src builds green and resolves every
+# `@/...` inside the components to the wrong file.
+aliases:
+  - name: "@"
+    path: packages/components/src
+
+build:
+  framework: vue
+  # The package maintains its own barrel, which also imports the Tailwind entry
+  # and the icon set.
+  entry: packages/components/src/index.ts
+
+  # The table's note for this repo. The components use unplugin-icons' virtual
+  # `~icons/...` specifiers; without the plugin those are unresolved imports.
+  pluginsSource: |
+    import Icons from 'unplugin-icons/vite';
+    export default [Icons({ compiler: 'vue3', autoInstall: false })];
+
+  extraPackages:
+    unplugin-icons: "^22.4.2"
+    "@iconify/utils": "^3.0.11"
+
+install:
+  installCwd: .
+  installCommand: pnpm install --ignore-scripts
+
+tailwind:
+  build:
+    mode: v3
+    # The design system is `packages/components`, and it has its own v3 config.
+    # Until this key was required the build silently fell back to
+    # `<repo_root>/tailwind.config.js` — which here is `ui/tailwind.config.ts`,
+    # the console app's config, not the library's.
+    config: packages/components/tailwind.config.ts
+    globalsCss:
+      - packages/components/src/styles/tailwind.css
+
+docs: |
+  @halo-dev/components — Halo's own Vue component library.
+
+  Principles
+  - Components are prefixed `V`: `<VButton>`, `<VCard>`, `<VAlert>`, `<VTag>`,
+    `<VAvatar>`, `<VModal>`.
+  - Variants are props: `<VButton type="primary" size="sm">`.
+  - Tailwind utilities handle layout and spacing.
+
+  Don'ts
+  - Do not write raw `<button>`; use `<VButton>`.
+
+scope:
+  - VButton
+  - VCard
+  - VAlert
+  - VTag
+  - VAvatar
+  - VSpace
+  - VEmpty
+  - VLoading
+  - VStatusDot
+  - VDescription
+
+components:
+  - label: Button
+    tagName: VButton
+    category: Form
+    snippet: "<VButton type=\"primary\">Save</VButton>"
+  - label: Card
+    tagName: VCard
+    category: Layout
+    snippet: "<VCard title=\"Posts\">Body</VCard>"
+  - label: Tag
+    tagName: VTag
+    category: Data
+    snippet: "<VTag>Published</VTag>"
+  - label: Alert
+    tagName: VAlert
+    category: Feedback
+    snippet: "<VAlert title=\"Heads up\" description=\"Something happened\" />"

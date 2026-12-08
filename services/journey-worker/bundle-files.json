@@ -1,0 +1,12 @@
+{
+  "//": "Repo paths the worker needs at runtime, copied to the same relative path under the bundle's worker/ directory (scripts/local/build.mjs). The worker reaches out of its own package for shared code, so this has to cover every such import; scripts/check-worker-image-files.mjs checks it does.",
+  "paths": [
+    "services/journey-worker/src",
+    "services/journey-worker/tsconfig.json",
+    "convex/_generated",
+    "convex/lib",
+    "scripts/stateValidatorCore.ts",
+    "src/adapters",
+    "src/utils/tailwind"
+  ]
+}

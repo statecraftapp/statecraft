@@ -1,0 +1,193 @@
+// Wire types for the native daemon commands the editor calls through
+// `desktopBridge.ts` (issue #221 Phase 2). These mirror the tray app's
+// `daemon/tray/src/api.ts`, which in turn mirror the Rust
+// `#[serde(rename_all = "camelCase")]` structs. Keep the three in sync.
+
+export interface DesignSystemStatusError {
+  path: string
+  message: string
+  /** Short headline produced by `bundler::classify_install_error`, such as
+   * "Catalog deps detected" or "pnpm not installed". */
+  hintTitle?: string | null
+  hintSuggestion?: string | null
+}
+
+export interface DesignSystemStatus {
+  ok: boolean
+  phase: string
+  errors: DesignSystemStatusError[]
+  checkedAt: number
+  source: string
+  writerVersion?: string | null
+}
+
+/** Last-published bundle metadata for a `kind: live` row. */
+export interface PublishedBundle {
+  jsHash: string
+  cssHash?: string | null
+  publishedAt: number
+  publishedBy: string
+  publisherKind?: 'desktop' | 'ci' | null
+}
+
+export interface BuildPhaseInfo {
+  /** Short token: `"install"`, `"workspace-build"`, `"vite"`, `"publish"`. */
+  phase: string
+  startedAtMs: number
+}
+
+export interface LiveAliasEntry {
+  name: string
+  path: string
+}
+
+export interface LiveInstallSnapshot {
+  installCwd: string | null
+  installCommand: string | null
+  packageManager: string | null
+  skipInstall: boolean
+  runInstallScripts: boolean
+  workspaceBuildCommand: string | null
+  scssShared: string[]
+  scssLoadPaths: string[]
+  aliases: LiveAliasEntry[]
+  tailwindMode?: 'v3' | 'v4' | null
+  tailwindGlobalsCss?: string[]
+  tailwindConfig?: string | null
+  cssEngine?: string | null
+  pandaConfig?: string | null
+}
+
+/** Per-machine view of a workspace design system. `category` tells the UI
+ * which controls to mount. Only `liveOnThisMachine` rows are actionable in
+ * the editor's "On this Mac" shelf. */
+export type WorkspaceDsCategory =
+  | 'liveOnThisMachine'
+  | 'liveBuiltElsewhere'
+  | 'external'
+
+export interface LiveDsRow {
+  designSystemId: string
+  workspaceId: string
+  workspaceSlug: string
+  workspaceName: string
+  slug: string
+  displayName: string
+  category: WorkspaceDsCategory
+  sourceKind: 'live' | 'npm' | 'css' | 'none' | 'host' | 'unknown' | string
+  /** Populated only when `category === 'liveOnThisMachine'`. */
+  framework: 'react' | 'vue' | string | null
+  repoRoot: string | null
+  repoRootExists: boolean | null
+  entry: string | null
+  frameComponent: string | null
+  install: LiveInstallSnapshot | null
+  status: DesignSystemStatus | null
+  publishedBundle: PublishedBundle | null
+  foreignPublishObservedAt: number | null
+  buildPhase: BuildPhaseInfo | null
+  yamlPath: string
+  statusMdPath: string
+  sidecarPath: string | null
+  createdAt: number | null
+  updatedAt: number
+}
+
+export interface LocalUnregisterResult {
+  registryRemoved: boolean
+  sidecarStripped: boolean
+  sidecarError: string | null
+  sidecarPath: string
+  repoRoot: string
+}
+
+/** Result of registering a live design system (`register_live_manifest`). */
+export interface LiveInitResult {
+  designSystemId: string
+  slug: string
+  alreadyInitialised: boolean
+  /** Repo-relative path to the registered `statecraft.yaml`. */
+  manifestPath: string
+  generatedManifest: boolean
+}
+
+/** State of the `/usr/local/bin/statecraft` symlink. */
+export interface CliInstallStatus {
+  targetPath: string
+  sourcePath: string | null
+  installed: boolean
+  otherTarget: string | null
+}
+
+/** Per-client MCP registration state (`statecraft mcp status --json`). */
+export interface McpClientStatus {
+  id: 'claude-code' | 'cursor' | 'claude-desktop' | 'codex' | string
+  label: string
+  configPath: string
+  detected: boolean
+  installed: boolean
+  configuredCommand: string | null
+  canRunInApp?: boolean
+  canOpenApp?: boolean
+}
+
+/** Overall MCP registration status across supported coding agents. */
+export interface McpSetupStatus {
+  command: string
+  clients: McpClientStatus[]
+}
+
+export type LocalAgentTaskKind =
+  | 'design_system_import'
+  | 'journey_import'
+  | 'handoff_plan'
+  | 'handoff_code'
+  | 'component_edits'
+  | 'editor_chat'
+
+export interface LocalAgentTaskOptions {
+  kind?: LocalAgentTaskKind
+  designSystemId?: string
+  projectId?: string
+  projectName?: string
+  selectedStateIds?: string[]
+  prompt?: string
+  clearPendingEdits?: boolean
+}
+
+export type LocalAgentRunState =
+  | 'running'
+  | 'launched_external'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled'
+
+export type LocalAgentPhase = 'survey' | 'manifest' | 'check' | 'publish'
+
+export interface LocalAgentActivity {
+  id: string
+  kind: 'phase' | 'tool' | 'message' | string
+  at: number
+  text: string
+  detail?: string
+  icon?: string
+}
+
+export interface LocalAgentRunSnapshot {
+  runId: string
+  taskKind?: LocalAgentTaskKind
+  clientId: string
+  clientLabel: string
+  folder: string
+  repoName: string
+  startedAtMs: number
+  updatedAtMs: number
+  state: LocalAgentRunState
+  phase: LocalAgentPhase
+  headline: string
+  detail?: string
+  error?: string
+  createdProjectId?: string
+  resultText?: string
+  activities: LocalAgentActivity[]
+}

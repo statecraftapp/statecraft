@@ -1,0 +1,649 @@
+//! Application state for the desktop app: auth, browser handoffs, import
+//! roots, and what it started. On this Mac that is the local stack, whose
+//! `statecraft sync --local` child runs folder sync. On a team server it is a
+//! `statecraft sync` process of its own (`TeamSync`). Either way
+//! `sync_process` is this app's view of folder sync.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::Mutex;
+
+use statecraft_sync_core::auth::{self, StoredAuth};
+use statecraft_sync_core::convex_client::ConvexHttpClient;
+
+pub use statecraft_sync_core::sync_daemon::StatusSnapshot;
+
+/// Lifetime of an in-memory pending browser-handoff entry. Matches the
+/// server-side ticket TTL; once this elapses, any deep-link callback with
+/// the matching `state` is treated as a timed-out handoff and rejected.
+const PENDING_HANDOFF_TTL: Duration = Duration::from_secs(180);
+
+/// Desktop-auth handoff in flight: the tray has opened the browser and is
+/// waiting for a `statecraft://auth-callback?ticket=…&state=…` deep link.
+/// `state` pairs the incoming URL to this record (CSRF-style); the
+/// `code_verifier` proves possession to the Convex `consumeTicket` mutation.
+#[derive(Clone)]
+struct PendingHandoff {
+    state: String,
+    code_verifier: String,
+    created_at: Instant,
+}
+
+#[derive(Default)]
+pub struct AppState {
+    inner: Mutex<Inner>,
+    /// The local stack this app started (database, worker, editor). Held
+    /// behind its own lock so a slow first start (the backend download) never
+    /// blocks the sync engine's state.
+    local: Mutex<LocalSlot>,
+    /// Folder sync against a team server, when this Mac uses one.
+    team_sync: Mutex<Option<TeamSync>>,
+    /// Active or finished in-app coding-agent runs started from `/start`.
+    agent_runs: Mutex<
+        HashMap<String, Arc<statecraft_sync_core::local_agent_run::RunningAgentHandle>>,
+    >,
+}
+
+/// Where this Mac's Statecraft runs. Read from the `deployment` key of
+/// `settings.json`, which the CLI shares, so `statecraft login --server` and
+/// the app's own choice are the same setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    /// No deployment saved: first launch. The splash asks.
+    Unchosen,
+    /// The one-machine stack.
+    ThisMac,
+    /// A team server, by its saved URLs.
+    TeamServer,
+}
+
+pub fn mode() -> Mode {
+    match statecraft_sync_core::deployment::load_override() {
+        None => Mode::Unchosen,
+        Some(o) if o.local => Mode::ThisMac,
+        Some(_) => Mode::TeamServer,
+    }
+}
+
+/// `settings.json` key holding the sync folder this Mac used before it joined
+/// a team server, so switching back restores it. A team server syncs into a
+/// folder of its own: two deployments in one folder would put two workspaces
+/// with the same slug in the same directory.
+const LOCAL_SYNC_FOLDER_KEY: &str = "localSyncFolder";
+
+/// The sync folder for a team server: `~/Statecraft-editor.example.com`.
+fn team_sync_folder(site_url: &str) -> Result<PathBuf> {
+    let host = statecraft_sync_core::deployment::display_host(site_url).replace(':', "-");
+    let home = directories::BaseDirs::new()
+        .context("no home directory")?
+        .home_dir()
+        .to_path_buf();
+    Ok(home.join(format!("Statecraft-{host}")))
+}
+
+/// The session in `store`, if it belongs to the deployment at `convex_url`. A
+/// session for another deployment (left from before a switch) is not one.
+fn session_for(store: auth::Store, convex_url: &str) -> Option<StoredAuth> {
+    let stored = auth::load_from(store).ok().flatten()?;
+    let same = stored.deployment_url.trim_end_matches('/') == convex_url.trim_end_matches('/');
+    same.then_some(stored)
+}
+
+/// The app's `statecraft sync` child on a team server, and how to stop it.
+struct TeamSync {
+    stop: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Default)]
+struct LocalSlot {
+    child: Option<tokio::process::Child>,
+    ready: Option<statecraft_sync_core::local_stack::Ready>,
+}
+
+/// Deep-link payload from `statecraft://import-components?server=…&workspace=…`,
+/// consumed by the desktop companion UI to open the local coding-agent import
+/// picker against a team server.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingImportRequest {
+    pub server: Option<String>,
+    pub workspace_ref: Option<String>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// The session this app's own Convex calls use (importer commands,
+    /// `list_workspaces`). The sync daemon keeps its own copy, set alongside.
+    auth: Option<StoredAuth>,
+    /// Single in-flight browser-handoff. Clicking an OAuth / "Create
+    /// account" / "Forgot password" button overwrites any previous
+    /// pending handoff; the deep-link handler's `state` check then
+    /// silently drops the stale callback.
+    pending_handoff: Option<PendingHandoff>,
+    /// Active loopback browser-auth listener task (`begin_browser_auth`),
+    /// tagged with a monotonic generation id so a finishing task never clears
+    /// a newer replacement.
+    browser_auth_abort: Option<(u64, tokio::task::AbortHandle)>,
+    next_browser_auth_id: u64,
+    /// Canonical paths the user has picked via the daemon-owned folder-import
+    /// picker (`pick_import_folder`, issue #223). `start_folder_import_serve`
+    /// serves only a root in this set, so the "which folder gets served" trust
+    /// decision lives in the daemon + a native OS dialog, never in editor JS.
+    /// Grows for the app's lifetime; entries are cheap (a few `PathBuf`s).
+    authorized_import_roots: Vec<PathBuf>,
+    /// Remembers which local folder each folder-import run is serving, keyed by
+    /// runId (issue #223). A DS-import run publishes in a separate, later worker
+    /// step (`processPublishRun`) that needs the tree again after the analyze
+    /// socket closed; `resume_folder_import_serve` looks the path up here so the
+    /// user doesn't have to re-pick. In-memory only: the path never leaves the
+    /// machine, and a restart just falls back to a re-pick prompt.
+    folder_import_paths: HashMap<String, PathBuf>,
+    /// An editor page a `statecraft://open` link asked for before the editor
+    /// had loaded (a cold start). `load_editor` takes it, so the splash hands
+    /// off to that page instead of the home page.
+    pending_open_path: Option<String>,
+    /// A `statecraft://import-components` request from the browser editor on a
+    /// team server.
+    pending_import_request: Option<PendingImportRequest>,
+}
+
+impl AppState {
+    /// What the tray UI shows about folder sync, read from the sync process.
+    pub async fn snapshot(&self) -> StatusSnapshot {
+        let signed_in = self.inner.lock().await.auth.is_some();
+        crate::sync_process::snapshot(signed_in)
+    }
+
+    pub async fn set_auth(&self, auth: Option<StoredAuth>) {
+        self.inner.lock().await.auth = auth;
+    }
+
+    /// The configured sync folder.
+    pub fn folder(&self) -> Option<PathBuf> {
+        statecraft_sync_core::settings::load_sync_folder()
+    }
+
+    /// Ask the sync process to sync now, adopting any folder change.
+    pub fn sync_now(&self) -> Result<(), String> {
+        crate::sync_process::sync_now()
+    }
+
+    /// Record a pending browser-handoff. Overwrites any previous entry:
+    /// clicking "Continue with Google" after "Continue with GitHub" means
+    /// the user changed their mind, so the earlier handoff's verifier is
+    /// dropped on the floor.
+    pub async fn set_pending_handoff(&self, state: String, code_verifier: String) {
+        self.inner.lock().await.pending_handoff = Some(PendingHandoff {
+            state,
+            code_verifier,
+            created_at: Instant::now(),
+        });
+    }
+
+    /// Consume the pending handoff matching `state` and return its
+    /// `code_verifier`. Returns `None` if no handoff is pending, if the
+    /// `state` doesn't match (stale or unsolicited deep link), or if the
+    /// entry is older than [`PENDING_HANDOFF_TTL`].
+    pub async fn take_pending_handoff(&self, state: &str) -> Option<String> {
+        let mut g = self.inner.lock().await;
+        let entry = g.pending_handoff.as_ref()?;
+        if entry.state != state {
+            return None;
+        }
+        if entry.created_at.elapsed() > PENDING_HANDOFF_TTL {
+            g.pending_handoff = None;
+            return None;
+        }
+        let verifier = entry.code_verifier.clone();
+        g.pending_handoff = None;
+        Some(verifier)
+    }
+
+    pub async fn next_browser_auth_generation(&self) -> u64 {
+        let mut g = self.inner.lock().await;
+        if let Some((_, prev)) = g.browser_auth_abort.take() {
+            prev.abort();
+        }
+        g.next_browser_auth_id = g.next_browser_auth_id.wrapping_add(1);
+        g.next_browser_auth_id
+    }
+
+    pub async fn set_browser_auth_abort(&self, id: u64, handle: tokio::task::AbortHandle) {
+        let mut g = self.inner.lock().await;
+        if g.next_browser_auth_id == id {
+            g.browser_auth_abort = Some((id, handle));
+        } else {
+            handle.abort();
+        }
+    }
+
+    pub async fn clear_browser_auth_abort(&self, id: u64) {
+        let mut g = self.inner.lock().await;
+        if g.browser_auth_abort.as_ref().is_some_and(|(cur, _)| *cur == id) {
+            g.browser_auth_abort = None;
+        }
+    }
+
+    pub async fn cancel_browser_auth(&self) {
+        let mut g = self.inner.lock().await;
+        if let Some((_, prev)) = g.browser_auth_abort.take() {
+            prev.abort();
+        }
+    }
+
+    pub async fn has_pending_browser_auth(&self) -> bool {
+        self.inner.lock().await.browser_auth_abort.is_some()
+    }
+
+    /// Consume the pending handoff's `code_verifier` without matching a
+    /// `state`. Used by the local daemon-provisioning flow (issue #221),
+    /// where the tray both generates and redeems the handoff in-process.
+    /// There is no browser round-trip echoing `state` back, so there is
+    /// nothing to match against. Single-slot; returns `None` when nothing is
+    /// pending
+    /// or the entry has expired past [`PENDING_HANDOFF_TTL`].
+    pub async fn take_pending_handoff_any(&self) -> Option<String> {
+        let mut g = self.inner.lock().await;
+        let entry = g.pending_handoff.as_ref()?;
+        if entry.created_at.elapsed() > PENDING_HANDOFF_TTL {
+            g.pending_handoff = None;
+            return None;
+        }
+        let verifier = entry.code_verifier.clone();
+        g.pending_handoff = None;
+        Some(verifier)
+    }
+
+    /// Record a folder the user picked via the daemon-owned import picker
+    /// (`pick_import_folder`). `start_folder_import_serve` will only serve a
+    /// root that appears here, so a compromised or hostile editor origin can't
+    /// hand the daemon an arbitrary path (`/`, `$HOME`) it never chose. Store
+    /// the canonical path so the membership check is stable across `.`/symlink
+    /// spellings.
+    pub async fn record_import_root(&self, path: PathBuf) {
+        let mut g = self.inner.lock().await;
+        if !g.authorized_import_roots.contains(&path) {
+            g.authorized_import_roots.push(path);
+        }
+    }
+
+    /// True if `path` (already canonicalized by the caller) was recorded by
+    /// `record_import_root` this session.
+    pub async fn is_authorized_import_root(&self, path: &std::path::Path) -> bool {
+        self.inner
+            .lock()
+            .await
+            .authorized_import_roots
+            .iter()
+            .any(|p| p == path)
+    }
+
+    /// Remember the folder a given folder-import run is serving, so a later
+    /// `resume_folder_import_serve` (DS publish step, issue #223) can re-serve
+    /// without a re-pick. `path` is the canonical, already-authorized root.
+    pub async fn record_folder_import_path(&self, run_id: String, path: PathBuf) {
+        self.inner.lock().await.folder_import_paths.insert(run_id, path);
+    }
+
+    /// Remember an editor path for the splash to open. See `pending_open_path`.
+    pub async fn set_pending_open_path(&self, path: String) {
+        self.inner.lock().await.pending_open_path = Some(path);
+    }
+
+    pub async fn set_pending_import_request(&self, req: PendingImportRequest) {
+        self.inner.lock().await.pending_import_request = Some(req);
+    }
+
+    pub async fn take_pending_import_request(&self) -> Option<PendingImportRequest> {
+        self.inner.lock().await.pending_import_request.take()
+    }
+
+    pub async fn take_pending_open_path(&self) -> Option<String> {
+        self.inner.lock().await.pending_open_path.take()
+    }
+
+    /// The folder remembered for `run_id`, or `None` if this session never
+    /// served it (e.g. the app was restarted). The caller then prompts a
+    /// re-pick.
+    pub async fn folder_import_path(&self, run_id: &str) -> Option<PathBuf> {
+        self.inner.lock().await.folder_import_paths.get(run_id).cloned()
+    }
+
+    /// Build a Convex client seeded with the currently stored auth. Returns
+    /// `None` when the user isn't signed in. The importer commands call
+    /// this rather than reaching into the engine pool, because the importer
+    /// doesn't need (or want) to re-use the same client instance. Signatures
+    /// are cheap to rebuild and Arc-shared state lives inside the client via
+    /// its internal Mutex-wrapped token.
+    pub async fn build_client(&self) -> Option<ConvexHttpClient> {
+        let g = self.inner.lock().await;
+        let auth = g.auth.as_ref()?;
+        Some(
+            ConvexHttpClient::new(auth.deployment_url.clone())
+                .with_token(&auth.token)
+                .with_refresh_token(auth.refresh_token.clone())
+                .with_persist_callback(auth::persist_refresh_callback())
+                .with_load_callback(auth::load_callback()),
+        )
+    }
+}
+
+impl AppState {
+    /// Start the local stack if it is not running, sign in as its user, and
+    /// return the editor URL. Idempotent and serialised: the splash's
+    /// `load_editor` and the startup bootstrap both call it, and a second
+    /// caller waits for the first. A stack started elsewhere (`statecraft
+    /// local start`) is adopted rather than duplicated.
+    pub async fn ensure_local_stack(&self) -> Result<String> {
+        use statecraft_sync_core::local_stack;
+        let mut slot = self.local.lock().await;
+        let alive = match slot.child.as_mut() {
+            Some(child) => child.try_wait().ok().flatten().is_none(),
+            None => false,
+        };
+        if let (true, Some(ready)) = (alive, slot.ready.as_ref()) {
+            if let Some(url) = ready.editor_url.clone() {
+                return Ok(url);
+            }
+        }
+        if let Some((_, ready)) = local_stack::running() {
+            if !alive {
+                // Running, but not ours (started from the CLI). Use it.
+                let auth = local_stack::adopt(&ready).await?;
+                self.set_auth(Some(auth)).await;
+                slot.ready = Some(ready.clone());
+                return ready.editor_url.context("local stack has no editor");
+            }
+        }
+        let log = local_stack::launcher_log()?;
+        let (child, ready) =
+            local_stack::start(
+                // The stack runs folder sync as its `sync` child.
+                &local_stack::StartOptions { sync: true, ..Default::default() },
+                std::process::Stdio::from(log),
+            )
+            .await?;
+        let auth = local_stack::adopt(&ready).await?;
+        self.set_auth(Some(auth)).await;
+        let url = ready.editor_url.clone().context("local stack has no editor")?;
+        slot.child = Some(child);
+        slot.ready = Some(ready);
+        Ok(url)
+    }
+
+    /// Stop the local stack if this app started it. Called on quit and when
+    /// joining a team server.
+    pub async fn stop_local_stack(&self, grace: Duration) {
+        let mut slot = self.local.lock().await;
+        if let Some(mut child) = slot.child.take() {
+            tracing::info!("stopping the local stack");
+            statecraft_sync_core::local_stack::terminate(&child);
+            let _ = tokio::time::timeout(grace, child.wait()).await;
+        }
+        slot.ready = None;
+    }
+
+    /// Start folder sync against the team server, if this Mac uses one, the
+    /// app is signed in, and it is not already running. The CLI half of the
+    /// session (`cli-auth.json`) is minted from the app's here, so the child
+    /// never borrows the app's refresh token.
+    pub async fn start_team_sync(&self) {
+        let Some(server) = statecraft_sync_core::deployment::team_server() else {
+            return;
+        };
+        if self.inner.lock().await.auth.is_none() {
+            return;
+        }
+        let mut slot = self.team_sync.lock().await;
+        if slot.as_ref().is_some_and(|t| !t.task.is_finished()) {
+            return;
+        }
+        if session_for(auth::Store::Cli, &server.convex_url).is_none() {
+            if let Err(err) = auth::provision_from(auth::Store::Tray, auth::Store::Cli).await {
+                // `statecraft sync` tries the same on start, so this is not fatal.
+                tracing::warn!("could not mint a session for folder sync: {err:#}");
+            }
+        }
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(supervise_team_sync(stop_rx));
+        *slot = Some(TeamSync { stop, task });
+    }
+
+    /// Stop the team server's folder sync, waiting for it to exit.
+    pub async fn stop_team_sync(&self) {
+        let Some(team) = self.team_sync.lock().await.take() else {
+            return;
+        };
+        let _ = team.stop.send(());
+        let _ = team.task.await;
+    }
+
+    /// Point this Mac at the team server whose editor is at `address`. Stops
+    /// the local stack, signs this Mac out of it, and gives the server its own
+    /// sync folder. Signing in to the server is the next step.
+    pub async fn join_team_server(&self, address: &str) -> Result<()> {
+        use statecraft_sync_core::{deployment, local_stack, settings};
+        let found = deployment::discover(address).await?;
+        let was = mode();
+
+        self.cancel_browser_auth().await;
+        self.stop_team_sync().await;
+        if was != Mode::TeamServer {
+            self.stop_local_stack(Duration::from_secs(10)).await;
+            // A stack started from the CLI (`statecraft local start`) holds
+            // the sync lock too, through its sync child.
+            if let Err(err) = local_stack::stop() {
+                tracing::warn!("could not stop the local stack: {err:#}");
+            }
+            if settings::load_key(LOCAL_SYNC_FOLDER_KEY).is_none() {
+                if let Some(folder) = settings::load_sync_folder() {
+                    settings::set_key(
+                        LOCAL_SYNC_FOLDER_KEY,
+                        Some(serde_json::Value::String(folder.display().to_string())),
+                    )?;
+                }
+            }
+        }
+        // Both sessions belong to the deployment being left.
+        self.set_auth(None).await;
+        auth::clear()?;
+        deployment::save_override(&found)?;
+        let folder = team_sync_folder(&found.site_url)?;
+        std::fs::create_dir_all(&folder)
+            .with_context(|| format!("creating {}", folder.display()))?;
+        settings::save_sync_folder(&folder)?;
+        tracing::info!(
+            "joined the team server at {}; syncing into {}",
+            found.site_url,
+            folder.display()
+        );
+        Ok(())
+    }
+
+    /// Stop using a team server and go back to the local stack. The splash
+    /// then starts the stack with `load_editor`. The server's sync folder is
+    /// left where it is.
+    pub async fn use_this_mac(&self) -> Result<()> {
+        use statecraft_sync_core::{deployment, settings};
+        if mode() != Mode::TeamServer {
+            return Ok(());
+        }
+        self.cancel_browser_auth().await;
+        self.stop_team_sync().await;
+        self.set_auth(None).await;
+        auth::clear()?;
+        deployment::clear_override()?;
+        match settings::load_key(LOCAL_SYNC_FOLDER_KEY).and_then(|v| v.as_str().map(PathBuf::from)) {
+            Some(folder) => settings::save_sync_folder(&folder)?,
+            // Never had one: `statecraft sync --local` picks `~/Statecraft`.
+            None => settings::clear_sync_folder()?,
+        }
+        settings::set_key(LOCAL_SYNC_FOLDER_KEY, None)?;
+        tracing::info!("left the team server; using Statecraft on this Mac");
+        Ok(())
+    }
+}
+
+/// Keep `statecraft sync --exit-with-parent` running until told to stop:
+/// restart it with backoff when it exits, and SIGTERM it on stop. The binary
+/// is the one the local stack would use, so the app and its sync agree on
+/// version and build variant.
+async fn supervise_team_sync(mut stop: tokio::sync::oneshot::Receiver<()>) {
+    use statecraft_sync_core::local_stack;
+    const MAX_BACKOFF: Duration = Duration::from_secs(60);
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = Instant::now();
+        match spawn_team_sync() {
+            Ok(mut child) => {
+                tracing::info!("team server sync started (pid {:?})", child.id());
+                tokio::select! {
+                    status = child.wait() => {
+                        tracing::warn!("team server sync exited ({status:?}); restarting in {backoff:?}");
+                    }
+                    _ = &mut stop => {
+                        tracing::info!("stopping team server sync");
+                        local_stack::terminate(&child);
+                        if tokio::time::timeout(Duration::from_secs(10), child.wait()).await.is_err() {
+                            let _ = child.kill().await;
+                        }
+                        return;
+                    }
+                }
+            }
+            Err(err) => tracing::warn!("could not start team server sync: {err:#}"),
+        }
+        if started.elapsed() > MAX_BACKOFF {
+            backoff = Duration::from_secs(1);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = &mut stop => return,
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+fn spawn_team_sync() -> Result<tokio::process::Child> {
+    let bin = statecraft_sync_core::local_stack::statecraft_bin()
+        .context("could not find the statecraft binary")?;
+    let dir = auth::state_dir()?.join("logs");
+    std::fs::create_dir_all(&dir)?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("sync.log"))?;
+    let child = tokio::process::Command::new(bin)
+        .args(["sync", "--exit-with-parent"])
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .kill_on_drop(true)
+        .spawn()
+        .context("starting statecraft sync")?;
+    Ok(child)
+}
+
+pub async fn bootstrap(app: &tauri::AppHandle) -> Result<()> {
+    use tauri::Manager;
+    let state = app.state::<Arc<AppState>>().inner().clone();
+
+    match mode() {
+        // First launch: the splash asks where Statecraft runs.
+        Mode::Unchosen => {
+            tracing::info!("no deployment chosen yet");
+            return Ok(());
+        }
+        Mode::TeamServer => return bootstrap_team_server(&state).await,
+        Mode::ThisMac => {}
+    }
+
+    // Statecraft runs on this machine: start the local stack first, so the
+    // session read below is the local user's.
+    if let Err(err) = state.ensure_local_stack().await {
+        tracing::warn!("local stack did not start: {err:#}");
+    }
+
+    // The mirror image of the CLI's bootstrap: if this machine has only ever
+    // been signed in via `statecraft login`, borrow that session once so the
+    // app's own Convex calls work. Best-effort.
+    let stored = match auth::load()? {
+        Some(auth) => Some(auth),
+        None => match auth::provision_from(auth::Store::Cli, auth::Store::Tray).await {
+            Ok(provisioned) => provisioned,
+            Err(err) => {
+                tracing::debug!("could not provision a tray session from the CLI: {err:#}");
+                None
+            }
+        },
+    };
+    if let Some(auth) = stored {
+        state.set_auth(Some(auth)).await;
+    }
+    Ok(())
+}
+
+/// On a team server: take the app's session (or mint one from a CLI that ran
+/// `statecraft login --server`), and start folder sync if there is one.
+async fn bootstrap_team_server(state: &Arc<AppState>) -> Result<()> {
+    let Some(server) = statecraft_sync_core::deployment::team_server() else {
+        return Ok(());
+    };
+    tracing::info!("using the team server at {}", server.site_url);
+    let mut stored = session_for(auth::Store::Tray, &server.convex_url);
+    if stored.is_none() && session_for(auth::Store::Cli, &server.convex_url).is_some() {
+        stored = match auth::provision_from(auth::Store::Cli, auth::Store::Tray).await {
+            Ok(provisioned) => provisioned,
+            Err(err) => {
+                tracing::debug!("could not provision a tray session from the CLI: {err:#}");
+                None
+            }
+        };
+    }
+    if stored.is_some() {
+        state.set_auth(stored).await;
+        state.start_team_sync().await;
+    }
+    Ok(())
+}
+
+pub fn save_folder(folder: &std::path::Path) -> Result<()> {
+    statecraft_sync_core::settings::save_sync_folder(folder)
+}
+
+impl AppState {
+    pub async fn insert_agent_run(
+        &self,
+        run_id: String,
+        handle: Arc<statecraft_sync_core::local_agent_run::RunningAgentHandle>,
+    ) {
+        self.agent_runs.lock().await.insert(run_id, handle);
+    }
+
+    pub async fn get_agent_run_snapshot(
+        &self,
+        run_id: &str,
+    ) -> Option<statecraft_sync_core::local_agent_run::LocalAgentRunSnapshot> {
+        self.agent_runs
+            .lock()
+            .await
+            .get(run_id)
+            .map(|h| h.snapshot())
+    }
+
+    pub async fn cancel_agent_run(
+        &self,
+        run_id: &str,
+    ) -> Option<statecraft_sync_core::local_agent_run::LocalAgentRunSnapshot> {
+        let handle = self.agent_runs.lock().await.get(run_id).cloned()?;
+        handle.cancel();
+        Some(handle.snapshot())
+    }
+}
+

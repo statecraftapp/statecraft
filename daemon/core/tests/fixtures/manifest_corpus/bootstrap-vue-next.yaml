@@ -1,0 +1,41 @@
+name: bootstrap-vue-next
+slug: bootstrap-vue-next
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@bvn/"
+    path: packages/bootstrap-vue-next/src/
+
+build:
+  framework: vue
+  # Bootstrap 5's stylesheet is a peer dependency, not something this package
+  # emits — the components are markup and class names and nothing else. Import
+  # the compiled `bootstrap.css` rather than the SCSS entry: the repo's own
+  # `styles.scss` only adds its overrides on top.
+  entrySource: |
+    import 'bootstrap/dist/css/bootstrap.css';
+    export {
+      BButton, BCard, BCardBody, BCardTitle, BCardText,
+      BFormInput, BFormCheckbox, BFormSelect, BBadge, BAlert,
+      BProgress, BProgressBar, BSpinner, BTable, BAvatar,
+      BListGroup, BListGroupItem, BNavbar, BNavbarBrand,
+    } from '@bvn/components';
+  extraPackages:
+    sass: "^1.80.0"
+
+scope: [BButton, BCard, BCardBody, BCardTitle, BCardText, BFormInput, BFormCheckbox, BFormSelect, BBadge, BAlert, BProgress, BProgressBar, BSpinner, BTable, BAvatar, BListGroup, BListGroupItem, BNavbar, BNavbarBrand]
+
+components:
+  - {label: Button, tagName: BButton, category: Form, snippet: "<div><b-button variant=\"primary\">Continue</b-button> <b-button variant=\"secondary\">Save and exit</b-button> <b-button variant=\"danger\">Delete</b-button></div>"}
+  - {label: Card, tagName: BCard, category: Layout, snippet: "<b-card title=\"Monthly revenue\" style=\"width:360px\"><b-card-text>£42,180 in the period 1 to 31 August 2026.</b-card-text></b-card>"}
+  - {label: Form input, tagName: BFormInput, category: Form, snippet: "<b-form-input placeholder=\"name@example.com\" style=\"width:320px\" />"}
+  - {label: Form checkbox, tagName: BFormCheckbox, category: Form, snippet: "<b-form-checkbox :model-value=\"true\">Send me a receipt</b-form-checkbox>"}
+  - {label: Badge, tagName: BBadge, category: Data, snippet: "<div><b-badge variant=\"success\">Paid</b-badge> <b-badge variant=\"warning\">Due</b-badge> <b-badge variant=\"danger\">Overdue</b-badge></div>"}
+  - {label: Alert, tagName: BAlert, category: Feedback, snippet: "<b-alert :model-value=\"true\" variant=\"warning\">Settle by 31 January 2027.</b-alert>"}
+  - {label: Progress, tagName: BProgress, category: Feedback, snippet: "<b-progress style=\"width:320px\"><b-progress-bar :value=\"64\" /></b-progress>"}
+  - {label: Spinner, tagName: BSpinner, category: Feedback, snippet: "<b-spinner />"}
+  - {label: Avatar, tagName: BAvatar, category: Data, snippet: "<div><b-avatar text=\"DW\" /> <b-avatar text=\"PS\" variant=\"primary\" /></div>"}
+  - {label: List group, tagName: BListGroup, category: Data, snippet: "<b-list-group style=\"width:320px\"><b-list-group-item>Priya Shah</b-list-group-item><b-list-group-item>Tom Reed</b-list-group-item></b-list-group>"}
+  - {label: Table, tagName: BTable, category: Data, snippet: "<b-table style=\"width:420px\" :items=\"[{name:'Priya Shah',status:'Paid'},{name:'Tom Reed',status:'Due'}]\" />"}

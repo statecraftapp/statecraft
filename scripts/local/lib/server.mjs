@@ -1,0 +1,352 @@
+// Serves the prebuilt editor and canvas.
+//
+// The canvas runs user code in a cross-origin iframe and the bridge checks
+// `event.origin` both ways (src/bridge/origins.ts), so the editor and canvas
+// are always two origins:
+//
+//   one machine   http://editor.localhost:6310 (with the play viewer on
+//                 http://play.localhost:6310) and http://canvas.localhost:6311,
+//                 one loopback server per port (`startStaticServer`)
+//   team server   editor.<domain>, canvas.<domain>, play.<domain> and the
+//                 backend's own hosts, all on one port, routed by Host header
+//                 (`startRouter`)
+//
+// Every page server:
+//
+// - injects `window.__STATECRAFT_CONFIG__` into the HTML it serves (see
+//   src/lib/runtimeConfig.ts), and serves the public part as `/config.json`
+//   so the CLI can find a team server's backend from its editor URL. Only a
+//   local editor's injected copy carries the sign-in secret: not the canvas,
+//   and not the play viewer, which renders shared design-system and state
+//   code in same-origin srcdoc frames.
+// - proxies `/api/ds-assets/*` to the backend's HTTP actions, so code-split
+//   design-system bundles load same-origin.
+// - refuses any Host header it does not serve. Without that, a site using
+//   DNS rebinding could point its own hostname at 127.0.0.1 and read the
+//   editor page, secret included, as same-origin.
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import path from 'node:path';
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.wasm': 'application/wasm',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+};
+
+// Which of `hostnames` a request is for, or null if none. Bare loopback
+// names answer as the first.
+function siteFor(hostHeader, port, hostnames) {
+  if (!hostHeader) return null;
+  const host = hostHeader.toLowerCase();
+  const named = hostnames.find((h) => host === `${h}:${port}`);
+  if (named) return named;
+  return ['localhost', '127.0.0.1', '[::1]'].some((h) => host === `${h}:${port}`) ? hostnames[0] : null;
+}
+
+// What `/config.json` returns: everything a client needs to find the backend,
+// and nothing secret.
+const PUBLIC_CONFIG_KEYS = ['convexUrl', 'convexSiteUrl', 'editorOrigin', 'canvasOrigin', 'playOrigin', 'version'];
+
+function injectConfig(html, config) {
+  // `<` is escaped so no config value can close the script element.
+  const json = JSON.stringify(config).replace(/</g, '\\u003c');
+  const tag = `<script>window.__STATECRAFT_CONFIG__=${json};</script>`;
+  return html.includes('<head>') ? html.replace('<head>', `<head>${tag}`) : tag + html;
+}
+
+// Single-file cap on `/api/storage/upload` when proxied through the team
+// server's router. Every `record` mutation enforces a tighter per-feature cap
+// (2 MB–30 MB), and `convex/storageSweep.ts` reaps blobs whose `record` never
+// arrives; this stops a single unrecorded upload from writing gigabytes to disk
+// before the sweep runs.
+export const MAX_STORAGE_UPLOAD_BYTES = 32 * 1024 * 1024;
+
+// Host is rewritten to the upstream's. The Convex backend builds absolute URLs
+// (storage, auth redirects) from its `--convex-origin` / `--convex-site` flags,
+// not from Host, so nothing depends on the public one surviving.
+function proxy(req, res, upstreamOrigin, { maxUploadBytes = 0 } = {}) {
+  const target = new URL(req.url, upstreamOrigin);
+  const cap = maxUploadBytes > 0 && target.pathname.startsWith('/api/storage/upload') ? maxUploadBytes : 0;
+  if (cap > 0) {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > cap) {
+      res.on('finish', () => req.destroy());
+      res.writeHead(413, { 'Content-Type': 'text/plain', Connection: 'close' });
+      res.end('Upload exceeds maximum size');
+      return;
+    }
+  }
+  const upstream = http.request(
+    target,
+    { method: req.method, headers: { ...req.headers, host: target.host } },
+    (up) => {
+      res.writeHead(up.statusCode ?? 502, up.headers);
+      up.pipe(res);
+    },
+  );
+  upstream.on('error', () => {
+    if (!res.headersSent) res.writeHead(502);
+    res.end('Backend unavailable');
+  });
+  if (cap > 0) {
+    let seen = 0;
+    let over = false;
+    req.on('data', (chunk) => {
+      if (over) return;
+      seen += chunk.length;
+      if (seen > cap) {
+        over = true;
+        req.pause();
+        upstream.destroy();
+        res.on('finish', () => req.destroy());
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'text/plain', Connection: 'close' });
+        }
+        res.end('Upload exceeds maximum size');
+        return;
+      }
+      if (!upstream.write(chunk)) req.pause();
+    });
+    upstream.on('drain', () => {
+      if (!over) req.resume();
+    });
+    req.on('end', () => {
+      if (!over) upstream.end();
+    });
+    req.on('error', () => upstream.destroy());
+    return;
+  }
+  req.pipe(upstream);
+}
+
+// WebSocket (and any other Upgrade) pass-through: replay the request head to
+// the upstream and splice the two sockets together.
+function proxyUpgrade(req, socket, head, upstreamOrigin) {
+  const target = new URL(upstreamOrigin);
+  const upstream = net.connect(Number(target.port || 80), target.hostname, () => {
+    const lines = [`${req.method} ${req.url} HTTP/${req.httpVersion}`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const name = req.rawHeaders[i];
+      const value = name.toLowerCase() === 'host' ? target.host : req.rawHeaders[i + 1];
+      lines.push(`${name}: ${value}`);
+    }
+    upstream.write(lines.join('\r\n') + '\r\n\r\n');
+    if (head?.length) upstream.write(head);
+    socket.pipe(upstream).pipe(socket);
+  });
+  const close = () => {
+    socket.destroy();
+    upstream.destroy();
+  };
+  upstream.on('error', close);
+  socket.on('error', close);
+}
+
+function portError(err, port) {
+  if (err?.code === 'EADDRINUSE') {
+    return new Error(`Port ${port} is already in use. Stop whatever is using it, or pass a different port.`);
+  }
+  return err;
+}
+
+/**
+ * A request handler for one page origin (editor, play or canvas).
+ *
+ * @param {object} opts
+ * @param {string} opts.root        directory to serve
+ * @param {string} opts.indexFile   HTML entry served for `/` and unknown routes
+ * @param {object} opts.config      injected as window.__STATECRAFT_CONFIG__
+ * @param {string} opts.siteUrl     backend HTTP actions origin, for the proxy
+ * @param {object} [opts.headers]   extra headers on every HTML response
+ */
+export function createStaticHandler({ root, indexFile, config, siteUrl, headers = {} }) {
+  const rootAbs = path.resolve(root);
+  const indexHtml = injectConfig(fs.readFileSync(path.join(rootAbs, indexFile), 'utf8'), config);
+  const publicConfig = JSON.stringify(
+    Object.fromEntries(PUBLIC_CONFIG_KEYS.filter((k) => config[k] != null).map((k) => [k, config[k]])),
+  );
+
+  return (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://local');
+    if (url.pathname.startsWith('/api/ds-assets/')) {
+      proxy(req, res, siteUrl);
+      return;
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.writeHead(405).end();
+      return;
+    }
+    if (url.pathname === '/config.json') {
+      res.writeHead(200, {
+        'Content-Type': MIME['.json'],
+        'Cache-Control': 'no-cache',
+        'Access-Control-Allow-Origin': '*',
+      });
+      res.end(req.method === 'HEAD' ? undefined : publicConfig);
+      return;
+    }
+    const rel = decodeURIComponent(url.pathname);
+    const file = path.resolve(rootAbs, '.' + rel);
+    const inRoot = file === rootAbs || file.startsWith(rootAbs + path.sep);
+    let isFile = false;
+    if (inRoot) {
+      try {
+        isFile = fs.statSync(file).isFile();
+      } catch {
+        isFile = false;
+      }
+    }
+    const servesIndex = !isFile || file === path.join(rootAbs, indexFile);
+    if (servesIndex) {
+      // Unknown paths are client-side routes. A path that looks like a file
+      // (has an extension) and is missing is a real 404, so a broken asset
+      // reference does not come back as HTML with a 200.
+      if (!isFile && path.extname(rel) && rel !== '/') {
+        res.writeHead(404).end('Not found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': MIME['.html'], 'Cache-Control': 'no-cache', ...headers });
+      res.end(req.method === 'HEAD' ? undefined : indexHtml);
+      return;
+    }
+    const ext = path.extname(file).toLowerCase();
+    const isHtml = ext === '.html';
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] ?? 'application/octet-stream',
+      // Vite fingerprints everything under assets/, so it can be cached hard.
+      'Cache-Control': rel.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+      ...(isHtml ? headers : { 'X-Content-Type-Options': 'nosniff' }),
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+    } else if (isHtml) {
+      res.end(injectConfig(fs.readFileSync(file, 'utf8'), config));
+    } else {
+      fs.createReadStream(file).pipe(res);
+    }
+  };
+}
+
+/**
+ * One loopback server, as the one-machine stack runs it. It can answer for
+ * several host names, each with its own page handler: the editor and the play
+ * viewer share a port but are two origins, and only the editor's page may
+ * carry the sign-in secret.
+ *
+ * @param {object} opts
+ * @param {number} opts.port
+ * @param {Record<string, object>} opts.sites  hostname → `createStaticHandler`
+ *        options. The first also answers `localhost`, `127.0.0.1` and `[::1]`.
+ * @param {(req, res) => boolean} [opts.api]  for the first site only, tried
+ *        after the Host check; returns true if it handled the request
+ *        (`localApi.mjs`)
+ */
+export function startStaticServer({ port, sites, api }) {
+  const hostnames = Object.keys(sites);
+  const serve = new Map(hostnames.map((h) => [h, createStaticHandler(sites[h])]));
+  const handler = (req, res) => {
+    const site = siteFor(req.headers.host, port, hostnames);
+    if (!site) {
+      res.writeHead(421, { 'Content-Type': 'text/plain' }).end('Misdirected request');
+      return;
+    }
+    if (site === hostnames[0] && api?.(req, res)) return;
+    serve.get(site)(req, res);
+  };
+
+  // Listen on both loopback families: browsers resolve `*.localhost` to ::1
+  // or 127.0.0.1 depending on platform, and never to anything else.
+  const servers = [];
+  const listen = (address) =>
+    new Promise((resolve, reject) => {
+      const server = http.createServer(handler);
+      server.once('error', reject);
+      server.listen(port, address, () => {
+        servers.push(server);
+        resolve();
+      });
+    });
+  return (async () => {
+    await listen('127.0.0.1').catch((err) => {
+      throw portError(err, port);
+    });
+    try {
+      await listen('::1');
+    } catch (err) {
+      // No IPv6 loopback on this machine: 127.0.0.1 is enough. But if ::1 is
+      // simply taken, another server would answer every browser that resolves
+      // `*.localhost` to ::1, which is most of them. That happened during
+      // development (a stray Vite dev server on the same port), and the
+      // editor silently loaded the wrong app. So that case is fatal.
+      if (err?.code !== 'EADDRNOTAVAIL' && err?.code !== 'EAFNOSUPPORT') {
+        await Promise.all(servers.map((s) => new Promise((r) => s.close(r))));
+        throw portError(err, port);
+      }
+    }
+    return {
+      url: `http://${hostnames[0]}:${port}`,
+      close: () => Promise.all(servers.map((s) => new Promise((r) => s.close(r)))),
+    };
+  })();
+}
+
+/**
+ * The team server's single front door: one port, routed by Host header.
+ *
+ * @param {object} opts
+ * @param {number} opts.port
+ * @param {string} opts.address   interface to bind, usually 0.0.0.0
+ * @param {Record<string, ((req, res) => void) | { upstream: string }>} opts.routes
+ *        hostname (no port) → a page handler, or an origin to proxy to,
+ *        WebSockets included
+ */
+export function startRouter({ port, address, routes }) {
+  const table = new Map(Object.entries(routes).map(([h, r]) => [h.toLowerCase(), r]));
+  const lookup = (req) => {
+    const host = (req.headers.host ?? '').toLowerCase().replace(/:\d+$/, '');
+    return table.get(host);
+  };
+  const server = http.createServer((req, res) => {
+    const route = lookup(req);
+    if (!route) {
+      res.writeHead(421, { 'Content-Type': 'text/plain' }).end('Misdirected request');
+    } else if (typeof route === 'function') {
+      route(req, res);
+    } else {
+      proxy(req, res, route.upstream, { maxUploadBytes: MAX_STORAGE_UPLOAD_BYTES });
+    }
+  });
+  server.on('upgrade', (req, socket, head) => {
+    const route = lookup(req);
+    if (!route || typeof route === 'function') {
+      socket.end('HTTP/1.1 421 Misdirected Request\r\n\r\n');
+      return;
+    }
+    proxyUpgrade(req, socket, head, route.upstream);
+  });
+  return new Promise((resolve, reject) => {
+    server.once('error', (err) => reject(portError(err, port)));
+    server.listen(port, address, () =>
+      resolve({ close: () => new Promise((r) => server.close(r)) }),
+    );
+  });
+}

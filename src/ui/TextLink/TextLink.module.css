@@ -1,0 +1,28 @@
+.link {
+  color: var(--accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+.link:hover {
+  text-decoration: underline;
+}
+.quiet {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--line-soft);
+  text-underline-offset: 2px;
+}
+.quiet:hover {
+  text-decoration-color: currentColor;
+}
+.subtle {
+  color: var(--text-2);
+  background: none;
+  border: none;
+  padding: 0;
+  font: inherit;
+}
+.subtle:hover {
+  color: var(--text-0);
+  text-decoration: none;
+}

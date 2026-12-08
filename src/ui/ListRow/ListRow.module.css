@@ -1,0 +1,26 @@
+/* A ruled row in a plain list (not a Table grid): design systems, gallery entries, folder browser rows. */
+.row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-2);
+  border-bottom: 1px solid var(--line-soft);
+  min-width: 0;
+  color: inherit;
+  text-decoration: none;
+}
+.row:last-child {
+  border-bottom: 0;
+}
+.interactive {
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 120ms ease;
+}
+.interactive:hover {
+  background: var(--fill-hover);
+}
+.selected,
+.selected:hover {
+  background: var(--tint-accent);
+}

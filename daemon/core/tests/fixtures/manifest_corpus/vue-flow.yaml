@@ -1,0 +1,26 @@
+name: Vue Flow
+slug: vue-flow
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@vf/"
+    path: packages/core/src/
+
+build:
+  framework: vue
+  # Token-only CSS: two plain stylesheets of custom properties, no preprocessor
+  # anywhere, in a Turborepo. `theme-default.css` is the one that carries the look;
+  # `style.css` is structural and a node graph with only the second renders as a
+  # heap of unpositioned divs.
+  entrySource: |
+    import '@vf/style.css';
+    import '@vf/theme-default.css';
+    export { VueFlow, Handle, Panel } from '@vf/index';
+
+scope: [VueFlow, Handle, Panel]
+
+components:
+  - {label: Vue Flow canvas, tagName: VueFlow, category: Layout, snippet: "<div style=\"width:520px;height:220px\"><vue-flow :nodes=\"[{id:'1',position:{x:20,y:20},data:{label:'Submit return'}},{id:'2',position:{x:260,y:120},data:{label:'HMRC receipt'}}]\" :edges=\"[{id:'e1-2',source:'1',target:'2'}]\" :fit-view-on-init=\"true\" /></div>"}
+  - {label: Panel, tagName: Panel, category: Layout, snippet: "<div style=\"width:520px;height:180px;position:relative\"><vue-flow :nodes=\"[]\" :edges=\"[]\"><panel position=\"top-right\">Two nodes, one edge</panel></vue-flow></div>"}

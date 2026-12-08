@@ -1,0 +1,649 @@
+/* The Properties inspector's own pieces: the floating frame, its panel and
+   header, property rows, compact fields, swatches, chips and the anchored
+   dropdowns. Transcribed from the inline styles in PropertiesPanel and its
+   satellites, and from App.css (.selection-inspector, .inspector-hint,
+   .color-well, .input). */
+
+/* ---- Frame ---------------------------------------------------------------- */
+
+/* Floats over the top-right of the canvas, below the StatusToolbar and clear of
+   the bottom-centre PanelDock. HIG vibrancy (issue #192). z-index is set from
+   the dock's shared focus order. */
+.window {
+  position: fixed;
+  top: 4.25rem;
+  right: 0.75rem;
+  bottom: 5.5rem;
+  width: 320px;
+  display: flex;
+  flex-direction: column;
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--material-highlight);
+  overflow: hidden;
+}
+
+/* One-time hint where the inspector appears. Fades in, never takes a click. */
+.hint {
+  position: fixed;
+  top: 4rem;
+  right: 0.75rem;
+  z-index: 35;
+  max-width: 260px;
+  padding: var(--space-2-5) var(--space-3-5);
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--material-highlight);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+  animation: hintFade 0.4s ease both;
+}
+@keyframes hintFade {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.inline {
+  display: flex;
+  flex-direction: column;
+}
+.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.header {
+  padding: var(--space-4);
+  border-bottom: 1px solid var(--border-muted);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.headerTop {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.headerEyebrow {
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+/* ---- Sections and rows ---------------------------------------------------- */
+
+.sectionHeader {
+  padding-top: var(--space-5);
+  padding-bottom: var(--space-1);
+  border-top: 1px solid var(--border-muted);
+  margin-top: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-0-5);
+}
+/* First section: the element header's bottom rule already separates it. */
+.sectionHeaderFirst {
+  padding-top: 0;
+  border-top: none;
+  margin-top: 0;
+}
+.sectionTitle {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-0);
+  letter-spacing: 0.01em;
+}
+.sectionDescription {
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+  line-height: 1.4;
+}
+
+.groupSummary {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--text-2);
+  cursor: pointer;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: var(--space-1) 0;
+  user-select: none;
+}
+.groupBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding-top: var(--space-2);
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+}
+.gap1 { gap: var(--space-1); }
+.gap15 { gap: var(--space-1-5); }
+.gap2 { gap: var(--space-2); }
+.label {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.caps {
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.labelRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.grid {
+  display: grid;
+  /* minmax(0, …) lets the inputs shrink to the column instead of forcing the
+     grid wider than the panel. */
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-1-5);
+}
+
+/* ---- Fields --------------------------------------------------------------- */
+
+.field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.fieldGrow {
+  flex: 1;
+  min-width: 0;
+}
+.fieldIcon {
+  position: absolute;
+  left: 8px;
+  color: var(--text-2);
+  display: flex;
+}
+.input {
+  width: 100%;
+  min-height: 28px;
+  padding: var(--space-2);
+  border-radius: var(--r-btn);
+  border: 1px solid var(--border-muted);
+  background-color: var(--ink-0);
+  color: var(--text-0);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.input:hover {
+  border-color: var(--text-2);
+}
+.input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background-color: var(--ink-1);
+}
+.withIcon {
+  padding-left: 32px;
+}
+/* Two or four per row in the spacing box; the icon sits closer in. */
+.withIconCompact {
+  padding-left: 26px;
+}
+/* Nothing declared: the field is showing a computed or placeholder value. */
+.muted {
+  font-style: italic;
+  color: var(--text-2);
+}
+.unit {
+  width: 64px;
+  padding: 0 var(--space-1);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  cursor: pointer;
+}
+.unitCompact {
+  width: 52px;
+}
+
+/* W / H frame size field: a recessed chip with a letter prefix and a menu toggle. */
+.dimension {
+  display: flex;
+  align-items: center;
+  background: var(--ink-1);
+  border-radius: var(--r-card);
+  padding-left: var(--space-1-5);
+}
+.dimensionPrefix {
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+  user-select: none;
+}
+.dimensionInput {
+  width: 3.25rem;
+  min-width: 0;
+  min-height: 28px;
+  padding: var(--space-0-5) var(--space-1);
+  border: none;
+  border-radius: var(--r-btn);
+  background: transparent;
+  color: var(--text-0);
+  font-family: var(--font-sans);
+  font-size: var(--fs-xs);
+}
+.dimensionInput:focus {
+  outline: none;
+}
+.dimensionFull {
+  width: auto;
+  flex: 1;
+}
+.dimensionMenu {
+  cursor: pointer;
+  padding: 0 var(--space-1-5);
+  font-size: var(--fs-3xs);
+  color: var(--text-2);
+}
+
+/* ---- Colour --------------------------------------------------------------- */
+
+/* Native <input type="color"> as a filled swatch. The UA shadow DOM pads the
+   swatch wrapper and borders the swatch; zero both and clip so the colour
+   reaches the rounded edges. */
+.colorWell {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  overflow: hidden;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--r-card);
+  cursor: pointer;
+  background: transparent;
+}
+.colorWell::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.colorWell::-webkit-color-swatch {
+  border: none;
+}
+.colorWell::-moz-color-swatch {
+  border: none;
+}
+/* Present for its picker only; a swatch button proxies clicks to it. */
+.colorWellHidden {
+  position: absolute;
+  width: 0;
+  height: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.swatch {
+  padding: 0;
+  border-radius: var(--r-card);
+  background-color: var(--swatch);
+  border: 1px solid var(--border-muted);
+  outline: none;
+  outline-offset: 1px;
+  cursor: pointer;
+}
+.swatchSm {
+  width: 20px;
+  height: 20px;
+}
+.swatchMd {
+  width: 24px;
+  height: 24px;
+}
+.swatchRound {
+  border-radius: 50%;
+  border-color: var(--swatch-border, var(--border-muted));
+}
+.swatchActive {
+  outline: 2px solid var(--accent);
+}
+/* No colour: a checkerboard, distinct from a deliberate white. */
+.swatchEmpty {
+  background-color: transparent;
+  background-image:
+    linear-gradient(45deg, color-mix(in srgb, var(--black) 18%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--black) 18%, transparent) 75%),
+    linear-gradient(45deg, color-mix(in srgb, var(--black) 18%, transparent) 25%, transparent 25%, transparent 75%, color-mix(in srgb, var(--black) 18%, transparent) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 4px 4px;
+}
+
+/* ---- Chips ---------------------------------------------------------------- */
+
+.chipRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  transition: opacity 120ms ease;
+}
+.chipRowDimmed {
+  opacity: 0.5;
+}
+
+.tokenChip {
+  min-width: 28px;
+  height: 22px;
+  padding: 0 var(--space-2);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  border-radius: var(--r-card);
+  background-color: var(--ink-2);
+  color: var(--text-2);
+  border: 1px solid var(--border-muted);
+  cursor: pointer;
+}
+.tokenChip[data-active] {
+  background-color: var(--accent);
+  color: var(--ink-0);
+}
+.tokenChip:disabled {
+  cursor: default;
+}
+
+.inlineChip {
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-medium);
+  padding: 1px var(--space-1-5);
+  border-radius: var(--r-btn);
+  background: var(--ink-2);
+  color: var(--text-2);
+  text-transform: none;
+  letter-spacing: 0;
+}
+.inlineChipMono {
+  font-family: var(--font-mono);
+}
+
+/* Discrete option chips: each value its own bordered button, not segments of
+   one track (which read as a single button). Wraps inside the inspector. */
+.options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  margin-bottom: var(--space-1);
+}
+.option {
+  flex: 0 0 auto;
+  min-width: 28px;
+  height: 24px;
+  padding: 0 var(--space-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  border-radius: var(--r-btn);
+  background: var(--ink-1);
+  color: var(--text-2);
+  border: 1px solid var(--border-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.option[aria-checked='true'] {
+  background: var(--sc-selection);
+  color: var(--white);
+  border-color: var(--sc-selection);
+}
+
+/* An inset track of equal-width segments: icon toggles and breakpoint tabs. */
+.track {
+  display: flex;
+  gap: var(--space-0-5);
+  background-color: var(--ink-2);
+  padding: var(--space-0-5);
+  border-radius: var(--r-btn);
+}
+.iconTrack {
+  margin-bottom: var(--space-1);
+}
+.segment {
+  flex: 1;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  border-radius: calc(var(--r-btn) - 2px);
+  cursor: pointer;
+  box-shadow: none;
+}
+.segment[aria-checked='true'],
+.segment[aria-selected='true'] {
+  background: var(--ink-0);
+  color: var(--text-0);
+  box-shadow: var(--shadow-drop-sm);
+}
+.iconSegment {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-1-5) var(--space-1);
+}
+.tabSegment {
+  position: relative;
+  padding: var(--space-1) var(--space-1-5);
+  font-size: var(--fs-2xs);
+  font-weight: 400;
+  text-transform: none;
+}
+.tabSegment[aria-selected='true'] {
+  font-weight: 600;
+}
+.dot {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* ---- Toggles -------------------------------------------------------------- */
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: var(--r-btn);
+  border: 1px solid var(--border-muted);
+  color: var(--text-2);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.toggleSm {
+  width: 22px;
+  height: 22px;
+}
+.toggleMd {
+  width: 28px;
+  height: 28px;
+}
+.tint {
+  background: transparent;
+}
+.tint[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+.solid {
+  background: var(--ink-2);
+}
+.solid[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--white);
+}
+
+/* Min / Max beside a size field. Set: accent outline and a dot. Open: filled. */
+.constraint {
+  position: relative;
+  min-width: 36px;
+  padding: 0 var(--space-2);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  border: 1px solid var(--border-muted);
+  background: transparent;
+  color: var(--text-2);
+  border-radius: var(--r-btn);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.constraintSet {
+  border-color: var(--accent);
+  background: var(--ink-2);
+  color: var(--accent);
+}
+.constraint[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--ink-0);
+}
+.constraintDot {
+  position: absolute;
+  top: 3px;
+  right: 4px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+/* ---- Dropdowns ------------------------------------------------------------ */
+
+.anchor {
+  position: relative;
+}
+.anchorFull {
+  width: 100%;
+}
+.anchored {
+  position: absolute;
+  top: calc(100% + var(--space-1));
+  left: 0;
+  z-index: 50;
+}
+.anchoredStretch {
+  right: 0;
+}
+.anchoredEnd {
+  left: auto;
+  right: 0;
+}
+
+.trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1-5);
+  width: 100%;
+  padding: 5px var(--space-2);
+  font-size: var(--fs-xs);
+  border-radius: var(--r-btn);
+  border: 1px solid var(--border-muted);
+  background: var(--ink-0);
+  color: var(--text-0);
+  cursor: pointer;
+}
+.triggerValue {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  min-width: 0;
+}
+.triggerEnd {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-shrink: 0;
+}
+.chevron {
+  display: flex;
+  color: var(--text-2);
+}
+
+/* ---- Linked items --------------------------------------------------------- */
+
+.linked {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-2);
+  background: var(--ink-2);
+  border-radius: var(--r-btn);
+  font-size: var(--fs-sm);
+}
+.linkedOpen {
+  background: none;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 0;
+  flex: 1;
+}
+.linkedTitle {
+  font-weight: var(--fw-medium);
+}
+.linkedMeta {
+  font-size: var(--fs-2xs);
+  color: var(--text-2);
+}
+
+/* The element a transition starts from: <tag> @ state. */
+.elementChip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  height: 28px;
+  background: var(--ink-2);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--r-btn);
+  padding: 0 var(--space-2-5);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 80ms ease, border-color 80ms ease, color 80ms ease;
+}
+.elementChip:hover {
+  background: var(--fill-hover);
+  border-color: var(--accent);
+  color: var(--text-0);
+}
+.elementChipCode {
+  font-family: monospace;
+  color: inherit;
+}
+.elementChipAt {
+  color: var(--text-3);
+}

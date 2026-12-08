@@ -1,0 +1,224 @@
+// Unified local-machine bridge for surfaces that manage the user's computer:
+//
+// - `Account → App settings` / `Local settings` (`AccountDesktopRoute`)
+// - The `On this Mac` / `On this computer` live-manifest shelf (`OnThisMacDesignSystems`)
+//
+// In the Tauri desktop shell (`isDesktop()`), every call routes to native IPC
+// (`desktopBridge.ts`). In browser local mode (`statecraft local start` /
+// `npm run local`, where `isBrowserLocal()` holds), calls route to the editor's
+// authenticated `/local/machine/*` endpoints (`scripts/local/lib/localApi.mjs`),
+// backed by the same Rust `statecraft_sync_core` functions via `statecraft local`.
+
+import { isDesktop } from './desktop'
+import * as desktop from './desktopBridge'
+import type { DaemonStatus } from './desktopBridge'
+import type {
+  CliInstallStatus,
+  LiveDsRow,
+  LiveInitResult,
+  LocalAgentActivity,
+  LocalAgentPhase,
+  LocalAgentRunSnapshot,
+  LocalAgentRunState,
+  LocalUnregisterResult,
+  McpClientStatus,
+  McpSetupStatus,
+} from './desktopTypes'
+import {
+  isBrowserLocal,
+  localApiPost,
+  pickBrowserLocalPath,
+  pickImportFolder,
+} from './folderImport'
+
+export type {
+  DaemonStatus,
+  LocalAgentActivity,
+  LocalAgentPhase,
+  LocalAgentRunSnapshot,
+  LocalAgentRunState,
+  McpClientStatus,
+  McpSetupStatus,
+}
+
+/** True when this editor can manage local sync folder and live `statecraft.yaml` sources. */
+export function canManageLocalMachine(): boolean {
+  return isDesktop() || isBrowserLocal()
+}
+
+/** Surface-appropriate settings tab label: "App settings" in the desktop app, "Local settings" in a browser. */
+export function localSettingsLabel(): string {
+  return isDesktop() ? 'App settings' : 'Local settings'
+}
+
+/** Surface-appropriate shelf heading: "On this Mac" in the macOS desktop app, "On this computer" in a browser. */
+export function localMachineShelfTitle(): string {
+  return isDesktop() ? 'On this Mac' : 'On this computer'
+}
+
+export function getDaemonStatus(): Promise<DaemonStatus> {
+  if (isDesktop()) return desktop.getDaemonStatus()
+  return localApiPost<DaemonStatus>('machine/status')
+}
+
+export function pickSyncFolder(): Promise<string | null> {
+  if (isDesktop()) return desktop.pickSyncFolder()
+  return pickBrowserLocalPath('sync-folder')
+}
+
+export function chooseFolder(path: string): Promise<DaemonStatus> {
+  if (isDesktop()) return desktop.chooseFolder(path)
+  return localApiPost<DaemonStatus>('machine/sync-folder', { path })
+}
+
+export async function triggerSyncNow(): Promise<DaemonStatus> {
+  if (isDesktop()) {
+    const { invoke } = await import('@tauri-apps/api/core')
+    return invoke<DaemonStatus>('sync_now')
+  }
+  return localApiPost<DaemonStatus>('machine/sync-now')
+}
+
+export async function openFolder(path: string): Promise<void> {
+  if (isDesktop()) return desktop.openFolder(path)
+  await localApiPost('machine/open-path', { path, reveal: false })
+}
+
+export async function revealInFinder(path: string): Promise<void> {
+  if (isDesktop()) return desktop.revealInFinder(path)
+  await localApiPost('machine/open-path', { path, reveal: true })
+}
+
+export async function cliInstallStatus(): Promise<CliInstallStatus> {
+  if (isDesktop()) return desktop.cliInstallStatus()
+  const status = await getDaemonStatus()
+  return {
+    targetPath: status.cli_path ?? 'statecraft',
+    sourcePath: null,
+    installed: Boolean(status.cli_path),
+    otherTarget: null,
+  }
+}
+
+export function installCli(): Promise<CliInstallStatus> {
+  if (isDesktop()) return desktop.installCli()
+  return Promise.reject(new Error('CLI symlink installation is managed by the macOS desktop app.'))
+}
+
+export function uninstallCli(): Promise<CliInstallStatus> {
+  if (isDesktop()) return desktop.uninstallCli()
+  return Promise.reject(new Error('CLI symlink removal is managed by the macOS desktop app.'))
+}
+
+export async function listLiveDesignSystems(): Promise<LiveDsRow[]> {
+  if (isDesktop()) return desktop.listLiveDesignSystems()
+  const { rows } = await localApiPost<{ rows: LiveDsRow[] }>('machine/live-list')
+  return rows
+}
+
+export function pickManifestFile(): Promise<string | null> {
+  if (isDesktop()) return desktop.pickManifestFile()
+  return pickBrowserLocalPath('manifest-file')
+}
+
+export function registerLiveManifest(args: {
+  repoRoot: string
+  workspaceId: string
+  slug: string
+  manifestPath: string
+}): Promise<LiveInitResult> {
+  if (isDesktop()) return desktop.registerLiveManifest(args)
+  return localApiPost<LiveInitResult>('machine/live-register', args)
+}
+
+export async function triggerLiveBuild(
+  workspaceId: string,
+  slug: string,
+): Promise<string> {
+  if (isDesktop()) return desktop.triggerLiveBuild(workspaceId, slug)
+  const { touchedPath } = await localApiPost<{ touchedPath: string }>('machine/live-build', {
+    workspaceId,
+    slug,
+  })
+  return touchedPath
+}
+
+export function unregisterLiveSource(
+  workspaceId: string,
+  slug: string,
+  keepSidecar = false,
+): Promise<LocalUnregisterResult> {
+  if (isDesktop()) return desktop.unregisterLiveSource(workspaceId, slug, keepSidecar)
+  return localApiPost<LocalUnregisterResult>('machine/live-unregister', {
+    workspaceId,
+    slug,
+    keepSidecar,
+  })
+}
+
+export function onLiveSourcesChanged(handler: () => void): Promise<() => void> {
+  if (isDesktop()) return desktop.onLiveSourcesChanged(handler)
+  // In browser local mode, poll every 3s while the shelf is mounted so active
+  // builds and status transitions update live without requiring a page refresh.
+  const id = window.setInterval(handler, 3000)
+  return Promise.resolve(() => window.clearInterval(id))
+}
+
+export function getMcpStatus(): Promise<McpSetupStatus> {
+  if (isDesktop()) return desktop.mcpInstallStatus()
+  return localApiPost<McpSetupStatus>('machine/mcp-status')
+}
+
+export function installMcpClient(client?: string): Promise<McpSetupStatus> {
+  if (isDesktop()) return desktop.installMcp(client)
+  return localApiPost<McpSetupStatus>('machine/mcp-install', { client: client ?? null })
+}
+
+export { pickImportFolder }
+
+export function startLocalAgentImport(args: {
+  client: string
+  folder?: string | null
+  workspaceRef?: string
+  task?: import('./desktopTypes').LocalAgentTaskOptions
+}): Promise<LocalAgentRunSnapshot> {
+  if (isDesktop()) return desktop.startLocalAgentImport(args)
+  return localApiPost<LocalAgentRunSnapshot>('machine/agent-import/start', {
+    client: args.client,
+    folder: args.folder ?? null,
+    workspaceRef: args.workspaceRef ?? null,
+    task: args.task ?? null,
+  })
+}
+
+export async function getLocalAgentImport(
+  runId: string,
+): Promise<LocalAgentRunSnapshot | null> {
+  if (isDesktop()) return desktop.getLocalAgentImport(runId)
+  const { run } = await localApiPost<{ run: LocalAgentRunSnapshot | null }>(
+    'machine/agent-import/status',
+    { runId },
+  )
+  return run
+}
+
+export async function cancelLocalAgentImport(
+  runId: string,
+): Promise<LocalAgentRunSnapshot | null> {
+  if (isDesktop()) return desktop.cancelLocalAgentImport(runId)
+  const { run } = await localApiPost<{ run: LocalAgentRunSnapshot | null }>(
+    'machine/agent-import/cancel',
+    { runId },
+  )
+  return run
+}
+
+export function buildMcpImportOneLiner(
+  workspaceRef?: string,
+  workspaceCount = 1,
+): string {
+  if (workspaceRef && workspaceCount > 1) {
+    return `Import this repo's components into Statecraft (workspace ${workspaceRef})`
+  }
+  return "Import this repo's components into Statecraft"
+}

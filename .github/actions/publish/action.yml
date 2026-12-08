@@ -1,0 +1,176 @@
+name: Statecraft publish
+description: >
+  Build and publish a `kind: live` design-system bundle to Statecraft from CI.
+
+  The repo's `statecraft.yaml` is the source of truth for the build — entry,
+  framework, install, Tailwind, CSS engine and aliases all come from it, so
+  this action deliberately exposes almost no build knobs. The first publish
+  into a workspace bootstraps the design-system row from the manifest;
+  subsequent publishes rotate the bundle.
+
+  Self-contained: it checks out your repo, sets up the Node and package
+  manager your repo already declares (`.nvmrc`, `packageManager`, lockfile),
+  installs the CLI, and publishes. Dependencies are installed by the CLI from
+  the manifest's own `install:` config, so CI and your desktop daemon run the
+  identical build. Both halves can be turned off — see `checkout` and
+  `skip-install` — for a job that needs to own its own setup.
+
+inputs:
+  statecraft-token:
+    description: >
+      Workspace API token (sck_…) with the `bundle:publish` scope. Mint one in
+      the Statecraft workspace Settings → API tokens UI and store it as a
+      repository secret.
+    required: true
+  slug:
+    description: >
+      Design-system slug to publish to. Defaults to the top-level `slug:` in
+      your manifest, which is almost always what you want — pass this only to
+      publish the same repo to a differently-named row, or if your manifest
+      doesn't declare one. Needs CLI 3.4.1+ (the default `latest` has it);
+      pin an older `statecraft-cli-version` and this input is required.
+    required: false
+    default: ''
+  manifest:
+    description: Path to `statecraft.yaml`, relative to the repo root.
+    required: false
+    default: statecraft.yaml
+  clear-pending-edits:
+    description: >
+      Resolve the design system's pending component edits as part of this
+      publish (issue #164 decision 11).
+
+      Publish is when `statecraft.yaml` and its bundle become true, so it is
+      also when a component edit that has landed in the repo stops being
+      "pending". Off by default because it is destructive and workspace-wide:
+      it clears ALL of that design system's pending edits, including ones this
+      publish did not contain, and clearing an edit deletes its component
+      project — frames, version history and comments. Turn it on only in a CI
+      job that runs after the edits have actually merged.
+    required: false
+    default: 'false'
+  skip-install:
+    description: >
+      Skip the install declared in the manifest. Set this to `true` only when
+      the job has already installed dependencies itself, so the build doesn't
+      install twice. Left off, the CLI installs using the manifest's own
+      `install:` config — which is what keeps CI and the desktop daemon
+      building identically.
+    required: false
+    default: 'false'
+  checkout:
+    description: >
+      Check out the repository. On by default, at the ref that triggered the
+      workflow. Set to `false` when the job has already checked out — e.g. it
+      needs a specific ref, a sparse checkout, or a build step of its own
+      before publishing.
+    required: false
+    default: 'true'
+  node-version:
+    description: >
+      Override the Node version installed on the runner. By default the action
+      reads `.nvmrc`, then `package.json#engines.node`, falling back to
+      `lts/*`. Set this if those misfire for your repo.
+    required: false
+    default: ''
+  package-manager:
+    description: >
+      Override the package manager (pnpm | npm | yarn). By default the action
+      reads `package.json#packageManager`, then falls back to lockfile
+      detection. Set this if those misfire (e.g. a monorepo with mixed PMs).
+    required: false
+    default: ''
+  dry-run:
+    description: >
+      Parse and validate `statecraft.yaml`, then stop. It does NOT install,
+      build or upload — it answers "is this manifest sane?" in milliseconds
+      and exits, so a manifest typo on a pull request fails here rather than
+      on the next push to main. A build break still reaches the workspace;
+      catching that needs a real publish.
+    required: false
+    default: 'false'
+  statecraft-url:
+    description: >
+      Site URL of your Statecraft server. Without it, the CLI uses its default
+      server, which on a CI runner is not reachable.
+    required: false
+    default: ''
+  statecraft-cli-version:
+    description: >
+      Statecraft CLI version installed on the runner. Defaults to `latest`;
+      pin a version (e.g. `3.4.0`) to lock against breaking CLI changes.
+    required: false
+    default: 'latest'
+
+outputs:
+  status:
+    description: >
+      Publish outcome as reported by the CLI's status file — `published` when
+      a new bundle was uploaded, `nochange` when the build was byte-identical
+      to what the workspace already had, and `dryrun_ok` from a `dry-run`.
+    value: ${{ steps.publish.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    # Checkout + toolchain live here rather than in the caller's workflow, the
+    # same as pr-review. An earlier version of this action left both to the
+    # caller on the theory that a publish job slots into an existing pipeline —
+    # but the canonical workflow we document is standalone (checkout →
+    # setup-node → install → publish), so there was nothing to slot into and
+    # the caller ended up writing the boilerplate this action exists to remove.
+    #
+    # The flexibility that reasoning was protecting lives in the manifest, not
+    # here: `installCommand` and `workspaceBuildCommand` cover "run something
+    # else before the build". Solving that with an extra workflow step instead
+    # would make CI and the desktop daemon build differently, which is exactly
+    # what issue #49 exists to prevent.
+    - name: Check out repository
+      if: inputs.checkout == 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+    # Mirror the repo's own declared toolchain rather than imposing one, so the
+    # CLI's install runs the way the repo's engineers already run it.
+    - name: Resolve toolchain versions
+      id: tc
+      shell: bash
+      env:
+        STATECRAFT_REPO_ROOT: ${{ github.workspace }}
+        INPUT_NODE_VERSION: ${{ inputs.node-version }}
+        INPUT_PACKAGE_MANAGER: ${{ inputs.package-manager }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/resolve-toolchain.sh"
+
+    # pnpm BEFORE node: `actions/setup-node` with `cache: pnpm` needs pnpm on
+    # PATH to compute its cache key. pr-review v2.0.1 had these swapped and
+    # died in 2s with "Unable to locate executable file: pnpm".
+    - name: Setup pnpm
+      if: steps.tc.outputs.pkg-manager == 'pnpm'
+      uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      with:
+        version: ${{ steps.tc.outputs.pnpm-version }}
+
+    - name: Setup Node
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: ${{ steps.tc.outputs.node-version }}
+        cache: ${{ steps.tc.outputs.pkg-manager }}
+
+    - name: Install statecraft CLI
+      shell: bash
+      env:
+        STATECRAFT_CLI_VERSION: ${{ inputs.statecraft-cli-version }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install-cli.sh"
+
+    - name: Publish design system
+      id: publish
+      shell: bash
+      env:
+        STATECRAFT_TOKEN: ${{ inputs.statecraft-token }}
+        INPUT_SLUG: ${{ inputs.slug }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
+        INPUT_CLEAR_PENDING_EDITS: ${{ inputs.clear-pending-edits }}
+        INPUT_SKIP_INSTALL: ${{ inputs.skip-install }}
+        INPUT_DRY_RUN: ${{ inputs.dry-run }}
+        INPUT_STATECRAFT_URL: ${{ inputs.statecraft-url }}
+        STATECRAFT_REPO_ROOT: ${{ github.workspace }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/run.sh"

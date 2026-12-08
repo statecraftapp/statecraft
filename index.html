@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="alternate icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <!-- Match the OS-driven Chalk (light) / Iron (dark) themes in index.css so
+         the iOS status-bar / notch area tracks the page background instead of
+         showing a fixed dark bar in light mode. Values are --ink-0 per theme. -->
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#1e1e1e" media="(prefers-color-scheme: dark)" />
+    <!-- Root background inline (not just in the bundled index.css) so the
+         overscroll / pull-to-refresh area at the top shows the page color
+         immediately, before the JS-injected stylesheet loads. Values are
+         --ink-0 for the Chalk (light) / Iron (dark) themes. -->
+    <style>
+      html { background-color: #ffffff; }
+      @media (prefers-color-scheme: dark) {
+        html { background-color: #1e1e1e; }
+      }
+    </style>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Statecraft</title>
+    <!--
+      Warm up connections the canvas boot chain hits in serial: the importmap
+      below resolves React + CSS-in-JS peers via esm.sh; iframe state frames
+      load Google Fonts + Fontshare.
+    -->
+    <link rel="dns-prefetch" href="https://esm.sh" />
+    <link rel="dns-prefetch" href="https://fonts.googleapis.com" />
+    <link rel="dns-prefetch" href="https://fonts.gstatic.com" />
+    <link rel="dns-prefetch" href="https://api.fontshare.com" />
+  </head>
+  <body>
+    <!--
+      Makes our app and any dynamically-loaded npm design system share one
+      React instance. The importmap resolves bare `react` imports (emitted by
+      dynamically-imported esm.sh packages built with ?external=react) to the
+      same URL our app's Vite-rewritten imports use. The inline classic script
+      installs a sync `require()` shim; some CJS deps (e.g. use-sync-external-
+      store) are transformed by esbuild into `__require('react')` calls which
+      fall back to a global `require` when present. The module script then
+      pre-loads React from esm.sh and populates the shim before main.tsx runs.
+
+      The importmap itself is injected by `injectHostPeersImportmapPlugin()`
+      in vite.config.ts from `src/adapters/hostPeers.ts`, so the host page,
+      iframe srcdocs, daemon bundler externals, and worker render harness
+      all share one peer set (issue #74).
+    -->
+    <!--@host-peers-importmap-->
+    <script>
+      window.__statecraft_modules = Object.create(null);
+      window.require = function (id) {
+        var mod = window.__statecraft_modules[id];
+        if (mod) return (mod && mod.default) || mod;
+        throw new Error('Dynamic require of "' + id + '" is not supported');
+      };
+    </script>
+    <script type="module">
+      import * as R from "https://esm.sh/react@18.3.1";
+      import * as RD from "https://esm.sh/react-dom@18.3.1";
+      import * as RDC from "https://esm.sh/react-dom@18.3.1/client";
+      window.__statecraft_modules["react"] = R;
+      window.__statecraft_modules["react-dom"] = RD;
+      window.__statecraft_modules["react-dom/client"] = RDC;
+    </script>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

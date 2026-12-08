@@ -1,0 +1,97 @@
+/* src/ui/Root/chalk-chrome.css
+   ---------------------------------------------------------------------------
+   Shared *chrome* tokens — the layer that sits on top of the Chalk/Iron palette
+   in src/ui/Root/chalk-tokens.css and describes how Statecraft's UI surfaces are
+   built rather than what colour they are: the HIG radius ladder, the structural
+   line weight, the macOS label-opacity contrast overrides, the elevation ladder,
+   and the status colours.
+
+   These lived inline in src/ui/Root/global.css until the Trace browser extension needed
+   them too (extension/build.mjs inlines this file + chalk-tokens.css into
+   popup.html and the content-script's shadow root at build time, so the
+   extension cannot drift from the app on a rebrand). Splitting them out is what
+   makes that sharing possible — global.css's remaining :root block is genuinely
+   editor-only (syntax palette, legacy aliases, the greyscale ramp).
+
+   IMPORT ORDER IS LOAD-BEARING: this file *overrides* values declared in
+   chalk-tokens.css (--text-2, --text-3), so it must be imported after it.
+
+   Radii are the editor's HIG metrics. The marketing surface deliberately does
+   NOT import this file — .lp runs a much tighter 4px/3px dial plus 980px pill
+   CTAs, and is flat rather than elevated. See chalk-tokens.css's header.
+   --------------------------------------------------------------------------- */
+
+:root {
+  /* Quiet UI-chrome rule — inputs, buttons, control-bar containers. A macOS
+     label-opacity hairline (~12% ink ≈ AppKit separatorColor). */
+  --border-muted: rgba(18, 19, 22, 0.12);
+
+  /* macOS label hierarchy — drive secondary/tertiary ink by opacity steps on
+     the near-black ink so secondary text/icons clear 4.5:1, even composited on
+     glass (issue #192; fixes the ~3.9:1 #908e85 measured on the first pass).
+     The raw Chalk --text-2/-3 from chalk-tokens.css are overridden here for the
+     chrome surfaces only; the marketing .lp surface keeps the solid values. */
+  --text-2: rgba(18, 19, 22, 0.62);
+  --text-3: rgba(18, 19, 22, 0.34);
+
+  /* Radii — HIG metrics: rounded panels/cards, soft controls. */
+  --r-card: 11px;
+  --r-btn: 7px;
+  --r-chip: 6px;
+  --r-frame: 11px;
+  --bw-rule: 1.5px;
+  --shadow-card: none;
+
+  --error: #8d2a2a;
+  --success: #1e8049; /* deep green — text-safe on light cards (≥4.5:1) and still reads as a live/synced dot */
+  --warning: #8a6b1f;
+
+  /* Real elevation for floating chrome — HIG soft, deep shadows (the flat
+     --shadow-sm/md in global.css stay flat). Role-named so a rebrand retunes
+     elevation in one place; dark variants deepen the alpha to read on
+     graphite. */
+  --shadow-popover: 0 11px 30px rgba(0, 0, 0, 0.2); /* dock */
+  --shadow-overlay: 0 14px 40px rgba(0, 0, 0, 0.2); /* inspector, hint */
+  --shadow-window: 0 16px 44px rgba(0, 0, 0, 0.22); /* details card, floating window */
+  /* Contained elevation for right-rail chrome (StatusToolbar) that sits just
+     above the inspector — small enough it can't cast onto the neighbour below
+     (the popover-sized shadow used to bleed down onto the inspector). */
+  --shadow-chrome: 0 2px 8px rgba(0, 0, 0, 0.12);
+
+  /* Drop-shadow ladder for floating bits (comment pins, dropdowns, modals) +
+     modal scrim — tokenised from the inline rgba(0,0,0,…) literals. */
+  --shadow-drop-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-drop-md: 0 4px 16px rgba(0, 0, 0, 0.2);
+  --shadow-drop-lg: 0 8px 24px rgba(0, 0, 0, 0.22);
+  --shadow-modal: 0 20px 50px rgba(0, 0, 0, 0.3);
+  --scrim: rgba(0, 0, 0, 0.4);
+  --scrim-soft: rgba(0, 0, 0, 0.3);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --border-muted: rgba(255, 255, 255, 0.12);
+
+    /* These are NOT redundant with the Iron block in chalk-tokens.css, even
+       though they carry the same values. The light :root above sets --text-2/-3
+       to near-black at alpha unconditionally, and this file is imported AFTER
+       chalk-tokens.css — same specificity, later source order — so without a
+       dark override here the light values win in dark mode and every piece of
+       secondary text renders black. Apple's macOS label steps. */
+    --text-2: rgba(255, 255, 255, 0.549); /* secondaryLabelColor */
+    --text-3: rgba(255, 255, 255, 0.35);
+
+    --error: #cc9090;
+    --success: #46b97a; /* brightened from pale sage so the sync dot reads on graphite */
+    --warning: #d8c888;
+
+    /* Deeper than light, but not as deep as when the base was black — a black
+       shadow could not read there at all, so the alphas had been pushed to
+       compensate. On #1e1e1e they read, and Apple's mechanism is a dark shadow
+       PLUS a rim stroke (--material-border), which now carries part of the job. */
+    --shadow-popover: 0 11px 30px rgba(0, 0, 0, 0.36);
+    --shadow-overlay: 0 14px 40px rgba(0, 0, 0, 0.36);
+    --shadow-window: 0 16px 44px rgba(0, 0, 0, 0.45);
+    --shadow-chrome: 0 2px 8px rgba(0, 0, 0, 0.4);
+  }
+}

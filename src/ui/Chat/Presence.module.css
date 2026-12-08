@@ -1,0 +1,74 @@
+/* Collaborators' avatars, overlapped. Each carries the peer's colour in --peer-color. */
+.stack {
+  display: flex;
+  align-items: center;
+  margin-right: var(--space-2);
+}
+.avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--peer-color);
+  color: var(--white);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  border: 2px solid var(--ink-0);
+  /* The peer colour is the identity cue: a ring inside the border, visible around a photo. */
+  box-shadow: inset 0 0 0 2px var(--peer-color);
+  letter-spacing: 0.3px;
+  overflow: hidden;
+}
+.self {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.15), inset 0 0 0 2px var(--peer-color);
+}
+.overlap {
+  margin-left: -8px;
+}
+.image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* Full-bleed, click-through layer over the canvas. */
+.layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.cursors {
+  z-index: 100;
+}
+.selection {
+  z-index: 99;
+}
+
+.cursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  transition: transform 80ms linear;
+  will-change: transform;
+}
+.arrow {
+  display: block;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+.name {
+  background: var(--peer-color);
+  color: var(--white);
+  padding: var(--space-0-5) 7px;
+  border-radius: var(--r-card);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  margin-left: var(--space-3);
+  margin-top: -4px;
+  white-space: nowrap;
+  display: inline-block;
+  box-shadow: var(--shadow-drop-sm);
+}

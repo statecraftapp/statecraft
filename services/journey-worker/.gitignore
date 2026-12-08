@@ -1,0 +1,13 @@
+.env
+node_modules/
+dist/
+*.log
+
+# Compiled output. `tsc -b` from the repo root emits alongside the sources
+# (this package has no outDir), and a `git add -A` then commits ~60 build
+# artifacts into src/ — which also breaks lint, because eslint reads the .js
+# copies without the TS plugin loaded.
+src/**/*.js
+src/**/*.js.map
+src/**/*.d.ts
+*.tsbuildinfo

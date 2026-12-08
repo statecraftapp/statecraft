@@ -1,0 +1,28 @@
+.avatar {
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: var(--fw-semibold);
+  flex-shrink: 0;
+  overflow: hidden;
+  background: var(--ink-1);
+  color: var(--text-0);
+  border: 1px solid var(--line-soft);
+}
+.accent {
+  background: var(--accent);
+  color: var(--accent-on);
+  border: none;
+}
+/* Someone invited who has not joined yet. */
+.pending {
+  background: var(--ink-2);
+  color: var(--text-3);
+  border: 1px dashed var(--line-soft);
+}
+.image {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}

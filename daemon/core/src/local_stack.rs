@@ -1,0 +1,286 @@
+//! Drives the local stack launcher (`scripts/local/stack.mjs`, shipped as
+//! `<bundle>/stack.mjs`) for `statecraft local` and the desktop app.
+//!
+//! The launcher owns the processes (Convex backend, worker, relay, editor and
+//! canvas servers). This side only has to start it, wait for its one `ready`
+//! line on stdout, point this machine at the deployment it reports, and sign
+//! in as its single user. Everything the launcher knows about a running stack
+//! is in `<data dir>/stack.json`, so `status` and `stop` work from any process.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{bail, Context, Result};
+use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+use crate::auth::{self, StoredAuth};
+use crate::convex_client::ConvexHttpClient;
+use crate::deployment::{self, DeploymentOverride};
+
+/// What the launcher prints once everything is up (`ready {json}`), and what
+/// it records in `stack.json`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Ready {
+    pub editor_url: Option<String>,
+    pub canvas_url: Option<String>,
+    pub convex_url: String,
+    pub convex_site_url: String,
+    pub local_sign_in_secret: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    /// Whether the stack runs folder sync (`statecraft sync --local`) as one
+    /// of its children. Absent from an older launcher, which did not.
+    #[serde(default)]
+    pub sync: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct StackState {
+    pid: i32,
+    ready: Ready,
+}
+
+/// `~/.statecraft/local` (or `~/.statecraft-dev/local` for a dev build), so a
+/// dev and a prod install keep separate local data like they keep separate
+/// sessions.
+pub fn data_dir() -> Result<PathBuf> {
+    Ok(auth::state_dir()?.join("local"))
+}
+
+/// Find the bundle `npm run build:local` produces. In order: an explicit
+/// path, `STATECRAFT_LOCAL_BUNDLE`, the copy inside the macOS app
+/// (`Contents/Resources/local`, beside `Contents/MacOS/<exe>`), a `local/`
+/// directory beside the executable, and `dist-local/` in the current
+/// directory (a source checkout).
+pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p.to_path_buf());
+    } else {
+        if let Ok(p) = std::env::var("STATECRAFT_LOCAL_BUNDLE") {
+            candidates.push(PathBuf::from(p));
+        }
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+            candidates.push(dir.join("../Resources/local"));
+            candidates.push(dir.join("local"));
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("dist-local"));
+        }
+    }
+    for c in &candidates {
+        if c.join("stack.mjs").is_file() && c.join("manifest.json").is_file() {
+            return Ok(c.canonicalize().unwrap_or_else(|_| c.clone()));
+        }
+    }
+    if explicit.is_some() {
+        bail!("{} is not a Statecraft local bundle (no stack.mjs / manifest.json).", candidates[0].display());
+    }
+    bail!(
+        "No Statecraft local bundle found. From a source checkout, run `npm run build:local` and \
+         then run this from the repo root, or pass --bundle <dir>."
+    )
+}
+
+/// The Node runtime the desktop app carries (`Contents/Resources/node/bin`),
+/// if this executable is inside one. `None` for a CLI on its own, which uses
+/// whatever `node` is on PATH.
+pub fn bundled_node_bin_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    [exe_dir.join("../Resources/node/bin"), exe_dir.join("node/bin")]
+        .into_iter()
+        .find(|d| d.join("node").is_file())
+}
+
+/// The `statecraft` CLI the stack's children should run. Inside the macOS app
+/// that is the copy in `Contents/Resources`, since `current_exe()` there is the
+/// desktop app itself, which has no `sync` or `publish` verb. Anywhere else
+/// this process is the CLI.
+pub fn statecraft_bin() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    // Inside the desktop app's bundle, then beside it (a dev build of the
+    // app runs from `target/debug`, next to the CLI), then this binary,
+    // which is right when it is the CLI.
+    for candidate in [dir.join("../Resources/statecraft"), dir.join("statecraft")] {
+        if candidate.is_file() {
+            return Some(candidate.canonicalize().unwrap_or(candidate));
+        }
+    }
+    Some(exe)
+}
+
+/// Options passed through to the launcher.
+#[derive(Debug, Default, Clone)]
+pub struct StartOptions {
+    pub bundle: Option<PathBuf>,
+    pub editor_port: Option<u16>,
+    pub canvas_port: Option<u16>,
+    pub backend_port: Option<u16>,
+    /// Run folder sync as a child of the stack (`--sync`).
+    pub sync: bool,
+}
+
+/// Start the launcher and wait for `ready`. `stderr` receives its progress
+/// lines (the CLI inherits them; the tray sends them to its log). Returns the
+/// still-running child, which owns the stack: dropping it does not stop the
+/// stack, killing it does. If a stack is already running for this data
+/// directory, the launcher reports it and exits, and the child returned here
+/// has already exited.
+pub async fn start(opts: &StartOptions, stderr: Stdio) -> Result<(Child, Ready)> {
+    let bundle = find_bundle(opts.bundle.as_deref())?;
+    let data = data_dir()?;
+    let node = bundled_node_bin_dir()
+        .map(|d| d.join("node"))
+        .unwrap_or_else(|| PathBuf::from("node"));
+    let mut cmd = Command::new(node);
+    cmd.arg(bundle.join("stack.mjs"))
+        .arg("--bundle")
+        .arg(&bundle)
+        .arg("--data-dir")
+        .arg(&data)
+        // The stack lives exactly as long as this process (see stack.mjs).
+        .arg("--exit-with-parent");
+    if let Some(p) = opts.editor_port {
+        cmd.arg("--editor-port").arg(p.to_string());
+    }
+    if let Some(p) = opts.canvas_port {
+        cmd.arg("--canvas-port").arg(p.to_string());
+    }
+    if let Some(p) = opts.backend_port {
+        cmd.arg("--backend-port").arg(p.to_string());
+    }
+    if opts.sync {
+        cmd.arg("--sync");
+    }
+    // The worker shells out to `statecraft` for design-system builds. Hand it
+    // a specific binary so it never picks up a different one on PATH.
+    if let Some(bin) = statecraft_bin() {
+        cmd.env("STATECRAFT_BIN", bin);
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!("Statecraft needs Node.js 22 or later, and `node` was not found on PATH.")
+        } else {
+            anyhow::Error::new(e).context("starting the local stack")
+        }
+    })?;
+    let stdout = child.stdout.take().context("launcher stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+    while let Some(line) = lines.next_line().await? {
+        if let Some(json) = line.strip_prefix("ready ") {
+            let ready: Ready = serde_json::from_str(json).context("parsing the launcher's ready line")?;
+            return Ok((child, ready));
+        }
+    }
+    let status = child.wait().await?;
+    bail!("The local stack stopped before it was ready ({status}). Its logs are in {}.", data.join("logs").display())
+}
+
+/// Point this machine at the stack and sign in as its user. Writes the
+/// `deployment` override (shared with the tray through settings.json) and a
+/// session into this process's credential store.
+pub async fn adopt(ready: &Ready) -> Result<StoredAuth> {
+    let (Some(editor), Some(canvas)) = (ready.editor_url.clone(), ready.canvas_url.clone()) else {
+        bail!("The local stack is running without its editor (--backend-only).");
+    };
+    deployment::save_override(&DeploymentOverride {
+        convex_url: ready.convex_url.clone(),
+        site_url: editor,
+        canvas_url: canvas,
+        local: true,
+    })?;
+    let client = ConvexHttpClient::new(&ready.convex_url);
+    let result = client.sign_in_local(&ready.local_sign_in_secret).await?;
+    let tokens = result
+        .tokens
+        .ok_or_else(|| anyhow::anyhow!("local sign-in returned no tokens"))?;
+    let stored = StoredAuth {
+        deployment_url: client.base_url().to_string(),
+        token: tokens.token,
+        refresh_token: tokens.refresh_token,
+        user_id: None,
+        expired: false,
+        expired_at_ms: None,
+    };
+    auth::save(&stored)?;
+    // Ensure the default workspace exists immediately so CLI verbs and
+    // `statecraft mcp` (`list_workspaces`, `publish_local_design_system`) work
+    // before a browser window has opened `/`.
+    let _ = ConvexHttpClient::new(&ready.convex_url)
+        .with_token(stored.token.clone())
+        .mutation("workspaces:ensurePersonal", serde_json::json!({}))
+        .await;
+    Ok(stored)
+}
+
+/// The running stack for this data directory, if any.
+pub fn running() -> Option<(i32, Ready)> {
+    let raw = std::fs::read_to_string(data_dir().ok()?.join("stack.json")).ok()?;
+    let state: StackState = serde_json::from_str(&raw).ok()?;
+    pid_alive(state.pid).then_some((state.pid, state.ready))
+}
+
+/// Ask a running stack to stop. Returns false when none was running.
+pub fn stop() -> Result<bool> {
+    let Some((pid, _)) = running() else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        kill(Pid::from_raw(pid), Signal::SIGTERM).context("signalling the local stack")?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        bail!("Stopping the local stack is not supported on this platform yet.");
+    }
+    Ok(true)
+}
+
+fn pid_alive(pid: i32) -> bool {
+    #[cfg(unix)]
+    {
+        use nix::sys::signal::kill;
+        use nix::unistd::Pid;
+        kill(Pid::from_raw(pid), None).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+/// Ask a launcher child this process started to stop. SIGTERM rather than
+/// `Child::kill` (SIGKILL): the launcher stops its backend, worker and relay
+/// on SIGTERM, and a SIGKILL would leave them running with nothing to stop
+/// them.
+pub fn terminate(child: &Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        use nix::sys::signal::{kill, Signal};
+        use nix::unistd::Pid;
+        let _ = kill(Pid::from_raw(pid as i32), Signal::SIGTERM);
+    }
+    #[cfg(not(unix))]
+    let _ = child;
+}
+
+/// Where the launcher's progress lines go when no terminal is watching (the
+/// desktop app): `<data dir>/logs/launcher.log`, appended.
+pub fn launcher_log() -> Result<std::fs::File> {
+    let dir = data_dir()?.join("logs");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("launcher.log"))
+        .context("opening launcher.log")
+}

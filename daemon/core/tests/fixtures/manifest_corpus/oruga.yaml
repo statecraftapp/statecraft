@@ -1,0 +1,57 @@
+name: Oruga
+slug: oruga
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@oruga/"
+    path: packages/oruga/src/
+  # Oruga's own source uses `@/` for its package root — the alias is in
+  # `packages/oruga/vite.config.ts`, which our bundler never reads.
+  - name: "@/"
+    path: packages/oruga/src/
+  # The theme is a separate published package and the repo already has it
+  # installed. Pointing at the file directly sidesteps the scratch copy, whose
+  # `exports` map is the version npm chose rather than the version this repo
+  # resolved — the same split that cost jellyfin-vue a build.
+  - name: "@oruga-theme.css"
+    path: node_modules/@oruga-ui/theme-oruga/dist/theme.css
+
+build:
+  framework: vue
+  # Oruga is deliberately style-free: the components ship structure and class
+  # names, and a THEME package supplies the CSS. That separation is the axis this
+  # repo adds — a design system where "the components built" and "the design
+  # system looks right" are two different questions with two different answers.
+  entrySource: |
+    import '@oruga-theme.css';
+    export {
+      OButton, OField, OInput, OCheckbox, OSwitch, OSelect,
+      OTag, OIcon, OLoading, OSkeleton, OSteps, OStepItem,
+      OTable, OTabs, OTabItem, OPagination, OSlider, ONotification,
+    } from '@oruga/components';
+
+# `createOruga()` is a plugin, and Oruga's components read their per-component
+# defaults out of the config it installs. Without it they still render, which is
+# why this is worth photographing rather than asserting.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createOruga } from '@oruga/index';
+    export default function installFrame(app: App) {
+      app.use(createOruga());
+    }
+
+scope: [OButton, OField, OInput, OCheckbox, OSwitch, OSelect, OTag, OIcon, OLoading, OSkeleton, OSteps, OStepItem, OTable, OTabs, OTabItem, OPagination, OSlider, ONotification]
+
+components:
+  - {label: Button, tagName: OButton, category: Form, snippet: "<div><o-button variant=\"primary\">Continue</o-button> <o-button>Cancel</o-button> <o-button variant=\"danger\">Delete</o-button></div>"}
+  - {label: Field + input, tagName: OField, category: Form, snippet: "<o-field label=\"Email address\" style=\"width:320px\"><o-input placeholder=\"name@example.com\" /></o-field>"}
+  - {label: Checkbox, tagName: OCheckbox, category: Form, snippet: "<o-checkbox :model-value=\"true\">Send me a receipt</o-checkbox>"}
+  - {label: Switch, tagName: OSwitch, category: Form, snippet: "<o-switch :model-value=\"true\">Paperless</o-switch>"}
+  - {label: Tag, tagName: OTag, category: Data, snippet: "<div><o-tag variant=\"success\">Paid</o-tag> <o-tag variant=\"warning\">Due</o-tag> <o-tag variant=\"danger\">Overdue</o-tag></div>"}
+  - {label: Skeleton, tagName: OSkeleton, category: Feedback, snippet: "<o-skeleton :count=\"3\" style=\"width:320px\" />"}
+  - {label: Steps, tagName: OSteps, category: Navigation, snippet: "<o-steps :model-value=\"1\"><o-step-item label=\"Details\" /><o-step-item label=\"Income\" /><o-step-item label=\"Check answers\" /></o-steps>"}
+  - {label: Tabs, tagName: OTabs, category: Navigation, snippet: "<o-tabs :model-value=\"0\"><o-tab-item label=\"Overview\">Overview</o-tab-item><o-tab-item label=\"History\">History</o-tab-item></o-tabs>"}
+  - {label: Pagination, tagName: OPagination, category: Navigation, snippet: "<o-pagination :total=\"200\" :per-page=\"20\" :current=\"2\" />"}
+  - {label: Table, tagName: OTable, category: Data, snippet: "<o-table :data=\"[{name:'Priya Shah',status:'Paid'},{name:'Tom Reed',status:'Due'}]\" />"}

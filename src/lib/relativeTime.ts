@@ -1,0 +1,20 @@
+/**
+ * "just now" / "6m ago" / "3d ago" / a date once it's older than a week.
+ *
+ * There are already several inline copies of this shape in the tree
+ * (`AppShell.tsx`, `Home.tsx`, `ActivityRow.tsx`, `AgentsPanel.tsx`,
+ * `CommentThread.tsx`, `OnThisMacDesignSystems.tsx`). This is the shared one to
+ * import from rather than mint a seventh; the existing copies can migrate here
+ * whenever they're next touched.
+ */
+export function formatRelativeTime(ts: number, now: number = Date.now()): string {
+  const s = Math.floor((now - ts) / 1000);
+  if (s < 60) return 'just now';
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ago`;
+  const d = Math.floor(h / 24);
+  if (d < 7) return `${d}d ago`;
+  return new Date(ts).toLocaleDateString();
+}

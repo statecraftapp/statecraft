@@ -1,0 +1,495 @@
+//! Tests for the bundle-load check (issue #275).
+//!
+//! Two halves. The `classify` tests are pure and always run. The `node` tests
+//! drive the embedded bundle the daemon actually ships, which is the only way
+//! to assert that what we compiled in behaves: the TypeScript is not otherwise
+//! reachable from `cargo test`, and the worker package has no test runner.
+
+use std::path::{Path, PathBuf};
+
+use super::*;
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+struct Dist(PathBuf);
+
+impl Dist {
+    /// Write a `dist/`-shaped tree. The first entry is the entry chunk.
+    fn new(files: &[(&str, &str)]) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "sc-blc-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in files {
+            let path = dir.join(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, body).unwrap();
+        }
+        Self(dir)
+    }
+    fn entry(&self) -> PathBuf {
+        self.0.join("bundle.js")
+    }
+}
+
+impl Drop for Dist {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn scan(files: &[(&str, &str)], defines: &[String]) -> BundleLoadReport {
+    scan_with_peers(files, defines, &[]).await
+}
+
+/// `scan` plus the manifest's `peers:` specifiers, i.e. the ones whose exports
+/// the check must not claim to know (issue #276).
+async fn scan_with_peers(
+    files: &[(&str, &str)],
+    defines: &[String],
+    overridden: &[String],
+) -> BundleLoadReport {
+    let dist = Dist::new(files);
+    match check_bundle(&dist.entry(), defines, overridden).await {
+        Outcome::Ok(report) => *report,
+        Outcome::InfraError { reason } => panic!("bundle-load check could not run: {reason}"),
+    }
+}
+
+fn names(list: &[FreeIdentifier]) -> Vec<&str> {
+    list.iter().map(|f| f.name.as_str()).collect()
+}
+
+// ---------------------------------------------------------------------------
+// The case the issue is about
+
+#[tokio::test]
+async fn a_module_scope_read_is_load_fatal() {
+    // Vuetify's `packages/vuetify/src/framework.ts:150`, reduced. A build-time
+    // constant read at module scope: the bundle dies before a component exists.
+    let r = scan(
+        &[("bundle.js", "export const version = __VUETIFY_VERSION__;")],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&r.fatal_identifiers), vec!["__VUETIFY_VERSION__"]);
+    assert!(!r.ok);
+}
+
+/// Named negative test. If this goes red, the check is back to refusing
+/// design systems that work.
+///
+/// Six of the 35 emitted bundles on disk report free identifiers, and all six
+/// build and render: `vue-flow`, `art-design-pro`, `naive-ui-admin`,
+/// `typesense-dashboard`, `vue3-element-admin`, and their siblings. In every
+/// one of them the reference sits inside a function body, so it throws only if
+/// something calls it, and nothing does. Position is the discriminator, and
+/// losing it means a hard failure on all six.
+#[tokio::test]
+async fn a_free_identifier_inside_a_function_body_is_not_load_fatal() {
+    let r = scan(
+        &[("bundle.js", "export function f() { return __FOO__; }")],
+        &[],
+    )
+    .await;
+    assert!(r.ok, "a name read inside a function must not fail the build");
+    assert!(r.fatal_identifiers.is_empty());
+    assert_eq!(names(&r.other_free), vec!["__FOO__"]);
+}
+
+/// The second half of that discriminator, and it is not obvious: being at
+/// module scope is not the same as being evaluated.
+///
+/// `vue3-element-admin` ends a global-object ladder with
+/// `typeof window < "u" ? window : global`. That bare `global` is at module
+/// scope, unguarded by any `typeof` test on `global`, and never reached,
+/// because `globalThis` answers the first rung in every browser. The first
+/// version of this check failed that repo, which renders.
+#[tokio::test]
+async fn a_never_taken_branch_at_module_scope_is_not_load_fatal() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "export const g = typeof globalThis < \"u\" ? globalThis : global;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(r.ok, "a conditional branch is not unconditional evaluation");
+    assert!(r.fatal_identifiers.is_empty());
+}
+
+/// A `typeof` guard is legal on a name nothing defines, and minified bundles
+/// are full of them.
+#[tokio::test]
+async fn a_typeof_guarded_module_scope_read_is_not_reported_at_all() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "export const x = typeof __FOO__ !== 'undefined' ? __FOO__ : 1;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(r.ok);
+    assert!(r.fatal_identifiers.is_empty());
+    assert!(r.other_free.is_empty(), "feature detection is not a finding");
+}
+
+/// The static equivalent of the agent's runtime probe, which this path cannot
+/// run. vue-i18n writes `Eo().__INTLIFY_PROD_DEVTOOLS__ = !1` and then reads
+/// the name bare; element-admin's vendored Prism ends `global.Prism = Prism`.
+/// A name the bundle plants is defined by the time anything reads it.
+#[tokio::test]
+async fn a_name_the_bundle_plants_on_an_object_is_not_load_fatal() {
+    let r = scan(
+        &[("bundle.js", "globalThis.Prism = {}; export const p = Prism;")],
+        &[],
+    )
+    .await;
+    assert!(r.ok);
+    assert!(r.fatal_identifiers.is_empty());
+}
+
+#[tokio::test]
+async fn a_class_field_initialiser_is_not_load_fatal() {
+    let r = scan(&[("bundle.js", "export class C { x = __FOO__; }")], &[]).await;
+    assert!(r.ok);
+}
+
+// ---------------------------------------------------------------------------
+// The chunk graph, which the lexical scan this replaces never saw at all
+
+#[tokio::test]
+async fn a_statically_imported_chunk_is_load_fatal() {
+    let r = scan(
+        &[
+            ("bundle.js", "import './c.js';\nexport const a = 1;"),
+            ("c.js", "export const v = __FOO__;"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(names(&r.fatal_identifiers), vec!["__FOO__"]);
+    assert_eq!(r.chunks_scanned, 2, "the scan must follow the chunk graph");
+}
+
+/// Without the sibling test above, this one could pass simply because chunk
+/// following broke.
+#[tokio::test]
+async fn a_lazily_imported_chunk_warns_rather_than_failing() {
+    let r = scan(
+        &[
+            ("bundle.js", "export const go = () => import('./c.js');"),
+            ("c.js", "export const v = __FOO__;"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(r.ok, "a lazy chunk throws when it loads, which may be never");
+    assert_eq!(names(&r.warn_identifiers), vec!["__FOO__"]);
+}
+
+#[tokio::test]
+async fn a_missing_chunk_is_counted_and_never_fatal() {
+    let r = scan(
+        &[("bundle.js", "import './gone.js';\nexport const a = 1;")],
+        &[],
+    )
+    .await;
+    assert!(r.ok);
+    assert_eq!(r.missing_chunks, 1);
+}
+
+#[tokio::test]
+async fn declared_defines_are_forgiven() {
+    let r = scan(
+        &[("bundle.js", "export const version = __VUETIFY_VERSION__;")],
+        &["__VUETIFY_VERSION__".to_string()],
+    )
+    .await;
+    assert!(r.ok, "the build substituted it, so it is bound by construction");
+}
+
+// ---------------------------------------------------------------------------
+// Cause B: a named import the pinned module does not provide
+
+#[tokio::test]
+async fn importing_a_name_vue_does_not_export_is_load_fatal() {
+    // `nuxt-ui-dashboard`, reduced: its `#imports` shim opened
+    // `export * from 'vue'`, which promises every name asked of it.
+    let r = scan(
+        &[(
+            "bundle.js",
+            "import { ref, useState } from 'vue';\nexport const a = ref(1), b = useState;",
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        r.fatal_missing_exports,
+        vec![MissingExport {
+            module: "vue".to_string(),
+            name: "useState".to_string(),
+        }],
+        "`ref` exists and must not be reported; `useState` does not"
+    );
+    assert!(!r.ok);
+}
+
+#[tokio::test]
+async fn a_namespace_import_asks_for_no_name_and_is_never_fatal() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "import * as vue from 'vue';\nexport const a = vue;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(r.ok, "`import * as` binds the namespace, not a name");
+}
+
+/// A design system's own `peers:` entry carries a URL we do not control, so
+/// guessing at its exports would manufacture a failure on a bundle that loads.
+#[tokio::test]
+async fn an_unrecorded_specifier_is_skipped_rather_than_guessed() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "import { anything } from 'some-user-peer';\nexport const a = anything;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(r.ok);
+    assert!(r.fatal_missing_exports.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Issue #276: a specifier the design system re-pinned
+//
+// `nulogy/design-system` does `import { styled } from "styled-components"` in
+// 139 files. The named `styled` export is v6-only, the host pins 5.3.11, and
+// `peerExports.json` therefore records 16 names without it. These two tests
+// are the same bundle with and without the override, so they pin that the skip
+// is scoped to what the manifest actually declared.
+
+/// The reduced form of the bug: with the override, the check passes.
+#[tokio::test]
+async fn a_specifier_the_design_system_re_pinned_is_skipped() {
+    let r = scan_with_peers(
+        &[(
+            "bundle.js",
+            "import { styled } from 'styled-components';\nexport const a = styled;",
+        )],
+        &[],
+        &["styled-components".to_string()],
+    )
+    .await;
+    assert!(
+        r.ok,
+        "a re-pinned specifier must not be checked against the host pin's export table: {:?}",
+        r.fatal_missing_exports
+    );
+    assert!(r.fatal_missing_exports.is_empty());
+}
+
+/// The named negative. Without the override the host pin still governs, so the
+/// same import is still refused — the skip is not a blanket amnesty.
+#[tokio::test]
+async fn the_same_import_without_the_override_is_still_refused() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "import { styled } from 'styled-components';\nexport const a = styled;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(!r.ok, "the v5 pin exports no `styled`");
+    assert!(
+        r.fatal_missing_exports
+            .iter()
+            .any(|m| m.module == "styled-components" && m.name == "styled"),
+        "{:?}",
+        r.fatal_missing_exports
+    );
+}
+
+/// An override names one specifier, not every specifier. A second module's
+/// missing export is still reported.
+#[tokio::test]
+async fn an_override_does_not_silence_a_different_module() {
+    let r = scan_with_peers(
+        &[(
+            "bundle.js",
+            "import { styled } from 'styled-components';\n\
+             import { nope } from 'clsx';\nexport const a = [styled, nope];",
+        )],
+        &[],
+        &["styled-components".to_string()],
+    )
+    .await;
+    assert!(!r.ok);
+    assert!(
+        r.fatal_missing_exports
+            .iter()
+            .any(|m| m.module == "clsx" && m.name == "nope"),
+        "{:?}",
+        r.fatal_missing_exports
+    );
+    assert!(
+        !r.fatal_missing_exports
+            .iter()
+            .any(|m| m.module == "styled-components"),
+        "{:?}",
+        r.fatal_missing_exports
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The `globals` version, asserted against the shipped bytes
+//
+// `realmGlobals.ts` reads `globals.es2026` and falls back to `es2021`. The repo
+// root pins `globals@^15`, which has no `es2026`; the worker pins `^16.5.0`,
+// which does. A bundle built from the wrong copy would silently fall back and
+// report `Float16Array` and `Iterator` as undefined on every design system,
+// quietly shipping a check that fails good bundles. Asserting the source would
+// not catch it; asserting what we compiled in does.
+
+#[tokio::test]
+async fn the_embedded_bundle_carries_the_es2026_global_set() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "export const a = new Float16Array(1);\nexport const b = Iterator;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(
+        r.ok && r.other_free.is_empty(),
+        "es2026 globals were reported as undefined — the embedded bundle was built \
+         against globals@15. Check `vite.bundle-load-check.config.ts`'s aliases. Got: {:?}",
+        r.other_free
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The pure classifier
+
+fn log_path() -> &'static Path {
+    Path::new("/tmp/build.log")
+}
+
+fn report_with(fatal: Vec<&str>) -> BundleLoadReport {
+    BundleLoadReport {
+        fatal_identifiers: fatal
+            .into_iter()
+            .map(|n| FreeIdentifier {
+                name: n.to_string(),
+                count: 1,
+                module_scope: true,
+                load_fatal: true,
+            })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_sentinel_shaped_name_gets_the_defines_yaml() {
+    let err = classify(&report_with(vec!["__VUETIFY_VERSION__"]), log_path()).unwrap_err();
+    assert!(err.title.contains("__VUETIFY_VERSION__"));
+    let s = err.suggestion.unwrap();
+    assert!(s.contains("defines:"), "got: {s}");
+    assert!(s.contains("key: __VUETIFY_VERSION__"), "got: {s}");
+    assert!(s.contains("VERBATIM"), "the verbatim warning must survive: {s}");
+}
+
+/// The `__FOO__` regex selects wording, never policy. Offering a `defines:`
+/// block for `ElMessage` would point at the wrong fix.
+#[test]
+fn a_non_sentinel_name_gets_the_plugins_suggestion_instead() {
+    let err = classify(&report_with(vec!["ElMessage"]), log_path()).unwrap_err();
+    let s = err.suggestion.unwrap();
+    assert!(!s.contains("defines:"), "got: {s}");
+    assert!(s.contains("build.pluginsSource:"), "got: {s}");
+    assert!(s.contains("build.frameSource:"), "got: {s}");
+}
+
+#[test]
+fn every_fatal_name_is_listed_not_just_the_first() {
+    // A ReferenceError stops at the first name, so a check that reported one
+    // at a time would cost a full build per name. The parser has them all.
+    let err = classify(&report_with(vec!["__A__", "__B__", "__C__"]), log_path()).unwrap_err();
+    for n in ["__A__", "__B__", "__C__"] {
+        assert!(err.suggestion.as_ref().unwrap().contains(n), "missing {n}");
+    }
+    assert!(err.detail.contains("COMPLETE set"));
+}
+
+#[test]
+fn a_clean_report_produces_no_warnings() {
+    let warnings = classify(&BundleLoadReport { ok: true, ..Default::default() }, log_path()).unwrap();
+    assert!(warnings.is_empty());
+}
+
+/// Named negative test. A check that silently does not run looks exactly like
+/// a check that passed, which is the shape of the defect #275 is about.
+#[test]
+fn a_check_that_could_not_run_warns_rather_than_going_silent() {
+    let skipped = BundleLoadReport {
+        ok: true,
+        skipped: Some("no_bundle_emitted".to_string()),
+        ..Default::default()
+    };
+    let warnings = classify(&skipped, log_path()).unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].code, "bundle_load_check_skipped");
+
+    let direct = scan_unavailable_warning("node not found");
+    assert_eq!(direct.code, "bundle_load_check_skipped");
+    assert!(direct.message.contains("node not found"));
+}
+
+#[test]
+fn a_partial_scan_says_so() {
+    let partial = BundleLoadReport { ok: true, missing_chunks: 3, ..Default::default() };
+    let warnings = classify(&partial, log_path()).unwrap();
+    assert_eq!(warnings[0].code, "bundle_load_check_partial");
+    assert!(warnings[0].message.contains("not checked"));
+}
+
+#[test]
+fn a_lazy_finding_becomes_a_warning_not_an_error() {
+    let lazy = BundleLoadReport {
+        ok: true,
+        warn_identifiers: vec![FreeIdentifier {
+            name: "__INTLIFY_PROD_DEVTOOLS__".to_string(),
+            count: 5,
+            module_scope: true,
+            load_fatal: false,
+        }],
+        ..Default::default()
+    };
+    let warnings = classify(&lazy, log_path()).unwrap();
+    assert_eq!(warnings[0].code, "bundle_load_risk");
+    assert!(warnings[0].message.contains("__INTLIFY_PROD_DEVTOOLS__"));
+}
+
+#[test]
+fn build_time_constant_shape_is_recognised() {
+    assert!(looks_like_build_time_constant("__DEV__"));
+    assert!(looks_like_build_time_constant("__VUETIFY_VERSION__"));
+    assert!(looks_like_build_time_constant("__INTLIFY_PROD_DEVTOOLS__"));
+    assert!(!looks_like_build_time_constant("ElMessage"));
+    assert!(!looks_like_build_time_constant("__foo__"));
+    assert!(!looks_like_build_time_constant("____"));
+    assert!(!looks_like_build_time_constant("Prism"));
+}

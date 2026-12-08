@@ -1,0 +1,26 @@
+name: vue-sonner
+slug: vue-sonner
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@/"
+    path: src/
+
+build:
+  framework: vue
+  # The plain-CSS axis: no preprocessor anywhere. There is no separate stylesheet
+  # at all — the whole visual contract is custom properties inside the two SFCs'
+  # own `<style>` blocks, which is why nothing is imported here. Also the smallest design system in the
+  # batch — 94 files, two components — which is the honest size of a repo that
+  # publishes one toast.
+  entrySource: |
+    export { default as Toaster } from '@/packages/Toaster.vue';
+    export { default as Toast } from '@/packages/Toast.vue';
+
+scope: [Toaster, Toast]
+
+components:
+  - {label: Toaster, tagName: Toaster, category: Feedback, snippet: "<toaster position=\"top-center\" />"}
+  - {label: Toast, tagName: Toast, category: Feedback, snippet: "<toast :toast=\"{id:1,title:'Payment received',description:'£42,180 from Priya Shah.'}\" :index=\"0\" :toasts=\"[]\" position=\"top-center\" />"}

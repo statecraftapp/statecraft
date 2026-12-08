@@ -1,0 +1,952 @@
+name: Circuit UI
+slug: circuit-ui
+
+source:
+  live: true
+
+docs: |
+  Circuit UI is SumUp's design system (`@sumup-oss/circuit-ui`, v12). React 19,
+  CSS Modules, and a token layer published as CSS custom properties by
+  `@sumup-oss/design-tokens`. There is no utility-class layer: no Tailwind, no
+  CSS-in-JS runtime, no Bootstrap.
+
+  ## How you style things
+
+  - **Inline `style` with `var(--cui-…)` tokens.** Circuit UI's own classes are
+    CSS-Module hashes, so a hand-written `className` matches nothing.
+  - Layout is plain `<div style={{ display: "flex", … }}>`. Circuit UI ships no
+    Box / Stack / Grid primitive.
+  - Never write a hex colour or a px font size. If there is no token for what
+    you want, you are reaching for something the design system does not have.
+
+  ## Tokens
+
+  - **Background** `--cui-bg-<intent>`, intents: `normal` (#fbfbf9, the page),
+    `subtle`, `highlight`, `strong` (near-black), `accent`, `neutral`,
+    `success`, `warning`, `danger`, `promo`, `brand` (SumUp pink #ff61f2),
+    plus `--cui-bg-elevated` (card/panel) and `--cui-bg-overlay`. Most intents
+    also have a `-strong` variant (`--cui-bg-success-strong`) and every one has
+    `-hovered` / `-pressed` / `-disabled` suffixes.
+  - **Foreground** `--cui-fg-normal`, `-subtle`, `-placeholder`, `-accent`,
+    `-neutral`, `-success`, `-warning`, `-danger`, `-promo`, `-brand`. White
+    text on a dark surface is `--cui-fg-on-strong` (and `-on-strong-subtle`);
+    there is no `inverse`.
+  - **Border** `--cui-border-normal`, `-subtle`, `-divider`, `-strong`,
+    `-accent`, `-success`, `-warning`, `-danger`, `-promo`, `-brand`,
+    `--cui-border-focus`. Widths: `--cui-border-width-kilo` (1px) and
+    `-mega` (2px).
+  - **Spacing** `--cui-spacings-<name>`: bit 4, byte 8, kilo 12, mega 16,
+    giga 24, tera 32, peta 40, exa 48, zetta 56, yotta 72, ronna 96,
+    quetta 128 (px).
+  - **Radius** `--cui-border-radius-<name>`: bit 4, byte 10, kilo 12, mega 16,
+    giga 24, tera 32, peta 40, plus `-circle` (100%) and `-pill`.
+  - **Type** `--cui-font-stack-default` is SumUp Narrow; `-display` is SumUp
+    Black; `-mono`. Weights are `--cui-font-weight-regular` (375),
+    `-semibold` (550), `-bold` (650) — SumUp Narrow is a variable font, so
+    those are the only three weights that exist.
+  - **Icon sizes** `--cui-icon-sizes-s|m|l|xl` = 1 / 1.5 / 2 / 3rem.
+  - `--cui-transitions-default` (120ms) and `-slow` (300ms).
+
+  ## Typography is a component, never a font-size
+
+  `<Display as="h1" size="s|m|l|xl">` for a marketing-scale figure,
+  `<Headline as="h1|…|h6" size="s|m|l">` for page and section titles,
+  `<Body size="s|m|l" weight="regular|semibold|bold" color="…">` for prose,
+  `<Compact size="s|m|l">` for dense UI text (table cells, meta lines), and
+  `<Numeral size="s|m|l|xl">` for money and figures. `Headline` and `Display`
+  **require** an `as` prop. `Body`, `Compact` and `Numeral` take
+  `color="normal|subtle|on-strong|on-strong-subtle|accent|success|warning|danger|promo"`.
+  Never use a bare `<h1>` / `<p>` and never set `fontSize` by hand.
+
+  ## Money
+
+  Amounts are plain formatted strings inside a `Numeral` or `Compact`. Use the
+  merchant's currency symbol and always two decimals (`£24.00`, not `£24`).
+  A deduction — a refund, a chargeback, a fee — is written with a leading
+  minus and `color="danger"` (`-£24.00`); a credit is plain. SumUp's own
+  transaction vocabulary is `Successful`, `Pending`, `Failed`, `Refunded`,
+  `Charged back` and `Paid out`; payout ledger rows are `Payout`,
+  `Refund deduction`, `Chargeback deduction`, `Balance deduction`.
+
+  ## Icons
+
+  Icons come from `@sumup-oss/icons` and are exposed here under `Icon…` names
+  to avoid colliding with component names (`IconSearch`, `IconPayouts`,
+  `IconRefunded`, `IconPaidOut`, …). Render them directly
+  (`<IconSearch size="24" />`, sizes `"16"`, `"24"`, `"32"`) or pass one as a
+  **value** to a prop: `<Button icon={IconExport}>Export</Button>`,
+  `<ListItem leadingComponent={IconCardIn} …>`. Never `icon="IconExport"`.
+
+  ## Status, not Badge
+
+  `<Status variant="pill|line|badge|dot" color="confirm|neutral|notify|alert|promo|special">`
+  is the component for a transaction or payout state. `Badge` still exists but
+  is deprecated in favour of it.
+
+  ## Don'ts
+
+  - **Do not style with `className`.** There is no utility CSS and Circuit UI's
+    own class names are build-time hashes.
+  - **Do not use `Table`, `ListItemGroup`, `SelectorGroup`, `Tabs` or
+    `ComparisonTable` for a list a designer needs to edit.** They render from a
+    data-array prop (`rows`, `items`, `options`), so every row collapses into
+    one source node. Write repeated `<ListItem>` elements, or plain `<div>`
+    rows, instead.
+  - **Do not use `Popover`, `Tooltip`, `Toggletip`, `ActionMenu`, `Modal`,
+    `SidePanel` or the toast family in a static frame.** They are launcher- or
+    hook-driven and render nothing until opened. Compose the panel out of
+    `Card` and `div`.
+  - `ListItem`: `trailingDetails` requires `trailingLabel`, and `trailingLabel`
+    and `trailingComponent` cannot both be set — either throws.
+  - `NotificationInline` and `Callout` take their text on `body` (plus an
+    optional `headline`), not as children. `NotificationInline`'s `variant` is
+    `info|success|warning|danger`; `Callout`'s `color` is
+    `confirm|neutral|notify|alert|promo`.
+  - `IconButton`'s children must be a plain string — it is the accessible name
+    and the tooltip. `Button`'s `icon` / `navigationIcon` take a component
+    value, not an element.
+  - `Input`, `Select`, `Checkbox`, `Toggle` and `SearchInput` all **require** a
+    `label`. Use `hideLabel` if the design has no visible label.
+  - `Avatar` requires `alt`. `ProgressBar` requires `label`.
+  - `DateInput`, `Calendar` and `Timestamp` depend on the Temporal polyfill and
+    a locale; for a static frame write the formatted date as text instead.
+
+build:
+  framework: react
+
+  # Circuit UI is the `packages/circuit-ui` workspace of the monorepo. Its
+  # barrel imports `./styles/base.css` itself, so the resets ride along with
+  # the components.
+  #
+  # `@sumup-oss/icons` exports 360+ icons whose names collide with component
+  # names (`List`, `Calendar`, `Image`, `Export`…). A name two `export *` lines
+  # both carry is dropped rather than merged, so the icons are re-exported BY
+  # NAME under an `Icon` prefix and nothing is shadowed.
+  entrySource: |
+    export * from "./packages/circuit-ui/index";
+
+    export {
+      Home as IconHome,
+      HomeFilled as IconHomeFilled,
+      Transactions as IconTransactions,
+      Payouts as IconPayouts,
+      PayoutsFilled as IconPayoutsFilled,
+      VirtualTerminal as IconVirtualTerminal,
+      Invoice as IconInvoice,
+      Profile as IconProfile,
+      ReferAFriend as IconReferAFriend,
+      Shop as IconShop,
+      Support as IconSupport,
+      Reports as IconReports,
+      Receipt as IconReceipt,
+      Receivables as IconReceivables,
+      Items as IconItems,
+      Orders as IconOrders,
+      Customers as IconCustomers,
+      Employees as IconEmployees,
+      Settings as IconSettings,
+      Logout as IconLogout,
+      Search as IconSearch,
+      Filter as IconFilter,
+      FilterApplied as IconFilterApplied,
+      Sort as IconSort,
+      Export as IconExport,
+      Download as IconDownload,
+      Add as IconAdd,
+      Edit as IconEdit,
+      Close as IconClose,
+      More as IconMore,
+      Refresh as IconRefresh,
+      Checkmark as IconCheckmark,
+      ChevronLeft as IconChevronLeft,
+      ChevronRight as IconChevronRight,
+      ChevronDown as IconChevronDown,
+      ArrowLeft as IconArrowLeft,
+      ArrowRight as IconArrowRight,
+      ArrowUp as IconArrowUp,
+      ArrowDown as IconArrowDown,
+      Refunded as IconRefunded,
+      PaidOut as IconPaidOut,
+      PartialReturn as IconPartialReturn,
+      FullReturn as IconFullReturn,
+      Bank as IconBank,
+      CardIn as IconCardIn,
+      CardOut as IconCardOut,
+      CardUnknown as IconCardUnknown,
+      Cash as IconCash,
+      DirectDebit as IconDirectDebit,
+      WireTransfer as IconWireTransfer,
+      TransferIn as IconTransferIn,
+      TransferOut as IconTransferOut,
+      PaymentMethods as IconPaymentMethods,
+      FeesSummary as IconFeesSummary,
+      Percentage as IconPercentage,
+      Tipping as IconTipping,
+      Alert as IconAlert,
+      Confirm as IconConfirm,
+      Info as IconInfo,
+      Notify as IconNotify,
+      Time as IconTime,
+      History as IconHistory,
+      Calendar as IconCalendar,
+      Email as IconEmail,
+      Send as IconSend,
+      Company as IconCompany,
+      Location as IconLocation,
+      Cafe as IconCafe,
+      Package as IconPackage,
+      Secure as IconSecure,
+      Key as IconKey,
+      Hide as IconHide,
+      View as IconView,
+    } from "@sumup-oss/icons";
+
+  # The frame supplies what SumUp's own app HTML supplies: the light theme's
+  # token variables, the SumUp Narrow / SumUp Black webfonts, served
+  # from static.sumup.com.
+  frameSource: |
+    import "@sumup-oss/design-tokens/light.css";
+    import "@sumup-oss/design-tokens/fonts.css";
+    // The library's global reset, reached through an alias. Two reasons it is
+    // here rather than riding along with the components: circuit-ui's own
+    // package.json declares sideEffects false, so Rollup drops the plain CSS
+    // import at the top of its barrel (real consumers load the published
+    // styles.css separately) — and without the reset the global border-box
+    // rule is missing, so every padded input renders wider than its container.
+    import "circuit-ui-base-css";
+
+    import type { ReactNode } from "react";
+
+    export default function CircuitFrame({ children }: { children?: ReactNode }) {
+      return (
+        <div
+          style={{
+            minHeight: "100%",
+            background: "var(--cui-bg-normal)",
+            color: "var(--cui-fg-normal)",
+            fontFamily: "var(--cui-font-stack-default)",
+            fontWeight: "var(--cui-font-weight-regular)",
+            fontSize: "var(--cui-body-m-font-size)",
+            lineHeight: "var(--cui-body-m-line-height)",
+          }}
+        >
+          {children}
+        </div>
+      );
+    }
+  frameLanguage: tsx
+
+# `@sumup-oss/illustrations` ships nothing on checkout — its `dist/` is emitted
+# by a `vite build` that needs a root-level devDependency the trimmed install
+# above deliberately skips. Only three components (the Notification family, all
+# out of scope here) touch it, so the specifier points at the generated source
+# and Vite compiles it directly. Its stylesheet is not imported for the same
+# reason: nothing in scope renders an illustration.
+aliases:
+  # circuit-ui's global reset. The bundler rewrites relative specifiers in the
+  # synthesised entry to point back at the repo, but not in a side-effect-only
+  # import, so this one is reached by name.
+  - name: "circuit-ui-base-css"
+    path: packages/circuit-ui/styles/base.css
+
+  - name: "@sumup-oss/illustrations"
+    path: packages/illustrations/build/index.ts
+
+install:
+  packageManager: npm
+  installCwd: .
+  # Only the four workspaces the bundle touches. Installing the repo root as
+  # well pulls in Storybook, Lerna and Chromatic for no benefit.
+  installCommand: >-
+    npm install --ignore-scripts --no-audit --no-fund
+    -w packages/circuit-ui
+    -w packages/design-tokens
+    -w packages/icons
+    -w packages/illustrations
+
+  # Three siblings ship nothing on checkout: design-tokens' CSS variables, the
+  # icon components and the illustrations source are all generated. Each build
+  # is guarded on its own output so a warm tree costs nothing.
+  workspaceBuildCommand: >-
+    ([ -f packages/design-tokens/dist/light.css ] || npm run build -w @sumup-oss/design-tokens) &&
+    ([ -f packages/icons/dist/index.js ] || npm run build -w @sumup-oss/icons) &&
+    ([ -f packages/illustrations/build/index.ts ] || npx tsx packages/illustrations/scripts/build.ts)
+
+scope:
+  - Display
+  - Headline
+  - Body
+  - Compact
+  - Numeral
+  - Anchor
+  - List
+  - Button
+  - ButtonGroup
+  - IconButton
+  - CloseButton
+  - Toggle
+  - Input
+  - SearchInput
+  - Select
+  - TextArea
+  - Checkbox
+  - CurrencyInput
+  - RadioButtonGroup
+  - Card
+  - CardHeader
+  - CardFooter
+  - ListItem
+  - Hr
+  - Avatar
+  - Status
+  - Badge
+  - Tag
+  - Spinner
+  - ProgressBar
+  - NotificationInline
+  - Callout
+  - Pagination
+  - SumUpLogo
+  - IconHome
+  - IconHomeFilled
+  - IconTransactions
+  - IconPayouts
+  - IconPayoutsFilled
+  - IconVirtualTerminal
+  - IconInvoice
+  - IconProfile
+  - IconReferAFriend
+  - IconShop
+  - IconSupport
+  - IconReports
+  - IconReceipt
+  - IconReceivables
+  - IconItems
+  - IconOrders
+  - IconCustomers
+  - IconEmployees
+  - IconSettings
+  - IconLogout
+  - IconSearch
+  - IconFilter
+  - IconFilterApplied
+  - IconSort
+  - IconExport
+  - IconDownload
+  - IconAdd
+  - IconEdit
+  - IconClose
+  - IconMore
+  - IconRefresh
+  - IconCheckmark
+  - IconChevronLeft
+  - IconChevronRight
+  - IconChevronDown
+  - IconArrowLeft
+  - IconArrowRight
+  - IconArrowUp
+  - IconArrowDown
+  - IconRefunded
+  - IconPaidOut
+  - IconPartialReturn
+  - IconFullReturn
+  - IconBank
+  - IconCardIn
+  - IconCardOut
+  - IconCardUnknown
+  - IconCash
+  - IconDirectDebit
+  - IconWireTransfer
+  - IconTransferIn
+  - IconTransferOut
+  - IconPaymentMethods
+  - IconFeesSummary
+  - IconPercentage
+  - IconTipping
+  - IconAlert
+  - IconConfirm
+  - IconInfo
+  - IconNotify
+  - IconTime
+  - IconHistory
+  - IconCalendar
+  - IconEmail
+  - IconSend
+  - IconCompany
+  - IconLocation
+  - IconCafe
+  - IconPackage
+  - IconSecure
+  - IconKey
+  - IconHide
+  - IconView
+
+components:
+  - label: Display
+    tagName: Display
+    category: Typography
+    description: Largest type ramp. For a hero figure or a marketing-scale title.
+    usage: "`as` is required. Weight defaults to bold, or black at size xl."
+    snippet: '<Display as="h1" size="m">Good morning</Display>'
+    props:
+      - name: as
+        label: Element
+        type: string
+        defaultValue: h1
+        group: content
+        options:
+          - { label: h1, value: h1 }
+          - { label: h2, value: h2 }
+          - { label: h3, value: h3 }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+          - { label: Large, value: l }
+          - { label: Extra large, value: xl }
+      - name: weight
+        label: Weight
+        type: string
+        group: appearance
+        options:
+          - { label: Bold, value: bold }
+          - { label: Black, value: black }
+  - label: Headline
+    tagName: Headline
+    category: Typography
+    description: Page and section titles. Three sizes.
+    usage: "`as` is required and headings must nest sequentially (h1 then h2 …)."
+    snippet: '<Headline as="h1" size="l">Sales</Headline>'
+    props:
+      - name: as
+        label: Element
+        type: string
+        defaultValue: h2
+        group: content
+        options:
+          - { label: h1, value: h1 }
+          - { label: h2, value: h2 }
+          - { label: h3, value: h3 }
+          - { label: h4, value: h4 }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+          - { label: Large, value: l }
+  - label: Body
+    tagName: Body
+    category: Typography
+    description: Prose and descriptive copy.
+    snippet: '<Body size="m">Your money is on its way to your bank account.</Body>'
+    props:
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+          - { label: Large, value: l }
+      - name: weight
+        label: Weight
+        type: string
+        defaultValue: regular
+        group: appearance
+        options:
+          - { label: Regular, value: regular }
+          - { label: Semibold, value: semibold }
+          - { label: Bold, value: bold }
+      - name: color
+        label: Colour
+        type: string
+        defaultValue: normal
+        group: appearance
+        options:
+          - { label: Normal, value: normal }
+          - { label: Subtle, value: subtle }
+          - { label: On strong, value: on-strong }
+          - { label: On strong subtle, value: on-strong-subtle }
+          - { label: Accent, value: accent }
+          - { label: Success, value: success }
+          - { label: Warning, value: warning }
+          - { label: Danger, value: danger }
+          - { label: Promo, value: promo }
+  - label: Compact
+    tagName: Compact
+    category: Typography
+    description: Dense UI text — table cells, meta lines, timestamps.
+    snippet: '<Compact size="s" color="subtle">14:02 · Visa •••• 4831</Compact>'
+    props:
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+          - { label: Large, value: l }
+      - name: weight
+        label: Weight
+        type: string
+        defaultValue: regular
+        group: appearance
+        options:
+          - { label: Regular, value: regular }
+          - { label: Semibold, value: semibold }
+          - { label: Bold, value: bold }
+      - name: color
+        label: Colour
+        type: string
+        defaultValue: normal
+        group: appearance
+        options:
+          - { label: Normal, value: normal }
+          - { label: Subtle, value: subtle }
+          - { label: On strong, value: on-strong }
+          - { label: Success, value: success }
+          - { label: Danger, value: danger }
+  - label: Numeral
+    tagName: Numeral
+    category: Typography
+    description: Money and figures. Tabular type ramp, four sizes.
+    snippet: '<Numeral size="l">£412.85</Numeral>'
+    props:
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+          - { label: Large, value: l }
+          - { label: Extra large, value: xl }
+      - name: color
+        label: Colour
+        type: string
+        defaultValue: normal
+        group: appearance
+        options:
+          - { label: Normal, value: normal }
+          - { label: Subtle, value: subtle }
+          - { label: Success, value: success }
+          - { label: Danger, value: danger }
+      - name: decoration
+        label: Strikethrough
+        type: string
+        group: appearance
+        options:
+          - { label: Strikethrough, value: strikethrough }
+  - label: Anchor
+    tagName: Anchor
+    category: Typography
+    description: Inline text link.
+    snippet: '<Anchor href="#">See payout report</Anchor>'
+  - label: Button
+    tagName: Button
+    category: Actions
+    description: Three variants, two sizes, optional leading icon passed as a value.
+    usage: "`icon` takes a component value — `icon={IconExport}`, never a string."
+    snippet: '<Button variant="primary" size="m">Apply</Button>'
+    props:
+      - name: variant
+        label: Variant
+        type: string
+        defaultValue: secondary
+        group: appearance
+        options:
+          - { label: Primary, value: primary }
+          - { label: Secondary, value: secondary }
+          - { label: Tertiary, value: tertiary }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+      - name: destructive
+        label: Destructive
+        type: boolean
+        group: appearance
+      - name: stretch
+        label: Full width
+        type: boolean
+        group: layout
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+      - name: isLoading
+        label: Loading
+        type: boolean
+        group: state
+  - label: Icon button
+    tagName: IconButton
+    category: Actions
+    description: Icon-only button. Its child string is the accessible name and tooltip.
+    usage: "`icon` is a component value and the child MUST be a plain string."
+    snippet: '<IconButton icon={IconMore} variant="tertiary" size="s">More options</IconButton>'
+    props:
+      - name: variant
+        label: Variant
+        type: string
+        defaultValue: secondary
+        group: appearance
+        options:
+          - { label: Primary, value: primary }
+          - { label: Secondary, value: secondary }
+          - { label: Tertiary, value: tertiary }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+  - label: Close button
+    tagName: CloseButton
+    category: Actions
+    description: Round dismiss button for a panel or card header.
+    snippet: '<CloseButton size="s">Close</CloseButton>'
+  - label: Button group
+    tagName: ButtonGroup
+    category: Actions
+    description: Primary plus secondary action, laid out to Circuit UI's rules.
+    snippet: |
+      <ButtonGroup
+        actions={{
+          primary: { children: "Confirm" },
+          secondary: { children: "Cancel" },
+        }}
+      />
+  - label: Card
+    tagName: Card
+    category: Layout
+    description: Elevated surface. The default panel for a dashboard block.
+    snippet: |
+      <Card spacing="giga">
+        <Headline as="h2" size="s">Next payout</Headline>
+      </Card>
+    props:
+      - name: spacing
+        label: Spacing
+        type: string
+        defaultValue: giga
+        group: layout
+        options:
+          - { label: Mega (16px), value: mega }
+          - { label: Giga (24px), value: giga }
+  - label: Card header
+    tagName: CardHeader
+    category: Layout
+    description: Title row for a Card, with an optional close button.
+    snippet: |
+      <CardHeader>
+        <Headline as="h2" size="s">Transaction</Headline>
+      </CardHeader>
+  - label: Card footer
+    tagName: CardFooter
+    category: Layout
+    description: Action row for a Card, right-aligned by default.
+    snippet: '<CardFooter align="right"><Button variant="primary">Save</Button></CardFooter>'
+  - label: List item
+    tagName: ListItem
+    category: Layout
+    description: One row of a list — leading icon, label, details, trailing amount and status.
+    usage: |
+      This is the row primitive for a transaction or payout list. `trailingDetails`
+      requires `trailingLabel`, and `trailingLabel` cannot be combined with
+      `trailingComponent`. Write each row as its own element.
+    snippet: |
+      <ListItem
+        variant="navigation"
+        leadingComponent={IconCardIn}
+        label="Contactless payment"
+        details="14:02 · Visa •••• 4831"
+        trailingLabel="£12.40"
+        trailingDetails="Successful"
+      />
+    props:
+      - name: variant
+        label: Variant
+        type: string
+        defaultValue: action
+        group: appearance
+        options:
+          - { label: Action, value: action }
+          - { label: Navigation (chevron), value: navigation }
+      - name: label
+        label: Label
+        type: string
+        group: content
+      - name: details
+        label: Details
+        type: string
+        group: content
+      - name: trailingLabel
+        label: Trailing label
+        type: string
+        group: content
+      - name: trailingDetails
+        label: Trailing details
+        type: string
+        group: content
+      - name: selected
+        label: Selected
+        type: boolean
+        group: state
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+  - label: Divider
+    tagName: Hr
+    category: Layout
+    description: Horizontal rule using the divider token.
+    snippet: '<Hr />'
+  - label: Status
+    tagName: Status
+    category: Feedback
+    description: The state of a transaction or payout. Pill, line, badge or dot.
+    usage: "Use this rather than the deprecated Badge."
+    snippet: '<Status variant="pill" color="confirm">Paid out</Status>'
+    props:
+      - name: variant
+        label: Variant
+        type: string
+        defaultValue: pill
+        group: appearance
+        options:
+          - { label: Pill, value: pill }
+          - { label: Line, value: line }
+          - { label: Badge, value: badge }
+          - { label: Dot, value: dot }
+      - name: color
+        label: Colour
+        type: string
+        defaultValue: neutral
+        group: appearance
+        options:
+          - { label: Confirm, value: confirm }
+          - { label: Neutral, value: neutral }
+          - { label: Notify, value: notify }
+          - { label: Alert, value: alert }
+          - { label: Promo, value: promo }
+          - { label: Special, value: special }
+  - label: Tag
+    tagName: Tag
+    category: Feedback
+    description: A filter chip. Selectable, optionally removable.
+    snippet: '<Tag prefix={IconFilter} selected>Successful</Tag>'
+    props:
+      - name: selected
+        label: Selected
+        type: boolean
+        group: state
+  - label: Badge
+    tagName: Badge
+    category: Feedback
+    description: Deprecated. Use Status instead.
+    snippet: '<Badge variant="success">New</Badge>'
+  - label: Inline notification
+    tagName: NotificationInline
+    category: Feedback
+    description: In-page message. Text goes on `body`, not children.
+    usage: "`body` is required and is a string. `headline` is optional."
+    snippet: |
+      <NotificationInline
+        variant="warning"
+        headline="Refund unavailable"
+        body="This payment is more than 90 days old and can no longer be refunded."
+      />
+    props:
+      - name: variant
+        label: Variant
+        type: string
+        defaultValue: info
+        group: appearance
+        options:
+          - { label: Info, value: info }
+          - { label: Success, value: success }
+          - { label: Warning, value: warning }
+          - { label: Danger, value: danger }
+      - name: headline
+        label: Headline
+        type: string
+        group: content
+      - name: body
+        label: Body
+        type: string
+        group: content
+  - label: Callout
+    tagName: Callout
+    category: Feedback
+    description: A quieter aside than NotificationInline. Text goes on `body`.
+    snippet: '<Callout color="notify" body="International cards can take up to 6 working days to clear." />'
+    props:
+      - name: color
+        label: Colour
+        type: string
+        defaultValue: neutral
+        group: appearance
+        options:
+          - { label: Confirm, value: confirm }
+          - { label: Neutral, value: neutral }
+          - { label: Notify, value: notify }
+          - { label: Alert, value: alert }
+          - { label: Promo, value: promo }
+  - label: Spinner
+    tagName: Spinner
+    category: Feedback
+    description: Indeterminate loading indicator.
+    snippet: '<Spinner size="l" />'
+    props:
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+          - { label: Large, value: l }
+  - label: Progress bar
+    tagName: ProgressBar
+    category: Feedback
+    description: Determinate progress. `label` is required.
+    snippet: '<ProgressBar label="Payout progress" value={3} max={5} size="m" />'
+  - label: Text input
+    tagName: Input
+    category: Forms
+    description: Single-line field. `label` is required; use `hideLabel` to hide it.
+    snippet: '<Input label="Refund amount" placeholder="0.00" />'
+    props:
+      - name: label
+        label: Label
+        type: string
+        group: content
+      - name: placeholder
+        label: Placeholder
+        type: string
+        group: content
+      - name: validationHint
+        label: Validation hint
+        type: string
+        group: content
+      - name: hideLabel
+        label: Hide label
+        type: boolean
+        group: appearance
+      - name: invalid
+        label: Invalid
+        type: boolean
+        group: state
+      - name: readOnly
+        label: Read only
+        type: boolean
+        group: state
+  - label: Search input
+    tagName: SearchInput
+    category: Forms
+    description: Input with a leading magnifier and a clear button.
+    snippet: '<SearchInput label="Search" hideLabel placeholder="Search transaction code" />'
+  - label: Currency input
+    tagName: CurrencyInput
+    category: Forms
+    description: Amount field with the merchant's currency symbol and locale formatting.
+    snippet: '<CurrencyInput label="Refund amount" currency="GBP" formattingLocale="en-GB" placeholder="0.00" />'
+  - label: Select
+    tagName: Select
+    category: Forms
+    description: Native select. `label` is required; options go on `options`.
+    snippet: |
+      <Select
+        label="Payment type"
+        options={[
+          { label: "All", value: "all" },
+          { label: "Card", value: "card" },
+          { label: "Cash", value: "cash" },
+        ]}
+      />
+  - label: Text area
+    tagName: TextArea
+    category: Forms
+    description: Multi-line field.
+    snippet: '<TextArea label="Reason for refund" rows={3} />'
+  - label: Checkbox
+    tagName: Checkbox
+    category: Forms
+    description: Single checkbox. `label` is required.
+    snippet: '<Checkbox label="Successful" defaultChecked />'
+  - label: Toggle
+    tagName: Toggle
+    category: Forms
+    description: Switch with a label and optional description.
+    snippet: '<Toggle label="Daily payout report" description="Emailed at 7 AM" />'
+  - label: Avatar
+    tagName: Avatar
+    category: Layout
+    description: Person, business or object avatar. `alt` is required.
+    snippet: '<Avatar variant="person" size="m" alt="Rosalind Bell" initials="RB" />'
+    props:
+      - name: variant
+        label: Variant
+        type: string
+        defaultValue: object
+        group: appearance
+        options:
+          - { label: Object, value: object }
+          - { label: Person, value: person }
+          - { label: Business, value: business }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: m
+        group: appearance
+        options:
+          - { label: Small, value: s }
+          - { label: Medium, value: m }
+  - label: Pagination
+    tagName: Pagination
+    category: Navigation
+    description: Page stepper for a long transaction list.
+    snippet: '<Pagination label="Transactions" previousLabel="Previous" nextLabel="Next" totalPages={8} currentPage={1} />'
+  - label: SumUp logo
+    tagName: SumUpLogo
+    category: Brand
+    description: The SumUp wordmark. Inherits `currentColor`.
+    snippet: '<SumUpLogo />'
+  - label: Icon
+    tagName: IconPayouts
+    category: Brand
+    description: One of 360+ SumUp icons, exposed under an `Icon…` name. Sizes 16, 24, 32.
+    usage: |
+      Render directly (`<IconPayouts size="24" />`) or pass the name as a VALUE to a
+      prop that takes a component (`icon={IconExport}`, `leadingComponent={IconCardIn}`).
+      Payments-specific icons worth knowing: IconTransactions, IconPayouts, IconRefunded,
+      IconPaidOut, IconPartialReturn, IconFullReturn, IconCardIn, IconCardOut, IconCash,
+      IconBank, IconFeesSummary, IconTipping, IconReceipt, IconReceivables.
+    snippet: '<IconPayouts size="24" />'
+    props:
+      - name: size
+        label: Size
+        type: string
+        defaultValue: "24"
+        group: appearance
+        options:
+          - { label: "16", value: "16" }
+          - { label: "24", value: "24" }
+          - { label: "32", value: "32" }

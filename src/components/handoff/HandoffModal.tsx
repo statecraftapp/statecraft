@@ -1,0 +1,658 @@
+import React from 'react';
+import { useAction, useQuery } from 'convex/react';
+import { Link } from '@tanstack/react-router';
+import { api } from '../../../convex/_generated/api';
+import type { Id } from '../../../convex/_generated/dataModel';
+import { useProject } from '../../store/ProjectContext';
+import { useErrorState } from '../../hooks/useErrorState';
+import { folderImportPlace } from '../../lib/folderImport';
+import {
+  canManageLocalMachine,
+  cancelLocalAgentImport,
+  getLocalAgentImport,
+  pickImportFolder,
+  startLocalAgentImport,
+  type LocalAgentRunSnapshot,
+  type McpClientStatus,
+} from '../../lib/localMachine';
+import { McpCodingAgentsCard } from '../account/McpCodingAgentsCard';
+import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
+import { ErrorBanner } from '../ErrorBanner';
+import { LocalAgentImportRunBody } from '../firstUse/LocalAgentImportRunBody';
+import { RepoField, type GitSourceValue, type RepoFieldProvider } from '../outbound/RepoField';
+import { OutboundModalShell } from '../outbound/OutboundModalShell';
+import { NotionPagePicker } from '../proposal/NotionPagePicker';
+import {
+  artifactOf,
+  KIND_CTA,
+  KIND_FOOTER_NOTE,
+  KIND_SUBTITLE,
+  KIND_TITLE,
+  scopeConflict,
+  type HandoffKind,
+  type HandoffScope,
+} from './destinations';
+import { useHandoffRun } from './useHandoffRun';
+import { useFolderTarget } from './useFolderTarget';
+import {
+  Button,
+  Checkbox,
+  CopyField,
+  Disclosure,
+  Field,
+  FieldLabel,
+  Input,
+  Row,
+  SegmentedControl,
+  Select,
+  Stack,
+  Text,
+  Textarea,
+  TextLink,
+} from '../../ui';
+
+// One destination's handoff form. The destination itself was already chosen in
+// the popover, so nothing in this modal's header can change while you're in it,
+// which is why the picker moved out. (ProposeModal's subtitle was a four-way
+// ternary on its own destination radio; clicking a radio reflowed the header.
+// Same bug the import flows fixed in a387ce5.)
+//
+// What's left is the two questions a run needs: what to hand off, and which repo
+// to ground it in.
+
+export const HandoffModal: React.FC<{
+  workspaceId: Id<'workspaces'>;
+  /** Absent for a collective component handoff, which has no source project. */
+  projectId?: string;
+  kind: HandoffKind;
+  /** Chosen in the popover. Displayed here, never re-litigated. */
+  scope: HandoffScope;
+  onClose: () => void;
+}> = ({ workspaceId, projectId, kind, scope, onClose }) => {
+  const { projects } = useProject();
+  const project = projects.find((p) => p.id === projectId);
+  // Issue #244: a folder-served design system's handoff writes into the user's
+  // own working tree rather than opening a pull request, so the daemon has to
+  // be at the relay before the run starts.
+  //
+  // A collective handoff (issue #164) names its design system directly, since
+  // it has no source project to resolve one from.
+  const activeProject = projects.find((p) => p.id === projectId);
+  const scopedDesignSystemId =
+    scope.kind === 'components' ? scope.designSystemId : activeProject?.designSystemId;
+  const folderTarget = useFolderTarget(workspaceId, scopedDesignSystemId);
+  const folderDesignSystemId = folderTarget?.id;
+  const { run, submitting, error, clearError } = useHandoffRun({
+    workspaceId,
+    projectId,
+    folderDesignSystemId,
+  });
+
+  const writesCode = artifactOf(kind) === 'code';
+
+  // The `local-folder` destination writes into the user's own working tree
+  // (#244) rather than opening a change request. There is no repo, no pull
+  // request and no base branch, and asking for them blocked the run: `repo` and
+  // a connected GitHub install were required to submit, for a run that never
+  // touches GitHub. `create` ignores `targetRepo` on this path.
+  //
+  // Read off the destination the user picked rather than the design system.
+  // Those were the same question while a folder-served system could only write
+  // locally; it can now open a pull request instead, and the popover is where
+  // that was decided.
+  const isLocalWrite = kind === 'local-folder';
+  const localLabel = folderTarget?.label ?? 'your local folder';
+
+  // The popover already ruled out an impossible scope by greying the row. This
+  // is the second check, and it explains itself if it ever fires.
+  const conflict = scopeConflict(kind, scope);
+
+  // What the popover handed us, in words.
+  const frameName = (id: string) => project?.states.find((s) => s.id === id)?.name || id;
+  const scopeSummary =
+    scope.kind === 'components'
+      ? `Every pending edit — ${scope.componentCount} component${
+          scope.componentCount === 1 ? '' : 's'
+        }${writesCode ? ', as one change to their real source files' : ', as one plan'}`
+      : scope.kind === 'project'
+      ? `${project?.name || 'This project'} — ${project?.states.length ?? 0} frame${
+          (project?.states.length ?? 0) === 1 ? '' : 's'
+        }${writesCode ? ' + transitions, assembled into a route' : ' + transitions'}`
+      : scope.ids.length === 1
+        ? `${frameName(scope.ids[0])} — one frame${writesCode ? ', as a single component file' : ''}`
+        : `${scope.ids.length} selected frames + the transitions between them`;
+
+  const [repo, setRepo] = React.useState('');
+  const [gitSource, setGitSource] = React.useState<GitSourceValue | null>(null);
+  const [ref, setRef] = React.useState('');
+  const [brief, setBrief] = React.useState('');
+  const [ghReady, setGhReady] = React.useState(false);
+  const [verifyCommand, setVerifyCommand] = React.useState('');
+  const [allowDeps, setAllowDeps] = React.useState(false);
+  const [showOptions, setShowOptions] = React.useState(false);
+
+  const workspaces = useQuery(api.workspaces.list);
+  const workspaceRef =
+    workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
+  const localMachine = canManageLocalMachine();
+  const { ready: keyReady } = useAnthropicKeyReady();
+  const supportsCodingAgent =
+    localMachine && (kind === 'local-folder' || kind === 'markdown');
+  const canUseWorker =
+    keyReady && (kind !== 'local-folder' || !!folderDesignSystemId);
+  const [runnerMode, setRunnerMode] = React.useState<'agent' | 'worker'>('agent');
+  const useCodingAgent =
+    supportsCodingAgent && (runnerMode === 'agent' || !canUseWorker);
+
+  const [groundInFolder, setGroundInFolder] = React.useState(true);
+  const [busyClientId, setBusyClientId] = React.useState<string | null>(null);
+  const [agentRun, setAgentRun] = React.useState<LocalAgentRunSnapshot | null>(null);
+  const [copiedPlan, setCopiedPlan] = React.useState(false);
+  const agentErr = useErrorState();
+
+  const selectedStateIds = React.useMemo(
+    () => (scope.kind === 'states' ? scope.ids : undefined),
+    [scope],
+  );
+
+  const buildAgentTask = React.useCallback(
+    () => ({
+      kind: (kind === 'local-folder' ? 'handoff_code' : 'handoff_plan') as
+        | 'handoff_code'
+        | 'handoff_plan',
+      projectId: scope.kind === 'components' ? undefined : projectId,
+      designSystemId:
+        scope.kind === 'components' ? scope.designSystemId : scopedDesignSystemId,
+      selectedStateIds,
+      prompt: brief.trim() || undefined,
+    }),
+    [brief, kind, projectId, scope, scopedDesignSystemId, selectedStateIds],
+  );
+
+  const startAgentHandoff = async (clientId: string, folder: string | null) => {
+    agentErr.clearError();
+    setBusyClientId(clientId);
+    setCopiedPlan(false);
+    try {
+      const snap = await startLocalAgentImport({
+        client: clientId,
+        folder,
+        workspaceRef,
+        task: buildAgentTask(),
+      });
+      setAgentRun(snap);
+    } catch (e) {
+      agentErr.handleError(e, 'Could not start coding agent');
+    } finally {
+      setBusyClientId(null);
+    }
+  };
+
+  const handleLaunchCodingAgent = async (client: McpClientStatus) => {
+    const needsFolder = kind === 'local-folder' || groundInFolder;
+    if (!needsFolder) {
+      await startAgentHandoff(client.id, null);
+      return;
+    }
+    agentErr.clearError();
+    setBusyClientId(client.id);
+    try {
+      const folder = await pickImportFolder();
+      if (!folder) {
+        setBusyClientId(null);
+        return;
+      }
+      await startAgentHandoff(client.id, folder);
+    } catch (e) {
+      agentErr.handleError(e, 'Could not start coding agent');
+      setBusyClientId(null);
+    }
+  };
+
+  const handleCopyMarkdownPlan = async (markdown: string) => {
+    try {
+      await navigator.clipboard.writeText(markdown);
+      setCopiedPlan(true);
+    } catch {
+      // Clipboard API unavailable; textarea remains selectable.
+    }
+  };
+
+  const handleDownloadMarkdownPlan = (markdown: string) => {
+    const base =
+      scope.kind === 'components'
+        ? 'component-edits-plan'
+        : (project?.slug || project?.name || 'handoff-plan')
+            .toLowerCase()
+            .replace(/[^a-z0-9-]+/g, '-')
+            .replace(/^-|-$/g, '') || 'handoff-plan';
+    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${base}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  // Linear needs a connected account (the popover already blocked the row if
+  // not) plus a team to file into.
+  const listLinearTeams = useAction(api.integrations.listLinearTeams);
+  const [teams, setTeams] = React.useState<Array<{ id: string; name: string }> | null>(null);
+  const [teamsLoading, setTeamsLoading] = React.useState(false);
+  const [teamId, setTeamId] = React.useState('');
+  React.useEffect(() => {
+    if (kind !== 'linear' || teams !== null || teamsLoading) return;
+    setTeamsLoading(true);
+    listLinearTeams()
+      .then((res) => {
+        setTeams(res.teams);
+        setTeamId((prev) => prev || res.teams[0]?.id || '');
+      })
+      .catch(() => setTeams([]))
+      .finally(() => setTeamsLoading(false));
+  }, [kind, teams, teamsLoading, listLinearTeams]);
+
+  // Notion: the parent page to create under.
+  const [parentId, setParentId] = React.useState('');
+
+  // Which hosts this destination can accept. A GitLab project can't receive a
+  // pull request and a GitHub repo can't receive a merge request, so the
+  // destination decides. Offering both would let you pick something you then
+  // can't submit.
+  //
+  // The split is write versus read. A destination that writes to the repo (a PR,
+  // an MR, or an issue on the repo's own tracker) needs that host's REST API,
+  // which exists only for GitHub and GitLab. A plan destination (Markdown/
+  // Linear/Notion) only clones the repo to ground itself, so any readable host
+  // works, including a generic 'Other git host' (Bitbucket, Gitea, self-hosted).
+  // That is how a Bitbucket repo can ground a plan (issue #207 read gap).
+  //
+  // No `local-folder` arm: that destination renders no `RepoField` at all, so it
+  // falls through to the permissive default and never reaches anything.
+  const allowedHosts = React.useMemo<RepoFieldProvider[]>(() => {
+    if (kind === 'merge-request') return ['gitlab'];
+    if (kind === 'pull-request') return ['github'];
+    // `github-issue` is a historical wire name. The kind means "the repo's own
+    // issue tracker", and GitLab has one. It writes an issue, so it stays on the
+    // two hosts with a REST API; `GitWriteApi` handles both dialects.
+    if (kind === 'github-issue') return ['github', 'gitlab'];
+    // Pure plans (linear / notion / markdown): read-only grounding, any host.
+    return ['github', 'gitlab', 'generic'];
+  }, [kind]);
+
+  // A GitLab path may nest, so the two-segment shape only applies to GitHub.
+  // (This regex once left the submit button permanently disabled with no
+  // message at all when it failed. See issue #207's notes.)
+  const repoValid = gitSource ? true : /^[^/\s]+\/[^/\s]+$/.test(repo.trim());
+  const coordsReady = kind === 'linear' ? !!teamId : kind === 'notion' ? !!parentId : true;
+  const canSubmit =
+    // A local write needs the folder resolved, not merely chosen: the relay is
+    // started from `folderDesignSystemId`, so submitting before the lookup lands
+    // would queue a run with nothing at the other end. The same value used to
+    // decide this path, so the two could not disagree. Now that the destination
+    // decides, the button waits for the id.
+    ((isLocalWrite && !!folderDesignSystemId) || (repoValid && ghReady)) &&
+    coordsReady &&
+    !conflict &&
+    !submitting;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canSubmit) return;
+    void run(
+      kind,
+      {
+        repo,
+        gitSource,
+        ref,
+        brief: brief.trim() || undefined,
+        teamId: kind === 'linear' ? teamId : undefined,
+        parentId: kind === 'notion' ? parentId : undefined,
+        verifyCommand: writesCode ? verifyCommand : undefined,
+        allowDependencyChanges: writesCode ? allowDeps : undefined,
+      },
+      scope,
+    );
+  };
+
+  return (
+    <OutboundModalShell
+      // Straight map reads. This copy was once four `isLocalWrite ? … :`
+      // ternaries, because "write to this Mac" wasn't a destination and had
+      // nowhere else to live, so the maps promised a pull request and every
+      // consumer had to remember to override them. It is a destination now, and
+      // the strings moved to `destinations.ts` with the rest.
+      title={kind === 'local-folder' ? `Hand off to ${folderImportPlace()}` : KIND_TITLE[kind]}
+      subtitle={KIND_SUBTITLE[kind]}
+      onClose={onClose}
+      footerNote={
+        useCodingAgent
+          ? kind === 'local-folder'
+            ? `Runs locally with your coding agent via Statecraft MCP on ${folderImportPlace()}. Nothing is committed automatically — review with git diff.`
+            : 'Runs locally with your coding agent via Statecraft MCP — no extra Anthropic API key required.'
+          : kind === 'local-folder'
+            ? `Writes into your working tree on ${folderImportPlace()}. Nothing is committed, and your existing files are backed up first.`
+            : KIND_FOOTER_NOTE[kind]
+      }
+      footer={
+        useCodingAgent ? (
+          <Button onClick={onClose}>
+            {agentRun?.state === 'succeeded' ? 'Done' : 'Close'}
+          </Button>
+        ) : (
+          <>
+            <Button onClick={onClose} disabled={submitting}>
+              Cancel
+            </Button>
+            <Button type="submit" form="handoff-form" variant="primary" disabled={!canSubmit}>
+              {submitting ? 'Starting…' : KIND_CTA[kind]}
+            </Button>
+          </>
+        )
+      }
+    >
+      {useCodingAgent && agentRun ? (
+        <Stack gap={4}>
+          <LocalAgentImportRunBody
+            initialSnapshot={agentRun}
+            pollRun={getLocalAgentImport}
+            cancelRun={cancelLocalAgentImport}
+            onSnapshotChange={setAgentRun}
+            onBack={() => setAgentRun(null)}
+            backLabel={
+              kind === 'markdown' && !groundInFolder
+                ? 'Edit settings'
+                : 'Choose another folder'
+            }
+            onRetry={(clientId, folder) =>
+              void startAgentHandoff(
+                clientId,
+                kind === 'markdown' && !groundInFolder ? null : folder,
+              )
+            }
+            succeededStatusText={
+              kind === 'markdown'
+                ? 'Markdown implementation plan ready below.'
+                : 'Working tree updated — inspect changes in your editor or git diff.'
+            }
+            succeededActions={
+              kind === 'markdown' && agentRun.resultText ? (
+                <Row gap={2}>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => void handleCopyMarkdownPlan(agentRun.resultText!)}
+                  >
+                    {copiedPlan ? 'Copied Markdown' : 'Copy Markdown'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => handleDownloadMarkdownPlan(agentRun.resultText!)}
+                  >
+                    Download .md
+                  </Button>
+                </Row>
+              ) : undefined
+            }
+          />
+          {kind === 'markdown' &&
+          agentRun.state === 'succeeded' &&
+          agentRun.resultText ? (
+            <Field label="Implementation plan (Markdown)">
+              <Textarea
+                onPanel
+                readOnly
+                rows={10}
+                value={agentRun.resultText}
+              />
+            </Field>
+          ) : null}
+        </Stack>
+      ) : useCodingAgent ? (
+        <Stack gap={4}>
+          {supportsCodingAgent && canUseWorker ? (
+            <SegmentedControl
+              label="Runner"
+              value={runnerMode}
+              onChange={setRunnerMode}
+              options={[
+                { value: 'agent', label: 'Coding agent (local)' },
+                { value: 'worker', label: 'Built-in worker' },
+              ]}
+            />
+          ) : null}
+
+          <Stack gap={1.5}>
+            <FieldLabel>What to hand off</FieldLabel>
+            <Text size="sm" tone="primary">{scopeSummary}</Text>
+            {conflict ? <Text size="xs" tone="warning">{conflict}</Text> : null}
+          </Stack>
+
+          <Field
+            label={
+              <>
+                Context for the agent <Text weight="regular">(optional)</Text>
+              </>
+            }
+            hint={
+              <>
+                What these frames represent — {writesCode ? 'the change to implement' : 'the change to plan'},
+                what already exists in the repo, or files not to touch.
+              </>
+            }
+          >
+            <Textarea
+              onPanel
+              value={brief}
+              onChange={(e) => setBrief(e.target.value)}
+              maxLength={4000}
+              rows={3}
+              placeholder="e.g. Update the existing OrderCard component and checkout route."
+            />
+          </Field>
+
+          {kind === 'markdown' ? (
+            <Checkbox
+              checked={groundInFolder}
+              onChange={(e) => setGroundInFolder(e.target.checked)}
+              label="Ground plan in a local repository folder (read-only)"
+            />
+          ) : null}
+
+          {agentErr.error ? (
+            <ErrorBanner
+              error={agentErr.error}
+              onDismiss={agentErr.clearError}
+              compact
+            />
+          ) : null}
+
+          <McpCodingAgentsCard
+            onPickAndRun={(client) => void handleLaunchCodingAgent(client)}
+            busyClientId={busyClientId}
+            disabled={!!conflict}
+            runActionLabel={
+              kind === 'local-folder'
+                ? 'Choose folder & apply…'
+                : groundInFolder
+                  ? 'Choose folder & plan…'
+                  : 'Generate plan'
+            }
+            busyActionLabel={
+              kind === 'markdown' && !groundInFolder
+                ? 'Starting…'
+                : 'Choosing folder…'
+            }
+          />
+
+          <Disclosure summary="Already working in an open terminal or another MCP client?">
+            <Stack gap={2} paddingTop={2}>
+              <CopyField
+                size="sm"
+                label="Ask your coding agent"
+                value={
+                  scope.kind === 'components'
+                    ? `${kind === 'local-folder' ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${scope.designSystemId}`
+                    : `${kind === 'local-folder' ? 'Implement' : 'Write an implementation plan for'} Statecraft project ${projectId}`
+                }
+              />
+            </Stack>
+          </Disclosure>
+        </Stack>
+      ) : (
+      <Stack as="form" id="handoff-form" onSubmit={handleSubmit} gap={4}>
+        {supportsCodingAgent && canUseWorker ? (
+          <SegmentedControl
+            label="Runner"
+            value={runnerMode}
+            onChange={setRunnerMode}
+            options={[
+              { value: 'agent', label: 'Coding agent (local)' },
+              { value: 'worker', label: 'Built-in worker' },
+            ]}
+          />
+        ) : null}
+        {/* What to hand off — decided in the popover, restated here so the modal
+            isn't context-free. Change it by closing and re-picking. */}
+        <Stack gap={1.5}>
+          <FieldLabel>What to hand off</FieldLabel>
+          <Text size="sm" tone="primary">{scopeSummary}</Text>
+          {conflict ? <Text size="xs" tone="warning">{conflict}</Text> : null}
+        </Stack>
+
+        {/* Optional shaping — what the frames *are*, so the agent doesn't guess
+            (an update to an existing component reads a lot like a new page). */}
+        <Field
+          label={
+            <>
+              Context for the agent <Text weight="regular">(optional)</Text>
+            </>
+          }
+          hint={
+            <>
+              What these frames are — {writesCode ? 'the change to make' : 'the change to plan'},
+              what already exists in the repo, anything the agent shouldn't touch.
+            </>
+          }
+        >
+          <Textarea
+            onPanel
+            value={brief}
+            onChange={(e) => setBrief(e.target.value)}
+            maxLength={4000}
+            rows={3}
+            placeholder="e.g. These frames update the existing OrderCard component — a restyle, not a new page."
+          />
+        </Field>
+
+        {kind === 'linear' && (
+          <Field
+            label="Linear team"
+            hint={
+              teams?.length === 0 ? (
+                <>
+                  No teams came back from Linear. Check the connection under{' '}
+                  <TextLink asChild>
+                    <Link to="/account/integrations">Account → Integrations</Link>
+                  </TextLink>
+                  .
+                </>
+              ) : undefined
+            }
+          >
+            <Select
+              onPanel
+              value={teamId}
+              onChange={(e) => setTeamId(e.target.value)}
+              disabled={teamsLoading || teams === null}
+            >
+              {teamsLoading || teams === null ? (
+                <option value="">Loading teams…</option>
+              ) : teams.length === 0 ? (
+                <option value="">No teams found</option>
+              ) : (
+                teams.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))
+              )}
+            </Select>
+          </Field>
+        )}
+
+        {kind === 'notion' && <NotionPagePicker value={parentId} onChange={(id) => setParentId(id)} />}
+
+        {isLocalWrite ? (
+          <Stack gap={1.5}>
+            <FieldLabel>Where this lands</FieldLabel>
+            <Text as="p" size="sm" tone="secondary" lineHeight="normal">
+              Straight into <strong>{localLabel}</strong> on {folderImportPlace()}. This design
+              system is served from a folder, so there&rsquo;s no repository to open a pull
+              request against. You&rsquo;ll be asked to confirm the exact files before anything is
+              written, nothing is committed, and your existing files are backed up first —
+              review it with <code>git diff</code>.
+            </Text>
+          </Stack>
+        ) : (
+          <>
+            <Stack gap={1.5}>
+              <RepoField
+                allowed={allowedHosts}
+                value={repo}
+                onChange={setRepo}
+                gitSource={gitSource}
+                onGitSourceChange={setGitSource}
+                onReadyChange={setGhReady}
+              />
+              {!writesCode && (
+                <Text size="xs" tone="secondary" lineHeight="normal">
+                  The repo is read only to ground the plan in your real code — nothing is written
+                  to it.
+                </Text>
+              )}
+            </Stack>
+
+            <Field label={writesCode ? 'Base branch (the PR targets this)' : 'Branch or ref'}>
+              <Input
+                type="text"
+                onPanel
+                value={ref}
+                onChange={(e) => setRef(e.target.value)}
+                placeholder={writesCode ? 'main' : '(default branch)'}
+              />
+            </Field>
+          </>
+        )}
+
+        {writesCode && (
+          <Disclosure summary="Options" open={showOptions} onOpenChange={setShowOptions}>
+            <Stack gap={3}>
+              <Field label="Verify command (override)" hint="Leave blank to auto-discover from package.json scripts.">
+                <Input
+                  type="text"
+                  onPanel
+                  value={verifyCommand}
+                  onChange={(e) => setVerifyCommand(e.target.value)}
+                  placeholder="(auto: tsc --noEmit → lint)"
+                />
+              </Field>
+              <Checkbox
+                checked={allowDeps}
+                onChange={(e) => setAllowDeps(e.target.checked)}
+                label="Allow the agent to edit package.json / lockfiles (off by default)"
+              />
+            </Stack>
+          </Disclosure>
+        )}
+
+        {error ? <ErrorBanner error={error} onDismiss={clearError} compact /> : null}
+      </Stack>
+      )}
+    </OutboundModalShell>
+  );
+};

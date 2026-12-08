@@ -1,0 +1,123 @@
+# Statecraft PR review for GitLab (issue #207 Phase 3).
+#
+# Requests a visual preview of the journeys a merge request touches, and posts a
+# sticky note on the MR linking to one preview per affected journey.
+#
+# Include it from your `.gitlab-ci.yml`:
+#
+#   include:
+#     - remote: 'https://raw.githubusercontent.com/statecraftapp/statecraft/v1/ci-templates/gitlab/statecraft-pr-review.yml'
+#
+# ---------------------------------------------------------------------------
+# REQUIRED CI/CD variables (Settings → CI/CD → Variables)
+#
+#   STATECRAFT_TOKEN         Workspace API token (sck_…) with the
+#                            `pr-review:run` scope. Mint it in Statecraft under
+#                            workspace Settings → API tokens. Mark it MASKED.
+#
+#   STATECRAFT_BASE_URL      Your Statecraft server's site URL, for example
+#                            https://site.statecraft.example.com.
+#
+#   STATECRAFT_WEB_ORIGIN    Your Statecraft server's editor URL, used for the
+#                            preview links, for example
+#                            https://editor.statecraft.example.com.
+#
+#   STATECRAFT_GITLAB_TOKEN  Posts the sticky note. On GitLab 19.2+ a
+#                            fine-grained token scoped to this project with
+#                            `Work Item: Read, Create, Update` and nothing else;
+#                            on older GitLab, `api`. Mark it MASKED.
+#
+#                            On GitLab Free, this has to be a PERSONAL access
+#                            token: project and group access tokens are
+#                            Premium/Ultimate-only on gitlab.com. A PAT is
+#                            account-wide, so prefer a bot account. On paid
+#                            tiers (or self-managed at any tier) use a project
+#                            or group access token instead.
+#
+#                            **This is not optional and it is not the job
+#                            token.** GitLab's built-in CI_JOB_TOKEN can clone
+#                            the repository but CANNOT post merge-request notes,
+#                            so the sticky comment has nowhere to go without a
+#                            real token. GitHub's equivalent workflow needs no
+#                            such setup; this is the one place GitLab's model
+#                            costs you a step, and there is no way around it.
+# ---------------------------------------------------------------------------
+
+statecraft-pr-review:
+  stage: test
+  # node:22 (current LTS). node:20 is too old for the pnpm corepack pulls when a
+  # repo pins no packageManager — pnpm 11+ needs Node >=22.13 (`node:sqlite`).
+  image: node:22-bookworm-slim
+  # Only merge-request pipelines carry CI_MERGE_REQUEST_* at all.
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  variables:
+    # The runner computes `git diff <base>...<head>` locally to decide whether
+    # the design system needs rebuilding, so it needs both endpoints in the
+    # clone. GitLab gives new projects a default depth of 20, so this is a
+    # correctness-preserving *cost* setting, not a safety one: when the base
+    # commit is outside the shallow window `git diff` errors, diff-check exits
+    # non-zero, and run.sh fails safe by building anyway. You get a slower
+    # pipeline, never a wrong answer. Set it to 0 and long-lived MRs stop
+    # paying that toll.
+    GIT_DEPTH: 0
+    STATECRAFT_CI_ADAPTER: gitlab
+    # STATECRAFT_BASE_URL and STATECRAFT_WEB_ORIGIN have no default. Set them
+    # as CI/CD variables (see the header).
+    STATECRAFT_POLL_TIMEOUT: '1800'
+    STATECRAFT_POLL_INTERVAL: '5'
+    # Match your project. The runner installs deps with this before building
+    # the design system.
+    STATECRAFT_PKG_MANAGER: pnpm
+    # Pin the package-manager VERSION, not just its name. `corepack enable`
+    # below only plants shims; a shim with nothing to pin against resolves
+    # whatever the npm registry currently calls `latest`, so an unpinned job
+    # silently changes package manager between runs and can pick up a release
+    # published hours earlier. Ignored when your package.json has a
+    # `packageManager` field — that always wins, and setting one is the better
+    # fix. Only pnpm is pinned here because it is the default above; set the
+    # matching version if you switch STATECRAFT_PKG_MANAGER.
+    STATECRAFT_PNPM_VERSION: 11.23.0
+    # Pin the scripts to the same ref/tag as the GitHub Action so both hosts run
+    # identical logic. The spine (mint → publish → POST → poll → comment) is
+    # shared; only the host adapter differs.
+    STATECRAFT_SCRIPTS_REF: main
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl jq ca-certificates
+    # node:20 ships pnpm/yarn only as dormant corepack shims. The build path
+    # (needs_build=true) installs deps with $STATECRAFT_PKG_MANAGER, so activate
+    # it or run.sh dies at `pnpm: command not found`. Harmless on the light path.
+    #
+    # `corepack install -g` records the pinned version as corepack's Last Known
+    # Good, which it consults ahead of any registry lookup — so this is what
+    # makes STATECRAFT_PNPM_VERSION actually bind. A repo's own `packageManager`
+    # field still takes precedence, which is the intended order.
+    - corepack enable
+    - |
+      if [ "${STATECRAFT_PKG_MANAGER:-}" = "pnpm" ] && [ -n "${STATECRAFT_PNPM_VERSION:-}" ]; then
+        corepack install -g "pnpm@${STATECRAFT_PNPM_VERSION}"
+      fi
+    - |
+      set -euo pipefail
+      base="https://raw.githubusercontent.com/statecraftapp/statecraft/${STATECRAFT_SCRIPTS_REF}/.github/actions/pr-review"
+      mkdir -p /tmp/statecraft-scripts/adapters
+      for f in run.sh install-cli.sh diff-check.js; do
+        curl -fsSL "$base/scripts/$f" -o "/tmp/statecraft-scripts/$f"
+      done
+      curl -fsSL "$base/scripts/adapters/gitlab.sh" -o /tmp/statecraft-scripts/adapters/gitlab.sh
+      chmod +x /tmp/statecraft-scripts/*.sh
+    - |
+      set -euo pipefail
+      cli_dir=$(bash /tmp/statecraft-scripts/install-cli.sh | tail -n 1)
+      echo "export PATH=\"$cli_dir:\$PATH\"" > /tmp/statecraft-path.sh
+  script:
+    - |
+      set -euo pipefail
+      . /tmp/statecraft-path.sh
+      export STATECRAFT_ACTION_PATH=/tmp/statecraft-scripts
+      bash /tmp/statecraft-scripts/run.sh
+  # Propagate a cancelled pipeline to Statecraft so the run stops burning
+  # credits instead of finishing work nobody will read. run.sh traps INT/TERM;
+  # this is the belt to that braces.
+  timeout: 40m
+  interruptible: true

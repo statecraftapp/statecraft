@@ -1,0 +1,60 @@
+import { ReactNode, useEffect, useRef } from 'react'
+import { Authenticated, Unauthenticated, AuthLoading } from 'convex/react'
+import { useAuthActions } from '@convex-dev/auth/react'
+import { SignInScreen } from './SignInScreen'
+import { JoinSignIn } from './JoinSignIn'
+import { joinTokenFromPath } from '../lib/inviteLinks'
+import { CanvasLoadingOverlay } from './CanvasLoadingOverlay'
+import { DesktopDaemonSync } from './DesktopDaemonSync'
+import { SyncFolderFirstRun } from './desktop/SyncFolderFirstRun'
+import { FolderPickerHost } from './folderPicker/FolderPickerHost'
+import { isDesktop } from '../lib/desktop'
+import { runtimeConfig } from '../lib/runtimeConfig'
+
+export function AuthGate({ children }: { children: ReactNode }) {
+  // Read once per render from the URL rather than the router, which mounts
+  // below this gate and so isn't available to a signed-out visitor.
+  const joinToken =
+    typeof window === 'undefined' ? null : joinTokenFromPath(window.location.pathname)
+
+  return (
+    <>
+      <AuthLoading>
+        <CanvasLoadingOverlay label="Authenticating…" />
+      </AuthLoading>
+      <Unauthenticated>
+        {runtimeConfig().localMode ? (
+          <LocalAutoSignIn />
+        ) : joinToken ? (
+          <JoinSignIn token={joinToken} />
+        ) : (
+          <SignInScreen />
+        )}
+      </Unauthenticated>
+      <Authenticated>
+        {isDesktop() ? <DesktopDaemonSync /> : null}
+        {isDesktop() ? <SyncFolderFirstRun /> : null}
+        {/* The browser's folder picker for folder imports, one machine only.
+            The desktop app uses its native one. */}
+        {!isDesktop() && runtimeConfig().localMode ? <FolderPickerHost /> : null}
+        {children}
+      </Authenticated>
+    </>
+  )
+}
+
+// A local install has one user and no accounts, so the editor signs straight
+// in. The secret comes from the page the launcher served; see
+// `convex/localUser.ts` for why the provider needs it.
+function LocalAutoSignIn() {
+  const { signIn } = useAuthActions()
+  const triggered = useRef(false)
+  useEffect(() => {
+    if (triggered.current) return
+    triggered.current = true
+    signIn('local-user', { secret: runtimeConfig().localSignInSecret ?? '' }).catch((err) => {
+      console.error('Local sign-in failed', err)
+    })
+  }, [signIn])
+  return <CanvasLoadingOverlay label="Starting Statecraft…" />
+}

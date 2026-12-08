@@ -1,0 +1,109 @@
+name: KonomiTV
+slug: konomitv
+framework: vue
+
+source:
+  live: true
+
+# vite.config.mts only, and also reached from SCSS
+# (`additionalData: '@import "@/styles/mixin.scss";'`).
+aliases:
+  - name: "@"
+    path: src
+
+build:
+  framework: vue
+  entrySource: |
+    import 'vuetify/styles';
+    // Vuetify's default icon set is `mdi`, which renders
+    // `<i class="mdi mdi-television">` and needs the Material Design Icons
+    // webfont. The app declares that @font-face in its own index.html against
+    // a file in public/, and a bundle sees neither. Importing the package's
+    // CSS here makes the face part of bundle.css. Issue #267.
+    import '@mdi/font/css/materialdesignicons.css';
+    export {
+      VApp, VMain, VCard, VCardTitle, VCardText, VBtn, VIcon,
+      VList, VListItem, VTextField, VTab, VTabs, VDivider,
+      VChip, VAvatar, VSheet, VSpacer, VToolbar,
+    } from 'vuetify/components';
+
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createVuetify } from 'vuetify';
+    export default function installFrame(app: App) {
+      app.use(createVuetify({ theme: { defaultTheme: 'dark' } }));
+    }
+
+  extraPackages:
+    "@mdi/font": "^7.4.47"
+
+  frameSource: |
+    <template>
+      <v-app>
+        <v-main>
+          <slot />
+        </v-main>
+      </v-app>
+    </template>
+
+# Both copied from the repo's own `define:` block. `process.env: {}` is there
+# because without it `assert` errors; the version string is embedded at build
+# time. Note these are TOP-LEVEL, not under `build:`.
+defines:
+  - key: process.env
+    value: "{}"
+  - key: import.meta.env.KONOMITV_VERSION
+    value: '"0.14.1"'
+
+install:
+  installCwd: .
+  packageManager: yarn
+
+scssShared:
+  - src/styles/mixin.scss
+
+docs: |
+  KonomiTV — a TV streaming client on Vuetify 3, dark theme, pink accent.
+
+  Principles
+  - Vuetify is the design system; every frame is already inside `<v-app>`.
+  - The shell is a persistent left `<v-list>` nav over a dark ground, with
+    `<v-tabs>` above the content area.
+  - The accent is Vuetify's primary; do not hard-code the pink.
+
+  Don'ts
+  - Do not add another `<v-app>`.
+  - Do not write raw `<button>` / `<input>`; use `<v-btn>` / `<v-text-field>`.
+
+scope:
+  - VCard
+  - VCardTitle
+  - VCardText
+  - VBtn
+  - VIcon
+  - VList
+  - VListItem
+  - VTextField
+  - VTabs
+  - VTab
+  - VDivider
+  - VChip
+  - VAvatar
+
+components:
+  - label: Button
+    tagName: VBtn
+    category: Form
+    snippet: "<v-btn color=\"primary\">再生</v-btn>"
+  - label: List item
+    tagName: VListItem
+    category: Navigation
+    snippet: "<v-list-item title=\"テレビをみる\" />"
+  - label: Tabs
+    tagName: VTabs
+    category: Navigation
+    snippet: "<v-tabs><v-tab>ピン留め</v-tab><v-tab>地デジ</v-tab></v-tabs>"
+  - label: Text field
+    tagName: VTextField
+    category: Form
+    snippet: "<v-text-field placeholder=\"放送予定の番組を検索...\" />"

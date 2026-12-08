@@ -1,0 +1,236 @@
+{
+  "src/App.tsx": {
+    "cssImports": 1,
+    "className": 9,
+    "style": 2,
+    "colour": 0
+  },
+  "src/adapters/tokenCssPrefixes.ts": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 2
+  },
+  "src/adapters/yamlSchema.ts": {
+    "cssImports": 0,
+    "className": 1,
+    "style": 0,
+    "colour": 0
+  },
+  "src/canvas/Canvas.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/canvas/CanvasApp.tsx": {
+    "cssImports": 1,
+    "className": 0,
+    "style": 0,
+    "colour": 0
+  },
+  "src/canvas/FrameBody.tsx": {
+    "cssImports": 0,
+    "className": 2,
+    "style": 4,
+    "colour": 4
+  },
+  "src/canvas/TransitionOverlay.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 1
+  },
+  "src/canvas/main.tsx": {
+    "cssImports": 1,
+    "className": 0,
+    "style": 0,
+    "colour": 0
+  },
+  "src/collab/SyncIndicator.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 4,
+    "colour": 0
+  },
+  "src/components/AppShell.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 4,
+    "colour": 0
+  },
+  "src/components/CanvasIframe.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 1,
+    "colour": 3
+  },
+  "src/components/CanvasLoadingOverlay.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 1,
+    "colour": 0
+  },
+  "src/components/CodePanel.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 1,
+    "colour": 0
+  },
+  "src/components/DesignSystemDetailBody.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 7,
+    "colour": 1
+  },
+  "src/components/DesignSystemListRow.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/components/LayersPanel.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 1,
+    "colour": 0
+  },
+  "src/components/ModalShell.tsx": {
+    "cssImports": 0,
+    "className": 1,
+    "style": 5,
+    "colour": 0
+  },
+  "src/components/PropertiesPanel.tsx": {
+    "cssImports": 0,
+    "className": 4,
+    "style": 2,
+    "colour": 5
+  },
+  "src/components/StatesPanel.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/components/TabButton.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/components/ZoomControls.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 6,
+    "colour": 0
+  },
+  "src/components/github/RepoCombobox.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/components/icons/GoogleMark.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 4
+  },
+  "src/components/icons/HostMarks.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 4
+  },
+  "src/components/palette/paletteCaptureRig.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 1,
+    "colour": 0
+  },
+  "src/components/palette/rasterizeFrame.ts": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 1
+  },
+  "src/main.tsx": {
+    "cssImports": 1,
+    "className": 0,
+    "style": 0,
+    "colour": 0
+  },
+  "src/play/PublicPlayRoute.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/routes/DesignSystemYamlRoute.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/routes/FigmaImportRoute.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 4,
+    "colour": 0
+  },
+  "src/routes/PlayRoute.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 2,
+    "colour": 0
+  },
+  "src/routes/TraceRunRoute.tsx": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 1,
+    "colour": 0
+  },
+  "src/types/designSystem.ts": {
+    "cssImports": 0,
+    "className": 1,
+    "style": 0,
+    "colour": 1
+  },
+  "src/utils/astUtils.ts": {
+    "cssImports": 0,
+    "className": 5,
+    "style": 7,
+    "colour": 0
+  },
+  "src/utils/cssDeclarations.ts": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 1
+  },
+  "src/utils/cssProperties.ts": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 2
+  },
+  "src/utils/stickyNoteColors.ts": {
+    "cssImports": 0,
+    "className": 0,
+    "style": 0,
+    "colour": 10
+  },
+  "src/utils/textRoles.ts": {
+    "cssImports": 0,
+    "className": 2,
+    "style": 4,
+    "colour": 0
+  },
+  "src/utils/vueAstUtils.ts": {
+    "cssImports": 0,
+    "className": 1,
+    "style": 1,
+    "colour": 0
+  }
+}

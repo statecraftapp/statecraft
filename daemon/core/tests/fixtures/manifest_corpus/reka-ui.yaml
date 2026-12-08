@@ -1,0 +1,44 @@
+name: Reka UI
+slug: reka-ui
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@reka/"
+    path: packages/core/src/
+  # Reka's own source uses `@/` for its package src root; the alias lives in
+  # `packages/core/vite.config.ts`, which the bundler never reads.
+  - name: "@/"
+    path: packages/core/src/
+
+build:
+  framework: vue
+  # Unstyled primitives: the axis here is a design system that ships NO CSS on
+  # purpose. `bundle.css` at or near zero bytes is the correct result, and the
+  # inline Tailwind-ish classes in the snippets below are the only styling in the
+  # picture — which is what a consumer of Reka actually writes.
+  entrySource: |
+    export {
+      AccordionRoot, AccordionItem, AccordionHeader, AccordionTrigger, AccordionContent,
+      AvatarRoot, AvatarImage, AvatarFallback,
+      CheckboxRoot, CheckboxIndicator,
+      SwitchRoot, SwitchThumb,
+      ProgressRoot, ProgressIndicator,
+      Separator as SeparatorRoot,
+      TabsRoot, TabsList, TabsTrigger, TabsContent,
+      Label as LabelRoot,
+      SliderRoot, SliderTrack, SliderRange, SliderThumb,
+    } from '@reka/index';
+
+scope: [AccordionRoot, AccordionItem, AccordionHeader, AccordionTrigger, AccordionContent, AvatarRoot, AvatarImage, AvatarFallback, CheckboxRoot, CheckboxIndicator, SwitchRoot, SwitchThumb, ProgressRoot, ProgressIndicator, SeparatorRoot, TabsRoot, TabsList, TabsTrigger, TabsContent, LabelRoot, SliderRoot, SliderTrack, SliderRange, SliderThumb]
+
+components:
+  - {label: Accordion, tagName: AccordionRoot, category: Layout, snippet: "<accordion-root type=\"single\" default-value=\"a\" style=\"width:360px;border:1px solid #ddd;border-radius:6px\"><accordion-item value=\"a\"><accordion-header><accordion-trigger style=\"width:100%;text-align:left;padding:10px;background:none;border:0\">What counts as income?</accordion-trigger></accordion-header><accordion-content style=\"padding:0 10px 10px\">Anything you were paid for work.</accordion-content></accordion-item></accordion-root>"}
+  - {label: Avatar, tagName: AvatarRoot, category: Data, snippet: "<avatar-root style=\"display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border-radius:20px;background:#e6e6e6\"><avatar-fallback>DW</avatar-fallback></avatar-root>"}
+  - {label: Checkbox, tagName: CheckboxRoot, category: Form, snippet: "<label style=\"display:flex;gap:8px;align-items:center\"><checkbox-root :model-value=\"true\" style=\"width:18px;height:18px;border:1px solid #666;border-radius:3px;background:#fff\"><checkbox-indicator>✓</checkbox-indicator></checkbox-root> Send me a receipt</label>"}
+  - {label: Switch, tagName: SwitchRoot, category: Form, snippet: "<switch-root :model-value=\"true\" style=\"width:42px;height:24px;border-radius:12px;background:#111;border:0;position:relative\"><switch-thumb style=\"display:block;width:18px;height:18px;border-radius:9px;background:#fff;transform:translateX(21px)\" /></switch-root>"}
+  - {label: Progress, tagName: ProgressRoot, category: Feedback, snippet: "<progress-root :model-value=\"64\" style=\"display:block;width:320px;height:8px;border-radius:4px;background:#e6e6e6;overflow:hidden\"><progress-indicator style=\"display:block;height:100%;background:#111;width:64%\" /></progress-root>"}
+  - {label: Separator, tagName: SeparatorRoot, category: Layout, snippet: "<div style=\"width:320px\">Above<separator-root style=\"display:block;height:1px;background:#ddd;margin:12px 0\" />Below</div>"}
+  - {label: Tabs, tagName: TabsRoot, category: Navigation, snippet: "<tabs-root default-value=\"overview\" style=\"width:360px\"><tabs-list style=\"display:flex;gap:12px;border-bottom:1px solid #ddd\"><tabs-trigger value=\"overview\" style=\"border:0;background:none;padding:8px\">Overview</tabs-trigger><tabs-trigger value=\"history\" style=\"border:0;background:none;padding:8px\">History</tabs-trigger></tabs-list><tabs-content value=\"overview\" style=\"padding:8px\">Overview</tabs-content><tabs-content value=\"history\" style=\"padding:8px\">History</tabs-content></tabs-root>"}
+  - {label: Slider, tagName: SliderRoot, category: Form, snippet: "<slider-root :model-value=\"[64]\" style=\"position:relative;display:flex;align-items:center;width:320px;height:20px\"><slider-track style=\"position:relative;flex-grow:1;height:4px;border-radius:2px;background:#e6e6e6\"><slider-range style=\"position:absolute;height:100%;background:#111;border-radius:2px\" /></slider-track><slider-thumb style=\"display:block;width:16px;height:16px;border-radius:8px;background:#111\" /></slider-root>"}

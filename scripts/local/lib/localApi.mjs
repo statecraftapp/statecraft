@@ -1,0 +1,949 @@
+// Folder imports, component editing and write-to-folder handoff from a browser,
+// on one machine.
+//
+// The desktop app picks a folder with a native dialog and serves it from its
+// own process. A browser can do neither, so on one machine the editor's own
+// server does both on its behalf:
+//
+//   POST /local/folders               list the folders inside a folder (names only)
+//   POST /local/folder-check          may this folder be served? (canonical path)
+//   POST /local/folder-serve          serve a folder to one run's worker
+//   POST /local/folder-serve/resume   serve the same folder again for that run
+//   POST /local/folder-source/bind    record a design system's local folder
+//   POST /local/folder-source/resolve look up a design system's local folder
+//   POST /local/folder-source/serve   serve a bound folder to a component/preview run
+//   POST /local/folder-apply          serve a bound folder in apply mode
+//   POST /local/folder-apply/pending  current file-write plan awaiting confirmation
+//   POST /local/folder-apply/respond  approve or decline a pending file-write plan
+//
+// Serving, binding and apply run `statecraft local …`, so the deny-list,
+// gitignore pruning, `folder-sources.json` registry, manifest-derived write
+// scope and too-broad-root rule stay in Rust, shared with the desktop app and
+// CLI.
+//
+// Any website can send requests to 127.0.0.1, so a request must prove it comes
+// from the editor page:
+//
+// - `Host` is the editor's (checked before this, by `startStaticServer`; that
+//   stops DNS rebinding).
+// - `Origin` is exactly the editor's origin. Browsers always send it on a POST.
+// - `Authorization: Bearer <local sign-in secret>`. Only the editor page has
+//   it, injected into its HTML, which another origin cannot read.
+// - `Content-Type: application/json`, which a cross-origin page cannot send
+//   without a preflight this server never answers.
+//
+// Never mounted in `--server` mode: there the server is not the user's machine.
+import { spawn } from 'node:child_process';
+import { timingSafeEqual } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const MAX_BODY_BYTES = 16 * 1024;
+const MAX_ENTRIES = 2000;
+const MAX_HINT_INSPECTIONS = 250;
+const SERVE_START_TIMEOUT_MS = 30_000;
+const RUN_KINDS = new Set(['journey', 'designSystem', 'componentImport', 'designSystemPreview']);
+// Convex document ids: lowercase base32.
+const RUN_ID = /^[a-z0-9]{16,64}$/;
+const LIVE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/;
+const MANIFEST_FILE_RE = /\.ya?ml$/i;
+const STATECRAFT_YAML_RE = /^statecraft\.ya?ml$/i;
+const DEV_ROOT_CANDIDATES = ['Code', 'code', 'Projects', 'projects', 'Developer', 'src', 'repos', 'workspace', 'github'];
+
+class ApiError extends Error {
+  constructor(status, message, code) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function secretMatches(header, secret) {
+  const m = /^Bearer (.+)$/.exec(header ?? '');
+  if (!m) return false;
+  const a = Buffer.from(m[1]);
+  const b = Buffer.from(secret);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function readJson(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(new ApiError(413, 'Request too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+      } catch {
+        reject(new ApiError(400, 'Request body is not JSON'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function send(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+function expandHome(input) {
+  const home = os.homedir();
+  const p = (input ?? '').trim();
+  if (!p || p === '~') return home;
+  if (p.startsWith('~/')) return path.join(home, p.slice(2));
+  return p;
+}
+
+async function inspectDirHints(dirPath) {
+  try {
+    const names = new Set(await fs.promises.readdir(dirPath));
+    return {
+      hasManifest: names.has('statecraft.yaml') || names.has('statecraft.yml'),
+      hasPackageJson: names.has('package.json'),
+      hasGit: names.has('.git'),
+    };
+  } catch {
+    return { hasManifest: false, hasPackageJson: false, hasGit: false };
+  }
+}
+
+async function discoverQuickRoots(home) {
+  const roots = [{ label: 'Home', path: home }];
+  const seen = new Set([home]);
+  const tryAdd = async (label, candidate) => {
+    try {
+      const real = await fs.promises.realpath(candidate);
+      if (seen.has(real)) return false;
+      const st = await fs.promises.stat(real);
+      if (!st.isDirectory()) return false;
+      seen.add(real);
+      roots.push({ label, path: real });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  let devCount = 0;
+  for (const name of DEV_ROOT_CANDIDATES) {
+    if (devCount >= 3) break;
+    if (await tryAdd(name, path.join(home, name))) devCount += 1;
+  }
+  await tryAdd('Desktop', path.join(home, 'Desktop'));
+  await tryAdd('Documents', path.join(home, 'Documents'));
+  const cwd = process.cwd();
+  if (cwd && cwd !== home) {
+    await tryAdd(path.basename(cwd) || 'Working dir', cwd);
+  }
+  return roots;
+}
+
+async function listFolders({ path: input, showHidden, includeManifestFiles }) {
+  const target = expandHome(input);
+  if (!path.isAbsolute(target)) {
+    throw new ApiError(400, 'Enter a full path, starting with / or ~');
+  }
+  let real;
+  try {
+    real = await fs.promises.realpath(target);
+  } catch {
+    throw new ApiError(404, `There is no folder at ${target}`);
+  }
+  let dirents;
+  try {
+    const st = await fs.promises.stat(real);
+    if (!st.isDirectory()) throw new ApiError(400, `${real} is a file, not a folder`);
+    dirents = await fs.promises.readdir(real, { withFileTypes: true });
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    throw new ApiError(403, `Statecraft cannot open ${real}. Your computer may need to give it permission.`);
+  }
+  const presentNames = new Set(dirents.map((d) => d.name));
+  const currentHints = {
+    hasManifest: presentNames.has('statecraft.yaml') || presentNames.has('statecraft.yml'),
+    hasPackageJson: presentNames.has('package.json'),
+    hasGit: presentNames.has('.git'),
+  };
+
+  const dirNames = [];
+  const manifestFiles = [];
+  let hidden = 0;
+  for (const d of dirents) {
+    let isDir = d.isDirectory();
+    let isFile = d.isFile();
+    if (!isDir && !isFile && d.isSymbolicLink()) {
+      const st = await fs.promises.stat(path.join(real, d.name)).catch(() => null);
+      isDir = Boolean(st?.isDirectory());
+      isFile = Boolean(st?.isFile());
+    }
+    if (isDir) {
+      if (d.name.startsWith('.') && !showHidden) {
+        hidden += 1;
+        continue;
+      }
+      dirNames.push(d.name);
+    } else if (includeManifestFiles && isFile && MANIFEST_FILE_RE.test(d.name)) {
+      if (d.name.startsWith('.') && !showHidden) continue;
+      manifestFiles.push(d.name);
+    }
+  }
+  dirNames.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+  manifestFiles.sort((a, b) => {
+    const aPrimary = STATECRAFT_YAML_RE.test(a) ? 0 : 1;
+    const bPrimary = STATECRAFT_YAML_RE.test(b) ? 0 : 1;
+    return aPrimary - bPrimary || a.localeCompare(b, undefined, { sensitivity: 'base' });
+  });
+
+  const shownDirs = dirNames.slice(0, MAX_ENTRIES);
+  const hintsList = await Promise.all(
+    shownDirs.map((name, idx) =>
+      idx < MAX_HINT_INSPECTIONS
+        ? inspectDirHints(path.join(real, name))
+        : Promise.resolve({ hasManifest: false, hasPackageJson: false, hasGit: false }),
+    ),
+  );
+
+  const fileEntries = manifestFiles.map((name) => ({
+    name,
+    kind: 'file',
+    isStatecraftYaml: STATECRAFT_YAML_RE.test(name),
+  }));
+  const dirEntries = shownDirs.map((name, idx) => ({
+    name,
+    kind: 'directory',
+    ...hintsList[idx],
+  }));
+
+  const home = os.homedir();
+  const roots = await discoverQuickRoots(home);
+  return {
+    path: real,
+    parent: real === path.parse(real).root ? null : path.dirname(real),
+    home,
+    platform: process.platform,
+    roots,
+    currentHints,
+    entries: [...fileEntries, ...dirEntries],
+    truncated: dirNames.length > MAX_ENTRIES,
+    hiddenCount: hidden,
+  };
+}
+
+async function checkSyncFolder(input) {
+  const target = expandHome(input);
+  if (typeof input !== 'string' || !path.isAbsolute(target)) {
+    throw new ApiError(400, 'Enter a full path, starting with / or ~');
+  }
+  let real;
+  try {
+    await fs.promises.mkdir(target, { recursive: true });
+    real = await fs.promises.realpath(target);
+  } catch {
+    throw new ApiError(400, `Could not create or open folder at ${target}`);
+  }
+  const st = await fs.promises.stat(real).catch(() => null);
+  if (!st?.isDirectory()) throw new ApiError(400, `${real} is not a folder`);
+  if (real === path.parse(real).root || real === os.homedir()) {
+    throw new ApiError(400, 'Choose a dedicated sync folder (for example ~/Statecraft), not your home or system root.');
+  }
+  return real;
+}
+
+async function checkManifestFile(input) {
+  const target = expandHome(input);
+  if (typeof input !== 'string' || !path.isAbsolute(target)) {
+    throw new ApiError(400, 'Enter a full path to a statecraft.yaml file');
+  }
+  let real;
+  try {
+    real = await fs.promises.realpath(target);
+  } catch {
+    throw new ApiError(404, `No file or folder found at ${target}`);
+  }
+  const st = await fs.promises.stat(real).catch(() => null);
+  if (st?.isDirectory()) {
+    const yamlCandidate = path.join(real, 'statecraft.yaml');
+    const ymlCandidate = path.join(real, 'statecraft.yml');
+    if (fs.existsSync(yamlCandidate)) return fs.promises.realpath(yamlCandidate);
+    if (fs.existsSync(ymlCandidate)) return fs.promises.realpath(ymlCandidate);
+    throw new ApiError(400, `No statecraft.yaml found inside ${real}`);
+  }
+  if (!st?.isFile() || !MANIFEST_FILE_RE.test(path.basename(real))) {
+    throw new ApiError(400, 'Choose a .yaml or .yml manifest file');
+  }
+  return real;
+}
+
+function spawnCapture(cmd, args) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (c) => (out += c));
+    child.stderr.on('data', (c) => (err += c));
+    child.on('error', (error) => resolve({ code: null, out, err, error }));
+    child.on('exit', (code) => resolve({ code, out, err, error: null }));
+  });
+}
+
+async function runNativeOsPicker(mode) {
+  if (process.env.STATECRAFT_NATIVE_PICKER_FALLBACK === '1') {
+    throw new ApiError(501, 'Native OS picker disabled', 'NO_NATIVE_PICKER');
+  }
+  const mocked = process.env.STATECRAFT_MOCK_NATIVE_PICK;
+  if (typeof mocked === 'string' && mocked.length > 0) {
+    if (mocked === 'CANCELLED') return { cancelled: true, rawPath: null };
+    return { cancelled: false, rawPath: mocked };
+  }
+
+  const prompt =
+    mode === 'manifest-file'
+      ? 'Choose a statecraft.yaml'
+      : mode === 'sync-folder'
+        ? 'Choose Statecraft sync folder'
+        : 'Choose a project folder';
+
+  if (process.platform === 'darwin') {
+    const chooseExpr =
+      mode === 'manifest-file'
+        ? `POSIX path of (choose file of type {"yaml", "yml", "public.yaml"} with prompt "${prompt}")`
+        : `POSIX path of (choose folder with prompt "${prompt}")`;
+    const frontmostScript = `tell application (path to frontmost application as text) to return ${chooseExpr}`;
+    let res = await spawnCapture('osascript', ['-e', frontmostScript]);
+    if (res.error) {
+      throw new ApiError(500, `Could not open macOS file dialog: ${res.error.message}`);
+    }
+    if (res.code !== 0 && !res.err.includes('-128')) {
+      res = await spawnCapture('osascript', ['-e', chooseExpr]);
+    }
+    if (res.code === 0) {
+      const picked = res.out.trim().replace(/\/+$/, '') || '/';
+      return { cancelled: false, rawPath: picked };
+    }
+    if (res.err.includes('-128')) {
+      return { cancelled: true, rawPath: null };
+    }
+    throw new ApiError(400, res.err.trim() || 'File dialog closed without a selection');
+  }
+
+  if (process.platform === 'linux') {
+    if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+      throw new ApiError(501, 'No graphical display available for native picker', 'NO_NATIVE_PICKER');
+    }
+    const zenityArgs =
+      mode === 'manifest-file'
+        ? ['--file-selection', `--title=${prompt}`, '--file-filter=Statecraft YAML | *.yaml *.yml']
+        : ['--file-selection', '--directory', `--title=${prompt}`];
+    const zen = await spawnCapture('zenity', zenityArgs);
+    if (!zen.error) {
+      if (zen.code === 0) return { cancelled: false, rawPath: zen.out.trim() };
+      return { cancelled: true, rawPath: null };
+    }
+    const kdArgs =
+      mode === 'manifest-file'
+        ? ['--title', prompt, '--getopenfilename', os.homedir(), '*.yaml *.yml']
+        : ['--title', prompt, '--getexistingdirectory', os.homedir()];
+    const kd = await spawnCapture('kdialog', kdArgs);
+    if (!kd.error) {
+      if (kd.code === 0) return { cancelled: false, rawPath: kd.out.trim() };
+      return { cancelled: true, rawPath: null };
+    }
+    throw new ApiError(501, 'No native Linux file dialog found (zenity or kdialog)', 'NO_NATIVE_PICKER');
+  }
+
+  if (process.platform === 'win32') {
+    const ps =
+      mode === 'manifest-file'
+        ? `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Title = '${prompt}'; $d.Filter = 'YAML (*.yaml;*.yml)|*.yaml;*.yml'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.FileName } else { exit 2 }`
+        : `Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = '${prompt}'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath } else { exit 2 }`;
+    const win = await spawnCapture('powershell', ['-NoProfile', '-Sta', '-Command', ps]);
+    if (win.error) {
+      throw new ApiError(501, 'Native Windows picker unavailable', 'NO_NATIVE_PICKER');
+    }
+    if (win.code === 0 && win.out.trim()) {
+      return { cancelled: false, rawPath: win.out.trim() };
+    }
+    return { cancelled: true, rawPath: null };
+  }
+
+  throw new ApiError(501, 'Native OS picker unavailable on this platform', 'NO_NATIVE_PICKER');
+}
+
+// anyhow prints `Error: <message>` then a `Caused by:` block. The message the
+// editor shows is the first line, plus the innermost cause when there is one.
+function rustError(stderr) {
+  const lines = stderr.split('\n').map((l) => l.trim()).filter(Boolean);
+  const head = lines.find((l) => l.startsWith('Error: '))?.slice('Error: '.length);
+  const causeAt = lines.indexOf('Caused by:');
+  const cause = causeAt >= 0 ? lines[lines.length - 1].replace(/^\d+:\s*/, '') : null;
+  if (!head) return lines[lines.length - 1] ?? 'The folder could not be served';
+  return cause && cause !== head ? `${head}: ${cause}` : head;
+}
+
+/**
+ * @param {object} opts
+ * @param {string} opts.editorOrigin    the only Origin allowed
+ * @param {string} opts.signInSecret    the per-install local sign-in secret
+ * @param {string} opts.convexUrl       backend URL for the serve process
+ * @param {string} opts.bin             the `statecraft` binary
+ * @param {object} opts.env             base environment for the serve process
+ * @param {string} opts.logsDir
+ * @param {(msg: string) => void} opts.log
+ */
+export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env, logsDir, log }) {
+  // runId → the serve process for it. One at a time per run: a new grant
+  // replaces the old one, so the old process could only fail to pair.
+  const serving = new Map();
+  // runId → { folder, kind }, so the design-system import's publish step can
+  // serve the folder again without asking, and `folder-source/bind` can bind it
+  // once publish completes. Kept for the life of this stack, like the desktop
+  // app's; after a restart the editor asks again.
+  const remembered = new Map();
+  // runId → { runId, label, files, stdin } for an apply-mode serve waiting on
+  // the user's explicit confirmation in the browser.
+  const pendingApplies = new Map();
+  // runId → { snapshot, child } for an in-app local coding-agent import run.
+  const agentRuns = new Map();
+
+  const runBin = (args, extraEnv = {}, stdio = ['ignore', 'pipe', 'pipe']) =>
+    spawn(bin, args, {
+      env: { ...env, ...extraEnv },
+      stdio,
+    });
+
+  const runShort = (args, extraEnv = {}) =>
+    new Promise((resolve, reject) => {
+      const child = runBin(args, extraEnv);
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (c) => (out += c));
+      child.stderr.on('data', (c) => (err += c));
+      child.on('error', (e) => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
+      child.on('exit', (code) => {
+        if (code === 0) resolve(out.trim());
+        else reject(new ApiError(400, rustError(err)));
+      });
+    });
+
+  const check = (folder) => {
+    if (typeof folder !== 'string' || !path.isAbsolute(expandHome(folder))) {
+      return Promise.reject(new ApiError(400, 'Enter a full path, starting with / or ~'));
+    }
+    return runShort(['local', 'serve-folder', '--check', '--folder', expandHome(folder)]);
+  };
+
+  const resolveSource = async (designSystemId) => {
+    const out = await runShort(['local', 'resolve-folder', '--design-system', designSystemId]);
+    return out ? JSON.parse(out) : null;
+  };
+
+  const startServe = (runId, kind, folder) =>
+    new Promise((resolve, reject) => {
+      serving.get(runId)?.kill('SIGTERM');
+      const logFd = fs.openSync(path.join(logsDir, 'folder-serve.log'), 'a');
+      const child = runBin(
+        ['local', 'serve-folder', '--run', runId, '--kind', kind, '--folder', folder, '--exit-with-parent'],
+        { STATECRAFT_LOCAL_SIGNIN_SECRET: signInSecret, STATECRAFT_CONVEX_URL: convexUrl },
+      );
+      serving.set(runId, child);
+      let settled = false;
+      let stderr = '';
+      const settle = (fn) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        settle(() => reject(new ApiError(504, 'The folder serve did not start in time')));
+      }, SERVE_START_TIMEOUT_MS);
+      child.stdout.on('data', (c) => {
+        fs.writeSync(logFd, c);
+        if (String(c).split('\n').includes('serving')) {
+          log(`Serving ${folder} to run ${runId}.`);
+          settle(resolve);
+        }
+      });
+      child.stderr.on('data', (c) => {
+        fs.writeSync(logFd, c);
+        stderr += c;
+      });
+      child.on('error', (e) => {
+        settle(() => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
+      });
+      child.on('exit', (code, signal) => {
+        fs.closeSync(logFd);
+        if (serving.get(runId) === child) serving.delete(runId);
+        settle(() => reject(new ApiError(502, rustError(stderr) || `serve exited (${signal ?? code})`)));
+      });
+    });
+
+  const startApply = (runId, folder) =>
+    new Promise((resolve, reject) => {
+      serving.get(runId)?.kill('SIGTERM');
+      pendingApplies.delete(runId);
+      const logFd = fs.openSync(path.join(logsDir, 'folder-serve.log'), 'a');
+      const child = runBin(
+        ['local', 'apply-folder', '--run', runId, '--folder', folder, '--exit-with-parent'],
+        { STATECRAFT_LOCAL_SIGNIN_SECRET: signInSecret, STATECRAFT_CONVEX_URL: convexUrl },
+        ['pipe', 'pipe', 'pipe'],
+      );
+      serving.set(runId, child);
+      let settled = false;
+      let stdoutBuf = '';
+      let stderr = '';
+      const settle = (fn) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn();
+      };
+      const timer = setTimeout(() => {
+        child.kill('SIGTERM');
+        settle(() => reject(new ApiError(504, 'The folder serve did not start in time')));
+      }, SERVE_START_TIMEOUT_MS);
+      child.stdout.on('data', (c) => {
+        fs.writeSync(logFd, c);
+        stdoutBuf += String(c);
+        const lines = stdoutBuf.split('\n');
+        stdoutBuf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line === 'serving') {
+            log(`Serving ${folder} (apply mode) to run ${runId}.`);
+            settle(resolve);
+          } else if (line.startsWith('confirm ')) {
+            try {
+              const payload = JSON.parse(line.slice('confirm '.length));
+              if (Array.isArray(payload?.files)) {
+                pendingApplies.set(runId, {
+                  runId,
+                  label: typeof payload.label === 'string' ? payload.label : 'folder',
+                  files: payload.files.filter((f) => typeof f === 'string'),
+                  stdin: child.stdin,
+                });
+              }
+            } catch {
+              // Malformed confirm frame; leave unanswered so stdin EOF declines.
+            }
+          }
+        }
+      });
+      child.stderr.on('data', (c) => {
+        fs.writeSync(logFd, c);
+        stderr += c;
+      });
+      child.on('error', (e) => {
+        settle(() => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
+      });
+      child.on('exit', (code, signal) => {
+        fs.closeSync(logFd);
+        if (serving.get(runId) === child) serving.delete(runId);
+        pendingApplies.delete(runId);
+        settle(() => reject(new ApiError(502, rustError(stderr) || `serve exited (${signal ?? code})`)));
+      });
+    });
+
+  const routes = {
+    '/local/folders': (body) =>
+      listFolders({
+        path: body.path,
+        showHidden: body.showHidden === true,
+        includeManifestFiles: body.includeManifestFiles === true,
+      }),
+    '/local/folder-check': async (body) => ({ path: await check(body.path) }),
+    '/local/sync-folder-check': async (body) => ({ path: await checkSyncFolder(body.path) }),
+    '/local/manifest-file-check': async (body) => ({ path: await checkManifestFile(body.path) }),
+    '/local/folder-pick-native': async (body) => {
+      const mode =
+        body.mode === 'manifest-file' || body.mode === 'sync-folder' ? body.mode : 'import-folder';
+      const picked = await runNativeOsPicker(mode);
+      if (picked.cancelled || !picked.rawPath) return { path: null, cancelled: true };
+      const validated =
+        mode === 'manifest-file'
+          ? await checkManifestFile(picked.rawPath)
+          : mode === 'sync-folder'
+            ? await checkSyncFolder(picked.rawPath)
+            : await check(picked.rawPath);
+      return { path: validated, cancelled: false };
+    },
+    '/local/folder-serve': async (body) => {
+      const { runId, runKind } = validRun(body);
+      const folder = await check(body.path);
+      remembered.set(runId, { folder, kind: runKind });
+      await startServe(runId, runKind, folder);
+      return { ok: true };
+    },
+    '/local/folder-serve/resume': async (body) => {
+      const { runId, runKind } = validRun(body);
+      const known = remembered.get(runId);
+      if (!known || known.kind !== runKind || !fs.existsSync(known.folder)) {
+        throw new ApiError(409, 'Choose the folder again', 'NEEDS_REPICK');
+      }
+      await startServe(runId, runKind, known.folder);
+      return { ok: true };
+    },
+    '/local/folder-source/bind': async (body) => {
+      const workspaceId = validId(body.workspaceId, 'workspace');
+      const designSystemId = validId(body.designSystemId, 'design system');
+      let folder = null;
+      if (typeof body.runId === 'string' && RUN_ID.test(body.runId)) {
+        const known = remembered.get(body.runId);
+        if (known && fs.existsSync(known.folder)) folder = known.folder;
+      }
+      if (!folder && typeof body.path === 'string' && body.path.trim()) {
+        folder = await check(body.path);
+      }
+      if (!folder) throw new ApiError(409, 'Choose the folder again', 'NEEDS_REPICK');
+      const args = [
+        'local',
+        'bind-folder',
+        '--workspace',
+        workspaceId,
+        '--design-system',
+        designSystemId,
+        '--folder',
+        folder,
+      ];
+      if (typeof body.manifestPath === 'string' && body.manifestPath.trim()) {
+        args.push('--manifest-path', body.manifestPath.trim());
+      }
+      await runShort(args);
+      return { ok: true };
+    },
+    '/local/folder-source/resolve': async (body) => {
+      const designSystemId = validId(body.designSystemId, 'design system');
+      return { binding: await resolveSource(designSystemId) };
+    },
+    '/local/folder-source/serve': async (body) => {
+      const designSystemId = validId(body.designSystemId, 'design system');
+      const { runId, runKind } = validRun(body);
+      const binding = await resolveSource(designSystemId);
+      if (!binding) throw new ApiError(409, 'Choose the folder again', 'NEEDS_REPICK');
+      await startServe(runId, runKind, binding.root);
+      return { ok: true };
+    },
+    '/local/folder-apply': async (body) => {
+      const designSystemId = validId(body.designSystemId, 'design system');
+      const runId = validId(body.runId, 'run');
+      const binding = await resolveSource(designSystemId);
+      if (!binding) throw new ApiError(409, 'Choose the folder again', 'NEEDS_REPICK');
+      await startApply(runId, binding.root);
+      return { ok: true };
+    },
+    '/local/folder-apply/pending': async () => {
+      const first = pendingApplies.values().next().value;
+      return {
+        pending: first ? { runId: first.runId, label: first.label, files: first.files } : null,
+      };
+    },
+    '/local/folder-apply/respond': async (body) => {
+      const runId = validId(body.runId, 'run');
+      if (typeof body.approved !== 'boolean') throw new ApiError(400, 'Expected approved boolean');
+      const entry = pendingApplies.get(runId);
+      if (entry) {
+        pendingApplies.delete(runId);
+        try {
+          entry.stdin.write(body.approved ? 'approve\n' : 'decline\n');
+        } catch {
+          // Process already exited.
+        }
+      }
+      return { ok: true };
+    },
+    '/local/machine/status': async () => {
+      const out = await runShort(['local', 'machine-status']);
+      return JSON.parse(out);
+    },
+    '/local/machine/sync-folder': async (body) => {
+      const validated = await checkSyncFolder(body.path);
+      const out = await runShort(['local', 'set-sync-folder', '--folder', validated]);
+      return JSON.parse(out);
+    },
+    '/local/machine/sync-now': async () => {
+      const out = await runShort(['local', 'sync-now']);
+      return JSON.parse(out);
+    },
+    '/local/machine/open-path': async (body) => {
+      if (typeof body.path !== 'string' || !body.path.trim()) {
+        throw new ApiError(400, 'Expected a path to open');
+      }
+      const checkedRaw = await runShort(['local', 'check-open-path', '--path', expandHome(body.path)]);
+      const checked = JSON.parse(checkedRaw);
+      const revealFile = body.reveal === true && !checked.isDir;
+      if (process.platform === 'darwin') {
+        const openArgs = revealFile ? ['-R', checked.path] : [checked.path];
+        spawn('open', openArgs, { stdio: 'ignore', detached: true }).unref();
+      } else {
+        const dirTarget = checked.isDir ? checked.path : path.dirname(checked.path);
+        spawn('xdg-open', [dirTarget], { stdio: 'ignore', detached: true }).unref();
+      }
+      return { ok: true };
+    },
+    '/local/machine/live-list': async () => {
+      const out = await runShort(['local', 'live-list']);
+      return { rows: out ? JSON.parse(out) : [] };
+    },
+    '/local/machine/live-register': async (body) => {
+      const workspaceId = validId(body.workspaceId, 'workspace');
+      const slug = validLiveSlug(body.slug);
+      if (typeof body.repoRoot !== 'string' || !path.isAbsolute(expandHome(body.repoRoot))) {
+        throw new ApiError(400, 'Expected an absolute repoRoot path');
+      }
+      if (typeof body.manifestPath !== 'string' || !body.manifestPath.trim()) {
+        throw new ApiError(400, 'Expected a manifestPath');
+      }
+      const out = await runShort(
+        [
+          'local',
+          'live-register',
+          '--workspace',
+          workspaceId,
+          '--slug',
+          slug,
+          '--repo-root',
+          expandHome(body.repoRoot),
+          '--manifest-path',
+          body.manifestPath.trim(),
+        ],
+        { STATECRAFT_LOCAL_SIGNIN_SECRET: signInSecret, STATECRAFT_CONVEX_URL: convexUrl },
+      );
+      return JSON.parse(out);
+    },
+    '/local/machine/live-build': async (body) => {
+      const workspaceId = validId(body.workspaceId, 'workspace');
+      const slug = validLiveSlug(body.slug);
+      const out = await runShort([
+        'local',
+        'live-build',
+        '--workspace',
+        workspaceId,
+        '--slug',
+        slug,
+      ]);
+      return JSON.parse(out);
+    },
+    '/local/machine/live-unregister': async (body) => {
+      const workspaceId = validId(body.workspaceId, 'workspace');
+      const slug = validLiveSlug(body.slug);
+      const args = [
+        'local',
+        'live-unregister',
+        '--workspace',
+        workspaceId,
+        '--slug',
+        slug,
+      ];
+      if (body.keepSidecar === true) args.push('--keep-sidecar');
+      const out = await runShort(args);
+      return JSON.parse(out);
+    },
+    '/local/machine/mcp-status': async () => {
+      const out = await runShort(['mcp', 'status', '--json']);
+      return JSON.parse(out);
+    },
+    '/local/machine/mcp-install': async (body) => {
+      const args = ['mcp', 'install', '--json'];
+      if (typeof body.client === 'string' && body.client.trim()) {
+        const client = body.client.trim();
+        if (!/^[a-z0-9-]+$/.test(client)) {
+          throw new ApiError(400, 'Invalid MCP client id');
+        }
+        args.push('--client', client);
+      }
+      const out = await runShort(args);
+      return JSON.parse(out);
+    },
+    '/local/machine/agent-import/start': async (body) => {
+      const client = typeof body.client === 'string' ? body.client.trim() : '';
+      if (!/^(claude-code|codex|cursor|claude-desktop)$/.test(client)) {
+        throw new ApiError(400, 'Unsupported coding agent');
+      }
+      const task = body.task && typeof body.task === 'object' ? body.task : null;
+      const taskKind = typeof task?.kind === 'string' ? task.kind : 'design_system_import';
+      const rawFolder = typeof body.folder === 'string' ? body.folder.trim() : '';
+      let folder = null;
+      if (rawFolder) {
+        folder = await check(rawFolder);
+      } else if (taskKind !== 'editor_chat' && taskKind !== 'handoff_plan') {
+        throw new ApiError(400, 'Choose a repository folder first');
+      }
+      const runId = `agent${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 10)}`;
+      const args = ['local', 'run-agent', '--run-id', runId, '--client', client];
+      if (folder) {
+        args.push('--folder', folder);
+      }
+      if (typeof body.workspaceRef === 'string' && body.workspaceRef.trim()) {
+        args.push('--workspace', body.workspaceRef.trim());
+      }
+      if (task) {
+        args.push('--task-json', JSON.stringify(task));
+      }
+      return await new Promise((resolve, reject) => {
+        const logFd = fs.openSync(path.join(logsDir, 'agent-import.log'), 'a');
+        const child = runBin(args);
+        const record = { snapshot: null, child };
+        agentRuns.set(runId, record);
+
+        let settled = false;
+        let stdoutBuf = '';
+        let stderr = '';
+        const settle = (fn) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          fn();
+        };
+        const timer = setTimeout(() => {
+          child.kill('SIGTERM');
+          settle(() => reject(new ApiError(504, 'Coding agent did not start in time')));
+        }, 15000);
+
+        child.stdout.on('data', (c) => {
+          fs.writeSync(logFd, c);
+          stdoutBuf += String(c);
+          const lines = stdoutBuf.split('\n');
+          stdoutBuf = lines.pop() ?? '';
+          for (const line of lines) {
+            if (line.startsWith('snapshot ')) {
+              try {
+                const snap = JSON.parse(line.slice('snapshot '.length));
+                record.snapshot = snap;
+                settle(() => resolve(snap));
+              } catch {
+                // Ignore malformed partial frame
+              }
+            }
+          }
+        });
+        child.stderr.on('data', (c) => {
+          fs.writeSync(logFd, c);
+          stderr += String(c);
+        });
+        child.on('error', (e) => {
+          settle(() => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
+        });
+        child.on('exit', (code, signal) => {
+          fs.closeSync(logFd);
+          record.child = null;
+          if (!settled) {
+            agentRuns.delete(runId);
+            settle(() =>
+              reject(new ApiError(400, rustError(stderr) || `Agent exited (${signal ?? code})`)),
+            );
+          } else if (
+            record.snapshot &&
+            record.snapshot.state === 'running'
+          ) {
+            record.snapshot = {
+              ...record.snapshot,
+              state: signal === 'SIGTERM' ? 'cancelled' : 'failed',
+              headline: signal === 'SIGTERM' ? 'Cancelled.' : 'Agent exited unexpectedly.',
+              error: signal === 'SIGTERM' ? undefined : rustError(stderr),
+              updatedAtMs: Date.now(),
+            };
+          }
+        });
+      });
+    },
+    '/local/machine/agent-import/status': async (body) => {
+      const runId = validId(body.runId, 'run');
+      return { run: agentRuns.get(runId)?.snapshot ?? null };
+    },
+    '/local/machine/agent-import/cancel': async (body) => {
+      const runId = validId(body.runId, 'run');
+      const record = agentRuns.get(runId);
+      if (!record) return { run: null };
+      if (record.child) {
+        record.child.kill('SIGTERM');
+        record.child = null;
+      }
+      if (
+        record.snapshot &&
+        (record.snapshot.state === 'running' || record.snapshot.state === 'launched_external')
+      ) {
+        record.snapshot = {
+          ...record.snapshot,
+          state: 'cancelled',
+          headline: 'Cancelled.',
+          detail: undefined,
+          updatedAtMs: Date.now(),
+        };
+      }
+      return { run: record.snapshot };
+    },
+  };
+
+  const handler = (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://local');
+    const route = routes[url.pathname];
+    if (!url.pathname.startsWith('/local/')) return false;
+    if (!route) {
+      send(res, 404, { error: 'Not found' });
+      return true;
+    }
+    if (req.method !== 'POST') {
+      send(res, 405, { error: 'Use POST' });
+      return true;
+    }
+    const fetchSite = req.headers['sec-fetch-site'];
+    if (req.headers.origin !== editorOrigin || (fetchSite && fetchSite !== 'same-origin')) {
+      send(res, 403, { error: 'Only the Statecraft editor can use this' });
+      return true;
+    }
+    if (!secretMatches(req.headers.authorization, signInSecret)) {
+      send(res, 401, { error: 'Not signed in' });
+      return true;
+    }
+    if (!/^application\/json\b/i.test(req.headers['content-type'] ?? '')) {
+      send(res, 415, { error: 'Send JSON' });
+      return true;
+    }
+    readJson(req)
+      .then((body) => route(body && typeof body === 'object' ? body : {}))
+      .then((result) => send(res, 200, result))
+      .catch((err) => {
+        const status = err instanceof ApiError ? err.status : 500;
+        send(res, status, { error: err?.message ?? String(err), ...(err?.code ? { code: err.code } : {}) });
+      });
+    return true;
+  };
+
+  const close = async () => {
+    pendingApplies.clear();
+    for (const child of serving.values()) child.kill('SIGTERM');
+    serving.clear();
+    for (const rec of agentRuns.values()) rec.child?.kill('SIGTERM');
+    agentRuns.clear();
+  };
+
+  return { handler, close };
+}
+
+function validId(id, label) {
+  if (typeof id !== 'string' || !RUN_ID.test(id)) throw new ApiError(400, `Unknown ${label}`);
+  return id;
+}
+
+function validLiveSlug(slug) {
+  if (typeof slug !== 'string' || !LIVE_SLUG_RE.test(slug)) {
+    throw new ApiError(400, 'Invalid design-system slug (3–32 lowercase letters, digits or dashes)');
+  }
+  return slug;
+}
+
+function validRun(body) {
+  const runId = validId(body.runId, 'run');
+  if (!RUN_KINDS.has(body.runKind)) throw new ApiError(400, 'Unknown run kind');
+  return { runId, runKind: body.runKind };
+}

@@ -1,0 +1,57 @@
+name: Vue Datepicker
+slug: vue-datepicker
+framework: vue
+
+source:
+  live: true
+
+build:
+  framework: vue
+  # The library lives in a pnpm workspace package; the entry is its own
+  # `exports["."].import`, which already points at source rather than dist.
+  entry: packages/lib/src/index.ts
+
+# `packages/lib/vite.config.ts` declares this alias, and the entry's very first
+# line (`import '@/assets/css/main.css'`) depends on it. Note it points at
+# `src/VueDatePicker`, NOT `src` — a reasonable guess would resolve the CSS to
+# the wrong directory and fail the build.
+aliases:
+  - name: "@"
+    path: packages/lib/src/VueDatePicker
+
+install:
+  installCwd: .
+
+docs: |
+  @vuepic/vue-datepicker — a single date/time picker component for Vue 3.
+
+  Principles
+  - The whole library is one component. `<VueDatePicker>` renders a text input;
+    the calendar is a popover it opens on click.
+  - It needs a `v-model`. Without one it renders an empty input and never shows
+    a selected date.
+  - Layout is the host page's job. The component sizes to its container, so put
+    it inside your own wrapper with the width and padding you want.
+
+  Don'ts
+  - Do not write your own calendar grid out of divs. The month view, the
+    weekday header and the action row are all inside this one component.
+  - Do not reach for a separate time picker; pass the time props instead.
+
+scope:
+  - VueDatePicker
+  - WeekStart
+
+components:
+  - label: Date picker
+    tagName: VueDatePicker
+    category: Input
+    snippet: "<VueDatePicker :model-value=\"new Date(2026, 8, 3, 10, 55)\" />"
+  - label: Date picker, inline
+    tagName: VueDatePicker
+    category: Input
+    snippet: "<VueDatePicker :model-value=\"new Date(2026, 8, 3)\" inline auto-apply />"
+  - label: Date range picker
+    tagName: VueDatePicker
+    category: Input
+    snippet: "<VueDatePicker :model-value=\"[new Date(2026, 8, 3), new Date(2026, 8, 10)]\" range />"

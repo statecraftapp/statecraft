@@ -1,0 +1,67 @@
+name: Vikunja
+slug: vikunja
+framework: vue
+
+source:
+  live: true
+
+# Declared in vite.config.ts only. Also reached from SCSS via the shared
+# imports below, which Sass resolves with its own importer.
+aliases:
+  - name: "@"
+    path: src
+
+build:
+  framework: vue
+  entrySource: |
+    export { default as XButton } from './src/components/input/Button.vue';
+    export { default as Message } from './src/components/misc/Message.vue';
+    export { default as Card } from './src/components/misc/Card.vue';
+    export { default as Loading } from './src/components/misc/Loading.vue';
+
+install:
+  installCwd: .
+
+# The repo's `css.preprocessorOptions.scss.additionalData` is
+# `@use "sass:math"; @import "<src>/styles/common-imports.scss";` — every
+# component's <style lang="scss"> expects both to be in scope.
+scssShared:
+  - src/styles/common-imports.scss
+
+tailwind:
+  build:
+    mode: v4
+    globalsCss:
+      - src/styles/tailwind.css
+
+docs: |
+  Vikunja — a task manager. Bulma-derived styles plus Tailwind v4 utilities.
+
+  Principles
+  - `<XButton>` is the button (named X to avoid colliding with the HTML
+    element); variants are `primary`, `secondary`, `tertiary`.
+  - `<Card>` wraps a titled panel; `<Message>` is the inline alert.
+  - Layout and spacing use Tailwind utilities.
+
+  Don'ts
+  - Do not write raw `<button>`; use `<XButton>`.
+
+scope:
+  - XButton
+  - Message
+  - Card
+  - Loading
+
+components:
+  - label: Button
+    tagName: XButton
+    category: Form
+    snippet: "<XButton>Login</XButton>"
+  - label: Card
+    tagName: Card
+    category: Layout
+    snippet: "<Card title=\"Login\">Body</Card>"
+  - label: Message
+    tagName: Message
+    category: Feedback
+    snippet: "<Message>Could not reach the API</Message>"

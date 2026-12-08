@@ -1,0 +1,113 @@
+name: Jellyfin Vue UI Toolkit
+slug: jellyfin-vue
+framework: vue
+
+source:
+  live: true
+
+build:
+  framework: vue
+  # A real UI toolkit package with its own barrel — the only repo in the sweep
+  # where `entry` could point at a component index the repo already maintains.
+  entry: packages/ui-toolkit/src/components/index.ts
+
+  # The toolkit styles with UnoCSS and keeps its config inside the package, so
+  # the plugin has to be pointed at it: UnoCSS's Vite plugin looks for
+  # `uno.config.ts` in the Vite ROOT (the workspace root here), finds nothing,
+  # loads defaults and silently emits no utilities. Same trap as elk.
+  pluginsSource: |
+    import UnoCSS from 'unocss/vite';
+    export default [UnoCSS({ configFile: 'packages/ui-toolkit/uno.config.ts' })];
+
+  # Pin the SCRATCH's unocss to whatever the repo resolves. `uno.config.ts` is a
+  # repo file and imports its presets from the repo's own tree, while
+  # `pluginsSource:` is compiled into the scratch and imports the plugin from
+  # there — so the two must be the same version or the config's presets are
+  # handed to a generator that cannot read them
+  # (`generator.getActivatedRules is not a function`).
+  #
+  # The old value here was 66.7.5, written when `extraPackages` still overrode
+  # the repo. Since issue #263 it is a fallback and the repo always wins, so
+  # pinning below the repo's version splits the two halves rather than aligning
+  # them. Re-check this against `node_modules/unocss/package.json` if the repo
+  # bumps.
+  extraPackages:
+    unocss: "66.9.2"
+    # `presetIcons` resolves `i-mdi:server` against an INSTALLED collection at
+    # build time; without this the class is valid and emits nothing. Issue #267.
+    "@iconify-json/mdi": "^1.2.3"
+
+# Safelist ONLY — the plugin itself stays in `pluginsSource:` above, which is
+# the only route that can point it at a config inside a workspace package. A
+# block carrying just `safelist:` deliberately does not wire a second Unocss().
+#
+# Not verified end-to-end on this repo: its UnoCSS emits 1,599 bytes for its own
+# components too, so nothing about its icon path can be measured here. The
+# safelist mechanism is proven on a clean UnoCSS build instead — 2,174 B ->
+# 141,869 B, with `px-8` and `i-mdi:server` both present.
+unocss:
+  build:
+    # Icon classes a state may reach for. UnoCSS scans this repo and a state's
+    # source lives in Convex, so nothing else puts these in front of it. The
+    # ordinary utility surface is safelisted automatically; icon names cannot
+    # be, because the set depends on which collection is installed.
+    safelist:
+      - i-mdi:server
+      - i-mdi:television
+      - i-mdi:delete
+
+install:
+  installCwd: .
+  # The repo pins `engines.node: >=24.11.0 <25.0.0` AND sets
+  # `engineStrict: true` in pnpm-workspace.yaml, so pnpm refuses to install on
+  # any other Node. `--ignore-scripts` because nothing in the bundle needs the
+  # native builds.
+  installCommand: pnpm install --ignore-scripts --config.engine-strict=false
+
+docs: |
+  @jellyfin-vue/ui-toolkit — Jellyfin's own Vue component toolkit.
+
+  Principles
+  - Components are prefixed `J`: `<JImg>`, `<JIcon>`, `<JTooltip>`,
+    `<JProgressCircular>`, `<JOverlay>`.
+  - `<JApp>` and `<JMain>` are the layout roots; `<JSlot>` and `<JHover>` are
+    behaviour wrappers rather than visual components.
+  - Styling is UnoCSS utilities.
+
+  Don'ts
+  - Do not write raw `<img>`; `<JImg>` handles loading and fallbacks.
+  - Do not hand-roll a spinner; use `<JProgressCircular>`.
+
+scope:
+  - JApp
+  - JMain
+  - JImg
+  - JIcon
+  - JTooltip
+  - JOverlay
+  - JProgressCircular
+  - JFooter
+  - JHover
+  - JSlot
+  - JSafeHtml
+  - JTransition
+  - JFileUpload
+  - JVirtual
+
+components:
+  - label: Image
+    tagName: JImg
+    category: Media
+    snippet: "<JImg src=\"\" />"
+  - label: Icon
+    tagName: JIcon
+    category: Media
+    snippet: "<JIcon class=\"i-mdi:server\" />"
+  - label: Progress
+    tagName: JProgressCircular
+    category: Feedback
+    snippet: "<JProgressCircular />"
+  - label: Tooltip
+    tagName: JTooltip
+    category: Overlay
+    snippet: "<JTooltip text=\"Connect\" />"

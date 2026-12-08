@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Statecraft canvas</title>
+    <!--
+      Mirrors index.html's React-via-CDN setup so:
+        (a) design-system bundles loaded via esm.sh share one React
+            instance with the canvas's react-live evaluator (otherwise
+            hooks fire against a separate copy and explode);
+        (b) CJS deps that esbuild transforms into `__require('react')`
+            calls (react-simple-code-editor, prismjs, etc.) can resolve
+            their require() through the window shim below.
+
+      Kept in sync by hand with index.html — same react@18.3.1 pin, same
+      importmap entries, same module-init script populating
+      window.__statecraft_modules. If you edit one, edit both.
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "react": "https://esm.sh/react@18.3.1",
+          "react/": "https://esm.sh/react@18.3.1/",
+          "react-dom": "https://esm.sh/react-dom@18.3.1",
+          "react-dom/": "https://esm.sh/react-dom@18.3.1/",
+          "@emotion/react": "https://esm.sh/@emotion/react@11.14.0?external=react,react-dom",
+          "@emotion/styled": "https://esm.sh/@emotion/styled@11.14.0?external=react,react-dom,@emotion/react",
+          "@emotion/cache": "https://esm.sh/@emotion/cache@11.14.0",
+          "@ant-design/cssinjs": "https://esm.sh/@ant-design/cssinjs@1.21.1?external=react,react-dom",
+          "@ant-design/colors": "https://esm.sh/@ant-design/colors@6.0.0?external=react,react-dom",
+          "@ant-design/fast-color": "https://esm.sh/@ant-design/fast-color@2.0.6?exports=FastColor&external=react,react-dom",
+          "@rc-component/qrcode": "https://esm.sh/@rc-component/qrcode@1.0.0?exports=QRCodeSVG,QRCodeCanvas&external=react,react-dom",
+          "@griffel/react": "https://esm.sh/@griffel/react@1.5.27?external=react,react-dom",
+          "class-variance-authority": "https://esm.sh/class-variance-authority@0.7.1",
+          "clsx": "https://esm.sh/clsx@2.1.1",
+          "tailwind-merge": "https://esm.sh/tailwind-merge@3.5.0",
+          "@radix-ui/react-slot": "https://esm.sh/@radix-ui/react-slot@1.2.4?external=react,react-dom",
+          "styled-components": "https://esm.sh/styled-components@5.3.11?external=react,react-dom",
+          "styletron-react": "https://esm.sh/styletron-react@6.1.1?external=react,react-dom",
+          "styletron-engine-atomic": "https://esm.sh/styletron-engine-atomic@1.5.0",
+          "react-router-dom": "https://esm.sh/react-router-dom@7.18.7?external=react,react-dom",
+          "wouter": "https://esm.sh/wouter@3.5.0?external=react,react-dom",
+          "wouter/memory-location": "https://esm.sh/wouter@3.5.0/memory-location?external=react,react-dom",
+          "@tanstack/react-router": "https://esm.sh/@tanstack/react-router@1.168.21?external=react,react-dom",
+          "next/link": "/canvas-shims/next-link.js",
+          "next/navigation": "/canvas-shims/next-navigation.js",
+          "next/router": "/canvas-shims/next-router.js"
+        }
+      }
+    </script>
+    <script>
+      window.__statecraft_modules = Object.create(null);
+      window.require = function (id) {
+        var mod = window.__statecraft_modules[id];
+        if (mod) return (mod && mod.default) || mod;
+        throw new Error('Dynamic require of "' + id + '" is not supported');
+      };
+    </script>
+    <script type="module">
+      import * as R from "https://esm.sh/react@18.3.1";
+      import * as RD from "https://esm.sh/react-dom@18.3.1";
+      import * as RDC from "https://esm.sh/react-dom@18.3.1/client";
+      window.__statecraft_modules["react"] = R;
+      window.__statecraft_modules["react-dom"] = RD;
+      window.__statecraft_modules["react-dom/client"] = RDC;
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/canvas/main.tsx"></script>
+  </body>
+</html>

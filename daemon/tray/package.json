@@ -1,0 +1,32 @@
+{
+  "name": "statecraft-tray-ui",
+  "private": true,
+  "license": "MIT",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "preview": "vite preview",
+    "build:cli:prod": "cargo build --release --manifest-path ../cli/Cargo.toml --bin statecraft",
+    "build:cli:dev": "cargo build --release --manifest-path ../cli/Cargo.toml --bin statecraft --features dev",
+    "build:dev": "npm run build:cli:dev && cargo tauri build --features dev --config src-tauri/tauri.dev.conf.json",
+    "tauri:dev:dev": "npm run build:cli:dev && cargo tauri dev --features dev --config src-tauri/tauri.dev.conf.json",
+    "build:local": "npm --prefix ../.. run build:local && node ../../scripts/local/fetch-node.mjs && npm run build:cli:prod && cargo tauri build"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.11.0",
+    "@tauri-apps/plugin-dialog": "^2.0.0",
+    "@tauri-apps/plugin-opener": "^2.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@vitejs/plugin-react": "^4.7.0",
+    "typescript": "~5.6.2",
+    "vite": "^6.4.6"
+  }
+}

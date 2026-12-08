@@ -1,0 +1,54 @@
+# Statecraft on your own server.
+#
+#   1. Point six DNS names at the server: editor, canvas, play, api, site and
+#      relay under one domain (a wildcard record `*.example.com` covers them).
+#   2. cp .env.example .env, then set STATECRAFT_DOMAIN.
+#   3. docker compose up -d
+#
+# Caddy gets the HTTPS certificates. If something else already terminates TLS
+# in front of this server, drop the caddy service and send all six names to
+# the statecraft container's port 8080.
+services:
+  statecraft:
+    build: .
+    image: statecraft
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - statecraft-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - statecraft
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      STATECRAFT_DOMAIN: ${STATECRAFT_DOMAIN:?Set STATECRAFT_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    # The backend checks sign-in tokens by fetching its own public site URL.
+    # These aliases send that request (and any other the container makes to
+    # its own names) straight to Caddy, instead of out to the public IP and
+    # back, which some networks do not route.
+    networks:
+      default:
+        aliases:
+          - editor.${STATECRAFT_DOMAIN}
+          - canvas.${STATECRAFT_DOMAIN}
+          - play.${STATECRAFT_DOMAIN}
+          - api.${STATECRAFT_DOMAIN}
+          - site.${STATECRAFT_DOMAIN}
+          - relay.${STATECRAFT_DOMAIN}
+
+volumes:
+  statecraft-data:
+  caddy-data:
+  caddy-config:

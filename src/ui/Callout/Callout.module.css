@@ -1,0 +1,94 @@
+.callout {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding: var(--space-5) var(--space-6);
+  background: color-mix(in srgb, var(--tone) 8%, var(--ink-0));
+  border: var(--bw) solid color-mix(in srgb, var(--tone) 32%, transparent);
+  border-radius: var(--r-card);
+}
+/* --error, not --danger: the tone is used as ink. --danger is the button fill. */
+.success { --tone: var(--success); }
+.accent { --tone: var(--accent); }
+.error { --tone: var(--error); }
+.warning { --tone: var(--warning); }
+.icon {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--r-btn);
+  background: color-mix(in srgb, var(--tone) 14%, var(--ink-0));
+  color: var(--tone);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.title {
+  font-size: var(--fs-md);
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+}
+.meta {
+  font-size: var(--fs-sm);
+  font-family: var(--font-mono);
+  color: var(--text-2);
+}
+.note {
+  font-size: var(--fs-sm);
+  line-height: var(--lh-normal);
+  color: var(--text-2);
+}
+.meta + .note {
+  margin-top: var(--space-1);
+}
+.actions {
+  display: flex;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-top: var(--space-3);
+}
+
+/* Why something stopped, in its own tinted panel. */
+.errorBlock {
+  padding: var(--space-3-5) var(--space-4-5);
+  background: color-mix(in srgb, var(--error) 8%, transparent);
+  border: var(--bw) solid var(--error);
+  border-radius: var(--r-card);
+  font-size: var(--fs-base);
+  white-space: pre-wrap;
+}
+.errorLabel {
+  color: var(--error);
+}
+.errorHint {
+  margin-top: var(--space-2);
+  font-size: var(--fs-sm);
+}
+.sm {
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+.sm .title {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-regular);
+  letter-spacing: 0;
+  line-height: var(--lh-normal);
+}
+.sm .icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--r-chip);
+}
+.sm .note {
+  font-size: var(--fs-xs);
+}
+.sm .actions {
+  margin-top: var(--space-2);
+}

@@ -1,0 +1,65 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-canvas
+dist-ssr
+public/builtin-bundles
+assets/logo/.build
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Local scratch and environment files
+/screenshots/
+/videos/
+/status/
+.env*.local
+
+# Compiled output from `tsc -b`. These packages have no outDir, so a build
+# emits .js next to every .ts; `git add -A` then sweeps ~165 build artifacts
+# into the repo, which also breaks lint (eslint reads the .js copies without
+# the TS plugin loaded). convex/_generated is deliberately NOT ignored — that
+# is real codegen the repo tracks.
+/convex/**/*.js
+!/convex/_generated/*.js
+/convex/**/*.js.map
+*.tsbuildinfo
+# Same hazard outside convex/. `scripts/stateValidatorCore.js` and
+# `src/adapters/tokenCssPrefixes.js` were committed emits that then SHADOWED
+# their own .ts: Vite's DEFAULT_EXTENSIONS is ['.mjs', '.js', '.mts', '.ts',
+# ...], so `import './stateValidatorCore'` resolved to the stale .js and
+# `npm run build:state-validator` bundled six-week-old validator logic
+# (issue #270). The worker's `.js` import specifiers are NodeNext spellings
+# that tsx maps back to the .ts — they need no file on disk.
+/scripts/**/*.js
+/src/**/*.js
+
+# Large local demo recordings and scratch scripts — kept on disk, never committed.
+/*.mp4
+/.gen-logo.mjs
+
+# Statecraft Local bundle (npm run build:local)
+dist-local/
+
+# Node runtime the desktop app carries (scripts/local/fetch-node.mjs)
+daemon/tray/node-runtime/
+
+# Per-machine `statecraft live register` sidecar (workspace ids for this install).
+/.statecraft/

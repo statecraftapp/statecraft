@@ -1,0 +1,628 @@
+name: Nulogy Design System
+slug: nulogy-ds
+
+source:
+  live: true
+
+# Nulogy styles every component with styled-components v6 (runtime CSS-in-JS),
+# so the published bundle ships 0 KB of static CSS by design.
+cssEngine: styled-components
+
+build:
+  framework: react
+  entry: src/index.ts
+  # NDSProvider default-exports a `children` wrapper that installs the theme,
+  # the i18n provider, the component-variant context and the global styles.
+  # It is exactly the frame contract, so no wrapper needs authoring.
+  frame: src/NDSProvider/NDSProvider.tsx
+
+  # styled-components is NOT externalised for a `kind: live` design system
+  # (issue #280): the bundle uses the version this repo resolved, which is v6.
+  # It used to be on the canvas's externals baseline pinned at v5.3.11, and the
+  # named `styled` export is v6-only, so the published bundle was refused with
+  # "does not provide an export named 'styled'". The workaround here was a
+  # pre-transform rewriting the bare specifier to the package's own ESM subpath
+  # so Vite would inline it — this change done by hand, one repo at a time.
+  # Nothing is needed now. NDSProvider is `build.frame`, compiled into the same
+  # bundle, so there is still exactly one styled-components instance behind the
+  # theme context.
+
+install:
+  # The repo's .npmrc points the @nulogy scope at GitHub Packages and reads a
+  # ${GITHUB_NPM_AUTH_TOKEN} we do not have. @nulogy/icons and @nulogy/tokens
+  # are published to public npm at the same versions with the same integrity
+  # hashes, so redirect the scope on the command line rather than editing
+  # their .npmrc.
+  installCommand: >-
+    pnpm install --frozen-lockfile --ignore-scripts
+    --config.@nulogy:registry=https://registry.npmjs.org/
+
+scope:
+  - Alert
+  - AnimatedBox
+  - AppTag
+  - ApplicationFrame
+  - AsyncSelect
+  - Banner
+  - BottomSheet
+  - BottomSheetParts
+  - Box
+  - Branding
+  - Breadcrumbs
+  - Button
+  - ButtonGroup
+  - Card
+  - CardSet
+  - Checkbox
+  - CheckboxGroup
+  - ControlIcon
+  - DangerButton
+  - DatePicker
+  - DateRange
+  - DateTimePicker
+  - DescriptionDetails
+  - DescriptionGroup
+  - DescriptionList
+  - DescriptionTerm
+  - Divider
+  - DropdownButton
+  - DropdownItem
+  - DropdownLink
+  - DropdownMenu
+  - DropdownText
+  - EnvironmentBanner
+  - Field
+  - FieldLabel
+  - Fieldset
+  - Flex
+  - Form
+  - FormSection
+  - Header
+  - Heading1
+  - Heading2
+  - Heading3
+  - Heading4
+  - HelpText
+  - Icon
+  - IconicButton
+  - InlineFlex
+  - InlineIcon
+  - InlineValidation
+  - Input
+  - Link
+  - List
+  - ListItem
+  - LoadingAnimation
+  - MaybeTooltip
+  - Modal
+  - MonthPicker
+  - NDSProvider
+  - Navigation
+  - NavigationLogo
+  - NavigationLogoLink
+  - NotificationTypes
+  - NulogyLogo
+  - Overlay
+  - Page
+  - Pagination
+  - PrimaryButton
+  - QuietButton
+  - Radio
+  - RadioGroup
+  - RangeContainer
+  - RequirementText
+  - ScrollTimePicker
+  - Select
+  - Sidebar
+  - SortingTable
+  - StatusIndicator
+  - StatusIndicatorValues
+  - Summary
+  - SummaryDivider
+  - SummaryItem
+  - Switch
+  - Switcher
+  - Tab
+  - Table
+  - Tabs
+  - Text
+  - Textarea
+  - TimePicker
+  - TimeRange
+  - Toast
+  - ToastContainer
+  - Toggle
+  - Tooltip
+  - TopBar
+  - TruncatedText
+  - VerticalDivider
+  - WeekPicker
+
+components:
+  # ---------------------------------------------------------------- layout
+  - label: Box
+    tagName: Box
+    category: Layout
+    description: Styled-system primitive. Every spacing/colour prop is a theme token.
+    snippet: |
+      <Box p="x2">Content</Box>
+    props:
+      - { name: p, type: string, label: Padding }
+      - { name: m, type: string, label: Margin }
+      - { name: bg, type: string, label: Background }
+      - { name: borderRadius, type: string, label: Radius }
+
+  - label: Flex
+    tagName: Flex
+    category: Layout
+    snippet: |
+      <Flex gap="x2" alignItems="center">
+        <Text>One</Text>
+        <Text>Two</Text>
+      </Flex>
+    props:
+      - { name: gap, type: string, label: Gap }
+      - { name: flexDirection, type: string, label: Direction, options: [{label: row, value: row}, {label: column, value: column}] }
+      - { name: alignItems, type: string, label: Align items }
+      - { name: justifyContent, type: string, label: Justify content }
+
+  - label: Card
+    tagName: Card
+    category: Layout
+    snippet: |
+      <Card>
+        <Heading3>Card title</Heading3>
+        <Text>Card body text.</Text>
+      </Card>
+
+  - label: Card set
+    tagName: CardSet
+    category: Layout
+    snippet: |
+      <CardSet>
+        <Card><Text>First</Text></Card>
+        <Card><Text>Second</Text></Card>
+      </CardSet>
+
+  - label: Page
+    tagName: Page
+    category: Layout
+    description: Page shell with a decorated header and a padded body.
+    snippet: |
+      <Page title="Production orders">
+        <Text>Page content.</Text>
+      </Page>
+    props:
+      - { name: title, type: string, label: Title }
+      - { name: fullHeight, type: boolean, label: Full height }
+
+  - label: Header
+    tagName: Header
+    category: Layout
+    snippet: |
+      <Header title="Production orders" subtitle="All sites" />
+    props:
+      - { name: title, type: string, label: Title }
+      - { name: subtitle, type: string, label: Subtitle }
+      - { name: undecorated, type: boolean, label: Undecorated }
+
+  - label: Divider
+    tagName: Divider
+    category: Layout
+    snippet: |
+      <Divider />
+    props:
+      - { name: secondary, type: boolean, label: Secondary }
+
+  - label: Vertical divider
+    tagName: VerticalDivider
+    category: Layout
+    snippet: |
+      <VerticalDivider />
+
+  # ------------------------------------------------------------ typography
+  - label: Heading 1
+    tagName: Heading1
+    category: Typography
+    snippet: |
+      <Heading1>Page title</Heading1>
+
+  - label: Heading 2
+    tagName: Heading2
+    category: Typography
+    snippet: |
+      <Heading2>Section title</Heading2>
+
+  - label: Heading 3
+    tagName: Heading3
+    category: Typography
+    snippet: |
+      <Heading3>Subsection title</Heading3>
+
+  - label: Heading 4
+    tagName: Heading4
+    category: Typography
+    snippet: |
+      <Heading4>Group title</Heading4>
+
+  - label: Text
+    tagName: Text
+    category: Typography
+    snippet: |
+      <Text>Body text.</Text>
+    props:
+      - { name: inline, type: boolean, label: Inline }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: fontSize, type: string, label: Font size }
+
+  - label: Link
+    tagName: Link
+    category: Typography
+    snippet: |
+      <Link href="#">Link text</Link>
+    props:
+      - { name: href, type: string, label: Href }
+      - { name: underline, type: boolean, label: Underline }
+      - { name: openInNewTab, type: boolean, label: Open in new tab }
+
+  - label: Truncated text
+    tagName: TruncatedText
+    category: Typography
+    snippet: |
+      <TruncatedText maxCharacters={40}>A long line of text that will be truncated.</TruncatedText>
+
+  - label: List
+    tagName: List
+    category: Typography
+    snippet: |
+      <List>
+        <ListItem>First item</ListItem>
+        <ListItem>Second item</ListItem>
+      </List>
+
+  # --------------------------------------------------------------- actions
+  - label: Button
+    tagName: Button
+    category: Actions
+    snippet: |
+      <Button>Continue</Button>
+    props:
+      - { name: size, type: string, label: Size, options: [{label: small, value: small}, {label: medium, value: medium}] }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: fullWidth, type: boolean, label: Full width }
+      - { name: icon, type: string, label: Icon }
+
+  - label: Primary button
+    tagName: PrimaryButton
+    category: Actions
+    snippet: |
+      <PrimaryButton>Save</PrimaryButton>
+    props:
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: fullWidth, type: boolean, label: Full width }
+
+  - label: Danger button
+    tagName: DangerButton
+    category: Actions
+    snippet: |
+      <DangerButton>Delete</DangerButton>
+
+  - label: Quiet button
+    tagName: QuietButton
+    category: Actions
+    snippet: |
+      <QuietButton>Cancel</QuietButton>
+
+  - label: Iconic button
+    tagName: IconicButton
+    category: Actions
+    snippet: |
+      <IconicButton icon="edit">Edit</IconicButton>
+
+  - label: Button group
+    tagName: ButtonGroup
+    category: Actions
+    snippet: |
+      <ButtonGroup>
+        <PrimaryButton>Save</PrimaryButton>
+        <Button>Cancel</Button>
+      </ButtonGroup>
+
+  - label: Dropdown menu
+    tagName: DropdownMenu
+    category: Actions
+    snippet: |
+      <DropdownMenu>
+        <DropdownItem>Edit</DropdownItem>
+        <DropdownItem>Duplicate</DropdownItem>
+        <DropdownItem>Delete</DropdownItem>
+      </DropdownMenu>
+
+  # ----------------------------------------------------------------- forms
+  - label: Input
+    tagName: Input
+    category: Forms
+    snippet: |
+      <Input labelText="Order number" placeholder="e.g. PO-10432" />
+    props:
+      - { name: labelText, type: string, label: Label }
+      - { name: placeholder, type: string, label: Placeholder }
+      - { name: helpText, type: string, label: Help text }
+      - { name: requirementText, type: string, label: Requirement text }
+      - { name: errorMessage, type: string, label: Error message }
+      - { name: disabled, type: boolean, label: Disabled }
+
+  - label: Textarea
+    tagName: Textarea
+    category: Forms
+    snippet: |
+      <Textarea labelText="Notes" rows={3} />
+    props:
+      - { name: labelText, type: string, label: Label }
+      - { name: rows, type: number, label: Rows }
+      - { name: errorMessage, type: string, label: Error message }
+      - { name: disabled, type: boolean, label: Disabled }
+
+  - label: Select
+    tagName: Select
+    category: Forms
+    snippet: |
+      <Select
+        labelText="Site"
+        options={[
+          { value: "toronto", label: "Toronto" },
+          { value: "hamilton", label: "Hamilton" },
+        ]}
+      />
+    props:
+      - { name: labelText, type: string, label: Label }
+      - { name: multiselect, type: boolean, label: Multi-select }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: errorMessage, type: string, label: Error message }
+
+  - label: Checkbox
+    tagName: Checkbox
+    category: Forms
+    snippet: |
+      <Checkbox labelText="Include archived" />
+    props:
+      - { name: labelText, type: string, label: Label }
+      - { name: checked, type: boolean, label: Checked }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: error, type: boolean, label: Error }
+
+  - label: Checkbox group
+    tagName: CheckboxGroup
+    category: Forms
+    snippet: |
+      <CheckboxGroup labelText="Lines">
+        <Checkbox labelText="Line 1" value="1" />
+        <Checkbox labelText="Line 2" value="2" />
+      </CheckboxGroup>
+
+  - label: Radio group
+    tagName: RadioGroup
+    category: Forms
+    snippet: |
+      <RadioGroup labelText="Shift" name="shift" defaultValue="day">
+        <Radio labelText="Day" value="day" />
+        <Radio labelText="Night" value="night" />
+      </RadioGroup>
+
+  - label: Toggle
+    tagName: Toggle
+    category: Forms
+    snippet: |
+      <Toggle onText="On" offText="Off" />
+    props:
+      - { name: onText, type: string, label: On text }
+      - { name: offText, type: string, label: Off text }
+      - { name: checked, type: boolean, label: Checked }
+      - { name: disabled, type: boolean, label: Disabled }
+
+  - label: Switcher
+    tagName: Switcher
+    category: Forms
+    snippet: |
+      <Switcher selected="all" onChange={() => {}}>
+        <Switch value="all">All</Switch>
+        <Switch value="open">Open</Switch>
+      </Switcher>
+
+  - label: Date picker
+    tagName: DatePicker
+    category: Forms
+    snippet: |
+      <DatePicker labelText="Due date" />
+
+  - label: Time picker
+    tagName: TimePicker
+    category: Forms
+    snippet: |
+      <TimePicker labelText="Start time" />
+
+  - label: Field label
+    tagName: FieldLabel
+    category: Forms
+    snippet: |
+      <FieldLabel labelText="Order number" />
+
+  - label: Form
+    tagName: Form
+    category: Forms
+    snippet: |
+      <Form title="Order details">
+        <Input labelText="Order number" />
+        <Input labelText="Customer" />
+      </Form>
+
+  - label: Inline validation
+    tagName: InlineValidation
+    category: Forms
+    snippet: |
+      <InlineValidation errorMessage="Enter an order number" />
+
+  # --------------------------------------------------------------- display
+  - label: Table
+    tagName: Table
+    category: Data display
+    description: Data table. `columns` and `rows` are plain arrays.
+    snippet: |
+      <Table
+        columns={[
+          { label: "Order", dataKey: "order" },
+          { label: "Customer", dataKey: "customer" },
+          { label: "Status", dataKey: "status" },
+        ]}
+        rows={[
+          { id: "1", order: "PO-10432", customer: "Acme Foods", status: "Open" },
+          { id: "2", order: "PO-10433", customer: "Bluebird Co", status: "Closed" },
+        ]}
+      />
+
+  - label: Description list
+    tagName: DescriptionList
+    category: Data display
+    snippet: |
+      <DescriptionList>
+        <DescriptionGroup>
+          <DescriptionTerm>Order</DescriptionTerm>
+          <DescriptionDetails>PO-10432</DescriptionDetails>
+        </DescriptionGroup>
+        <DescriptionGroup>
+          <DescriptionTerm>Customer</DescriptionTerm>
+          <DescriptionDetails>Acme Foods</DescriptionDetails>
+        </DescriptionGroup>
+      </DescriptionList>
+
+  - label: Summary
+    tagName: Summary
+    category: Data display
+    snippet: |
+      <Summary>
+        <SummaryItem labelText="Open" value="12" />
+        <SummaryDivider />
+        <SummaryItem labelText="Closed" value="43" />
+      </Summary>
+
+  - label: Status indicator
+    tagName: StatusIndicator
+    category: Data display
+    snippet: |
+      <StatusIndicator type="success">Complete</StatusIndicator>
+    props:
+      - name: type
+        type: string
+        label: Type
+        options:
+          - { label: neutral, value: neutral }
+          - { label: dark, value: dark }
+          - { label: danger, value: danger }
+          - { label: informative, value: informative }
+          - { label: success, value: success }
+          - { label: warning, value: warning }
+          - { label: quiet, value: quiet }
+
+  - label: Pagination
+    tagName: Pagination
+    category: Data display
+    snippet: |
+      <Pagination currentPage={1} totalPages={5} onSelectPage={() => {}} />
+
+  - label: Breadcrumbs
+    tagName: Breadcrumbs
+    category: Navigation
+    snippet: |
+      <Breadcrumbs>
+        <Link href="#">Home</Link>
+        <Link href="#">Orders</Link>
+        <Link href="#">PO-10432</Link>
+      </Breadcrumbs>
+
+  - label: Tabs
+    tagName: Tabs
+    category: Navigation
+    snippet: |
+      <Tabs defaultSelectedIndex={0}>
+        <Tab label="Details">
+          <Text>Details panel</Text>
+        </Tab>
+        <Tab label="History">
+          <Text>History panel</Text>
+        </Tab>
+      </Tabs>
+
+  - label: Icon
+    tagName: Icon
+    category: Data display
+    description: Renders a glyph from @nulogy/icons by name.
+    snippet: |
+      <Icon icon="check" />
+    props:
+      - { name: icon, type: string, label: Icon name }
+      - { name: size, type: string, label: Size }
+      - { name: color, type: string, label: Colour }
+
+  - label: App tag
+    tagName: AppTag
+    category: Data display
+    snippet: |
+      <AppTag app="smartFactory" />
+
+  # -------------------------------------------------------------- feedback
+  - label: Alert
+    tagName: Alert
+    category: Feedback
+    snippet: |
+      <Alert type="informative" title="Heads up">
+        The order was saved.
+      </Alert>
+    props:
+      - name: type
+        type: string
+        label: Type
+        options:
+          - { label: danger, value: danger }
+          - { label: informative, value: informative }
+          - { label: success, value: success }
+          - { label: warning, value: warning }
+      - { name: title, type: string, label: Title }
+      - { name: isCloseable, type: boolean, label: Closeable }
+
+  - label: Banner
+    tagName: Banner
+    category: Feedback
+    snippet: |
+      <Banner type="warning">Scheduled downtime on 12 October.</Banner>
+
+  - label: Toast
+    tagName: Toast
+    category: Feedback
+    snippet: |
+      <Toast isVisible>Order saved</Toast>
+
+  - label: Loading animation
+    tagName: LoadingAnimation
+    category: Feedback
+    snippet: |
+      <LoadingAnimation />
+
+  - label: Tooltip
+    tagName: Tooltip
+    category: Feedback
+    snippet: |
+      <Tooltip tooltip="More detail">
+        <Button>Hover me</Button>
+      </Tooltip>
+
+  - label: Modal
+    tagName: Modal
+    category: Feedback
+    snippet: |
+      <Modal isOpen title="Confirm" footerContent={<PrimaryButton>Confirm</PrimaryButton>}>
+        <Text>Are you sure?</Text>
+      </Modal>
+    props:
+      - { name: isOpen, type: boolean, label: Open }
+      - { name: title, type: string, label: Title }
+      - { name: maxWidth, type: string, label: Max width }

@@ -1,0 +1,12 @@
+import { useQuery } from 'convex/react';
+import { api } from '../../../convex/_generated/api';
+
+// Whether this server can import from Figma (`convex/lib/figmaAccess.ts`).
+//
+// Three-state on purpose: `undefined` while the query is in flight. Every call
+// site must render *nothing* in that state rather than defaulting to visible —
+// a Figma button that flashes in and then disappears is worse than one that
+// arrives a beat late, and the server-side gate would reject the click anyway.
+export function useFigmaAccess(): boolean | undefined {
+  return useQuery(api.figma.getFigmaAccess, {});
+}

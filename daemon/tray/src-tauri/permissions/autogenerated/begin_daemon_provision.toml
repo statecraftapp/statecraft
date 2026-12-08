@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-begin-daemon-provision"
+description = "Enables the begin_daemon_provision command without any pre-configured scope."
+commands.allow = ["begin_daemon_provision"]
+
+[[permission]]
+identifier = "deny-begin-daemon-provision"
+description = "Denies the begin_daemon_provision command without any pre-configured scope."
+commands.deny = ["begin_daemon_provision"]

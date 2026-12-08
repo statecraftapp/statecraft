@@ -1,0 +1,22 @@
+/* The one popover surface: menus, the workspace switcher, notifications. */
+.surface {
+  min-width: 200px;
+  padding: var(--space-2);
+  background: var(--ink-0);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-drop-lg);
+  z-index: 1000;
+  color: var(--text-0);
+}
+.flush {
+  padding: 0;
+}
+/* Over the canvas, floating chrome is frosted glass like the dock and inspector. */
+.glass {
+  background: var(--material-glass);
+  backdrop-filter: var(--backdrop-blur);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  border-color: var(--material-border);
+  box-shadow: var(--shadow-popover);
+}

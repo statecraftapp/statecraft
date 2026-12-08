@@ -1,0 +1,149 @@
+name: Vue3 Element Admin
+slug: vue3-element-admin
+framework: vue
+
+source:
+  live: true
+
+# tsconfig.json carries `@/*`, but the SCSS `additionalData`
+# (`@use "@/styles/variables.scss" as *`) needs it too, and Sass has its own
+# importer.
+aliases:
+  - name: "@"
+    path: src
+
+build:
+  framework: vue
+  # DictTag, DictSelect and ThemeSwitch are deliberately ABSENT. Each imports
+  # the `@/stores` BARREL, which re-exports `stores/permission.ts`, which
+  # imports `@/router`, whose module body calls
+  # `createRouter({ history: createWebHashHistory() })`. That runs on import —
+  # before installFrame — and hash history calls history.replaceState, which is
+  # a SecurityError in the about:srcdoc canvas frame. SizeSelect is fine because
+  # it imports `@/stores/app` DIRECTLY rather than through the barrel.
+  entrySource: |
+    import 'element-plus/theme-chalk/index.css';
+    import 'element-plus/theme-chalk/dark/css-vars.css';
+    export * from 'element-plus';
+    export { default as Pagination } from './src/components/Pagination/index.vue';
+    export { default as CopyButton } from './src/components/CopyButton/index.vue';
+    export { default as TextScroll } from './src/components/TextScroll/index.vue';
+    export { default as InputTag } from './src/components/InputTag/index.vue';
+    export { default as SizeSelect } from './src/components/SizeSelect/index.vue';
+
+  # Copied from the repo's own vite.config.ts. `importStyle: "sass"` is kept
+  # verbatim — it is why scssShared below is required.
+  pluginsSource: |
+    import AutoImport from 'unplugin-auto-import/vite';
+    import Components from 'unplugin-vue-components/vite';
+    import { ElementPlusResolver } from 'unplugin-vue-components/resolvers';
+    import UnoCSS from 'unocss/vite';
+    export default [
+      UnoCSS(),
+      AutoImport({
+        imports: ['vue', '@vueuse/core', 'pinia', 'vue-router', 'vue-i18n'],
+        resolvers: [ElementPlusResolver({ importStyle: 'sass' })],
+        vueTemplate: true,
+        dts: false,
+      }),
+      Components({
+        resolvers: [ElementPlusResolver({ importStyle: 'sass' })],
+        dirs: ['src/components', 'src/**/components'],
+        dts: false,
+      }),
+    ];
+
+  # The components call useI18n()/t() and Pinia stores from their <script setup>
+  # bodies, so both plugins must be on the app before mount. A router is needed
+  # for <router-link>; MEMORY history because the frame is an about:srcdoc
+  # document and replaceState there is a SecurityError.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createPinia } from 'pinia';
+    import { createI18n } from 'vue-i18n';
+    import { createRouter, createMemoryHistory } from 'vue-router';
+    import * as ElementPlusIconsVue from '@element-plus/icons-vue';
+    export default function installFrame(app: App) {
+      app.use(createPinia());
+      app.use(
+        createI18n({ legacy: false, locale: 'zh-cn', messages: { 'zh-cn': {}, en: {} }, globalInjection: true, missingWarn: false, fallbackWarn: false }),
+      );
+      app.use(
+        createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] }),
+      );
+      app.directive('hasPerm', { mounted() {}, updated() {} });
+      for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+        app.component(key, component as any);
+      }
+    }
+
+  # The repo pins unocss 66.7.5 and our own default is ^66.9.1; where both
+  # install a package ours wins, and uno.config.ts is then read by the wrong
+  # major.
+  extraPackages:
+    unocss: 66.7.5
+
+# TOP-LEVEL, not under `build:`. Nesting it under build: is silently ignored —
+# serde drops the unknown field and the build goes green with the global still
+# undefined, which surfaces only as `__APP_INFO__ is not defined` at canvas load.
+defines:
+  - key: __APP_INFO__
+    value: '{"pkg":{"name":"vue3-element-admin","version":"4.8.4"},"buildTimestamp":0}'
+
+install:
+  installCwd: .
+
+# `ElementPlusResolver({ importStyle: 'sass' })` makes every auto-imported
+# component pull Element Plus's SCSS, which expects the repo's own variable
+# overrides to be in scope. This is the repo's `css.preprocessorOptions.scss.
+# additionalData`.
+scssShared: src/styles/variables.scss
+
+docs: |
+  vue3-element-admin — an Element Plus admin template.
+
+  Principles
+  - Element Plus is the design system; build from `<el-*>` components.
+  - The repo's own components are business wrappers: `Pagination` instead of
+    `el-pagination`, `DictTag`/`DictSelect` for dictionary-backed values.
+  - UnoCSS utilities are available for layout and spacing.
+
+  Don'ts
+  - Do not write raw `<button>` / `<input>`; use `<el-button>` / `<el-input>`.
+  - Do not hard-code the brand blue; it is `--el-color-primary`.
+
+scope:
+  - ElButton
+  - ElInput
+  - ElForm
+  - ElFormItem
+  - ElCard
+  - ElCheckbox
+  - ElDivider
+  - ElIcon
+  - ElTag
+  - ElTable
+  - ElTableColumn
+  - Pagination
+
+components:
+  - label: Button
+    tagName: ElButton
+    category: Form
+    snippet: "<el-button type=\"primary\">登录</el-button>"
+  - label: Input
+    tagName: ElInput
+    category: Form
+    snippet: "<el-input placeholder=\"admin\" />"
+  - label: Card
+    tagName: ElCard
+    category: Layout
+    snippet: "<el-card>Body</el-card>"
+  - label: Checkbox
+    tagName: ElCheckbox
+    category: Form
+    snippet: "<el-checkbox>记住我</el-checkbox>"
+  - label: Tag
+    tagName: ElTag
+    category: Data
+    snippet: "<el-tag type=\"success\">Active</el-tag>"

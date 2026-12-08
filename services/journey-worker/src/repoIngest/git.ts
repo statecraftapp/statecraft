@@ -1,0 +1,449 @@
+// Shallow-clone a repo from any HTTPS git host into a temp directory the agent
+// loop can read. Was `github.ts` until issue #207.
+//
+// This module contains no GitHub logic. It takes a host, a path and a
+// credential, and clones. Which host that is, and how the credential was
+// obtained (a GitHub App installation token minted from a private key, a stored
+// GitLab OAuth token, a PAT for someone's self-hosted Gitea) is resolved
+// entirely in Convex (`convex/lib/gitCredential.ts`) and arrives here as an
+// opaque `{ scheme, token, username }`. The clone URL is built by the shared
+// `buildCloneUrl` rather than by string concatenation here, so the two sides
+// cannot disagree about userinfo format.
+//
+// Uses `git clone --depth 1 --filter=blob:none --no-tags`, then a best-effort
+// `git submodule update --init` per submodule (see `initSubmodules`), because a
+// shallow clone leaves them empty and some repos keep their whole layout /
+// styling surface in one. The token goes in the
+// URL credential slot; it never lands in the clone's `.git/config` because git
+// rewrites the URL to canonical form after fetch, and we overwrite
+// `origin.url` afterwards anyway.
+//
+// With no credential the clone runs anonymously, which is all a public repo
+// needs on any host. If an anonymous clone 404s the repo is most likely private,
+// and `classifyCloneError` says so in terms of whichever host it is.
+//
+// Per-run isolation: each clone gets its own tmp dir under
+// `/tmp/journey-cache/<runId>/`. Caller owns `cleanup()`. Clones are not shared
+// across runs, because they are infrequent and per-run isolation avoids
+// branch/ref races between concurrent runs on the same repo.
+
+import { promises as fs } from 'node:fs';
+import { lookup } from 'node:dns/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  buildCloneUrl,
+  canonicalCloneUrl,
+  hostOfRepoRef,
+  pathOfRepoRef,
+  type CredentialScheme,
+  type RepoCredential,
+  type RepoRef,
+} from '../../../../convex/lib/repoCredential.js';
+import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
+import { checkGitHostForSsrf, isPrivateHost } from '../../../../convex/lib/ssrfGuard.js';
+
+export interface ClonedRepo {
+  repoRoot: string;
+  /**
+   * What happened to the repo's git submodules. `null` when the repo has none;
+   * absent when no clone happened at all (a materialized folder). Callers
+   * surface `skipped` in their transcript, because a thin repo is otherwise
+   * indistinguishable from a repo that genuinely has no layout in it, and the
+   * agent will approximate one rather than say so.
+   */
+  submodules?: SubmoduleResult | null;
+  cleanup: () => Promise<void>;
+}
+
+export interface SubmoduleResult {
+  /** Repo-relative paths successfully checked out. */
+  initialized: string[];
+  /** Repo-relative paths deliberately or unavoidably left empty, with why. */
+  skipped: Array<{ path: string; reason: string }>;
+}
+
+export interface CloneCredential {
+  accessToken: string;
+  scheme: CredentialScheme;
+  username?: string;
+}
+
+export type CloneErrorKind =
+  | 'not_found'
+  | 'forbidden'
+  | 'auth_failed'
+  | 'ref_not_found'
+  | 'network'
+  | 'blocked_host'
+  | 'unknown';
+
+export class RepoCloneError extends Error {
+  constructor(
+    message: string,
+    public readonly kind: CloneErrorKind,
+    public readonly stderr?: string,
+  ) {
+    super(message);
+    this.name = 'RepoCloneError';
+  }
+}
+
+/**
+ * Resolve a host to every A/AAAA address and report whether any is private.
+ *
+ * This is the SSRF defense that matters for this module. The string check in
+ * `checkGitHostForSsrf` runs in Convex at save time and again at resolve time,
+ * but a hostname string says nothing about where it points: a host that was
+ * public when the credential was saved can be repointed at `169.254.169.254` or
+ * a `10.x` service afterwards, and we are about to hand it to a `git` subprocess
+ * on the Fly network. It fails closed, so a resolution error means do not
+ * clone.
+ *
+ * Follows `trace/capture.ts`, which does the same for the headless-browser path.
+ *
+ * Exported for `scripts/check-ssrf-dns.ts`. TEST_REGISTRY S1 is the one guard
+ * with no automated coverage, and a copy of these nine lines in a test would
+ * keep passing after this one broke.
+ */
+export async function hostResolvesPrivate(host: string): Promise<boolean> {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (isPrivateHost(h)) return true; // literal private IP / known-internal name
+  // A public literal IP needs no DNS lookup.
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) return false;
+  try {
+    const addrs = await lookup(h, { all: true });
+    return addrs.length === 0 || addrs.some((a) => isPrivateHost(a.address));
+  } catch {
+    return true; // can't resolve → refuse
+  }
+}
+
+export async function shallowCloneRepo(args: {
+  /** Canonical host, e.g. `github.com`, `gitlab.com`, `git.acme.com`. */
+  host: string;
+  /** Repo path. May contain slashes: a GitLab nested group is `a/b/c`. */
+  repoPath: string;
+  ref?: string;
+  /** Omit / null for an anonymous clone of a public repo. */
+  credential?: CloneCredential | null;
+  runId: string;
+}): Promise<ClonedRepo> {
+  const { host, repoPath, ref, credential, runId } = args;
+  const hadToken = !!credential?.accessToken;
+
+  // Shape checks first. Git would error opaquely otherwise, and a path that
+  // fails here could smuggle traversal or shell-hostile characters into the
+  // argv.
+  const guard = checkGitHostForSsrf(host);
+  if (!guard.ok) {
+    throw new RepoCloneError(guard.message ?? `Refusing to clone from ${host}.`, 'blocked_host');
+  }
+  if (!parseRepoPath(repoPath)) {
+    throw new RepoCloneError(
+      `Invalid repository path: ${repoPath}. Expected group/project (nested groups are fine).`,
+      'unknown',
+    );
+  }
+  // The DNS re-check, immediately before spawning git. Deliberately here rather
+  // than at the top of the caller, since the window that matters is between the
+  // check and the subprocess.
+  if (await hostResolvesPrivate(host)) {
+    throw new RepoCloneError(
+      `Refusing to clone from ${host} — it resolves to a private or internal address.`,
+      'blocked_host',
+    );
+  }
+
+  // Per-run dir. Using runId guarantees no collision with a concurrent run.
+  const dir = join(tmpdir(), 'journey-cache', runId);
+  await fs.rm(dir, { recursive: true, force: true });
+  await fs.mkdir(dir, { recursive: true });
+
+  const canonicalUrl = canonicalCloneUrl(host, repoPath);
+  const cloneUrl = buildCloneUrl({ host, repoPath, credential });
+
+  // `git clone --branch X` accepts only a branch or tag name, not a commit SHA.
+  // PR-review passes the PR's headSha here so the clone reflects what the PR
+  // will look like post-merge, and that is a hex SHA. Detect it and use
+  // `init + fetch <sha> + checkout` instead, which works for any commit the host
+  // will serve (it honours `uploadpack.allowReachableSHA1InWant`, on by default
+  // for github.com and gitlab.com alike).
+  const refIsSha = !!ref && /^[0-9a-f]{7,40}$/i.test(ref);
+
+  try {
+    if (refIsSha) {
+      await runGit(['init', '--quiet', dir], undefined);
+      await runGit(['-C', dir, 'remote', 'add', 'origin', cloneUrl], undefined);
+      await runGit(
+        ['-C', dir, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref!],
+        undefined,
+      );
+      await runGit(['-C', dir, 'checkout', '--quiet', 'FETCH_HEAD'], undefined);
+    } else {
+      const cloneArgs = [
+        'clone',
+        '--depth', '1',
+        '--filter=blob:none',
+        '--no-tags',
+        '--single-branch',
+      ];
+      if (ref) {
+        cloneArgs.push('--branch', ref);
+      }
+      cloneArgs.push(cloneUrl, dir);
+      await runGit(cloneArgs, undefined);
+    }
+  } catch (err) {
+    await fs.rm(dir, { recursive: true, force: true });
+    const e = err as { code?: number; stderr?: string };
+    const out = e.stderr ?? String(err);
+    throw classifyCloneError(out, { host, ref, hadToken });
+  }
+
+  // Rewrite the remote URL so the token doesn't end up in `.git/config`.
+  // (`git clone` historically did persist the URL with credentials inline;
+  // newer versions strip them, but explicit is safer.)
+  try {
+    await runGit(['-C', dir, 'remote', 'set-url', 'origin', canonicalUrl], undefined);
+  } catch {
+    // Non-fatal. Worst case the next operation against origin needs credentials
+    // we do not supply, which is fine, because we only read the local working
+    // tree.
+  }
+
+  // A shallow clone leaves submodules empty, and for some repos that is where
+  // the layout lives: `primefaces/sakai-vue` keeps its entire layout SCSS in
+  // one, so a plain clone hands the agent a repo with no chrome. The agent then
+  // approximates the layout from world knowledge, which is the failure the
+  // pre-read exists to stop.
+  //
+  // Deliberately after the origin rewrite, so a relative submodule URL resolves
+  // against the canonical URL and no credential lands in
+  // `.git/modules/*/config`. Best-effort: a submodule that cannot be fetched
+  // (private, ssh-only, dead URL) leaves the clone intact and the run
+  // continues.
+  const submodules = await initSubmodules(dir);
+
+  return {
+    repoRoot: dir,
+    submodules,
+    cleanup: async () => {
+      await fs.rm(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+// A repo with hundreds of submodules would spend the run's whole clock in git.
+// Twenty is well past what any app repo needs for its own chrome.
+const MAX_SUBMODULES = 20;
+
+/**
+ * Check out the repo's submodules, best-effort.
+ *
+ * Every submodule URL is a fresh outbound target chosen by untrusted repo
+ * content, so it goes through the same guard the superproject did before git
+ * ever sees it. A `.gitmodules` pointing at `169.254.169.254` or a `10.x`
+ * service would otherwise be an SSRF we hand-fed. Non-HTTPS URLs (ssh, git://,
+ * file://) are skipped rather than guarded: we hold no key material for them,
+ * so the fetch would fail anyway and the guard has nothing to check.
+ *
+ * Relative URLs (`../sibling.git`) are allowed unchecked, because git resolves
+ * them against `origin`, which is the canonical URL this module already vetted.
+ */
+async function initSubmodules(dir: string): Promise<SubmoduleResult | null> {
+  const out: SubmoduleResult = { initialized: [], skipped: [] };
+  try {
+    await fs.access(join(dir, '.gitmodules'));
+  } catch {
+    return null; // no submodules — say so distinctly from "all of them failed"
+  }
+
+  // Let git parse `.gitmodules` rather than hand-rolling INI: it applies the
+  // same escaping rules the rest of git will, so we cannot disagree with it
+  // about which path a name maps to.
+  let config: string;
+  try {
+    config = await runGit(
+      ['-C', dir, 'config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.(path|url)$'],
+      undefined,
+    );
+  } catch {
+    return out; // malformed .gitmodules — nothing to init, not a clone failure
+  }
+
+  const entries = new Map<string, { path?: string; url?: string }>();
+  for (const line of config.split('\n')) {
+    const m = /^submodule\.(.+)\.(path|url)\s+(.*)$/.exec(line.trim());
+    if (!m) continue;
+    const entry = entries.get(m[1]) ?? {};
+    entry[m[2] as 'path' | 'url'] = m[3].trim();
+    entries.set(m[1], entry);
+  }
+
+  const allowed: string[] = [];
+  for (const [name, entry] of entries) {
+    const rel = entry.path ?? name;
+    if (allowed.length >= MAX_SUBMODULES) {
+      out.skipped.push({ path: rel, reason: `more than ${MAX_SUBMODULES} submodules` });
+      continue;
+    }
+    const reason = await submoduleSkipReason(rel, entry.url ?? '');
+    if (reason) out.skipped.push({ path: rel, reason });
+    else allowed.push(rel);
+  }
+
+  // One `git submodule update` per path, so one unfetchable submodule does not
+  // take the others down with it.
+  for (const rel of allowed) {
+    try {
+      await runGit(['-C', dir, 'submodule', 'update', '--init', '--depth', '1', '--', rel], undefined);
+      out.initialized.push(rel);
+    } catch (err) {
+      const stderr = (err as { stderr?: string }).stderr ?? '';
+      out.skipped.push({
+        path: rel,
+        reason: /authentication|could not read|permission|denied|403|401/i.test(stderr)
+          ? 'needs credentials we do not hold'
+          : 'fetch failed',
+      });
+    }
+  }
+  return out;
+}
+
+/** Null ⇒ safe to init. A string ⇒ the reason it was left empty. */
+async function submoduleSkipReason(relPath: string, url: string): Promise<string | null> {
+  if (relPath.startsWith('/') || relPath.split('/').includes('..')) {
+    return 'submodule path escapes the repo';
+  }
+  if (!url) return 'no url in .gitmodules';
+  if (url.startsWith('./') || url.startsWith('../')) return null; // resolves against vetted origin
+
+  let host: string;
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return `${parsed.protocol.replace(':', '')} submodules are not supported`;
+    }
+    host = parsed.hostname;
+  } catch {
+    // `git@host:path` and other scp-style URLs land here. We hold no keys.
+    return 'non-HTTPS submodule url';
+  }
+
+  const guard = checkGitHostForSsrf(host);
+  if (!guard.ok) return `blocked host ${host}`;
+  if (await hostResolvesPrivate(host)) return `${host} resolves to a private address`;
+  return null;
+}
+
+/**
+ * The two adapters every call site needs, so none of them re-derives host or
+ * path by hand.
+ *
+ * `cloneTargetFor` turns a stored `repoSource` into `{ host, repoPath }`,
+ * returning null for the arms that are not cloned at all (folder / local, which
+ * come over the #223 relay). `credentialFrom` narrows what
+ * `getRepoCredentialForRun` returned down to what a clone needs, dropping a
+ * blocked credential to `null`. That is deliberate: a public repo then clones
+ * anonymously, and a private one fails with the classified message.
+ */
+export function cloneTargetFor(
+  source: RepoRef | null | undefined,
+): { host: string; repoPath: string } | null {
+  if (!source) return null;
+  const host = hostOfRepoRef(source);
+  const repoPath = pathOfRepoRef(source);
+  if (!host || !repoPath) return null;
+  return { host, repoPath };
+}
+
+export function credentialFrom(result: RepoCredential | null | undefined): CloneCredential | null {
+  if (!result || result.requiresReconnect || !result.accessToken) return null;
+  return {
+    accessToken: result.accessToken,
+    scheme: result.scheme,
+    username: result.username,
+  };
+}
+
+// Where a user goes to fix a credential problem, per host. Telling someone
+// cloning from their company GitLab to connect GitHub only misleads them. For
+// GitHub it names the page rather than the App, because a server with no App
+// configured offers only a personal access token there.
+function remedyFor(host: string): string {
+  return host === 'github.com'
+    ? 'connect GitHub under Account → Integrations → GitHub access'
+    : `check your ${host} credential under Account → Integrations`;
+}
+
+export function classifyCloneError(
+  stderr: string,
+  opts: { host: string; ref?: string; hadToken?: boolean },
+): RepoCloneError {
+  const { host, ref, hadToken = true } = opts;
+  const s = stderr.toLowerCase();
+  if (s.includes('repository not found') || s.includes('not found') || s.includes('404')) {
+    // An anonymous clone 404s for both nonexistent and private repos (hosts
+    // hide private repos from anonymous reads), so steer toward credentials
+    // rather than implying the name is wrong.
+    return new RepoCloneError(
+      hadToken
+        ? `Repository not found on ${host}. Check the path and that your credential has access to it.`
+        : `Couldn't clone this repository from ${host} anonymously. If it's private, ${remedyFor(host)}, then retry. If it's public, double-check the path.`,
+      'not_found',
+      stderr,
+    );
+  }
+  if (s.includes('authentication failed') || s.includes('401') || s.includes('bad credentials')) {
+    return new RepoCloneError(
+      `${host} rejected the credential. It may have been revoked or expired mid-clone — ${remedyFor(host)}, then retry.`,
+      'auth_failed',
+      stderr,
+    );
+  }
+  if (s.includes('403') || s.includes('forbidden')) {
+    return new RepoCloneError(
+      `${host} denied access to this repository. The connected account may lack permission.`,
+      'forbidden',
+      stderr,
+    );
+  }
+  if (ref && (s.includes('remote branch') || s.includes("couldn't find remote ref"))) {
+    return new RepoCloneError(`Branch or ref "${ref}" not found in the repository.`, 'ref_not_found', stderr);
+  }
+  if (s.includes('could not resolve host') || s.includes('network')) {
+    return new RepoCloneError(`Network error reaching ${host}.`, 'network', stderr);
+  }
+  return new RepoCloneError(`git clone failed: ${stderr.slice(0, 500)}`, 'unknown', stderr);
+}
+
+function runGit(args: string[], cwd: string | undefined): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, {
+      cwd,
+      // Do not leak the worker's outer env to git. Inherit only PATH, so it
+      // can find sub-tools.
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        // Disable any interactive credential prompts; if our embedded token
+        // does not work, fail fast with an error instead of hanging on a
+        // helper.
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (b) => { stdout += b.toString(); });
+    child.stderr.on('data', (b) => { stderr += b.toString(); });
+    child.on('error', (err) => reject(Object.assign(err, { stderr })));
+    child.on('close', (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(Object.assign(new Error(`git exited ${code}`), { code, stderr }));
+    });
+  });
+}

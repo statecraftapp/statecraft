@@ -1,0 +1,241 @@
+/* src/index.css — LEGACY class layer, shrinking.
+   Tokens, fonts and resets moved to src/ui/Root/global.css (loaded by <UiRoot>).
+   What remains are global classes still used by unmigrated call sites; each is
+   deleted when its last consumer moves onto a src/ui component. Do not add to it. */
+
+.checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border: var(--bw) solid var(--line);
+  border-radius: var(--r-chip);
+  background: var(--ink-0);
+  cursor: pointer;
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.checkbox:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.checkbox:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.checkbox:checked::after {
+  content: '';
+  width: 8px;
+  height: 4px;
+  border-left: 1.5px solid var(--accent-on);
+  border-bottom: 1.5px solid var(--accent-on);
+  transform: translateY(-1px) rotate(-45deg);
+}
+.checkbox:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/* Utilities */
+.flex { display: flex; }
+.flex-col { flex-direction: column; }
+.items-center { align-items: center; }
+.justify-center { justify-content: center; }
+.justify-between { justify-content: space-between; }
+.gap-2 { gap: 0.5rem; }
+.gap-4 { gap: 1rem; }
+.w-full { width: 100%; }
+.h-full { height: 100%; }
+.h-screen { height: 100vh; }
+.p-4 { padding: 1rem; }
+.p-6 { padding: 1.5rem; }
+.text-sm { font-size: 0.875rem; }
+.text-lg { font-size: 1.125rem; }
+.text-xl { font-size: 1.25rem; }
+.font-medium { font-weight: 500; }
+.text-secondary { color: var(--text-2); }
+
+/* Small uppercase section label ("eyebrow"). Used by the admin screens + the
+   run/import views, which previously carried this look via repeated inline
+   styles. Defining the class once lets that markup drop the inline styling. */
+.eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+/* Responsive admin-area layout. "Narrow" = max-width 768px (phones / small
+   tablets); admin pages collapse to a single column and tighten padding. These
+   classes replace the inline layout props they shadow — inline styles win over
+   classes, so the conflicting inline props must be removed where applied. */
+.admin-page {
+  padding: 3rem;
+  max-width: 1200px;
+  margin: 0 auto;
+  width: 100%;
+}
+@media (max-width: 768px) {
+  .admin-page { padding: 1.25rem; }
+}
+@media (max-width: 480px) {
+  .admin-page { padding: 1rem; }
+}
+
+.admin-page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 1rem;
+}
+@media (max-width: 768px) {
+  .admin-page-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 1rem;
+  }
+}
+
+.responsive-row {
+  display: flex;
+  gap: 1rem;
+}
+@media (max-width: 768px) {
+  .responsive-row {
+    flex-direction: column;
+    gap: 1rem;
+  }
+}
+
+.card-grid {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
+}
+
+.import-detail-grid {
+  display: grid;
+  gap: 2rem;
+  grid-template-columns: minmax(0, 1fr) 360px;
+}
+@media (max-width: 768px) {
+  .import-detail-grid { grid-template-columns: 1fr; }
+}
+
+.modal-card {
+  width: min(560px, calc(100vw - 2rem));
+  max-height: calc(100vh - 2rem);
+  overflow: auto;
+}
+
+/* Flash highlight for selected element in code view */
+@keyframes codeFlash {
+  0%   { opacity: 0.3; }
+  60%  { opacity: 0.22; }
+  100% { opacity: 0; }
+}
+.code-flash {
+  position: absolute;
+  left: 0;
+  right: 0;
+  background-color: var(--accent);
+  pointer-events: none;
+  z-index: 2;
+  animation: codeFlash 600ms ease-out forwards;
+  border-radius: 2px;
+}
+
+@keyframes spin {
+  from { transform: rotate(0deg); }
+  to   { transform: rotate(360deg); }
+}
+.spin {
+  animation: spin 0.9s linear infinite;
+  transform-origin: center;
+}
+
+/* Subtle "agent is working" blob — pulses opacity + scale. Paired with a muted
+   "Working" label in the editor chat (ChatPanel) while a run is in flight. */
+@keyframes chatWorkingPulse {
+  0%, 100% { opacity: 0.25; transform: scale(0.8); }
+  50%      { opacity: 1;    transform: scale(1.15); }
+}
+.chat-working-blob {
+  animation: chatWorkingPulse 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-working-blob { animation: none; opacity: 0.7; }
+}
+
+/* Prism JSX syntax palette — mapped onto app tokens so the editor reads as
+   the same surface as the rest of the chrome in both Chalk and Iron themes.
+   Strategy: JSX content (text children, identifiers) stays in the brightest
+   ink so it carries the eye; structural syntax (tags, attrs, strings, nums)
+   picks up the brand accent colors; brackets/punctuation recede to --text-3. */
+.code-editor-pre,
+.code-editor-textarea {
+  color: var(--text-0);
+  /* Do NOT wrap long lines. The selection "flash" overlay is positioned by
+     logical line count (newlines × line-height); wrapping would push the real
+     line lower than its logical position, landing the flash too high. No-wrap
+     + horizontal scroll keeps visual lines == logical lines. `!important`
+     beats react-simple-code-editor's inline `white-space: pre-wrap`. Both the
+     interaction <textarea> and the VISIBLE highlighted <pre> must carry this so
+     they stay aligned — the library renders the <pre> *before* the textarea, so
+     target them by explicit class (preClassName/textareaClassName), NOT an
+     adjacent-sibling selector (which silently missed the <pre>). */
+  white-space: pre !important;
+  overflow-wrap: normal !important;
+  word-break: normal !important;
+  /* Pin line metrics so the flash math (a constant 1.5×14px) matches the
+     rendered text exactly across browsers, instead of guessing via
+     getComputedStyle (which returns "normal" in some engines). */
+  line-height: 1.5 !important;
+  font-size: 14px;
+}
+.token.plain-text {
+  color: var(--text-0);
+}
+.token.tag .token.tag,
+.token.class-name {
+  color: var(--syn-tag);
+}
+.token.keyword,
+.token.operator {
+  color: var(--syn-tag);
+}
+.token.attr-name {
+  color: var(--syn-attr);
+}
+.token.string,
+.token.attr-value,
+.token.attr-value .token.punctuation {
+  color: var(--syn-str);
+}
+.token.attr-value .token.attr-equals,
+.token.attr-value .token.punctuation.attr-equals {
+  color: var(--text-3);
+}
+.token.number,
+.token.boolean {
+  color: var(--syn-attr);
+}
+.token.punctuation,
+.token.script-punctuation {
+  color: var(--text-3);
+}
+.token.comment {
+  color: var(--text-3);
+  font-style: italic;
+}
+.token.function {
+  color: var(--text-0);
+}

@@ -1,0 +1,37 @@
+{
+  "manifest_version": 3,
+  "name": "Statecraft Trace",
+  "version": "0.1.0",
+  "description": "Capture any web page and rebuild it as a frame in your Statecraft design system — your components and tokens, not a clone.",
+  "permissions": ["activeTab", "scripting", "storage", "identity"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Statecraft Trace"
+  },
+  "web_accessible_resources": [
+    {
+      "resources": ["fonts/*.woff2"],
+      "matches": ["<all_urls>"]
+    }
+  ],
+  "author": "Statecraft",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "trace@statecraftapp.com",
+      "strict_min_version": "121.0",
+      "data_collection_permissions": {
+        "required": ["websiteContent"]
+      }
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

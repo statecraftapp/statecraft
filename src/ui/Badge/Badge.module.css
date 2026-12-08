@@ -1,0 +1,58 @@
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--r-chip);
+  font-family: var(--font-mono);
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-medium);
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  background-color: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--line-soft);
+}
+.active {
+  background-color: var(--accent);
+  color: var(--accent-on);
+  border-color: var(--accent);
+}
+.success,
+.warning,
+.error,
+.accent {
+  border-color: color-mix(in srgb, currentColor 35%, transparent);
+  background-color: color-mix(in srgb, currentColor 8%, transparent);
+}
+.success { color: var(--success); }
+.warning { color: var(--warning); }
+.error { color: var(--error); }
+.accent { color: var(--accent); }
+
+/* A count chip — tabular figures, not uppercase. */
+.count {
+  font-family: var(--font-sans);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0;
+  text-transform: none;
+  padding: 0.0625rem var(--space-1-5);
+  background: var(--ink-2);
+  border-color: var(--border-muted);
+}
+.count.active {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.link {
+  text-decoration: none;
+  cursor: pointer;
+}
+.link:hover {
+  border-color: var(--text-2);
+  color: var(--text-0);
+}

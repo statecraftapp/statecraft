@@ -1,0 +1,57 @@
+name: Ant Design Vue
+slug: ant-design-vue
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@antdv/"
+    path: components/
+
+# `components/version/index.ts` imports `./version`, a file the repo's own
+# `npm run version` writes. A fresh clone has never run it: install scripts are
+# skipped by default, and this one is a `predev`/`precompile` step rather than a
+# `postinstall`, so even running them would not have produced it.
+install:
+  # The repo's own lockfile does not resolve without it: `@vue/eslint-config-prettier@8`
+  # wants prettier 3 and the tree pins 2.8.8. `installCommand` is verbatim by
+  # contract, so it opts out of the `--ignore-scripts` the default path passes —
+  # which is what makes the `version` step below reachable at all.
+  installCommand: npm install --legacy-peer-deps --ignore-scripts
+  workspaceBuildCommand: npm run version
+
+build:
+  framework: vue
+  # The CSS-in-JS axis, and the reason this repo is in the batch. Ant Design Vue 4
+  # renders its styles at runtime through `@ant-design/cssinjs` against a design-token
+  # object — there is no stylesheet to import and `--emit-css` is expected to be near
+  # empty. A bundle with 0 bytes of CSS is the correct outcome here, which is exactly
+  # why `css_empty` has to be read against what the library is, not fired on sight.
+  entrySource: |
+    export { default as AButton } from '@antdv/button';
+    export { default as ACard } from '@antdv/card';
+    export { default as AInput } from '@antdv/input';
+    export { default as ATag } from '@antdv/tag';
+    export { default as AAlert } from '@antdv/alert';
+    export { default as AAvatar } from '@antdv/avatar';
+    export { default as ASwitch } from '@antdv/switch';
+    export { default as AProgress } from '@antdv/progress';
+    export { default as ADivider } from '@antdv/divider';
+    export { default as ATable } from '@antdv/table';
+    export { default as ATabs } from '@antdv/tabs';
+    export { default as ASteps } from '@antdv/steps';
+
+scope: [AButton, ACard, AInput, ATag, AAlert, AAvatar, ASwitch, AProgress, ADivider, ATable, ATabs, ASteps]
+
+components:
+  - {label: Button, tagName: AButton, category: Form, snippet: "<div><a-button type=\"primary\">Continue</a-button> <a-button>Cancel</a-button> <a-button danger>Delete</a-button></div>"}
+  - {label: Card, tagName: ACard, category: Layout, snippet: "<a-card title=\"Monthly revenue\" style=\"width:360px\">£42,180</a-card>"}
+  - {label: Input, tagName: AInput, category: Form, snippet: "<a-input placeholder=\"name@example.com\" style=\"width:320px\" />"}
+  - {label: Tag, tagName: ATag, category: Data, snippet: "<div><a-tag color=\"green\">Paid</a-tag> <a-tag color=\"orange\">Due</a-tag> <a-tag color=\"red\">Overdue</a-tag></div>"}
+  - {label: Alert, tagName: AAlert, category: Feedback, snippet: "<a-alert type=\"warning\" message=\"Payment overdue\" description=\"Settle by 31 January 2027.\" />"}
+  - {label: Avatar, tagName: AAvatar, category: Data, snippet: "<div><a-avatar>DW</a-avatar> <a-avatar>PS</a-avatar></div>"}
+  - {label: Switch, tagName: ASwitch, category: Form, snippet: "<a-switch :checked=\"true\" />"}
+  - {label: Progress, tagName: AProgress, category: Feedback, snippet: "<a-progress :percent=\"64\" style=\"width:320px\" />"}
+  - {label: Divider, tagName: ADivider, category: Layout, snippet: "<a-divider>Section</a-divider>"}
+  - {label: Tabs, tagName: ATabs, category: Navigation, snippet: "<a-tabs><a-tab-pane key=\"1\" tab=\"Overview\">Overview</a-tab-pane></a-tabs>"}
+  - {label: Steps, tagName: ASteps, category: Navigation, snippet: "<a-steps :current=\"1\" :items=\"[{title:'Details'},{title:'Income'},{title:'Check answers'}]\" />"}

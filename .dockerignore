@@ -1,0 +1,17 @@
+.git
+**/node_modules
+**/target
+dist
+dist-canvas
+dist-local
+daemon/tray/node-runtime
+daemon/tray/dist
+.env
+.env.*
+!.env.example
+.owlowl
+docs/import-redesign
+screenshots
+videos
+status
+*.mp4

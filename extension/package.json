@@ -1,0 +1,19 @@
+{
+  "name": "statecraft-trace-extension",
+  "version": "0.2.0",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "description": "Statecraft Trace — capture any web page and rebuild it as a frame in your design system (Chrome/Firefox MV3).",
+  "scripts": {
+    "build": "node build.mjs",
+    "build:chrome": "node build.mjs --target=chrome",
+    "build:firefox": "node build.mjs --target=firefox",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.287",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.6.3"
+  }
+}

@@ -1,0 +1,716 @@
+//! Writing an agent's verified changes into the user's real working tree
+//! (issue #244 — the local handoff).
+//!
+//! This is the first time anything Statecraft's agents produce reaches a user's
+//! own machine. Everything else the daemon does over the #223 relay is
+//! read-only, so this module carries the new trust surface. It is kept
+//! separate from [`crate::folder_serve`] so it can be read end to end without
+//! reading the serve loop.
+//!
+//! # The threat model
+//!
+//! The worker runs a prompt-injectable LLM (see `.claude/docs/agent-security.md`).
+//! Its requests are untrusted. On the read path a bad request leaks a file. On
+//! the write path a bad request executes code on the engineer's laptop:
+//! `.git/hooks/post-commit` at their next commit, `vite.config.ts` at their
+//! next dev server, `.husky/pre-commit` at their next commit. That is a
+//! different consequence class, so [`is_execution_capable_rel`] is its own
+//! named, separately-tested function rather than another arm of the secret
+//! deny-list.
+//!
+//! # Enforcement, in order
+//!
+//! 1. The socket must be in [`ServeMode::Apply`], a Rust enum the import path
+//!    cannot construct. It is not a flag and not a string from the server.
+//! 2. The path must already be in the serve allow-set. That gives
+//!    "no file creation" for free: the agent may only overwrite files the
+//!    daemon already agreed to expose.
+//! 3. No deletes, ever.
+//! 4. Not execution-capable (`.git/**`, `.github/**`, `*.config.ts`, …).
+//! 5. Extension on the writable allow-list.
+//! 6. Not a symlink, and its realpath parent stays inside the root.
+//! 7. Inside the design system's own source tree, derived from the local
+//!    manifest and never from a prefix the worker sends.
+//! 8. Size and count caps.
+//!
+//! # What is deliberately not guaranteed
+//!
+//! Whole-plan atomicity. Files are staged outside the repo and renamed one at a
+//! time, so each file is atomic and a crash leaves a bounded, journaled,
+//! reversible partial state, visible immediately in `git diff`. The target is
+//! an uncommitted working tree the engineer is about to review anyway.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::auth::state_dir;
+
+/// Per-file ceiling. Matches the read path; a source file bigger than this is
+/// not something this feature handles well.
+pub const MAX_APPLY_FILE_BYTES: usize = 2_000_000;
+/// Files per plan. A component edit touches a handful; anything near this is a
+/// sign something has gone wrong upstream.
+pub const MAX_APPLY_FILES: usize = 64;
+/// Total bytes per plan.
+pub const MAX_APPLY_TOTAL_BYTES: usize = 8_000_000;
+
+/// Extensions we will write. Port of `writeGuard.ts:WRITABLE_EXTENSIONS`.
+/// Deliberately excludes `.sh`, binaries, and extensionless files.
+const WRITABLE_EXTENSIONS: &[&str] = &[
+    "tsx", "ts", "jsx", "js", "mjs", "cjs", "vue", "svelte", "css", "scss", "sass", "less",
+    "json", "html", "md", "mdx", "svg", "txt", "yml", "yaml", "graphql", "gql",
+];
+
+/// Asks the user to approve a set of file writes, showing them the list.
+///
+/// Injected rather than called directly so `core` stays free of Tauri: the tray
+/// supplies a native dialog, and tests supply a closure. It returns `false` for
+/// "no", and a confirm that cannot be shown must also return `false` rather
+/// than defaulting to yes.
+pub type ConfirmApply = std::sync::Arc<
+    dyn Fn(Vec<PlannedFile>) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a serve socket is permitted to do. The import commands construct
+/// `ReadOnly` as a literal; only the tray's apply command, which shows a
+/// native confirmation first, can construct `Apply`. A `write` frame arriving
+/// on an import socket is not rejected by a check; it reaches no code at
+/// all.
+pub enum ServeMode {
+    ReadOnly,
+    Apply(ApplySession),
+}
+
+/// State for one apply: what was proposed, and what has been staged so far.
+pub struct ApplySession {
+    /// Repo-relative prefixes writes are confined to (the design system's own
+    /// source tree). `None` means unresolved, which denies everything here.
+    /// The read path is more permissive, but an unscoped write is not a safe
+    /// default.
+    pub allowed_prefixes: Option<Vec<String>>,
+    /// Where staged bodies land, outside the repo being modified.
+    pub staging_dir: PathBuf,
+    /// The accepted plan, keyed by relative path.
+    pub plan: Vec<PlannedFile>,
+    /// Whether the user has confirmed this plan.
+    pub confirmed: bool,
+    /// The native confirmation. Non-suppressible: there is no "don't ask
+    /// again", because each apply is a separate decision about the user's own
+    /// working tree.
+    pub confirm: ConfirmApply,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlannedFile {
+    pub rel: String,
+    /// sha256 of the file as the worker materialized it. A staleness interlock
+    /// rather than a security control; see [`check_preconditions`].
+    #[serde(rename = "sha256Before")]
+    pub sha256_before: String,
+    #[serde(rename = "sha256After")]
+    pub sha256_after: String,
+    pub bytes: usize,
+}
+
+/// Why a planned file was refused. Returned per-path so the UI can say which
+/// file and why, rather than "the apply failed".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RejectedPath {
+    pub rel: String,
+    pub reason: String,
+}
+
+/// A path's stem + extension, lowercased, forward-slashed.
+fn normalized(rel: &str) -> String {
+    rel.replace('\\', "/").to_lowercase()
+}
+
+/// True if writing this path could cause code to run on the user's machine.
+///
+/// Port of `writeGuard.ts:EXECUTABLE_CONFIG_PATTERNS`, plus `.git/**` and
+/// `.github/**` which are unconditional here.
+///
+/// Kept separate from the secret deny-list on purpose. On the read path a
+/// leaked `.git/config` is a confidentiality problem; on the write path a
+/// written `.git/hooks/post-commit` is arbitrary code execution at the
+/// engineer's next commit. The list is the same but the blast radius is not,
+/// and a future edit to the deny-list must not be able to silently weaken
+/// this.
+pub fn is_execution_capable_rel(rel: &str) -> bool {
+    let lower = normalized(rel);
+    let segments: Vec<&str> = lower.split('/').collect();
+
+    // Directories whose contents are executed by some toolchain.
+    for seg in &segments {
+        if matches!(*seg, ".git" | ".github" | ".husky" | ".circleci" | ".vscode") {
+            return true;
+        }
+    }
+
+    let base = segments.last().copied().unwrap_or("");
+
+    // `*.config.{js,cjs,mjs,ts,mts,cts}` — vite/webpack/rollup/babel/jest/…
+    if let Some(stem) = base.strip_suffix(".js")
+        .or_else(|| base.strip_suffix(".cjs"))
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".ts"))
+        .or_else(|| base.strip_suffix(".mts"))
+        .or_else(|| base.strip_suffix(".cts"))
+    {
+        if stem.ends_with(".config") {
+            return true;
+        }
+    }
+
+    if base == ".eslintrc" || base.starts_with(".eslintrc.") {
+        return true;
+    }
+    if base == ".gitlab-ci.yml" || base == ".gitlab-ci.yaml" {
+        return true;
+    }
+    if base == "jenkinsfile" || base.starts_with("jenkinsfile.") {
+        return true;
+    }
+    if base == "azure-pipelines.yml" || base == "azure-pipelines.yaml" {
+        return true;
+    }
+    if base == "bitbucket-pipelines.yml" || base == "bitbucket-pipelines.yaml" {
+        return true;
+    }
+    false
+}
+
+/// True if the extension is on the writable allow-list.
+pub fn has_writable_extension(rel: &str) -> bool {
+    let lower = normalized(rel);
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => WRITABLE_EXTENSIONS.contains(&ext),
+        // No extension, or a dotfile with no further extension (".env"):
+        // refuse. An extensionless file is as likely to be a script as source.
+        _ => false,
+    }
+}
+
+/// True if `rel` sits under one of `prefixes` on a segment boundary, so
+/// `src/components-legacy/x` never matches the prefix `src/components`.
+pub fn within_prefixes(rel: &str, prefixes: &[String]) -> bool {
+    let lower = normalized(rel);
+    prefixes.iter().any(|p| {
+        let p = normalized(p);
+        let p = p.trim_end_matches('/');
+        p.is_empty() || lower == p || lower.starts_with(&format!("{p}/"))
+    })
+}
+
+/// Vet one proposed path against every rule that doesn't need disk access.
+/// Returns `None` when the path is acceptable.
+pub fn reject_reason(
+    rel: &str,
+    allowed_serve_set: &HashSet<String>,
+    allowed_prefixes: Option<&[String]>,
+    bytes: usize,
+) -> Option<String> {
+    let norm = match crate::folder_serve::normalize_rel_pub(rel) {
+        Some(n) => n,
+        None => return Some("path is absolute or escapes the folder".to_string()),
+    };
+    // Creation is disabled in v1: the path must be one the daemon already
+    // agreed to serve. That rule also means the agent can never invent a path
+    // we have never vetted.
+    if !allowed_serve_set.contains(&norm) {
+        return Some("not an existing file this run was allowed to read".to_string());
+    }
+    if is_execution_capable_rel(&norm) {
+        return Some("runs as code on your machine (git hooks, CI, build config)".to_string());
+    }
+    if !has_writable_extension(&norm) {
+        return Some("file type is not writable".to_string());
+    }
+    match allowed_prefixes {
+        // An unresolved scope denies on the write path. The read path treats
+        // an unresolvable manifest as "unscoped, with a warning" because a
+        // wrong read is recoverable, and a wrong write is not.
+        None => return Some("the design system's source tree could not be determined".to_string()),
+        Some(prefixes) if !within_prefixes(&norm, prefixes) => {
+            return Some("outside the design system's source tree".to_string());
+        }
+        _ => {}
+    }
+    if bytes > MAX_APPLY_FILE_BYTES {
+        return Some("file is too large to write".to_string());
+    }
+    None
+}
+
+/// Vet a whole plan. Returns the rejections; an empty vec means every path
+/// passed the static rules.
+/// Derive the design system's source tree from the manifest in `root`, the
+/// only authority for what a component apply may write.
+///
+/// This is the re-derivation both sides' comments promised and neither did. The
+/// tray command took an `allowed_prefixes` argument documented as "advisory,
+/// the daemon re-derives it" and passed it straight through, while the editor
+/// documented the mirror image and passed nothing. The scope was therefore
+/// always `None`, and `reject_reason` denies every path on an unresolved scope,
+/// so a folder apply could never write anything. It failed closed, but the
+/// guarantee was unimplemented.
+///
+/// Derived on the user's machine, from repo content, because a scope handed in
+/// by the agent's side would be self-authorising.
+///
+/// Mirrors `dsSourceTreeFromEntry` in the worker's `writeGuard.ts`: take the
+/// manifest's build entry, drop the filename, and keep its directory as the one
+/// allowed prefix. Returns `None` when the manifest is missing or unparseable,
+/// which denies the apply rather than widening it.
+pub fn derive_ds_source_tree(root: &Path) -> Option<Vec<String>> {
+    for candidate in ["statecraft.yaml", "statecraft.yml"] {
+        let manifest_path = root.join(candidate);
+        if !manifest_path.is_file() {
+            continue;
+        }
+        let manifest = match crate::live_source::manifest::load_manifest(&manifest_path) {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    "folder-apply: manifest at {} did not parse, so the write scope is unresolved: {err}",
+                    manifest_path.display()
+                );
+                return None;
+            }
+        };
+        // `entry_abs` is absolute; the guard compares repo-relative paths.
+        let rel = manifest.build.entry_abs.strip_prefix(root).ok()?;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        let segments: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+        // Drop the filename; an entry that is a bare directory keeps every
+        // segment. Same rule as the worker, so the two can't disagree about
+        // what "the design system's source tree" means.
+        let dir: Vec<&str> = if segments[segments.len() - 1].contains('.') {
+            segments[..segments.len() - 1].to_vec()
+        } else {
+            segments
+        };
+        if dir.is_empty() {
+            return None;
+        }
+        return Some(vec![dir.join("/")]);
+    }
+    tracing::warn!(
+        "folder-apply: no statecraft.yaml at {} — the write scope is unresolved",
+        root.display()
+    );
+    None
+}
+
+pub fn vet_plan(
+    plan: &[PlannedFile],
+    allowed_serve_set: &HashSet<String>,
+    allowed_prefixes: Option<&[String]>,
+) -> Vec<RejectedPath> {
+    let mut out = Vec::new();
+    if plan.len() > MAX_APPLY_FILES {
+        out.push(RejectedPath {
+            rel: String::new(),
+            reason: format!("too many files in one apply ({} > {MAX_APPLY_FILES})", plan.len()),
+        });
+        return out;
+    }
+    let total: usize = plan.iter().map(|f| f.bytes).sum();
+    if total > MAX_APPLY_TOTAL_BYTES {
+        out.push(RejectedPath {
+            rel: String::new(),
+            reason: "the change is too large to apply".to_string(),
+        });
+        return out;
+    }
+    for f in plan {
+        if let Some(reason) =
+            reject_reason(&f.rel, allowed_serve_set, allowed_prefixes, f.bytes)
+        {
+            out.push(RejectedPath { rel: f.rel.clone(), reason });
+        }
+    }
+    out
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    format!("{:x}", h.finalize())
+}
+
+/// Confirm every target still matches what the worker read.
+///
+/// Returns the paths that have drifted. The caller rejects the whole plan on
+/// any drift, so a change is never half-applied against a file someone edited
+/// underneath us.
+///
+/// This is a staleness interlock rather than a security control, and it does
+/// not need to be trusted: a lying worker can only make us overwrite a file we
+/// were already about to overwrite, one that passed every rule in
+/// [`reject_reason`]. It exists to stop a stale preview clobbering newer work.
+pub fn check_preconditions(root: &Path, plan: &[PlannedFile]) -> Result<Vec<String>> {
+    let mut drifted = Vec::new();
+    for f in plan {
+        let abs = root.join(&f.rel);
+        let current = match fs::read(&abs) {
+            Ok(b) => b,
+            // Gone since we read it, which counts as drift too.
+            Err(_) => {
+                drifted.push(f.rel.clone());
+                continue;
+            }
+        };
+        if sha256_hex(&current) != f.sha256_before {
+            drifted.push(f.rel.clone());
+        }
+    }
+    Ok(drifted)
+}
+
+/// Resolve a target for writing, refusing symlinks and anything whose real
+/// parent escapes the root.
+///
+/// We never write through a link: a benign-looking `src/components/Button.tsx`
+/// could be a symlink to `~/.zshrc`, and following it would place agent output
+/// outside everything above.
+pub fn resolve_write_target(root: &Path, rel: &str) -> Result<PathBuf> {
+    // Canonicalize the root here rather than trusting the caller to have done
+    // it. `serve_folder_run` does, but this is a security primitive and must
+    // hold in isolation. On macOS the difference is not hypothetical:
+    // `/var/...` is a symlink to `/private/var/...`, so comparing a realpath'd
+    // parent against a non-realpath'd root rejects every legitimate write.
+    let root = fs::canonicalize(root)
+        .with_context(|| format!("resolving root {}", root.display()))?;
+    let root = root.as_path();
+    let candidate = root.join(rel);
+    let meta = fs::symlink_metadata(&candidate)
+        .with_context(|| format!("stat {}", candidate.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(anyhow!("{rel} is a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(anyhow!("{rel} is not a regular file"));
+    }
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| anyhow!("{rel} has no parent"))?;
+    let real_parent = fs::canonicalize(parent)
+        .with_context(|| format!("resolving {}", parent.display()))?;
+    if real_parent != root && !real_parent.starts_with(root) {
+        return Err(anyhow!("{rel} resolves outside the folder"));
+    }
+    Ok(candidate)
+}
+
+/// One entry in the on-disk journal, so a crash mid-apply is diagnosable and
+/// reversible rather than mysterious.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub rel: String,
+    #[serde(rename = "backupPath")]
+    pub backup_path: PathBuf,
+    pub applied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyJournal {
+    #[serde(rename = "runId")]
+    pub run_id: String,
+    pub root: PathBuf,
+    #[serde(rename = "startedAt")]
+    pub started_at: i64,
+    pub entries: Vec<JournalEntry>,
+}
+
+pub fn apply_state_dir(sub: &str, run_id: &str) -> Result<PathBuf> {
+    Ok(state_dir()?.join(sub).join(run_id))
+}
+
+pub fn journal_path(run_id: &str) -> Result<PathBuf> {
+    Ok(state_dir()?.join("apply-journal").join(format!("{run_id}.json")))
+}
+
+/// Copy each target aside, then rename the staged body over it.
+///
+/// Per-file atomicity via rename. Whole-plan atomicity is not provided; see
+/// the module header. Returns the paths actually written, in order, so the
+/// caller can report "14 of 17" instead of implying all-or-nothing.
+pub fn commit_staged(
+    root: &Path,
+    run_id: &str,
+    plan: &[PlannedFile],
+    staging: &Path,
+    now_ms: i64,
+) -> Result<(Vec<String>, PathBuf)> {
+    let backup_root = apply_state_dir("apply-backups", run_id)?;
+    fs::create_dir_all(&backup_root).ok();
+
+    let mut journal = ApplyJournal {
+        run_id: run_id.to_string(),
+        root: root.to_path_buf(),
+        started_at: now_ms,
+        entries: Vec::new(),
+    };
+    for f in plan {
+        journal.entries.push(JournalEntry {
+            rel: f.rel.clone(),
+            backup_path: backup_root.join(&f.rel),
+            applied: false,
+        });
+    }
+    let jpath = journal_path(run_id)?;
+    if let Some(d) = jpath.parent() {
+        fs::create_dir_all(d).ok();
+    }
+    // Write the journal before touching anything, so even a crash on the first
+    // rename leaves a record of what was about to happen.
+    fs::write(&jpath, serde_json::to_string_pretty(&journal)?)
+        .with_context(|| format!("writing journal {}", jpath.display()))?;
+
+    let mut written = Vec::new();
+    for (i, f) in plan.iter().enumerate() {
+        let target = resolve_write_target(root, &f.rel)?;
+        let staged = staging.join(&f.rel);
+        if !staged.is_file() {
+            return Err(anyhow!("staged body missing for {}", f.rel));
+        }
+        let backup = backup_root.join(&f.rel);
+        if let Some(d) = backup.parent() {
+            fs::create_dir_all(d).ok();
+        }
+        fs::copy(&target, &backup)
+            .with_context(|| format!("backing up {}", f.rel))?;
+
+        // Rename is atomic within a filesystem. Staging lives in the state dir,
+        // which may be a different volume from the repo, so fall back to a
+        // temp file written next to the target and renamed from there.
+        if fs::rename(&staged, &target).is_err() {
+            let tmp = target.with_extension(format!(
+                "{}.statecraft-tmp",
+                target.extension().and_then(|e| e.to_str()).unwrap_or("")
+            ));
+            fs::copy(&staged, &tmp).with_context(|| format!("staging {} beside target", f.rel))?;
+            fs::rename(&tmp, &target).with_context(|| format!("applying {}", f.rel))?;
+        }
+
+        journal.entries[i].applied = true;
+        let _ = fs::write(&jpath, serde_json::to_string_pretty(&journal)?);
+        written.push(f.rel.clone());
+    }
+    Ok((written, jpath))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set(paths: &[&str]) -> HashSet<String> {
+        paths.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn execution_capable_paths_are_refused() {
+        for p in [
+            ".git/hooks/post-commit",
+            ".git/config",
+            ".github/workflows/ci.yml",
+            ".husky/pre-commit",
+            ".circleci/config.yml",
+            ".vscode/settings.json",
+            "vite.config.ts",
+            "packages/ui/vite.config.js",
+            "tailwind.config.cjs",
+            "vitest.config.mts",
+            ".eslintrc",
+            ".eslintrc.json",
+            ".gitlab-ci.yml",
+            "Jenkinsfile",
+            "azure-pipelines.yml",
+            "bitbucket-pipelines.yaml",
+        ] {
+            assert!(is_execution_capable_rel(p), "expected execution-capable: {p}");
+        }
+    }
+
+    #[test]
+    fn ordinary_source_is_not_execution_capable() {
+        for p in [
+            "src/components/Button.tsx",
+            "src/components/config.ts",     // not `*.config.ts`
+            "src/config/theme.ts",          // a directory named config is fine
+            "src/components/Button.css",
+            "docs/configuration.md",
+        ] {
+            assert!(!is_execution_capable_rel(p), "expected ordinary: {p}");
+        }
+    }
+
+    #[test]
+    fn extension_allow_list() {
+        for p in ["a/b.tsx", "a/b.css", "a/b.json", "a/b.md", "a/b.yaml"] {
+            assert!(has_writable_extension(p), "expected writable: {p}");
+        }
+        for p in ["a/b.sh", "a/b.bin", "a/Makefile", "a/b", "a/.env", "a/b.exe"] {
+            assert!(!has_writable_extension(p), "expected refused: {p}");
+        }
+    }
+
+    #[test]
+    fn prefix_confinement_respects_segment_boundaries() {
+        let prefixes = vec!["src/components".to_string()];
+        assert!(within_prefixes("src/components/Button.tsx", &prefixes));
+        assert!(within_prefixes("src/components/internal/Spinner.tsx", &prefixes));
+        assert!(!within_prefixes("src/components-legacy/x.tsx", &prefixes));
+        assert!(!within_prefixes("src/App.tsx", &prefixes));
+    }
+
+    #[test]
+    fn creation_is_refused_because_the_path_was_never_served() {
+        let allowed = set(&["src/components/Button.tsx"]);
+        let prefixes = vec!["src/components".to_string()];
+        assert_eq!(
+            reject_reason("src/components/Button.tsx", &allowed, Some(&prefixes), 10),
+            None
+        );
+        // A brand-new file inside the scope is still refused: creation is
+        // disabled in v1 and falls out of the serve allow-set rule.
+        assert!(
+            reject_reason("src/components/New.tsx", &allowed, Some(&prefixes), 10).is_some()
+        );
+    }
+
+    #[test]
+    fn unresolved_scope_denies_everything() {
+        let allowed = set(&["src/components/Button.tsx"]);
+        assert!(reject_reason("src/components/Button.tsx", &allowed, None, 10).is_some());
+    }
+
+    #[test]
+    fn traversal_and_absolute_are_refused() {
+        let allowed = set(&["src/components/Button.tsx"]);
+        let prefixes = vec!["src".to_string()];
+        for p in ["../../../etc/passwd", "/etc/passwd", "src/../../x.tsx"] {
+            assert!(
+                reject_reason(p, &allowed, Some(&prefixes), 10).is_some(),
+                "expected refusal: {p}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_files_and_plans_are_refused() {
+        let allowed = set(&["src/a.tsx"]);
+        let prefixes = vec!["src".to_string()];
+        assert!(
+            reject_reason("src/a.tsx", &allowed, Some(&prefixes), MAX_APPLY_FILE_BYTES + 1)
+                .is_some()
+        );
+        let big: Vec<PlannedFile> = (0..MAX_APPLY_FILES + 1)
+            .map(|i| PlannedFile {
+                rel: format!("src/f{i}.tsx"),
+                sha256_before: String::new(),
+                sha256_after: String::new(),
+                bytes: 1,
+            })
+            .collect();
+        assert!(!vet_plan(&big, &allowed, Some(&prefixes)).is_empty());
+    }
+
+    #[test]
+    fn preconditions_detect_drift_and_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.tsx"), b"original").unwrap();
+
+        let good = vec![PlannedFile {
+            rel: "src/a.tsx".into(),
+            sha256_before: sha256_hex(b"original"),
+            sha256_after: sha256_hex(b"edited"),
+            bytes: 6,
+        }];
+        assert!(check_preconditions(root, &good).unwrap().is_empty());
+
+        // Someone edited it since the worker read it.
+        fs::write(root.join("src/a.tsx"), b"changed underneath").unwrap();
+        assert_eq!(check_preconditions(root, &good).unwrap(), vec!["src/a.tsx"]);
+
+        // Or removed it entirely.
+        fs::remove_file(root.join("src/a.tsx")).unwrap();
+        assert_eq!(check_preconditions(root, &good).unwrap(), vec!["src/a.tsx"]);
+    }
+
+    #[test]
+    fn commit_writes_backs_up_and_journals() {
+        let repo = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir_all(root.join("src/components")).unwrap();
+        fs::write(root.join("src/components/Button.tsx"), b"before").unwrap();
+        fs::create_dir_all(staging.path().join("src/components")).unwrap();
+        fs::write(staging.path().join("src/components/Button.tsx"), b"after").unwrap();
+
+        let plan = vec![PlannedFile {
+            rel: "src/components/Button.tsx".into(),
+            sha256_before: sha256_hex(b"before"),
+            sha256_after: sha256_hex(b"after"),
+            bytes: 5,
+        }];
+
+        let (written, journal) =
+            commit_staged(root, "run_commit_test", &plan, staging.path(), 1_700_000_000_000)
+                .expect("commit");
+
+        // The working tree actually changed…
+        assert_eq!(written, vec!["src/components/Button.tsx".to_string()]);
+        assert_eq!(
+            fs::read(root.join("src/components/Button.tsx")).unwrap(),
+            b"after"
+        );
+
+        // …the original is recoverable…
+        let backup = apply_state_dir("apply-backups", "run_commit_test")
+            .unwrap()
+            .join("src/components/Button.tsx");
+        assert_eq!(fs::read(&backup).unwrap(), b"before");
+
+        // …and the journal records what happened, so a crash mid-pass is
+        // diagnosable rather than mysterious.
+        let j: ApplyJournal =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(j.entries.len(), 1);
+        assert!(j.entries[0].applied);
+
+        // Clean up the state-dir artifacts this test created.
+        let _ = fs::remove_dir_all(apply_state_dir("apply-backups", "run_commit_test").unwrap());
+        let _ = fs::remove_file(journal_path("run_commit_test").unwrap());
+    }
+
+    #[test]
+    fn symlinked_targets_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let outside = dir.path().join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("src/link.tsx")).unwrap();
+        #[cfg(unix)]
+        assert!(resolve_write_target(root, "src/link.tsx").is_err());
+
+        fs::write(root.join("src/real.tsx"), b"x").unwrap();
+        assert!(resolve_write_target(root, "src/real.tsx").is_ok());
+    }
+}

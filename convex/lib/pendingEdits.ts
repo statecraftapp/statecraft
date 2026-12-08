@@ -1,0 +1,131 @@
+// The pending-edit set for a design system: every component project that has
+// been inlined from it and not yet resolved.
+//
+// Shared because three run families need the same set and must not disagree
+// about it: the preview build (which components a bundle covers) and the two
+// collective handoffs (which components a PR or plan covers). If the handoff
+// covered a different set than the preview the designer approved, "preview it,
+// then hand it off" would break with no error.
+//
+// Always derived server-side from `source: 'component-import'` rather than taken
+// from the caller. The scope is every pending edit, so there is nothing for a
+// client to choose, and a client-supplied list would be an id it could forge.
+
+import type { MutationCtx, QueryCtx } from '../_generated/server';
+import type { Doc, Id } from '../_generated/dataModel';
+import { deleteDesignSystemBody } from './designSystemBodies';
+
+export async function pendingEditsFor(
+  ctx: QueryCtx,
+  ds: Doc<'designSystems'>,
+): Promise<Doc<'projects'>[]> {
+  const projects = await ctx.db
+    .query('projects')
+    .withIndex('by_workspace', (q) => q.eq('workspaceId', ds.workspaceId))
+    .collect();
+  return projects
+    .filter(
+      (p) => p.source === 'component-import' && p.componentContext?.designSystemId === ds._id,
+    )
+    .sort((a, b) =>
+      (a.componentContext?.componentName ?? '').localeCompare(
+        b.componentContext?.componentName ?? '',
+      ),
+    );
+}
+
+/**
+ * Per-component context the agent needs to read frames as a change rather than
+ * a fresh design: where the component lives, and its "before" text.
+ *
+ * Shared by the preview build and both collective handoffs. They hand the same
+ * facts to the same agent, so a difference between them could only be a bug.
+ * Read off each component project rather than the run, because the run covers
+ * many.
+ */
+export async function resolveComponentSetContext(
+  ctx: QueryCtx,
+  covered: Array<{ projectId: Doc<'projects'>['_id']; componentName: string }>,
+): Promise<
+  Array<{
+    projectId: Doc<'projects'>['_id'];
+    componentName: string;
+    componentSourcePath: string;
+    baseSource: string | null;
+  }>
+> {
+  const components = [];
+  for (const c of covered) {
+    const project = await ctx.db.get(c.projectId);
+    if (!project?.componentContext) continue;
+    // The "before" text lives on the import run that minted this project rather
+    // than on the project itself. Absent is survivable: the agent is told to
+    // read the file from the repo instead, which is more current anyway.
+    const importRun = await ctx.db
+      .query('runs')
+      .withIndex('by_project', (q) => q.eq('projectId', c.projectId).eq('kind', 'componentImport'))
+      .first();
+    components.push({
+      projectId: c.projectId,
+      componentName: c.componentName,
+      componentSourcePath: project.componentContext.componentSourcePath,
+      baseSource: importRun?.kind === 'componentImport' ? (importRun.baseSource ?? null) : null,
+    });
+  }
+  return components;
+}
+
+/**
+ * Delete a design system's preview rows, bodies included.
+ *
+ * One copy, because there are three callers: explicit Discard, the parent
+ * system's delete cascade, and the reaper below. A fourth hand-rolled copy is
+ * how `projectImages` got forgotten from the project cascade. The body row is
+ * easy to miss, and an orphaned body outlives its design system forever.
+ */
+export async function deletePreviewRowsFor(
+  ctx: MutationCtx,
+  designSystemId: Id<'designSystems'>,
+): Promise<number> {
+  const previews = await ctx.db
+    .query('designSystems')
+    .filter((q) => q.eq(q.field('previewOfDesignSystemId'), designSystemId))
+    .collect();
+  for (const p of previews) {
+    await deleteDesignSystemBody(ctx, p._id);
+    await ctx.db.delete(p._id);
+  }
+  return previews.length;
+}
+
+/**
+ * Reap the preview once the last pending edit is gone (decision 6: the preview
+ * exists to represent the pending edits, so its life is tied to theirs rather
+ * than to a clock).
+ *
+ * `PendingEditsSection` renders nothing at zero edits, and the Discard button
+ * lives inside it, so a surviving preview row is unreachable as well as stale,
+ * while `listForWorkspace` keeps returning it and the Live ⇄ Preview switcher
+ * keeps offering a bundle built from edits that no longer exist.
+ *
+ * Call after the projects are deleted, so the count reflects what is left.
+ */
+export async function reapPreviewIfNoPendingEdits(
+  ctx: MutationCtx,
+  ds: Doc<'designSystems'>,
+): Promise<boolean> {
+  const remaining = await pendingEditsFor(ctx, ds);
+  if (remaining.length > 0) return false;
+  await deletePreviewRowsFor(ctx, ds._id);
+  return true;
+}
+
+/** The `coveredComponents` column shape, from that set. */
+export function coveredComponentsFrom(
+  projects: Doc<'projects'>[],
+): Array<{ projectId: Doc<'projects'>['_id']; componentName: string }> {
+  return projects.map((p) => ({
+    projectId: p._id,
+    componentName: p.componentContext!.componentName,
+  }));
+}

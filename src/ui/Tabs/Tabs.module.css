@@ -1,0 +1,77 @@
+.list {
+  display: inline-flex;
+  margin-bottom: -1px;
+}
+.page {
+  gap: var(--space-6);
+}
+.panel {
+  gap: var(--space-4);
+}
+.tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+.page .tab {
+  padding: var(--space-2) 0;
+  font-size: var(--fs-base);
+  color: var(--text-2);
+}
+.panel .tab {
+  padding: var(--space-1-5) 0;
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+.tab:hover:not(:disabled) {
+  color: var(--text-0);
+}
+.tab[aria-selected='true'],
+.tab[aria-current='page'] {
+  color: var(--text-0);
+  font-weight: var(--fw-semibold);
+  border-bottom-color: var(--accent);
+}
+.tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tab:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.count {
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+}
+/* The rule the active underline sits on. */
+.strip {
+  border-bottom: 1px solid var(--line-soft);
+}
+.link {
+  text-decoration: none;
+}
+.nav {
+  gap: var(--space-6);
+  /* The section nav's underline sits above its hairline, not on it. */
+  margin-bottom: 0;
+}
+.nav .tab {
+  white-space: nowrap;
+}
+.nav .tab {
+  padding: var(--space-3) 0;
+  font-size: var(--fs-base);
+  color: var(--text-2);
+}
+.nav .tab[aria-current='page'],
+.nav .tab:hover {
+  color: var(--text-0);
+}

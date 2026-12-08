@@ -1,0 +1,579 @@
+// Per-run dispatcher for design-system imports. Called from the main polling
+// loop after a successful `claimDsRun`. Owns the lifecycle:
+//   claimed → boot turn → repo clone → agent loop → finalize → terminal state
+//
+// Phase 1: try_build is stubbed in tools.ts; finalize lands a kind:none DS row
+// with no bundle attached. Phase 3 replaces the stub with the real Rust
+// bundler and attaches bundle storage ids.
+
+import { log } from '../log.js';
+import { describeError } from '../errors.js';
+import { recordFailure } from '../failRun.js';
+import type {
+  ClaimedDsRun,
+  ConvexClientWrapper,
+  ProposedComponent,
+  ProposedConfigPatch,
+} from '../convexClient.js';
+import {
+  RepoCloneError,
+  cloneTargetFor,
+  credentialFrom,
+  shallowCloneRepo,
+  type ClonedRepo,
+} from '../repoIngest/git.js';
+import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
+import { runDsAgent } from './agentLoop.js';
+import { buildAnalyzePrompt, buildRefinePrompt } from './prompts.js';
+import { renderGeneratedManifest } from './manifest.js';
+import { parseDesignSystemYaml } from './yamlValidator.js';
+import { materializeFolderToTemp } from './materializeFolder.js';
+import type { Id } from '../../../../convex/_generated/dataModel.js';
+
+export async function processDsRun(
+  client: ConvexClientWrapper,
+  serviceToken: string,
+  anthropicApiKey: string,
+  workerName: string,
+  folderRelayUrl: string | null,
+  run: ClaimedDsRun,
+): Promise<void> {
+  log.info('ds: claimed run', {
+    runId: run._id,
+    status: run.status,
+    repo: run.repoSource.repo ?? run.repoSource.label,
+  });
+
+  // Seed turnIndex past any prior turns on a re-claim (refinement / restart),
+  // otherwise the second pass writes at 0,1,2,… alongside the first pass's
+  // existing turns. The transcript index is `[runId, turnIndex]` ordered asc,
+  // so duplicate indices interleave new activity into the middle of the
+  // transcript, and the UI's auto-scroll-to-end lands on the first pass's
+  // final turns, hiding the agent's live work. Starting from max+1 keeps the
+  // second pass strictly appended.
+  let nextTurnIndex = 0;
+  try {
+    const priorTurns = await client.raw.query(
+      client.api.designSystemImports.getTurnsForRun,
+      { serviceToken, runId: run._id },
+    );
+    if (priorTurns.length > 0) {
+      const maxIdx = priorTurns.reduce(
+        (m: number, t: { turnIndex: number }) => (t.turnIndex > m ? t.turnIndex : m),
+        -1,
+      );
+      nextTurnIndex = maxIdx + 1;
+    }
+  } catch (err) {
+    log.error('ds: seed turnIndex failed (using 0)', { runId: run._id, error: String(err) });
+  }
+  const turnIndex = { next: nextTurnIndex };
+
+  try {
+    await client.appendDsTurn(serviceToken, run._id, {
+      turnIndex: turnIndex.next++,
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({ phase: 'worker_claimed', worker: workerName }),
+    });
+  } catch (err) {
+    log.error('ds: append boot turn failed', { runId: run._id, error: String(err) });
+    return;
+  }
+
+  // BYO-key handoff: prefer the run owner's stored Anthropic key. Falls back
+  // to the shared worker key on any lookup failure.
+  let runApiKey = anthropicApiKey;
+  try {
+    const override = await client.getKeyOverrideForRun(
+      serviceToken,
+      run._id,
+    );
+    if (override) {
+      runApiKey = override;
+    }
+  } catch (err) {
+    log.error('ds: byo key lookup failed (using shared key)', {
+      runId: run._id,
+      error: String(err),
+    });
+  }
+
+  // -- Refinement detection ---------------------------------------------------
+  // A re-claimed run with prior proposedConfig is a refinement. The frontend's
+  // submitRefinement mutation appends the user prompt as a turn and flips the
+  // row back to `queued`. Phase 6 dropped the `lastSuccessfulConfig` half of
+  // the guard so failed-state retries, where the agent never reached a green
+  // build, still take the refinement path. The user's hint is what the agent
+  // should act on, rather than a fresh analyze.
+  const isRefinement = !!run.proposedConfig && Object.keys(run.proposedConfig).length > 0;
+
+  // -- Resolve the repo tree (github clone, or issue-#223 folder materialize) -
+  // Both produce a real on-disk `{ repoRoot, cleanup }` that the agent tools
+  // and the bundler run against unchanged. `repoLabel` is the human-facing name
+  // used in prompts (the repo spec, or the folder's display label).
+  let cloned: ClonedRepo;
+  let repoLabel: string;
+  if (run.repoSource.kind === 'folder') {
+    // Folder import: the user's daemon serves a filtered manifest over the
+    // relay, and we download the whole tree into a temp dir so the bundler,
+    // which needs a real tree, runs like a github clone. No GitHub and no
+    // server-side path. The socket is fenced to this claim's attemptId.
+    repoLabel = run.repoSource.label?.trim() || 'your local folder';
+    if (!folderRelayUrl) {
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'folder_relay_unconfigured',
+        'This worker is not configured for folder import (FOLDER_RELAY_URL is unset).',
+      );
+      return;
+    }
+    if (!run.attemptId) {
+      // Should be unreachable, since the claim stamps attemptId. The relay
+      // fences on it, so bail loudly rather than dial with an empty fence.
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'folder_missing_attempt',
+        'Folder-import run has no attemptId at resolution time.',
+      );
+      return;
+    }
+    await client.updateDsRun(serviceToken, run._id, { currentPhase: 'connecting_folder' });
+    await client.appendDsTurn(serviceToken, run._id, {
+      turnIndex: turnIndex.next++,
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({ phase: 'connecting_folder', label: repoLabel }),
+    });
+    try {
+      cloned = await materializeFolderToTemp({
+        relayUrl: folderRelayUrl,
+        runId: run._id,
+        serviceToken,
+        attemptId: run.attemptId,
+      });
+    } catch (err) {
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'folder_connect_failed',
+        `Could not read the folder from your machine: ${err instanceof Error ? err.message : String(err)}. Make sure the Statecraft desktop app stayed open, then start the import again.`,
+      );
+      return;
+    }
+    log.info('ds: materialized folder', { runId: run._id, repoRoot: cloned.repoRoot });
+  } else {
+    // A clonable remote: GitHub or any other HTTPS host (issue #207).
+    const target = cloneTargetFor(toRepoRef(run.repoSource));
+    if (!target) {
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'invalid_repo',
+        `repoSource.kind is ${run.repoSource.kind} but it carries no repository path.`,
+      );
+      return;
+    }
+    repoLabel = `${target.host}/${target.repoPath}`;
+
+    let credentialResult: Awaited<ReturnType<typeof client.getDsRepoCredentialForRun>>;
+    try {
+      credentialResult = await client.getDsRepoCredentialForRun(serviceToken, run._id);
+    } catch (err) {
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'repo_credential_fetch_failed',
+        `Failed to resolve the credential for ${target.host}: ${String(err)}`,
+      );
+      return;
+    }
+    // No credential (null) or an unusable one (requiresReconnect) is not
+    // fatal, because public repos clone anonymously on every host. A private
+    // repo then 404s, where `classifyCloneError` names the right remedy for
+    // that host.
+    const credential = credentialFrom(credentialResult);
+
+    await client.updateDsRun(serviceToken, run._id, { currentPhase: 'cloning_repo' });
+    await client.appendDsTurn(serviceToken, run._id, {
+      turnIndex: turnIndex.next++,
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({
+        phase: 'cloning_repo',
+        repo: repoLabel,
+        ref: run.repoSource.ref ?? '<default branch>',
+      }),
+    });
+
+    try {
+      cloned = await shallowCloneRepo({
+        ...target,
+        ref: run.repoSource.ref,
+        credential,
+        runId: run._id,
+      });
+    } catch (err) {
+      const kind = err instanceof RepoCloneError ? err.kind : 'unknown';
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        `github_clone_${kind}`,
+        err instanceof Error ? err.message : String(err),
+      );
+      return;
+    }
+
+    log.info('ds: cloned repo', { runId: run._id, repoRoot: cloned.repoRoot });
+  }
+
+  // Mutable state shared with the agent's tools. Seeded from the run row on
+  // refinement so the agent's `proposed_config` partial-merges land on top of
+  // prior decisions instead of starting fresh.
+  const proposedConfig: ProposedConfigPatch = {
+    ...((run.proposedConfig as ProposedConfigPatch | undefined) ?? {}),
+  };
+  const proposedComponents: ProposedComponent[] = [
+    ...(run.proposedComponents ?? []),
+  ];
+
+  // Flip to analyzing or building depending on mode. The schema's `analyzing`
+  // state is the canonical "agent active" status, and `building` is reserved
+  // for when try_build is in flight (Phase 3+).
+  await client.updateDsRun(serviceToken, run._id, {
+    status: 'analyzing',
+    currentPhase: isRefinement ? 'refining' : 'agent_running',
+  });
+  await client.appendDsTurn(serviceToken, run._id, {
+    turnIndex: turnIndex.next++,
+    role: 'system',
+    kind: 'phase',
+    content: JSON.stringify({
+      phase: isRefinement ? 'refining' : 'agent_running',
+      mode: isRefinement ? 'refinement' : 'analyze',
+    }),
+  });
+
+  // -- Build system prompt + user message ------------------------------------
+  let systemPrompt: string;
+  let userMessage: string;
+  if (isRefinement) {
+    // Pluck the most recent user/message turn, which is the refinement prompt.
+    let refinementText = '';
+    try {
+      const turns = await client.raw.query(client.api.designSystemImports.getTurnsForRun, {
+        serviceToken,
+        runId: run._id,
+      });
+      const lastUser = [...turns].reverse().find(
+        (t) => t.role === 'user' && t.kind === 'message',
+      );
+      refinementText = lastUser?.content ?? '';
+    } catch (err) {
+      log.error('ds: refinement prompt fetch failed', { runId: run._id, error: String(err) });
+    }
+    if (!refinementText) {
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'refinement_prompt_missing',
+        'Refinement claimed but no user prompt found in transcript.',
+      );
+      await cloned.cleanup().catch(() => undefined);
+      return;
+    }
+    systemPrompt = buildRefinePrompt({
+      repoLabel,
+      frameworkHint: run.frameworkHint,
+      currentConfig: proposedConfig as Record<string, unknown>,
+      currentComponents: proposedComponents.map((c) => ({
+        name: c.name,
+        included: c.included,
+      })),
+      refinementText,
+    });
+    userMessage = `Apply the user's refinement to the import. The current proposed state is in the system prompt; only do what was asked.`;
+  } else {
+    systemPrompt = buildAnalyzePrompt({
+      repoLabel,
+      frameworkHint: run.frameworkHint,
+    });
+    userMessage = `Analyze the repo (${repoLabel}) and produce a complete design-system import configuration. Start with read_package_json.`;
+  }
+
+  // -- Run the agent ---------------------------------------------------------
+  let result: Awaited<ReturnType<typeof runDsAgent>>;
+  try {
+    result = await runDsAgent({
+      anthropicApiKey: runApiKey,
+      systemPrompt,
+      userMessage,
+      repoRoot: cloned.repoRoot,
+      repoLabel,
+      client,
+      serviceToken,
+      runId: run._id,
+      turnIndex,
+      proposedConfig,
+      proposedComponents,
+    });
+
+    await client.appendDsTurn(serviceToken, run._id, {
+      turnIndex: turnIndex.next++,
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({
+        phase: result.cancelled ? 'cancelled' : result.finalized ? 'staging' : 'agent_complete',
+        iterations: result.iterations,
+        stopReason: result.stopReason,
+        usage: result.usage,
+        cancelled: result.cancelled,
+        finalized: result.finalized,
+      }),
+    });
+
+    if (result.cancelled) {
+      await client.updateDsRun(serviceToken, run._id, {
+        status: 'idle',
+        currentPhase: 'cancelled',
+      });
+      return;
+    }
+
+    // Persist the last successful build's per-component render check so the
+    // idle-review UI can badge each component. Maps the harness result to the
+    // row's compact shape, and an `ok: false` entry carries its render error.
+    // Best-effort: a failure here must not block staging the manifest.
+    if (result.renderResults && result.renderResults.length > 0) {
+      try {
+        await client.recordComponentRenderStatus(
+          serviceToken,
+          run._id,
+          result.renderResults.map((r) => ({
+            name: r.name,
+            status: r.ok ? ('ok' as const) : ('error' as const),
+            message: r.ok ? undefined : r.error?.message?.slice(0, 600),
+          })),
+        );
+      } catch (err) {
+        log.warn('ds: failed to persist component render status', {
+          runId: run._id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
+    // -- Anti-dump backstop -------------------------------------------------
+    // Hard guard against staging a design system where nothing renders (the
+    // dubinc/dub case: 91 components, all broken). The finalize tool already
+    // refuses to finalize on catastrophic render failure, so `result.finalized`
+    // is normally false here. This is the backstop: whatever the agent did, if
+    // the last render check shows a bundle-level load failure or every
+    // component failing, the run lands in a `render_check_failed` diagnostic
+    // phase and nothing is staged. Skipped checks (Vue, old CLI, empty catalog)
+    // leave both signals null or empty and never trip this.
+    const allComponentsFailed =
+      !!result.renderResults &&
+      result.renderResults.length > 0 &&
+      result.renderResults.every((r) => !r.ok);
+    if (result.renderBundleError || allComponentsFailed) {
+      const diagnosis = result.renderBundleError
+        ? `This design system built successfully, but its bundle could not be evaluated — so none of the components render. ${result.renderBundleError}`
+        : `This design system built successfully, but all ${result.renderResults?.length ?? 0} components failed the render check, so none of them would work on the canvas.`;
+      log.warn('ds: render check catastrophic — not staging', {
+        runId: run._id,
+        bundleError: result.renderBundleError ?? undefined,
+        componentsChecked: result.renderResults?.length ?? 0,
+      });
+      await client.appendDsTurn(serviceToken, run._id, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'phase',
+        content: JSON.stringify({ phase: 'render_check_failed' }),
+      });
+      await client.updateDsRun(serviceToken, run._id, {
+        status: 'idle',
+        currentPhase: 'render_check_failed',
+        lastError: diagnosis,
+      });
+      return;
+    }
+
+    // -- Stage for user-confirmed publish ----------------------------------
+    // Phase 4: the worker no longer auto-publishes. The agent's `finalize`
+    // tool (Phase 2.5) validated the manifest, and here we stage it on the run
+    // row and land in `idle` so the user reviews the proposed config and
+    // components before clicking "Publish to workspace" in the editor, which
+    // calls the public `publishToWorkspace` mutation to mint the DS row.
+    if (result.finalized) {
+      // The tool-layer invariant (finalized: true ⇒ generatedManifest set)
+      // should hold, so a null here is a code bug rather than a runtime
+      // condition. The defensive fallback re-renders and re-validates so we
+      // never stage a manifest that was not gated.
+      let manifest = result.generatedManifest;
+      if (!manifest) {
+        log.error('ds: finalized=true but generatedManifest=null — re-rendering as fallback', {
+          runId: run._id,
+        });
+        manifest = renderGeneratedManifest({
+          config: proposedConfig,
+          components: proposedComponents,
+          repo: repoLabel,
+        });
+        const fallbackValidation = parseDesignSystemYaml(manifest.dsYaml);
+        if (!fallbackValidation.ok) {
+          await fail(
+            client,
+            serviceToken,
+            run._id,
+            turnIndex,
+            'stage_validation_failed',
+            `Fallback YAML validation failed after agent finalized without a cached manifest: ${fallbackValidation.errors
+              .slice(0, 5)
+              .map((e) => `${e.path}: ${e.message}`)
+              .join('; ')}`,
+          );
+          return;
+        }
+      }
+      try {
+        const stageResult = await client.markDsReadyForPublish(
+          serviceToken,
+          run._id,
+          manifest,
+        );
+        if (stageResult.alreadyPublished) {
+          // Edge case: a refinement re-run on a row the user already
+          // published. It should not happen, since submitRefinement gates on
+          // `idle` and a published run is `done`, so log and exit cleanly.
+          log.warn('ds: markReadyForPublish hit an already-published run', {
+            runId: run._id,
+            designSystemId: stageResult.designSystemId,
+          });
+          return;
+        }
+        log.info('ds: staged for user-confirmed publish', {
+          runId: run._id,
+          components: proposedComponents.filter((c) => c.included).length,
+        });
+        await client.appendDsTurn(serviceToken, run._id, {
+          turnIndex: turnIndex.next++,
+          role: 'system',
+          kind: 'phase',
+          content: JSON.stringify({
+            phase: 'awaiting_publish_confirmation',
+            components: proposedComponents.filter((c) => c.included).length,
+          }),
+        });
+      } catch (err) {
+        await fail(
+          client,
+          serviceToken,
+          run._id,
+          turnIndex,
+          'stage_failed',
+          `Failed to stage manifest for publish: ${String(err)}`,
+        );
+      }
+      return;
+    }
+
+    // The agent finished without a validated build, so no manifest was staged
+    // and there is nothing publishable. Per the "a failure is a failure" flow
+    // (issue #223 follow-up), end the run as `failed` with a clear reason drawn
+    // from the agent's own closing explanation and let the user start a fresh
+    // import. We deliberately do not park in a refinable `idle` here: that
+    // state carried no manifest yet the UI framed it as "ready to publish"
+    // (dead Publish button, no error), and in-place refinement cannot re-serve
+    // a folder import anyway.
+    await fail(
+      client,
+      serviceToken,
+      run._id,
+      turnIndex,
+      'build_stuck',
+      buildGiveUpMessage(result),
+    );
+  } catch (err) {
+    log.errorWithCause('ds: agent loop error', err, { runId: run._id });
+    await fail(
+      client,
+      serviceToken,
+      run._id,
+      turnIndex,
+      'agent_error',
+      `Agent loop failed: ${describeError(err)}`,
+    );
+  } finally {
+    try {
+      await cloned.cleanup();
+    } catch (err) {
+      log.error('ds: repo cleanup failed', { runId: run._id, error: String(err) });
+    }
+  }
+}
+
+// Compose the human-facing failure reason when the agent gives up without a
+// publishable config. Prefer the agent's own closing message (on exhaustion the
+// prompt asks it to explain the blocker and the one thing to try next), and
+// fall back to a generic line carrying the last build-error code. Always end
+// with the "start a new import" nudge so the terminal state points somewhere.
+function buildGiveUpMessage(result: {
+  finalText: string | null;
+  lastClassifiedError: string | null;
+}): string {
+  const restart =
+    'This import has ended. Start a new import to try again — and give the agent a hint about what to change.';
+  const agentText = result.finalText?.trim();
+  if (agentText) {
+    return `${agentText}\n\n${restart}`;
+  }
+  const cause = result.lastClassifiedError
+    ? ` (last build error: ${result.lastClassifiedError})`
+    : '';
+  return `The agent stopped before it reached a publishable design system${cause}. ${restart}`;
+}
+
+async function fail(
+  client: ConvexClientWrapper,
+  serviceToken: string,
+  runId: Id<'runs'>,
+  turnIndex: { next: number },
+  phase: string,
+  message: string,
+): Promise<void> {
+  await recordFailure({
+    label: 'ds',
+    runId,
+    phase,
+    writeStatus: () =>
+      client.updateDsRun(serviceToken, runId, {
+        status: 'failed',
+        currentPhase: phase,
+        lastError: message,
+      }),
+    writeTranscript: () =>
+      client.appendDsTurn(serviceToken, runId, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'message',
+        content: message,
+      }),
+  });
+}

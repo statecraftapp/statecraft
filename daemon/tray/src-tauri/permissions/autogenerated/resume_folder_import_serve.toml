@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-resume-folder-import-serve"
+description = "Enables the resume_folder_import_serve command without any pre-configured scope."
+commands.allow = ["resume_folder_import_serve"]
+
+[[permission]]
+identifier = "deny-resume-folder-import-serve"
+description = "Denies the resume_folder_import_serve command without any pre-configured scope."
+commands.deny = ["resume_folder_import_serve"]

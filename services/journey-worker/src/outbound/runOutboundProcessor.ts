@@ -1,0 +1,537 @@
+// Shared outbound-run processor envelope (issue #219). The proposal (#208) and
+// export (#186) processors were ~90% identical: seed turnIndex → `worker_claimed`
+// turn → BYO-key handoff → resolve GitHub token (identical not-connected /
+// suspended / needs-write / repo-not-in-install branches) → clone → read the
+// project out of its Y.Doc → load the DS scope → run the shared outbound agent
+// with identical callbacks → record usage → terminal disposition → cleanup. All
+// of that (including the security-relevant stale-attempt / cancel-state
+// classification and the `/tmp/journey-cache/<prefix>-<runId>` wipe) lives here
+// once.
+//
+// What stays per-family is supplied by an `OutboundProcessorDescriptor`: the
+// Convex adapter (`convex`), the only api.*Runs-namespace-bound part, kept
+// concrete-typed in each thin processRun because the two namespaces' Id brands
+// can't be unified without erasing types, plus the clone-ref accessor (export
+// clones the accumulated work branch with a base-branch fallback; proposal
+// clones a single ref), the design filter, the prompt builders, the tool-context
+// builder, and the terminal disposition. See proposal/processRun.ts +
+// export/processRun.ts (each now ~a descriptor) and .claude/docs/{proposal,export}.md.
+
+import { noGithubCredentialMessage } from '../githubRemedy.js';
+import { promises as fs } from 'node:fs';
+import { log } from '../log.js';
+import { describeError } from '../errors.js';
+import { isStaleAttemptError, isCancelStateError } from '../convexClient.js';
+import { recordFailure } from '../failRun.js';
+import { parseDs, type ParsedDs } from '../yamlScope.js';
+import {
+  RepoCloneError,
+  cloneTargetFor,
+  credentialFrom,
+  shallowCloneRepo,
+  type ClonedRepo,
+} from '../repoIngest/git.js';
+import {
+  describeGitlabPermissions,
+  type CredentialScope,
+  type RepoCredential,
+  type RepoRef,
+} from '../../../../convex/lib/repoCredential.js';
+import {
+  readProjectFromYjs,
+  ProjectTooLargeError,
+  type ProjectReadout,
+  type YjsHydrationSource,
+} from './readProject.js';
+import { runOutboundAgent, type AgentRunResult, type OutboundToolDef } from './agentLoop.js';
+import { makeGitWriteApi, type GitWriteApi } from './gitWriteApi.js';
+import { materializeFolderToTemp } from '../dsImport/materializeFolder.js';
+
+const MODEL = 'claude-opus-5';
+
+// Was a locally-declared mirror of the Convex action's return union; issue #207
+// made it an alias of the shared contract so the two can't drift.
+export type OutboundTokenResult = RepoCredential | null;
+
+export interface DsProjection {
+  yaml: string;
+  framework: 'react' | 'vue';
+  bundleExports: string[];
+  hasFrame: boolean;
+  bundleJsUrl: string | null;
+  bundleCssUrl: string | null;
+}
+
+// The api.*Runs-bound calls, built per-family in the thin processRun (closing
+// over the concrete `api.proposalRuns` / `api.exportRuns` namespace + the run's
+// serviceToken / id / attemptId). Every write is attempt-fenced server-side; a
+// stale write throws `[stale_attempt]` which the envelope lets propagate.
+export interface OutboundRunConvex {
+  getExistingTurns(): Promise<Array<{ turnIndex: number; role: string; content: string; kind: string }>>;
+  updateRun(patch: Record<string, unknown>): Promise<void>;
+  appendTurn(turn: {
+    turnIndex: number;
+    role: 'user' | 'assistant' | 'system';
+    content: string;
+    kind: 'message' | 'phase';
+  }): Promise<void>;
+  getRepoCredential(): Promise<OutboundTokenResult>;
+  /** Whether this deployment has a GitHub App (`githubRemedy.ts`). */
+  githubAppConfigured(): Promise<boolean>;
+  getDs(): Promise<DsProjection | null>;
+  /**
+   * Single-project yjs source. Optional because the preview build reads N
+   * component projects instead and supplies `readDesign` (see there).
+   */
+  hydration?: YjsHydrationSource;
+  getStatus(): Promise<{ status: string } | null>;
+  drainQueued(): Promise<string[]>;
+  getKeyOverride(): Promise<string | null>;
+}
+
+// Outcome object the family's tools mutate and its `finalize` reads. Kept loose
+// here so both ProposalOutcome ({ published }) and ExportOutcome ({ pr }) flow
+// through by structural compatibility.
+export interface OutboundOutcome {
+  fatalError?: string;
+  published?: unknown;
+  pr?: unknown;
+}
+
+export interface OutboundToolBuildContext<Run> {
+  runId: string;
+  repoRoot: string;
+  /**
+   * How this run writes back, or null when it can't.
+   *
+   * Null on a folder-served run (issue #244): no repo identity, no credential,
+   * which is why it cannot open a pull request. Also null for a host whose
+   * REST API we have no implementation for. Tool factories that need it must
+   * say so; `open_pr` is withheld from the tool list rather than handed empty
+   * strings, so the impossibility is structural rather than a runtime
+   * surprise.
+   *
+   * Replaced `owner` / `repo` / `accessToken` in issue #207 Phase 2: those three
+   * only ever existed to be reassembled into GitHub REST calls, and a GitLab
+   * merge request isn't addressable that way.
+   */
+  writeApi: GitWriteApi | null;
+  design: ProjectReadout;
+  parsedDs: ParsedDs | null;
+  run: Run;
+  updateRun: (patch: Record<string, unknown>) => Promise<void>;
+  getStatus: () => Promise<{ status: string } | null>;
+  // Whatever `desc.resolveExtraContext` returned (e.g. a resolved third-party
+  // integration token). Loose here; the family's buildTools narrows it.
+  extras: unknown;
+}
+
+export interface OutboundFinalizeContext<Run> {
+  run: Run;
+  result: AgentRunResult;
+  outcome: OutboundOutcome;
+  updateRun: (patch: Record<string, unknown>) => Promise<void>;
+  fail: (phase: string, message: string) => Promise<void>;
+  // The clone still exists here: `finalize` is called before the cleanup
+  // `finally` below. Export's stop-after-verify mode (issue #164) needs it to
+  // build the verified tree in place; every other family ignores it.
+  // `undefined` only if the run failed before the clone.
+  repoRoot: string | undefined;
+  /**
+   * sha256 of every file as it was downloaded, for a folder-served run
+   * (issue #244). Diffing the agent's tree against this is how the local apply
+   * knows what changed, and each hash is the `sha256Before` precondition that
+   * stops a stale change clobbering work someone did in the meantime.
+   *
+   * `undefined` on the github arm, since a clone has nothing to write back to.
+   */
+  folderHashes: Map<string, string> | undefined;
+}
+
+export interface OutboundProcessorDescriptor<Run> {
+  // 'proposal' | 'export': drives log prefixes, the `/tmp/journey-cache`
+  // subdir, and the crash message ("The <kind> worker hit …").
+  kind: 'proposal' | 'export' | 'preview';
+  // The `needs_write` reconnect message differs per family (issue vs PR write);
+  // the other three GitHub-reconnect messages are identical.
+  needsWriteMessage: string;
+  emptyDesignMessage: string;
+  isRefinement: (run: Run) => boolean;
+  // Runs after repo-spec parse, before the clone. Non-null return fails the run
+  // (export uses it to guard a missing work branch); proposal returns null.
+  precheck: (run: Run) => { phase: string; message: string } | null;
+  /**
+   * Where this run's tree comes from. Was `getRepoSpec: (run) => string` (an
+   * `owner/name`) until issue #207; a GitLab nested group can't be expressed
+   * that way, and the host is no longer implicit.
+   */
+  getRepoRef: (run: Run) => RepoRef | null;
+  /**
+   * Overrides the default "read the project out of its Y.Doc" step.
+   *
+   * Every other outbound family is one run, one project. The preview build is
+   * one run, N component projects (decision 6: a single agent run over a single
+   * tree, because N runs would verify each change in isolation and never prove
+   * the combination compiles). It supplies this to merge them into one readout.
+   */
+  readDesign?: (run: Run) => Promise<ProjectReadout>;
+  /**
+   * Non-null when this run's source is a folder served from the user's own
+   * machine (issue #244) rather than a GitHub repo, in which case there is
+   * nothing to clone and no installation token to fetch. The envelope
+   * materializes the tree over the #223 relay instead and skips the whole
+   * GitHub branch.
+   *
+   * Descriptors whose runs can never be folder-served simply omit this.
+   */
+  resolveFolderSource?: (run: Run) => {
+    attemptId: string | undefined;
+    /** Null when this worker has no FOLDER_RELAY_URL configured. */
+    relayUrl: string | null;
+    serviceToken: string;
+  } | null;
+  // `primary` = the ref to clone (undefined → the repo default branch). If the
+  // primary clone 404s on a missing ref/branch and `fallback` is set + distinct,
+  // the envelope retries the fallback (export's work-branch → base degrade).
+  resolveCloneRefs: (run: Run) => { primary: string | undefined; fallback?: string };
+  applyDesignFilter: (design: ProjectReadout, run: Run) => ProjectReadout;
+  buildSystemPrompt: (run: Run) => string;
+  // `run` is passed so creation-time context riding the row (the user's brief)
+  // can reach the message builders on first and refinement turns: a refinement
+  // claim is a fresh agent loop, so anything not restated is forgotten.
+  buildUserMessage: (args: { isRefinement: boolean; refinementText: string | undefined; run: Run }) => string;
+  buildTools: (ctx: OutboundToolBuildContext<Run>) => { tools: OutboundToolDef[]; outcome: OutboundOutcome };
+  finalize: (ctx: OutboundFinalizeContext<Run>) => Promise<void>;
+  // Optional pre-agent step to resolve extra credentials/config the tools need
+  // (e.g. a third-party integration token for a native publish destination).
+  // Runs after the repo clone + design read, before buildTools; a not-ok result
+  // fails the run cleanly (before burning an agent turn). Its `extras` is passed
+  // through to buildTools' ctx.
+  resolveExtraContext?: (
+    run: Run,
+  ) => Promise<{ ok: false; phase: string; message: string } | { ok: true; extras: unknown }>;
+  convex: OutboundRunConvex;
+}
+
+export async function runOutboundProcessor<Run extends { _id: string; attemptId?: string }>(
+  anthropicApiKey: string,
+  workerName: string,
+  run: Run,
+  desc: OutboundProcessorDescriptor<Run>,
+): Promise<void> {
+  const runId = run._id;
+  const prefix = desc.kind;
+  const convex = desc.convex;
+  const turnIndex = { next: 0 };
+
+  const updateRun = (patch: Record<string, unknown>) => convex.updateRun(patch);
+  const appendTurn = async (turn: {
+    role: 'user' | 'assistant' | 'system';
+    kind: 'message' | 'phase';
+    content: string;
+  }) => {
+    await convex.appendTurn({ turnIndex: turnIndex.next++, role: turn.role, content: turn.content, kind: turn.kind });
+  };
+
+  let cleanupRepo: (() => Promise<void>) | null = null;
+  // Held for `finalize`, which runs before the cleanup `finally` (issue #164).
+  let clonedRepoRoot: string | undefined;
+  let materializedHashes: Map<string, string> | undefined;
+
+  const fail = async (phase: string, message: string) => {
+    await recordFailure({
+      label: prefix,
+      runId,
+      phase,
+      writeStatus: () => updateRun({ status: 'failed', currentPhase: phase, lastError: message }),
+      writeTranscript: () =>
+        convex.appendTurn({
+          turnIndex: turnIndex.next++,
+          role: 'system',
+          content: message,
+          kind: 'message',
+        }),
+    });
+  };
+
+  try {
+    // Seed turnIndex from any existing transcript (refinement continues it).
+    const existingTurns = await convex.getExistingTurns();
+    turnIndex.next = existingTurns.length;
+    const isRefinement = desc.isRefinement(run);
+
+    await appendTurn({
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({ phase: 'worker_claimed', worker: workerName }),
+    });
+
+    // BYO-key handoff.
+    const byoKey = await convex.getKeyOverride();
+    const apiKey = byoKey ?? anthropicApiKey;
+
+    // -- Resolve the tree: folder materialize (#244) or GitHub clone ---------
+    //
+    // A folder-served run has no repo identity and no installation, so the
+    // entire GitHub branch below (token, spec parse, clone) is skipped. What
+    // it produces is the same `{ repoRoot, cleanup }` the clone produces, so
+    // everything downstream (write guard, verify, build) is untouched.
+    const folderSource = desc.resolveFolderSource?.(run) ?? null;
+    // Shared across both arms. `parsed`/`accessToken` stay null on the folder
+    // arm: there is no repo to name and no installation to hold, which is
+    // precisely why a folder run cannot open a pull request (issue #244 routes
+    // its handoff through a local apply instead).
+    let cloned: ClonedRepo;
+    // The ref the write API is built from. Stays null on the folder arm, which
+    // is what makes `writeApi` null and `open_pr` structurally absent there.
+    let repoRefForTools: RepoRef | null = null;
+    let accessToken: string | null = null;
+    // App installation or the user's own token. Picks the write-error hint.
+    let credentialScope: CredentialScope | undefined;
+
+    if (folderSource) {
+      if (!folderSource.relayUrl) {
+        await fail(
+          'folder_relay_unconfigured',
+          'This worker is not configured for folder-served design systems (FOLDER_RELAY_URL is unset).',
+        );
+        return;
+      }
+      if (!folderSource.attemptId) {
+        await fail('folder_missing_attempt', 'Folder-served run has no attemptId.');
+        return;
+      }
+      await updateRun({ status: 'cloning_repo', currentPhase: 'connecting_folder' });
+      try {
+        const mat = await materializeFolderToTemp({
+          relayUrl: folderSource.relayUrl,
+          // Every folder-servable table is covered by `FolderRunId`.
+          runId: runId as Parameters<typeof materializeFolderToTemp>[0]['runId'],
+          serviceToken: folderSource.serviceToken,
+          attemptId: folderSource.attemptId,
+          tmpPrefix: prefix,
+        });
+        cleanupRepo = mat.cleanup;
+        clonedRepoRoot = mat.repoRoot;
+        materializedHashes = mat.hashes;
+        cloned = { repoRoot: mat.repoRoot, cleanup: mat.cleanup };
+      } catch (err) {
+        await fail(
+          'folder_connect_failed',
+          `Couldn't read the design system's folder from your machine: ${
+            err instanceof Error ? err.message : String(err)
+          }. Make sure the Statecraft desktop app stayed open, then try again.`,
+        );
+        return;
+      }
+    } else {
+    // Resolve the repo credential. Mandatory for the outbound families:
+    // publishing the issue / opening the PR needs it, so unlike the import
+    // families there is no anonymous fallback.
+    const repoRef = desc.getRepoRef(run);
+    repoRefForTools = repoRef;
+    const target = cloneTargetFor(repoRef);
+    if (!target) {
+      await fail('bad_repo_spec', 'This run has no repository to clone.');
+      return;
+    }
+    const credentialResult = await convex.getRepoCredential();
+    if (!credentialResult) {
+      await fail(
+        'repo_not_connected',
+        target.host === 'github.com'
+          ? noGithubCredentialMessage(await convex.githubAppConfigured())
+          : `You have not connected ${target.host}. Add a credential under Account → Integrations. Then try again.`,
+      );
+      return;
+    }
+    if (credentialResult.requiresReconnect || !credentialResult.accessToken) {
+      const reason = 'reason' in credentialResult && credentialResult.reason
+        ? credentialResult.reason
+        : 'suspended';
+      // When Convex could introspect the token it tells us exactly which
+      // permissions are missing, unlike every family's generic
+      // GitHub-App-worded message, which sends a GitLab user to a page that
+      // doesn't exist for them.
+      const missing =
+        'missingPermissions' in credentialResult ? credentialResult.missingPermissions : undefined;
+      const message =
+        reason === 'needs_write'
+          ? missing?.length
+            ? `Your ${target.host} token is missing ${describeGitlabPermissions(missing)}. Re-mint it with those permissions on this project, reconnect it under Account → Integrations, then retry.`
+            : target.host === 'github.com' && credentialResult.scope === 'connection'
+              ? 'Your GitHub token can only read this repository. Replace it under Account → Integrations → GitHub access with a token that can write, then retry.'
+              : desc.needsWriteMessage
+          : reason === 'repo_not_in_install'
+            ? 'This repository isn\'t included in the Statecraft GitHub App installation. Add it under Account → Integrations → "Manage on GitHub", then retry.'
+            : reason === 'reconnect'
+              ? `Your ${target.host} credential stopped working. Reconnect it under Account → Integrations, then retry.`
+              : "Statecraft's GitHub App installation is suspended. Re-enable it on GitHub and retry.";
+      await fail(`repo_${reason}`, message);
+      return;
+    }
+    accessToken = credentialResult.accessToken;
+    credentialScope = credentialResult.scope;
+    const pre = desc.precheck(run);
+    if (pre) {
+      await fail(pre.phase, pre.message);
+      return;
+    }
+    // Clone read-only (proposal) / clone the work branch with a base fallback
+    // (export).
+    await updateRun({ status: 'cloning_repo', currentPhase: 'cloning_repo' });
+    const refs = desc.resolveCloneRefs(run);
+    const credential = credentialFrom(credentialResult);
+    const clone = (ref: string | undefined) =>
+      shallowCloneRepo({ ...target, ref, credential, runId: `${prefix}-${runId}` });
+    try {
+      cloned = await clone(refs.primary);
+    } catch (err) {
+      const branchMissing =
+        err instanceof RepoCloneError && (err.kind === 'ref_not_found' || err.kind === 'not_found');
+      if (refs.fallback !== undefined && refs.fallback !== refs.primary && branchMissing) {
+        log.warn(`${prefix}: primary-ref clone failed, falling back`, { runId, primary: refs.primary });
+        try {
+          cloned = await clone(refs.fallback);
+        } catch (err2) {
+          const message = err2 instanceof RepoCloneError ? err2.message : `Clone failed: ${String(err2)}`;
+          await fail('clone_failed', message);
+          return;
+        }
+      } else {
+        const message = err instanceof RepoCloneError ? err.message : `Clone failed: ${String(err)}`;
+        await fail('clone_failed', message);
+        return;
+      }
+    }
+    }
+    cleanupRepo = cloned.cleanup;
+    clonedRepoRoot = cloned.repoRoot;
+
+    // Read the project out of its Y.Doc, then narrow to the export unit.
+    await updateRun({ status: 'reading_project', currentPhase: 'reading_project' });
+    let design = desc.readDesign
+      ? await desc.readDesign(run)
+      : await readProjectFromYjs(convex.hydration!);
+    design = desc.applyDesignFilter(design, run);
+    if (design.states.length === 0) {
+      await fail('empty_design', desc.emptyDesignMessage);
+      return;
+    }
+
+    // Load + parse the design system (may be null for plain-HTML projects).
+    let parsedDs: ParsedDs | null = null;
+    try {
+      const ds = await convex.getDs();
+      if (ds) parsedDs = parseDs(ds);
+    } catch (err) {
+      log.warn(`${prefix} getDsForRun failed (continuing without DS scope)`, { runId, error: String(err) });
+    }
+
+    // Refinement text: the latest user/message turn.
+    const refinementText = isRefinement
+      ? [...existingTurns].reverse().find((t) => t.role === 'user' && t.kind === 'message')?.content
+      : undefined;
+
+    // Resolve any extra credentials/config the tools need (e.g. a native
+    // destination's integration token), failing cleanly before running the agent.
+    let extras: unknown = undefined;
+    if (desc.resolveExtraContext) {
+      const resolved = await desc.resolveExtraContext(run);
+      if (!resolved.ok) {
+        await fail(resolved.phase, resolved.message);
+        return;
+      }
+      extras = resolved.extras;
+    }
+
+    // Run the agent.
+    await updateRun({ status: 'generating', currentPhase: 'generating' });
+    const { tools, outcome } = desc.buildTools({
+      runId,
+      repoRoot: cloned.repoRoot,
+      writeApi: makeGitWriteApi(repoRefForTools, accessToken, credentialScope),
+      design,
+      parsedDs,
+      run,
+      updateRun,
+      getStatus: convex.getStatus,
+      extras,
+    });
+
+    let result: AgentRunResult;
+    try {
+      result = await runOutboundAgent({
+        anthropicApiKey: apiKey,
+        model: MODEL,
+        systemPrompt: desc.buildSystemPrompt(run),
+        userMessage: desc.buildUserMessage({ isRefinement, refinementText, run }),
+        tools,
+        logLabel: `${prefix}:${runId}`,
+        callbacks: {
+          getStatus: convex.getStatus,
+          appendTurn,
+          drainQueued: convex.drainQueued,
+        },
+      });
+    } catch (err) {
+      if (isStaleAttemptError(err)) {
+        log.info(`${prefix} run superseded — bowing out`, { runId });
+        return;
+      }
+      throw err;
+    }
+
+    // Terminal disposition (family-specific).
+    await desc.finalize({
+      run,
+      result,
+      outcome,
+      updateRun,
+      fail,
+      repoRoot: clonedRepoRoot,
+      folderHashes: materializedHashes,
+    });
+  } catch (err) {
+    if (isStaleAttemptError(err)) {
+      log.info(`${prefix} run superseded — bowing out`, { runId });
+      return;
+    }
+    // Cancel that landed during a bare phase transition (clone/read/generate,
+    // outside the agent loop): the terminal-state guard raised a
+    // `cancel-state-transition` CONFLICT. Finalize the clean cancelled state
+    // (idle is permitted from cancel_requested) instead of a raw worker error.
+    if (isCancelStateError(err)) {
+      log.info(`${prefix} run cancelled during phase transition`, { runId });
+      try {
+        await updateRun({ status: 'idle', currentPhase: 'cancelled' });
+      } catch (e) {
+        if (!isStaleAttemptError(e)) log.warn(`${prefix} cancel-finalize write failed`, { runId, error: String(e) });
+      }
+      return;
+    }
+    if (err instanceof ProjectTooLargeError) {
+      await fail('project_too_large', err.message);
+      return;
+    }
+    log.errorWithCause(`${prefix} run crashed`, err, { runId });
+    await fail(
+      'worker_error',
+      `The ${desc.kind} worker hit an unexpected error: ${describeError(err)}`,
+    );
+  } finally {
+    if (cleanupRepo) {
+      try {
+        await cleanupRepo();
+      } catch (err) {
+        log.error(`${prefix} repo cleanup failed`, { runId, error: String(err) });
+      }
+    }
+    // Belt-and-braces temp wipe.
+    try {
+      await fs.rm(`/tmp/journey-cache/${prefix}-${runId}`, { recursive: true, force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+}

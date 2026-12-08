@@ -1,0 +1,191 @@
+name: extension-release
+
+# Publishes the Trace browser extension to both stores.
+#
+#   git tag extension-v0.2.0 && git push origin extension-v0.2.0
+#
+# Chrome is UNLISTED (in the store, installable by link, not searchable) and
+# Firefox is LISTED on AMO. Both are store-hosted, so users get automatic
+# updates and neither needs developer mode — which is what unblocks deleting the
+# server-side Chromium capture path (see .claude/docs/trace.md).
+#
+# Visibility is a per-store dashboard setting that persists across API
+# publishes; this workflow never touches it.
+#
+# AMO publishes automatically. CHROME IS DELIBERATELY MANUAL: its API needs a
+# GCP project, an OAuth client and a refresh token that silently expires after
+# 7 days unless the consent screen is published — a lot of moving parts, and a
+# reuse-the-wrong-project mistake risks the OAuth app behind Google sign-in, all
+# to save one drag-and-drop a few times a year. Instead the run ends by opening
+# an issue assigned to the maintainer, which GitHub emails, with the package
+# attached to the run. Set the four CWS_* secrets to switch it on.
+
+on:
+  push:
+    tags:
+      - 'extension-v*'
+  # Dispatch runs build, typecheck and package, then stop before both upload
+  # steps — a dry run of everything that can fail locally.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # For the manual-upload reminder issue at the foot of the job.
+  issues: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/')
+        # The manifests take their version from package.json at build time, so
+        # package.json is the one that decides what the stores receive. A tag
+        # that disagrees with it means someone bumped one and not the other, and
+        # both stores reject a re-upload of an existing version number — better
+        # to fail here than halfway through publishing to one of the two.
+        run: |
+          TAG="${GITHUB_REF_NAME#extension-v}"
+          PKG="$(node -p 'require("./package.json").version')"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME implies version $TAG, package.json says $PKG"
+            exit 1
+          fi
+          echo "version=$PKG" >> "$GITHUB_ENV"
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build (release) and package
+        # --release refuses to bake a non-prod Convex/editor URL into a store
+        # build, and pins the Convex host permission. See build.mjs.
+        run: node build.mjs --release --zip --source-zip
+
+      - name: Check vendored build inputs are committed
+        # build.mjs re-copies the app's token CSS into vendor/styles on every
+        # build. A diff here means the app's tokens moved and the committed copy
+        # was never refreshed — which would ship the extension with stale
+        # colours, and (worse) make AMO's source archive disagree with what a
+        # reviewer rebuilds from it.
+        run: |
+          if ! git diff --exit-code -- vendor/; then
+            echo "::error::vendor/ is out of date — run 'node build.mjs' and commit the result"
+            exit 1
+          fi
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: extension-packages
+          path: extension/dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish to Chrome Web Store
+        # Off unless all four secrets exist. `secrets` can't be used in a job-level
+        # `if`, so the gate is an env var tested here.
+        if: startsWith(github.ref, 'refs/tags/') && env.CWS_CLIENT_ID != ''
+        env:
+          CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.CWS_CLIENT_SECRET }}
+          REFRESH_TOKEN: ${{ secrets.CWS_REFRESH_TOKEN }}
+          ITEM_ID: ${{ secrets.CWS_EXTENSION_ID }}
+        run: |
+          set -euo pipefail
+
+          TOKEN="$(curl -sf -X POST https://oauth2.googleapis.com/token \
+            -d "client_id=$CLIENT_ID" \
+            -d "client_secret=$CLIENT_SECRET" \
+            -d "refresh_token=$REFRESH_TOKEN" \
+            -d 'grant_type=refresh_token' | jq -r .access_token)"
+
+          UPLOAD="$(curl -sf -X PUT \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'x-goog-api-version: 2' \
+            -T "dist/statecraft-trace-chrome-${{ env.version }}.zip" \
+            "https://www.googleapis.com/upload/chromewebstore/v1.1/items/$ITEM_ID")"
+          echo "$UPLOAD" | jq .
+
+          # The upload endpoint returns HTTP 200 even when it rejected the
+          # package; the real verdict is in uploadState, so curl -f is not
+          # enough on its own.
+          STATE="$(echo "$UPLOAD" | jq -r .uploadState)"
+          if [ "$STATE" != "SUCCESS" ]; then
+            echo "::error::Chrome upload finished in state $STATE"
+            exit 1
+          fi
+
+          curl -sf -X POST \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'x-goog-api-version: 2' \
+            -H 'Content-Length: 0' \
+            "https://www.googleapis.com/chromewebstore/v1.1/items/$ITEM_ID/publish" | jq .
+
+      - name: Publish to addons.mozilla.org
+        if: startsWith(github.ref, 'refs/tags/')
+        # --upload-source-code is required because the submitted files come out
+        # of a bundler: AMO reviewers rebuild from this archive and diff it
+        # against the upload. extension/REVIEWERS.md carries the instructions.
+        #
+        # --approval-timeout 0 returns as soon as the version is submitted. A
+        # listed submission waits on human review, which can take days; blocking
+        # a CI job on that would only ever time out.
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          npx --yes web-ext@8 sign \
+            --channel=listed \
+            --source-dir=dist/firefox \
+            --upload-source-code="dist/statecraft-trace-source-${{ env.version }}.zip" \
+            --approval-timeout=0
+
+      - name: Remind me to upload the Chrome package
+        # Only when Chrome publishing is off. Assigned deliberately: GitHub always
+        # emails an assignee, whereas a plain new issue only notifies if you happen
+        # to be watching the repo — and the whole point is the email.
+        if: startsWith(github.ref, 'refs/tags/') && env.CWS_CLIENT_ID == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CWS_CLIENT_ID: ${{ secrets.CWS_CLIENT_ID }}
+          VERSION: ${{ env.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue create \
+            --title "Upload Statecraft Trace $VERSION to the Chrome Web Store" \
+            --assignee "${{ github.actor }}" \
+            --body "$(cat <<EOF
+          Firefox $VERSION has been submitted to AMO automatically. Chrome is manual.
+
+          **1.** Download \`extension-packages\` from the run:
+          $RUN_URL
+
+          **2.** Upload \`statecraft-trace-chrome-$VERSION.zip\` at
+          https://chrome.google.com/webstore/devconsole → Statecraft Trace → Package → Upload new package
+
+          **3.** Submit for review. Visibility (Unlisted) persists — don't touch it.
+
+          ---
+
+          The zip is already a \`--release\` build: prod URLs, host permission pinned
+          to the one Convex deployment, and no \`key\` field. Nothing to rebuild.
+
+          Chrome publishing is deliberately not automated — see the header comment in
+          \`.github/workflows/extension-release.yml\`. Close this once uploaded.
+          EOF
+          )"

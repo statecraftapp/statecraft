@@ -1,0 +1,2693 @@
+name: Vibe
+slug: vibe
+
+source:
+  live: true
+
+# ---------------------------------------------------------------------------
+# Vibe is monday.com's design system (github.com/mondaycom/vibe). It is a Lerna
+# monorepo: `@vibe/core` is a thin barrel that re-exports ~57 sibling packages
+# under `packages/components/*`, each of which publishes only a built `dist/`.
+# Nothing is built in a fresh checkout, so every `@vibe/<name>` import would
+# resolve to a missing file.
+#
+# Rather than running `lerna run build` (57 rollup builds) before every bundle,
+# this manifest reproduces the alias table the repo's OWN Storybook uses to
+# build the same graph straight from source — see
+# `packages/docs/.storybook/main.ts`, which this list is copied from. That file
+# is the repo's authority on how to compile Vibe from source, including the two
+# awkward parts: `@vibe/style/dist/index.min.css` (a sass build artefact that
+# does not exist here) points at `packages/style/src/index.scss`, and the
+# component SCSS's webpack-flavoured `@import "~@vibe/style/dist/mixins"` needs
+# the literal `~`-prefixed specifier aliased for Vite's sass pipeline.
+# ---------------------------------------------------------------------------
+
+build:
+  framework: react
+
+  # Two halves. `@vibe/core` is the component barrel. The icon set is a
+  # separate package (`@vibe/icons`, 276 SVG components) that `@vibe/core` does
+  # not re-export, and a monday board is mostly chrome — board / group / person
+  # / status / filter / sort glyphs. It cannot be a second `export *`: a name
+  # two star lines both carry is EXCLUDED by the ESM spec, not merged, and the
+  # icon set collides with the component barrel on Menu, Search, Table, Text,
+  # Link, Info, Status and Divider. So icons are re-exported one by one under an
+  # `Icon` prefix, which also reads correctly in state JSX: `<IconBoard />`.
+  entrySource: |
+    // @vibe/style's token sheet, imported here rather than left to
+    // `packages/core/src/style-imports.ts`. That file is a `.ts` module whose
+    // only statement is a CSS import, and `packages/core/package.json` lists
+    // `sideEffects` as `["*.scss", "*.css", …]` — a .ts file is not on the
+    // list, so rollup treats it as side-effect-free and drops it. The build
+    // stays green and every `--primary-color` / `--border-radius-small` /
+    // `--box-shadow-*` reference in the component CSS resolves to nothing:
+    // 116 of the bundle's 148 custom properties were undeclared before this
+    // line existed.
+    import "./packages/style/src/index.scss";
+
+    export * from "./packages/core/src/index";
+
+    export { default as IconActivity } from "./packages/icons/src/react/Activity";
+    export { default as IconAdd } from "./packages/icons/src/react/Add";
+    export { default as IconAddSmall } from "./packages/icons/src/react/AddSmall";
+    export { default as IconAddUpdate } from "./packages/icons/src/react/AddUpdate";
+    export { default as IconApps } from "./packages/icons/src/react/Apps";
+    export { default as IconArchive } from "./packages/icons/src/react/Archive";
+    export { default as IconAttach } from "./packages/icons/src/react/Attach";
+    export { default as IconBoard } from "./packages/icons/src/react/Board";
+    export { default as IconBoardPrivate } from "./packages/icons/src/react/BoardPrivate";
+    export { default as IconBolt } from "./packages/icons/src/react/Bolt";
+    export { default as IconBroadcast } from "./packages/icons/src/react/Broadcast";
+    export { default as IconCalendar } from "./packages/icons/src/react/Calendar";
+    export { default as IconChart } from "./packages/icons/src/react/Chart";
+    export { default as IconCheck } from "./packages/icons/src/react/Check";
+    export { default as IconCheckList } from "./packages/icons/src/react/CheckList";
+    export { default as IconCheckbox } from "./packages/icons/src/react/Checkbox";
+    export { default as IconClear } from "./packages/icons/src/react/Clear";
+    export { default as IconClose } from "./packages/icons/src/react/Close";
+    export { default as IconCloseSmall } from "./packages/icons/src/react/CloseSmall";
+    export { default as IconCollapse } from "./packages/icons/src/react/Collapse";
+    export { default as IconComment } from "./packages/icons/src/react/Comment";
+    export { default as IconDashboard } from "./packages/icons/src/react/Dashboard";
+    export { default as IconDelete } from "./packages/icons/src/react/Delete";
+    export { default as IconDoc } from "./packages/icons/src/react/Doc";
+    export { default as IconDrag } from "./packages/icons/src/react/Drag";
+    export { default as IconDropdown } from "./packages/icons/src/react/Dropdown";
+    export { default as IconDropdownChevronDown } from "./packages/icons/src/react/DropdownChevronDown";
+    export { default as IconDropdownChevronLeft } from "./packages/icons/src/react/DropdownChevronLeft";
+    export { default as IconDropdownChevronRight } from "./packages/icons/src/react/DropdownChevronRight";
+    export { default as IconDropdownChevronUp } from "./packages/icons/src/react/DropdownChevronUp";
+    export { default as IconDuplicate } from "./packages/icons/src/react/Duplicate";
+    export { default as IconEdit } from "./packages/icons/src/react/Edit";
+    export { default as IconEmail } from "./packages/icons/src/react/Email";
+    export { default as IconEmoji } from "./packages/icons/src/react/Emoji";
+    export { default as IconExpand } from "./packages/icons/src/react/Expand";
+    export { default as IconFavorite } from "./packages/icons/src/react/Favorite";
+    export { default as IconFile } from "./packages/icons/src/react/File";
+    export { default as IconFiles } from "./packages/icons/src/react/Files";
+    export { default as IconFilter } from "./packages/icons/src/react/Filter";
+    export { default as IconForm } from "./packages/icons/src/react/Form";
+    export { default as IconGallery } from "./packages/icons/src/react/Gallery";
+    export { default as IconGantt } from "./packages/icons/src/react/Gantt";
+    export { default as IconGroup } from "./packages/icons/src/react/Group";
+    export { default as IconHelp } from "./packages/icons/src/react/Help";
+    export { default as IconHide } from "./packages/icons/src/react/Hide";
+    export { default as IconHome } from "./packages/icons/src/react/Home";
+    export { default as IconInbox } from "./packages/icons/src/react/Inbox";
+    export { default as IconInfo } from "./packages/icons/src/react/Info";
+    export { default as IconIntegrations } from "./packages/icons/src/react/Integrations";
+    export { default as IconInvite } from "./packages/icons/src/react/Invite";
+    export { default as IconItem } from "./packages/icons/src/react/Item";
+    export { default as IconLink } from "./packages/icons/src/react/Link";
+    export { default as IconLocation } from "./packages/icons/src/react/Location";
+    export { default as IconMenu } from "./packages/icons/src/react/Menu";
+    export { default as IconMention } from "./packages/icons/src/react/Mention";
+    export { default as IconMondayLogoOutline } from "./packages/icons/src/react/MondayLogoOutline";
+    export { default as IconMoreActions } from "./packages/icons/src/react/MoreActions";
+    export { default as IconMove } from "./packages/icons/src/react/Move";
+    export { default as IconMoveArrowRight } from "./packages/icons/src/react/MoveArrowRight";
+    export { default as IconMyWeek } from "./packages/icons/src/react/MyWeek";
+    export { default as IconNavigationChevronDown } from "./packages/icons/src/react/NavigationChevronDown";
+    export { default as IconNavigationChevronLeft } from "./packages/icons/src/react/NavigationChevronLeft";
+    export { default as IconNavigationChevronRight } from "./packages/icons/src/react/NavigationChevronRight";
+    export { default as IconNavigationChevronUp } from "./packages/icons/src/react/NavigationChevronUp";
+    export { default as IconNotifications } from "./packages/icons/src/react/Notifications";
+    export { default as IconNumbers } from "./packages/icons/src/react/Numbers";
+    export { default as IconPerson } from "./packages/icons/src/react/Person";
+    export { default as IconPersonRound } from "./packages/icons/src/react/PersonRound";
+    export { default as IconPin } from "./packages/icons/src/react/Pin";
+    export { default as IconRobot } from "./packages/icons/src/react/Robot";
+    export { default as IconSearch } from "./packages/icons/src/react/Search";
+    export { default as IconSend } from "./packages/icons/src/react/Send";
+    export { default as IconSettings } from "./packages/icons/src/react/Settings";
+    export { default as IconShow } from "./packages/icons/src/react/Show";
+    export { default as IconSort } from "./packages/icons/src/react/Sort";
+    export { default as IconSortAscending } from "./packages/icons/src/react/SortAscending";
+    export { default as IconSortDescending } from "./packages/icons/src/react/SortDescending";
+    export { default as IconStatus } from "./packages/icons/src/react/Status";
+    export { default as IconSubitems } from "./packages/icons/src/react/Subitems";
+    export { default as IconTable } from "./packages/icons/src/react/Table";
+    export { default as IconTags } from "./packages/icons/src/react/Tags";
+    export { default as IconTeam } from "./packages/icons/src/react/Team";
+    export { default as IconText } from "./packages/icons/src/react/Text";
+    export { default as IconTime } from "./packages/icons/src/react/Time";
+    export { default as IconTimeline } from "./packages/icons/src/react/Timeline";
+    export { default as IconUpdate } from "./packages/icons/src/react/Update";
+    export { default as IconUpload } from "./packages/icons/src/react/Upload";
+    export { default as IconWarning } from "./packages/icons/src/react/Warning";
+    export { default as IconWorkspace } from "./packages/icons/src/react/Workspace";
+    export { default as IconAlignCenter } from "./packages/icons/src/react/AlignCenter";
+    export { default as IconAlignLeft } from "./packages/icons/src/react/AlignLeft";
+    export { default as IconBold } from "./packages/icons/src/react/Bold";
+    export { default as IconBullet } from "./packages/icons/src/react/Bullet";
+    export { default as IconBullets } from "./packages/icons/src/react/Bullets";
+    export { default as IconColumn } from "./packages/icons/src/react/Column";
+    export { default as IconDescription } from "./packages/icons/src/react/Description";
+    export { default as IconDivider } from "./packages/icons/src/react/Divider";
+    export { default as IconDueDate } from "./packages/icons/src/react/DueDate";
+    export { default as IconFolder } from "./packages/icons/src/react/Folder";
+    export { default as IconHighlight } from "./packages/icons/src/react/Highlight";
+    export { default as IconItalic } from "./packages/icons/src/react/Italic";
+    export { default as IconLongText } from "./packages/icons/src/react/LongText";
+    export { default as IconQuote } from "./packages/icons/src/react/Quote";
+    export { default as IconRedo } from "./packages/icons/src/react/Redo";
+    export { default as IconReply } from "./packages/icons/src/react/Reply";
+    export { default as IconShortText } from "./packages/icons/src/react/ShortText";
+    export { default as IconStrikethroughS } from "./packages/icons/src/react/StrikethroughS";
+    export { default as IconTextBig } from "./packages/icons/src/react/TextBig";
+    export { default as IconTextFormatting } from "./packages/icons/src/react/TextFormatting";
+    export { default as IconTextSmall } from "./packages/icons/src/react/TextSmall";
+    export { default as IconThumbsDown } from "./packages/icons/src/react/ThumbsDown";
+    export { default as IconThumbsUp } from "./packages/icons/src/react/ThumbsUp";
+    export { default as IconUnderline } from "./packages/icons/src/react/Underline";
+    export { default as IconUndo } from "./packages/icons/src/react/Undo";
+    export { default as IconWorkflow } from "./packages/icons/src/react/Workflow";
+
+  # Vibe ships no body baseline — `@vibe/style` writes the token custom
+  # properties onto `:root` and stops there. monday.com's own app supplies the
+  # page background, the body font and border-box. Without this every frame
+  # renders in the UA's Times New Roman on transparent white, and `.vibe-*`
+  # widths overflow by their own padding.
+  frameSource: |
+    import type { ReactNode } from 'react';
+
+    const BASE_CSS = [
+      '*, *::before, *::after { box-sizing: border-box; }',
+      'html, body { margin: 0; padding: 0; height: 100%; }',
+      'body {',
+      '  font-family: var(--font-family);',
+      '  font-size: var(--font-size-general-label);',
+      '  background-color: var(--primary-background-color);',
+      '  color: var(--primary-text-color);',
+      '  -webkit-font-smoothing: var(--font-smoothing-webkit);',
+      '}',
+    ].join('\n');
+
+    export default function StatecraftFrame({ children }: { children: ReactNode }) {
+      return (
+        <>
+          <style>{BASE_CSS}</style>
+          {children}
+        </>
+      );
+    }
+  frameLanguage: tsx
+
+  # Every `*.module.scss` in the repo is compiled by Vite's sass pipeline.
+  extraPackages:
+    sass: "^1.77.0"
+
+install:
+  # Two things are going on here.
+  #
+  # 1. The install itself is ordinary: yarn classic workspaces at the repo
+  #    root, with `--ignore-scripts` so the root postinstall (`lerna run build`
+  #    over shared / icons / hooks / storybook-components) is skipped — this
+  #    manifest aliases all four to source, so their `dist/` is never read.
+  #
+  # 2. `installCwd` is `./packages` — a plain directory with no `package.json`
+  #    and no `.nvmrc` — and the command `cd`s back up. That is deliberate.
+  #    Statecraft reads the Node pin from the install cwd, and this repo's
+  #    root `.nvmrc` says `v20.12`, which is below Vite 7's floor
+  #    (^20.19 || >=22.12). Statecraft would refuse the build with "Node
+  #    version too old for the bundler" and suggest raising the pin — but the
+  #    pin is correct for Vibe's own build and is not ours to change. Pointing
+  #    the pin lookup at a directory that declares none lets the bundle build
+  #    under the daemon's Node, which is what Vite 7 needs, and leaves the
+  #    repo's own toolchain contract untouched.
+  installCwd: ./packages
+  #
+  # The command pins Yarn 1 explicitly. This repo carries a v1 `yarn.lock` and
+  # v1 workspaces, but a modern machine's `yarn` on PATH is Berry, which
+  # rejects `--ignore-scripts` outright and would rewrite the lockfile.
+  # `--pure-lockfile` is Yarn 1's read-but-don't-write flag, so the install
+  # leaves `yarn.lock` byte-identical.
+  installCommand: cd .. && npx --yes yarn@1.22.22 install --ignore-scripts --pure-lockfile
+
+# Figtree (body) and Poppins (headings) are what `--font-family` /
+# `--title-font-family` name, and `@vibe/style` declares no @font-face for
+# either — monday.com's app loads them itself.
+stylesheets:
+  - "https://fonts.googleapis.com/css2?family=Figtree:ital,wght@0,300..900;1,300..900&family=Poppins:wght@300;400;500;600;700&display=swap"
+
+aliases:
+  - name: "@vibe/style/dist/index.min.css"
+    path: ./packages/style/src/index.scss
+  - name: "@vibe/style/dist"
+    path: ./packages/style/src
+  - name: "~@vibe/style/dist/mixins"
+    path: ./packages/style/src/mixins
+  - name: "~@vibe/style/dist/functions"
+    path: ./packages/style/src/functions
+  - name: "~@vibe/style"
+    path: ./packages/style
+  - name: "@vibe/style"
+    path: ./packages/style/src
+  - name: "@vibe/shared"
+    path: ./packages/shared/src
+  - name: "@vibe/hooks"
+    path: ./packages/hooks/src/index.ts
+  - name: "@vibe/icons/meta"
+    path: ./packages/icons/src/iconsMetaData.ts
+  - name: "@vibe/icons"
+    path: ./packages/icons/src/react/index.ts
+  - name: "@vibe/core/next"
+    path: ./packages/core/src/components/next.ts
+  - name: "@vibe/list/next"
+    path: ./packages/components/list/src/next/index.ts
+  - name: "@vibe/core"
+    path: ./packages/core/src/index.ts
+  - name: "@vibe/base"
+    path: ./packages/base/src/index.ts
+  - name: "@vibe/a11y"
+    path: ./packages/components/a11y/src/index.ts
+  - name: "@vibe/accordion"
+    path: ./packages/components/accordion/src/index.ts
+  - name: "@vibe/alert-banner"
+    path: ./packages/components/alert-banner/src/index.ts
+  - name: "@vibe/attention-box"
+    path: ./packages/components/attention-box/src/index.ts
+  - name: "@vibe/avatar"
+    path: ./packages/components/avatar/src/index.ts
+  - name: "@vibe/avatar-group"
+    path: ./packages/components/avatar-group/src/index.ts
+  - name: "@vibe/badge"
+    path: ./packages/components/badge/src/index.ts
+  - name: "@vibe/base-list"
+    path: ./packages/components/base-list/src/index.ts
+  - name: "@vibe/breadcrumbs"
+    path: ./packages/components/breadcrumbs/src/index.ts
+  - name: "@vibe/button"
+    path: ./packages/components/button/src/index.ts
+  - name: "@vibe/button-group"
+    path: ./packages/components/button-group/src/index.ts
+  - name: "@vibe/checkbox"
+    path: ./packages/components/checkbox/src/index.ts
+  - name: "@vibe/chips"
+    path: ./packages/components/chips/src/index.ts
+  - name: "@vibe/clickable"
+    path: ./packages/components/clickable/src/index.ts
+  - name: "@vibe/color-picker"
+    path: ./packages/components/color-picker/src/index.ts
+  - name: "@vibe/combobox"
+    path: ./packages/components/combobox/src/index.ts
+  - name: "@vibe/counter"
+    path: ./packages/components/counter/src/index.ts
+  - name: "@vibe/date-picker"
+    path: ./packages/components/date-picker/src/index.ts
+  - name: "@vibe/dialog"
+    path: ./packages/components/dialog/src/index.ts
+  - name: "@vibe/divider"
+    path: ./packages/components/divider/src/index.ts
+  - name: "@vibe/dropdown"
+    path: ./packages/components/dropdown/src/index.ts
+  - name: "@vibe/editable"
+    path: ./packages/components/editable/src/index.ts
+  - name: "@vibe/empty-state"
+    path: ./packages/components/empty-state/src/index.ts
+  - name: "@vibe/expand-collapse"
+    path: ./packages/components/expand-collapse/src/index.ts
+  - name: "@vibe/formatted-number"
+    path: ./packages/components/formatted-number/src/index.ts
+  - name: "@vibe/icon"
+    path: ./packages/components/icon/src/index.ts
+  - name: "@vibe/icon-button"
+    path: ./packages/components/icon-button/src/index.ts
+  - name: "@vibe/info"
+    path: ./packages/components/info/src/index.ts
+  - name: "@vibe/label"
+    path: ./packages/components/label/src/index.ts
+  - name: "@vibe/layer"
+    path: ./packages/components/layer/src/index.ts
+  - name: "@vibe/layout"
+    path: ./packages/components/layout/src/index.ts
+  - name: "@vibe/link"
+    path: ./packages/components/link/src/index.ts
+  - name: "@vibe/list"
+    path: ./packages/components/list/src/index.ts
+  - name: "@vibe/loader"
+    path: ./packages/components/loader/src/index.ts
+  - name: "@vibe/menu"
+    path: ./packages/components/menu/src/index.ts
+  - name: "@vibe/menu-button"
+    path: ./packages/components/menu-button/src/index.ts
+  - name: "@vibe/modal"
+    path: ./packages/components/modal/src/index.ts
+  - name: "@vibe/progress-bars"
+    path: ./packages/components/progress-bars/src/index.ts
+  - name: "@vibe/radio-button"
+    path: ./packages/components/radio-button/src/index.ts
+  - name: "@vibe/search"
+    path: ./packages/components/search/src/index.ts
+  - name: "@vibe/skeleton"
+    path: ./packages/components/skeleton/src/index.ts
+  - name: "@vibe/slider"
+    path: ./packages/components/slider/src/index.ts
+  - name: "@vibe/split-button"
+    path: ./packages/components/split-button/src/index.ts
+  - name: "@vibe/table"
+    path: ./packages/components/table/src/index.ts
+  - name: "@vibe/tabs"
+    path: ./packages/components/tabs/src/index.ts
+  - name: "@vibe/text-inputs"
+    path: ./packages/components/text-inputs/src/index.ts
+  - name: "@vibe/text-with-highlight"
+    path: ./packages/components/text-with-highlight/src/index.ts
+  - name: "@vibe/theme-provider"
+    path: ./packages/components/theme-provider/src/index.ts
+  - name: "@vibe/tipseen"
+    path: ./packages/components/tipseen/src/index.ts
+  - name: "@vibe/toast"
+    path: ./packages/components/toast/src/index.ts
+  - name: "@vibe/toggle"
+    path: ./packages/components/toggle/src/index.ts
+  - name: "@vibe/tooltip"
+    path: ./packages/components/tooltip/src/index.ts
+  - name: "@vibe/transitions"
+    path: ./packages/components/transitions/src/index.ts
+  - name: "@vibe/typography"
+    path: ./packages/components/typography/src/index.ts
+  - name: "@vibe/virtualized-grid"
+    path: ./packages/components/virtualized-grid/src/index.ts
+  - name: "@vibe/virtualized-list"
+    path: ./packages/components/virtualized-list/src/index.ts
+  - name: "@vibe/wizard"
+    path: ./packages/components/wizard/src/index.ts
+
+docs: |
+  Vibe is monday.com's design system (`@vibe/core`, github.com/mondaycom/vibe).
+  These frames rebuild monday.com's own work-management UI — boards, groups,
+  items, columns, item panels — out of Vibe's real components.
+
+  ## Tokens, not values
+
+  Every colour, radius, shadow and type ramp is a CSS custom property declared
+  on `:root` by `@vibe/style`. Write `var(--…)`, never a hex.
+
+  - Surfaces: `--primary-background-color` (white), `--secondary-background-color`,
+    `--grey-background-color` / `--allgrey-background-color` (#f6f7fb, the app
+    canvas behind a board), `--ui-background-color` (#e7e9ef, hover fills),
+    `--inverted-color-background` (#323338, the left rail).
+  - Text: `--primary-text-color` (#323338), `--secondary-text-color` (#676879,
+    every column header and meta line in monday), `--text-color-on-inverted`,
+    `--text-color-on-primary`, `--disabled-text-color`, `--placeholder-color`,
+    `--icon-color`, `--link-color`.
+  - Lines: `--layout-border-color` (#d0d4e4 — board grid lines),
+    `--ui-border-color` (#c3c6d4 — control borders).
+  - Brand/state: `--primary-color` (#0073ea, monday blue), `--primary-hover-color`,
+    `--primary-selected-color`, `--positive-color`, `--negative-color`,
+    `--warning-color`.
+  - Radius: `--border-radius-small` (4px), `--border-radius-medium` (8px),
+    `--border-radius-big` (16px). Shadow: `--box-shadow-xs` / `-small` /
+    `-medium` / `-large`.
+  - Type is a **font shorthand**, not a size: `--font-text1-normal` (16/22),
+    `--font-text2-normal` (14/20 — the board's default), `--font-text3-normal`
+    (12/16), each with `-medium` (600) and `-bold` (700) siblings, plus
+    `--font-h1-bold` … `--font-h3-light`. Write `font: var(--font-text2-medium)`.
+    The families are `--font-family` (Figtree) and `--title-font-family`
+    (Poppins).
+  - Spacing is a numeric scale: `--space-2` `--space-4` `--space-8` `--space-12`
+    `--space-16` `--space-20` `--space-24` `--space-32` `--space-40`
+    `--space-48` `--space-64` `--space-80`. There is no `--spacing-*`.
+
+  A note on this manifest's `tokens:` block: a declared token becomes a CSS
+  custom property named `--<prefix>-<key>`, so a key whose name equals one Vibe
+  already defines (`stuck-red`, `8`, `h1`) emits `--color-stuck-red:
+  var(--color-stuck-red)` — a self-reference, which CSS resolves to nothing and
+  which DELETES the real variable for the whole frame. The content colours below
+  are therefore declared as literal hex and the spacing scale as literal px.
+
+  ## Content colours — this is how a monday status cell is coloured
+
+  monday's status / dropdown / label columns are painted from a fixed palette
+  Vibe calls **content colours**. Each is `--color-<name>` with `-hover` and
+  `-selected` siblings. The names are not decorative — they are the same
+  strings the monday API returns:
+
+  `grass_green` `done-green` (#00c875) `bright-green` `saladish` `egg_yolk`
+  `working_orange` (#fdab3d) `dark-orange` `peach` `sunset` `stuck-red`
+  (#df2f4a) `dark-red` `sofia_pink` `lipstick` `bubble` `purple` `dark_purple`
+  `berry` `dark_indigo` `indigo` `navy` `bright-blue` (#579bfc) `dark-blue`
+  `aquamarine` `chili-blue` `river` `winter` `explosive` `american_gray`
+  `blackish` `brown` `orchid` `tan` `sky` `coffee` `royal` `teal` `lavender`
+  `steel` `lilac` `pecan`.
+
+  Note the inconsistent separators (`done-green` but `working_orange`) — they
+  are copied from monday's own data and a typo silently paints nothing.
+
+  A status cell in monday is a **full-bleed coloured cell**, not a pill:
+
+  ```jsx
+  <div style={{ background: "var(--color-working_orange)",
+                color: "var(--text-color-on-inverted)",
+                font: "var(--font-text2-normal)",
+                display: "flex", alignItems: "center", justifyContent: "center",
+                height: "100%" }}>Working on it</div>
+  ```
+
+  ## Don'ts
+
+  - **Do not colour `<Label>` with a content colour.** Vibe's own guideline:
+    "Label will always appear in context next to the item it classifies… use
+    only UI colors, not content colors (like status colors)." `Label` is for
+    `new` / `beta` / `coming soon`. A status column is the cell above.
+  - Do not hand `Icon` a string. Vibe icons are components passed as values:
+    `<Icon icon={IconBoard} />`, `<Button leftIcon={IconAdd}>`,
+    `<IconButton icon={IconFilter} aria-label="Filter" />`. `icon="Board"` is
+    silently nothing.
+  - `Table` needs `columns`, `errorState` and `emptyState` — all three are
+    required props, and `columns` drives the grid track widths, so a
+    `TableRow`'s cells only line up with the header when the array is right.
+  - Do not restyle a Vibe component by fighting it with `className`. Reach for
+    its own props first: `Button kind="primary|secondary|tertiary"`,
+    `size="xxs|xs|small|medium|large"`, `color="primary|positive|negative|inverted"`.
+  - `Text` takes `type="text1|text2|text3"` and `weight="bold|medium|normal"`.
+    `Heading` takes `type="h1|h2|h3"`. Neither takes a font-size.
+  - `Flex` gap is a token word or a number: `gap="small"`, `gap={8}` — not a
+    CSS length string.
+  - `Box` padding/margin values are size words (`xs` `small` `medium` `large`
+    `xl` `xxl` `xxxl`), not numbers.
+  - `AvatarGroup` counts its children; `max` is where it collapses to `+N`.
+  - Everything here is presentational. There is no board engine — a sorted
+    board, a filtered board and an empty result are separate frames.
+
+  ## monday.com's real data model (developer.monday.com)
+
+  A **board** holds **groups**; a group holds **items**; an item has a value
+  for each of the board's **columns**; an item can have **subitems** and an
+  **updates** feed. Column types used in these frames: `status`, `people`,
+  `date`, `text`, `numbers`, `dropdown`, `timeline`, `priority` (a `status`
+  column by another name). Group colour is a content colour and is shown as
+  the group title's colour and the left edge of every row in it.
+
+
+scope:
+  - Accordion
+  - AccordionItem
+  - AlertBanner
+  - AlertBannerButton
+  - AlertBannerLink
+  - AlertBannerText
+  - AttentionBox
+  - Avatar
+  - AvatarGroup
+  - Badge
+  - Box
+  - BreadcrumbItem
+  - BreadcrumbMenu
+  - BreadcrumbMenuItem
+  - BreadcrumbsBar
+  - Button
+  - ButtonGroup
+  - Checkbox
+  - Chips
+  - Clickable
+  - ColorPicker
+  - ColorPickerContent
+  - ColorUtils
+  - Combobox
+  - Counter
+  - CustomSvgIcon
+  - DatePicker
+  - Dialog
+  - DialogContentContainer
+  - Divider
+  - Dropdown
+  - EditableHeading
+  - EditableText
+  - EmptyState
+  - ExpandCollapse
+  - Flex
+  - FormattedNumber
+  - GridKeyboardNavigationContext
+  - Heading
+  - HiddenText
+  - IconButton
+  - Info
+  - Label
+  - LayerProvider
+  - Link
+  - List
+  - ListItem
+  - ListItemAvatar
+  - ListItemIcon
+  - ListTitle
+  - Loader
+  - Menu
+  - MenuButton
+  - MenuDivider
+  - MenuGridItem
+  - MenuItem
+  - MenuItemButton
+  - MenuTitle
+  - Modal
+  - ModalBasicLayout
+  - ModalContent
+  - ModalFooter
+  - ModalFooterWizard
+  - ModalHeader
+  - ModalMedia
+  - ModalMediaLayout
+  - ModalSideBySideLayout
+  - MultiStepIndicator
+  - NumberField
+  - ProgressBar
+  - RadioButton
+  - Search
+  - Skeleton
+  - Slider
+  - SplitButton
+  - SplitButtonMenu
+  - Steps
+  - Tab
+  - TabList
+  - TabPanel
+  - TabPanels
+  - Table
+  - TableBody
+  - TableCell
+  - TableContainer
+  - TableHeader
+  - TableHeaderCell
+  - TableRow
+  - TableRowMenu
+  - TableVirtualizedBody
+  - TabsContext
+  - Text
+  - TextArea
+  - TextField
+  - TextWithHighlight
+  - ThemeProvider
+  - Tipseen
+  - TipseenContent
+  - TipseenMedia
+  - TipseenWizard
+  - Toast
+  - ToastButton
+  - ToastLink
+  - Toggle
+  - Tooltip
+  - TransitionView
+  - VirtualizedGrid
+  - VirtualizedList
+  - Icon
+  - IconActivity
+  - IconAdd
+  - IconAddSmall
+  - IconAddUpdate
+  - IconApps
+  - IconArchive
+  - IconAttach
+  - IconBoard
+  - IconBoardPrivate
+  - IconBolt
+  - IconBroadcast
+  - IconCalendar
+  - IconChart
+  - IconCheck
+  - IconCheckList
+  - IconCheckbox
+  - IconClear
+  - IconClose
+  - IconCloseSmall
+  - IconCollapse
+  - IconComment
+  - IconDashboard
+  - IconDelete
+  - IconDoc
+  - IconDrag
+  - IconDropdown
+  - IconDropdownChevronDown
+  - IconDropdownChevronLeft
+  - IconDropdownChevronRight
+  - IconDropdownChevronUp
+  - IconDuplicate
+  - IconEdit
+  - IconEmail
+  - IconEmoji
+  - IconExpand
+  - IconFavorite
+  - IconFile
+  - IconFiles
+  - IconFilter
+  - IconForm
+  - IconGallery
+  - IconGantt
+  - IconGroup
+  - IconHelp
+  - IconHide
+  - IconHome
+  - IconInbox
+  - IconInfo
+  - IconIntegrations
+  - IconInvite
+  - IconItem
+  - IconLink
+  - IconLocation
+  - IconMention
+  - IconMenu
+  - IconMondayLogoOutline
+  - IconMoreActions
+  - IconMove
+  - IconMoveArrowRight
+  - IconMyWeek
+  - IconNavigationChevronDown
+  - IconNavigationChevronLeft
+  - IconNavigationChevronRight
+  - IconNavigationChevronUp
+  - IconNotifications
+  - IconNumbers
+  - IconPerson
+  - IconPersonRound
+  - IconPin
+  - IconRobot
+  - IconSearch
+  - IconSend
+  - IconSettings
+  - IconShow
+  - IconSort
+  - IconSortAscending
+  - IconSortDescending
+  - IconStatus
+  - IconSubitems
+  - IconTable
+  - IconTags
+  - IconTeam
+  - IconText
+  - IconTime
+  - IconTimeline
+  - IconUpdate
+  - IconUpload
+  - IconWarning
+  - IconWorkflow
+  - IconWorkspace
+  - IconAlignCenter
+  - IconAlignLeft
+  - IconBold
+  - IconBullet
+  - IconBullets
+  - IconColumn
+  - IconDescription
+  - IconDivider
+  - IconDueDate
+  - IconFolder
+  - IconHighlight
+  - IconItalic
+  - IconLongText
+  - IconQuote
+  - IconRedo
+  - IconReply
+  - IconShortText
+  - IconStrikethroughS
+  - IconTextBig
+  - IconTextFormatting
+  - IconTextSmall
+  - IconThumbsDown
+  - IconThumbsUp
+  - IconUnderline
+  - IconUndo
+
+tokens:
+  colors:
+    primary: "var(--primary-color)"
+    primary-hover: "var(--primary-hover-color)"
+    primary-selected: "var(--primary-selected-color)"
+    text: "var(--primary-text-color)"
+    text-secondary: "var(--secondary-text-color)"
+    text-on-inverted: "var(--text-color-on-inverted)"
+    background: "var(--primary-background-color)"
+    background-grey: "var(--grey-background-color)"
+    background-ui: "var(--ui-background-color)"
+    background-inverted: "var(--inverted-color-background)"
+    border-layout: "var(--layout-border-color)"
+    border-ui: "var(--ui-border-color)"
+    positive: "var(--positive-color)"
+    negative: "var(--negative-color)"
+    warning: "var(--warning-color)"
+    link: "var(--link-color)"
+    done-green: "#00c875"
+    working_orange: "#fdab3d"
+    stuck-red: "#df2f4a"
+    grass_green: "#037f4c"
+    bright-green: "#9cd326"
+    saladish: "#cab641"
+    egg_yolk: "#ffcb00"
+    dark-orange: "#ff6d3b"
+    peach: "#ffadad"
+    sunset: "#ff7575"
+    dark-red: "#bb3354"
+    sofia_pink: "#e50073"
+    lipstick: "#ff5ac4"
+    bubble: "#faa1f1"
+    purple: "#9d50dd"
+    dark_purple: "#784bd1"
+    berry: "#7e3b8a"
+    dark_indigo: "#401694"
+    indigo: "#5559df"
+    navy: "#225091"
+    bright-blue: "#579bfc"
+    dark-blue: "#007eb5"
+    aquamarine: "#4eccc6"
+    chili-blue: "#66ccff"
+    river: "#74afcc"
+    winter: "#9aadbd"
+    explosive: "#c4c4c4"
+    american_gray: "#757575"
+    brown: "#7f5347"
+    orchid: "#e484bd"
+    tan: "#bca58a"
+    sky: "#a1e3f6"
+    coffee: "#cd9282"
+    royal: "#216edf"
+    teal: "#175a63"
+    lavender: "#bda8f9"
+    steel: "#a9bee8"
+    lilac: "#9d99b9"
+    pecan: "#563e3e"
+  spacing:
+    "2": "2px"
+    "4": "4px"
+    "8": "8px"
+    "12": "12px"
+    "16": "16px"
+    "20": "20px"
+    "24": "24px"
+    "32": "32px"
+    "40": "40px"
+    "48": "48px"
+    "64": "64px"
+    "80": "80px"
+  radii:
+    small: "var(--border-radius-small)"
+    medium: "var(--border-radius-medium)"
+    big: "var(--border-radius-big)"
+  shadows:
+    xs: "var(--box-shadow-xs)"
+    small: "var(--box-shadow-small)"
+    medium: "var(--box-shadow-medium)"
+    large: "var(--box-shadow-large)"
+  fontFamilies:
+    body: "var(--font-family)"
+    title: "var(--title-font-family)"
+
+components:
+  - label: "Button"
+    tagName: "Button"
+    category: "Actions"
+    snippet: "<Button kind=\"primary\">Button</Button>"
+    description: "monday's action button. One primary per screen."
+    usage: "Icons are passed as component values, not strings: `leftIcon={IconAdd}`. Replace the label with `loading` while an action is in flight rather than disabling it."
+    props:
+      - name: "kind"
+        type: "string"
+        label: "Kind"
+        group: "appearance"
+        defaultValue: "primary"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "secondary"
+            value: "secondary"
+          - label: "tertiary"
+            value: "tertiary"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "xxs"
+            value: "xxs"
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "color"
+        type: "string"
+        label: "Color"
+        group: "appearance"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "positive"
+            value: "positive"
+          - label: "negative"
+            value: "negative"
+          - label: "inverted"
+            value: "inverted"
+          - label: "brand"
+            value: "brand"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+      - name: "loading"
+        type: "boolean"
+        label: "Loading"
+        group: "state"
+      - name: "leftIcon"
+        type: "expression"
+        label: "Left icon"
+        group: "content"
+      - name: "rightIcon"
+        type: "expression"
+        label: "Right icon"
+        group: "content"
+      - name: "children"
+        type: "expression"
+        label: "Content"
+        group: "content"
+  - label: "Icon button"
+    tagName: "IconButton"
+    category: "Actions"
+    snippet: "<IconButton icon={IconMoreActions} aria-label=\"More actions\" />"
+    description: "Icon-only button. Every board row action in monday is one of these."
+    usage: "`aria-label` is required (kebab-case, not `ariaLabel`) \u2014 the button has no text. `active` is the pressed/open look used when the button opens a panel."
+    props:
+      - name: "kind"
+        type: "string"
+        label: "Kind"
+        group: "appearance"
+        defaultValue: "primary"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "secondary"
+            value: "secondary"
+          - label: "tertiary"
+            value: "tertiary"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "xxs"
+            value: "xxs"
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "icon"
+        type: "expression"
+        label: "Icon"
+        group: "content"
+      - name: "aria-label"
+        type: "string"
+        label: "Aria label"
+        group: "content"
+      - name: "active"
+        type: "boolean"
+        label: "Active"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+  - label: "Button group"
+    tagName: "ButtonGroup"
+    category: "Actions"
+    snippet: "<ButtonGroup options={[{ value: \"main\", text: \"Main table\" }, { value: \"kanban\", text: \"Kanban\" }]} value=\"main\" />"
+    props: []
+  - label: "Split button"
+    tagName: "SplitButton"
+    category: "Actions"
+    snippet: "<SplitButton secondaryDialogContent={<MenuItem title=\"New item\" />}>New item</SplitButton>"
+    props: []
+  - label: "Menu button"
+    tagName: "MenuButton"
+    category: "Actions"
+    snippet: "<MenuButton><MenuItem icon={IconEdit} title=\"Rename\" /></MenuButton>"
+    props: []
+  - label: "Clickable"
+    tagName: "Clickable"
+    category: "Actions"
+    snippet: "<Clickable>Clickable area</Clickable>"
+    description: "Turns any block into a keyboard-accessible click target without button chrome."
+    props: []
+  - label: "Text field"
+    tagName: "TextField"
+    category: "Inputs"
+    snippet: "<TextField placeholder=\"Item name\" size=\"medium\" />"
+    usage: "The error state is `validation={{ status: \"error\", text: \"\u2026\" }}`. There is no `error` prop."
+    props:
+      - name: "placeholder"
+        type: "string"
+        label: "Placeholder"
+        group: "content"
+      - name: "value"
+        type: "string"
+        label: "Value"
+        group: "content"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "title"
+        type: "string"
+        label: "Label"
+        group: "content"
+      - name: "validation"
+        type: "expression"
+        label: "Validation"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+      - name: "loading"
+        type: "boolean"
+        label: "Loading"
+        group: "state"
+      - name: "required"
+        type: "boolean"
+        label: "Required"
+        group: "state"
+  - label: "Text area"
+    tagName: "TextArea"
+    category: "Inputs"
+    snippet: "<TextArea placeholder=\"Write an update\u2026\" />"
+    props: []
+  - label: "Number field"
+    tagName: "NumberField"
+    category: "Inputs"
+    snippet: "<NumberField placeholder=\"0\" />"
+    props: []
+  - label: "Search"
+    tagName: "Search"
+    category: "Inputs"
+    snippet: "<Search placeholder=\"Search this board\" size=\"medium\" />"
+    description: "monday's board search. Shows a clear button once it has a value."
+    props:
+      - name: "placeholder"
+        type: "string"
+        label: "Placeholder"
+        group: "content"
+      - name: "value"
+        type: "string"
+        label: "Value"
+        group: "content"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "loading"
+        type: "boolean"
+        label: "Loading"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+  - label: "Dropdown"
+    tagName: "Dropdown"
+    category: "Inputs"
+    snippet: "<Dropdown placeholder=\"Choose\" options={[{ value: \"a\", label: \"Option A\" }]} size=\"medium\" />"
+    props:
+      - name: "placeholder"
+        type: "string"
+        label: "Placeholder"
+        group: "content"
+      - name: "options"
+        type: "expression"
+        label: "Options"
+        group: "content"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "multi"
+        type: "boolean"
+        label: "Multi select"
+        group: "state"
+      - name: "searchable"
+        type: "boolean"
+        label: "Searchable"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+  - label: "Combobox"
+    tagName: "Combobox"
+    category: "Inputs"
+    snippet: "<Combobox placeholder=\"Search options\" options={[{ id: \"a\", label: \"Option A\" }]} />"
+    props: []
+  - label: "Checkbox"
+    tagName: "Checkbox"
+    category: "Inputs"
+    snippet: "<Checkbox label=\"Checkbox\" />"
+    props:
+      - name: "label"
+        type: "string"
+        label: "Label"
+        group: "content"
+      - name: "checked"
+        type: "boolean"
+        label: "Checked"
+        group: "state"
+      - name: "indeterminate"
+        type: "boolean"
+        label: "Indeterminate"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+  - label: "Radio button"
+    tagName: "RadioButton"
+    category: "Inputs"
+    snippet: "<RadioButton text=\"Option\" name=\"group\" />"
+    props: []
+  - label: "Toggle"
+    tagName: "Toggle"
+    category: "Inputs"
+    snippet: "<Toggle isDefaultSelected areLabelsHidden />"
+    props: []
+  - label: "Date picker"
+    tagName: "DatePicker"
+    category: "Inputs"
+    snippet: "<DatePicker />"
+    props: []
+  - label: "Color picker"
+    tagName: "ColorPicker"
+    category: "Inputs"
+    snippet: "<ColorPicker />"
+    description: "Picks a monday content colour \u2014 the same palette that colours a status or group."
+    props: []
+  - label: "Slider"
+    tagName: "Slider"
+    category: "Inputs"
+    snippet: "<Slider value={40} />"
+    props: []
+  - label: "Editable text"
+    tagName: "EditableText"
+    category: "Inputs"
+    snippet: "<EditableText value=\"Click to rename\" />"
+    description: "Inline rename. monday uses this for item names and board titles."
+    props: []
+  - label: "Editable heading"
+    tagName: "EditableHeading"
+    category: "Inputs"
+    snippet: "<EditableHeading type=\"h2\" value=\"Board name\" />"
+    props: []
+  - label: "Table"
+    tagName: "Table"
+    category: "Data display"
+    snippet: |-
+        <Table columns={[{ id: "name", title: "Item", width: "40%" }, { id: "person", title: "Person" }, { id: "status", title: "Status" }]} errorState={<div />} emptyState={<div />}>
+          <TableHeader>
+            <TableHeaderCell title="Item" />
+            <TableHeaderCell title="Person" />
+            <TableHeaderCell title="Status" />
+          </TableHeader>
+          <TableBody>
+            <TableRow>
+              <TableCell>Item name</TableCell>
+              <TableCell>Person</TableCell>
+              <TableCell>Status</TableCell>
+            </TableRow>
+          </TableBody>
+        </Table>
+    description: "The grid a monday board is built on."
+    usage: "`columns`, `errorState` and `emptyState` are all required. `columns` sets the CSS grid tracks \u2014 a `TableRow` with a different number of `TableCell`s than the array will not line up. `dataState={{ isLoading: true }}` swaps every cell for a skeleton, which is the honest loading frame for a board."
+    props:
+      - name: "columns"
+        type: "expression"
+        label: "Columns"
+        group: "content"
+      - name: "size"
+        type: "string"
+        label: "Row size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "dataState"
+        type: "expression"
+        label: "Data state"
+        group: "state"
+  - label: "Table header"
+    tagName: "TableHeader"
+    category: "Data display"
+    snippet: |-
+        <TableHeader>
+          <TableHeaderCell title="Item" />
+        </TableHeader>
+    props: []
+  - label: "Table header cell"
+    tagName: "TableHeaderCell"
+    category: "Data display"
+    snippet: "<TableHeaderCell title=\"Status\" icon={IconStatus} />"
+    props:
+      - name: "title"
+        type: "string"
+        label: "Title"
+        group: "content"
+      - name: "icon"
+        type: "expression"
+        label: "Icon"
+        group: "content"
+      - name: "sortState"
+        type: "string"
+        label: "Sort"
+        group: "state"
+        defaultValue: "none"
+        options:
+          - label: "asc"
+            value: "asc"
+          - label: "desc"
+            value: "desc"
+          - label: "none"
+            value: "none"
+      - name: "sticky"
+        type: "boolean"
+        label: "Sticky"
+        group: "appearance"
+  - label: "Table body"
+    tagName: "TableBody"
+    category: "Data display"
+    snippet: |-
+        <TableBody>
+          <TableRow>
+            <TableCell>Cell</TableCell>
+          </TableRow>
+        </TableBody>
+    props: []
+  - label: "Table row"
+    tagName: "TableRow"
+    category: "Data display"
+    snippet: |-
+        <TableRow>
+          <TableCell>Cell</TableCell>
+        </TableRow>
+    props:
+      - name: "highlighted"
+        type: "boolean"
+        label: "Highlighted"
+        group: "state"
+  - label: "Table cell"
+    tagName: "TableCell"
+    category: "Data display"
+    snippet: "<TableCell>Cell</TableCell>"
+    props:
+      - name: "sticky"
+        type: "boolean"
+        label: "Sticky"
+        group: "appearance"
+  - label: "Avatar"
+    tagName: "Avatar"
+    category: "Data display"
+    snippet: "<Avatar text=\"DW\" type=\"text\" size=\"small\" backgroundColor=\"bright-blue\" />"
+    description: "A person on an item. Initials when there is no photo."
+    usage: "`backgroundColor` takes a content-colour name (`bright-blue`, `done-green`, \u2026)."
+    props:
+      - name: "text"
+        type: "string"
+        label: "Initials"
+        group: "content"
+      - name: "src"
+        type: "string"
+        label: "Image URL"
+        group: "content"
+      - name: "type"
+        type: "string"
+        label: "Type"
+        group: "appearance"
+        defaultValue: "text"
+        options:
+          - label: "img"
+            value: "img"
+          - label: "text"
+            value: "text"
+          - label: "icon"
+            value: "icon"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "backgroundColor"
+        type: "string"
+        label: "Background"
+        group: "appearance"
+      - name: "square"
+        type: "boolean"
+        label: "Square"
+        group: "appearance"
+  - label: "Avatar group"
+    tagName: "AvatarGroup"
+    category: "Data display"
+    snippet: |-
+        <AvatarGroup max={3} size="small">
+          <Avatar type="text" text="AB" backgroundColor="bright-blue" />
+          <Avatar type="text" text="CD" backgroundColor="done-green" />
+        </AvatarGroup>
+    description: "Several people on one item; collapses to +N past `max`."
+    props: []
+  - label: "Chips"
+    tagName: "Chips"
+    category: "Data display"
+    snippet: "<Chips label=\"Chip\" color=\"bright-blue\" />"
+    description: "A removable token. monday uses these for applied filter values."
+    props:
+      - name: "label"
+        type: "string"
+        label: "Label"
+        group: "content"
+      - name: "color"
+        type: "string"
+        label: "Color"
+        group: "appearance"
+      - name: "leftIcon"
+        type: "expression"
+        label: "Left icon"
+        group: "content"
+      - name: "leftAvatar"
+        type: "string"
+        label: "Left avatar URL"
+        group: "content"
+      - name: "readOnly"
+        type: "boolean"
+        label: "Read only"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+  - label: "Label"
+    tagName: "Label"
+    category: "Data display"
+    snippet: "<Label text=\"New\" kind=\"fill\" color=\"primary\" />"
+    description: "A small classifier: new / beta / coming soon."
+    usage: "Vibe's own guideline: use UI colours here, not content (status) colours. A monday status column is a coloured table cell, not a Label."
+    props:
+      - name: "text"
+        type: "string"
+        label: "Text"
+        group: "content"
+      - name: "kind"
+        type: "string"
+        label: "Kind"
+        group: "appearance"
+        defaultValue: "fill"
+        options:
+          - label: "fill"
+            value: "fill"
+          - label: "line"
+            value: "line"
+      - name: "color"
+        type: "string"
+        label: "Color"
+        group: "appearance"
+        defaultValue: "primary"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "dark"
+            value: "dark"
+          - label: "positive"
+            value: "positive"
+          - label: "negative"
+            value: "negative"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+  - label: "Counter"
+    tagName: "Counter"
+    category: "Data display"
+    snippet: "<Counter count={12} kind=\"fill\" color=\"primary\" />"
+    props:
+      - name: "count"
+        type: "number"
+        label: "Count"
+        group: "content"
+      - name: "kind"
+        type: "string"
+        label: "Kind"
+        group: "appearance"
+        defaultValue: "fill"
+        options:
+          - label: "fill"
+            value: "fill"
+          - label: "line"
+            value: "line"
+      - name: "color"
+        type: "string"
+        label: "Color"
+        group: "appearance"
+        defaultValue: "primary"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "dark"
+            value: "dark"
+          - label: "negative"
+            value: "negative"
+          - label: "light"
+            value: "light"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "small"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "large"
+            value: "large"
+  - label: "Badge"
+    tagName: "Badge"
+    category: "Data display"
+    snippet: "<Badge anchor={<Avatar type=\"text\" text=\"DW\" />}><Badge.Indicator color=\"positive\" /></Badge>"
+    props: []
+  - label: "List"
+    tagName: "List"
+    category: "Data display"
+    snippet: |-
+        <List>
+          <ListItem>Item</ListItem>
+        </List>
+    props: []
+  - label: "List item"
+    tagName: "ListItem"
+    category: "Data display"
+    snippet: "<ListItem>Item</ListItem>"
+    props: []
+  - label: "Formatted number"
+    tagName: "FormattedNumber"
+    category: "Data display"
+    snippet: "<FormattedNumber value={1250} />"
+    props: []
+  - label: "Text with highlight"
+    tagName: "TextWithHighlight"
+    category: "Data display"
+    snippet: "<TextWithHighlight text=\"Launch campaign\" highlightTerm=\"camp\" />"
+    description: "Highlights the matched substring \u2014 what a board search result looks like."
+    props: []
+  - label: "Skeleton"
+    tagName: "Skeleton"
+    category: "Data display"
+    snippet: "<Skeleton type=\"rectangle\" width={200} height={16} />"
+    description: "The loading placeholder for a row that has not arrived yet."
+    props:
+      - name: "type"
+        type: "string"
+        label: "Type"
+        group: "appearance"
+        defaultValue: "text"
+        options:
+          - label: "text"
+            value: "text"
+          - label: "circle"
+            value: "circle"
+          - label: "rectangle"
+            value: "rectangle"
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        options:
+          - label: "h1"
+            value: "h1"
+          - label: "h2"
+            value: "h2"
+          - label: "h3"
+            value: "h3"
+          - label: "text"
+            value: "text"
+          - label: "small-text"
+            value: "small-text"
+          - label: "medium-text"
+            value: "medium-text"
+          - label: "long-text"
+            value: "long-text"
+      - name: "width"
+        type: "number"
+        label: "Width"
+        group: "layout"
+      - name: "height"
+        type: "number"
+        label: "Height"
+        group: "layout"
+      - name: "fullWidth"
+        type: "boolean"
+        label: "Full width"
+        group: "layout"
+  - label: "Loader"
+    tagName: "Loader"
+    category: "Data display"
+    snippet: "<Loader size=\"medium\" />"
+    props:
+      - name: "size"
+        type: "string"
+        label: "Size"
+        group: "appearance"
+        defaultValue: "medium"
+        options:
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+  - label: "Progress bar"
+    tagName: "ProgressBar"
+    category: "Data display"
+    snippet: "<ProgressBar value={60} />"
+    props: []
+  - label: "Attention box"
+    tagName: "AttentionBox"
+    category: "Feedback"
+    snippet: "<AttentionBox title=\"Heads up\" text=\"Something needs your attention.\" type=\"warning\" />"
+    description: "A persistent inline notice. Does not auto-dismiss."
+    props:
+      - name: "title"
+        type: "string"
+        label: "Title"
+        group: "content"
+      - name: "text"
+        type: "string"
+        label: "Text"
+        group: "content"
+      - name: "type"
+        type: "string"
+        label: "Type"
+        group: "appearance"
+        defaultValue: "primary"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "positive"
+            value: "positive"
+          - label: "negative"
+            value: "negative"
+          - label: "warning"
+            value: "warning"
+          - label: "neutral"
+            value: "neutral"
+      - name: "withoutIcon"
+        type: "boolean"
+        label: "Hide icon"
+        group: "appearance"
+  - label: "Alert banner"
+    tagName: "AlertBanner"
+    category: "Feedback"
+    snippet: |-
+        <AlertBanner backgroundColor="primary">
+          <AlertBannerText text="Board moved to a new workspace." />
+        </AlertBanner>
+    props: []
+  - label: "Toast"
+    tagName: "Toast"
+    category: "Feedback"
+    snippet: "<Toast open type=\"positive\" autoHideDuration={5000}>Item created</Toast>"
+    description: "Confirmation of an action that has already happened. Always give it an undo."
+    props:
+      - name: "open"
+        type: "boolean"
+        label: "Open"
+        group: "state"
+      - name: "type"
+        type: "string"
+        label: "Type"
+        group: "appearance"
+        defaultValue: "normal"
+        options:
+          - label: "normal"
+            value: "normal"
+          - label: "positive"
+            value: "positive"
+          - label: "negative"
+            value: "negative"
+          - label: "warning"
+            value: "warning"
+          - label: "dark"
+            value: "dark"
+      - name: "loading"
+        type: "boolean"
+        label: "Loading"
+        group: "state"
+      - name: "closeable"
+        type: "boolean"
+        label: "Closeable"
+        group: "state"
+  - label: "Empty state"
+    tagName: "EmptyState"
+    category: "Feedback"
+    snippet: "<EmptyState title=\"No items yet\" description=\"Add your first item to get started.\" mainAction={{ text: \"New item\" }} />"
+    description: "The frame nobody screenshots: a board, group or filter result with nothing in it."
+    props:
+      - name: "title"
+        type: "string"
+        label: "Title"
+        group: "content"
+      - name: "description"
+        type: "string"
+        label: "Description"
+        group: "content"
+      - name: "layout"
+        type: "string"
+        label: "Layout"
+        group: "appearance"
+        defaultValue: "default"
+        options:
+          - label: "default"
+            value: "default"
+          - label: "compact"
+            value: "compact"
+      - name: "mainAction"
+        type: "expression"
+        label: "Main action"
+        group: "content"
+      - name: "supportingAction"
+        type: "expression"
+        label: "Supporting action"
+        group: "content"
+  - label: "Tipseen"
+    tagName: "Tipseen"
+    category: "Feedback"
+    snippet: "<Tipseen content={<TipseenContent title=\"New here?\">This is your board.</TipseenContent>}><Button>Anchor</Button></Tipseen>"
+    props: []
+  - label: "Info"
+    tagName: "Info"
+    category: "Feedback"
+    snippet: "<Info>Helper text</Info>"
+    props: []
+  - label: "Tooltip"
+    tagName: "Tooltip"
+    category: "Feedback"
+    snippet: "<Tooltip content=\"More detail\"><Button>Hover me</Button></Tooltip>"
+    props: []
+  - label: "Flex"
+    tagName: "Flex"
+    category: "Layout"
+    snippet: |-
+        <Flex direction="row" align="center" gap="small">
+          <div />
+        </Flex>
+    usage: "`gap` is a token word or a plain number of pixels \u2014 never a CSS length string."
+    props:
+      - name: "direction"
+        type: "string"
+        label: "Direction"
+        group: "layout"
+        defaultValue: "row"
+        options:
+          - label: "row"
+            value: "row"
+          - label: "column"
+            value: "column"
+      - name: "align"
+        type: "string"
+        label: "Align"
+        group: "layout"
+        defaultValue: "center"
+        options:
+          - label: "start"
+            value: "start"
+          - label: "center"
+            value: "center"
+          - label: "end"
+            value: "end"
+          - label: "stretch"
+            value: "stretch"
+          - label: "baseline"
+            value: "baseline"
+          - label: "initial"
+            value: "initial"
+      - name: "justify"
+        type: "string"
+        label: "Justify"
+        group: "layout"
+        defaultValue: "start"
+        options:
+          - label: "start"
+            value: "start"
+          - label: "center"
+            value: "center"
+          - label: "end"
+            value: "end"
+          - label: "space-around"
+            value: "space-around"
+          - label: "space-between"
+            value: "space-between"
+          - label: "initial"
+            value: "initial"
+      - name: "gap"
+        type: "string"
+        label: "Gap"
+        group: "layout"
+        options:
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "wrap"
+        type: "boolean"
+        label: "Wrap"
+        group: "layout"
+  - label: "Box"
+    tagName: "Box"
+    category: "Layout"
+    snippet: "<Box padding=\"medium\" border rounded=\"small\" backgroundColor=\"primaryBackgroundColor\" />"
+    props:
+      - name: "padding"
+        type: "string"
+        label: "Padding"
+        group: "layout"
+        options:
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+          - label: "xl"
+            value: "xl"
+          - label: "xxl"
+            value: "xxl"
+          - label: "xxxl"
+            value: "xxxl"
+      - name: "margin"
+        type: "string"
+        label: "Margin"
+        group: "layout"
+        options:
+          - label: "auto"
+            value: "auto"
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+          - label: "xl"
+            value: "xl"
+          - label: "xxl"
+            value: "xxl"
+          - label: "xxxl"
+            value: "xxxl"
+      - name: "border"
+        type: "boolean"
+        label: "Border"
+        group: "appearance"
+      - name: "rounded"
+        type: "string"
+        label: "Rounded"
+        group: "appearance"
+        options:
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "big"
+            value: "big"
+      - name: "shadow"
+        type: "string"
+        label: "Shadow"
+        group: "appearance"
+        options:
+          - label: "xs"
+            value: "xs"
+          - label: "small"
+            value: "small"
+          - label: "medium"
+            value: "medium"
+          - label: "large"
+            value: "large"
+      - name: "backgroundColor"
+        type: "string"
+        label: "Background"
+        group: "appearance"
+        options:
+          - label: "primaryBackgroundColor"
+            value: "primaryBackgroundColor"
+          - label: "secondaryBackgroundColor"
+            value: "secondaryBackgroundColor"
+          - label: "greyBackgroundColor"
+            value: "greyBackgroundColor"
+          - label: "allgreyBackgroundColor"
+            value: "allgreyBackgroundColor"
+          - label: "invertedColorBackground"
+            value: "invertedColorBackground"
+      - name: "scrollable"
+        type: "boolean"
+        label: "Scrollable"
+        group: "layout"
+  - label: "Divider"
+    tagName: "Divider"
+    category: "Layout"
+    snippet: "<Divider direction=\"horizontal\" />"
+    props:
+      - name: "direction"
+        type: "string"
+        label: "Direction"
+        group: "layout"
+        defaultValue: "horizontal"
+        options:
+          - label: "horizontal"
+            value: "horizontal"
+          - label: "vertical"
+            value: "vertical"
+      - name: "withoutMargin"
+        type: "boolean"
+        label: "No margin"
+        group: "layout"
+  - label: "Accordion"
+    tagName: "Accordion"
+    category: "Layout"
+    snippet: |-
+        <Accordion>
+          <AccordionItem title="Section">Content</AccordionItem>
+        </Accordion>
+    props: []
+  - label: "Accordion item"
+    tagName: "AccordionItem"
+    category: "Layout"
+    snippet: "<AccordionItem title=\"Section\">Content</AccordionItem>"
+    props: []
+  - label: "Expand / collapse"
+    tagName: "ExpandCollapse"
+    category: "Layout"
+    snippet: "<ExpandCollapse title=\"Group title\">Rows</ExpandCollapse>"
+    description: "A monday group header is one of these \u2014 a title that folds its rows away."
+    props: []
+  - label: "Tabs"
+    tagName: "TabList"
+    category: "Navigation"
+    snippet: |-
+        <TabsContext activeTabId={0}>
+          <TabList>
+            <Tab>Main table</Tab>
+            <Tab>Kanban</Tab>
+          </TabList>
+          <TabPanels>
+            <TabPanel>Main table</TabPanel>
+            <TabPanel>Kanban</TabPanel>
+          </TabPanels>
+        </TabsContext>
+    description: "monday's board view switcher."
+    props: []
+  - label: "Tab"
+    tagName: "Tab"
+    category: "Navigation"
+    snippet: "<Tab icon={IconTable}>Main table</Tab>"
+    props:
+      - name: "active"
+        type: "boolean"
+        label: "Active"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+      - name: "icon"
+        type: "expression"
+        label: "Icon"
+        group: "content"
+  - label: "Breadcrumbs"
+    tagName: "BreadcrumbsBar"
+    category: "Navigation"
+    snippet: |-
+        <BreadcrumbsBar type="navigation">
+          <BreadcrumbItem text="Main workspace" icon={IconWorkspace} />
+          <BreadcrumbItem text="Marketing" isCurrent />
+        </BreadcrumbsBar>
+    props: []
+  - label: "Breadcrumb item"
+    tagName: "BreadcrumbItem"
+    category: "Navigation"
+    snippet: "<BreadcrumbItem text=\"Marketing\" />"
+    props: []
+  - label: "Link"
+    tagName: "Link"
+    category: "Navigation"
+    snippet: "<Link href=\"#\" text=\"Learn more\" />"
+    props: []
+  - label: "Menu"
+    tagName: "Menu"
+    category: "Navigation"
+    snippet: |-
+        <Menu size="medium">
+          <MenuTitle caption="Board actions" />
+          <MenuItem icon={IconEdit} title="Rename board" />
+          <MenuItem icon={IconDuplicate} title="Duplicate board" />
+          <MenuDivider />
+          <MenuItem icon={IconDelete} title="Delete board" />
+        </Menu>
+    props: []
+  - label: "Menu item"
+    tagName: "MenuItem"
+    category: "Navigation"
+    snippet: "<MenuItem icon={IconEdit} title=\"Rename\" />"
+    props:
+      - name: "title"
+        type: "string"
+        label: "Title"
+        group: "content"
+      - name: "label"
+        type: "string"
+        label: "Label"
+        group: "content"
+      - name: "icon"
+        type: "expression"
+        label: "Icon"
+        group: "content"
+      - name: "selected"
+        type: "boolean"
+        label: "Selected"
+        group: "state"
+      - name: "disabled"
+        type: "boolean"
+        label: "Disabled"
+        group: "state"
+  - label: "Menu title"
+    tagName: "MenuTitle"
+    category: "Navigation"
+    snippet: "<MenuTitle caption=\"Section\" captionPosition=\"top\" />"
+    props: []
+  - label: "Menu divider"
+    tagName: "MenuDivider"
+    category: "Navigation"
+    snippet: "<MenuDivider />"
+    props: []
+  - label: "Steps"
+    tagName: "Steps"
+    category: "Navigation"
+    snippet: "<Steps activeStepIndex={0} steps={[<div key=\"a\" />, <div key=\"b\" />]} />"
+    props: []
+  - label: "Multi step indicator"
+    tagName: "MultiStepIndicator"
+    category: "Navigation"
+    snippet: "<MultiStepIndicator steps={[{ status: \"fulfilled\", titleText: \"Details\" }, { status: \"active\", titleText: \"Columns\" }]} />"
+    props: []
+  - label: "Modal"
+    tagName: "Modal"
+    category: "Overlays"
+    snippet: |-
+        <Modal id="modal" show>
+          <ModalBasicLayout>
+            <ModalHeader title="Create board" />
+            <ModalContent>Body</ModalContent>
+            <ModalFooter primaryButton={{ text: "Create board" }} secondaryButton={{ text: "Cancel" }} />
+          </ModalBasicLayout>
+        </Modal>
+    description: "Use only when the user's full attention is needed. Always a title, a call to action and a close button."
+    props: []
+  - label: "Modal header"
+    tagName: "ModalHeader"
+    category: "Overlays"
+    snippet: "<ModalHeader title=\"Create board\" description=\"Boards hold your work.\" />"
+    props: []
+  - label: "Modal content"
+    tagName: "ModalContent"
+    category: "Overlays"
+    snippet: "<ModalContent>Body</ModalContent>"
+    props: []
+  - label: "Modal footer"
+    tagName: "ModalFooter"
+    category: "Overlays"
+    snippet: "<ModalFooter primaryButton={{ text: \"Create board\" }} secondaryButton={{ text: \"Cancel\" }} />"
+    props: []
+  - label: "Dialog content container"
+    tagName: "DialogContentContainer"
+    category: "Overlays"
+    snippet: "<DialogContentContainer>Panel body</DialogContentContainer>"
+    description: "The floating white surface every monday popover sits on \u2014 filter panel, person picker, column menu."
+    props: []
+  - label: "Heading"
+    tagName: "Heading"
+    category: "Typography"
+    snippet: "<Heading type=\"h2\">Heading</Heading>"
+    props:
+      - name: "type"
+        type: "string"
+        label: "Type"
+        group: "typography"
+        defaultValue: "h1"
+        options:
+          - label: "h1"
+            value: "h1"
+          - label: "h2"
+            value: "h2"
+          - label: "h3"
+            value: "h3"
+      - name: "weight"
+        type: "string"
+        label: "Weight"
+        group: "typography"
+        defaultValue: "normal"
+        options:
+          - label: "bold"
+            value: "bold"
+          - label: "medium"
+            value: "medium"
+          - label: "normal"
+            value: "normal"
+          - label: "light"
+            value: "light"
+      - name: "align"
+        type: "string"
+        label: "Align"
+        group: "typography"
+        options:
+          - label: "start"
+            value: "start"
+          - label: "center"
+            value: "center"
+          - label: "end"
+            value: "end"
+          - label: "inherit"
+            value: "inherit"
+      - name: "color"
+        type: "string"
+        label: "Color"
+        group: "typography"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "secondary"
+            value: "secondary"
+          - label: "onPrimary"
+            value: "onPrimary"
+          - label: "onInverted"
+            value: "onInverted"
+          - label: "inherit"
+            value: "inherit"
+      - name: "ellipsis"
+        type: "boolean"
+        label: "Ellipsis"
+        group: "typography"
+  - label: "Text"
+    tagName: "Text"
+    category: "Typography"
+    snippet: "<Text type=\"text2\">Body text</Text>"
+    props:
+      - name: "type"
+        type: "string"
+        label: "Type"
+        group: "typography"
+        defaultValue: "text2"
+        options:
+          - label: "text1"
+            value: "text1"
+          - label: "text2"
+            value: "text2"
+          - label: "text3"
+            value: "text3"
+      - name: "weight"
+        type: "string"
+        label: "Weight"
+        group: "typography"
+        defaultValue: "normal"
+        options:
+          - label: "bold"
+            value: "bold"
+          - label: "medium"
+            value: "medium"
+          - label: "normal"
+            value: "normal"
+      - name: "align"
+        type: "string"
+        label: "Align"
+        group: "typography"
+        options:
+          - label: "start"
+            value: "start"
+          - label: "center"
+            value: "center"
+          - label: "end"
+            value: "end"
+          - label: "inherit"
+            value: "inherit"
+      - name: "color"
+        type: "string"
+        label: "Color"
+        group: "typography"
+        options:
+          - label: "primary"
+            value: "primary"
+          - label: "secondary"
+            value: "secondary"
+          - label: "onPrimary"
+            value: "onPrimary"
+          - label: "onInverted"
+            value: "onInverted"
+          - label: "inherit"
+            value: "inherit"
+      - name: "ellipsis"
+        type: "boolean"
+        label: "Ellipsis"
+        group: "typography"
+  - label: "Icon"
+    tagName: "Icon"
+    category: "Typography"
+    snippet: "<Icon icon={IconBoard} iconSize={20} />"
+    description: "Renders a Vibe icon component at a given size."
+    props:
+      - name: "icon"
+        type: "expression"
+        label: "Icon"
+        group: "content"
+      - name: "iconSize"
+        type: "number"
+        label: "Size"
+        group: "appearance"
+        defaultValue: 20
+  - label: "Activity"
+    tagName: "IconActivity"
+    category: "Icons"
+    snippet: "<IconActivity />"
+    props: []
+  - label: "Add"
+    tagName: "IconAdd"
+    category: "Icons"
+    snippet: "<IconAdd />"
+    props: []
+  - label: "AddSmall"
+    tagName: "IconAddSmall"
+    category: "Icons"
+    snippet: "<IconAddSmall />"
+    props: []
+  - label: "AddUpdate"
+    tagName: "IconAddUpdate"
+    category: "Icons"
+    snippet: "<IconAddUpdate />"
+    props: []
+  - label: "Apps"
+    tagName: "IconApps"
+    category: "Icons"
+    snippet: "<IconApps />"
+    props: []
+  - label: "Archive"
+    tagName: "IconArchive"
+    category: "Icons"
+    snippet: "<IconArchive />"
+    props: []
+  - label: "Attach"
+    tagName: "IconAttach"
+    category: "Icons"
+    snippet: "<IconAttach />"
+    props: []
+  - label: "Board"
+    tagName: "IconBoard"
+    category: "Icons"
+    snippet: "<IconBoard />"
+    props: []
+  - label: "BoardPrivate"
+    tagName: "IconBoardPrivate"
+    category: "Icons"
+    snippet: "<IconBoardPrivate />"
+    props: []
+  - label: "Bolt"
+    tagName: "IconBolt"
+    category: "Icons"
+    snippet: "<IconBolt />"
+    props: []
+  - label: "Broadcast"
+    tagName: "IconBroadcast"
+    category: "Icons"
+    snippet: "<IconBroadcast />"
+    props: []
+  - label: "Calendar"
+    tagName: "IconCalendar"
+    category: "Icons"
+    snippet: "<IconCalendar />"
+    props: []
+  - label: "Chart"
+    tagName: "IconChart"
+    category: "Icons"
+    snippet: "<IconChart />"
+    props: []
+  - label: "Check"
+    tagName: "IconCheck"
+    category: "Icons"
+    snippet: "<IconCheck />"
+    props: []
+  - label: "CheckList"
+    tagName: "IconCheckList"
+    category: "Icons"
+    snippet: "<IconCheckList />"
+    props: []
+  - label: "Checkbox"
+    tagName: "IconCheckbox"
+    category: "Icons"
+    snippet: "<IconCheckbox />"
+    props: []
+  - label: "Clear"
+    tagName: "IconClear"
+    category: "Icons"
+    snippet: "<IconClear />"
+    props: []
+  - label: "Close"
+    tagName: "IconClose"
+    category: "Icons"
+    snippet: "<IconClose />"
+    props: []
+  - label: "CloseSmall"
+    tagName: "IconCloseSmall"
+    category: "Icons"
+    snippet: "<IconCloseSmall />"
+    props: []
+  - label: "Collapse"
+    tagName: "IconCollapse"
+    category: "Icons"
+    snippet: "<IconCollapse />"
+    props: []
+  - label: "Comment"
+    tagName: "IconComment"
+    category: "Icons"
+    snippet: "<IconComment />"
+    props: []
+  - label: "Dashboard"
+    tagName: "IconDashboard"
+    category: "Icons"
+    snippet: "<IconDashboard />"
+    props: []
+  - label: "Delete"
+    tagName: "IconDelete"
+    category: "Icons"
+    snippet: "<IconDelete />"
+    props: []
+  - label: "Doc"
+    tagName: "IconDoc"
+    category: "Icons"
+    snippet: "<IconDoc />"
+    props: []
+  - label: "Drag"
+    tagName: "IconDrag"
+    category: "Icons"
+    snippet: "<IconDrag />"
+    props: []
+  - label: "Dropdown"
+    tagName: "IconDropdown"
+    category: "Icons"
+    snippet: "<IconDropdown />"
+    props: []
+  - label: "DropdownChevronDown"
+    tagName: "IconDropdownChevronDown"
+    category: "Icons"
+    snippet: "<IconDropdownChevronDown />"
+    props: []
+  - label: "DropdownChevronLeft"
+    tagName: "IconDropdownChevronLeft"
+    category: "Icons"
+    snippet: "<IconDropdownChevronLeft />"
+    props: []
+  - label: "DropdownChevronRight"
+    tagName: "IconDropdownChevronRight"
+    category: "Icons"
+    snippet: "<IconDropdownChevronRight />"
+    props: []
+  - label: "DropdownChevronUp"
+    tagName: "IconDropdownChevronUp"
+    category: "Icons"
+    snippet: "<IconDropdownChevronUp />"
+    props: []
+  - label: "Duplicate"
+    tagName: "IconDuplicate"
+    category: "Icons"
+    snippet: "<IconDuplicate />"
+    props: []
+  - label: "Edit"
+    tagName: "IconEdit"
+    category: "Icons"
+    snippet: "<IconEdit />"
+    props: []
+  - label: "Email"
+    tagName: "IconEmail"
+    category: "Icons"
+    snippet: "<IconEmail />"
+    props: []
+  - label: "Emoji"
+    tagName: "IconEmoji"
+    category: "Icons"
+    snippet: "<IconEmoji />"
+    props: []
+  - label: "Expand"
+    tagName: "IconExpand"
+    category: "Icons"
+    snippet: "<IconExpand />"
+    props: []
+  - label: "Favorite"
+    tagName: "IconFavorite"
+    category: "Icons"
+    snippet: "<IconFavorite />"
+    props: []
+  - label: "File"
+    tagName: "IconFile"
+    category: "Icons"
+    snippet: "<IconFile />"
+    props: []
+  - label: "Files"
+    tagName: "IconFiles"
+    category: "Icons"
+    snippet: "<IconFiles />"
+    props: []
+  - label: "Filter"
+    tagName: "IconFilter"
+    category: "Icons"
+    snippet: "<IconFilter />"
+    props: []
+  - label: "Form"
+    tagName: "IconForm"
+    category: "Icons"
+    snippet: "<IconForm />"
+    props: []
+  - label: "Gallery"
+    tagName: "IconGallery"
+    category: "Icons"
+    snippet: "<IconGallery />"
+    props: []
+  - label: "Gantt"
+    tagName: "IconGantt"
+    category: "Icons"
+    snippet: "<IconGantt />"
+    props: []
+  - label: "Group"
+    tagName: "IconGroup"
+    category: "Icons"
+    snippet: "<IconGroup />"
+    props: []
+  - label: "Help"
+    tagName: "IconHelp"
+    category: "Icons"
+    snippet: "<IconHelp />"
+    props: []
+  - label: "Hide"
+    tagName: "IconHide"
+    category: "Icons"
+    snippet: "<IconHide />"
+    props: []
+  - label: "Home"
+    tagName: "IconHome"
+    category: "Icons"
+    snippet: "<IconHome />"
+    props: []
+  - label: "Inbox"
+    tagName: "IconInbox"
+    category: "Icons"
+    snippet: "<IconInbox />"
+    props: []
+  - label: "Info"
+    tagName: "IconInfo"
+    category: "Icons"
+    snippet: "<IconInfo />"
+    props: []
+  - label: "Integrations"
+    tagName: "IconIntegrations"
+    category: "Icons"
+    snippet: "<IconIntegrations />"
+    props: []
+  - label: "Invite"
+    tagName: "IconInvite"
+    category: "Icons"
+    snippet: "<IconInvite />"
+    props: []
+  - label: "Item"
+    tagName: "IconItem"
+    category: "Icons"
+    snippet: "<IconItem />"
+    props: []
+  - label: "Link"
+    tagName: "IconLink"
+    category: "Icons"
+    snippet: "<IconLink />"
+    props: []
+  - label: "Location"
+    tagName: "IconLocation"
+    category: "Icons"
+    snippet: "<IconLocation />"
+    props: []
+  - label: "Mention"
+    tagName: "IconMention"
+    category: "Icons"
+    snippet: "<IconMention />"
+    props: []
+  - label: "Menu"
+    tagName: "IconMenu"
+    category: "Icons"
+    snippet: "<IconMenu />"
+    props: []
+  - label: "MondayLogoOutline"
+    tagName: "IconMondayLogoOutline"
+    category: "Icons"
+    snippet: "<IconMondayLogoOutline />"
+    props: []
+  - label: "MoreActions"
+    tagName: "IconMoreActions"
+    category: "Icons"
+    snippet: "<IconMoreActions />"
+    props: []
+  - label: "Move"
+    tagName: "IconMove"
+    category: "Icons"
+    snippet: "<IconMove />"
+    props: []
+  - label: "MoveArrowRight"
+    tagName: "IconMoveArrowRight"
+    category: "Icons"
+    snippet: "<IconMoveArrowRight />"
+    props: []
+  - label: "MyWeek"
+    tagName: "IconMyWeek"
+    category: "Icons"
+    snippet: "<IconMyWeek />"
+    props: []
+  - label: "NavigationChevronDown"
+    tagName: "IconNavigationChevronDown"
+    category: "Icons"
+    snippet: "<IconNavigationChevronDown />"
+    props: []
+  - label: "NavigationChevronLeft"
+    tagName: "IconNavigationChevronLeft"
+    category: "Icons"
+    snippet: "<IconNavigationChevronLeft />"
+    props: []
+  - label: "NavigationChevronRight"
+    tagName: "IconNavigationChevronRight"
+    category: "Icons"
+    snippet: "<IconNavigationChevronRight />"
+    props: []
+  - label: "NavigationChevronUp"
+    tagName: "IconNavigationChevronUp"
+    category: "Icons"
+    snippet: "<IconNavigationChevronUp />"
+    props: []
+  - label: "Notifications"
+    tagName: "IconNotifications"
+    category: "Icons"
+    snippet: "<IconNotifications />"
+    props: []
+  - label: "Numbers"
+    tagName: "IconNumbers"
+    category: "Icons"
+    snippet: "<IconNumbers />"
+    props: []
+  - label: "Person"
+    tagName: "IconPerson"
+    category: "Icons"
+    snippet: "<IconPerson />"
+    props: []
+  - label: "PersonRound"
+    tagName: "IconPersonRound"
+    category: "Icons"
+    snippet: "<IconPersonRound />"
+    props: []
+  - label: "Pin"
+    tagName: "IconPin"
+    category: "Icons"
+    snippet: "<IconPin />"
+    props: []
+  - label: "Robot"
+    tagName: "IconRobot"
+    category: "Icons"
+    snippet: "<IconRobot />"
+    props: []
+  - label: "Search"
+    tagName: "IconSearch"
+    category: "Icons"
+    snippet: "<IconSearch />"
+    props: []
+  - label: "Send"
+    tagName: "IconSend"
+    category: "Icons"
+    snippet: "<IconSend />"
+    props: []
+  - label: "Settings"
+    tagName: "IconSettings"
+    category: "Icons"
+    snippet: "<IconSettings />"
+    props: []
+  - label: "Show"
+    tagName: "IconShow"
+    category: "Icons"
+    snippet: "<IconShow />"
+    props: []
+  - label: "Sort"
+    tagName: "IconSort"
+    category: "Icons"
+    snippet: "<IconSort />"
+    props: []
+  - label: "SortAscending"
+    tagName: "IconSortAscending"
+    category: "Icons"
+    snippet: "<IconSortAscending />"
+    props: []
+  - label: "SortDescending"
+    tagName: "IconSortDescending"
+    category: "Icons"
+    snippet: "<IconSortDescending />"
+    props: []
+  - label: "Status"
+    tagName: "IconStatus"
+    category: "Icons"
+    snippet: "<IconStatus />"
+    props: []
+  - label: "Subitems"
+    tagName: "IconSubitems"
+    category: "Icons"
+    snippet: "<IconSubitems />"
+    props: []
+  - label: "Table"
+    tagName: "IconTable"
+    category: "Icons"
+    snippet: "<IconTable />"
+    props: []
+  - label: "Tags"
+    tagName: "IconTags"
+    category: "Icons"
+    snippet: "<IconTags />"
+    props: []
+  - label: "Team"
+    tagName: "IconTeam"
+    category: "Icons"
+    snippet: "<IconTeam />"
+    props: []
+  - label: "Text"
+    tagName: "IconText"
+    category: "Icons"
+    snippet: "<IconText />"
+    props: []
+  - label: "Time"
+    tagName: "IconTime"
+    category: "Icons"
+    snippet: "<IconTime />"
+    props: []
+  - label: "Timeline"
+    tagName: "IconTimeline"
+    category: "Icons"
+    snippet: "<IconTimeline />"
+    props: []
+  - label: "Update"
+    tagName: "IconUpdate"
+    category: "Icons"
+    snippet: "<IconUpdate />"
+    props: []
+  - label: "Upload"
+    tagName: "IconUpload"
+    category: "Icons"
+    snippet: "<IconUpload />"
+    props: []
+  - label: "Warning"
+    tagName: "IconWarning"
+    category: "Icons"
+    snippet: "<IconWarning />"
+    props: []
+  - label: "Workflow"
+    tagName: "IconWorkflow"
+    category: "Icons"
+    snippet: "<IconWorkflow />"
+    props: []
+  - label: "Workspace"
+    tagName: "IconWorkspace"
+    category: "Icons"
+    snippet: "<IconWorkspace />"
+    props: []
+  - label: "AlignCenter"
+    tagName: "IconAlignCenter"
+    category: "Icons"
+    snippet: "<IconAlignCenter />"
+    props: []
+  - label: "AlignLeft"
+    tagName: "IconAlignLeft"
+    category: "Icons"
+    snippet: "<IconAlignLeft />"
+    props: []
+  - label: "Bold"
+    tagName: "IconBold"
+    category: "Icons"
+    snippet: "<IconBold />"
+    props: []
+  - label: "Bullet"
+    tagName: "IconBullet"
+    category: "Icons"
+    snippet: "<IconBullet />"
+    props: []
+  - label: "Bullets"
+    tagName: "IconBullets"
+    category: "Icons"
+    snippet: "<IconBullets />"
+    props: []
+  - label: "Column"
+    tagName: "IconColumn"
+    category: "Icons"
+    snippet: "<IconColumn />"
+    props: []
+  - label: "Description"
+    tagName: "IconDescription"
+    category: "Icons"
+    snippet: "<IconDescription />"
+    props: []
+  - label: "Divider"
+    tagName: "IconDivider"
+    category: "Icons"
+    snippet: "<IconDivider />"
+    props: []
+  - label: "DueDate"
+    tagName: "IconDueDate"
+    category: "Icons"
+    snippet: "<IconDueDate />"
+    props: []
+  - label: "Folder"
+    tagName: "IconFolder"
+    category: "Icons"
+    snippet: "<IconFolder />"
+    props: []
+  - label: "Highlight"
+    tagName: "IconHighlight"
+    category: "Icons"
+    snippet: "<IconHighlight />"
+    props: []
+  - label: "Italic"
+    tagName: "IconItalic"
+    category: "Icons"
+    snippet: "<IconItalic />"
+    props: []
+  - label: "LongText"
+    tagName: "IconLongText"
+    category: "Icons"
+    snippet: "<IconLongText />"
+    props: []
+  - label: "Quote"
+    tagName: "IconQuote"
+    category: "Icons"
+    snippet: "<IconQuote />"
+    props: []
+  - label: "Redo"
+    tagName: "IconRedo"
+    category: "Icons"
+    snippet: "<IconRedo />"
+    props: []
+  - label: "Reply"
+    tagName: "IconReply"
+    category: "Icons"
+    snippet: "<IconReply />"
+    props: []
+  - label: "ShortText"
+    tagName: "IconShortText"
+    category: "Icons"
+    snippet: "<IconShortText />"
+    props: []
+  - label: "StrikethroughS"
+    tagName: "IconStrikethroughS"
+    category: "Icons"
+    snippet: "<IconStrikethroughS />"
+    props: []
+  - label: "TextBig"
+    tagName: "IconTextBig"
+    category: "Icons"
+    snippet: "<IconTextBig />"
+    props: []
+  - label: "TextFormatting"
+    tagName: "IconTextFormatting"
+    category: "Icons"
+    snippet: "<IconTextFormatting />"
+    props: []
+  - label: "TextSmall"
+    tagName: "IconTextSmall"
+    category: "Icons"
+    snippet: "<IconTextSmall />"
+    props: []
+  - label: "ThumbsDown"
+    tagName: "IconThumbsDown"
+    category: "Icons"
+    snippet: "<IconThumbsDown />"
+    props: []
+  - label: "ThumbsUp"
+    tagName: "IconThumbsUp"
+    category: "Icons"
+    snippet: "<IconThumbsUp />"
+    props: []
+  - label: "Underline"
+    tagName: "IconUnderline"
+    category: "Icons"
+    snippet: "<IconUnderline />"
+    props: []
+  - label: "Undo"
+    tagName: "IconUndo"
+    category: "Icons"
+    snippet: "<IconUndo />"
+    props: []

@@ -1,0 +1,1702 @@
+name: Lumen
+slug: lumen
+
+source:
+  live: true
+
+docs: |
+  Lumen is Ledger's design system (`@ledgerhq/lumen-ui-react`). The brand in
+  scope here is **ledger-live**, the theme Ledger Live itself ships.
+
+  ## Tokens, not values
+
+  - Colour, spacing, radius and typography all come from tokens. Never write a
+    hex value, a `px` size or a Tailwind default palette class
+    (`bg-blue-600`, `text-gray-500`).
+  - Spacing and size utilities are **pixel-scaled**, not rem-scaled. `p-16` is
+    16px, `gap-8` is 8px, `size-40` is 40px. Scale:
+    0, 1, 2, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 56, 64, 80, 96.
+  - Typography is a class, never a font-size utility. Use `heading-0` to
+    `heading-5`, `body-1` to `body-4`, and the `-semi-bold` variants. Do NOT
+    use `text-sm` / `font-bold` — Lumen empties Tailwind's font scale, so they
+    resolve to nothing.
+  - Backgrounds: `bg-canvas`, `bg-canvas-muted`, `bg-base`, `bg-muted`,
+    `bg-surface`, `bg-accent`, `bg-interactive`, `bg-success`, `bg-warning`,
+    `bg-error`, `bg-active-subtle`, plus `bg-crypto-*` for coin colours
+    (`bitcoin`, `ethereum`, `sol`, `cardano`, `tether-usdt`, `usdc`, … — the
+    token name, not always the full coin name: it is `sol`, not `solana`).
+  - Text: `text-base`, `text-muted`, `text-muted-subtle`, `text-interactive`,
+    `text-success`, `text-warning`, `text-error`, `text-on-accent`.
+  - Borders: `border-base`, `border-muted`, `border-muted-subtle`,
+    `border-error`, `border-focus`, `border-active`.
+
+  ## Don'ts
+
+  - Do not concatenate class names (`text-${color}`). Tailwind only sees
+    literal strings.
+  - Do not restyle a Lumen component with a `className` that fights its own
+    tokens. Use its `appearance` / `size` props.
+  - Do not use `AmountDisplay` for static copy — it takes a `formatter`
+    function and animates digit strips. Plain text in a typography class is
+    the right call for a mockup.
+  - Icons are components, passed as a value: `icon={Send}`, not
+    `icon="Send"`. `<Icon />` elements take a `size` of 12, 16, 20, 24, 32,
+    40, 48 or 56.
+
+build:
+  framework: react
+
+  # `libs/ui-react` publishes three entry points: the component barrel, the
+  # icon set at `/symbols`, and the charts at `/visualization`. Only the first
+  # is reachable from `src/index.ts`, and a Ledger Live journey needs all
+  # three, so the bundle re-exports them together.
+  #
+  # `Link` and `Switch` exist in BOTH the component barrel and the icon set.
+  # A name two `export *` lines carry is dropped rather than merged (ESM
+  # spec), so the icons are re-exported BY NAME and those two are left out of
+  # that list — the components win, and nothing is silently missing.
+  entrySource: |
+    export * from './libs/ui-react/src/index';
+    export {
+    Airplane, AlarmClock, Android, Apex, Apple, Apps, Ar, ArrowDown,
+    ArrowDownRight, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Asterisk,
+    At, Atm, AutoLock, Bank, BasketPutIn, Bell, BellFill, BellNotification,
+    BitcoinComputer, BitcoinVoucher, Bluetooth, BluetoothCircleFill, Bolt,
+    BookOpen, Bug, Bundle, Calendar, CalendarRefresh, Cart, Charon, Chart1,
+    Chart2, Chart3, Chart4, Chart5, Chart5Fill, ChartPie, Check,
+    CheckmarkCircle, CheckmarkCircleFill, ChevronAscending, ChevronBigBottom,
+    ChevronBigLeft, ChevronBigRight, ChevronBigTop, ChevronDescending,
+    ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronUpDown,
+    Circles, Clear, Clip, Clock, ClockFill, Close, CloudDownload,
+    CloudUpload, Code, CodeShield, CoinAlert, CoinPercent, Coins,
+    CoinsAddPlus, CoinsCheck, CoinsCross, CoinsCrypto, CoinsEye, CoinStacked,
+    ColorPalette, Compass, ComputerMobile, Contact, Copy, Craft, CreditCard,
+    CreditCardFill, CryptoBitcoinCoin, Csv, CursorTouch, CurveDown, CurveUp,
+    Cutlery, DatabaseLock, Delete, DeleteCircle, DeleteCircleFill,
+    DeleteStop, Desktop, Devices, Discord, DocumentCode, Dollar,
+    DollarConvert, Download, Duplicate, Equal, Exchange, ExchangeFill,
+    ExitLogout, Expand, ExpandLeft, ExpandRight, Experiment, Experiment2,
+    ExternalLink, Eye, EyeCross, Facebook, Feather, File, FileDownload,
+    FileShield, FilterSort, Fire, Flex, Folder, GameControler, Gift, Github,
+    Globe, Grid, Grid2, GroupUsers, GroupUsersAdd, HandCard, HandCoins,
+    HandKey, Handshake, HatSchool, Heart, Home, HomeFill, IdCard, Incognito,
+    Infinite, InfiniteFill, Information, InformationFill, Instagram, Invoice,
+    Ios, Label, Language, LedgerDevices, LedgerLogo, Legal, LifeRing,
+    LifeRingFill, Lightbulb, Linkedin, Linux, ListEye, Lock,
+    LockCheckSuccess, Macos, Magnet, Mail, Mailbox, MailShield, Maths,
+    Medal1, Medal2, MenuBurger, Merge, MessageChat, Minimize, Minus,
+    MinusCircle, MinusCircleFill, Mobile, MobileArrow, MonitorPassword, Moon,
+    MoreHorizontal, MoreVertical, Nano, NanoGen5, Nested, NetworkWarning,
+    Nfc, Nft, NftHide, Note, NotEqual, P2p, Parachute, Paste, Pause, PenEdit,
+    PenEditWriting, PeopleShield, Percentage, PictureImage, PiggyBank, Pin,
+    PinFill, PinLocation, Placeholder, PlaceholderCicleFill, Planet, Plus,
+    PlusCircle, PlusCircleFill, Printer, QrCode, QrCodeScanner, Question,
+    Range, Receive, RecoveryKey, Reddit, Reduce, Refresh, RefreshBack,
+    Repair, Retry, Screens, Search, Send, ServerDatabaseFail, Servers,
+    Settings, SettingsAlt, SettingsAlt2, Shapes, Share, Share2, ShieldCheck,
+    ShieldCheckNotification, ShieldLock, ShieldMore, Signature, Slideshow,
+    Snow, SoftRepair, Spacerocket, SparksFill, SpeedFast, SpeedLow,
+    SpeedMedium, Star, StarFill, StarHalf, Stax, SubArrow, Sun, Support,
+    Switch2, Tablet, Target, Telegram, Theme, ThemeFill, Threads, Tiktok,
+    Tools, TransferHorizontal, TransferVertical, Trash, TriangleDown,
+    TriangleUp, Truck, Twitter, Unlink, Unlock, Upload, Usb, UsbC,
+    UsbCircleFill, User, UserAdd, UserArrowRight, UserCheck, UserCircle,
+    UserDelete, UserLock, UserShield, Wallet, WalletInput, WalletSearch,
+    Warning, WarningCircleFill, WarningFill, Whatsapp, Windows,
+    WirelessCharging, Youtube    } from './libs/ui-react/src/lib/Components/symbols/index';
+    export {
+      DonutChart, DonutChartCenter, DonutChartDescription, DonutChartTitle,
+      Legend, LineChart, Point, PointLabel, ReferenceLine, Scrubber
+    } from './libs/ui-react/src/lib/Components/visualization/index';
+
+  # Mirrors `.storybook/Decorator.tsx`. Two things have to be true before a
+  # Lumen component has any colour: the brand class carries the semantic token
+  # values (`allBrandsPreset` scopes them to `.ledger-live` / `.enterprise` /
+  # `.websites`), and `ThemeProvider` puts `light` or `dark` on the document
+  # element. The brand class goes on BOTH the document element (so Dialog and
+  # Popover portals, which mount on `body`, inherit it) and the wrapper (so the
+  # first paint is themed rather than waiting on the effect).
+  frameLanguage: tsx
+  frameSource: |
+    import { useLayoutEffect } from 'react';
+    import { ThemeProvider } from './libs/ui-react/src/lib/Components/core/ThemeProvider';
+
+    const BRANDS = ['ledger-live', 'enterprise', 'websites'];
+
+    export default function LumenFrame({ children }: { children?: React.ReactNode }) {
+      useLayoutEffect(() => {
+        const root = document.documentElement;
+        root.classList.remove(...BRANDS);
+        root.classList.add('ledger-live');
+      }, []);
+
+      return (
+        <ThemeProvider colorScheme='light'>
+          <div
+            className='ledger-live'
+            style={{
+              minHeight: '100%',
+              background: 'var(--background-canvas)',
+              color: 'var(--text-base)',
+            }}
+          >
+            {children}
+          </div>
+        </ThemeProvider>
+      );
+    }
+
+install:
+  installCwd: .
+  # npm workspaces: one install at the root covers libs/* and apps/*.
+  installCommand: npm install --ignore-scripts --no-audit --no-fund
+
+  # `libs/ui-react/src` imports `@ledgerhq/lumen-design-core` and
+  # `@ledgerhq/lumen-utils-shared`, both of which resolve through the workspace
+  # symlink to a `dist/` that only exists after a build. Tailwind needs the
+  # first one too — `libs/ui-react/tailwind.config.ts` imports `allBrandsPreset`
+  # from it, and `@config` resolves through node, not through Vite's aliases.
+  # `tsc -b` is incremental: ~4s once, a no-op after.
+  #
+  # This repo is an nx monorepo, and nx rewrites `.nx/workspace-data/` with a
+  # rotating filename on every invocation — which is a rebuild loop that
+  # `build_echo`'s path identity cannot see (issue #277). `tsc -b` is used
+  # directly instead of `nx run-many` so nx never runs at all.
+  workspaceBuildCommand: npx tsc -b libs/design-core/tsconfig.lib.json libs/utils-shared/tsconfig.lib.json
+
+# `@ledgerhq/lumen-design-core`'s barrel re-exports the Tailwind presets, which
+# import `tailwindcss/plugin.js` — a build-time module with no business in a
+# browser bundle, and one rollup cannot drop because the package declares no
+# `sideEffects: false`. Vite resolves the bare specifier through this shim
+# instead; Tailwind's own `@config` load still goes through node_modules and
+# still sees the presets.
+aliases:
+  - name: '@ledgerhq/lumen-design-core'
+    source: |
+      export * from './libs/design-core/src/lib/cssVar/cssVar';
+      export * from './libs/design-core/src/lib/colorContrast/colorContrast';
+      export * from './libs/design-core/src/lib/themes/js/index';
+
+tailwind:
+  build:
+    mode: v4
+    globalsCss:
+      - statecraft.css
+
+scope:
+  - AddressInput
+  - AmountDisplay
+  - AmountInput
+  - Avatar
+  - AvatarButton
+  - Banner
+  - Button
+  - Card
+  - CardButton
+  - CardContent
+  - CardContentDescription
+  - CardContentRow
+  - CardContentTitle
+  - CardFooter
+  - CardFooterActions
+  - CardHeader
+  - CardLeading
+  - CardTrailing
+  - Checkbox
+  - ContentBanner
+  - ContentBannerContent
+  - ContentBannerDescription
+  - ContentBannerTitle
+  - DataTable
+  - DataTableGlobalSearchInput
+  - DataTableRoot
+  - DescriptionItem
+  - DescriptionItemLabel
+  - DescriptionItemLeading
+  - DescriptionItemTrailing
+  - DescriptionItemValue
+  - Dialog
+  - DialogBody
+  - DialogBodyStickyContent
+  - DialogClose
+  - DialogContent
+  - DialogFooter
+  - DialogHeader
+  - DialogTrigger
+  - Divider
+  - DonutChart
+  - DonutChartCenter
+  - DonutChartDescription
+  - DonutChartTitle
+  - DotCount
+  - DotIcon
+  - DotIndicator
+  - DotSymbol
+  - IconButton
+  - InteractiveIcon
+  - Legend
+  - LineChart
+  - Link
+  - ListItem
+  - ListItemContent
+  - ListItemContentRow
+  - ListItemDescription
+  - ListItemLeading
+  - ListItemTitle
+  - ListItemTrailing
+  - MediaBanner
+  - MediaBannerDescription
+  - MediaBannerTitle
+  - MediaButton
+  - MediaCard
+  - MediaCardTitle
+  - MediaImage
+  - MediaTag
+  - Menu
+  - MenuCheckboxItem
+  - MenuContent
+  - MenuGroup
+  - MenuItem
+  - MenuLabel
+  - MenuRadioGroup
+  - MenuRadioItem
+  - MenuSeparator
+  - MenuSub
+  - MenuSubContent
+  - MenuSubTrigger
+  - MenuTrigger
+  - NavBar
+  - NavBarBackButton
+  - NavBarCoinCapsule
+  - NavBarDescription
+  - NavBarLeading
+  - NavBarTitle
+  - NavBarTrailing
+  - PageIndicator
+  - Pagination
+  - Point
+  - PointLabel
+  - Popover
+  - PopoverContent
+  - PopoverTrigger
+  - ReferenceLine
+  - Scrubber
+  - SearchInput
+  - SectionHeader
+  - SectionHeaderLeading
+  - SectionHeaderTitle
+  - SegmentedControl
+  - SegmentedControlButton
+  - Select
+  - SelectContent
+  - SelectEmptyState
+  - SelectItem
+  - SelectItemContent
+  - SelectItemDescription
+  - SelectItemText
+  - SelectList
+  - SelectSearch
+  - SelectSeparator
+  - SelectTrigger
+  - SideBar
+  - SideBarCollapseToggle
+  - SideBarItem
+  - SideBarLeading
+  - SideBarTrailing
+  - Skeleton
+  - Spinner
+  - Spot
+  - Stepper
+  - Subheader
+  - SubheaderCount
+  - SubheaderDescription
+  - SubheaderInfo
+  - SubheaderRow
+  - SubheaderShowMore
+  - SubheaderTitle
+  - Switch
+  - Table
+  - TableActionBar
+  - TableActionBarLeading
+  - TableActionBarTrailing
+  - TableBody
+  - TableCell
+  - TableCellContent
+  - TableCellContentDescription
+  - TableCellContentRow
+  - TableCellContentTitle
+  - TableCellItem
+  - TableCol
+  - TableColGroup
+  - TableGroupHeaderRow
+  - TableHeader
+  - TableHeaderCell
+  - TableHeaderRow
+  - TableInfoIcon
+  - TableLoadingRow
+  - TableRoot
+  - TableRow
+  - TableSortButton
+  - Tag
+  - TextInput
+  - Tile
+  - TileButton
+  - TileContent
+  - TileDescription
+  - TileSecondaryAction
+  - TileTitle
+  - TileTrailingContent
+  - Tooltip
+  - TooltipContent
+  - TooltipProvider
+  - TooltipTrigger
+  - Trend
+  - Airplane
+  - AlarmClock
+  - Android
+  - Apex
+  - Apple
+  - Apps
+  - Ar
+  - ArrowDown
+  - ArrowDownRight
+  - ArrowLeft
+  - ArrowRight
+  - ArrowUp
+  - ArrowUpRight
+  - Asterisk
+  - At
+  - Atm
+  - AutoLock
+  - Bank
+  - BasketPutIn
+  - Bell
+  - BellFill
+  - BellNotification
+  - BitcoinComputer
+  - BitcoinVoucher
+  - Bluetooth
+  - BluetoothCircleFill
+  - Bolt
+  - BookOpen
+  - Bug
+  - Bundle
+  - Calendar
+  - CalendarRefresh
+  - Cart
+  - Charon
+  - Chart1
+  - Chart2
+  - Chart3
+  - Chart4
+  - Chart5
+  - Chart5Fill
+  - ChartPie
+  - Check
+  - CheckmarkCircle
+  - CheckmarkCircleFill
+  - ChevronAscending
+  - ChevronBigBottom
+  - ChevronBigLeft
+  - ChevronBigRight
+  - ChevronBigTop
+  - ChevronDescending
+  - ChevronDown
+  - ChevronLeft
+  - ChevronRight
+  - ChevronUp
+  - ChevronUpDown
+  - Circles
+  - Clear
+  - Clip
+  - Clock
+  - ClockFill
+  - Close
+  - CloudDownload
+  - CloudUpload
+  - Code
+  - CodeShield
+  - CoinAlert
+  - CoinPercent
+  - Coins
+  - CoinsAddPlus
+  - CoinsCheck
+  - CoinsCross
+  - CoinsCrypto
+  - CoinsEye
+  - CoinStacked
+  - ColorPalette
+  - Compass
+  - ComputerMobile
+  - Contact
+  - Copy
+  - Craft
+  - CreditCard
+  - CreditCardFill
+  - CryptoBitcoinCoin
+  - Csv
+  - CursorTouch
+  - CurveDown
+  - CurveUp
+  - Cutlery
+  - DatabaseLock
+  - Delete
+  - DeleteCircle
+  - DeleteCircleFill
+  - DeleteStop
+  - Desktop
+  - Devices
+  - Discord
+  - DocumentCode
+  - Dollar
+  - DollarConvert
+  - Download
+  - Duplicate
+  - Equal
+  - Exchange
+  - ExchangeFill
+  - ExitLogout
+  - Expand
+  - ExpandLeft
+  - ExpandRight
+  - Experiment
+  - Experiment2
+  - ExternalLink
+  - Eye
+  - EyeCross
+  - Facebook
+  - Feather
+  - File
+  - FileDownload
+  - FileShield
+  - FilterSort
+  - Fire
+  - Flex
+  - Folder
+  - GameControler
+  - Gift
+  - Github
+  - Globe
+  - Grid
+  - Grid2
+  - GroupUsers
+  - GroupUsersAdd
+  - HandCard
+  - HandCoins
+  - HandKey
+  - Handshake
+  - HatSchool
+  - Heart
+  - Home
+  - HomeFill
+  - IdCard
+  - Incognito
+  - Infinite
+  - InfiniteFill
+  - Information
+  - InformationFill
+  - Instagram
+  - Invoice
+  - Ios
+  - Label
+  - Language
+  - LedgerDevices
+  - LedgerLogo
+  - Legal
+  - LifeRing
+  - LifeRingFill
+  - Lightbulb
+  - Linkedin
+  - Linux
+  - ListEye
+  - Lock
+  - LockCheckSuccess
+  - Macos
+  - Magnet
+  - Mail
+  - Mailbox
+  - MailShield
+  - Maths
+  - Medal1
+  - Medal2
+  - MenuBurger
+  - Merge
+  - MessageChat
+  - Minimize
+  - Minus
+  - MinusCircle
+  - MinusCircleFill
+  - Mobile
+  - MobileArrow
+  - MonitorPassword
+  - Moon
+  - MoreHorizontal
+  - MoreVertical
+  - Nano
+  - NanoGen5
+  - Nested
+  - NetworkWarning
+  - Nfc
+  - Nft
+  - NftHide
+  - Note
+  - NotEqual
+  - P2p
+  - Parachute
+  - Paste
+  - Pause
+  - PenEdit
+  - PenEditWriting
+  - PeopleShield
+  - Percentage
+  - PictureImage
+  - PiggyBank
+  - Pin
+  - PinFill
+  - PinLocation
+  - Placeholder
+  - PlaceholderCicleFill
+  - Planet
+  - Plus
+  - PlusCircle
+  - PlusCircleFill
+  - Printer
+  - QrCode
+  - QrCodeScanner
+  - Question
+  - Range
+  - Receive
+  - RecoveryKey
+  - Reddit
+  - Reduce
+  - Refresh
+  - RefreshBack
+  - Repair
+  - Retry
+  - Screens
+  - Search
+  - Send
+  - ServerDatabaseFail
+  - Servers
+  - Settings
+  - SettingsAlt
+  - SettingsAlt2
+  - Shapes
+  - Share
+  - Share2
+  - ShieldCheck
+  - ShieldCheckNotification
+  - ShieldLock
+  - ShieldMore
+  - Signature
+  - Slideshow
+  - Snow
+  - SoftRepair
+  - Spacerocket
+  - SparksFill
+  - SpeedFast
+  - SpeedLow
+  - SpeedMedium
+  - Star
+  - StarFill
+  - StarHalf
+  - Stax
+  - SubArrow
+  - Sun
+  - Support
+  - Switch2
+  - Tablet
+  - Target
+  - Telegram
+  - Theme
+  - ThemeFill
+  - Threads
+  - Tiktok
+  - Tools
+  - TransferHorizontal
+  - TransferVertical
+  - Trash
+  - TriangleDown
+  - TriangleUp
+  - Truck
+  - Twitter
+  - Unlink
+  - Unlock
+  - Upload
+  - Usb
+  - UsbC
+  - UsbCircleFill
+  - User
+  - UserAdd
+  - UserArrowRight
+  - UserCheck
+  - UserCircle
+  - UserDelete
+  - UserLock
+  - UserShield
+  - Wallet
+  - WalletInput
+  - WalletSearch
+  - Warning
+  - WarningCircleFill
+  - WarningFill
+  - Whatsapp
+  - Windows
+  - WirelessCharging
+  - Youtube
+fallbackProps:
+  - name: children
+    type: expression
+    label: Content
+    group: content
+  - name: className
+    type: string
+    label: Class name
+    group: appearance
+  - name: style
+    type: expression
+    label: Style object
+    group: appearance
+
+components:
+  - label: Button
+    tagName: Button
+    category: Actions
+    snippet: |
+      <Button appearance="accent" size="md">Continue</Button>
+    props:
+      - name: appearance
+        type: string
+        options:
+          - value: base
+            label: Base
+          - value: gray
+            label: Gray
+          - value: accent
+            label: Accent
+          - value: transparent
+            label: Transparent
+          - value: no-background
+            label: No background
+          - value: red
+            label: Red
+        label: Appearance
+        group: appearance
+      - name: size
+        type: string
+        options:
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+          - value: lg
+            label: Large
+        label: Size
+        group: appearance
+      - name: isFull
+        type: boolean
+        label: Full width
+        group: layout
+      - name: loading
+        type: boolean
+        label: Loading
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: icon
+        type: icon
+        label: Icon
+        group: content
+        iconNames:
+          - Send
+          - Receive
+          - Exchange
+          - Wallet
+          - Home
+          - HomeFill
+          - Settings
+          - SettingsAlt
+          - SettingsAlt2
+          - Apps
+          - Bank
+          - Bell
+          - BellFill
+          - ChartPie
+          - Check
+          - CheckmarkCircle
+          - CheckmarkCircleFill
+          - ChevronDown
+          - ChevronLeft
+          - ChevronRight
+          - ChevronUp
+          - Clock
+          - Close
+          - Coins
+          - CoinStacked
+          - Compass
+          - Copy
+          - CreditCard
+          - Delete
+          - Download
+          - ExternalLink
+          - Eye
+          - EyeCross
+          - Flex
+          - Information
+          - InformationFill
+          - LedgerDevices
+          - LedgerLogo
+          - MoreHorizontal
+          - Nano
+          - PenEdit
+          - PiggyBank
+          - Plus
+          - QrCode
+          - Refresh
+          - Search
+          - ShieldCheck
+          - SpeedFast
+          - SpeedLow
+          - SpeedMedium
+          - Star
+          - Stax
+          - Trash
+          - Upload
+          - Usb
+          - User
+          - Warning
+          - WarningFill
+          - ArrowUp
+          - ArrowDown
+          - ArrowUpRight
+          - ArrowDownRight
+          - Lock
+          - Unlock
+          - Globe
+
+  - label: Icon button
+    tagName: IconButton
+    category: Actions
+    snippet: |
+      <IconButton aria-label="Close" icon={Close} appearance="no-background" size="md" />
+    props:
+      - name: aria-label
+        type: string
+        label: Accessible label
+        group: content
+      - name: icon
+        type: icon
+        label: Icon
+        group: content
+        iconNames:
+          - Send
+          - Receive
+          - Exchange
+          - Wallet
+          - Home
+          - HomeFill
+          - Settings
+          - SettingsAlt
+          - SettingsAlt2
+          - Apps
+          - Bank
+          - Bell
+          - BellFill
+          - ChartPie
+          - Check
+          - CheckmarkCircle
+          - CheckmarkCircleFill
+          - ChevronDown
+          - ChevronLeft
+          - ChevronRight
+          - ChevronUp
+          - Clock
+          - Close
+          - Coins
+          - CoinStacked
+          - Compass
+          - Copy
+          - CreditCard
+          - Delete
+          - Download
+          - ExternalLink
+          - Eye
+          - EyeCross
+          - Flex
+          - Information
+          - InformationFill
+          - LedgerDevices
+          - LedgerLogo
+          - MoreHorizontal
+          - Nano
+          - PenEdit
+          - PiggyBank
+          - Plus
+          - QrCode
+          - Refresh
+          - Search
+          - ShieldCheck
+          - SpeedFast
+          - SpeedLow
+          - SpeedMedium
+          - Star
+          - Stax
+          - Trash
+          - Upload
+          - Usb
+          - User
+          - Warning
+          - WarningFill
+          - ArrowUp
+          - ArrowDown
+          - ArrowUpRight
+          - ArrowDownRight
+          - Lock
+          - Unlock
+          - Globe
+      - name: appearance
+        type: string
+        options:
+          - value: base
+            label: Base
+          - value: gray
+            label: Gray
+          - value: accent
+            label: Accent
+          - value: transparent
+            label: Transparent
+          - value: no-background
+            label: No background
+          - value: red
+            label: Red
+        label: Appearance
+        group: appearance
+      - name: size
+        type: string
+        options:
+          - value: xs
+            label: Extra small
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+          - value: lg
+            label: Large
+        label: Size
+        group: appearance
+
+  - label: Link
+    tagName: Link
+    category: Actions
+    snippet: |
+      <Link href="#">View on explorer</Link>
+
+  - label: Tag
+    tagName: Tag
+    category: Display
+    snippet: |
+      <Tag appearance="success" size="md" label="Confirmed" />
+    props:
+      - name: label
+        type: string
+        label: Label
+        group: content
+      - name: appearance
+        type: string
+        options:
+          - value: base
+            label: Base
+          - value: gray
+            label: Gray
+          - value: accent
+            label: Accent
+          - value: accent-subtle
+            label: Accent (subtle)
+          - value: success
+            label: Success
+          - value: error
+            label: Error
+          - value: warning
+            label: Warning
+          - value: white
+            label: White
+        label: Appearance
+        group: appearance
+      - name: size
+        type: string
+        options:
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+        label: Size
+        group: appearance
+      - name: icon
+        type: icon
+        label: Icon
+        group: content
+        iconNames:
+          - Send
+          - Receive
+          - Exchange
+          - Wallet
+          - Home
+          - HomeFill
+          - Settings
+          - SettingsAlt
+          - SettingsAlt2
+          - Apps
+          - Bank
+          - Bell
+          - BellFill
+          - ChartPie
+          - Check
+          - CheckmarkCircle
+          - CheckmarkCircleFill
+          - ChevronDown
+          - ChevronLeft
+          - ChevronRight
+          - ChevronUp
+          - Clock
+          - Close
+          - Coins
+          - CoinStacked
+          - Compass
+          - Copy
+          - CreditCard
+          - Delete
+          - Download
+          - ExternalLink
+          - Eye
+          - EyeCross
+          - Flex
+          - Information
+          - InformationFill
+          - LedgerDevices
+          - LedgerLogo
+          - MoreHorizontal
+          - Nano
+          - PenEdit
+          - PiggyBank
+          - Plus
+          - QrCode
+          - Refresh
+          - Search
+          - ShieldCheck
+          - SpeedFast
+          - SpeedLow
+          - SpeedMedium
+          - Star
+          - Stax
+          - Trash
+          - Upload
+          - Usb
+          - User
+          - Warning
+          - WarningFill
+          - ArrowUp
+          - ArrowDown
+          - ArrowUpRight
+          - ArrowDownRight
+          - Lock
+          - Unlock
+          - Globe
+
+  - label: Trend
+    tagName: Trend
+    category: Display
+    snippet: |
+      <Trend value={2.34} size="md" />
+    props:
+      - name: value
+        type: number
+        label: Percentage change
+        group: content
+      - name: size
+        type: string
+        options:
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+        label: Size
+        group: appearance
+
+  - label: Spot
+    tagName: Spot
+    category: Display
+    snippet: |
+      <Spot appearance="icon" icon={Send} size={48} />
+    props:
+      - name: appearance
+        type: string
+        options:
+          - value: icon
+            label: Icon
+          - value: bluetooth
+            label: Bluetooth
+          - value: check
+            label: Check
+          - value: error
+            label: Error
+          - value: warning
+            label: Warning
+          - value: info
+            label: Info
+          - value: loader
+            label: Loader
+          - value: number
+            label: Number
+        label: Appearance
+        group: appearance
+      - name: icon
+        type: icon
+        label: Icon
+        group: content
+        iconNames:
+          - Send
+          - Receive
+          - Exchange
+          - Wallet
+          - Home
+          - HomeFill
+          - Settings
+          - SettingsAlt
+          - SettingsAlt2
+          - Apps
+          - Bank
+          - Bell
+          - BellFill
+          - ChartPie
+          - Check
+          - CheckmarkCircle
+          - CheckmarkCircleFill
+          - ChevronDown
+          - ChevronLeft
+          - ChevronRight
+          - ChevronUp
+          - Clock
+          - Close
+          - Coins
+          - CoinStacked
+          - Compass
+          - Copy
+          - CreditCard
+          - Delete
+          - Download
+          - ExternalLink
+          - Eye
+          - EyeCross
+          - Flex
+          - Information
+          - InformationFill
+          - LedgerDevices
+          - LedgerLogo
+          - MoreHorizontal
+          - Nano
+          - PenEdit
+          - PiggyBank
+          - Plus
+          - QrCode
+          - Refresh
+          - Search
+          - ShieldCheck
+          - SpeedFast
+          - SpeedLow
+          - SpeedMedium
+          - Star
+          - Stax
+          - Trash
+          - Upload
+          - Usb
+          - User
+          - Warning
+          - WarningFill
+          - ArrowUp
+          - ArrowDown
+          - ArrowUpRight
+          - ArrowDownRight
+          - Lock
+          - Unlock
+          - Globe
+      - name: size
+        type: number
+        label: Size
+        group: appearance
+
+  - label: Divider
+    tagName: Divider
+    category: Layout
+    snippet: |
+      <Divider />
+    props:
+      - name: orientation
+        type: string
+        options:
+          - value: horizontal
+            label: Horizontal
+          - value: vertical
+            label: Vertical
+        label: Orientation
+        group: layout
+
+  - label: Avatar
+    tagName: Avatar
+    category: Display
+    snippet: |
+      <Avatar size="md" fallbackText="LB" />
+    props:
+      - name: size
+        type: string
+        options:
+          - value: xs
+            label: Extra small
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+          - value: lg
+            label: Large
+          - value: xl
+            label: Extra large
+          - value: 2xl
+            label: 2XL
+        label: Size
+        group: appearance
+      - name: src
+        type: string
+        label: Image URL
+        group: content
+      - name: fallbackText
+        type: string
+        label: Fallback initials
+        group: content
+
+  - label: Dot indicator
+    tagName: DotIndicator
+    category: Display
+    snippet: |
+      <DotIndicator appearance="red" size="md" />
+
+  - label: Spinner
+    tagName: Spinner
+    category: Feedback
+    snippet: |
+      <Spinner size={24} />
+
+  - label: Skeleton
+    tagName: Skeleton
+    category: Feedback
+    snippet: |
+      <Skeleton component="list-item" />
+    props:
+      - name: component
+        type: string
+        options:
+          - value: list-item
+            label: List item
+          - value: tile
+            label: Tile
+          - value: table
+            label: Table
+        label: Shape
+        group: appearance
+
+  - label: Banner
+    tagName: Banner
+    category: Feedback
+    snippet: |
+      <Banner
+        appearance="warning"
+        title="Firmware update available"
+        description="Update your Ledger Nano X to firmware 2.2.3 to keep using every app."
+      />
+    props:
+      - name: appearance
+        type: string
+        options:
+          - value: info
+            label: Info
+          - value: success
+            label: Success
+          - value: warning
+            label: Warning
+          - value: error
+            label: Error
+        label: Appearance
+        group: appearance
+      - name: title
+        type: string
+        label: Title
+        group: content
+      - name: description
+        type: string
+        label: Description
+        group: content
+      - name: primaryAction
+        type: expression
+        label: Primary action
+        group: content
+      - name: secondaryAction
+        type: expression
+        label: Secondary action
+        group: content
+
+  - label: Stepper
+    tagName: Stepper
+    category: Navigation
+    snippet: |
+      <Stepper currentStep={2} totalSteps={4} label="Step 2 of 4" />
+    props:
+      - name: currentStep
+        type: number
+        label: Current step
+        group: content
+      - name: totalSteps
+        type: number
+        label: Total steps
+        group: content
+      - name: label
+        type: string
+        label: Label
+        group: content
+
+  - label: Page indicator
+    tagName: PageIndicator
+    category: Navigation
+    snippet: |
+      <PageIndicator currentPage={1} totalPages={4} />
+
+  - label: Card
+    tagName: Card
+    category: Containers
+    snippet: |
+      <Card type="info">
+        <CardHeader>
+          <CardLeading>
+            <Spot appearance="icon" icon={Wallet} size={40} />
+            <CardContent>
+              <CardContentTitle>Bitcoin 1</CardContentTitle>
+              <CardContentDescription>0.48219034 BTC</CardContentDescription>
+            </CardContent>
+          </CardLeading>
+          <CardTrailing>
+            <Tag appearance="gray" size="sm" label="BTC" />
+          </CardTrailing>
+        </CardHeader>
+      </Card>
+    props:
+      - name: type
+        type: string
+        options:
+          - value: interactive
+            label: Interactive
+          - value: expandable
+            label: Expandable
+          - value: info
+            label: Info
+        label: Type
+        group: state
+      - name: outlined
+        type: boolean
+        label: Outlined
+        group: appearance
+
+  - label: List item
+    tagName: ListItem
+    category: Containers
+    snippet: |
+      <ListItem>
+        <ListItemLeading>
+          <Spot appearance="icon" icon={Send} size={40} />
+          <ListItemContent>
+            <ListItemTitle>Sent</ListItemTitle>
+            <ListItemDescription>7 September 2026</ListItemDescription>
+          </ListItemContent>
+        </ListItemLeading>
+        <ListItemTrailing>
+          <ListItemTitle>-0.0125 BTC</ListItemTitle>
+          <ListItemDescription>-€1,067.42</ListItemDescription>
+        </ListItemTrailing>
+      </ListItem>
+    props:
+      - name: density
+        type: string
+        options:
+          - value: expanded
+            label: Expanded
+          - value: compact
+            label: Compact
+        label: Density
+        group: layout
+      - name: active
+        type: boolean
+        label: Active
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Description item
+    tagName: DescriptionItem
+    category: Display
+    snippet: |
+      <DescriptionItem size="md">
+        <DescriptionItemLeading>
+          <DescriptionItemLabel>Network fees</DescriptionItemLabel>
+        </DescriptionItemLeading>
+        <DescriptionItemTrailing>
+          <DescriptionItemValue>0.00004120 BTC</DescriptionItemValue>
+        </DescriptionItemTrailing>
+      </DescriptionItem>
+    props:
+      - name: size
+        type: string
+        options:
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+        label: Size
+        group: appearance
+
+  - label: Section header
+    tagName: SectionHeader
+    category: Layout
+    snippet: |
+      <SectionHeader>
+        <SectionHeaderTitle>Last operations</SectionHeaderTitle>
+      </SectionHeader>
+    props:
+      - name: appearance
+        type: string
+        options:
+          - value: no-background
+            label: No background
+          - value: plain
+            label: Plain
+        label: Appearance
+        group: appearance
+
+  - label: Tile
+    tagName: Tile
+    category: Containers
+    snippet: |
+      <Tile appearance="card">
+        <TileContent>
+          <TileTitle>Send</TileTitle>
+          <TileDescription>Transfer crypto to another address</TileDescription>
+        </TileContent>
+      </Tile>
+    props:
+      - name: appearance
+        type: string
+        options:
+          - value: no-background
+            label: No background
+          - value: card
+            label: Card
+        label: Appearance
+        group: appearance
+      - name: centered
+        type: boolean
+        label: Centered
+        group: layout
+
+  - label: Text input
+    tagName: TextInput
+    category: Forms
+    snippet: |
+      <TextInput label="Account name" placeholder="Bitcoin 1" />
+    props:
+      - name: label
+        type: string
+        label: Label
+        group: content
+      - name: placeholder
+        type: string
+        label: Placeholder
+        group: content
+      - name: helperText
+        type: string
+        label: Helper text
+        group: content
+      - name: status
+        type: string
+        options:
+          - value: error
+            label: Error
+          - value: success
+            label: Success
+        label: Status
+        group: state
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+
+  - label: Address input
+    tagName: AddressInput
+    category: Forms
+    snippet: |
+      <AddressInput
+        placeholder="Enter or paste a Bitcoin address"
+        value="bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq"
+      />
+    props:
+      - name: placeholder
+        type: string
+        label: Placeholder
+        group: content
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: helperText
+        type: string
+        label: Helper text
+        group: content
+      - name: status
+        type: string
+        options:
+          - value: error
+            label: Error
+          - value: success
+            label: Success
+        label: Status
+        group: state
+
+  - label: Amount input
+    tagName: AmountInput
+    category: Forms
+    snippet: |
+      <AmountInput value="0.0125" onChange={() => {}} currencyText="BTC" currencyPosition="right" />
+    props:
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: currencyText
+        type: string
+        label: Currency
+        group: content
+      - name: currencyPosition
+        type: string
+        options:
+          - value: left
+            label: Left
+          - value: right
+            label: Right
+        label: Currency position
+        group: appearance
+      - name: size
+        type: string
+        options:
+          - value: sm
+            label: Small
+          - value: md
+            label: Medium
+        label: Size
+        group: appearance
+      - name: align
+        type: string
+        options:
+          - value: center
+            label: Center
+          - value: start
+            label: Start
+          - value: end
+            label: End
+        label: Alignment
+        group: layout
+
+  - label: Search input
+    tagName: SearchInput
+    category: Forms
+    snippet: |
+      <SearchInput placeholder="Search" />
+
+  - label: Checkbox
+    tagName: Checkbox
+    category: Forms
+    snippet: |
+      <Checkbox label="Send max" />
+
+  - label: Switch
+    tagName: Switch
+    category: Forms
+    snippet: |
+      <Switch selected={false} />
+
+  - label: Segmented control
+    tagName: SegmentedControl
+    category: Navigation
+    snippet: |
+      <SegmentedControl selectedValue="1w" onSelectedChange={() => {}}>
+        <SegmentedControlButton value="1d">1D</SegmentedControlButton>
+        <SegmentedControlButton value="1w">1W</SegmentedControlButton>
+        <SegmentedControlButton value="1m">1M</SegmentedControlButton>
+        <SegmentedControlButton value="1y">1Y</SegmentedControlButton>
+      </SegmentedControl>
+    props:
+      - name: selectedValue
+        type: string
+        label: Selected value
+        group: state
+      - name: appearance
+        type: string
+        options:
+          - value: background
+            label: Background
+          - value: no-background
+            label: No background
+        label: Appearance
+        group: appearance
+      - name: tabLayout
+        type: string
+        options:
+          - value: fixed
+            label: Fixed
+          - value: fit
+            label: Fit
+        label: Tab layout
+        group: layout
+
+  - label: Side bar
+    tagName: SideBar
+    category: Navigation
+    snippet: |
+      <SideBar active="portfolio">
+        <SideBarLeading>
+          <SideBarItem value="portfolio" icon={Home} activeIcon={HomeFill} label="Portfolio" />
+          <SideBarItem value="accounts" icon={Wallet} activeIcon={Wallet} label="Accounts" />
+        </SideBarLeading>
+        <SideBarTrailing>
+          <SideBarItem value="settings" icon={SettingsAlt} activeIcon={SettingsAlt2} label="Settings" />
+        </SideBarTrailing>
+      </SideBar>
+    props:
+      - name: active
+        type: string
+        label: Active value
+        group: state
+      - name: collapsed
+        type: boolean
+        label: Collapsed
+        group: layout
+
+  - label: Side bar item
+    tagName: SideBarItem
+    category: Navigation
+    snippet: |
+      <SideBarItem value="accounts" icon={Wallet} activeIcon={Wallet} label="Accounts" />
+
+  - label: Nav bar
+    tagName: NavBar
+    category: Navigation
+    snippet: |
+      <NavBar>
+        <NavBarLeading>
+          <NavBarBackButton aria-label="Back" />
+          <NavBarTitle>Send</NavBarTitle>
+        </NavBarLeading>
+        <NavBarTrailing>
+          <IconButton aria-label="Close" icon={Close} appearance="no-background" />
+        </NavBarTrailing>
+      </NavBar>
+
+  - label: Table
+    tagName: TableRoot
+    category: Data
+    snippet: |
+      <TableRoot>
+        <Table>
+          <TableHeader>
+            <TableHeaderRow>
+              <TableHeaderCell>Asset</TableHeaderCell>
+              <TableHeaderCell align="right">Balance</TableHeaderCell>
+            </TableHeaderRow>
+          </TableHeader>
+          <TableBody>
+            <TableRow>
+              <TableCell>Bitcoin</TableCell>
+              <TableCell align="right">0.48219034 BTC</TableCell>
+            </TableRow>
+          </TableBody>
+        </Table>
+      </TableRoot>
+
+  - label: Line chart
+    tagName: LineChart
+    category: Charts
+    snippet: |
+      <LineChart
+        width={880}
+        height={220}
+        showArea
+        series={[{ id: 'balance', stroke: 'var(--background-accent)', data: [41200, 42980, 41880, 44120, 43060, 45890, 47320, 46110, 48740, 51230, 49880, 52410] }]}
+      />
+    props:
+      - name: width
+        type: number
+        label: Width
+        group: layout
+      - name: height
+        type: number
+        label: Height
+        group: layout
+      - name: showArea
+        type: boolean
+        label: Fill area
+        group: appearance
+      - name: series
+        type: expression
+        label: Series
+        group: content
+
+  - label: Donut chart
+    tagName: DonutChart
+    category: Charts
+    snippet: |
+      <DonutChart
+        size={180}
+        series={[
+          { id: 'btc', label: 'Bitcoin', value: 62, color: 'var(--background-crypto-bitcoin)' },
+          { id: 'eth', label: 'Ethereum', value: 26, color: 'var(--background-crypto-ethereum)' },
+          { id: 'sol', label: 'Solana', value: 12, color: 'var(--background-crypto-sol)' }
+        ]}
+      />
+
+  - label: Dialog
+    tagName: Dialog
+    category: Overlays
+    snippet: |
+      <Dialog open>
+        <DialogContent>
+          <DialogHeader>Send</DialogHeader>
+          <DialogBody>
+            <p className="body-2 text-muted">Choose a recipient address.</p>
+          </DialogBody>
+          <DialogFooter>
+            <Button appearance="accent" isFull>Continue</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+  - label: Subheader
+    tagName: Subheader
+    category: Layout
+    snippet: |
+      <Subheader>
+        <SubheaderRow>
+          <SubheaderTitle>Accounts</SubheaderTitle>
+          <SubheaderCount>4</SubheaderCount>
+        </SubheaderRow>
+      </Subheader>

@@ -1,0 +1,386 @@
+import {
+  createRootRoute,
+  createRoute,
+  createRouter,
+  Outlet,
+  useParams,
+} from '@tanstack/react-router';
+import { useQuery } from 'convex/react';
+import { api } from '../convex/_generated/api';
+import type { Id } from '../convex/_generated/dataModel';
+import { ProjectProvider } from './store/ProjectContext';
+import { EditorChatRunProvider } from './store/EditorChatRunContext';
+import { PresenceProvider } from './collab/PresenceContext';
+import { useSyncWorkspaceDesignSystems } from './store/DesignSystemContext';
+import { IndexRedirect } from './routes/IndexRedirect';
+import { HomeRoute } from './routes/HomeRoute';
+import { StartRoute } from './routes/StartRoute';
+import { MembersRoute } from './routes/MembersRoute';
+import { SettingsRoute } from './routes/SettingsRoute';
+import { AccountProfileRoute } from './routes/AccountProfileRoute';
+import { AccountIntegrationsRoute } from './routes/AccountIntegrationsRoute';
+import { AccountDesktopRoute } from './routes/AccountDesktopRoute';
+import { GithubInstalledRoute } from './routes/GithubInstalledRoute';
+import { DesignSystemsRoute } from './routes/DesignSystemsRoute';
+import { DesignSystemGalleryRoute } from './routes/DesignSystemGalleryRoute';
+import { DesignSystemGalleryDetailRoute } from './routes/DesignSystemGalleryDetailRoute';
+import { DesignSystemDetailRoute } from './routes/DesignSystemDetailRoute';
+import { DesignSystemYamlRoute } from './routes/DesignSystemYamlRoute';
+import { ActivityRoute } from './routes/ActivityRoute';
+import { ProjectRoute } from './routes/ProjectRoute';
+import { PlayRoute } from './routes/PlayRoute';
+import { JourneyImportRoute } from './routes/JourneyImportRoute';
+import { JourneyImportNewRoute } from './routes/JourneyImportNewRoute';
+import { FigmaImportRoute } from './routes/FigmaImportRoute';
+import { FigmaImportNewRoute } from './routes/FigmaImportNewRoute';
+import { DesignSystemImportRoute } from './routes/DesignSystemImportRoute';
+import { DesignSystemImportNewRoute } from './routes/DesignSystemImportNewRoute';
+import { ProposalRunRoute } from './routes/ProposalRunRoute';
+import { TraceRunRoute } from './routes/TraceRunRoute';
+import { ComponentImportRoute } from './routes/ComponentImportRoute';
+import { PreviewRunRoute } from './routes/PreviewRunRoute';
+import { ExportRunRoute } from './routes/ExportRunRoute';
+import { InviteRoute } from './routes/InviteRoute';
+import { JoinRoute } from './routes/JoinRoute';
+import { NotFoundRoute } from './routes/NotFoundRoute';
+import { NoWorkspaceAccess } from './components/NoWorkspaceAccess';
+import { CanvasLoadingOverlay } from './components/CanvasLoadingOverlay';
+import { isImportSource, type ImportSource } from './components/git/importSources';
+
+function RootComponent() {
+  return (
+    <ProjectProvider>
+      <PresenceProvider>
+        <EditorChatRunProvider>
+          <Outlet />
+        </EditorChatRunProvider>
+      </PresenceProvider>
+    </ProjectProvider>
+  );
+}
+
+const rootRoute = createRootRoute({
+  component: RootComponent,
+  notFoundComponent: NotFoundRoute,
+});
+
+const indexRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: '/',
+  component: IndexRedirect,
+});
+
+function WorkspaceLayout() {
+  const { workspaceId } = useParams({ strict: false }) as { workspaceId?: string };
+  const wsId = (workspaceId as Id<'workspaces'> | undefined) ?? null;
+  // Access gate: getMyRole returns null when the workspace is deleted or the
+  // caller isn't a member. Short-circuit to a friendly page so the child
+  // routes' membership-requiring queries never fire.
+  const role = useQuery(api.workspaces.getMyRole, wsId ? { workspaceId: wsId } : 'skip');
+  if (!wsId) return <Outlet />;
+  if (role === undefined) {
+    return <CanvasLoadingOverlay label="Loading workspace…" />;
+  }
+  if (role === null) return <NoWorkspaceAccess />;
+  return <WorkspaceLayoutAuthed workspaceId={wsId} />;
+}
+
+function WorkspaceLayoutAuthed({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
+  // Resolve this workspace's custom design systems into the shared
+  // DesignSystemContext. Mounted here (rather than in AppShell) so project
+  // routes (which render <App /> directly without AppShell) still get
+  // customs resolved on cold load. Runs only after the access gate passes,
+  // so the query never fires for non-members.
+  useSyncWorkspaceDesignSystems(workspaceId);
+  return <Outlet />;
+}
+
+const workspaceRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'w/$workspaceId',
+  component: WorkspaceLayout,
+});
+
+const workspaceIndexRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: '/',
+  component: HomeRoute,
+});
+
+const workspaceMembersRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'members',
+  component: MembersRoute,
+});
+
+const workspaceSettingsRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'settings',
+  component: SettingsRoute,
+});
+
+const workspaceDesignSystemsRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-systems',
+  component: DesignSystemsRoute,
+});
+
+// Static segment: matches before the sibling dynamic `design-systems/$dsId`.
+const workspaceDesignSystemGalleryRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-systems/gallery',
+  component: DesignSystemGalleryRoute,
+});
+
+const workspaceDesignSystemGalleryDetailRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-systems/gallery/$key',
+  component: DesignSystemGalleryDetailRoute,
+});
+
+const workspaceDesignSystemDetailRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-systems/$dsId',
+  component: DesignSystemDetailRoute,
+});
+
+// The YAML editor is a page of its own rather than a branch inside the list
+// route. The breadcrumb then reads `Design systems / <name> / Edit YAML`, the
+// browser Back button exits the editor, and the URL survives a reload or a
+// paste.
+const workspaceDesignSystemYamlRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-systems/$dsId/yaml',
+  component: DesignSystemYamlRoute,
+});
+
+const workspaceActivityRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'activity',
+  component: ActivityRoute,
+});
+
+const projectRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'p/$projectId',
+  component: () => <Outlet />,
+});
+
+// `?source` carries step one of the import flow. The source is chosen in the
+// menu on the button that opens this page, so the form arrives knowing what it
+// configures (see `components/git/ImportSourceMenu.tsx`).
+//
+// `validateSearch` is used rather than an untyped search bag. It guarantees the
+// param survives a client-side navigate, and it resolves an unrecognised value
+// (a hand-edited URL, a stale bookmark from before a source was renamed) to
+// `undefined`, which the route renders as the picker rather than as a broken
+// form.
+const validateImportSearch = (
+  search: Record<string, unknown>,
+): { source?: ImportSource } => ({
+  source: isImportSource(search.source) ? search.source : undefined,
+});
+
+// First use. Full-screen and outside the app IA (no AppShell), so a user who
+// has no design system yet is not handed the chrome of a product that cannot
+// render anything for them. The step lives in the search params so the GitHub
+// App install round-trip, which echoes `pathname + search` back through
+// `/account/github-installed`, returns to the exact screen they left.
+const startSearch = (
+  search: Record<string, unknown>,
+): {
+  source?: ImportSource;
+  view?: 'library' | 'approval';
+  preview?: string;
+  run?: string;
+} => ({
+  source: isImportSource(search.source) ? search.source : undefined,
+  view:
+    search.view === 'library' || search.view === 'approval' ? search.view : undefined,
+  // A gallery template key, previewed inside the flow rather than by leaving it
+  // for `/design-systems/gallery/$key`.
+  preview:
+    typeof search.preview === 'string' && search.preview ? search.preview : undefined,
+  run: typeof search.run === 'string' && search.run ? search.run : undefined,
+});
+
+const startRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'start',
+  validateSearch: startSearch,
+  component: StartRoute,
+});
+
+const journeyImportNewRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'journey-import/new',
+  validateSearch: validateImportSearch,
+  component: JourneyImportNewRoute,
+});
+
+const journeyImportRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'journey-import/$runId',
+  component: JourneyImportRoute,
+});
+
+const figmaImportNewRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'figma-import/new',
+  component: FigmaImportNewRoute,
+});
+
+const figmaImportRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'figma-import/$runId',
+  component: FigmaImportRoute,
+});
+
+const designSystemImportNewRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-system-import/new',
+  validateSearch: validateImportSearch,
+  component: DesignSystemImportNewRoute,
+});
+
+const designSystemImportRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'design-system-import/$runId',
+  component: DesignSystemImportRoute,
+});
+
+const proposalRunRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'proposal/$runId',
+  component: ProposalRunRoute,
+});
+
+const exportRunRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'export/$runId',
+  component: ExportRunRoute,
+});
+
+const traceRunRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'trace/$runId',
+  component: TraceRunRoute,
+});
+
+// Component editing (issue #164) — the inline run's page.
+const componentImportRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'component-import/$runId',
+  component: ComponentImportRoute,
+});
+
+// The preview build's run page (issue #164). It gets one for the same reason
+// every other agent run does: it costs credits, takes minutes, and can fail in
+// ways only a transcript explains.
+const previewBuildRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'preview-build/$runId',
+  component: PreviewRunRoute,
+});
+
+const projectIndexRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: '/',
+  component: ProjectRoute,
+});
+
+const projectSnapshotRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: 's/$snapshotId',
+  component: ProjectRoute,
+});
+
+const projectPlayRoute = createRoute({
+  getParentRoute: () => projectRoute,
+  path: 'play/$stateId',
+  component: PlayRoute,
+});
+
+const inviteRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'invite/$token',
+  component: InviteRoute,
+});
+
+// The reusable team join link. Sits beside `inviteRoute` rather than under
+// `workspaceRoute`, so it skips the `getMyRole` membership gate. The visitor
+// is not a member yet.
+const joinRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'join/$token',
+  component: JoinRoute,
+});
+
+const accountProfileRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'account/profile',
+  component: AccountProfileRoute,
+});
+
+const accountIntegrationsRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'account/integrations',
+  component: AccountIntegrationsRoute,
+});
+
+const githubInstalledRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'account/github-installed',
+  component: GithubInstalledRoute,
+});
+
+const accountDesktopRoute = createRoute({
+  getParentRoute: () => rootRoute,
+  path: 'account/desktop',
+  component: AccountDesktopRoute,
+});
+
+const routeTree = rootRoute.addChildren([
+  indexRoute,
+  workspaceRoute.addChildren([
+    workspaceIndexRoute,
+    workspaceMembersRoute,
+    workspaceSettingsRoute,
+    workspaceDesignSystemsRoute,
+    workspaceDesignSystemGalleryRoute,
+    workspaceDesignSystemGalleryDetailRoute,
+    workspaceDesignSystemDetailRoute,
+    workspaceDesignSystemYamlRoute,
+    workspaceActivityRoute,
+    startRoute,
+    projectRoute.addChildren([projectIndexRoute, projectSnapshotRoute, projectPlayRoute]),
+    journeyImportNewRoute,
+    journeyImportRoute,
+    figmaImportNewRoute,
+    figmaImportRoute,
+    designSystemImportNewRoute,
+    designSystemImportRoute,
+    proposalRunRoute,
+    exportRunRoute,
+    traceRunRoute,
+    componentImportRoute,
+    previewBuildRoute,
+  ]),
+  inviteRoute,
+  joinRoute,
+  accountProfileRoute,
+  accountIntegrationsRoute,
+  accountDesktopRoute,
+  githubInstalledRoute,
+]);
+
+export const router = createRouter({
+  routeTree,
+  defaultPreload: 'intent',
+});
+
+declare module '@tanstack/react-router' {
+  interface Register {
+    router: typeof router;
+  }
+}

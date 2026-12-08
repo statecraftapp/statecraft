@@ -1,0 +1,861 @@
+name: daily.dev
+slug: dailydev
+
+source:
+  live: true
+
+docs: |
+  daily.dev's own component library — `packages/shared` from the
+  `dailydotdev/apps` monorepo. React 18 + Tailwind v3.
+
+  ## Dark is the default, and it is not a toggle
+
+  `packages/shared/src/styles/base.css` applies the dark palette to bare
+  `html` and the light palette only under `html.light`. There is no theme
+  provider and no wrapper class to set. Frames render dark. Do not add
+  `dark:` variants — the palette is swapped by CSS custom properties, not by
+  a Tailwind dark variant, and `dark:` classes emit nothing here.
+
+  ## Colours are semantic tokens, never raw
+
+  Every colour is a `var(--theme-*)` behind a semantic Tailwind name. The
+  raw ramp (`raw.pepper.90`, `raw.cabbage.40`) exists in the config but is
+  documented in the repo as "should not be used directly for styling".
+
+  - Surfaces: `bg-background-default` (page), `bg-background-subtle`,
+    `bg-surface-float` (cards, chips), `bg-surface-hover`,
+    `bg-surface-primary`, `bg-surface-secondary`, `bg-surface-invert`.
+  - Text: `text-text-primary`, `text-text-secondary`, `text-text-tertiary`,
+    `text-text-quaternary`, `text-text-disabled`, `text-text-link`.
+  - Borders: `border-border-subtlest-tertiary` (the standard card border),
+    `border-border-subtlest-secondary`, `border-border-bolder-tertiary`.
+  - Accents are named after food. `cabbage` is the brand purple, `bacon` the
+    pink, `avocado` green, `ketchup` red, `cheese` yellow, `water` blue,
+    `blueCheese` cyan, `bun` orange, `onion` violet, `burger` red-orange,
+    `lettuce`, `salt` (greys), `pepper` (darks). Each has
+    `subtlest / subtler / subtle / default / bolder / flat`, e.g.
+    `text-accent-cabbage-default`, `bg-accent-bacon-bolder`.
+  - Post actions have their own ramp: `text-action-upvote-default`,
+    `bg-action-upvote-float`, and the same for `downvote`, `comment`,
+    `bookmark`, `share`, `plus`, `cores`.
+  - Status: `text-status-error`, `text-status-success`, `text-status-warning`.
+
+  ## Type is a `typo-*` class, not a font-size utility
+
+  The scale is a Tailwind plugin: `typo-giga1/2/3`, `typo-mega1/2/3`,
+  `typo-large-title`, `typo-title1/2/3`, `typo-body`, `typo-callout`,
+  `typo-subhead`, `typo-footnote`, `typo-caption1/2`. Pair with
+  `font-bold`. Use these instead of `text-sm` / `text-lg`.
+
+  ## Radii are pixel-named
+
+  `rounded-8` is 8px, `rounded-12` 12px, `rounded-14`, `rounded-16`,
+  `rounded-24`, `rounded-26`. `rounded-max` is a pill, `rounded-full` a
+  circle. Cards are `rounded-16`, buttons `rounded-12` / `rounded-14`.
+
+  ## Components
+
+  - `<Button variant="primary|secondary|tertiary|tertiaryFloat|subtle|option"
+    size="xlarge|large|medium|small|xsmall" color="cabbage|bacon|…">`.
+    `icon={<UpvoteIcon />}` and `iconPosition="left|right"`. Icon-only
+    buttons take `icon` and no children.
+  - `<Pill label="…" size="xsmall|small|medium" />` — the tag chips.
+  - Card shells are `classed()` wrappers, not smart components:
+    `Card`, `ClickableCard`, `ListCard`, `CardTitle`, `CardTextContainer`,
+    `CardImage`, `CardSpace`, `CardHeader`, `ListCardDivider`.
+  - `<TextField inputId="…" label="…" />` — label floats on focus.
+  - `ElementPlaceholder` is the skeleton block; give it a size and a radius.
+  - `EmptyScreenContainer / EmptyScreenTitle / EmptyScreenDescription /
+    EmptyScreenButton` build the empty and error states.
+  - Icons are components ending in `Icon`, e.g. `<UpvoteIcon />`,
+    `<BookmarkIcon />`, `<DiscussIcon />`, `<ShareIcon />`, `<SquadIcon />`,
+    `<HashtagIcon />`, `<PlusIcon />`, `<SearchIcon />`. Pass
+    `secondary` for the filled variant and `size="xsmall|small|medium"`.
+  - `<LogoIcon />` is the mark, `<LogoText />` the wordmark.
+
+  ## Don'ts
+
+  - Do not use `bg-white`, `bg-gray-900`, `text-slate-400` or any default
+    Tailwind palette class. The theme replaces `colors` wholesale, so they
+    emit nothing.
+  - Do not concatenate class names (`text-accent-${name}-default`).
+  - Do not pass `theme` or `dark` props to anything. There are none.
+  - Do not reach for feed/post components (`ArticlePostCard`, `PostTags`,
+    `ActionButtons`) — they need a React Query client, a GrowthBook client
+    and Next's router, none of which exist on the canvas. Compose the card
+    out of the shells and icons above.
+
+build:
+  framework: react
+
+  # `packages/shared` has no barrel (`main` points at a `src/index.ts` that
+  # does not exist), so the bundle's entry is written here. Only components
+  # whose transitive runtime graph is React + classnames are exported;
+  # anything reaching for React Query, GrowthBook or `next/router` is left
+  # out on purpose (see the `docs:` don'ts).
+  #
+  entrySource: |
+    export { Button, ButtonGroup } from './packages/shared/src/components/buttons/Button';
+    export { Pill } from './packages/shared/src/components/Pill';
+    export {
+      Card,
+      ClickableCard,
+      CardTitle,
+      FreeformCardTitle,
+      CardTextContainer,
+      CardImage,
+      CardSpace,
+      CardLink,
+      CardHeader,
+      ListCard,
+      ListCardDivider,
+    } from './packages/shared/src/components/cards/common/Card';
+    export { Image } from './packages/shared/src/components/image/Image';
+    export { TextField } from './packages/shared/src/components/fields/TextField';
+    export {
+      EmptyScreenContainer,
+      EmptyScreenTitle,
+      EmptyScreenDescription,
+      EmptyScreenButton,
+    } from './packages/shared/src/components/EmptyScreen';
+    export { ElementPlaceholder } from './packages/shared/src/components/ElementPlaceholder';
+    export { Loader } from './packages/shared/src/components/Loader';
+    export { default as RadialProgress } from './packages/shared/src/components/RadialProgress';
+    export { default as LogoIcon } from './packages/shared/src/svg/LogoIcon';
+    export { default as LogoText } from './packages/shared/src/svg/LogoText';
+    export * from './packages/shared/src/components/icons';
+
+  # The app paints the page background on `html` itself. A frame is a
+  # separate document, so repeat it on the wrapper rather than relying on
+  # the canvas's own background showing through.
+  frameLanguage: tsx
+  frameSource: |
+    import React from 'react';
+
+    export default function DailyFrame({ children }: { children: React.ReactNode }) {
+      return (
+        <div className="min-h-full bg-background-default font-sans text-text-primary antialiased">
+          {children}
+        </div>
+      );
+    }
+
+  # Two things the generated build cannot infer.
+  #
+  # 1. Every icon in `components/icons` is `import Icon from './x.svg'`, an
+  #    SVGR component import. Options copied from the repo's own
+  #    `packages/webapp/next.config.ts`, minus `svgo` (vite-plugin-svgr only
+  #    ships `@svgr/plugin-jsx`; SVGO is a size optimisation, not a
+  #    correctness one).
+  #
+  # 2. `styles/globals.css` is authored against the repo's PostCSS chain —
+  #    `@define-mixin dark-mode` / `@mixin dark-mode` is what emits the whole
+  #    dark palette, and `$pageMaxWidth` and `&`-nesting appear throughout.
+  #    Statecraft's scratch config is Tailwind + autoprefixer only, so
+  #    without this the theme variables are never declared and every colour
+  #    resolves to nothing. The chain and its `$` variables are copied from
+  #    `packages/storybook/postcss.config.cjs`, which is the repo's own Vite
+  #    build of this same package. Tailwind is re-pointed at the scratch's
+  #    `_statecraft_tailwind.config.ts` so the state-JSX safelist survives.
+  pluginsSource: |
+    import path from 'node:path';
+    import svgr from 'vite-plugin-svgr';
+    import postcssImport from 'postcss-import';
+    import simpleVars from 'postcss-simple-vars';
+    import nesting from 'tailwindcss/nesting';
+    import focusVisible from 'postcss-focus-visible';
+    import customMedia from 'postcss-custom-media';
+    import mixins from 'postcss-mixins';
+    import vhFix from 'postcss-100vh-fix';
+    import tailwindcss from 'tailwindcss';
+    import autoprefixer from 'autoprefixer';
+
+    const svgrPlugin = svgr({
+      include: '**/*.svg',
+      svgrOptions: {
+        icon: true,
+        svgo: false,
+        replaceAttrValues: {
+          '#fff': 'currentcolor',
+          '#FFF': 'currentcolor',
+          '#FFFFFF': 'currentcolor',
+        },
+        svgProps: { className: 'icon' },
+      },
+    });
+
+    const dailyPostcss = {
+      name: 'statecraft-dailydev-postcss',
+      config(config) {
+        const scratch =
+          typeof config?.css?.postcss === 'string'
+            ? config.css.postcss
+            : process.cwd();
+        return {
+          css: {
+            postcss: {
+              plugins: [
+                postcssImport(),
+                simpleVars({
+                  variables: {
+                    pageMaxWidth: '42.5rem',
+                    headerHeight: '3rem',
+                    headerRankHeight: '4.5rem',
+                    navBarHeight: '3rem',
+                    promotionWidth: '9rem',
+                    shareBarWidth: '1.75rem',
+                  },
+                }),
+                nesting(),
+                focusVisible(),
+                customMedia(),
+                mixins(),
+                vhFix(),
+                tailwindcss({
+                  config: path.join(scratch, '_statecraft_tailwind.config.ts'),
+                }),
+                autoprefixer(),
+              ],
+            },
+          },
+        };
+      },
+    };
+
+    export default [svgrPlugin, dailyPostcss];
+
+  # Resolved from the scratch, which is a sibling of the repo, so the
+  # repo's own copies of these are not on the lookup path.
+  extraPackages:
+    vite-plugin-svgr: ^4.5.0
+    postcss-import: ^16.1.1
+    postcss-simple-vars: ^7.0.1
+    postcss-focus-visible: ^10.0.1
+    postcss-custom-media: ^11.0.5
+    postcss-mixins: ^11.0.3
+    # postcss-mixins depends on sugarss@4 (for `.sss` sources, which we have
+    # none of). Vite 7 declares an optional peer on sugarss@5, and npm refuses
+    # the hoisted v4. Naming v5 here hoists it and leaves postcss-mixins its
+    # own nested copy.
+    sugarss: ^5.0.0
+    postcss-100vh-fix: ^1.0.2
+    postcss-nesting: ^13.0.1
+    autoprefixer: ^10.4.27
+
+install:
+  # A filtered install: the webapp and extension packages pull Next, Puppeteer
+  # and the whole browser-extension toolchain, none of which the component
+  # library needs.
+  installCommand: >-
+    pnpm install --frozen-lockfile --ignore-scripts
+    --filter @dailydotdev/shared
+
+# No `fonts:` block on purpose. The build warns that Helvetica Neue, Fira Code
+# and Source Serif Pro have no `@font-face`, but daily.dev itself loads no
+# webfont anywhere — no `next/font`, no `@font-face`, nothing under `public/`.
+# The families are a system stack in `tailwind.config.ts`, so the bundle
+# already behaves exactly as the app does. Adding a `fonts:` URL here would
+# make the frames differ FROM the product.
+
+tailwind:
+  build:
+    mode: v3
+    config: packages/shared/tailwind.config.ts
+    # `globals.css` itself is listed nowhere here on purpose: its whole body
+    # is relative `@import`s, and Statecraft inlines a v3 globals file's text
+    # into the scratch, which would re-root every one of them at the scratch
+    # dir. These are its leaves, in its own order, minus the three
+    # `tailwindcss/*.css` imports the generated `index.css` already emits.
+    globalsCss:
+      - packages/shared/src/styles/base.css
+      - packages/shared/src/styles/components/buttons.css
+      - packages/shared/src/styles/components/buttons-v2.css
+      - packages/shared/src/styles/components/radix.css
+      - packages/shared/src/styles/components/swipe-onboarding.css
+      - packages/shared/src/styles/utilities.css
+      - packages/shared/src/styles/safeArea.css
+    # The shared config ships `content: []` — each consuming app supplies its
+    # own. This is the app's list, from `packages/webapp/tailwind.config.ts`.
+    content:
+      - packages/shared/src/**/*.{js,ts,jsx,tsx}
+
+scope:
+  - ActivelyLookingIcon
+  - AddUserIcon
+  - AiIcon
+  - AlertIcon
+  - AmazonIcon
+  - AnalyticsIcon
+  - AppIcon
+  - AppleIcon
+  - ArrowIcon
+  - AtIcon
+  - BellAddIcon
+  - BellDisabledIcon
+  - BellIcon
+  - BellNotifyIcon
+  - BellSubscribedIcon
+  - BitbucketIcon
+  - BlockIcon
+  - BlueskyIcon
+  - BoldIcon
+  - BookmarkIcon
+  - BriefGradientIcon
+  - BriefIcon
+  - BringForwardIcon
+  - BrowserGroupIcon
+  - BulletListIcon
+  - Button
+  - ButtonGroup
+  - CalendarIcon
+  - CameraIcon
+  - Card
+  - CardHeader
+  - CardIcon
+  - CardImage
+  - CardLayout
+  - CardLink
+  - CardSpace
+  - CardTextContainer
+  - CardTitle
+  - ChecklistAIcon
+  - ChecklistBIcon
+  - ChromeIcon
+  - ClearIcon
+  - ClickIcon
+  - ClickableCard
+  - CodePenIcon
+  - CodebergIcon
+  - CoinIcon
+  - CommunityPicksIcon
+  - CompassIcon
+  - CookieIcon
+  - CopyIcon
+  - CoreFlatIcon
+  - CoreIcon
+  - CreditCardIcon
+  - CrunchbaseIcon
+  - CustomPromptIcon
+  - DailyIcon
+  - DaytimeIcon
+  - DefaultSquadIcon
+  - DevCardIcon
+  - DevPlusIcon
+  - DigitalOceanIcon
+  - DiscordIcon
+  - DiscussIcon
+  - DiscussIconV2
+  - DocsIcon
+  - DownloadIcon
+  - DownvoteIcon
+  - DragIcon
+  - DrawnArrowIcon
+  - EarthIcon
+  - EdgeIcon
+  - EditIcon
+  - EditPromptIcon
+  - ElementPlaceholder
+  - EmbedIcon
+  - EmptyScreenButton
+  - EmptyScreenContainer
+  - EmptyScreenDescription
+  - EmptyScreenTitle
+  - ExitIcon
+  - EyeCancelIcon
+  - EyeIcon
+  - FacebookIcon
+  - FeatherIcon
+  - FeedbackIcon
+  - FilterIcon
+  - FlagIcon
+  - FolderIcon
+  - FreeformCardTitle
+  - GiftIcon
+  - GitHubIcon
+  - GitLabIcon
+  - GoogleIcon
+  - HamburgerIcon
+  - HammerIcon
+  - HashnodeIcon
+  - HashtagIcon
+  - HelpIcon
+  - HomeIcon
+  - HotIcon
+  - Image
+  - ImageIcon
+  - InfoIcon
+  - InviteIcon
+  - ItalicIcon
+  - JetBrainsIcon
+  - JobIcon
+  - JoystickIcon
+  - KaggleIcon
+  - KeyIcon
+  - KeyReferralIcon
+  - KeyReferralOutlineIcon
+  - LabelIcon
+  - LanguageIcon
+  - LayoutIcon
+  - LineIcon
+  - LinkIcon
+  - LinkedInIcon
+  - ListCard
+  - ListCardDivider
+  - Loader
+  - LoaderIcon
+  - LockIcon
+  - LogoIcon
+  - LogoText
+  - LongArrowIcon
+  - MagicIcon
+  - MailIcon
+  - MarkdownIcon
+  - MastodonIcon
+  - MaximizeIcon
+  - MedalBadgeIcon
+  - MegaphoneIcon
+  - MenuIcon
+  - MergeIcon
+  - MicrophoneIcon
+  - MicrosoftIcon
+  - MiniCloseIcon
+  - MinimizeIcon
+  - MinusIcon
+  - MoonIcon
+  - MoveToIcon
+  - NewPostIcon
+  - NewSquadIcon
+  - NewTabIcon
+  - NighttimeIcon
+  - NumberedListIcon
+  - OpenLinkIcon
+  - OrganizationIcon
+  - PWAChromeIcon
+  - PWAEdgeIcon
+  - PWASafariIcon
+  - PassiveIcon
+  - PauseIcon
+  - PhoneIcon
+  - Pill
+  - PinIcon
+  - PlayIcon
+  - PlusEntryArrow
+  - PlusIcon
+  - PlusUserIcon
+  - PollIcon
+  - PowerIcon
+  - PrivacyIcon
+  - RadialProgress
+  - ReadingStreakIcon
+  - RedditIcon
+  - RedisIcon
+  - RedoIcon
+  - RefreshIcon
+  - RemoveUserIcon
+  - ReputationIcon
+  - ReputationLightningIcon
+  - RoadmapIcon
+  - ScoutIcon
+  - SearchIcon
+  - SemiActiveIcon
+  - SendAirplaneIcon
+  - SendBackwardIcon
+  - SettingsIcon
+  - ShareIcon
+  - ShieldCheckIcon
+  - ShieldIcon
+  - ShieldPlusIcon
+  - ShieldWarningIcon
+  - ShortcutsIcon
+  - SidebarArrowLeft
+  - SidebarArrowRight
+  - SitesIcon
+  - SlackIcon
+  - SortIcon
+  - SourceIcon
+  - SparkleIcon
+  - SpotifyIcon
+  - SquadIcon
+  - StackOverflowIcon
+  - StarIcon
+  - StoryIcon
+  - StraightArrowIcon
+  - SunIcon
+  - TLDRIcon
+  - TelegramIcon
+  - TerminalIcon
+  - TextField
+  - ThemeAutoIcon
+  - ThreadIcon
+  - ThreadsIcon
+  - TimerIcon
+  - TipIcon
+  - TourIcon
+  - TrashIcon
+  - TrendingIcon
+  - TriangleArrowIcon
+  - TrustpilotIcon
+  - TwitterIcon
+  - UndoIcon
+  - UnreadIcon
+  - UploadIcon
+  - UpvoteIcon
+  - UserIcon
+  - UserShareIcon
+  - VIcon
+  - VolumeIcon
+  - VolumeOffIcon
+  - WarningIcon
+  - WhatsappIcon
+  - WorldIcon
+  - YearInReviewIcon
+  - YoutubeIcon
+
+components:
+  # ------------------------------------------------------------- actions
+  - label: Button
+    tagName: Button
+    category: Actions
+    description: >-
+      The one button. `variant` sets the fill, `color` picks an accent ramp,
+      `size` sets height, radius and type scale together.
+    snippet: |
+      <Button variant="primary" size="medium">Sign up</Button>
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        options:
+          - { label: primary, value: primary }
+          - { label: secondary, value: secondary }
+          - { label: tertiary, value: tertiary }
+          - { label: float, value: tertiaryFloat }
+          - { label: subtle, value: subtle }
+          - { label: option, value: option }
+      - name: size
+        type: string
+        label: Size
+        options:
+          - { label: xlarge, value: xlarge }
+          - { label: large, value: large }
+          - { label: medium, value: medium }
+          - { label: small, value: small }
+          - { label: xsmall, value: xsmall }
+      - name: color
+        type: string
+        label: Colour
+        options:
+          - { label: cabbage, value: cabbage }
+          - { label: bacon, value: bacon }
+          - { label: avocado, value: avocado }
+          - { label: ketchup, value: ketchup }
+          - { label: cheese, value: cheese }
+          - { label: water, value: water }
+          - { label: blueCheese, value: blueCheese }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: loading, type: boolean, label: Loading }
+      - { name: pressed, type: boolean, label: Pressed }
+
+  - label: Icon button
+    tagName: Button
+    category: Actions
+    description: A button with an icon and no label. Square, radius from `size`.
+    snippet: |
+      <Button variant="tertiary" size="small" icon={<BookmarkIcon />} />
+
+  - label: Button with icon
+    tagName: Button
+    category: Actions
+    snippet: |
+      <Button variant="tertiary" size="small" icon={<UpvoteIcon />} iconPosition="left">
+        216
+      </Button>
+
+  - label: Button group
+    tagName: ButtonGroup
+    category: Actions
+    description: Segmented row of buttons in a bordered, rounded track.
+    snippet: |
+      <ButtonGroup>
+        <Button variant="tertiary" size="small" pressed>Popular</Button>
+        <Button variant="tertiary" size="small">Upvoted</Button>
+        <Button variant="tertiary" size="small">Discussed</Button>
+      </ButtonGroup>
+
+  # -------------------------------------------------------------- cards
+  - label: Card
+    tagName: Card
+    category: Cards
+    description: >-
+      The feed card shell — `article`, `rounded-16`, subtle border, float
+      background, hover lift. Everything inside is yours to compose.
+    snippet: |
+      <Card className="w-80 p-2">
+        <CardTextContainer>
+          <CardTitle>Understanding JavaScript Promises</CardTitle>
+        </CardTextContainer>
+      </Card>
+
+  - label: Clickable card
+    tagName: ClickableCard
+    category: Cards
+    description: Same shell without the CSS-module title styling hook.
+    snippet: |
+      <ClickableCard className="w-80 p-2">
+        <CardTextContainer>
+          <CardTitle>Three.js — JavaScript 3D Library</CardTitle>
+        </CardTextContainer>
+      </ClickableCard>
+
+  - label: List card
+    tagName: ListCard
+    category: Cards
+    description: The list-view row shell used by search results and Related posts.
+    snippet: |
+      <ListCard className="p-4">
+        <CardTitle lineClamp="line-clamp-2">React Compiler Explained</CardTitle>
+      </ListCard>
+
+  - label: Card title
+    tagName: CardTitle
+    category: Cards
+    description: >-
+      `h3`, bold, `typo-title3`, clamped to three lines by default. Pass
+      `lineClamp` to change it.
+    snippet: |
+      <CardTitle lineClamp="line-clamp-3">Understanding JavaScript Promises</CardTitle>
+    props:
+      - { name: lineClamp, type: string, label: Line clamp }
+
+  - label: Card text container
+    tagName: CardTextContainer
+    category: Cards
+    description: Column with the card's standard horizontal inset.
+    snippet: |
+      <CardTextContainer>
+        <CardTitle>Post title</CardTitle>
+      </CardTextContainer>
+
+  - label: Card image
+    tagName: CardImage
+    category: Cards
+    snippet: |
+      <CardImage src="https://placehold.co/600x315/1E2229/A8B3CF?text=Cover" alt="Cover" />
+
+  - label: Card space
+    tagName: CardSpace
+    category: Cards
+    description: Flex spacer that pushes the card footer to the bottom.
+    snippet: |
+      <CardSpace />
+
+  - label: List card divider
+    tagName: ListCardDivider
+    category: Cards
+    snippet: |
+      <ListCardDivider />
+
+  # ------------------------------------------------------------ display
+  - label: Pill
+    tagName: Pill
+    category: Data display
+    description: The tag chip. Bold, small type, generous radius.
+    snippet: |
+      <Pill label="#javascript" size="small" className="bg-surface-float text-text-tertiary" />
+    props:
+      - { name: label, type: string, label: Label }
+      - name: size
+        type: string
+        label: Size
+        options:
+          - { label: xsmall, value: xsmall }
+          - { label: small, value: small }
+          - { label: medium, value: medium }
+
+  - label: Image
+    tagName: Image
+    category: Data display
+    description: Image with a fallback source. Used for covers and avatars.
+    snippet: |
+      <Image
+        className="size-10 rounded-full"
+        src="https://placehold.co/80x80/1E2229/A8B3CF?text=DD"
+        alt="Source"
+      />
+
+  - label: Radial progress
+    tagName: RadialProgress
+    category: Data display
+    snippet: |
+      <RadialProgress progress={3} steps={5} className="size-10" />
+    props:
+      - { name: progress, type: number, label: Progress }
+      - { name: steps, type: number, label: Steps }
+
+  - label: Skeleton block
+    tagName: ElementPlaceholder
+    category: Data display
+    description: The loading skeleton. Size and radius come from `className`.
+    snippet: |
+      <ElementPlaceholder className="h-5 w-full rounded-8" />
+
+  - label: Loader
+    tagName: Loader
+    category: Feedback
+    snippet: |
+      <Loader className="size-6" />
+
+  # -------------------------------------------------------------- forms
+  - label: Text field
+    tagName: TextField
+    category: Forms
+    description: Label floats into the border on focus. `inputId` is required.
+    snippet: |
+      <TextField inputId="search" label="Search" placeholder="Search posts" />
+    props:
+      - { name: inputId, type: string, label: Input id }
+      - { name: label, type: string, label: Label }
+      - { name: placeholder, type: string, label: Placeholder }
+      - { name: hint, type: string, label: Hint }
+      - { name: valid, type: boolean, label: Valid }
+      - { name: disabled, type: boolean, label: Disabled }
+
+  # ------------------------------------------------------------- empties
+  - label: Empty screen
+    tagName: EmptyScreenContainer
+    category: Feedback
+    description: >-
+      The empty and error treatment. daily.dev pairs it with an illustration
+      or a large icon above the title.
+    snippet: |
+      <EmptyScreenContainer>
+        <EmptyScreenTitle>No results found</EmptyScreenTitle>
+        <EmptyScreenDescription>
+          We couldn&apos;t find any posts matching your search. Try different keywords.
+        </EmptyScreenDescription>
+      </EmptyScreenContainer>
+
+  # ------------------------------------------------------------ branding
+  - label: Logo mark
+    tagName: LogoIcon
+    category: Branding
+    snippet: |
+      <LogoIcon className={{ container: 'h-6' }} />
+
+  - label: Logo wordmark
+    tagName: LogoText
+    category: Branding
+    snippet: |
+      <LogoText className={{ container: 'h-5' }} />
+
+  # --------------------------------------------------------------- icons
+  - label: Upvote icon
+    tagName: UpvoteIcon
+    category: Icons
+    description: >-
+      Every icon takes `size` (xxsmall…size80) and `secondary` for the filled
+      variant. There are 190 of them; the ones a feed screen needs are here.
+    snippet: |
+      <UpvoteIcon size="small" />
+    props:
+      - { name: secondary, type: boolean, label: Filled }
+      - name: size
+        type: string
+        label: Size
+        options:
+          - { label: xxsmall, value: xxsmall }
+          - { label: xsmall, value: xsmall }
+          - { label: small, value: small }
+          - { label: medium, value: medium }
+          - { label: large, value: large }
+          - { label: xlarge, value: xlarge }
+
+  - label: Downvote icon
+    tagName: DownvoteIcon
+    category: Icons
+    snippet: |
+      <DownvoteIcon size="small" />
+
+  - label: Comment icon
+    tagName: DiscussIcon
+    category: Icons
+    snippet: |
+      <DiscussIcon size="small" />
+
+  - label: Bookmark icon
+    tagName: BookmarkIcon
+    category: Icons
+    snippet: |
+      <BookmarkIcon size="small" />
+
+  - label: Share icon
+    tagName: ShareIcon
+    category: Icons
+    snippet: |
+      <ShareIcon size="small" />
+
+  - label: Link icon
+    tagName: LinkIcon
+    category: Icons
+    snippet: |
+      <LinkIcon size="small" />
+
+  - label: Squad icon
+    tagName: SquadIcon
+    category: Icons
+    snippet: |
+      <SquadIcon size="small" />
+
+  - label: Hashtag icon
+    tagName: HashtagIcon
+    category: Icons
+    snippet: |
+      <HashtagIcon size="small" />
+
+  - label: Search icon
+    tagName: SearchIcon
+    category: Icons
+    snippet: |
+      <SearchIcon size="small" />
+
+  - label: Home icon
+    tagName: HomeIcon
+    category: Icons
+    snippet: |
+      <HomeIcon size="small" />
+
+  - label: Plus icon
+    tagName: PlusIcon
+    category: Icons
+    snippet: |
+      <PlusIcon size="small" />
+
+  - label: Block icon
+    tagName: BlockIcon
+    category: Icons
+    snippet: |
+      <BlockIcon size="small" />
+
+  - label: Open link icon
+    tagName: OpenLinkIcon
+    category: Icons
+    snippet: |
+      <OpenLinkIcon size="small" />
+
+  - label: Menu (kebab) icon
+    tagName: MenuIcon
+    category: Icons
+    snippet: |
+      <MenuIcon size="small" />
+
+  - label: Lock icon
+    tagName: LockIcon
+    category: Icons
+    snippet: |
+      <LockIcon size="small" />
+
+  - label: Timer icon
+    tagName: TimerIcon
+    category: Icons
+    snippet: |
+      <TimerIcon size="small" />

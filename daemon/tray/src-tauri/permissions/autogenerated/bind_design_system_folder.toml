@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-bind-design-system-folder"
+description = "Enables the bind_design_system_folder command without any pre-configured scope."
+commands.allow = ["bind_design_system_folder"]
+
+[[permission]]
+identifier = "deny-bind-design-system-folder"
+description = "Denies the bind_design_system_folder command without any pre-configured scope."
+commands.deny = ["bind_design_system_folder"]

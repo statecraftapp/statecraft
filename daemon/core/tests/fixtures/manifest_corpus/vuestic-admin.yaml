@@ -1,0 +1,98 @@
+name: Vuestic Admin
+slug: vuestic-admin
+framework: vue
+
+source:
+  live: true
+
+build:
+  framework: vue
+  # vuestic-ui ships a barrel with named component exports plus its own CSS.
+  # No aliases: the repo uses relative imports throughout and declares none in
+  # vite.config.ts or tsconfig.json.
+  entrySource: |
+    import 'vuestic-ui/css';
+    export * from 'vuestic-ui';
+
+  # Vuestic is a PLUGIN — createVuestic() then app.use — which is the half of
+  # the frame contract a frameComponent cannot cover. This is the repo the
+  # VUE_SUPPORT table lists as needing frameInstallSource, and that is right.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createVuestic } from 'vuestic-ui';
+    export default function installFrame(app: App) {
+      app.use(createVuestic());
+    }
+
+# Caught by the free-identifier scan, which named it and printed this exact
+# block. vuestic-ui ships `__DEV__` unreplaced — the repo's own build defines it
+# via Vite's dev/prod handling; ours has to state it.
+defines:
+  - key: __DEV__
+    value: "false"
+
+install:
+  installCwd: .
+  packageManager: yarn
+
+# Vuestic maps `<VaIcon name="paid" />` onto a Material Icons LIGATURE, so
+# without the face the icon renders the literal word "paid". vuestic-ui's own
+# CSS does not carry it — the app loads it — and `fonts:` is the declaration
+# that reaches the frame head. Issue #267.
+fonts:
+  - family: Material Icons
+    url: "https://fonts.googleapis.com/icon?family=Material+Icons"
+
+docs: |
+  Vuestic Admin — an admin template on vuestic-ui.
+
+  Principles
+  - Vuestic is the design system. Build from `<VaCard>`, `<VaButton>`,
+    `<VaDataTable>`, `<VaChip>`, `<VaInput>`, `<VaSelect>`.
+  - Cards are the unit of dashboard layout, each with a small uppercase title.
+  - Colour comes from Vuestic's palette props (`color="primary"`,
+    `color="success"`), not hex values.
+
+  Don'ts
+  - Do not write raw `<button>` / `<input>`; use `<VaButton>` / `<VaInput>`.
+  - Do not hand-roll a table; `<VaDataTable>` takes `columns` and `items`.
+
+scope:
+  - VaCard
+  - VaCardTitle
+  - VaCardContent
+  - VaButton
+  - VaInput
+  - VaSelect
+  - VaChip
+  - VaIcon
+  - VaDataTable
+  - VaProgressBar
+  - VaDivider
+  - VaAvatar
+  - VaBadge
+  - VaSidebar
+  - VaSidebarItem
+  - VaNavbar
+
+components:
+  - label: Button
+    tagName: VaButton
+    category: Form
+    snippet: "<VaButton>Export</VaButton>"
+  - label: Card
+    tagName: VaCard
+    category: Layout
+    snippet: "<VaCard><VaCardTitle>Revenue report</VaCardTitle><VaCardContent>Body</VaCardContent></VaCard>"
+  - label: Chip
+    tagName: VaChip
+    category: Data
+    snippet: "<VaChip color=\"success\">+2,5%</VaChip>"
+  - label: Input
+    tagName: VaInput
+    category: Form
+    snippet: "<VaInput placeholder=\"Search\" />"
+  - label: Data table
+    tagName: VaDataTable
+    category: Data
+    snippet: "<VaDataTable :columns=\"[]\" :items=\"[]\" />"

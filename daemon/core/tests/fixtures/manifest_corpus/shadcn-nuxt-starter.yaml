@@ -1,0 +1,82 @@
+name: Shadcn Nuxt Starter
+slug: shadcn-nuxt-starter
+framework: vue
+
+source:
+  live: true
+
+# Nuxt 4 compatibility mode: srcDir is `app/`, so `@` and `~` both point there.
+# Nuxt normally supplies these; we emit our own Vite config, so they are stated.
+aliases:
+  - name: "@"
+    path: app
+  - name: "~"
+    path: app
+
+build:
+  framework: vue
+  # shadcn-vue components are plain SFCs over radix-vue. Each ui/<name>/index.ts
+  # is a barrel, so the entry re-exports those directly.
+  entrySource: |
+    export * from './app/components/ui/button';
+    export * from './app/components/ui/card';
+    export * from './app/components/ui/input';
+    export * from './app/components/ui/badge';
+    export * from './app/components/ui/avatar';
+    export * from './app/components/ui/separator';
+    export * from './app/components/ui/tabs';
+
+install:
+  installCwd: .
+
+# shadcn-vue on Nuxt is Tailwind v4: `tailwind.css` carries the
+# `@import "tailwindcss"` and the `@theme` block, `themes.css` the colour
+# variables every `bg-primary` / `text-muted-foreground` resolves through.
+# The Nuxt app loads both; the bundle reached neither, so it shipped 0 bytes.
+tailwind:
+  build:
+    mode: v4
+    globalsCss:
+      - app/assets/styles/tailwind.css
+      - app/assets/styles/themes.css
+
+docs: |
+  shadcn-vue on Nuxt.
+
+  Principles
+  - Components are shadcn-vue: `<Button>`, `<Card>`, `<Input>`, `<Badge>`.
+  - Variants are props, not classes: `<Button variant="outline" size="sm">`.
+  - Layout and spacing are utility classes.
+
+  Don'ts
+  - Do not write raw `<button>`; use `<Button>`.
+  - Do not restyle a component with ad-hoc CSS; use its variant.
+
+scope:
+  - Button
+  - Card
+  - CardHeader
+  - CardTitle
+  - CardContent
+  - Input
+  - Badge
+  - Avatar
+  - Separator
+
+components:
+  - label: Button
+    tagName: Button
+    category: Form
+    snippet: "<Button>Get Started</Button>"
+  - label: Card
+    tagName: Card
+    category: Layout
+    snippet: "<Card><CardHeader><CardTitle>Title</CardTitle></CardHeader><CardContent>Body</CardContent></Card>"
+  - label: Input
+    tagName: Input
+    category: Form
+    snippet: "<Input placeholder=\"Search\" />"
+  - label: Badge
+    tagName: Badge
+    category: Data
+    snippet: "<Badge>work</Badge>"

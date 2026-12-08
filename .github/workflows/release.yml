@@ -1,0 +1,323 @@
+name: release
+
+# Builds and publishes a Statecraft release from this repository:
+#
+#   git tag v1.0.0 && git push origin v1.0.0
+#
+# Attaches to the GitHub Release:
+#   - Statecraft-macos-arm64.dmg        (signed and notarised macOS desktop app)
+#   - statecraft-darwin-arm64.tar.gz    (signed macOS Apple Silicon CLI)
+#   - statecraft-darwin-x64.tar.gz      (signed macOS Intel CLI)
+#   - statecraft-linux-x86_64.tar.gz    (Linux x86_64 CLI, glibc 2.35+)
+#   - statecraft-linux-arm64.tar.gz     (Linux ARM64 CLI, glibc 2.35+)
+#   - SHA256SUMS.txt
+#
+# `workflow_dispatch` runs the full build (and signing/notarisation when secrets
+# are configured) as a dry run without creating a GitHub Release.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  cli-linux:
+    name: Build Linux CLI
+    # ubuntu-22.04 = glibc 2.35, so the binaries load on Debian Bookworm
+    # (glibc 2.36), Ubuntu 22.04+ and standard CI runners.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check tag matches Cargo.toml and tauri.conf.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -n 1)"
+          TAURI_VER="$(node -p 'require("./daemon/tray/src-tauri/tauri.conf.json").version')"
+          if [[ "$TAG" != "$CARGO_VER" || "$TAG" != "$TAURI_VER" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME ($TAG) disagrees with daemon/Cargo.toml ($CARGO_VER) or tauri.conf.json ($TAURI_VER)"
+            exit 1
+          fi
+
+      - name: Install cross-compilation linker for aarch64
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
+        with:
+          toolchain: '1.94.1'
+          targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon -> target
+          key: linux-cli
+
+      - name: Build Linux CLI (x86_64 + arm64, release variant)
+        working-directory: daemon
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          set -euo pipefail
+          cargo build -p statecraft --release --locked --target x86_64-unknown-linux-gnu
+          cargo build -p statecraft --release --locked --target aarch64-unknown-linux-gnu
+
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            BIN="target/$target/release/statecraft"
+            file "$BIN"
+            if strings "$BIN" | grep -q "statecraft-dev"; then
+              echo "::error::$BIN contains dev variant strings — was --features dev enabled?"
+              exit 1
+            fi
+          done
+
+      - name: Package Linux CLI archives
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tar -C daemon/target/x86_64-unknown-linux-gnu/release -czf release-assets/statecraft-linux-x86_64.tar.gz statecraft
+          tar -C daemon/target/aarch64-unknown-linux-gnu/release -czf release-assets/statecraft-linux-arm64.tar.gz statecraft
+
+      - name: Upload Linux CLI artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cli-linux
+          path: release-assets/statecraft-linux-*.tar.gz
+          if-no-files-found: error
+
+  macos:
+    name: Build macOS CLI + desktop app
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve version
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -n 1)"
+          TAURI_VER="$(node -p 'require("./daemon/tray/src-tauri/tauri.conf.json").version')"
+          if [[ "$CARGO_VER" != "$TAURI_VER" ]]; then
+            echo "::error::daemon/Cargo.toml ($CARGO_VER) disagrees with tauri.conf.json ($TAURI_VER)"
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG" != "$CARGO_VER" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME ($TAG) disagrees with daemon/Cargo.toml ($CARGO_VER)"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$CARGO_VER" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
+        with:
+          toolchain: '1.94.1'
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon -> target
+          key: macos-release
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install root and tray dependencies
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix daemon/tray ci --no-audit --no-fund
+
+      - name: Build local stack bundle and fetch bundled Node runtime
+        env:
+          STATECRAFT_VERSION: ${{ env.VERSION }}
+        run: |
+          npm run build:local
+          node scripts/local/fetch-node.mjs --platform darwin-arm64
+
+      - name: Build macOS CLI binaries
+        working-directory: daemon
+        run: |
+          set -euo pipefail
+          cargo build -p statecraft --release --locked --target aarch64-apple-darwin
+          cargo build -p statecraft --release --locked --target x86_64-apple-darwin
+
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            BIN="target/$target/release/statecraft"
+            file "$BIN"
+            if strings "$BIN" | grep -q "statecraft-dev"; then
+              echo "::error::$BIN contains dev variant strings — was --features dev enabled?"
+              exit 1
+            fi
+          done
+
+          # Place the arm64 CLI where tauri.conf.json reads `../../target/release/statecraft`.
+          mkdir -p target/release
+          cp target/aarch64-apple-darwin/release/statecraft target/release/statecraft
+
+      - name: Sign CLI binaries and embedded app resources
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
+            echo "APPLE_CERTIFICATE is unset — skipping Developer ID signing"
+            exit 0
+          fi
+          KEYCHAIN_PATH="$RUNNER_TEMP/statecraft-sign.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/statecraft-cert.p12"
+          NODE_ENTITLEMENTS="$RUNNER_TEMP/node.entitlements.plist"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          echo -n "$APPLE_CERTIFICATE" | base64 --decode > "$CERT_PATH"
+          security import "$CERT_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list \
+            -S apple-tool:,apple: \
+            -k "$KEYCHAIN_PASSWORD" \
+            "$KEYCHAIN_PATH" >/dev/null
+          EXISTING=$(security list-keychains -d user | sed -e 's/^[[:space:]]*//' -e 's/"//g' | tr '\n' ' ')
+          security list-keychains -d user -s "$KEYCHAIN_PATH" $EXISTING
+          rm -f "$CERT_PATH"
+
+          # V8 needs JIT + unsigned executable memory under Hardened Runtime,
+          # and design-system builds may load native .node addons from user repos.
+          cat > "$NODE_ENTITLEMENTS" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.cs.allow-jit</key>
+            <true/>
+            <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+            <true/>
+            <key>com.apple.security.cs.disable-library-validation</key>
+            <true/>
+          </dict>
+          </plist>
+          PLIST
+
+          # Pre-sign every Mach-O binary Tauri copies into Contents/Resources/
+          # (CLI, bundled Node, esbuild, fsevents.node): Tauri signs the outer
+          # .app, and Apple notarisation rejects unsigned nested Mach-O files.
+          while IFS= read -r -d '' f; do
+            if file "$f" | grep -q "Mach-O"; then
+              echo "Signing nested Mach-O: $f"
+              if [[ "$f" == */node-runtime/bin/node ]]; then
+                codesign --force --options runtime --timestamp \
+                  --entitlements "$NODE_ENTITLEMENTS" \
+                  -s "$APPLE_SIGNING_IDENTITY" "$f"
+              else
+                codesign --force --options runtime --timestamp \
+                  -s "$APPLE_SIGNING_IDENTITY" "$f"
+              fi
+            fi
+          done < <(find dist-local daemon/tray/node-runtime -type f -print0)
+
+          for bin in \
+            daemon/target/aarch64-apple-darwin/release/statecraft \
+            daemon/target/x86_64-apple-darwin/release/statecraft \
+            daemon/target/release/statecraft; do
+            codesign --force --options runtime --timestamp -s "$APPLE_SIGNING_IDENTITY" "$bin"
+          done
+
+      - name: Package macOS CLI archives
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          tar -C daemon/target/aarch64-apple-darwin/release -czf release-assets/statecraft-darwin-arm64.tar.gz statecraft
+          tar -C daemon/target/x86_64-apple-darwin/release -czf release-assets/statecraft-darwin-x64.tar.gz statecraft
+
+      - name: Build, sign and notarise macOS desktop app
+        working-directory: daemon/tray
+        env:
+          CI: 'true'
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: npx --no-install tauri build --ci --target aarch64-apple-darwin -- --locked
+
+      - name: Stage macOS DMG under stable asset name
+        run: |
+          set -euo pipefail
+          DMG="$(ls daemon/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg | head -n 1)"
+          cp "$DMG" release-assets/Statecraft-macos-arm64.dmg
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-assets
+          path: |
+            release-assets/Statecraft-macos-arm64.dmg
+            release-assets/statecraft-darwin-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [cli-linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Compute SHA-256 checksums and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd dist-release
+          sha256sum \
+            Statecraft-macos-arm64.dmg \
+            statecraft-darwin-arm64.tar.gz \
+            statecraft-darwin-x64.tar.gz \
+            statecraft-linux-x86_64.tar.gz \
+            statecraft-linux-arm64.tar.gz \
+            > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "Statecraft $TAG" \
+            --generate-notes \
+            Statecraft-macos-arm64.dmg \
+            statecraft-darwin-arm64.tar.gz \
+            statecraft-darwin-x64.tar.gz \
+            statecraft-linux-x86_64.tar.gz \
+            statecraft-linux-arm64.tar.gz \
+            SHA256SUMS.txt

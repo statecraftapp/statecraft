@@ -1,0 +1,304 @@
+/* src/ui/Root/chalk-tokens.css
+   ---------------------------------------------------------------------------
+   Shared Chalk (light) / Iron (dark) design tokens — the single source of the
+   palette so the editor and the marketing site stay of a piece (issue #192,
+   Phase 0). Previously these were duplicated and hand-synced between
+   src/ui/Root/global.css (:root) and src/marketing/landing.css (.lp); both now @import
+   this file instead.
+
+   What lives HERE (genuinely identical across both surfaces):
+     • the Chalk/Iron colour ramp (--ink-*, --line*, --text-*, --accent*)
+     • the type scale (--fs-*, --fw-*, --lh-*) and fonts
+     • the 4px spacing scale (--space-*)
+     • the structural border weight (--bw)
+     • the new HIG "vibrancy" material tokens (--material-*, --backdrop-blur)
+
+   What stays PER-FILE (the two surfaces genuinely diverge):
+     • radii — the editor adopts HIG metrics (cards ~11px, controls ~7px) while
+       the marketing CTAs render as 980px pills; see each file's own block.
+     • shadows — the editor ships a real elevation ladder; marketing is flat.
+     • status colours (--success/--danger/--warning) + syntax palettes differ.
+     • the macOS label-opacity contrast overrides (--text-2/-3/--border-muted)
+       are an editor-only concern and are re-declared in global.css.
+
+   Selector note: the editor applies tokens at :root, the marketing page at .lp
+   (so the brand surface can be scoped/opted out). Dark mode is OS-driven for
+   the editor (unconditional :root) and OS-driven-with-opt-out for marketing
+   (.lp:not([data-mode="light"])) so prerendered HTML picks the right palette on
+   first paint with no light→dark flash.
+   --------------------------------------------------------------------------- */
+
+:root,
+.lp {
+  /* ---- Chalk (light default): white-forward, neutral ink — HIG ----
+     systemBackground is pure white; grey is reserved for the recessed canvas
+     stage (--ink-2) and the deepest fills, never the base. Text + line follow
+     reference's neutral near-black (#1d1d1f), not the old cool cement. */
+  --ink-0: #ffffff; /* base surface — page/body/chrome (systemBackground) */
+  --ink-1: #f2f2f7; /* secondary surface + selected-row/hover bg — MUST stay
+                       distinct from the white base or selection goes invisible
+                       (reference secondarySystemBackground grey) */
+  --ink-2: #e8e8ed; /* recessed tertiary surface — distinct step below ink-1 */
+  --ink-3: #dcdce1; /* deepest neutral fill — wells/recesses */
+  --canvas-stage: #f2f2f7; /* editor canvas backdrop — recessed grey so frames pop */
+  --line: #1d1d1f; /* structural ink — reference near-black */
+  --line-soft: #d2d2d7; /* hairline separator — reference border grey */
+
+  --text-0: #1d1d1f; /* primary text — reference near-black */
+  --text-1: #424245; /* secondary headings */
+  --text-2: #6e6e73; /* secondary text — reference */
+  --text-3: #86868b; /* tertiary text — reference */
+
+  /* Accent — International Klein Blue (#002fa7). The single bold accent against
+     the neutral white/black surfaces: primary CTAs, links, focus + active
+     states pick this up via var(--accent); the chrome itself stays neutral. */
+  --brand: #002fa7; /* International Klein Blue */
+  --brand-strong: #00257f; /* pressed / hover — deeper */
+  --accent: var(--brand);
+  --accent-soft: var(--brand-strong);
+  --accent-on: #ffffff; /* white text/icon on IKB */
+
+  /* Solid destructive fill — a saturated red that keeps white text legible in
+     BOTH modes. Unlike --error (a pale rose in dark, meant for error *text*),
+     this is for filled delete/remove buttons. */
+  --danger: #c0392b;
+  --danger-strong: #a62a1e; /* hover — deeper */
+
+  /* Translucent hover/press fill (native): a faint scrim that works on any
+     surface — a faint grey on white panels, a subtle lift on dark ones. */
+  --fill-hover: rgba(0, 0, 0, 0.05);
+
+  /* Structural border weight on ink edges. */
+  --bw: 1.5px;
+
+  /* ---- HIG vibrancy materials (issue #192) ----
+     Floating surfaces become frosted glass: a mostly-opaque fill derived from
+     the secondary surface + a saturate/blur backdrop + a hairline border + a
+     subtle inset top highlight. The fill alpha is kept high (≈0.9) so panel
+     content stays legible over a bright or busy frame — the blur still supplies
+     the "glass" character through the remaining translucency — and so it reads
+     even where backdrop-filter is unsupported. Editor chrome only (App.css);
+     harmless on marketing. */
+  --material-glass: rgba(255, 255, 255, 0.8); /* white frosted glass over the grey stage */
+  --material-border: rgba(0, 0, 0, 0.08); /* faint hairline edge (popover) */
+  --material-highlight: rgba(255, 255, 255, 0.7); /* inset top sheen */
+  --backdrop-blur: saturate(180%) blur(30px);
+
+  /* ---- Raised surfaces (run and import pages) ----
+     White cards on the white page: a hairline ring plus a faint shadow, never
+     a grey fill. Grey (--well) is only for recessed wells: inputs, card footer
+     bands, the composer. Tints are status fills behind coloured ink. */
+  --hairline: color-mix(in srgb, var(--text-0) 10%, transparent);
+  --hairline-strong: color-mix(in srgb, var(--text-0) 14%, transparent);
+  --shadow-raised: 0 0 0 1px var(--hairline), 0 1px 2px rgba(0, 0, 0, 0.03);
+  --well: var(--ink-1);
+  --tint-accent: color-mix(in srgb, var(--accent) 9%, transparent);
+  --tint-success: color-mix(in srgb, var(--success) 12%, transparent);
+  --tint-warning: color-mix(in srgb, var(--warning) 14%, transparent);
+  --tint-error: color-mix(in srgb, var(--error) 12%, transparent);
+
+  /* ---- Typography scale (rem @ 16px root) ---- */
+  --fs-3xs: 0.625rem; /* 10px */
+  --fs-2xs: 0.6875rem; /* 11px */
+  --fs-xs: 0.75rem; /* 12px */
+  --fs-sm: 0.8125rem; /* 13px */
+  --fs-base: 0.875rem; /* 14px */
+  --fs-md: 1rem; /* 16px */
+  --fs-lg: 1.125rem; /* 18px */
+  --fs-xl: 1.25rem; /* 20px */
+  --fs-2xl: 1.5rem; /* 24px */
+  --fs-3xl: 1.875rem; /* 30px */
+
+  --fw-regular: 400;
+  --fw-medium: 500;
+  --fw-semibold: 600;
+  --fw-bold: 700;
+
+  --lh-tight: 1.2;
+  --lh-normal: 1.5;
+  --lh-relaxed: 1.6;
+
+  /* ---- Spacing scale (4px base; --space-N ≈ N × 4px) ---- */
+  --space-0-5: 0.125rem; /* 2px */
+  --space-1: 0.25rem; /* 4px */
+  --space-1-5: 0.375rem; /* 6px */
+  --space-2: 0.5rem; /* 8px */
+  --space-2-5: 0.625rem; /* 10px */
+  --space-3: 0.75rem; /* 12px */
+  --space-3-5: 0.875rem; /* 14px */
+  --space-4: 1rem; /* 16px */
+  --space-4-5: 1.125rem; /* 18px */
+  --space-5: 1.25rem; /* 20px */
+  --space-5-5: 1.375rem; /* 22px */
+  --space-6: 1.5rem; /* 24px */
+  --space-7: 1.75rem; /* 28px */
+  --space-8: 2rem; /* 32px */
+  --space-9: 2.25rem; /* 36px */
+  --space-10: 2.5rem; /* 40px */
+  --space-11: 2.75rem; /* 44px */
+  --space-12: 3rem; /* 48px */
+  --space-14: 3.5rem; /* 56px */
+  --space-16: 4rem; /* 64px */
+  --space-18: 4.5rem; /* 72px */
+
+  /* ---- Fonts ---- */
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+  --font-sans: 'Switzer', ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --font-display: var(--font-sans);
+}
+
+/* ---- Iron (dark) ----
+   The editor and the marketing surface diverge here, which is why this is two
+   blocks rather than one selector list.
+
+   :root (editor + app chrome) follows the macOS dark appearance: Apple does not
+   use black on the desktop. The ladder below is NSColor, measured on macOS 26 —
+   underPageBackgroundColor #1A1A1A (the recessed stage), windowBackgroundColor
+   #1E1E1E (the base), .sheet/.headerView #282828 (panels), .popover #303030
+   (floating chrome). Elevated surfaces get LIGHTER in dark mode, so the ladder
+   climbs where the Chalk ladder descends. Text and separators are white at the
+   label-opacity steps Apple uses (labelColor is white @ 0.847 in BOTH
+   appearances — it is not a dark-mode softening), which lands body text at
+   12.3:1 rather than the 19.3:1 that #f5f5f7-on-black gave.
+
+   .lp (marketing) stays black-forward: --pear-page #000000 is mirrored in
+   landingCopy.ts (HERO_FILM_DESK.dark) and baked into the rendered pixels of the
+   marketing films, so moving it desyncs the film desk from the page. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink-0: #1e1e1e; /* base surface — windowBackgroundColor */
+    --ink-1: #282828; /* secondary surface, panels — .sheet / .headerView */
+    --ink-2: #303030; /* recessed tertiary, popovers/menus — .popover */
+    --ink-3: #3a3a3c; /* deepest neutral fill (systemGray4 dark) */
+    --canvas-stage: #1a1a1a; /* editor backdrop — underPageBackgroundColor */
+    --line: #f5f5f7; /* structural ink — neutral near-white */
+    /* separatorColor. The old #2c2c2e read on black and vanishes on #1e1e1e. */
+    --line-soft: rgba(255, 255, 255, 0.1);
+
+    /* macOS label hierarchy, as white at alpha so it composites correctly over
+       the vibrancy materials as well as the flat surfaces. */
+    --text-0: rgba(255, 255, 255, 0.847); /* labelColor — 12.27:1 on --ink-0 */
+    --text-1: rgba(255, 255, 255, 0.7); /* between label and secondary — 8.78:1 */
+    --text-2: rgba(255, 255, 255, 0.549); /* secondaryLabelColor — 5.92:1 */
+    /* Apple's tertiaryLabelColor is 0.247 (2.27:1), reserved for disabled and
+       placeholder text; ours carries real copy, so it holds one step brighter. */
+    --text-3: rgba(255, 255, 255, 0.35); /* 3.22:1 */
+
+    /* IKB brightened so it pops on the dark surfaces; hover lifts further (the
+       dark convention) rather than deepening as in light mode. */
+    --brand: #3d63ff;
+    --brand-strong: #5e7bff; /* hover — lighter */
+    --accent: var(--brand);
+    --accent-soft: var(--brand-strong);
+    --accent-on: #ffffff;
+
+    --danger: #d13b30; /* brighter red so it reads on the dark base */
+    --danger-strong: #b22f25; /* hover — deeper, keeps white legible */
+
+    --fill-hover: rgba(255, 255, 255, 0.09); /* hover/lift on dark panels */
+
+    /* Dark vibrancy: the popover material. It MUST sit above --ink-0 or every
+       floating window reads as a hole punched in the page rather than a lift. */
+    --material-glass: rgba(48, 48, 48, 0.82); /* #303030 frosted */
+    --material-border: rgba(255, 255, 255, 0.1); /* Apple pairs shadow with a rim */
+    --material-highlight: rgba(255, 255, 255, 0.06);
+
+    /* Raised surfaces: the ring alone in dark (a drop shadow cannot read here).
+       Re-declared so each value resolves against this block's --text-0. */
+    --hairline: color-mix(in srgb, var(--text-0) 10%, transparent);
+    --hairline-strong: color-mix(in srgb, var(--text-0) 14%, transparent);
+    --shadow-raised: 0 0 0 1px var(--hairline);
+    --well: var(--ink-1);
+    --tint-accent: color-mix(in srgb, var(--accent) 9%, transparent);
+    --tint-success: color-mix(in srgb, var(--success) 12%, transparent);
+    --tint-warning: color-mix(in srgb, var(--warning) 14%, transparent);
+    --tint-error: color-mix(in srgb, var(--error) 12%, transparent);
+  }
+}
+
+/* Marketing — black-forward, unchanged (see the note above). */
+@media (prefers-color-scheme: dark) {
+  .lp:not([data-mode='light']) {
+    --ink-0: #000000; /* base surface — true black (systemBackground dark) */
+    --ink-1: #1c1c1e; /* secondary surface — panels (secondarySystemBackground) */
+    --ink-2: #2c2c2e; /* recessed tertiary surface — distinct & visible on black */
+    --ink-3: #3a3a3c; /* deepest neutral fill (systemGray4 dark) */
+    --canvas-stage: #000000; /* black-forward */
+    --line: #f5f5f7; /* structural ink — neutral near-white */
+    --line-soft: #2c2c2e; /* hairline separator on black */
+
+    --text-0: #f5f5f7; /* primary text — neutral near-white */
+    --text-1: #d2d2d7; /* secondary */
+    --text-2: #a1a1a6; /* tertiary */
+    --text-3: #86868b; /* quaternary */
+
+    --brand: #3d63ff; /* bright International Klein Blue on dark */
+    --brand-strong: #5e7bff; /* hover — lighter */
+    --accent: var(--brand);
+    --accent-soft: var(--brand-strong);
+    --accent-on: #ffffff;
+
+    --danger: #d13b30;
+    --danger-strong: #b22f25;
+
+    --fill-hover: rgba(255, 255, 255, 0.09);
+
+    --material-glass: rgba(28, 28, 30, 0.82); /* #1c1c1e frosted — lifts off black */
+    --material-border: rgba(255, 255, 255, 0.08);
+    --material-highlight: rgba(255, 255, 255, 0.06);
+
+    /* Raised surfaces: the ring alone in dark (a drop shadow cannot read here).
+       Re-declared so each value resolves against this block's --text-0. */
+    --hairline: color-mix(in srgb, var(--text-0) 10%, transparent);
+    --hairline-strong: color-mix(in srgb, var(--text-0) 14%, transparent);
+    --shadow-raised: 0 0 0 1px var(--hairline);
+    --well: var(--ink-1);
+    --tint-accent: color-mix(in srgb, var(--accent) 9%, transparent);
+    --tint-success: color-mix(in srgb, var(--success) 12%, transparent);
+    --tint-warning: color-mix(in srgb, var(--warning) 14%, transparent);
+    --tint-error: color-mix(in srgb, var(--error) 12%, transparent);
+  }
+}
+
+/* The same palette when a marketing page pins dark (`<MarketingRoot mode="dark">`).
+   Keep in step with the block above. */
+.lp[data-mode='dark'] {
+  --ink-0: #000000; /* base surface — true black (systemBackground dark) */
+  --ink-1: #1c1c1e; /* secondary surface — panels (secondarySystemBackground) */
+  --ink-2: #2c2c2e; /* recessed tertiary surface — distinct & visible on black */
+  --ink-3: #3a3a3c; /* deepest neutral fill (systemGray4 dark) */
+  --canvas-stage: #000000; /* black-forward */
+  --line: #f5f5f7; /* structural ink — neutral near-white */
+  --line-soft: #2c2c2e; /* hairline separator on black */
+
+  --text-0: #f5f5f7; /* primary text — neutral near-white */
+  --text-1: #d2d2d7; /* secondary */
+  --text-2: #a1a1a6; /* tertiary */
+  --text-3: #86868b; /* quaternary */
+
+  --brand: #3d63ff; /* bright International Klein Blue on dark */
+  --brand-strong: #5e7bff; /* hover — lighter */
+  --accent: var(--brand);
+  --accent-soft: var(--brand-strong);
+  --accent-on: #ffffff;
+
+  --danger: #d13b30;
+  --danger-strong: #b22f25;
+
+  --fill-hover: rgba(255, 255, 255, 0.09);
+
+  --material-glass: rgba(28, 28, 30, 0.82); /* #1c1c1e frosted — lifts off black */
+  --material-border: rgba(255, 255, 255, 0.08);
+  --material-highlight: rgba(255, 255, 255, 0.06);
+
+  /* Raised surfaces: the ring alone in dark (a drop shadow cannot read here).
+     Re-declared so each value resolves against this block's --text-0. */
+  --hairline: color-mix(in srgb, var(--text-0) 10%, transparent);
+  --hairline-strong: color-mix(in srgb, var(--text-0) 14%, transparent);
+  --shadow-raised: 0 0 0 1px var(--hairline);
+  --well: var(--ink-1);
+  --tint-accent: color-mix(in srgb, var(--accent) 9%, transparent);
+  --tint-success: color-mix(in srgb, var(--success) 12%, transparent);
+  --tint-warning: color-mix(in srgb, var(--warning) 14%, transparent);
+  --tint-error: color-mix(in srgb, var(--error) 12%, transparent);
+}

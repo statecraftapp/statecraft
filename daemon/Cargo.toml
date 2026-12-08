@@ -1,0 +1,73 @@
+[workspace]
+resolver = "2"
+members = ["core", "cli", "tray/src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+dialoguer = "0.11"
+directories = "5"
+notify = "6"
+notify-debouncer-full = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rpassword = "7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+similar = "2"
+tempfile = "3"
+thiserror = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "io-util", "io-std", "process", "net"] }
+# Folder import (issue #223): the daemon opens an outbound WSS to the relay and
+# serves files over it. `tokio-tungstenite` (rustls, to match reqwest's TLS
+# stack — no OpenSSL) + `futures-util` for the split stream/sink loop. `ignore`
+# is ripgrep's walker: it gives `.gitignore` respect + fast in-process walking
+# for the manifest + grep, keeping confinement airtight (no shelling out).
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# OS RNG for the PKCE browser-handoff nonces (`core::pkce`), shared by the tray
+# and the CLI. Direct rather than via `rand`, which we'd otherwise not need.
+getrandom = "0.2"
+ignore = "0.4"
+globset = "0.4"
+regex = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-appender = "0.2"
+# Pin the transitive `time` dep: 0.3.48 hits an internal E0119 (conflicting
+# trait impls in `format_description`) under our toolchain, which breaks
+# `cookie` → `tauri-utils` → the tray build. `Cargo.lock` is gitignored and CI
+# builds without `--locked`, so a fresh resolve would otherwise float to the
+# broken release. Pulled in via `tracing-appender` and `tauri`/`cookie`.
+time = "=0.3.47"
+uuid = { version = "1", features = ["v4"] }
+yrs = "0.23"
+keyring = "3"
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
+tauri-build = { version = "2", features = [] }
+tauri-plugin-deep-link = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-shell = "2"
+sha2 = "0.10"
+semver = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+command-group = { version = "5", features = ["with-tokio"] }
+# `fs` gives `fcntl::Flock` — the cross-process refresh lease over `auth.json`
+# (issue #248). `signal` is the process-registry's.
+nix = { version = "0.29", features = ["signal", "fs", "resource"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# NOT `strip = true`: that strips the symbol table too, reducing every frame of
+# the panic backtraces `panic_log` captures to a bare hex address. Dropping only
+# DWARF keeps traces readable at a modest size cost.
+strip = "debuginfo"

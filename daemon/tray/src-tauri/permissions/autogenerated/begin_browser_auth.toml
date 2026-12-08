@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-begin-browser-auth"
+description = "Enables the begin_browser_auth command without any pre-configured scope."
+commands.allow = ["begin_browser_auth"]
+
+[[permission]]
+identifier = "deny-begin-browser-auth"
+description = "Denies the begin_browser_auth command without any pre-configured scope."
+commands.deny = ["begin_browser_auth"]

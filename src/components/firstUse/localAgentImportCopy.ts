@@ -1,0 +1,38 @@
+import type { LocalAgentRunSnapshot } from '../../lib/desktopTypes';
+
+export function localAgentImportCopy(
+  snap: LocalAgentRunSnapshot,
+  companionServerHost?: string | null,
+): { heading: string; lede: string; succeededStatusText: string } {
+  const heading =
+    snap.state === 'succeeded'
+      ? 'Components published'
+      : snap.state === 'failed'
+        ? 'Import stopped'
+        : snap.state === 'cancelled'
+          ? 'Import cancelled'
+          : snap.state === 'launched_external'
+            ? `Waiting for ${snap.clientLabel}`
+            : `Importing ${snap.repoName}`;
+
+  const lede =
+    snap.state === 'succeeded'
+      ? companionServerHost
+        ? `Published to ${companionServerHost}. Any open browser tab on the team server advances automatically.`
+        : 'Opening Projects with your real components ready on the canvas.'
+      : snap.state === 'failed'
+        ? 'Review the error below, or try again.'
+        : snap.state === 'cancelled'
+          ? 'Nothing was published to the workspace.'
+          : snap.state === 'launched_external'
+            ? companionServerHost
+              ? `${snap.clientLabel} opened with the import request pre-filled. The browser tab on ${companionServerHost} opens Projects automatically when publish completes.`
+              : `${snap.clientLabel} opened with the import request pre-filled. This window switches to Projects automatically as soon as publish completes.`
+            : `${snap.clientLabel} is inspecting the repository, writing statecraft.yaml, verifying the Vite bundle against existing node_modules, and publishing.`;
+
+  const succeededStatusText = companionServerHost
+    ? `Live rebuilds registered on this Mac for ${companionServerHost}.`
+    : 'Opening Projects…';
+
+  return { heading, lede, succeededStatusText };
+}

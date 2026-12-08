@@ -1,0 +1,54 @@
+[package]
+name = "statecraft-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "statecraft-tray"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+directories.workspace = true
+statecraft-sync-core = { path = "../../core" }
+tauri.workspace = true
+tauri-plugin-deep-link.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-opener.workspace = true
+tauri-plugin-shell.workspace = true
+base64.workspace = true
+sha2.workspace = true
+getrandom = "0.2"
+url = "2"
+semver.workspace = true
+image.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+# Not used directly — pins the transitive `time` version to one that compiles
+# (see the workspace manifest). Without a tracked constraint a fresh resolve
+# floats to the broken 0.3.48 and the tray build fails.
+time.workspace = true
+keyring.workspace = true
+
+[features]
+# this feature is used for production builds or when `devPath` points to the
+# filesystem. DO NOT REMOVE!!
+custom-protocol = ["tauri/custom-protocol"]
+
+# When enabled, point at the dev Convex deployment and isolate auth/settings
+# under `~/.statecraft-dev/`. Propagates to `statecraft-sync-core`. Used by
+# the `npm run build:dev` script together with `tauri.dev.conf.json`.
+# Also turns on the WKWebView inspector (`tauri/devtools`) — release bundles
+# have it off, so without this a bundled dev `.app` can't open devtools to
+# debug the remote editor it now loads (issue #221).
+dev = ["statecraft-sync-core/dev", "tauri/devtools"]

@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Statecraft Trace</title>
+    <style>
+      /* Switzer + JetBrains Mono, bundled beside popup.html. Substituted by
+         build.mjs — do not hand-author @font-face rules here. */
+      /*__FONTS__*/
+
+      /* The app's design tokens, inlined verbatim from
+         src/ui/Root/chalk-tokens.css + src/ui/Root/chalk-chrome.css by build.mjs.
+         Do not hand-author colours, radii, type sizes or spacing below — use
+         var(--…) so the extension can never drift from the editor. */
+      /*__TOKENS__*/
+
+      :root {
+        /* The one thing the app deliberately omits (src/index.css:183) but a
+           popup needs: native <select> and scrollbars must follow the theme. */
+        color-scheme: light dark;
+
+        /* Segmented-control surfaces. The selected thumb has to LIFT off the
+           track in both modes, and the ink ramp isn't symmetrical: in light the
+           track is grey and the thumb goes white, in dark the track is graphite
+           and the thumb has to go lighter still, not to true black. */
+        --seg-track: var(--ink-1);
+        --seg-thumb: var(--ink-0);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --seg-thumb: var(--ink-2);
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        width: 320px;
+        margin: 0;
+        padding: var(--space-4);
+        /* Opaque, not glass: the app reserves --material-glass for chrome
+           floating over the canvas. A popup is a modal, and modals are solid. */
+        background: var(--ink-0);
+        color: var(--text-0);
+        font-family: var(--font-sans);
+        font-size: var(--fs-sm);
+        font-weight: var(--fw-regular);
+        line-height: var(--lh-normal);
+        letter-spacing: -0.005em;
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+      }
+
+      /* ---- header ---- */
+      header {
+        display: flex;
+        align-items: center;
+        gap: var(--space-2);
+        margin-bottom: var(--space-4);
+      }
+      .mark {
+        flex-shrink: 0;
+        color: var(--text-0);
+      }
+      .brand {
+        font-size: var(--fs-base);
+        font-weight: var(--fw-medium);
+        letter-spacing: -0.01em;
+      }
+
+      /* ---- section eyebrows — the app's .section-title idiom ---- */
+      .field {
+        display: block;
+        margin: var(--space-3) 0 var(--space-1-5);
+        font-family: var(--font-mono);
+        font-size: var(--fs-2xs);
+        font-weight: var(--fw-medium);
+        line-height: var(--lh-tight);
+        text-transform: uppercase;
+        letter-spacing: 0.06em;
+        color: var(--text-2);
+      }
+
+      /* ---- controls ---- */
+      select,
+      input[type='text'] {
+        width: 100%;
+        min-height: 28px;
+        padding: var(--space-2) var(--space-3);
+        border: 1px solid var(--border-muted);
+        border-radius: var(--r-btn);
+        background: var(--ink-0);
+        color: var(--text-0);
+        font-family: var(--font-sans);
+        font-size: var(--fs-base);
+        transition: border-color 0.15s, background-color 0.15s;
+      }
+      select:hover,
+      input[type='text']:hover {
+        border-color: var(--text-2);
+      }
+      select:focus,
+      input[type='text']:focus {
+        outline: none;
+        border-color: var(--accent);
+        background: var(--ink-1);
+      }
+      input[type='text']::placeholder {
+        color: var(--text-3);
+      }
+
+      /* Native select arrows differ per platform, so draw our own (the Radix
+         ChevronDownIcon the editor uses) and inherit currentColor. */
+      .select {
+        position: relative;
+        display: block;
+      }
+      .select select {
+        appearance: none;
+        -webkit-appearance: none;
+        padding-right: var(--space-7);
+      }
+      .select svg {
+        position: absolute;
+        top: 50%;
+        right: var(--space-2);
+        transform: translateY(-50%);
+        pointer-events: none;
+        color: var(--text-2);
+      }
+
+      /* ---- segmented control (destination) ---- */
+      .segmented {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 2px;
+        padding: 2px;
+        background: var(--seg-track);
+        border: 1px solid var(--border-muted);
+        border-radius: var(--r-btn);
+      }
+      .segmented label {
+        display: block;
+        cursor: pointer;
+      }
+      .segmented input {
+        position: absolute;
+        opacity: 0;
+        pointer-events: none;
+      }
+      .segmented span {
+        display: block;
+        padding: var(--space-1-5) var(--space-2);
+        border-radius: calc(var(--r-btn) - 2px);
+        text-align: center;
+        font-size: var(--fs-xs);
+        font-weight: var(--fw-medium);
+        color: var(--text-2);
+        white-space: nowrap;
+        transition: background-color 120ms ease, color 120ms ease;
+      }
+      .segmented label:hover span {
+        color: var(--text-0);
+      }
+      .segmented label:has(input:checked) span {
+        background: var(--seg-thumb);
+        color: var(--text-0);
+        box-shadow: var(--shadow-drop-sm);
+      }
+      .segmented label:has(input:focus-visible) span {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+
+      /* ---- buttons — the app's .btn / .btn-primary ---- */
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 100%;
+        min-height: 28px;
+        margin-top: var(--space-4);
+        padding: var(--space-2) var(--space-4-5);
+        border: var(--bw) solid transparent;
+        border-radius: var(--r-btn);
+        font-family: var(--font-sans);
+        font-size: var(--fs-base);
+        font-weight: var(--fw-medium);
+        line-height: var(--lh-tight);
+        cursor: pointer;
+        transition: transform 80ms ease, background 120ms ease, border-color 120ms ease,
+          color 120ms ease;
+      }
+      .btn-primary {
+        background-color: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-on);
+      }
+      .btn-primary:hover:not(:disabled) {
+        background-color: var(--accent-soft);
+        border-color: var(--accent-soft);
+      }
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .link {
+        padding: 0;
+        border: 0;
+        background: none;
+        color: var(--text-2);
+        font-family: var(--font-sans);
+        font-size: var(--fs-2xs);
+        cursor: pointer;
+        transition: color 120ms ease;
+      }
+      .link:hover {
+        color: var(--text-0);
+        text-decoration: underline;
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+
+      /* ---- feedback ---- */
+      .error {
+        margin-top: var(--space-3);
+        padding: var(--space-2) var(--space-2-5);
+        border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+        border-radius: var(--r-btn);
+        background: color-mix(in srgb, var(--danger) 10%, transparent);
+        /* --error is a deep red in light and a pale rose in dark, so this stays
+           legible in both — the old hardcoded #b91c1c did not. */
+        color: var(--error);
+        font-size: var(--fs-xs);
+      }
+      .hint {
+        margin: var(--space-3) 0 0;
+        color: var(--text-2);
+        font-size: var(--fs-xs);
+        line-height: var(--lh-normal);
+      }
+      .hint:first-child {
+        margin-top: 0;
+      }
+      #loading {
+        padding: var(--space-2) 0;
+        color: var(--text-2);
+      }
+
+      .footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: var(--space-2);
+        margin-top: var(--space-4);
+        padding-top: var(--space-3);
+        border-top: 1px solid var(--border-muted);
+      }
+      #accountLabel {
+        overflow: hidden;
+        color: var(--text-3);
+        font-size: var(--fs-2xs);
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <!-- Statecraft brand mark — same glyph as public/favicon.svg and the
+           editor's DetailsCard header. -->
+      <svg class="mark" width="18" height="18" viewBox="-2.67 -2.67 21.33 21.33" fill="none" aria-hidden="true">
+        <path fill="currentColor" d="M8 4.8A3.2 3.2 0 0 0 11.2 8H16v8H8v-4.8A3.2 3.2 0 0 0 4.8 8H0V0h8z" />
+      </svg>
+      <div class="brand">Trace</div>
+    </header>
+
+    <div id="loading">Loading…</div>
+
+    <!-- Signed out -->
+    <section id="signedOut" class="hidden">
+      <p class="hint">
+        Sign in to capture the page you’re on and rebuild it as a frame in your workspace’s design
+        system.
+      </p>
+      <button id="signInBtn" class="btn btn-primary">Sign in with Statecraft</button>
+    </section>
+
+    <!-- Signed in -->
+    <section id="signedIn" class="hidden">
+      <label class="field" for="workspace">Workspace</label>
+      <span class="select">
+        <select id="workspace"></select>
+        <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
+          <path
+            fill="currentColor"
+            fill-rule="evenodd"
+            clip-rule="evenodd"
+            d="M3.13523 6.15803C3.3241 5.95657 3.64052 5.94637 3.84197 6.13523L7.5 9.56464L11.158 6.13523C11.3595 5.94637 11.6759 5.95657 11.8648 6.15803C12.0536 6.35949 12.0434 6.67591 11.842 6.86477L7.84197 10.6148C7.64964 10.7951 7.35036 10.7951 7.15803 10.6148L3.15803 6.86477C2.95657 6.67591 2.9464 6.35949 3.13523 6.15803Z"
+          />
+        </svg>
+      </span>
+
+      <span class="field">Destination</span>
+      <div class="segmented">
+        <label>
+          <input type="radio" name="dest" value="existing" />
+          <span>Add to a project</span>
+        </label>
+        <label>
+          <input type="radio" name="dest" value="new" />
+          <span>New project</span>
+        </label>
+      </div>
+      <p class="hint" id="destHint">Append a frame to a project.</p>
+
+      <div id="existingBlock" class="hidden">
+        <label class="field" for="project">Project</label>
+        <span class="select">
+          <select id="project"></select>
+          <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
+            <path
+              fill="currentColor"
+              fill-rule="evenodd"
+              clip-rule="evenodd"
+              d="M3.13523 6.15803C3.3241 5.95657 3.64052 5.94637 3.84197 6.13523L7.5 9.56464L11.158 6.13523C11.3595 5.94637 11.6759 5.95657 11.8648 6.15803C12.0536 6.35949 12.0434 6.67591 11.842 6.86477L7.84197 10.6148C7.64964 10.7951 7.35036 10.7951 7.15803 10.6148L3.15803 6.86477C2.95657 6.67591 2.9464 6.35949 3.13523 6.15803Z"
+            />
+          </svg>
+        </span>
+      </div>
+
+      <div id="newBlock" class="hidden">
+        <label class="field" for="designSystem">Design system</label>
+        <span class="select">
+          <select id="designSystem"></select>
+          <svg width="15" height="15" viewBox="0 0 15 15" fill="none" aria-hidden="true">
+            <path
+              fill="currentColor"
+              fill-rule="evenodd"
+              clip-rule="evenodd"
+              d="M3.13523 6.15803C3.3241 5.95657 3.64052 5.94637 3.84197 6.13523L7.5 9.56464L11.158 6.13523C11.3595 5.94637 11.6759 5.95657 11.8648 6.15803C12.0536 6.35949 12.0434 6.67591 11.842 6.86477L7.84197 10.6148C7.64964 10.7951 7.35036 10.7951 7.15803 10.6148L3.15803 6.86477C2.95657 6.67591 2.9464 6.35949 3.13523 6.15803Z"
+            />
+          </svg>
+        </span>
+      </div>
+
+      <label class="field" for="note">Focus (optional)</label>
+      <input id="note" type="text" placeholder="e.g. just the pricing table" />
+
+      <button id="startBtn" class="btn btn-primary">Start capturing</button>
+      <p class="hint">
+        You’ll pick an element on the page: hover, use ↑/↓ to walk the DOM, then press Enter.
+      </p>
+
+      <div class="footer">
+        <span id="accountLabel"></span>
+        <button id="signOutBtn" class="link">Sign out</button>
+      </div>
+    </section>
+
+    <div id="error" class="error hidden"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

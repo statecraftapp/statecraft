@@ -1,0 +1,97 @@
+/* Quiet sentence-case chip — a role, a framework. */
+.tag {
+  letter-spacing: normal;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2-5);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-normal);
+  border-radius: var(--r-chip);
+  background: var(--ink-2);
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.capitalize {
+  text-transform: capitalize;
+}
+
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text-3);
+}
+.success .dot { background: var(--success); }
+.warning { color: var(--warning); }
+.warning .dot { background: var(--warning); }
+.error { color: var(--error); }
+.error .dot { background: var(--error); }
+.accent .dot { background: var(--accent); }
+.emphasis {
+  font-weight: var(--fw-medium);
+}
+.emphasis.success { color: var(--success); }
+.emphasis.accent { color: var(--accent); }
+.muted { color: var(--text-3); }
+.status.quiet {
+  color: var(--text-2);
+}
+.tag-success, .tag-warning, .tag-error, .tag-accent {
+  background: color-mix(in srgb, var(--tone) 12%, transparent);
+  color: var(--tone);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 32%, transparent);
+}
+.tag-success { --tone: var(--success); }
+.tag-warning { --tone: var(--warning); }
+.tag-error { --tone: var(--error); }
+.tag-accent { --tone: var(--accent); }
+.outline {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+}
+.mono {
+  height: 24px;
+  padding: 0 var(--space-2);
+  border-radius: 6px;
+  background: var(--well);
+  box-shadow: none;
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-regular);
+  color: var(--text-1);
+}
+/* A soft pill: tint, no ring. Neutral sits on the grey well. */
+.pill {
+  height: 22px;
+  padding: 0 9px;
+  border-radius: 999px;
+  box-shadow: none;
+  font-size: 12px;
+}
+.pill:not(.tag-success, .tag-warning, .tag-error, .tag-accent) {
+  background: var(--well);
+}
+.pill.tag-success { background: var(--tint-success); }
+.pill.tag-warning { background: var(--tint-warning); }
+.pill.tag-error { background: var(--tint-error); }
+.pill.tag-accent { background: var(--tint-accent); }
+
+.statusIcon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.icon-ok { color: var(--success); }
+.icon-warning { color: var(--warning); }
+.icon-error { color: var(--error); }
+.icon-pending { color: var(--text-3); }
+.icon-off { color: var(--text-3); }
