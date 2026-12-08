@@ -712,7 +712,7 @@ async function handle(ctx: ActionCtx, access: Access, msg: Rpc) {
       return ok(msg.id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'statecraft', title: 'Statecraft', version: '1.0.1' },
+        serverInfo: { name: 'statecraft', title: 'Statecraft', version: '1.0.2' },
         instructions: [
           "Statecraft holds design projects: multi-screen journeys (states joined by transitions) built from the user's real design system.",
           'To change a project: list_projects, then read_design_system (the rules and the component catalog), then read_project, then commit_state and commit_transition. Use only components from the catalog.',
