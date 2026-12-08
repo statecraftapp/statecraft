@@ -7,10 +7,10 @@
   </a>
 </p>
 
-<h3 align="center">Design with the components you ship.</h3>
+<h3 align="center">Prototype real flows with the components you ship.</h3>
 
 <p align="center">
-  An open-source design tool that draws every screen with your team's real React or Vue components.
+  An open-source, local-first design tool that maps user journeys from your codebase onto an infinite canvas — rendered live with your team's real React or Vue components, synced to files on disk, and wired to your own coding agent.
 </p>
 
 <p align="center">
@@ -23,39 +23,47 @@
 <p align="center">
   <a href="https://github.com/statecraftapp/statecraft/blob/main/LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue.svg"></a>
   <img alt="React and Vue 3" src="https://img.shields.io/badge/works%20with-React%20%7C%20Vue%203-4f46e5.svg">
-  <img alt="macOS and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux%20%7C%20Docker-555.svg">
+  <img alt="Claude Code, Cursor, and Codex via MCP" src="https://img.shields.io/badge/MCP-Claude%20Code%20%7C%20Cursor%20%7C%20Codex-d97757.svg">
+  <img alt="macOS, Linux, and Docker" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux%20%7C%20Docker-555.svg">
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/canvas-dark.png">
-    <img alt="A payment journey on the Statecraft canvas: six screens built with the app's own components, joined by arrows" src=".github/assets/canvas.png" width="100%">
+    <img alt="Statecraft canvas showing a four-state international money transfer flow built from real Northwind UI React components, branching into scam-verification, scheduled confirmation, and bank-rejection screens" src=".github/assets/canvas.png" width="100%">
   </picture>
 </p>
 
-Statecraft is a design tool for product teams. You design screens and flows on
-a canvas with the components your engineers already ship, so every design
-matches production and stays connected to your code.
+Statecraft is an open-source design tool for product teams. Prototype
+multi-screen flows — including validation guards and failure branches — on an
+infinite canvas mounted directly against the React or Vue components your
+engineers already ship.
 
-Statecraft runs on your computer or on a server you run for your team. There is
-no hosted service and no account to create.
+Statecraft runs locally on your computer or on a self-hosted server you run for
+your team. There is no hosted service, no account to create, and no extra API
+key required on your own machine.
 
 ## Features
 
-- **Your real components.** Drag in your own Button or DataTable, with the
-  props your engineers use. Colours, type and spacing come from your design
-  system.
-- **Import from your code.** An agent reads your app and rebuilds a user
-  journey on the canvas, so you start from what is already shipped.
-- **Bring your own coding agent.** Claude Code, Codex, Cursor or Claude Desktop
-  does the agent work, using its own sign-in. You need no extra API key.
+- **Start from flows you've already shipped.** Point your coding agent at a
+  local repository to rebuild real user journeys, edge cases, and failure
+  branches on the canvas.
+- **Edit visually or in JSX.** Drag live components from your library, adjust
+  typed props in the inspector, or edit concise component JSX beside any frame —
+  all backed by the same source of truth.
+- **Bring your own coding agent.** Connect Claude Code, Cursor, Codex, or Claude
+  Desktop over `statecraft mcp` to import flows, explore side-by-side layout
+  alternatives, and hand off changes using your existing sign-in.
 - **Files on disk.** Every state is a `.jsx` or `.vue` file in a folder on your
-  computer. Edit it in any editor and the canvas updates.
-- **Clickable prototypes.** Join screens together and click through the flow.
-- **Hand off code.** An agent writes the design into your repository or a pull
-  request, and checks it with your own typecheck and lint.
-- **Team server.** Run one Docker server to share projects, edit together
-  live and preview every pull request.
+  computer. Edit it in any IDE and the canvas updates immediately.
+- **Interactive Play mode.** Wire transitions between components and click
+  through happy paths, verification guards, and error states end to end.
+- **Hand off working code.** Apply production code straight to a local
+  repository or open a pull request — verified against your own typecheck and
+  lint — or export a structured spec to Linear, GitHub Issues, Notion, or
+  Markdown.
+- **Team server.** Run one Docker server to share projects, pin comments to
+  exact components, and post affected flow previews on every pull request.
 
 ## Get started
 
