@@ -11,6 +11,7 @@ import { useErrorState } from "../hooks/useErrorState";
 import { ErrorBanner } from "./ErrorBanner";
 import { prContextLink } from "../utils/repoSourceLabel";
 import { ImportSourceMenuButton } from "./git/ImportSourceMenu";
+import { runtimeConfig } from "../lib/runtimeConfig";
 import { useFigmaAccess } from "./figmaImport/useFigmaAccess";
 import {
   ActionMenu, Avatar, Badge, Button, Field, Input, Modal, Page, PageHeader,
@@ -20,6 +21,8 @@ import {
 // Shared grid template for the projects list header + rows:
 // Name / Design system / Created by / Last edited / kebab.
 const PROJECT_COLS = "minmax(0, 1.9fr) 0.9fr 1fr 0.8fr 32px";
+// Local mode has one user, so every project has the same creator.
+const LOCAL_PROJECT_COLS = "minmax(0, 1.9fr) 0.9fr 0.8fr 32px";
 
 export const Home: React.FC = () => {
   const {
@@ -37,6 +40,7 @@ export const Home: React.FC = () => {
   const { workspaceId } = useParams({ strict: false }) as { workspaceId?: string };
   const wsId = (workspaceId as Id<"workspaces"> | undefined) ?? null;
   const navigate = useNavigate();
+  const localMode = runtimeConfig().localMode;
   // Viewers see the page without the actions that change it.
   const readOnly = useWorkspaceRole(wsId) === 'viewer';
   // False when this server has no Figma app (convex/lib/figmaAccess.ts).
@@ -249,11 +253,11 @@ export const Home: React.FC = () => {
 
       {/* borderless list */}
       <Stack>
-        <Table columns={PROJECT_COLS} label="Projects">
+        <Table columns={localMode ? LOCAL_PROJECT_COLS : PROJECT_COLS} label="Projects">
           <TableRow header>
             <TableCell header>Name</TableCell>
             <TableCell header>Design system</TableCell>
-            <TableCell header>Created by</TableCell>
+            {!localMode && <TableCell header>Created by</TableCell>}
             <TableCell header>Last edited</TableCell>
             <TableCell header />
           </TableRow>
@@ -310,6 +314,7 @@ export const Home: React.FC = () => {
               </TableCell>
 
               {/* created by */}
+              {!localMode && (
               <TableCell>
                 <Row gap={2}>
                   <Avatar
@@ -323,6 +328,7 @@ export const Home: React.FC = () => {
                   </Text>
                 </Row>
               </TableCell>
+              )}
 
               {/* last edited */}
               <TableCell>

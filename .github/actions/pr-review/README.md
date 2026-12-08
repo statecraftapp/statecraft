@@ -10,9 +10,6 @@ DS id to a Statecraft workspace; a server-side worker runs a survey agent
 that proposes affected journeys, spawns one render run per journey, and
 posts a sticky PR comment with preview links.
 
-`@v1` consumers (legacy) get the older flow where the server worker does
-the build itself — `@v1` keeps working through at least 2026-08.
-
 ## Prerequisites
 
 1. **Workspace API token** with the `pr-review:run` scope. Mint via the
@@ -42,10 +39,13 @@ the build itself — `@v1` keeps working through at least 2026-08.
    explicitly in the workflow's `with:` block — the input takes
    precedence over the yaml.
 
-3. **GitHub permissions.** Your Statecraft GitHub OAuth app must have
-   access to the repo. For private repos owned by an organization with
-   OAuth App access restrictions enabled, grant the app access at
-   `https://github.com/settings/connections/applications/<client-id>`.
+3. **GitHub access.** The person who created the API token needs GitHub
+   access to the repo in Statecraft. Connect it under Account → Integrations
+   with either:
+
+   - a GitHub personal access token that can read the repo
+   - the server's GitHub App, installed on the repo's owner, if the server
+     has one
 
 ## Example workflow
 
@@ -78,11 +78,9 @@ jobs:
           # package-manager: pnpm
 ```
 
-## What v2 changed
+## Where the build runs
 
-Starting with `@v2`, the action runs your design system's build **on the GitHub Actions runner** — using your repo's own pnpm/Node version, lockfile, and `.npmrc` — instead of in our Fly worker. That means the same toolchain that powers your canonical `publish.yml` also powers PR-review's per-PR ephemeral build, eliminating "works in my CI, breaks in Statecraft's" surprises (pnpm 10 build-script blocking being the most common). Most PRs don't touch design-system source and skip the build entirely; when the build IS needed the runner caches `pnpm install` across runs natively.
-
-`@v1` keeps working unchanged through at least 2026-08 — pinning to `@v1` keeps the server-side Fly build path.
+The action builds your design system on the GitHub Actions runner. It uses your repo's own Node version, package manager, lockfile and `.npmrc`, so the build matches your `publish.yml`. Most pull requests do not touch design-system source, so they skip the build.
 
 ## Inputs
 
@@ -139,5 +137,4 @@ push's slug (see the `previousJourneys` plumbing in `prReviewRuns`).
 |---|---|
 | `400 Design system with slug "…" not found in this workspace.` | The slug resolved (from input or `statecraft.yaml`) doesn't match a DS in the workspace your token is scoped to. `statecraft design-system ls` shows what exists where. Align the slug, override it via the workflow input, or import the DS into the right workspace. |
 | `401 Missing/invalid Authorization` | The `statecraft-token` secret is empty, malformed, or was minted on a different server from the one in `statecraft-base-url`. Mint a fresh token with the `pr-review:run` scope in the target workspace. |
-| `402 Agent credit limit reached` | Account hit its per-period agent-credit ceiling. Upgrade or add an Anthropic API key on the Account page (BYO-key bypasses metering). |
 | `404` | The action is not reaching your Statecraft server. Check that `statecraft-base-url` points at your Statecraft editor URL (for example `https://editor.statecraft.example.com`). |

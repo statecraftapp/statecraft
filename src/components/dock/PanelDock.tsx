@@ -27,6 +27,7 @@ import { HandoffButton } from '../handoff/HandoffButton';
 import { Popover } from '../../ui/Popover/Popover';
 import { MenuItem } from '../../ui/Menu/Menu';
 import { DockAddButton, DockBar, DockButton, DockDivider, DockItem, Mirror } from '../../ui/Editor/Editor';
+import { isMacPlatform } from '../../lib/platformKeys';
 
 interface DockButtonDef {
   id: PanelId;
@@ -311,14 +312,14 @@ export const PanelDock: React.FC<{
           />
           <DockButton
             icon={<ResetIcon />}
-            title="Undo (Cmd+Z)"
+            title={isMacPlatform() ? 'Undo (⌘Z)' : 'Undo (Ctrl+Z)'}
             aria-label="Undo"
             onClick={undo}
             disabled={!canUndo}
           />
           <DockButton
             icon={<Mirror><ResetIcon /></Mirror>}
-            title="Redo (Cmd+Shift+Z)"
+            title={isMacPlatform() ? 'Redo (⌘⇧Z)' : 'Redo (Ctrl+Shift+Z)'}
             aria-label="Redo"
             onClick={redo}
             disabled={!canRedo}

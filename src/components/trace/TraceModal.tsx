@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import { useMutation } from 'convex/react';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../../../convex/_generated/api';
@@ -134,8 +135,9 @@ export function TraceModal({
                 autoFocus
               />
               <Text size="xs" tone="secondary">
-                We render the page in a headless browser (screenshot + computed DOM). Private/internal
-                addresses are refused.
+                {runtimeConfig().localMode
+                  ? 'Statecraft opens the page in a headless browser and records a screenshot and its structure. Addresses on this computer, such as localhost:3000, work.'
+                  : 'Statecraft opens the page in a headless browser and records a screenshot and its structure. Private network addresses only work if the person who runs this server allows them.'}
               </Text>
             </>
           ) : (

@@ -20,6 +20,7 @@ import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { useErrorState } from '../../hooks/useErrorState'
 import { folderImportPlace } from '../../lib/folderImport'
+import { runtimeConfig } from '../../lib/runtimeConfig'
 import { ErrorBanner } from '../ErrorBanner'
 import { Button, Modal, Stack, Text } from '../../ui'
 import { useComponentEditing, useFolderReadiness } from './useComponentEditing'
@@ -173,7 +174,9 @@ function ComponentEditConfirm({
           <strong> pending changes</strong> against this design system until you hand them off.
         </Text>
         <Text as="p" size="sm">
-          This runs an agent. Opening a component someone is already editing does not.
+          {runtimeConfig().localMode
+            ? 'This runs an agent. Reopening a component that is already being edited does not.'
+            : 'This runs an agent. Opening a component someone is already editing does not.'}
         </Text>
         {isFolder && (
           <Text as="p" size="sm" tone="secondary">
@@ -250,7 +253,9 @@ export function RevertToLiveButton({
           <Stack gap={3}>
             <Text as="p" size="sm">
               This drops the pending edits to {componentName} and deletes its editing project.
-              Everyone in this workspace sees the change — pending edits are shared, not personal.
+              {runtimeConfig().localMode
+                ? null
+                : ' Pending edits are shared, so everyone in this workspace sees the change.'}
             </Text>
             {/* Comments are named but never counted: they live inside the
                 project's yjs document, which a Convex query must not

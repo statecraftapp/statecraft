@@ -79,6 +79,7 @@ const OPERATOR_ENV = [
   'GITLAB_OAUTH_CLIENT_SECRET',
   'FIGMA_CLIENT_ID',
   'FIGMA_CLIENT_SECRET',
+  'STATECRAFT_ALLOW_PRIVATE_HOSTS',
 ];
 
 // Generated once per install and kept in secrets.json. Added to an existing
@@ -554,6 +555,12 @@ async function main() {
   const operatorEnv = server
     ? Object.fromEntries(OPERATOR_ENV.map((k) => [k, process.env[k]?.trim() || null]))
     : {};
+  // Trace capture and git clones may reach private and loopback hosts on one
+  // machine, and on a team server only when the operator opts in. The backend
+  // also reads LOCAL_SINGLE_USER; the worker only sees this value.
+  const allowPrivateHosts = server
+    ? process.env.STATECRAFT_ALLOW_PRIVATE_HOSTS?.trim() === 'true'
+    : true;
   await setEnv(internalConvexUrl, adminKey, {
     LOCAL_SINGLE_USER: server ? null : '1',
     LOCAL_SIGNIN_SECRET: server ? null : secrets.localSignInSecret,
@@ -624,6 +631,7 @@ async function main() {
         STATECRAFT_APP_URL: editorOrigin,
         STATECRAFT_BIN: process.env.STATECRAFT_BIN ?? 'statecraft',
         NODE_ENV: 'production',
+        ...(allowPrivateHosts ? { STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' } : {}),
         // The shared fallback key, if the operator set one. The worker strips
         // it from everything it spawns (services/journey-worker/src/childEnv.ts).
         ...(process.env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY } : {}),

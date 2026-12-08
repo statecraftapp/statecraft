@@ -203,8 +203,7 @@ export function DesignSystemsRoute() {
               <Card tone="dashed" padding={8}>
                 <Stack gap={4} align="center">
                   <Text as="div" size="base" tone="secondary" lineHeight="normal" align="center">
-                    Nothing here yet. Connect a repo and we'll generate one for
-                    you.
+                    Nothing here yet. Import a repository or folder to create one.
                   </Text>
                   {!readOnly && (
                     <ImportSourceMenuButton

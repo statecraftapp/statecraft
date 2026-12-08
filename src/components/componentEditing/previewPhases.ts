@@ -21,7 +21,7 @@
 
 /** Phase → one plain sentence. The row's own phase strings are worker-internal. */
 export const PHASE_LABEL: Record<string, string> = {
-  connecting_folder: 'Reading your repository from this Mac…',
+  connecting_folder: 'Reading your repository from your computer…',
   cloning_repo: 'Cloning the repository…',
   reading_project: 'Reading your edited components…',
   generating: 'Applying your edits to the real source…',
@@ -66,9 +66,9 @@ export function describePreviewFailure(phase: string | null | undefined): Previe
       };
     case 'connecting_folder':
       return {
-        headline: "Couldn't reach the folder on this Mac",
+        headline: "Couldn't reach the folder on your computer",
         detail:
-          "The desktop app wasn't there to serve the repository while the build was waiting for it.",
+          'Statecraft was not running on the computer that has the repository while the build was waiting for it.',
       };
     default:
       return {

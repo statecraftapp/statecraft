@@ -27,8 +27,7 @@ inputs:
       Design-system slug to publish to. Defaults to the top-level `slug:` in
       your manifest, which is almost always what you want — pass this only to
       publish the same repo to a differently-named row, or if your manifest
-      doesn't declare one. Needs CLI 3.4.1+ (the default `latest` has it);
-      pin an older `statecraft-cli-version` and this input is required.
+      doesn't declare one.
     required: false
     default: ''
   manifest:
@@ -92,14 +91,14 @@ inputs:
   statecraft-url:
     description: >
       Editor URL of your Statecraft server (for example
-      https://editor.statecraft.example.com). Without it, the CLI uses its
-      default local address, which on a CI runner is not reachable.
-    required: false
+      https://editor.statecraft.example.com). Required for a publish. Only a
+      `dry-run` can leave it empty.
+    required: true
     default: ''
   statecraft-cli-version:
     description: >
       Statecraft CLI version installed on the runner. Defaults to `latest`;
-      pin a version (e.g. `3.4.0`) to lock against breaking CLI changes.
+      pin a version (for example `1.0.2`) to lock against breaking CLI changes.
     required: false
     default: 'latest'
 

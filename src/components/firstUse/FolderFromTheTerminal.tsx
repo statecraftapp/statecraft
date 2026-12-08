@@ -2,6 +2,7 @@ import { useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { FirstUseShell } from './FirstUseShell';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import { Button, CodeBlock, Eyebrow, Row, Stack, Text } from '../../ui';
 
 /**
@@ -24,6 +25,11 @@ export function FolderFromTheTerminal({
   const workspaces = useQuery(api.workspaces.list);
   // The CLI takes an id or a slug, so the id works before the list resolves.
   const workspaceRef = workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
+  const importCmd = `statecraft design-system import start --folder . --workspace ${workspaceRef} --wait`;
+  // On a team server the CLI must sign in to this server before it can import.
+  const command = runtimeConfig().localMode
+    ? importCmd
+    : `statecraft login --server ${window.location.origin}\n${importCmd}`;
 
   return (
     <FirstUseShell
@@ -32,7 +38,7 @@ export function FolderFromTheTerminal({
       onBack={onBack}
     >
       <Stack gap={8}>
-        <CodeBlock wrap>{`statecraft design-system import start --folder . --workspace ${workspaceRef} --wait`}</CodeBlock>
+        <CodeBlock wrap>{command}</CodeBlock>
 
         <Stack gap={3}>
           <Eyebrow>Or carry on here</Eyebrow>
@@ -41,7 +47,7 @@ export function FolderFromTheTerminal({
             <Button onClick={onPickLibrary}>Choose a library</Button>
           </Row>
           <Text size="xs" tone="secondary">
-            The desktop app can read a folder without the terminal.
+            On a Mac, the Statecraft desktop app can read a folder without the terminal.
           </Text>
         </Stack>
       </Stack>

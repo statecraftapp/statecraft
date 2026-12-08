@@ -194,9 +194,11 @@ export function usePresence({ cursorRef }: UsePresenceOptions) {
   const peers = useMemo(
     () =>
       (peersRaw ?? [])
-        .filter((p) => p.sessionId !== sessionIdRef.current)
+        // Drop this session and the viewer's own other tabs or devices, so
+        // nobody sees their own cursor or selection as someone else's.
+        .filter((p) => p.sessionId !== sessionIdRef.current && String(p.userId) !== me?._id)
         .map((p) => ({ ...p, _id: String(p._id), userId: String(p.userId) })) as Peer[],
-    [peersRaw],
+    [peersRaw, me?._id],
   )
 
   return {

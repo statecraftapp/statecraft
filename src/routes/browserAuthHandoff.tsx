@@ -8,6 +8,7 @@ import { CanvasLoadingOverlay } from '../components/CanvasLoadingOverlay'
 import { SignInScreen } from '../components/SignInScreen'
 import { ErrorBanner } from '../components/ErrorBanner'
 import { useErrorState } from '../hooks/useErrorState'
+import { runtimeConfig } from '../lib/runtimeConfig'
 import type { HandoffChannel } from './browserAuthChannels'
 import { Button, Card, Heading, Stack, Text } from '../ui'
 
@@ -175,7 +176,12 @@ function HandoffConfirm({
     return (
       <Shell headline="You're signed in.">
         <Text as="p" size="sm" lineHeight="normal" tone="secondary">
-          Signed in as <strong>{me?.email ?? 'your account'}</strong>. {channel.authorizedBody}
+          {localMode ? null : (
+            <>
+              Signed in as <strong>{me?.email ?? 'your account'}</strong>.{' '}
+            </>
+          )}
+          {channel.authorizedBody}
         </Text>
         <Stack gap={2.5} align="center">
           <Stack gap={2} width="100%">
@@ -199,7 +205,12 @@ function HandoffConfirm({
   return (
     <Shell headline={`Authorize ${channel.appName}?`}>
       <Text as="p" size="sm" lineHeight="normal" tone="secondary">
-        {channel.confirmBody} You're signed in as <strong>{me?.email ?? 'this account'}</strong>.
+        {channel.confirmBody}
+        {localMode ? null : (
+          <>
+            {' '}You're signed in as <strong>{me?.email ?? 'this account'}</strong>.
+          </>
+        )}
       </Text>
 
       {error && <ErrorBanner error={error} onDismiss={clearError} />}
@@ -212,13 +223,19 @@ function HandoffConfirm({
             Cancel
           </Button>
         </Stack>
-        <Button variant="link" size="sm" onClick={onSwitchAccount} disabled={busy}>
-          Sign in as a different account
-        </Button>
+        {/* Local mode has one placeholder user and no other account to switch to. */}
+        {!localMode && (
+          <Button variant="link" size="sm" onClick={onSwitchAccount} disabled={busy}>
+            Sign in as a different account
+          </Button>
+        )}
       </Stack>
     </Shell>
   )
 }
+
+// Local mode signs in a placeholder user whose email is not real.
+const localMode = runtimeConfig().localMode
 
 function HandoffError({ message }: { message: string }) {
   return (

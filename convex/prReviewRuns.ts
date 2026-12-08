@@ -46,7 +46,7 @@ import {
 } from './workspaceApiTokens';
 import { throwAppError } from './lib/appErrors';
 import { githubOwnerOf, parseOwnerRepo, parseRepoPath } from './lib/repoPath';
-import { checkGitHostForSsrf, normalizeGitHost } from './lib/ssrfGuard';
+import { checkGitHostForSsrf, normalizeGitHost, privateHostsAllowed } from './lib/ssrfGuard';
 import { findGithubTokenConnection, resolveRepoCredential } from './lib/gitCredential';
 import { prReviewProviderKey } from './lib/prReviewKey';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
@@ -225,7 +225,7 @@ async function assertPrReviewRepoAccess(
     );
   }
   const host = normalizeGitHost(args.host ?? 'gitlab.com');
-  if (!host || !checkGitHostForSsrf(host).ok) {
+  if (!host || !checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) }).ok) {
     throw err(ERROR_CODES.INVALID_REPO, `host is not a usable https git host (got: ${args.host})`);
   }
   const connections = await ctx.db

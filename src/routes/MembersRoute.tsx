@@ -50,7 +50,7 @@ export function MembersRoute() {
           description={
             <>
               Invite teammates and manage who can access this workspace.{' '}
-              <b>Owners</b> manage membership and billing. <b>Editors</b> can
+              <b>Owners</b> manage membership and workspace settings. <b>Editors</b> can
               change projects and design systems. <b>Viewers</b> can read and
               comment, but not edit.
             </>
@@ -415,6 +415,8 @@ function InvitePeopleModal({
   onClose: () => void;
 }) {
   const createInvite = useMutation(api.workspaces.invite);
+  // Without email on this server, the invite is only a link the owner sends themselves.
+  const sendsEmail = useQuery(api.signInOptions.get, {})?.email === true;
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<'editor' | 'viewer'>('editor');
   const [submitting, setSubmitting] = useState(false);
@@ -441,7 +443,11 @@ function InvitePeopleModal({
     <Modal
       variant="sheet"
       title="Invite people"
-      description="Invite one person by email, or share a team link below with everyone at once."
+      description={
+        sendsEmail
+          ? 'Invite one person by email, or share a team link below with everyone at once.'
+          : 'Create an invite link for one person, or share a team link below with everyone at once. This server does not send email, so you send the link yourself.'
+      }
       onClose={onClose}
       onSubmit={submit}
       width={440}
@@ -449,7 +455,13 @@ function InvitePeopleModal({
         <>
           <Button onClick={onClose}>{generatedLink ? 'Done' : 'Cancel'}</Button>
           <Button type="submit" variant="primary" disabled={!email.trim() || submitting}>
-            {submitting ? 'Generating…' : generatedLink ? 'Invite another' : 'Send invite'}
+            {submitting
+              ? 'Generating…'
+              : generatedLink
+                ? 'Invite another'
+                : sendsEmail
+                  ? 'Send invite'
+                  : 'Create invite link'}
           </Button>
         </>
       }
@@ -478,7 +490,9 @@ function InvitePeopleModal({
             <Divider label="invite link" />
             <CopyField value={generatedLink} label="Invite link" />
             <Text as="p" size="xs" tone="secondary">
-              Send this link to the invitee. It can be used once.
+              {sendsEmail
+                ? 'An email with this link is on its way. You can also send the link yourself. It can be used once.'
+                : 'Send this link to the person you are inviting. It can be used once.'}
             </Text>
           </>
         )}

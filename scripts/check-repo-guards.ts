@@ -23,6 +23,7 @@ import {
   checkUrlForSsrf,
   isPrivateHost,
   normalizeGitHost,
+  privateHostsAllowed,
 } from '../convex/lib/ssrfGuard';
 import {
   githubOwnerOf,
@@ -122,6 +123,22 @@ check('blocks redis port', checkUrlForSsrf('http://example.com:6379/').ok, false
 check('allows a normal site', checkUrlForSsrf('https://example.com/pricing').ok, true);
 check('allows an odd public port', checkUrlForSsrf('https://example.com:8080/').ok, true);
 check('rejects a non-http scheme', checkUrlForSsrf('file:///etc/passwd').ok, false);
+
+console.log('allowPrivate (Local mode, or STATECRAFT_ALLOW_PRIVATE_HOSTS=true):');
+const ALLOW = { allowPrivate: true };
+check('trace allows localhost dev server', checkUrlForSsrf('http://localhost:3000/', ALLOW).ok, true);
+check('trace allows a LAN address', checkUrlForSsrf('http://192.168.1.20:8080/', ALLOW).ok, true);
+check('trace still blocks metadata IP', checkUrlForSsrf('http://169.254.169.254/latest/meta-data/', ALLOW).ok, false);
+check('trace still blocks mapped metadata IP', checkUrlForSsrf('http://[::ffff:169.254.169.254]/', ALLOW).ok, false);
+check('trace still blocks GCP metadata name', checkUrlForSsrf('http://metadata.google.internal/', ALLOW).ok, false);
+check('trace still blocks redis port', checkUrlForSsrf('http://localhost:6379/', ALLOW).ok, false);
+check('git allows an internal GitLab', checkGitHostForSsrf('gitlab.internal', ALLOW).ok, true);
+check('git allows a private IP', checkGitHostForSsrf('10.0.0.5', ALLOW).ok, true);
+check('git still blocks metadata IP', checkGitHostForSsrf('169.254.169.254', ALLOW).ok, false);
+check('default still blocks localhost', checkUrlForSsrf('http://localhost:3000/').ok, false);
+check('env: local mode allows', privateHostsAllowed({ LOCAL_SINGLE_USER: '1' }), true);
+check('env: operator opt-in allows', privateHostsAllowed({ STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' }), true);
+check('env: default blocks', privateHostsAllowed({}), false);
 
 console.log('parseRepoPath — accepts nested groups, rejects traversal:');
 const nested = parseRepoPath('group/subgroup/project');

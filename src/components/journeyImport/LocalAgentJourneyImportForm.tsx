@@ -373,7 +373,7 @@ export function LocalAgentJourneyImportForm({
         {!source && !isLocalOnly && remoteRows.length > 0 ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Hosted worker"
+            meta="Background worker"
           >
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>

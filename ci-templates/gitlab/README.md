@@ -48,7 +48,7 @@ journey your merge request touches.
 
    ```yaml
    include:
-     - remote: 'https://raw.githubusercontent.com/statecraftapp/statecraft/main/ci-templates/gitlab/statecraft-pr-review.yml'
+     - remote: 'https://raw.githubusercontent.com/statecraftapp/statecraft/v1/ci-templates/gitlab/statecraft-pr-review.yml'
    ```
 
 5. Set `slug:` in your repo's `statecraft.yaml`, or override with
@@ -68,9 +68,9 @@ journey your merge request touches.
 - **Only `merge_request_event` pipelines work.** A branch pipeline carries no
   `CI_MERGE_REQUEST_*` variables at all.
 - **Self-managed GitLab works.** The host is derived from `CI_API_V4_URL`, so
-  there's no second variable to keep in sync. It must be reachable over HTTPS
-  from Statecraft's servers.
+  there's no second variable to keep in sync. Your Statecraft server must be
+  able to reach it over HTTPS.
 - This template and the scripts it fetches are served directly from
-  `statecraftapp/statecraft` at `STATECRAFT_SCRIPTS_REF` (default `main`, or pin
+  `statecraftapp/statecraft` at `STATECRAFT_SCRIPTS_REF` (default `v1`, or pin
   a release tag). Both hosts run the identical mint → publish → POST → poll →
   comment spine; only the host adapter differs.

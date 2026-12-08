@@ -4,6 +4,7 @@ import { useParams } from '@tanstack/react-router';
 import { useProject } from '../store/ProjectContext';
 import { useDesignSystem } from '../store/DesignSystemContext';
 import { isDesktop } from '../lib/desktop';
+import { modKey } from '../lib/platformKeys';
 import { openExternalUrl } from '../lib/desktopBridge';
 import {
     CheckIcon,
@@ -186,7 +187,11 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
     // query string doesn't ride along. The desktop shell loads the hosted
     // editor at its real origin, so `origin` is right there too.
     const [linkCopied, setLinkCopied] = useState(false);
-    const canCopyLink = !!(workspaceId && activeProjectId && !activeProjectId.startsWith('p-pending-'));
+    // Local mode serves the editor on a loopback address nobody else can open,
+    // so there is no link worth copying.
+    const canCopyLink =
+        !runtimeConfig().localMode &&
+        !!(workspaceId && activeProjectId && !activeProjectId.startsWith('p-pending-'));
     const handleCopyLink = () => {
         if (!canCopyLink) return;
         const url = `${window.location.origin}/w/${workspaceId}/p/${activeProjectId}`;
@@ -441,7 +446,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
                         label="Play"
                         onClick={handlePlay}
                         disabled={!canPlay}
-                        title={canPlay ? 'Play current state in a new window' : isPreviewing ? 'Not available while viewing a preview — switch back to Live to share' : 'Select a state to play'}
+                        title={canPlay ? 'Play current state in a new window' : isPreviewing ? 'Not available while viewing a preview. Switch back to Live to play.' : 'Select a state to play'}
                     />
 
                     {canCopyLink && (
@@ -467,7 +472,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
                             square
                             icon="?"
                             onClick={onShowShortcuts}
-                            title="Keyboard shortcuts (⌘/)"
+                            title={`Keyboard shortcuts (${modKey()}/)`}
                             aria-label="Keyboard shortcuts"
                         />
                     )}

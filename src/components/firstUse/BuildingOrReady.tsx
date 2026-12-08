@@ -9,6 +9,7 @@ import { isDsImportAwaitingReview } from '../../../convex/lib/dsImportPublish';
 import { FirstUseShell } from './FirstUseShell';
 import { Button, Card, Row, RunCard, Stack, Text } from '../../ui';
 import { repoSourceLabel } from '../../utils/repoSourceLabel';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 
 /**
  * The wait, and the hand-off out of first use.
@@ -31,6 +32,7 @@ export function BuildingOrReady({
 }) {
   const run = useQuery(api.designSystemImports.getById, { runId });
   const turns = useQuery(api.designSystemImports.listTurns, { runId });
+  const serverOptions = useQuery(api.signInOptions.get, {});
 
   if (run === undefined) {
     return (
@@ -108,8 +110,11 @@ export function BuildingOrReady({
         {!published && !awaitingReview && !failed ? (
           <Card tone="outline" padding={4} paddingX={4.5}>
             <Text as="p" size="sm" tone="strong" lineHeight="relaxed">
-              You can close this tab. The run keeps going, and we will email you when
-              it is ready.
+              {runtimeConfig().localMode
+                ? 'You can leave this page. Keep Statecraft running until the import finishes.'
+                : serverOptions?.email === true
+                  ? 'You can close this tab. The import keeps running, and Statecraft will email you when it is ready.'
+                  : 'You can close this tab. The import keeps running. You can find it on the Activity page.'}
             </Text>
           </Card>
         ) : null}

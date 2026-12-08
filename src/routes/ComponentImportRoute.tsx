@@ -73,7 +73,7 @@ function phaseKeyFor(status: string, currentPhase?: string): string {
 
 /** Phase → one plain sentence, matching the preview run page's treatment. */
 const PHASE_LABEL: Record<string, string> = {
-  connecting_folder: 'Reading the design system from this Mac…',
+  connecting_folder: 'Reading the design system from your computer…',
   cloning_repo: 'Cloning the repository…',
   locating_component: 'Finding the component in your source…',
   component_located: 'Found it — reading its real source…',

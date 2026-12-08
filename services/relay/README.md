@@ -1,16 +1,17 @@
 # Folder-import relay
 
 The rendezvous point for **folder import** (issue #223). It lets a folder-import
-run's Fly worker and the user's desktop daemon exchange files even though
-neither can reach the other directly: the daemon dials out (no public ingress),
-and the ephemeral Fly worker has no fixed address. Both dial this relay, name
+run's journey worker and the folder server on the user's machine (the desktop
+app, `statecraft local start` or the CLI) exchange files when neither can reach
+the other directly. The folder server dials out (no public ingress), and the
+worker has no fixed address. Both dial this relay, name
 the same `runId`, authenticate, and the relay bridges their sockets.
 
 ## What it does
 
 1. A socket connects and sends one `hello` frame:
-   - **serve** (daemon): `{ type:'hello', role:'serve', runId, secret }`
-   - **worker** (Fly): `{ type:'hello', role:'worker', runId, serviceToken, attemptId }`
+   - **serve** (folder server): `{ type:'hello', role:'serve', runId, secret }`
+   - **worker** (journey worker): `{ type:'hello', role:'worker', runId, serviceToken, attemptId }`
 2. The relay POSTs the presented credentials to Convex
    `POST /api/folder-relay/verify`. Convex checks the run is a `kind:'folder'`
    run and that:

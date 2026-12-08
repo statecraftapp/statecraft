@@ -200,7 +200,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
 {`- uses: statecraftapp/statecraft/.github/actions/publish@v1
   with:
     statecraft-token: \${{ secrets.STATECRAFT_TOKEN }}
-    statecraft-url: ${runtimeConfig().convexUrl ?? 'https://editor.example.com'}
+    statecraft-url: ${runtimeConfig().editorOrigin ?? window.location.origin}
     manifest: packages/ds/statecraft.yaml`}
           </CodeBlock>
         </Stack>

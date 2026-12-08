@@ -1,5 +1,7 @@
 import React from 'react';
 import { Link } from '@tanstack/react-router';
+import { useQuery } from 'convex/react';
+import { api } from '../../../convex/_generated/api';
 import { ErrorBanner } from '../ErrorBanner';
 import { ImportSourceMenu } from './ImportSourceMenu';
 import { useGitlabConnect } from './useGitlabConnect';
@@ -65,6 +67,11 @@ export function SelectedSourceBar({
  */
 export function SourceConnectPanel({ source }: { source: ImportSource }) {
   const gitlab = useGitlabConnect();
+  // Without a GitLab OAuth app on this server, GitLab is connected with a token
+  // on the Integrations page, like any other host.
+  const gitlabOAuth =
+    useQuery(api.gitConnections.getGitlabConnectOptions, {})?.oauth === true;
+  const oauthConnect = source === 'gitlab' && gitlabOAuth;
 
   return (
     <Stack gap={3}>
@@ -73,7 +80,7 @@ export function SourceConnectPanel({ source }: { source: ImportSource }) {
         icon={source === 'gitlab' ? 'gitBranch' : 'globe'}
         title={source === 'gitlab' ? 'Connect GitLab to import from it.' : 'No git hosts connected.'}
         action={
-          source === 'gitlab' ? (
+          oauthConnect ? (
             <Button
               variant="primary"
               size="sm"
@@ -84,14 +91,18 @@ export function SourceConnectPanel({ source }: { source: ImportSource }) {
             </Button>
           ) : (
             <Button asChild variant="primary" size="sm">
-              <Link to="/account/integrations">Connect a host</Link>
+              <Link to="/account/integrations">
+                {source === 'gitlab' ? 'Add a GitLab token' : 'Connect a host'}
+              </Link>
             </Button>
           )
         }
       >
-        {source === 'gitlab'
-          ? 'Read access covers imports and implementation plans — opening merge requests needs a wider authorization, which we ask for separately.'
-          : 'Add an access token for Gitea, Bitbucket, a self-hosted GitLab, or any other HTTPS git host.'}
+        {oauthConnect
+          ? 'Read access covers imports and implementation plans. Opening merge requests needs wider access, which Statecraft asks for separately.'
+          : source === 'gitlab'
+            ? 'Add a GitLab access token on the Integrations page. It works for gitlab.com and for GitLab servers you host yourself.'
+            : 'Add an access token for Gitea, Bitbucket, a self-hosted GitLab, or any other HTTPS git host.'}
       </Notice>
       {gitlab.error ? (
         <ErrorBanner error={gitlab.error} onDismiss={gitlab.clearError} compact />

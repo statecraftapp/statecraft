@@ -427,8 +427,16 @@ export const githubAppMeta = query({
   args: {},
   returns: v.object({ slug: v.union(v.string(), v.null()) }),
   handler: async () => {
-    const slug = process.env.GITHUB_APP_SLUG;
-    return { slug: slug ?? null };
+    // Without the app ID, private key and webhook secret, an install is never
+    // recorded and no token can be minted. Offering "Install GitHub App" then
+    // sends people through GitHub for nothing, so report no app at all.
+    const slug = process.env.GITHUB_APP_SLUG?.trim();
+    const complete =
+      !!slug &&
+      !!process.env.GITHUB_APP_ID?.trim() &&
+      !!process.env.GITHUB_APP_PRIVATE_KEY?.trim() &&
+      !!process.env.GITHUB_APP_WEBHOOK_SECRET?.trim();
+    return { slug: complete ? slug : null };
   },
 });
 

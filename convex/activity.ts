@@ -231,7 +231,7 @@ function normalizeDsImport(
   // feed as a GitHub one, and after issue #207 so was a GitLab one.
   const isFolder = run.repoSource.kind === 'folder';
   const repo = isFolder
-    ? (run.repoSource.label ?? 'a folder on this Mac')
+    ? (run.repoSource.label ?? 'a local folder')
     : repoLabel(run.repoSource.repo, null, run.repoSource.repoPath);
   const title = run.proposedConfig?.name ?? run.proposedConfig?.slug ?? repo;
   const included = (run.proposedComponents ?? []).filter(

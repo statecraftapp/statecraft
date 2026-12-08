@@ -65,12 +65,8 @@ export function AccountIntegrationsRoute() {
         <PageHeader
           title="Integrations"
           description={
-            <>
-              Connect the tools Statecraft works with — the git hosts your code
-              lives on, and the trackers and docs your team plans in. Proposals can
-              publish straight to a connected tool, or you can always fall back to
-              copyable Markdown.
-            </>
+            'Connect the git hosts your code is on, and the trackers and docs you plan in. ' +
+            'Proposals can publish straight to a connected tool, or you can copy them as Markdown.'
           }
         />
 

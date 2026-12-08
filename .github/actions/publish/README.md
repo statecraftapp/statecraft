@@ -78,7 +78,7 @@ manifest; later publishes rotate its bundle.
 | `node-version` | detected | Override Node, if `.nvmrc` / `engines.node` detection misfires. |
 | `package-manager` | detected | Override pnpm/npm/yarn, if `packageManager` / lockfile detection misfires. |
 | `dry-run` | `false` | Validate the manifest and stop — no install, no build, no upload. |
-| `statecraft-url` | local default | Editor URL of your Statecraft server (for example `https://editor.statecraft.example.com`). |
+| `statecraft-url` | required | Editor URL of your Statecraft server (for example `https://editor.statecraft.example.com`). Only a dry run can leave it empty. |
 | `statecraft-cli-version` | `latest` | Pin the CLI version. |
 
 ### Output

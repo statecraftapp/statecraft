@@ -42,9 +42,6 @@ args=(--manifest "$manifest_path" --non-interactive)
 if [[ -n "${INPUT_SLUG:-}" ]]; then
   args+=(--slug "$INPUT_SLUG")
 fi
-if [[ -n "${INPUT_STATECRAFT_URL:-}" ]]; then
-  args+=(--url "$INPUT_STATECRAFT_URL")
-fi
 if as_bool skip-install "${INPUT_SKIP_INSTALL:-false}"; then
   args+=(--skip-install)
 fi
@@ -52,6 +49,14 @@ dry_run=false
 if as_bool dry-run "${INPUT_DRY_RUN:-false}"; then
   args+=(--dry-run)
   dry_run=true
+fi
+# Without a URL the CLI falls back to a local address, which a CI runner can
+# never reach. A dry run only reads the manifest, so it can go without.
+if [[ -n "${INPUT_STATECRAFT_URL:-}" ]]; then
+  args+=(--url "$INPUT_STATECRAFT_URL")
+elif [[ "$dry_run" != true ]]; then
+  echo "::error::Set \`statecraft-url\` to your Statecraft server's editor URL, for example https://editor.statecraft.example.com."
+  exit 1
 fi
 if as_bool clear-pending-edits "${INPUT_CLEAR_PENDING_EDITS:-false}"; then
   # Say it out loud in the log. This deletes component projects across the

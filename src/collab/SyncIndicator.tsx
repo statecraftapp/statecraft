@@ -256,9 +256,12 @@ export function SyncIndicator(props: SyncIndicatorProps) {
                     ) : (
                       <Stack gap={1.5}>
                         <Text as="div" size="2xs" tone="tertiary" lineHeight="normal">
-                          Optional: mirror projects to a local folder for coding agents:
+                          Optional: sign in to this server, then mirror projects to a local
+                          folder for coding agents:
                         </Text>
-                        <CodeBlock wrap>statecraft sync ~/Statecraft</CodeBlock>
+                        <CodeBlock wrap>
+                          {`statecraft login --server ${cfg.editorOrigin ?? window.location.origin}\nstatecraft sync ~/Statecraft`}
+                        </CodeBlock>
                       </Stack>
                     )}
                   </>

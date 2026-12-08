@@ -81,7 +81,6 @@ fn app_error_message(data: &Value) -> Option<String> {
         Some("sign-in") => Some("run `statecraft login`"),
         Some("add-byo-key") => Some("add an Anthropic key in Account → Integrations"),
         Some("reconnect-github") => Some("reconnect GitHub in the app"),
-        Some("contact-support") => Some("contact support"),
         _ => None,
     };
 

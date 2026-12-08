@@ -57,6 +57,13 @@ export function AnthropicKeyPanel() {
           </Row>
         </Stack>
       ) : (
+        <Stack gap={3}>
+          {keyInfo?.platformKeyConfigured ? (
+            <Text as="p" size="base" tone="secondary">
+              This server already has an Anthropic API key, so agent runs work without one.
+              Add your own key if you want runs to use it instead.
+            </Text>
+          ) : null}
         <Row gap={2} wrap>
           <Stack grow minWidth={240}>
             <Input
@@ -75,6 +82,7 @@ export function AnthropicKeyPanel() {
             {busy ? 'Saving…' : 'Save key'}
           </Button>
         </Row>
+        </Stack>
       )}
       <Text as="p" size="sm" tone="secondary" lineHeight="normal">
         Stored encrypted. Only the last 4 characters are shown back to you.

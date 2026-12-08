@@ -33,6 +33,9 @@ import { Button, Callout, Card, Checkbox, Field, Input, Row, SettingsSection, St
 export function GitlabSection() {
   const connections = useQuery(api.gitConnections.listConnections, {});
   const gitlabConnections = connections?.filter((c) => c.provider === 'gitlab') ?? [];
+  // Sign in with GitLab needs an OAuth app on this server. Without one, the
+  // token form is the only way to connect.
+  const oauth = useQuery(api.gitConnections.getGitlabConnectOptions, {})?.oauth === true;
 
   return (
     <SettingsSection title="GitLab" help="Repo access for imports, plans, and merge requests.">
@@ -40,7 +43,7 @@ export function GitlabSection() {
         {gitlabConnections.map((c) => (
           <ConnectedHostCard key={c.id} connection={c} divider />
         ))}
-        <GitlabConnectRow divider />
+        {oauth && <GitlabConnectRow divider />}
         <AddHostForm provider="gitlab" />
       </div>
     </SettingsSection>
@@ -141,6 +144,21 @@ function ConnectedHostCard({
     error: connectError,
     clearError: clearConnectError,
   } = useGitlabConnect();
+  // Sign in with GitLab only covers gitlab.com, and only when this server has a
+  // GitLab OAuth app. Any other GitLab connection is a token, which the user
+  // replaces by hand.
+  const gitlabOAuth =
+    useQuery(api.gitConnections.getGitlabConnectOptions, {})?.oauth === true;
+  const canUseOAuth =
+    connection.provider === 'gitlab' && gitlabOAuth && connection.host === 'gitlab.com';
+  const tokenHint =
+    connection.provider !== 'gitlab' || canUseOAuth
+      ? null
+      : connection.requiresReconnect
+        ? 'This token no longer works. Disconnect it, then add a new token.'
+        : connection.grantedScope === 'read'
+          ? 'To open merge requests, disconnect this token and add one with the api scope.'
+          : null;
 
   const handleDelete = async () => {
     setBusy(true);
@@ -197,7 +215,7 @@ function ConnectedHostCard({
           {/* A revoked or rotated-out grant is the only case where the tier the
               user already chose is the one to ask for again — re-consenting to
               `read` a write connection would silently withdraw merge requests. */}
-          {connection.provider === 'gitlab' && connection.requiresReconnect ? (
+          {canUseOAuth && connection.requiresReconnect ? (
             <Button
               variant="primary"
               size="sm"
@@ -206,7 +224,7 @@ function ConnectedHostCard({
             >
               {connectBusy ? 'Opening GitLab…' : 'Reconnect'}
             </Button>
-          ) : connection.provider === 'gitlab' && connection.grantedScope === 'read' ? (
+          ) : canUseOAuth && connection.grantedScope === 'read' ? (
             <Button size="sm" onClick={() => void connect('write')} disabled={connectBusy}>
               {connectBusy ? 'Opening GitLab…' : 'Allow merge requests'}
             </Button>
@@ -217,6 +235,11 @@ function ConnectedHostCard({
         </>
       }
     >
+      {tokenHint ? (
+        <Text as="p" size="xs" tone="secondary">
+          {tokenHint}
+        </Text>
+      ) : null}
       {error || connectError ? (
         <ErrorBanner
           error={error ?? connectError}
@@ -287,14 +310,14 @@ function AddHostForm({ provider, divider }: { provider: 'gitlab' | 'generic'; di
     }
   };
 
-  const title = provider === 'gitlab' ? 'Self-hosted GitLab' : 'Connect a host';
+  const title = provider === 'gitlab' ? 'GitLab access token' : 'Connect a host';
 
   // Folded: just a row with a button that opens the form, rather than a page
   // full of inputs no one asked to see yet.
   if (!open) {
     const desc =
       provider === 'gitlab'
-        ? 'Connect a GitLab instance you host yourself with an access token.'
+        ? 'Connect gitlab.com or a GitLab server you host yourself with an access token.'
         : 'Gitea, Bitbucket, or another git server, via an access token.';
     const buttonLabel = provider === 'gitlab' ? 'Add with a token' : 'Add a host';
     return (

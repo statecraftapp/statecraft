@@ -3,6 +3,10 @@ import { cx } from '../cx'
 import { Icon } from '../Icon/Icon'
 import s from './Composer.module.css'
 
+// The handler accepts Cmd or Ctrl, so the label follows the platform.
+const SEND_SHORTCUT =
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent) ? '⌘↩' : 'Ctrl+Enter'
+
 /**
  * A message box on a grey well with a round send button: a nudge to a running
  * agent, a refinement after it finishes. Grows with its content. ⌘↩ or Ctrl↩
@@ -63,7 +67,7 @@ export function Composer({
           type="button"
           className={s.send}
           aria-label={sendLabel}
-          title={`${sendLabel} (⌘↩)`}
+          title={`${sendLabel} (${SEND_SHORTCUT})`}
           disabled={!canSend}
           onClick={onSubmit}
         >

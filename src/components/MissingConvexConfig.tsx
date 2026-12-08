@@ -4,16 +4,18 @@ export function MissingConvexConfig() {
   return (
     <Stack align="center" justify="center" padding={8} minHeight="100vh">
       <Stack maxWidth={560} gap={4}>
-        <Heading level={1}>Convex is not configured yet</Heading>
+        <Heading level={1}>The editor cannot find its backend</Heading>
         <Text as="p" lineHeight="relaxed" tone="tertiary">
-          Statecraft now runs on a Convex backend. To finish setup, open a
-          terminal in the project root and run:
+          <code>VITE_CONVEX_URL</code> is not set. To run the editor with hot
+          reload, start the local backend from the project root:
         </Text>
-        <CodeBlock>npx convex dev</CodeBlock>
+        <CodeBlock>npm run local -- --backend-only</CodeBlock>
         <Text as="p" lineHeight="relaxed" tone="tertiary">
-          The command will open a browser for login, create a cloud deployment,
-          and write <code>VITE_CONVEX_URL</code> to <code>.env.local</code>.
-          Restart the dev server once it's done.
+          Then add <code>VITE_CONVEX_URL=http://127.0.0.1:3290</code> to{' '}
+          <code>.env.local</code> and restart the dev server. To run the whole
+          stack instead, use <code>npm run local</code> and open{' '}
+          <code>http://editor.localhost:6310</code>. See CONTRIBUTING.md for
+          details.
         </Text>
       </Stack>
     </Stack>

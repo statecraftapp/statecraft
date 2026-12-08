@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { Avatar, Button, IconTile, Row, Stack, StatusDot, TableCell, TableRow, Text } from '../../ui';
 import type { Id } from '../../../convex/_generated/dataModel';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import type {
   ActivityBucket,
   ActivityItem,
@@ -253,12 +254,15 @@ export function ActivityRow({
         </TableCell>
         <TableCell align="end">
           <Row gap={2}>
-            <Avatar
-              name={item.authorName}
-              email={item.authorEmail}
-              imageUrl={item.authorImageUrl}
-              size={20}
-            />
+            {/* Local mode has one user, so the author is always the viewer. */}
+            {!runtimeConfig().localMode && (
+              <Avatar
+                name={item.authorName}
+                email={item.authorEmail}
+                imageUrl={item.authorImageUrl}
+                size={20}
+              />
+            )}
             <Text size="xs" tone="secondary" truncate>
               {relativeTime(item.createdAt)}
             </Text>

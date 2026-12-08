@@ -34,7 +34,7 @@ export function NeedsApproval({
   // can require an owner to approve those too.
   const message = appMeta?.slug
     ? [
-        'I would like to install the Statecraft GitHub App on our organisation so I can design against our real components.',
+        `I would like to install the GitHub App our Statecraft server uses (${appMeta.slug}) on our organisation, so I can design against our real components.`,
         '',
         'It asks for read and write access to code, pull requests and issues, on the repositories you choose. It cannot see a repository you do not share.',
         '',
@@ -66,7 +66,7 @@ export function NeedsApproval({
       heading="Ask an owner to approve Statecraft"
       lede={
         appMeta?.slug
-          ? 'Send them this. They pick which repositories to share before they approve it, and we will email you when they do.'
+          ? 'Send them this. They pick which repositories to share before they approve it. GitHub tells you when they approve it.'
           : 'Send them this after you create the token. GitHub tells you when they approve it.'
       }
       onBack={onBack}

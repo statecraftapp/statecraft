@@ -80,6 +80,8 @@ import {
 import { SizeRow, isSizingDef } from "./SizeRow";
 import { LengthInput } from "./LengthInput";
 import { COLORS as STICKY_COLORS } from "../utils/stickyNoteColors";
+import { runtimeConfig } from "../lib/runtimeConfig";
+import { isMacPlatform, modKey } from "../lib/platformKeys";
 import type { StickyNote } from "../types";
 import type { DesignSystemAdapter, ComponentDefinition } from "../types/designSystem";
 import { SectionHeader } from "./inspector/SectionHeader";
@@ -2125,7 +2127,7 @@ export const FrameAppearancePanel: React.FC<FrameAppearancePanelProps> = ({
           <Stack gap={2}>
             <SectionHeader
               title="Grouping & text"
-              description="Which components Group (⌘G), Flex Group (⌘⇧G), and the Text tool (T) insert."
+              description={`Which components Group (${modKey()}G), Flex Group (${isMacPlatform() ? "⌘⇧G" : "Ctrl+Shift+G"}), and the Text tool (T) insert.`}
             />
             <Stack gap={4}>{componentRows}</Stack>
           </Stack>
@@ -2476,6 +2478,8 @@ const StickyNoteEditorPanel: React.FC<StickyNoteEditorPanelProps> = ({
             ))}
           </Row>
         </PropertyRow>
+        {/* Local mode has one user, so a signature would always name them. */}
+        {!runtimeConfig().localMode && (
         <Stack gap={2}>
           <Checkbox
             label="Show signature"
@@ -2489,6 +2493,7 @@ const StickyNoteEditorPanel: React.FC<StickyNoteEditorPanelProps> = ({
             </Text>
           )}
         </Stack>
+        )}
         <Button variant="ghost" tone="danger" onClick={onDelete}>
           Delete sticky note
         </Button>

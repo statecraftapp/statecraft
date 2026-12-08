@@ -3,8 +3,10 @@ import {
   createRoute,
   createRouter,
   Outlet,
+  redirect,
   useParams,
 } from '@tanstack/react-router';
+import { runtimeConfig } from './lib/runtimeConfig';
 import { useQuery } from 'convex/react';
 import { api } from '../convex/_generated/api';
 import type { Id } from '../convex/_generated/dataModel';
@@ -110,6 +112,12 @@ const workspaceIndexRoute = createRoute({
 const workspaceMembersRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'members',
+  // Local mode has one user and nobody to invite, so the page has nothing to show.
+  beforeLoad: ({ params }) => {
+    if (runtimeConfig().localMode) {
+      throw redirect({ to: '/w/$workspaceId', params: { workspaceId: params.workspaceId } });
+    }
+  },
   component: MembersRoute,
 });
 
@@ -304,6 +312,10 @@ const projectPlayRoute = createRoute({
 const inviteRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'invite/$token',
+  // Local mode has one user, so there are no invites to accept.
+  beforeLoad: () => {
+    if (runtimeConfig().localMode) throw redirect({ to: '/' });
+  },
   component: InviteRoute,
 });
 
@@ -313,6 +325,9 @@ const inviteRoute = createRoute({
 const joinRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: 'join/$token',
+  beforeLoad: () => {
+    if (runtimeConfig().localMode) throw redirect({ to: '/' });
+  },
   component: JoinRoute,
 });
 

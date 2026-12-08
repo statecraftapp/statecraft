@@ -100,7 +100,7 @@ export const desktopChannel: HandoffChannel = {
   missingLinkError:
     'This page needs a valid handoff link from the Statecraft desktop app or CLI.',
   badRedirectError:
-    'The handoff link points at an unrecognized app. Start sign-in from the Statecraft tray, or run `statecraft login`.',
+    'The handoff link points at an unrecognized app. Start sign-in from the Statecraft desktop app, or run `statecraft login`.',
 }
 
 // -- Browser extension channel ------------------------------------------------

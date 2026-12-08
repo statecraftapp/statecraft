@@ -16,6 +16,32 @@
 // resolve DNS, so a hostname that resolves to a private IP still passes here
 // and is caught worker-side where the resolved address is known.
 
+// Private and loopback addresses are blocked by default, because a shared
+// server must not let its users reach the server's own network. Two setups
+// lift that block, since the person using Statecraft owns the network:
+//
+// - Local mode (`LOCAL_SINGLE_USER=1`), where the user wants to trace their
+//   own `localhost:3000` or clone from a git server on their own network.
+// - A team server whose operator sets `STATECRAFT_ALLOW_PRIVATE_HOSTS=true`.
+//
+// Cloud metadata and link-local addresses stay blocked either way: nobody
+// needs to trace or clone from them, and they hand out cloud credentials.
+export interface SsrfOptions {
+  allowPrivate?: boolean;
+}
+
+/** Whether this deployment lets users reach private hosts. Takes the env
+ * rather than reading `process.env`, so this module stays dependency-free. */
+export function privateHostsAllowed(env: Record<string, string | undefined>): boolean {
+  return env.LOCAL_SINGLE_USER === '1' || env.STATECRAFT_ALLOW_PRIVATE_HOSTS === 'true';
+}
+
+/** The host check both guards and the worker use: private hosts, unless the
+ * deployment allows them, and metadata / link-local hosts always. */
+export function isBlockedHost(host: string, opts: SsrfOptions = {}): boolean {
+  return opts.allowPrivate ? isMetadataHost(host) : isPrivateHost(host);
+}
+
 export interface SsrfCheck {
   ok: boolean;
   // Machine-readable reason, suitable for a `lastError` hint / app-error hint.
@@ -36,7 +62,7 @@ const BLOCKED_PORTS = new Set([
   22, 23, 25, 3306, 5432, 6379, 9200, 11211, 27017,
 ]);
 
-export function checkUrlForSsrf(raw: string): SsrfCheck {
+export function checkUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck {
   let url: URL;
   try {
     url = new URL(raw.trim());
@@ -64,11 +90,13 @@ export function checkUrlForSsrf(raw: string): SsrfCheck {
       };
     }
   }
-  if (isPrivateHost(host)) {
+  if (isBlockedHost(host, opts)) {
     return {
       ok: false,
       reason: 'private_host',
-      message: `Refusing to capture a private / internal host (${host}).`,
+      message: opts.allowPrivate
+        ? `Statecraft cannot capture ${host}. Cloud metadata and link-local addresses are always blocked.`
+        : `Statecraft cannot capture ${host}, because this server does not allow private or internal addresses.`,
     };
   }
   return { ok: true };
@@ -92,7 +120,7 @@ export function checkUrlForSsrf(raw: string): SsrfCheck {
 // whose A record points somewhere private still passes here and must be caught
 // worker-side, where the resolved address is known. See
 // `services/journey-worker/src/repoIngest/git.ts`.
-export function checkGitHostForSsrf(rawHost: string): SsrfCheck {
+export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): SsrfCheck {
   const trimmed = rawHost.trim();
   if (!trimmed) {
     return { ok: false, reason: 'no_host', message: 'No host given.' };
@@ -123,11 +151,13 @@ export function checkGitHostForSsrf(rawHost: string): SsrfCheck {
       message: `Git hosts must be reachable on https (port 443); got port ${url.port}.`,
     };
   }
-  if (isPrivateHost(host)) {
+  if (isBlockedHost(host, opts)) {
     return {
       ok: false,
       reason: 'private_host',
-      message: `Refusing to reach a private / internal host (${host}).`,
+      message: opts.allowPrivate
+        ? `Statecraft cannot reach ${host}. Cloud metadata and link-local addresses are always blocked.`
+        : `Statecraft cannot reach ${host}, because this server does not allow private or internal addresses.`,
     };
   }
   return { ok: true };
@@ -207,6 +237,30 @@ export function isPrivateHost(host: string): boolean {
     return false;
   }
 
+  return false;
+}
+
+// True when `host` is a cloud metadata endpoint or a link-local address
+// (169.254.0.0/16, fe80::/10), including IPv4-mapped forms. Blocked even where
+// private hosts are allowed.
+export function isMetadataHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (h === 'metadata.google.internal' || h === 'metadata' || h.endsWith('.metadata.google.internal')) {
+    return true;
+  }
+  const v4 = parseIpv4(h);
+  if (v4) return v4[0] === 169 && v4[1] === 254;
+  if (h.includes(':')) {
+    const g = parseIpv6(h);
+    if (!g) return true; // unparseable: fail closed
+    if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2) return true; // AWS IPv6 metadata fd00:ec2::254
+    const embeddedV4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
+      return isMetadataHost(embeddedV4);
+    }
+    if (g[0] === 0x0064 && g[1] === 0xff9b) return isMetadataHost(embeddedV4);
+  }
   return false;
 }
 

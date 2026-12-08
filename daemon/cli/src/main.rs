@@ -377,8 +377,9 @@ EXAMPLES:
     /// journeys, pick which to build, send a refinement. Useful for agents that
     /// want to drive imports without going through the browser.
     ///
-    /// Reads any git host. A GitHub repo needs the Statecraft GitHub App
-    /// installed on its owner; `--host` reaches GitLab, Gitea, Bitbucket or a
+    /// Reads any git host. A GitHub repo needs the server's GitHub App
+    /// installed on its owner, if the server has one, or a GitHub personal
+    /// access token connected under Account → Integrations. `--host` reaches GitLab, Gitea, Bitbucket or a
     /// self-hosted server using a credential you have connected under
     /// Account → Integrations (issue #207).
     Journey {
@@ -388,8 +389,9 @@ EXAMPLES:
     /// Publish a Statecraft project as an implementation plan — a GitHub
     /// **issue** (issue #208). An agent reads the project out of its Y.Doc,
     /// clones the target repo read-only for conventions, and opens an issue
-    /// with a grounded plan. Server-only; requires the Statecraft GitHub App
-    /// installed on the repo owner.
+    /// with a grounded plan. Server-only. Needs the server's GitHub App
+    /// installed on the repo owner, if the server has one, or a GitHub
+    /// personal access token connected under Account → Integrations.
     Propose {
         /// Project slug (within --workspace) to read OUT.
         #[arg(long)]
@@ -456,8 +458,9 @@ EXAMPLES:
     /// it against the repo's own typecheck and lint, and opens the request. It
     /// only ever opens a request and never touches the base branch.
     ///
-    /// Server-only. On github.com it requires the Statecraft GitHub App
-    /// installed with write access; with --host it requires a credential for
+    /// Server-only. On github.com it needs the server's GitHub App installed
+    /// with write access, if the server has one, or a GitHub personal access
+    /// token with write access, connected under Account → Integrations. With --host it requires a credential for
     /// that host, connected under Account → Integrations. Hosts other than
     /// GitHub and GitLab are refused when the run is created, because cloning
     /// is host-agnostic but opening a change request needs that host's REST API
@@ -512,9 +515,9 @@ EXAMPLES:
         json: bool,
     },
     /// Get or set per-machine settings. Currently the only key is
-    /// `sync-folder` — the root the daemon (CLI `sync` or the macOS tray)
-    /// materializes projects into. Mirrors the tray's "Choose folder…"
-    /// settings.json write so headless / Linux / CI users have a surface.
+    /// `sync-folder`: the folder where sync (the desktop app,
+    /// `statecraft local start` or `statecraft sync`) writes projects. The
+    /// desktop app sets the same value in App settings.
     Config {
         #[command(subcommand)]
         command: ConfigCmd,
@@ -867,7 +870,8 @@ two small files:
   <state-dir>/live-sources.json   — per-machine registry the daemon reads
 
 …and registers the design system on the server with no bundle pointer yet.
-The first time the daemon runs (start the tray, or `statecraft sync …`)
+The first time sync runs (the desktop app, `statecraft local start`, or
+`statecraft sync <folder>`)
 it bundles your entry, uploads it to Statecraft, and the canvas can render.
 From then on, every save triggers a rebuild.
 
@@ -1002,12 +1006,13 @@ EXAMPLES:
 
 #[derive(Subcommand)]
 enum SyncCmd {
-    /// Report whether the desktop app is actually syncing.
+    /// Report whether sync on this machine is healthy.
     ///
-    /// Answers, without touching the network, the question that used to need a
-    /// log dive: is the daemon running, is it watching the folder you're
-    /// editing, and has file watching stopped? A dead watcher is invisible
-    /// otherwise — the menu bar reads "Synced" either way.
+    /// Covers sync started by the desktop app, `statecraft local start` or
+    /// `statecraft sync`. Without using the network, it reports whether sync
+    /// is running, whether it is watching the folder you are editing, and
+    /// whether file watching has stopped. A stopped watcher is otherwise
+    /// invisible, because the sync status still reads "Synced".
     Status {
         /// Emit JSON instead of a table.
         #[arg(long)]
@@ -1283,7 +1288,7 @@ enum ProjectCmd {
     /// per-write size limit). Idempotent and safe to re-run: it hydrates a
     /// one-shot engine from the server, reconciles your newer local files on
     /// top (local wins), then appends the full doc state as one update.
-    /// Works whether or not the tray daemon is running.
+    /// Works whether or not sync is running.
     Resync {
         /// Project ref — `<workspace-slug>/<project-slug>` or id.
         project: String,
@@ -1443,8 +1448,9 @@ TWO ARMS
                     files). Only a label ever reaches the server, never the
                     path.
 
-  --repo <path>     A repository. `owner/name` on github.com (requires the
-                    Statecraft GitHub App installed on that owner); with
+  --repo <path>     A repository. `owner/name` on github.com (needs the
+                    server's GitHub App on that owner, if the server has one,
+                    or a GitHub personal access token); with
                     --host <host>, a path on that host (requires a credential
                     for it). Checked now rather than at the first run, because
                     without access every later action fails.
@@ -6846,9 +6852,10 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
 
     println!();
     println!(
-        "Next: start the daemon (or the tray) so it can build and publish your bundle."
+        "Next: make sure sync is running so it can build and publish your bundle."
     );
-    println!("  statecraft sync <folder>");
+    println!("  The desktop app and `statecraft local start` run it for you.");
+    println!("  Otherwise run: statecraft sync <folder>");
     println!();
     println!("Once published, every save in your repo rebuilds and pushes within ~2s.");
     println!(
@@ -6881,7 +6888,7 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
                 "where <sync-folder> is the path you pass to `statecraft sync`,"
             );
             println!(
-                "or the folder configured in the tray's Settings."
+                "or the folder set in the desktop app's App settings."
             );
         }
     }
@@ -7101,8 +7108,8 @@ async fn cmd_local_build(
                 "  Watch <sync-folder>/<workspace>/_design-systems/_status.md for build progress."
             );
             println!(
-                "  If nothing happens within a few seconds, the daemon may not be running — \
-                 start `statecraft sync <folder>` or the tray."
+                "  If nothing happens within a few seconds, sync may not be running. \
+                 Open the desktop app, run `statecraft local start`, or run `statecraft sync <folder>`."
             );
         }
     }
@@ -7450,9 +7457,9 @@ async fn run_live_status_wait(
             } else {
                 eprintln!(
                     "Timed out after {secs}s — no build started for `{}`.\n\
-                     Check the daemon with `statecraft sync status`. A tray that \
-                     has just launched spends time materialising projects before \
-                     it services builds; `--timeout 0` waits it out.",
+                     Check sync with `statecraft sync status`. Sync that has \
+                     just started writes out projects before it runs builds. \
+                     `--timeout 0` waits with no limit.",
                     slug_owned,
                 );
             }

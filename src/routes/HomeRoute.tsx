@@ -8,6 +8,7 @@ import { ErrorBanner } from '../components/ErrorBanner';
 import { Home } from '../components/Home';
 import { isSelectableDesignSystem } from '../adapters/designSystemVisibility';
 import { useErrorState } from '../hooks/useErrorState';
+import { runtimeConfig } from '../lib/runtimeConfig';
 import { Band, Button, Card, Eyebrow, Row, Stack, Text } from '../ui';
 
 export function HomeRoute() {
@@ -20,7 +21,8 @@ export function HomeRoute() {
 
   return (
     <AppShell>
-      <PendingInvitesBanner />
+      {/* Local mode has one user, so nobody can send an invite. */}
+      {!runtimeConfig().localMode && <PendingInvitesBanner />}
       <Stack grow scroll>
         <Home />
       </Stack>

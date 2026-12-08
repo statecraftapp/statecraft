@@ -23,8 +23,13 @@ import { lookup } from "node:dns/promises";
 import { JSDOM } from "jsdom";
 import {
   checkUrlForSsrf,
-  isPrivateHost,
+  isBlockedHost,
+  privateHostsAllowed,
 } from "../../../../convex/lib/ssrfGuard.js";
+
+// Local mode and opted-in team servers allow private hosts (see ssrfGuard.ts).
+// The launcher passes STATECRAFT_ALLOW_PRIVATE_HOSTS to the worker.
+const SSRF_OPTS = { allowPrivate: privateHostsAllowed(process.env) };
 import { log } from "../log.js";
 
 // Resolve a host to every A/AAAA address and report whether any is private.
@@ -36,7 +41,7 @@ import { log } from "../log.js";
 const resolveCache = new Map<string, boolean>();
 async function hostResolvesPrivate(host: string): Promise<boolean> {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "");
-  if (isPrivateHost(h)) return true; // literal private IP / known-internal name
+  if (isBlockedHost(h, SSRF_OPTS)) return true; // literal private IP / known-internal name
   // A public literal IP needs no DNS lookup.
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(":")) return false;
   const cached = resolveCache.get(h);
@@ -44,7 +49,7 @@ async function hostResolvesPrivate(host: string): Promise<boolean> {
   let priv: boolean;
   try {
     const addrs = await lookup(h, { all: true });
-    priv = addrs.length === 0 || addrs.some((a) => isPrivateHost(a.address));
+    priv = addrs.length === 0 || addrs.some((a) => isBlockedHost(a.address, SSRF_OPTS));
   } catch {
     priv = true; // can't resolve → refuse
   }
@@ -288,7 +293,7 @@ function serializeStaticDom(doc: Document): string {
 // -- URL (headless Chromium via Playwright) -----------------------------------
 
 async function captureUrl(rawUrl: string): Promise<CaptureResult> {
-  const pre = checkUrlForSsrf(rawUrl);
+  const pre = checkUrlForSsrf(rawUrl, SSRF_OPTS);
   if (!pre.ok) throw new CaptureError(pre.message ?? "URL rejected.", "ssrf");
 
   // Fail fast before spinning up a browser: resolve the initial host and

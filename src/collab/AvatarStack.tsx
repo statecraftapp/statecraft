@@ -1,6 +1,7 @@
 import { usePresenceContext } from './PresenceContext'
 import { colorForUser } from './usePresence'
 import { PresenceAvatar, PresenceStack } from '../ui/Chat/Presence'
+import { runtimeConfig } from '../lib/runtimeConfig'
 
 function initials(name: string | null, email: string | null): string {
   const src = name || email || '?'
@@ -23,6 +24,9 @@ function buildTooltip(
 
 export function AvatarStack() {
   const { peers, me, selfColor } = usePresenceContext()
+
+  // Local mode has one user, so the only avatar would be the viewer's own.
+  if (runtimeConfig().localMode) return null
 
   const total = (me ? 1 : 0) + peers.length
   if (total === 0) return null

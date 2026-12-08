@@ -7,6 +7,7 @@ import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
 import { WorkspaceTokensPanel } from './WorkspaceTokensPanel';
+import { runtimeConfig } from '../lib/runtimeConfig';
 import {
   Button, Field, Input, Page, PageHeader, Row, SettingsSection, Stack, Text,
 } from '../ui';
@@ -25,8 +26,14 @@ export function SettingsRoute() {
 
   const current = workspaces?.find((w) => w._id === workspaceId);
   const myMembership = members?.find((m) => m.userId === me?._id);
-  const isOwner = myMembership?.role === 'owner';
-  const isEditor = myMembership?.role === 'owner' || myMembership?.role === 'editor';
+  const localMode = runtimeConfig().localMode;
+  // Local mode's one user owns every workspace, so the owner-only controls can
+  // show before the member list loads.
+  const isOwner = localMode || myMembership?.role === 'owner';
+  const isEditor = isOwner || myMembership?.role === 'editor';
+  const roleKnown = localMode || (me !== undefined && members !== undefined);
+  const isSoleOwner =
+    isOwner && (members?.filter((m) => m.role === 'owner').length ?? 0) <= 1;
 
   const [name, setName] = useState('');
   const [saving, setSaving] = useState(false);
@@ -80,12 +87,12 @@ export function SettingsRoute() {
       <Page>
         <PageHeader
           title="Settings"
-          description="Manage this workspace's name, tokens, and lifecycle."
+          description={localMode ? 'Rename or delete this workspace.' : 'Rename this workspace, manage API tokens, or leave or delete it.'}
         />
 
         <div>
           {/* General */}
-          <SettingsSection title="General" help="Your workspace's name and public address.">
+          <SettingsSection title="General" help="The name shown in the workspace switcher.">
             <form onSubmit={handleRename}>
               <Stack gap={4}>
                 <Stack maxWidth={420}>
@@ -109,11 +116,11 @@ export function SettingsRoute() {
                         {saving ? 'Saving…' : 'Save changes'}
                       </Button>
                     </Row>
-                  ) : (
+                  ) : roleKnown ? (
                     <Text as="p" size="xs" tone="secondary">
                       Only owners can rename the workspace.
                     </Text>
-                  )}
+                  ) : null}
                   {renameErr.error && (
                     <ErrorBanner error={renameErr.error} onDismiss={renameErr.clearError} />
                   )}
@@ -123,7 +130,7 @@ export function SettingsRoute() {
           </SettingsSection>
 
           {/* API tokens */}
-          {isEditor && current && (
+          {!localMode && isEditor && current && (
             <SettingsSection
               title="API tokens"
               help="For headless publishing of live design systems from CI."
@@ -136,16 +143,18 @@ export function SettingsRoute() {
             </SettingsSection>
           )}
 
-          {/* Leave workspace */}
+          {/* Leave workspace (there is one user in Local mode, so nobody to leave to) */}
+          {!localMode && (
           <SettingsSection title="Leave workspace" help="Remove yourself from this workspace.">
             <Stack gap={3}>
               <Row gap={4} justify="between">
                 <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={380}>
-                  You'll lose access to this workspace's projects. Owners must transfer ownership or
-                  delete the workspace instead.
+                  {isSoleOwner
+                    ? 'You are the only owner. Make another member an owner before you leave, or delete the workspace.'
+                    : "You'll lose access to this workspace's projects."}
                 </Text>
                 <Stack noShrink>
-                  <Button variant="secondary" onClick={handleLeave}>
+                  <Button variant="secondary" onClick={handleLeave} disabled={isSoleOwner}>
                     Leave
                   </Button>
                 </Stack>
@@ -155,14 +164,16 @@ export function SettingsRoute() {
               )}
             </Stack>
           </SettingsSection>
+          )}
 
           {/* Delete workspace — danger zone */}
           {isOwner && (
             <SettingsSection danger title="Delete workspace" help="This can't be undone.">
               <Stack gap={4}>
                 <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={420}>
-                  Permanently removes this workspace, every project in it, all snapshots, and all
-                  members. This cannot be undone.
+                  {localMode
+                    ? 'Permanently removes this workspace, every project in it and all snapshots. This cannot be undone.'
+                    : 'Permanently removes this workspace, every project in it, all snapshots and all members. This cannot be undone.'}
                 </Text>
                 <Stack maxWidth={360}>
                   <Field

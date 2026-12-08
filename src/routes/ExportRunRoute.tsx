@@ -11,7 +11,7 @@ import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runS
 import { errorBeyondStatus, firstLine } from '../components/imports/runStatus';
 import { RepoMark } from '../components/runs/RepoMark';
 import { isDesktop } from '../lib/desktop';
-import { revealInFinder } from '../lib/desktopBridge';
+import { canManageLocalMachine, revealInFinder } from '../lib/localMachine';
 import {
   bindDesignSystemFolder,
   canImportFolder,
@@ -35,7 +35,7 @@ import { repoSourceHostLabel } from '../utils/repoSourceLabel';
 function useWrittenRoot(dsId: Id<'designSystems'> | undefined, enabled: boolean): string | null {
   const [root, setRoot] = useState<string | null>(null);
   useEffect(() => {
-    if (!enabled || !isDesktop() || !dsId) return;
+    if (!enabled || !canManageLocalMachine() || !dsId) return;
     let cancelled = false;
     void resolveDesignSystemFolder(dsId)
       .then((b) => {
@@ -131,7 +131,7 @@ export function ExportRunRoute() {
   // at create time.
   const crumbLabel = run
     ? run.repoSource?.kind === 'folder'
-      ? `This Mac · ${run.repoSource.label ?? run.targetRepo}`
+      ? `${capitalize(folderImportPlace())} · ${run.repoSource.label ?? run.targetRepo}`
       : run.repoSource?.kind === 'git'
         ? `${run.repoSource.gitProvider === 'gitlab' ? 'MR' : 'Change'} · ${
             run.repoSource.repoPath ?? run.targetRepo
@@ -296,7 +296,7 @@ function Detail({
         </Button>
         {root ? (
           <Button variant="primary" onClick={() => void revealInFinder(root).catch(() => {})}>
-            Reveal in Finder
+            {isDesktop() ? 'Reveal in Finder' : 'Show in folder'}
           </Button>
         ) : null}
       </Row>
@@ -372,4 +372,8 @@ function Detail({
       }}
     />
   );
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }

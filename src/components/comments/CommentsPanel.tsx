@@ -11,6 +11,7 @@ import {
     getElementIdForPid as vueGetElementIdForPid,
 } from '../../utils/vueAstUtils';
 import type { Comment } from '../../types';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import { Button, Eyebrow, Kbd, Row, Stack, Text } from '../../ui';
 import { CommentCard } from '../../ui/Chat/Comment';
 
@@ -110,7 +111,10 @@ export const CommentsPanel: React.FC<{ centerOnFrame?: (frameId: string, targetS
                 }}
             >
                 <Stack gap={0.5}>
-                    <Text as="div" size="xs" weight="semibold" truncate>{c.author}</Text>
+                    {/* Local mode has one user, so every comment is theirs. */}
+                    {!runtimeConfig().localMode && (
+                        <Text as="div" size="xs" weight="semibold" truncate>{c.author}</Text>
+                    )}
                     {state && !isOrphaned && (
                         <Text as="div" size="2xs" tone="secondary" truncate>
                             {state.name}{elName && ` · <${elName}>`}

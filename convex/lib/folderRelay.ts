@@ -44,7 +44,7 @@ export const FOLDER_SERVE_FRESH_MS = 3 * 60 * 1000;
 export const FOLDER_DISPATCH_WAIT_MS = 60 * 1000;
 
 export const FOLDER_NOT_SERVED_MESSAGE =
-  'This import reads a folder on your Mac. Open it in the Statecraft desktop app to publish or refine it.';
+  'This import reads a folder on your computer, and Statecraft could not reach it. Keep the Statecraft desktop app or `statecraft local start` running on that computer, then try again.';
 
 // Whether a folder run's folder is being served now. Derived from the grant's
 // expiry rather than stored, because every kind that can be folder-served

@@ -95,7 +95,8 @@ export function AppShell({ children, chrome = 'tabs', breadcrumb }: AppShellProp
                 workspaceId={workspaceId as Id<'workspaces'>}
               />
             )}
-            {!minimal && <NotificationBell />}
+            {/* Notifications come from other members, and Local mode has none. */}
+            {!minimal && !runtimeConfig().localMode && <NotificationBell />}
             <UserMenu />
           </>
         }
@@ -260,7 +261,7 @@ function WorkspaceSwitcher({ currentId }: { currentId: string | undefined }) {
                 // The current workspace keeps the row's hover fill.
                 data-highlighted={isCurrent ? '' : undefined}
                 icon={<WorkspaceChip current={isCurrent}>{(w.name ?? '?').charAt(0).toUpperCase()}</WorkspaceChip>}
-                description={role}
+                description={runtimeConfig().localMode ? undefined : role}
                 trailing={
                   isCurrent ? (
                     <Text aria-hidden tone="accent" size="base">
@@ -444,6 +445,8 @@ function NotificationBell() {
   const list = useQuery(api.notifications.listRecent);
   const markRead = useMutation(api.notifications.markRead);
   const markAllRead = useMutation(api.notifications.markAllRead);
+  // Notification settings are about email, so they only exist where the server sends email.
+  const serverOptions = useQuery(api.signInOptions.get, {});
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
 
@@ -587,16 +590,18 @@ function NotificationBell() {
         <Button variant="link" size="sm" onClick={handleMarkAll} disabled={unread === 0}>
           Mark all read
         </Button>
-        <Button
-          variant="link"
-          size="sm"
-          onClick={() => {
-            setOpen(false);
-            navigate({ to: '/account/profile' });
-          }}
-        >
-          Settings
-        </Button>
+        {serverOptions?.email === true && (
+          <Button
+            variant="link"
+            size="sm"
+            onClick={() => {
+              setOpen(false);
+              navigate({ to: '/account/profile' });
+            }}
+          >
+            Email settings
+          </Button>
+        )}
       </Row>
     </Popover>
   );
@@ -672,7 +677,8 @@ function UserMenu() {
           <Text size="base" weight="semibold" lineHeight="tight" truncate>
             {me?.name || '—'}
           </Text>
-          {me?.email && (
+          {/* Local mode signs in a placeholder user whose email is not real. */}
+          {me?.email && !runtimeConfig().localMode && (
             <Text size="xs" tone="tertiary" lineHeight="tight" truncate>
               {me.email}
             </Text>

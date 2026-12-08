@@ -130,6 +130,22 @@ export function AddDesignSystem({
     typeof window !== 'undefined' && !runtimeConfig().localMode
       ? `statecraft login --server ${window.location.origin} && statecraft mcp install`
       : 'statecraft mcp install';
+  // Statecraft Desktop is macOS only, so other browsers lead with the terminal.
+  const onMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
+
+  const terminalSteps = (
+    <Stack gap={2.5} paddingTop={onMac ? 2 : 0}>
+      <Text size="xs" tone="secondary">
+        Run once on your development machine to sign in and register{' '}
+        <code>statecraft mcp</code>:
+      </Text>
+      <CopyField size="sm" label="MCP install command" value={serverSetupCmd} />
+      <Text size="xs" tone="secondary">
+        Then open your component repository in Claude Code, Codex, or Cursor and ask:
+      </Text>
+      <CopyField size="sm" label="Ask your coding agent" value={oneLiner} />
+    </Stack>
+  );
 
   return (
     <FirstUseShell
@@ -162,6 +178,10 @@ export function AddDesignSystem({
                 </Stack>
               </Disclosure>
             </>
+          ) : !onMac ? (
+            <Card tone="raised" padding={4.5}>
+              {terminalSteps}
+            </Card>
           ) : (
             <>
               <Card
@@ -219,27 +239,8 @@ export function AddDesignSystem({
                 </Stack>
               </Card>
 
-              <Disclosure summary="Using Linux or a terminal without the Mac app?">
-                <Stack gap={2.5} paddingTop={2}>
-                  <Text size="xs" tone="secondary">
-                    Run once on your development machine to sign in and register{' '}
-                    <code>statecraft mcp</code>:
-                  </Text>
-                  <CopyField
-                    size="sm"
-                    label="MCP install command"
-                    value={serverSetupCmd}
-                  />
-                  <Text size="xs" tone="secondary">
-                    Then open your component repository in Claude Code, Codex,
-                    or Cursor and ask:
-                  </Text>
-                  <CopyField
-                    size="sm"
-                    label="Ask your coding agent"
-                    value={oneLiner}
-                  />
-                </Stack>
+              <Disclosure summary="Use the terminal instead of the Mac app">
+                {terminalSteps}
               </Disclosure>
             </>
           )}
@@ -248,7 +249,7 @@ export function AddDesignSystem({
         {!isLocalFirstUse ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Hosted worker"
+            meta="Background worker"
           >
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>

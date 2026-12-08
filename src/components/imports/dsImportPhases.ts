@@ -126,7 +126,7 @@ export function phasesForDsRun(run: Run): {
     isLive = true;
     description =
       run.repoSource.kind === 'folder'
-        ? 'Publishing design system — re-reading your folder, installing deps, building the bundle, and uploading. Keep the desktop app open. Can take 5–20 min for large projects.'
+        ? 'Publishing design system — re-reading your folder, installing deps, building the bundle, and uploading. Keep Statecraft running on the computer that has the folder. Can take 5–20 min for large projects.'
         : 'Publishing design system — cloning repo, installing deps, building bundle, and uploading. Can take 5–20 min for large monorepos.';
     elapsedSinceMs = run.updatedAt;
   } else if (run.status === 'done') {

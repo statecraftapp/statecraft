@@ -22,7 +22,7 @@ import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import type { SecretBlob } from './lib/secretBox';
 import { encryptConnectionSecret } from './lib/gitConnectionSecrets';
-import { checkGitHostForSsrf, normalizeGitHost } from './lib/ssrfGuard';
+import { checkGitHostForSsrf, normalizeGitHost, privateHostsAllowed } from './lib/ssrfGuard';
 import { parseRepoPath } from './lib/repoPath';
 import { generateOAuthState } from './lib/oauthState';
 import {
@@ -50,7 +50,7 @@ export type GitProvider = 'gitlab' | 'generic';
 // -----------------------------------------------------------------------------
 
 function requireSafeHost(rawHost: string): string {
-  const check = checkGitHostForSsrf(rawHost);
+  const check = checkGitHostForSsrf(rawHost, { allowPrivate: privateHostsAllowed(process.env) });
   if (!check.ok) {
     throwAppError('VALIDATION', {
       resource: 'git-connection',
@@ -123,7 +123,7 @@ async function safeFetch(host: string, url: string, init: RequestInit): Promise<
     return throwAppError('EXTERNAL_SERVICE', {
       resource: 'git-connection',
       hint: 'host-unreachable',
-      message: `Couldn't reach ${host}. Check the host is right and reachable from the public internet.`,
+      message: `Couldn't reach ${host}. Check the host is right and that the Statecraft server can reach it.`,
     });
   }
 }
@@ -260,7 +260,7 @@ async function probeGitSmartHttp(
     return throwAppError('EXTERNAL_SERVICE', {
       resource: 'git-connection',
       hint: 'host-unreachable',
-      message: `Couldn't reach ${host}. Check the host is right and reachable from the public internet.`,
+      message: `Couldn't reach ${host}. Check the host is right and that the Statecraft server can reach it.`,
     });
   }
   return res.ok;
@@ -627,6 +627,16 @@ function gitlabOAuthConfig(): { clientId: string; clientSecret: string; siteUrl:
   }
   return { clientId, clientSecret, siteUrl };
 }
+
+// Which GitLab connect routes this server offers. `oauth` is false when no
+// GitLab OAuth app is configured; an access token always works.
+export const getGitlabConnectOptions = query({
+  args: {},
+  returns: v.object({ oauth: v.boolean() }),
+  handler: async () => ({
+    oauth: Boolean(process.env.GITLAB_OAUTH_CLIENT_ID && process.env.GITLAB_OAUTH_CLIENT_SECRET),
+  }),
+});
 
 /** The redirect_uri must be byte-identical on authorize and token exchange. */
 export function gitlabRedirectUri(siteUrl: string): string {

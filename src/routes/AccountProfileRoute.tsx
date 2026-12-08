@@ -135,20 +135,24 @@ export function AccountProfileRoute() {
         <PageHeader
           title="Profile"
           description={
-            <>
-              Your name, avatar, and email notification preferences. Applies across every
-              workspace.
-            </>
+            runtimeConfig().localMode
+              ? 'Your name and avatar.'
+              : serverOptions?.email === true
+                ? 'Your name, avatar and email notification settings. These apply in every workspace.'
+                : 'Your name and avatar. These apply in every workspace.'
           }
         />
 
         <Stack>
-          <SettingsSection title="Avatar" help="Your photo across Statecraft.">
+          <SettingsSection
+            title="Avatar"
+            help={runtimeConfig().localMode ? 'Your photo in the account menu.' : 'Your photo across Statecraft.'}
+          >
             <Stack gap={3}>
               <Row gap={5}>
                 <Avatar
                   name={me?.name}
-                  email={me?.email}
+                  email={runtimeConfig().localMode ? undefined : me?.email}
                   imageUrl={me?.imageUrl}
                   size={72}
                   singleInitial
@@ -184,7 +188,10 @@ export function AccountProfileRoute() {
             </Stack>
           </SettingsSection>
 
-          <SettingsSection title="Account" help="Your name and sign-in email.">
+          <SettingsSection
+            title="Account"
+            help={runtimeConfig().localMode ? 'Your name.' : 'Your name and sign-in email.'}
+          >
             <Stack as="form" gap={4} onSubmit={handleSaveName}>
               <Field label="Name">
                 <Input
@@ -195,12 +202,12 @@ export function AccountProfileRoute() {
                   disabled={me == null}
                 />
               </Field>
-              <Field
-                label="Email"
-                hint="Email changes aren't supported yet — contact support if you need to update it."
-              >
-                <Input type="email" value={me?.email ?? ''} disabled />
-              </Field>
+              {/* Local mode signs in a placeholder user whose email is not real. */}
+              {!runtimeConfig().localMode && (
+                <Field label="Email" hint="You cannot change your sign-in email here.">
+                  <Input type="email" value={me?.email ?? ''} disabled />
+                </Field>
+              )}
               <Row>
                 <Button type="submit" variant="primary" disabled={saving || !dirty}>
                   {saving ? 'Saving…' : 'Save'}

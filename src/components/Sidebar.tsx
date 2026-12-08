@@ -15,6 +15,7 @@ import { Badge, CountBadge } from "../ui/Badge/Badge";
 import { Divider } from "../ui/Page/Page";
 import { DetailsSection } from "../ui/Editor/Panels";
 import { CommentCard } from "../ui/Chat/Comment";
+import { runtimeConfig } from "../lib/runtimeConfig";
 
 export const Sidebar: React.FC<{
   centerOnFrame?: (frameId: string, targetScale?: number) => void;
@@ -91,8 +92,9 @@ export const Sidebar: React.FC<{
                 </Text>
               </Stack>
               <Text size="xs" tone="secondary">
-                These frames are a pending change to the design system. They stay pending — and
-                visible to your whole workspace — until you hand them off.
+                {runtimeConfig().localMode
+                  ? "These frames are a pending change to the design system. They stay pending until you hand them off."
+                  : "These frames are a pending change to the design system. They stay pending, and visible to your whole workspace, until you hand them off."}
               </Text>
             </Stack>
           </Card>
@@ -390,9 +392,11 @@ export const Sidebar: React.FC<{
                                           ) : pinNum !== undefined ? (
                                             <CountBadge count={pinNum} active />
                                           ) : null}
-                                          <Text size="xs" weight="semibold">
-                                            {comment.author}
-                                          </Text>
+                                          {!runtimeConfig().localMode && (
+                                            <Text size="xs" weight="semibold">
+                                              {comment.author}
+                                            </Text>
+                                          )}
                                         </Row>
                                         {isOrphaned && (
                                           <Text size="3xs" tone="warning" weight="semibold">
@@ -456,9 +460,11 @@ export const Sidebar: React.FC<{
                                     <Text size="xs" tone="tertiary">
                                       &#10003;
                                     </Text>
-                                    <Text size="2xs" weight="semibold" tone="tertiary">
-                                      {comment.author}
-                                    </Text>
+                                    {!runtimeConfig().localMode && (
+                                      <Text size="2xs" weight="semibold" tone="tertiary">
+                                        {comment.author}
+                                      </Text>
+                                    )}
                                   </Row>
                                   <Text as="p" size="xs" tone="tertiary" clamp={1}>
                                     <s>{comment.text}</s>
@@ -499,7 +505,9 @@ export const Sidebar: React.FC<{
                     <CommentCard key={comment.id} tone="warning">
                       <Stack gap={1}>
                         <Row justify="between">
-                          <Text size="xs" weight="semibold">{comment.author}</Text>
+                          <Text size="xs" weight="semibold">
+                            {runtimeConfig().localMode ? 'Comment' : comment.author}
+                          </Text>
                           <Button variant="link" size="sm" onClick={() => resolveComment(comment.id)}>
                             Resolve
                           </Button>

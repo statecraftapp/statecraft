@@ -305,8 +305,7 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
                 Sign in to Statecraft
               </Text>
               <Text as="p" size="sm" lineHeight="normal" tone="secondary" align="center">
-                We'll open your browser to sign in — with your saved password,
-                Google, GitHub, or a new account — then bring you right back.
+                {`Statecraft opens your browser so you can sign in with ${desktopSignInMethods(showGoogle, showGithub)}. Then it brings you back here.`}
               </Text>
               <Button variant="primary" fullWidth onClick={startDesktopHandoff} disabled={submitting}>
                 {submitting ? 'Opening…' : info ? 'Reopen browser' : 'Continue in browser'}
@@ -481,4 +480,13 @@ export function SignInScreen({ redirectTo, hideWorkspaceName, intro }: SignInScr
       </Stack>
     </Stack>
   )
+}
+
+/** The sign-in methods this server offers, as a phrase for the desktop launcher. */
+function desktopSignInMethods(google: boolean, github: boolean): string {
+  const methods = ['your email and password']
+  if (google) methods.push('Google')
+  if (github) methods.push('GitHub')
+  if (methods.length === 1) return methods[0]
+  return `${methods.slice(0, -1).join(', ')} or ${methods[methods.length - 1]}`
 }

@@ -390,8 +390,8 @@ function Choose({
                   Use Statecraft on this Mac
                 </Text>
                 <Text as="div" size="sm" tone="secondary" lineHeight="normal">
-                  Database, agent worker, and synced project files stay on this Mac. Works
-                  offline with no account setup.
+                  Database, agent worker, and synced project files stay on this Mac. No
+                  account needed.
                 </Text>
               </Stack>
             </OptionCard>

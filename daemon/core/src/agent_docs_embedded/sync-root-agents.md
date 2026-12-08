@@ -73,7 +73,7 @@ You have three ways to make that row exist:
   `project`, `design-system` all have `create / list / rename /
   rm` verbs).
 - The Statecraft web app's project picker.
-- The desktop tray app.
+- The Statecraft desktop app.
 
 When the user asks you to map something that belongs in a *new* project,
 either:
@@ -356,8 +356,8 @@ registration succeeds, well before the first build finishes.
 
 ## CLI — `statecraft`
 
-This folder is managed by the `statecraft` CLI; the tray app runs
-the same binary in the background. Subcommands worth knowing when working
+This folder is managed by the `statecraft` CLI; the Statecraft desktop
+app and `statecraft local start` run the same binary in the background. Subcommands worth knowing when working
 as an agent:
 
 **Resource CRUD** — anything you'd otherwise have to ask the user to do
@@ -458,12 +458,13 @@ through the daemon's own reconcile pass (~2 seconds).
   render)**`: templates work, only the drag-insert palette is empty.
 
 - `statecraft design-system import start <repo> | --folder <path> --workspace <ws> [--host <h>] [--framework <react|vue>] [--wait] [--publish]`
-  — the OTHER door, for when nobody knows the build config. A cloud
-  agent reads the codebase, works out framework / entry / install /
-  Tailwind / CSS engine / frame, curates the component catalogue, and
-  proves it with real builds. Costs the user agent credits and takes
-  minutes, so prefer `live register` when you can read the repo and
-  work the config out yourself — that is free and instant.
+  — the OTHER door, for when nobody knows the build config. The
+  server's import agent reads the codebase, works out framework / entry /
+  install / Tailwind / CSS engine / frame, curates the component
+  catalogue, and proves it with real builds. It uses an Anthropic API
+  key (yours, or the server's) and takes minutes, so prefer `live register` when
+  you can read the repo and work the config out yourself — that needs no
+  API key and is instant.
   `--folder` serves a local checkout from this machine, so the command
   must keep running for the whole import (no git host needed). The run
   parks for review: `import status <run>`, then `import publish <run>`
@@ -474,8 +475,9 @@ through the daemon's own reconcile pass (~2 seconds).
 - `statecraft journey import <repo> | --folder <path> --workspace <ws> --design-system <ds> --journey "<name>" --summary "<what it covers>" [--wait]`
   — an agent reads the codebase and rebuilds one user journey as a
   new project, one state per screen, in the design system's framework.
-  Costs agent credits and takes minutes; if you are going to write the
-  states yourself, `project create` is free. `--folder` serves a local
+  It uses an Anthropic API key (yours, or the server's) and takes minutes; if you
+  are going to write the states yourself, `project create` needs no
+  API key. `--folder` serves a local
   checkout from this machine, so keep the command running and pass
   `--wait`. `journey survey <repo>` lists the journeys an agent finds
   first, and `journey pick` builds the ones you choose; survey has no
@@ -510,14 +512,15 @@ through the daemon's own reconcile pass (~2 seconds).
 **Sync + auth:**
 
 - `statecraft sync <folder>` — materialise every accessible project
-  into `<folder>` and watch for edits. This is what the tray app runs
-  in the background; run it manually on machines without the tray app.
+  into `<folder>` and watch for edits. The Statecraft desktop app
+  and `statecraft local start` run this in the background; run it
+  yourself on machines that use neither.
   Also persists `<folder>` as the default for subsequent verbs so
   `import` / `project create` print resolved paths instead of
   `<sync-folder>` placeholders.
 - `statecraft config get | set | unset | list` — per-machine settings.
-  Today the only key is `sync-folder` (the same value the tray's
-  "Choose folder…" picker writes, and what `sync` persists above), so
+  Today the only key is `sync-folder` (the same value the desktop
+  app's sync folder setting writes, and what `sync` persists above), so
   e.g. `statecraft config set sync-folder ~/work` is the headless way
   to pre-configure a sync root before running the daemon. `get` exits
   1 if the key is unset, 2 if the key is unknown.
@@ -568,7 +571,7 @@ hand-authoring form.
   component from the DS. The file names the error and a hint.
 - Write seemed to vanish? Check the file wasn't one of the read-only ones
   above, and that the daemon is running (look for `statecraft` in your
-  process list, or the tray menu-bar icon on macOS).
+  process list, or the sync status in the Statecraft desktop app).
 - Transition not firing in the canvas or in Play mode? Confirm the
   `data-transition` value is the transition's `id` from
   `transitions.json` — not its `label` — and that `fromElementPid`

@@ -36,7 +36,7 @@ import {
 import { throwAppError } from './lib/appErrors';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { resolveProjectDesign } from './lib/outboundRun';
-import { checkUrlForSsrf } from './lib/ssrfGuard';
+import { checkUrlForSsrf, privateHostsAllowed } from './lib/ssrfGuard';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import {
   findAvailableProjectSlug,
@@ -104,7 +104,7 @@ export const create = mutation({
       }
       // SSRF fast-fail on the literal URL. The worker re-checks the resolved
       // address + every redirect hop at fetch time (DNS rebinding etc.).
-      const ssrf = checkUrlForSsrf(args.capture.url!);
+      const ssrf = checkUrlForSsrf(args.capture.url!, { allowPrivate: privateHostsAllowed(process.env) });
       if (!ssrf.ok) {
         throwAppError('VALIDATION', {
           resource: 'trace',

@@ -7,9 +7,8 @@ import { InlineAnthropicKeyGate } from '../account/InlineAnthropicKeyGate';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
-import { isDesktop } from '../../lib/desktop';
 import { pickImportFolder, startFolderImportServe } from '../../lib/folderImport';
-import { runtimeConfig } from '../../lib/runtimeConfig';
+import { canManageLocalMachine } from '../../lib/localMachine';
 import { FirstUseShell } from './FirstUseShell';
 import { Button, Card, Row, Stack, Text } from '../../ui';
 import { FolderPath } from '../../ui/FirstUse/FirstUse';
@@ -45,7 +44,7 @@ export function ConnectAFolder({
   const { error, handleError, setError, clearError } = useErrorState();
   const [folderPath, setFolderPath] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const localMachineAvailable = isDesktop() || runtimeConfig().localMode;
+  const localMachineAvailable = canManageLocalMachine();
 
   const choose = async () => {
     const picked = await pickImportFolder();

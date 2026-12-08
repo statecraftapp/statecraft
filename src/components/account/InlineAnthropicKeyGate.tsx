@@ -3,13 +3,16 @@ import { Link } from '@tanstack/react-router';
 import { useAction, useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
-import { isDesktop } from '../../lib/desktop';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { useErrorState } from '../../hooks/useErrorState';
 import { ErrorBanner } from '../ErrorBanner';
 import { Button, Card, CopyField, Divider, Input, Row, Stack, Text } from '../../ui';
 import { useAnthropicKeyReady } from './useAnthropicKeyReady';
-import { buildMcpImportOneLiner } from '../../lib/localMachine';
+import {
+  buildMcpImportOneLiner,
+  canManageLocalMachine,
+  localSettingsLabel,
+} from '../../lib/localMachine';
 
 /**
  * Inline Anthropic API key gate for agent-driven import screens.
@@ -40,7 +43,11 @@ export function InlineAnthropicKeyGate({
 
   if (loading || ready) return null;
 
-  const localMachineAvailable = isDesktop() || runtimeConfig().localMode;
+  const localMachineAvailable = canManageLocalMachine();
+  // On a team server the CLI must sign in to this server before it can register MCP.
+  const mcpSetupCmd = runtimeConfig().localMode
+    ? 'statecraft mcp install'
+    : `statecraft login --server ${runtimeConfig().editorOrigin ?? window.location.origin} && statecraft mcp install`;
   const workspaceRef =
     (workspaceId && workspaces?.find((w) => w._id === workspaceId)?.slug) ||
     workspaceId ||
@@ -115,9 +122,15 @@ export function InlineAnthropicKeyGate({
             <Divider label="No API key?" />
             <Stack gap={2}>
               <Text as="p" size="xs" tone="secondary" lineHeight="normal">
-                {offerManifestPaths
-                  ? 'Connect a coding agent via `statecraft mcp install` (or Local settings) and ask in your repo:'
-                  : 'Or start from a prebuilt open-source library without an API key.'}
+                {offerManifestPaths ? (
+                  <>
+                    Connect a coding agent with <code>{mcpSetupCmd}</code>
+                    {localMachineAvailable ? ` (or ${localSettingsLabel()})` : ''}, then ask in your
+                    repository:
+                  </>
+                ) : (
+                  'Or start from a prebuilt open-source library without an API key.'
+                )}
               </Text>
               {offerManifestPaths ? (
                 <CopyField

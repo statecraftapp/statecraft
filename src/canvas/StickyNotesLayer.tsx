@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useProject } from './contexts/CanvasProjectContext';
 import { StickyNote } from '../types';
 import { COLORS } from '../utils/stickyNoteColors';
+import { runtimeConfig } from '../lib/runtimeConfig';
 import {
     StickyNoteCard,
     StickyNoteResizeHandle,
@@ -169,7 +170,9 @@ const StickyNoteView: React.FC<ViewProps> = ({
     const width = dragSize?.width ?? note.width;
     const height = dragSize?.height ?? note.height;
 
-    const signature = note.showSignature && note.author ? note.author : null;
+    // Local mode has one user, so a signature would always name them.
+    const signature =
+        !runtimeConfig().localMode && note.showSignature && note.author ? note.author : null;
 
     return (
         <StickyNoteCard

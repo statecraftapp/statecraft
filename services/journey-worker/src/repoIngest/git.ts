@@ -42,7 +42,16 @@ import {
   type RepoRef,
 } from '../../../../convex/lib/repoCredential.js';
 import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
-import { checkGitHostForSsrf, isPrivateHost } from '../../../../convex/lib/ssrfGuard.js';
+import {
+  checkGitHostForSsrf,
+  isBlockedHost,
+  privateHostsAllowed,
+  type SsrfOptions,
+} from '../../../../convex/lib/ssrfGuard.js';
+
+// Local mode and opted-in team servers allow private hosts (see ssrfGuard.ts).
+// The launcher passes STATECRAFT_ALLOW_PRIVATE_HOSTS to the worker.
+const SSRF_OPTS: SsrfOptions = { allowPrivate: privateHostsAllowed(process.env) };
 
 export interface ClonedRepo {
   repoRoot: string;
@@ -107,14 +116,17 @@ export class RepoCloneError extends Error {
  * with no automated coverage, and a copy of these nine lines in a test would
  * keep passing after this one broke.
  */
-export async function hostResolvesPrivate(host: string): Promise<boolean> {
+export async function hostResolvesPrivate(
+  host: string,
+  opts: SsrfOptions = SSRF_OPTS,
+): Promise<boolean> {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '');
-  if (isPrivateHost(h)) return true; // literal private IP / known-internal name
+  if (isBlockedHost(h, opts)) return true; // literal private IP / known-internal name
   // A public literal IP needs no DNS lookup.
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) return false;
   try {
     const addrs = await lookup(h, { all: true });
-    return addrs.length === 0 || addrs.some((a) => isPrivateHost(a.address));
+    return addrs.length === 0 || addrs.some((a) => isBlockedHost(a.address, opts));
   } catch {
     return true; // can't resolve → refuse
   }
@@ -136,7 +148,7 @@ export async function shallowCloneRepo(args: {
   // Shape checks first. Git would error opaquely otherwise, and a path that
   // fails here could smuggle traversal or shell-hostile characters into the
   // argv.
-  const guard = checkGitHostForSsrf(host);
+  const guard = checkGitHostForSsrf(host, SSRF_OPTS);
   if (!guard.ok) {
     throw new RepoCloneError(guard.message ?? `Refusing to clone from ${host}.`, 'blocked_host');
   }
@@ -333,7 +345,7 @@ async function submoduleSkipReason(relPath: string, url: string): Promise<string
     return 'non-HTTPS submodule url';
   }
 
-  const guard = checkGitHostForSsrf(host);
+  const guard = checkGitHostForSsrf(host, SSRF_OPTS);
   if (!guard.ok) return `blocked host ${host}`;
   if (await hostResolvesPrivate(host)) return `${host} resolves to a private address`;
   return null;

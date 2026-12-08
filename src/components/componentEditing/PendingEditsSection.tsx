@@ -75,6 +75,7 @@ import {
   TextLink,
 } from '../../ui'
 import { formatRelativeTime } from '../../lib/relativeTime'
+import { runtimeConfig } from '../../lib/runtimeConfig'
 import { RevertToLiveButton } from './ComponentsEditList'
 import { PreviewBuildConfirm, DiscardPreviewConfirm } from './PreviewBuildConfirm'
 import { describePreviewState, type PreviewCardTone } from './previewPhases'
@@ -295,8 +296,8 @@ export function PendingEditsSection({
                 Pending edits
               </Text>
               <Text as="p" size="sm" tone="secondary">
-                These are changes to the design system that only exist in Statecraft. Everyone in
-                this workspace sees them.
+                These are changes to the design system that only exist in Statecraft.
+                {runtimeConfig().localMode ? null : ' Everyone in this workspace sees them.'}
               </Text>
             </Stack>
 

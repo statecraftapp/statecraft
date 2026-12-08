@@ -1,55 +1,31 @@
-# Statecraft tray (Phase 3)
+# Statecraft desktop app
 
-Tauri 2 menu-bar app wrapping `daemon/core/`. macOS only for v0. Uses a
-React + Radix Themes frontend for the login / settings window, and a native
-tray menu for status + quick actions.
+The macOS desktop app. It is a Tauri 2 app with a Dock icon, a main window and
+a menu-bar menu. The main window shows a small local page first
+(`src/App.tsx`, `src/SplashOffline.tsx`), then loads the editor from the local
+stack or from a team server.
+
+The app does not run folder sync itself. In Local mode, sync runs in the local
+stack's `statecraft sync --local` process. The app reads that process's
+status files and signals it (`src-tauri/src/sync_process.rs`).
 
 ## Layout
 
 ```
 daemon/tray/
-  package.json              React + Radix + Vite frontend
-  vite.config.ts
-  tsconfig.json
-  index.html
-  src/                      React source
-    main.tsx                Theme wrapper + mount
-    App.tsx                 Root: polls get_status, routes Login vs Settings
-    LoginView.tsx           Email/password form → login command
-    SettingsView.tsx        Folder picker + project list + sign-out
-    api.ts                  Tauri invoke() wrappers + dialog helper
+  src/                      First-run and offline pages, before the editor loads
+    App.tsx                 Choose Local mode or a team server, then sign in
+    SplashOffline.tsx       Shown while the local stack starts, or if it fails
   src-tauri/                Rust backend
-    Cargo.toml
-    tauri.conf.json         Hidden main window, accessory app, DMG bundle
-    build.rs
-    icons/                  Generated via `cargo tauri icon icons/icon.png -o icons`
-    capabilities/default.json  Permissions the frontend can invoke
+    tauri.conf.json         Window, bundle and deep-link settings
     src/
-      main.rs               Tauri setup: tray icon, activation policy, bootstrap + discovery loop
-      state.rs              AppState: auth, folder, engines, watchers, reconcile_projects
-      commands.rs           IPC handlers (incl. refresh_projects)
-      tray.rs               Dynamic tray menu builder
+      main.rs               App setup: window, menu-bar icon, deep links
+      state.rs              App state: mode, auth, sync folder
+      commands.rs           IPC handlers the editor calls
+      sync_process.rs       Reads sync status and signals the sync process
+      tray.rs               Menu-bar menu
+      nav_guard.rs          Keeps the window on allowed origins
 ```
-
-## Picking up new workspaces
-
-Newly-created workspaces and projects surface on disk automatically. A
-background loop spawned once at app startup calls `reconcile_projects()`
-every 30s: it diffs the running engine pool against Convex's
-`list_accessible_projects` and **adds engines + folders for newcomers,
-stops engines for revoked access**, and leaves unchanged projects alone
-(Yjs state and presence are preserved). So creating a workspace in the
-browser and waiting ≤30s is enough; no tray restart needed.
-
-The "Sync folder" row in Settings has a small circular-arrow icon button
-on the right that forces an immediate reconcile, for the impatient case.
-It's a pure-UX accelerator — the backend invariants are the same either
-way, and the `reconcile_projects` mutex serialises manual + background
-calls so they can't race.
-
-`start_engines` (used on login and folder change) is now just
-`stop_all → reconcile_projects`; the clean-slate and incremental paths
-share one code path.
 
 ## Dev workflow
 
@@ -61,9 +37,8 @@ npm install
 cargo tauri dev
 ```
 
-First launch: app appears as a menu-bar icon (no Dock entry — it's an
-Accessory-policy app). Click the icon to see the tray menu; choose
-**Settings…** to open the React window for login + folder picker.
+On first launch the app opens its main window and adds a menu-bar icon.
+Closing the window hides it. Sync keeps running until you quit.
 
 `cargo tauri dev` hot-reloads both the Rust backend (restart on file save)
 and the React frontend (HMR via Vite).
@@ -131,50 +106,12 @@ The CLI bundled inside each `.app` matches — the prod CLI reads/writes
 prod state, the dev CLI reads/writes dev state. Install both `.app`s
 side by side and they'll never clobber each other.
 
-On first launch each variant does a one-time migration from the legacy
-`~/.statecraft-spike/` directory used by earlier builds, **only if** the
-stored `deploymentUrl` there matches the build's compile-time URL.
-That's the guard that prevents a dev build from inheriting prod tokens
-or vice versa; the legacy directory is then left in place as a safety
-net.
-
-Keychain migration (instead of plaintext JSON) is task #29.
-
 ## Convex deployment
 
-The login screen does not ask for a deployment URL. With no deployment
-saved in settings, both variants use the one-machine stack
+With no server saved in settings, both variants use the one-machine stack
 (`http://127.0.0.1:3290`, `DEFAULT_CONVEX_URL` in
-`daemon/core/src/build_info.rs`). A team server is chosen with
-`statecraft login --server`.
+`daemon/core/src/build_info.rs`). To use a team server, choose **Join a team
+server…** in the app, or run `statecraft login --server <editor URL>`.
 
-## Settings storage
-
-Sync folder path is stored at `~/.statecraft-spike/settings.json`. The tray
-loads it on startup and auto-spawns engines if authenticated.
-
-## Design systems panel + Add wizard
-
-The Settings view shows a **Design systems** panel listing every
-`kind: live` design system registered on this machine, with live
-build status (Building / Live / Failed / Foreign-publish), framework
-chip, repo path, and a kebab menu (Open _status.md / yaml / sidecar /
-repo, or Unregister). Failed rows expand inline with classified
-remediation buttons (Set install-cwd…, Use workspace root, Switch
-package manager, Skip install, Restart tray) wired through the
-`update_local_source` / `unregister_local_source` Tauri commands.
-
-The **Add a design system…** wizard (`src/LocalSourceWizard.tsx`)
-opens from three places: the panel's `[+ Add…]` button, an "Add a
-design system…" item in the macOS menubar dropdown, and a one-shot
-onboarding banner shown to first-run users with zero local DSes
-registered. Five steps: pick (repo + workspace + framework + slug +
-name) → configure (main entry file with pre-fill shortcut chips +
-optional collapsed wrapper component + collapsed "Advanced options"
-panel: install-config, SCSS shared, Vite aliases, **CSS-in-JS engine
-select** with conditional `panda.config.*` `FileField`, and Tailwind
-setup) → creating → done / error. The CSS-engine select is filtered
-by project framework — Vue projects don't see Compiled / Pigment CSS
-/ StyleX. Calls the same `local_source::init::init_local` core fn
-the CLI's `statecraft live register` uses; same validation rules, sidecar
-+ registry + Convex writes.
+The sync folder path is stored in `settings.json` in the same state
+directory.

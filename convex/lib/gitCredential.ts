@@ -41,7 +41,7 @@ import {
   type RepoRef,
 } from './repoCredential';
 import { parseOwnerRepo, parseRepoPath } from './repoPath';
-import { checkGitHostForSsrf, normalizeGitHost } from './ssrfGuard';
+import { checkGitHostForSsrf, normalizeGitHost, privateHostsAllowed } from './ssrfGuard';
 import { decryptConnectionToken } from './gitConnectionSecrets';
 import { throwAppError } from './appErrors';
 
@@ -229,7 +229,7 @@ async function resolveStoredCredential(
   // saved can be repointed at 10.x or the metadata IP afterwards. This catches
   // the literal and known-name cases; the worker catches the resolved-address
   // case immediately before it spawns `git`.
-  const guard = checkGitHostForSsrf(host);
+  const guard = checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) });
   if (!guard.ok) {
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'reconnect' };
   }
@@ -407,7 +407,7 @@ export async function assertGitRepoSource(
   gitProvider: 'gitlab' | 'generic';
 }> {
   const host = source.host ? normalizeGitHost(source.host) : null;
-  const guard = host ? checkGitHostForSsrf(host) : { ok: false as const, message: undefined };
+  const guard = host ? checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) }) : { ok: false as const, message: undefined };
   if (!host || !guard.ok) {
     return throwAppError('VALIDATION', {
       resource,

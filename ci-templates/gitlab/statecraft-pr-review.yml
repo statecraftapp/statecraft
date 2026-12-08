@@ -80,7 +80,7 @@ statecraft-pr-review:
     # Pin the scripts to the same ref/tag as the GitHub Action so both hosts run
     # identical logic. The spine (mint → publish → POST → poll → comment) is
     # shared; only the host adapter differs.
-    STATECRAFT_SCRIPTS_REF: main
+    STATECRAFT_SCRIPTS_REF: v1
   before_script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl jq ca-certificates
     # node:20 ships pnpm/yarn only as dormant corepack shims. The build path
@@ -115,8 +115,8 @@ statecraft-pr-review:
       . /tmp/statecraft-path.sh
       export STATECRAFT_ACTION_PATH=/tmp/statecraft-scripts
       bash /tmp/statecraft-scripts/run.sh
-  # Propagate a cancelled pipeline to Statecraft so the run stops burning
-  # credits instead of finishing work nobody will read. run.sh traps INT/TERM;
+  # Propagate a cancelled pipeline to Statecraft so the run stops using the
+  # Anthropic key instead of finishing work nobody will read. run.sh traps INT/TERM;
   # this is the belt to that braces.
   timeout: 40m
   interruptible: true

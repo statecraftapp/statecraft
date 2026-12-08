@@ -28,7 +28,7 @@ export interface DisplayRepoSource {
  */
 export function repoSourceLabel(source: DisplayRepoSource | null | undefined): string {
   if (!source) return 'a repository';
-  if (source.kind === 'folder') return source.label ?? 'a folder on your Mac';
+  if (source.kind === 'folder') return source.label ?? 'a local folder';
   if (source.kind === 'local') return source.path ?? source.label ?? 'a local path';
   const ref: RepoRef = {
     kind: source.kind,

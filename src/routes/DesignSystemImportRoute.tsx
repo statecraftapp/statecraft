@@ -37,7 +37,10 @@ import {
 import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
-import { desktopAppLink, isDesktop } from '../lib/desktop';
+import { desktopAppLink } from '../lib/desktop';
+import { canManageLocalMachine, localMachineShelfTitle } from '../lib/localMachine';
+import { runtimeConfig } from '../lib/runtimeConfig';
+import { isMacPlatform } from '../lib/platformKeys';
 import {
   bindDesignSystemFolder,
   canImportFolder,
@@ -191,16 +194,19 @@ function RunDetail({
           <Notice
             tone="accent"
             icon="laptop"
-            title="Open this import in the desktop app."
+            title="Publish this import from the computer that has the folder"
             action={
-              <Button asChild size="sm">
-                <a href={desktopAppLink(`/w/${workspaceId}/design-system-import/${run._id}`)}>
-                  Open in the desktop app
-                </a>
-              </Button>
+              // The desktop app is macOS only, so other browsers get no link.
+              isMacPlatform() ? (
+                <Button asChild size="sm">
+                  <a href={desktopAppLink(`/w/${workspaceId}/design-system-import/${run._id}`)}>
+                    Open in the desktop app
+                  </a>
+                </Button>
+              ) : undefined
             }
           >
-            {`This import reads ${run.repoSource.label ? `the folder “${run.repoSource.label}”` : 'a folder'} on your Mac. You can only publish or refine it from the Statecraft desktop app.`}
+            {`This import reads ${run.repoSource.label ? `the folder “${run.repoSource.label}”` : 'a folder'} on the computer that has it. A browser cannot read that folder. To publish or refine the import, use the Statecraft desktop app on that computer, or run the CLI there.`}
           </Notice>
         ) : null}
 
@@ -633,7 +639,7 @@ function ExportAdvancedCard({ run }: { run: Run }) {
           </Button>
         }
       />
-      {isDesktop() ? (
+      {canManageLocalMachine() ? (
         <GroupedRow
           lead={
             <IconTile size={36} tone="well">
@@ -643,9 +649,9 @@ function ExportAdvancedCard({ run }: { run: Run }) {
           title="Rebuild on every save"
           status={
             <>
-              Or commit it to your repo and point the desktop app at it —{' '}
-              <strong>Design systems → On this Mac → Connect a local design system</strong>{' '}
-              — and it rebuilds live on every save.
+              Commit it to your repository, then connect it in{' '}
+              <strong>Design systems → {localMachineShelfTitle()} → Connect a local design system</strong>.
+              Statecraft rebuilds the design system every time you save.
             </>
           }
         />
@@ -720,7 +726,11 @@ function buildCliCommand(run: Run): string | null {
   if ((cfg.aliases ?? []).some((a) => a.source)) manifestOnly.push('aliases[].source');
   if (cfg.workspaceBuildCommand) manifestOnly.push('install.workspaceBuildCommand');
 
-  const cmd = parts.join(' \\\n  ');
+  // On a team server the CLI must sign in to this server first.
+  const login = runtimeConfig().localMode
+    ? ''
+    : `statecraft login --server ${runtimeConfig().editorOrigin ?? window.location.origin}\n`;
+  const cmd = login + parts.join(' \\\n  ');
   if (manifestOnly.length === 0) return cmd;
   return (
     `# This command does NOT carry ${manifestOnly.join(', ')} —\n` +

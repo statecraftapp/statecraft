@@ -72,14 +72,11 @@ Binary lands at `daemon/target/release/statecraft`.
 ## Use
 
 ```
-# Login — opens a browser against the build's default deployment
+# Sign in to the local stack (`statecraft local start`), in a browser
 ./target/release/statecraft login
 
-# …or against a specific deployment. `--site-url` is required with `--url`:
-# the sign-in page mints its ticket on its OWN backend, so the pair has to match.
-./target/release/statecraft login \
-    --url https://<deployment>.convex.cloud \
-    --site-url https://<editor-host>
+# Sign in to a team server, using its editor URL
+./target/release/statecraft login --server https://editor.example.com
 
 # …or headless (no browser): password flow.
 STATECRAFT_PASSWORD=… ./target/release/statecraft login --email you@example.com
@@ -120,18 +117,7 @@ daemon/
     src/main.rs
 ```
 
-The Tauri shell in Phase 3 will depend on `core/` and replace `cli/` as the
-user-facing entry point.
-
-## Read-only workspaces
-
-When a workspace's owner is not on Pro and their 30-day trial has ended,
-Convex rejects all yjs writes for that workspace. On engine start the
-tray queries `billing/queries:getWorkspaceWritabilityForCurrentUser`
-per unique workspace and flags the affected ones in `StatusSnapshot`;
-SettingsView renders a **Read-only** badge instead of **Live**. The
-sync engine itself still attempts pushes and logs the rejection per
-retry — graceful pause is a todo.
+The desktop app (`tray/`) also depends on `core/`.
 
 ## Known gaps vs. the plan (carried over from Phase 1)
 
