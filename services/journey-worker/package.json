@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Statecraft server worker that runs LLM-driven brownfield user-journey imports. Subscribes to Convex for queued runs and executes the agent loop, materializing the resulting Statecraft project live via yjs updates.",
+  "description": "Statecraft's built-in agent worker. It runs as part of Statecraft on your computer or team server, picks up queued agent runs such as imports and handoffs, and writes the results into your projects.",
   "//peer-deps": "Runtime deps below must cover every HOST_PEERS entry with `workerResolver: 'worker-node'` (src/adapters/hostPeers.ts), React AND Vue — the render harness's `requireShim` cjsRequires them straight out of node_modules. Parity is enforced by `scripts/check-peer-parity.ts` at the repo root (issue #74). The `pinned-*` peers (`react`, `vue`, `@vue/runtime-*`) aren't on that list but are still deps: the harness imports them directly and hands the bundle its own instance.",
   "//vue-lockstep": "`vue`, `@vue/server-renderer`, `@vue/compiler-dom` and `@vue/shared` MUST stay on the same 3.5.x. Vue's compiler and runtime are version-locked by design; a floating minor between them is the issue-#177 failure class.",
   "scripts": {

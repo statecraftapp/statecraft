@@ -1,61 +1,79 @@
-# Statecraft
+<p align="center">
+  <a href="https://statecraftapp.com">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/wordmark-dark.svg">
+      <img alt="Statecraft" src=".github/assets/wordmark.svg" width="220">
+    </picture>
+  </a>
+</p>
 
-Statecraft is a design tool for stateful user interfaces. You make a project
-out of states, such as an empty form, a loading screen and an error, and the
-transitions between them. Each state is rendered live with the components of
-your own design system, in React or Vue. You pick the framework when you create
-a project.
+<h3 align="center">Design with the components you ship.</h3>
 
-Statecraft runs on your own computer, or on a server you run for your team.
-There is no hosted service.
+<p align="center">
+  An open-source design tool that draws every screen with your team's real React or Vue components.
+</p>
+
+<p align="center">
+  <a href="https://statecraftapp.com"><b>Website</b></a> ·
+  <a href="https://statecraftapp.com/docs"><b>Docs</b></a> ·
+  <a href="https://github.com/statecraftapp/statecraft/releases/latest"><b>Download</b></a> ·
+  <a href="https://github.com/statecraftapp/statecraft/issues"><b>Issues</b></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/statecraftapp/statecraft/blob/main/LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-blue.svg"></a>
+  <img alt="React and Vue 3" src="https://img.shields.io/badge/works%20with-React%20%7C%20Vue%203-4f46e5.svg">
+  <img alt="macOS and Linux" src="https://img.shields.io/badge/runs%20on-macOS%20%7C%20Linux%20%7C%20Docker-555.svg">
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/canvas-dark.png">
+    <img alt="A payment journey on the Statecraft canvas: six screens built with the app's own components, joined by arrows" src=".github/assets/canvas.png" width="100%">
+  </picture>
+</p>
+
+Statecraft is a design tool for product teams. You design screens and flows on
+a canvas with the components your engineers already ship, so every design
+matches production and stays connected to your code.
+
+Statecraft runs on your computer or on a server you run for your team. There is
+no hosted service and no account to create.
+
+## Features
+
+- **Your real components.** Drag in your own Button or DataTable, with the
+  props your engineers use. Colours, type and spacing come from your design
+  system.
+- **Import from your code.** An agent reads your app and rebuilds a user
+  journey on the canvas, so you start from what is already shipped.
+- **Bring your own coding agent.** Claude Code, Codex, Cursor or Claude Desktop
+  does the agent work, using its own sign-in. You need no extra API key.
+- **Files on disk.** Every state is a `.jsx` or `.vue` file in a folder on your
+  computer. Edit it in any editor and the canvas updates.
+- **Clickable prototypes.** Join screens together and click through the flow.
+- **Hand off code.** An agent writes the design into your repository or a pull
+  request, and checks it with your own typecheck and lint.
+- **Team server.** Run one Docker server to share projects, edit together
+  live and preview every pull request.
 
 ## Get started
 
-You can run Statecraft in 3 ways:
+| Run it with | For | Guide |
+| --- | --- | --- |
+| The desktop app | a Mac with Apple silicon | [Install the desktop app](https://statecraftapp.com/docs/desktop-app) |
+| The command line | macOS or Linux, with the editor in your browser | [Run Statecraft from the command line](https://statecraftapp.com/docs/command-line) |
+| Docker | a team that shares projects | [Set up a server for your team](https://statecraftapp.com/docs/team-server) |
 
-- the desktop app, on a Mac
-- the `statecraft` command line tool, with the editor in your browser
-- a team server, with Docker
-
-### Desktop app (macOS)
+### Desktop app
 
 Download `Statecraft-macos-arm64.dmg` from the
 [latest release](https://github.com/statecraftapp/statecraft/releases/latest),
-open it, drag `Statecraft.app` to `Applications`, and open it. It starts
-Statecraft when it opens and stops it when you quit.
-
-To build the app from source instead, you need Node.js, Rust and the Tauri CLI
-(`cargo install tauri-cli --version "^2"`). From the repo root:
-
-```sh
-npm ci
-cd daemon/tray
-npm ci
-npm run build:local
-```
-
-The app is written to `daemon/target/release/bundle/`.
-
-The first start downloads the Convex backend (about 60 MB) from GitHub. Later
-starts use the downloaded copy.
+drag `Statecraft.app` to `Applications` and open it.
 
 ### Command line
 
-Prebuilt `statecraft` binaries for macOS and Linux are attached to the
-[latest release](https://github.com/statecraftapp/statecraft/releases/latest)
-(`statecraft-darwin-arm64.tar.gz`, `statecraft-darwin-x64.tar.gz`,
-`statecraft-linux-x86_64.tar.gz`, `statecraft-linux-arm64.tar.gz`). A prebuilt
-binary can connect to a team server or publish from CI on its own; to run the
-one-machine stack from a checkout, build `dist-local/` below (skipping `cargo
-build` if you already installed the prebuilt CLI).
-
-To run the one-machine stack from source, you need:
-
-- Node.js 22, 24 or 26 on your `PATH`
-- Rust, to build the CLI
-- `unzip`
-
-Build the CLI and the editor bundle from the repo root:
+You need Node.js 22, 24 or 26, Rust and `unzip`. From the repository root:
 
 ```sh
 npm ci
@@ -63,111 +81,65 @@ npm run build:local
 (cd daemon && cargo build --release -p statecraft)
 ```
 
-Put `daemon/target/release/statecraft` on your `PATH`. Then, from the repo
-root:
+Put `daemon/target/release/statecraft` on your `PATH`, then run:
 
 ```sh
 statecraft local start
 ```
 
-This opens the editor at <http://editor.localhost:6310>. It also syncs your
-projects to `~/Statecraft`, so you can edit states in your own editor.
+The editor opens at <http://editor.localhost:6310>. Your projects are copied to
+`~/Statecraft`, and your data is kept in `~/.statecraft/local/`.
 
-To stop Statecraft, press Ctrl-C or run `statecraft local stop`.
+Prebuilt binaries for macOS and Linux are on the
+[release page](https://github.com/statecraftapp/statecraft/releases/latest).
+They can join a team server or publish a design system from CI.
 
-Your data is kept in `~/.statecraft/local/`.
-
-### Team server (Docker)
+### Team server
 
 You need a server with Docker and a domain you control.
 
 1. Point 6 DNS names at the server: `editor`, `canvas`, `play`, `api`, `site`
-   and `relay` under one domain. A wildcard record such as `*.example.com`
-   covers all 6.
-2. Copy the settings file:
-
-   ```sh
-   cp .env.example .env
-   ```
-
-3. Set `STATECRAFT_DOMAIN` in `.env`. The other settings are optional and are
-   explained in the file.
-4. Start the server:
-
-   ```sh
-   docker compose up -d
-   ```
-
+   and `relay`. A wildcard record such as `*.example.com` covers all 6.
+2. Copy the settings file with `cp .env.example .env`.
+3. Set `STATECRAFT_DOMAIN` in `.env`.
+4. Run `docker compose up -d`.
 5. Open `https://editor.<your domain>` and create an account.
 
-Caddy gets the HTTPS certificates. Set `SIGN_UP_EMAILS` if you do not want
-everyone who can reach the server to be able to sign up.
-
-To connect the CLI to the server:
-
-```sh
-statecraft login --server https://editor.<your domain>
-```
+Set `SIGN_UP_EMAILS` in `.env` before you share the address. Without it,
+anyone who can reach the server can sign up. To connect the command line, run
+`statecraft login --server https://editor.<your domain>`.
 
 ## Connect your coding agent
 
-If you already use Claude Code, Codex, Cursor or Claude Desktop on the same
-computer, Statecraft runs local workflows through `statecraft mcp` without an
-Anthropic API key:
+Run this once to add Statecraft's tools to every coding agent on your computer:
 
-- **Import design systems and user journeys:** pick a local React or Vue
-  repository folder in the app to bundle its components (`statecraft.yaml`) or
-  rebuild an existing user flow as an interactive multi-state project.
-- **Component editing and Handoff:** open any design-system component to edit
-  variants on the canvas, apply pending component edits back to repository
-  source files and republish Live, generate Markdown implementation plans, or
-  write verified handoff changes directly into a local repository checkout.
-- **In-editor AI chat:** when Claude Code or Codex CLI is installed locally,
-  the canvas chat panel uses it automatically whenever no Anthropic API key is
-  configured.
-- To add Statecraft's MCP tools (`statecraft mcp`) to every detected coding
-  agent on your machine:
+```sh
+statecraft mcp install
+```
 
-  ```sh
-  statecraft mcp install
-  ```
+When Statecraft runs on your computer, it uses your coding agent to import
+design systems and journeys, write component edits back to your code, hand off
+designs, and power the AI chat.
 
-- Your projects also sync to `~/Statecraft` as JSX or Vue files, so any editor
-  or agent can read and edit states on disk while the canvas updates live.
-
-## When an Anthropic API key is needed
-
-Statecraft's hosted worker and cloud integrations use an Anthropic API key for
-features that run without a local coding agent:
-
-- importing a design system or user journey directly from a remote GitHub or
-  GitLab repository
-- importing a Figma file
-- Trace, which rebuilds a web page with your design system
-- Handoff runs that open a remote pull request, merge request, GitHub/GitLab
-  issue, Linear issue, or Notion page
-- the AI chat in the web editor on a remote team server
-
-Each person adds their own key in **Account → Integrations**. On a team
-server you can also set a shared `ANTHROPIC_API_KEY` in `.env`. A person's own
-key is used first.
-
-Importing local components or journeys with your own coding agent, editing
-components and applying changes locally, local Handoff plans and code updates,
-local in-editor chat via Claude Code or Codex, connecting an existing
-`statecraft.yaml`, editing on the canvas or in `~/Statecraft`, and using
-`statecraft mcp` all work without an Anthropic API key.
+A few features use an agent built into Statecraft instead, and need an
+Anthropic API key. These include imports from GitHub, GitLab or Figma, pull
+request previews, and every agent feature in a team server's editor. See
+[When you need an Anthropic API key](https://statecraftapp.com/docs/anthropic-api-key).
 
 Agents run the code of the repositories they import, on the machine that runs
-Statecraft. Read [`SECURITY.md`](./SECURITY.md) before you import a repository
+Statecraft. Read [`SECURITY.md`](https://github.com/statecraftapp/statecraft/blob/main/SECURITY.md) before you import a repository
 you do not trust.
 
-## More information
+## Contributing
 
-- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — run from source and send changes
-- [`SECURITY.md`](./SECURITY.md) — report a vulnerability and read the
-  security model
-- [`LICENSE`](./LICENSE) — MIT
-- [`TRADEMARK.md`](./TRADEMARK.md) — use of the Statecraft name and logo
-- [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md) — third-party software
-  Statecraft downloads or includes
+Bug reports and pull requests are welcome.
+[`CONTRIBUTING.md`](https://github.com/statecraftapp/statecraft/blob/main/CONTRIBUTING.md) explains how to run Statecraft from
+source and send a change. To report a security problem, follow
+[`SECURITY.md`](https://github.com/statecraftapp/statecraft/blob/main/SECURITY.md).
+
+## Licence
+
+Statecraft is released under the [MIT licence](https://github.com/statecraftapp/statecraft/blob/main/LICENSE).
+[`TRADEMARK.md`](https://github.com/statecraftapp/statecraft/blob/main/TRADEMARK.md) covers use of the Statecraft name and logo.
+[`THIRD_PARTY_NOTICES.md`](https://github.com/statecraftapp/statecraft/blob/main/THIRD_PARTY_NOTICES.md) lists third-party software
+that Statecraft includes or downloads.

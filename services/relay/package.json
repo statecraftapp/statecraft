@@ -4,7 +4,7 @@
   "private": true,
   "license": "MIT",
   "type": "module",
-  "description": "Always-on WebSocket rendezvous relay for Statecraft folder import (issue #223). Bridges a folder-import run's Fly worker and the user's desktop daemon by runId, authenticating each side against Convex, so the user's local files reach the agent without a GitHub grant and without transiting Convex per-file.",
+  "description": "Statecraft's folder relay. It connects an agent run to a folder on a person's own computer, so the agent can read local files without a GitHub connection.",
   "scripts": {
     "dev": "node --env-file-if-exists=.env --import tsx --watch src/index.ts",
     "start": "node --env-file-if-exists=.env --import tsx src/index.ts",
