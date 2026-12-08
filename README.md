@@ -10,7 +10,7 @@
 <h3 align="center">Prototype real flows with the components you ship.</h3>
 
 <p align="center">
-  An open-source, local-first design tool that maps user journeys from your codebase onto an infinite canvas — rendered live with your team's real React or Vue components, synced to files on disk, and wired to your own coding agent.
+  An open-source, local-first design tool that maps user journeys from your codebase onto an infinite canvas, rendered live with your team's real React or Vue components, synced to files on disk, and wired to your own coding agent.
 </p>
 
 <p align="center">
@@ -30,12 +30,12 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/canvas-dark.png">
-    <img alt="Statecraft canvas showing a four-state international money transfer flow built from real Northwind UI React components, branching into scam-verification, scheduled confirmation, and bank-rejection screens" src=".github/assets/canvas.png" width="100%">
+    <img alt="Statecraft canvas showing a four-state branching user flow built from real React components, with transitions into confirmation and error-recovery screens" src=".github/assets/canvas.png" width="100%">
   </picture>
 </p>
 
 Statecraft is an open-source design tool for product teams. Prototype
-multi-screen flows — including validation guards and failure branches — on an
+multi-screen flows, including validation guards and failure branches, on an
 infinite canvas mounted directly against the React or Vue components your
 engineers already ship.
 
@@ -49,7 +49,7 @@ key required on your own machine.
   local repository to rebuild real user journeys, edge cases, and failure
   branches on the canvas.
 - **Edit visually or in JSX.** Drag live components from your library, adjust
-  typed props in the inspector, or edit concise component JSX beside any frame —
+  typed props in the inspector, or edit concise component JSX beside any frame,
   all backed by the same source of truth.
 - **Bring your own coding agent.** Connect Claude Code, Cursor, Codex, or Claude
   Desktop over `statecraft mcp` to import flows, explore side-by-side layout
@@ -57,10 +57,10 @@ key required on your own machine.
 - **Files on disk.** Every state is a `.jsx` or `.vue` file in a folder on your
   computer. Edit it in any IDE and the canvas updates immediately.
 - **Interactive Play mode.** Wire transitions between components and click
-  through happy paths, verification guards, and error states end to end.
+  through happy paths, confirmation steps, and error states end to end.
 - **Hand off working code.** Apply production code straight to a local
-  repository or open a pull request — verified against your own typecheck and
-  lint — or export a structured spec to Linear, GitHub Issues, Notion, or
+  repository or open a pull request, verified against your own typecheck and
+  lint, or export a structured spec to Linear, GitHub Issues, Notion, or
   Markdown.
 - **Team server.** Run one Docker server to share projects, pin comments to
   exact components, and post affected flow previews on every pull request.
