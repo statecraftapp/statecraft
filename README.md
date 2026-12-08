@@ -104,10 +104,29 @@ They can join a team server or publish a design system from CI.
 
 ### Team server
 
-Run a shared server on **Fly.io**, **Railway**, or any Linux host with
-**Docker Compose**. Set `SIGN_UP_EMAILS` (for example `@example.com`) before
-sharing the address; without it, anyone who can reach the server can sign up.
-To connect the command line, run `statecraft login --server <editor URL>`.
+Run a shared server on **Railway**, **Fly.io**, **Render**, or any Linux host
+with **Docker Compose**. Optionally set `SIGN_UP_EMAILS` (for example
+`@example.com`) before sharing the address; without it, anyone who can reach
+the server can sign up. To connect the command line, run
+`statecraft login --server <editor URL>`.
+
+#### Railway (one click, no custom domain)
+
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)
+
+Provisions the `statecraft` server (with a persistent `/data` volume) and the
+isolated `canvas` origin on two `*.up.railway.app` HTTPS domains. For manual or
+custom-domain setups, see
+[`deploy/railway/README.md`](https://github.com/statecraftapp/statecraft/blob/main/deploy/railway/README.md).
+
+#### Render (one click + custom domain)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/statecraftapp/statecraft)
+
+[`render.yaml`](https://github.com/statecraftapp/statecraft/blob/main/render.yaml)
+provisions the prebuilt container and a persistent `/data` disk; enter
+`STATECRAFT_DOMAIN` during setup, then attach `editor.<your domain>` and
+`canvas.<your domain>` under **Settings -> Custom Domains** in Render.
 
 #### Fly.io (no custom domain)
 
@@ -122,15 +141,6 @@ fly ips allocate-v4 --yes
 # Optional: restrict sign-ups to specific emails or @domains
 fly secrets set SIGN_UP_EMAILS=@example.com
 ```
-
-#### Railway (one click, no custom domain)
-
-[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)
-
-Provisions the `statecraft` server (with a persistent `/data` volume) and the
-isolated `canvas` origin on two `*.up.railway.app` HTTPS domains. For manual or
-custom-domain setups, see
-[`deploy/railway/README.md`](https://github.com/statecraftapp/statecraft/blob/main/deploy/railway/README.md).
 
 #### Docker Compose (your own server and domain)
 

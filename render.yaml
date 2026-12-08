@@ -1,0 +1,23 @@
+# Render Blueprint for a Statecraft team server.
+#
+# 1. Click "Deploy to Render" in README.md and enter STATECRAFT_DOMAIN
+#    (for example `statecraft.example.com`).
+# 2. Once deployed, open Settings -> Custom Domains on the service in Render
+#    and attach `editor.<STATECRAFT_DOMAIN>` and `canvas.<STATECRAFT_DOMAIN>`.
+services:
+  - type: web
+    name: statecraft
+    runtime: image
+    plan: standard
+    image:
+      url: ghcr.io/statecraftapp/statecraft:latest
+    healthCheckPath: /healthz
+    disk:
+      name: statecraft-data
+      mountPath: /data
+      sizeGB: 10
+    envVars:
+      - key: PORT
+        value: "8080"
+      - key: STATECRAFT_DOMAIN
+        sync: false
