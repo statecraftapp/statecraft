@@ -48,9 +48,9 @@ key required on your own machine.
 - **Start from flows you've already shipped.** Point your coding agent at a
   local repository to rebuild real user journeys, edge cases, and failure
   branches on the canvas.
-- **Edit visually or in JSX.** Drag live components from your library, adjust
-  typed props in the inspector, or edit concise component JSX beside any frame,
-  all backed by the same source of truth.
+- **Edit visually or in code.** Drag live components from your library, adjust
+  typed props in the inspector, or edit concise React JSX or Vue template markup
+  beside any frame, all backed by the same source of truth.
 - **Bring your own coding agent.** Connect Claude Code, Cursor, Codex, or Claude
   Desktop over `statecraft mcp` to import flows, explore side-by-side layout
   alternatives, and hand off changes using your existing sign-in.
