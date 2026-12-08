@@ -40,6 +40,9 @@ RUN TAG="$(node -p "require('./scripts/local/backend.lock.json').tag")" \
 
 # --- Runtime.
 FROM node:24-bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/statecraftapp/statecraft" \
+      org.opencontainers.image.description="Statecraft team server" \
+      org.opencontainers.image.licenses="MIT"
 # git: the worker clones repositories. python3/make/g++: native modules in the
 # repositories it installs. unzip/curl: fnm.
 RUN apt-get update \
