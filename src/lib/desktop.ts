@@ -29,9 +29,20 @@ export function desktopAppLink(path: string): string {
   return `${scheme}://open?path=${encodeURIComponent(path)}`
 }
 
-/** A link that opens the desktop app's coding-agent component importer for a
- * team-server workspace (`statecraft://import-components?server=…&workspace=…`). */
-export function desktopImportComponentsLink(serverOrigin: string, workspaceRef: string): string {
+/** A link that opens the desktop app's coding-agent importer for a team-server
+ * workspace (`statecraft://import-components?server=…&workspace=…`). `task`
+ * picks a journey import over a design-system import; `repoUrl` and `branch`
+ * fetch a repository instead of asking for a folder. */
+export function desktopImportComponentsLink(
+  serverOrigin: string,
+  workspaceRef: string,
+  opts: { task?: 'journey'; repoUrl?: string; branch?: string; designSystemId?: string } = {},
+): string {
   const scheme = window.location.hostname.endsWith('localhost') ? 'statecraft-dev' : 'statecraft'
-  return `${scheme}://import-components?server=${encodeURIComponent(serverOrigin)}&workspace=${encodeURIComponent(workspaceRef)}`
+  const params = new URLSearchParams({ server: serverOrigin, workspace: workspaceRef })
+  if (opts.task) params.set('task', opts.task)
+  if (opts.repoUrl) params.set('repo', opts.repoUrl)
+  if (opts.repoUrl && opts.branch) params.set('branch', opts.branch)
+  if (opts.task === 'journey' && opts.designSystemId) params.set('designSystem', opts.designSystemId)
+  return `${scheme}://import-components?${params.toString()}`
 }

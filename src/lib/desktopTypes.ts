@@ -153,6 +153,11 @@ export interface LocalAgentTaskOptions {
   selectedStateIds?: string[]
   prompt?: string
   clearPendingEdits?: boolean
+  /** Design-system import from a repository: its full https address. It is
+   * cloned to `~/.statecraft/repos/` before the agent starts. */
+  repoUrl?: string
+  /** Branch of `repoUrl`. Absent uses the repository's default branch. */
+  repoBranch?: string
 }
 
 export type LocalAgentRunState =
@@ -162,7 +167,7 @@ export type LocalAgentRunState =
   | 'failed'
   | 'cancelled'
 
-export type LocalAgentPhase = 'survey' | 'manifest' | 'check' | 'publish'
+export type LocalAgentPhase = 'fetch' | 'survey' | 'manifest' | 'check' | 'publish'
 
 export interface LocalAgentActivity {
   id: string
@@ -183,11 +188,17 @@ export interface LocalAgentRunSnapshot {
   startedAtMs: number
   updatedAtMs: number
   state: LocalAgentRunState
+  /** The repository address the run fetches first, when it was given one. */
+  repoUrl?: string
   phase: LocalAgentPhase
   headline: string
   detail?: string
   error?: string
   createdProjectId?: string
   resultText?: string
+  /** The import's run in Statecraft, once the agent has started one. */
+  importRunId?: string
+  /** The run page's address, where the user reviews and publishes. */
+  importRunUrl?: string
   activities: LocalAgentActivity[]
 }

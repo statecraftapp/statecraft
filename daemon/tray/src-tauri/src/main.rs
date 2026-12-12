@@ -157,6 +157,7 @@ fn main() {
             commands::take_pending_import_request,
             commands::use_this_mac,
             commands::open_editor_in_browser,
+            commands::open_import_run_in_browser,
         ])
         .setup(|app| {
             // Register the deep-link handler as early as possible: on macOS
@@ -405,50 +406,11 @@ fn handle_deep_link_url(app: &tauri::AppHandle, url: &url::Url) {
         return;
     }
     if url.host_str() == Some("import-components") {
-        let mut server: Option<String> = None;
-        let mut workspace_ref: Option<String> = None;
-        for (k, v) in url.query_pairs() {
-            match k.as_ref() {
-                "server" => {
-                    let trimmed = v.trim();
-                    if let Ok(parsed) = url::Url::parse(trimmed) {
-                        if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
-                        {
-                            let origin = match parsed.port() {
-                                Some(p) => {
-                                    format!("{}://{}:{p}", parsed.scheme(), parsed.host_str().unwrap_or_default())
-                                }
-                                None => {
-                                    format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or_default())
-                                }
-                            };
-                            server = Some(origin);
-                        }
-                    }
-                }
-                "workspace" => {
-                    let trimmed = v.trim();
-                    if !trimmed.is_empty()
-                        && trimmed.len() <= 128
-                        && trimmed
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                    {
-                        workspace_ref = Some(trimmed.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
+        let request = state::PendingImportRequest::from_url(url);
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
             let app_state = handle.state::<Arc<state::AppState>>().inner().clone();
-            app_state
-                .set_pending_import_request(state::PendingImportRequest {
-                    server,
-                    workspace_ref,
-                })
-                .await;
+            app_state.set_pending_import_request(request).await;
             commands::show_splash(&handle, "import");
             let _ = handle.emit("import-components-requested", ());
         });

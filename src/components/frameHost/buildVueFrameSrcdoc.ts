@@ -26,6 +26,7 @@ import { HISTORY_SECURITY_ERROR_GUARD } from './historyGuard';
 function buildVueImportmapJson(
     vueVersion: string,
     peers?: ReadonlyArray<{ specifier: string; url: string }>,
+    ownPeers: Record<string, string> = {},
 ): string {
     // The `vueVersion:`-resolved runtime, handed to the merge as pins a design
     // system cannot displace. All four move together deliberately; see the
@@ -38,14 +39,20 @@ function buildVueImportmapJson(
     // Before issue #276 the safety property here was the spread ORDER, which
     // could not tell a singleton contract apart from a version preference. It
     // is `PeerEntry.locked` now, shared with the React frame builder.
+    //
+    // A bundle from the repo's own bundler ships the repo's Vue, with the
+    // template compiler, as its `vue` peer. That one file replaces all three
+    // runtime pins, so every import of the runtime reaches the components' Vue.
+    const ownVue = ownPeers.vue;
+    const runtimeUrl = ownVue ?? vueEsmUrl(vueVersion);
     const pinnedRuntime: Record<string, string> = {
-        vue: vueEsmUrl(vueVersion),
-        '@vue/runtime-core': vueEsmUrl(vueVersion),
-        '@vue/runtime-dom': vueEsmUrl(vueVersion),
+        vue: runtimeUrl,
+        '@vue/runtime-core': runtimeUrl,
+        '@vue/runtime-dom': runtimeUrl,
         '@vue/shared': `https://esm.sh/@vue/shared@${vueVersion}`,
     };
     return JSON.stringify(
-        { imports: buildFrameImportmapEntries('vue', peers, pinnedRuntime) },
+        { imports: buildFrameImportmapEntries('vue', peers, pinnedRuntime, ownPeers) },
         null,
         2,
     );
@@ -96,6 +103,20 @@ function escapeCDataClose(s: string): string {
 
 function escapeHtmlAttr(s: string): string {
     return s.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
+
+/** See the same helper in buildReactFrameSrcdoc: a `/api/ds-assets/` URL is
+ * loaded through this page's origin, so it resolves in WebKit srcdoc frames. */
+function sameOriginAssetUrl(url: string, origin: string): string {
+    try {
+        const parsed = new URL(url, origin);
+        if (parsed.pathname.indexOf('/api/ds-assets/') === 0) {
+            return origin + parsed.pathname + parsed.search;
+        }
+        return parsed.href;
+    } catch {
+        return url;
+    }
 }
 
 /**
@@ -155,9 +176,24 @@ export function buildVueFrameSrcdoc(
                   // /api/ds-assets URL so it resolves in WebKit srcdoc frames
                   // (about:srcdoc module base). Issue #221.
                   hostOrigin: window.location.origin,
+                  devServerOrigin: adapter.vueIframeLoad.devServerOrigin ?? null,
+                  preambles: adapter.vueIframeLoad.preambles ?? [],
               }),
           )}</script>`
         : '';
+
+    const origin = window.location.origin;
+    const ownPeers = Object.fromEntries(
+        Object.entries(adapter.vueIframeLoad?.ownPeers ?? {}).map(([spec, url]) => [
+            spec,
+            sameOriginAssetUrl(url, origin),
+        ]),
+    );
+    // Dev-server frames run the dev server's client before anything else.
+    // Module scripts run in document order.
+    const preambleScripts = (adapter.vueIframeLoad?.preambles ?? [])
+        .map((src) => `<script type="module" src="${escapeHtmlAttr(src)}"></script>`)
+        .join('\n        ');
 
     // Runtime version: the per-DS override (matching the scratch compiler pin)
     // or the host default. Compiler and runtime must agree, so this is the same
@@ -165,6 +201,7 @@ export function buildVueFrameSrcdoc(
     const importmapJson = buildVueImportmapJson(
         adapter.vueIframeLoad?.vueVersion ?? DEFAULT_VUE_VERSION,
         adapter.vueIframeLoad?.peers,
+        ownPeers,
     );
 
     return `<!doctype html>
@@ -189,6 +226,7 @@ export function buildVueFrameSrcdoc(
         <script type="importmap">
 ${escapeCDataClose(importmapJson)}
         </script>
+        ${preambleScripts}
         <script type="module">
 ${VUE_BOOTSTRAP_MODULE}
         </script>
@@ -240,6 +278,48 @@ const iframeScope = {};
 // component (Vuetify's createVuetify, PrimeVue, vue-i18n) arrive here.
 let iframeInstallFrame = null;
 const ALIAS_RE = /^([\\w$]+)\\s+as\\s+([A-Za-z_$][\\w$]*)$/;
+// Copy the bundle's exports into iframeScope. Returns the scope names the
+// bundle does not export.
+function applyBundle(config, bundleMod) {
+    const missing = [];
+    for (const name of (config.scopeNames || [])) {
+        const aliasMatch = ALIAS_RE.exec(name);
+        if (aliasMatch) {
+            const source = aliasMatch[1];
+            const alias = aliasMatch[2];
+            if (source in bundleMod) {
+                iframeScope[alias] = bundleMod[source];
+            } else {
+                missing.push(name);
+            }
+        } else if (name in bundleMod) {
+            iframeScope[name] = bundleMod[name];
+        } else {
+            missing.push(name);
+        }
+    }
+    // Namespace alias: bind the entire module under this key so
+    // templates can do <NaiveUI.NButton> etc. Mirrors
+    // resolverShared.ts:buildScope namespace behaviour.
+    if (config.scopeNamespace) {
+        iframeScope[config.scopeNamespace] = bundleMod;
+    }
+    // frameComponent is the engineer's provider wrapper, baked
+    // into the bundle by the daemon. Picked up by mount() below
+    // exactly the way kind:css scope handles it parent-side.
+    if (bundleMod.frameComponent) {
+        iframeScope.frameComponent = bundleMod.frameComponent;
+    }
+    // installFrame is the app-install half of the frame contract,
+    // baked into the bundle by the daemon from build.frameInstall.
+    // Called by mount() on the app instance before it mounts.
+    if (typeof bundleMod.installFrame === 'function') {
+        iframeInstallFrame = bundleMod.installFrame;
+    }
+    return missing;
+}
+
+let lastMountArgs = null;
 const bundleConfigEl = document.querySelector('script[data-sc-bundle="config"]');
 if (bundleConfigEl) {
     let config = null;
@@ -270,41 +350,16 @@ if (bundleConfigEl) {
                 }
             } catch (rewriteErr) {}
             const bundleMod = await import(bundleUrl);
-            const missing = [];
-            for (const name of (config.scopeNames || [])) {
-                const aliasMatch = ALIAS_RE.exec(name);
-                if (aliasMatch) {
-                    const source = aliasMatch[1];
-                    const alias = aliasMatch[2];
-                    if (source in bundleMod) {
-                        iframeScope[alias] = bundleMod[source];
-                    } else {
-                        missing.push(name);
-                    }
-                } else if (name in bundleMod) {
-                    iframeScope[name] = bundleMod[name];
-                } else {
-                    missing.push(name);
-                }
-            }
-            // Namespace alias: bind the entire module under this key so
-            // templates can do <NaiveUI.NButton> etc. Mirrors
-            // resolverShared.ts:buildScope namespace behaviour.
-            if (config.scopeNamespace) {
-                iframeScope[config.scopeNamespace] = bundleMod;
-            }
-            // frameComponent is the engineer's provider wrapper, baked
-            // into the bundle by the daemon. Picked up by mount() below
-            // exactly the way kind:css scope handles it parent-side.
-            if (bundleMod.frameComponent) {
-                iframeScope.frameComponent = bundleMod.frameComponent;
-            }
-            // installFrame is the app-install half of the frame contract,
-            // baked into the bundle by the daemon from build.frameInstall.
-            // Called by mount() on the app instance before it mounts.
-            if (typeof bundleMod.installFrame === 'function') {
-                iframeInstallFrame = bundleMod.installFrame;
-            }
+            const missing = applyBundle(config, bundleMod);
+            // On a Vite dev server, an edit that no module accepts, such as a
+            // .ts file that also exports a constant, reaches the generated
+            // entry. The entry passes its new exports here. Mount the current
+            // template again with them, in place of a full reload.
+            window.addEventListener('statecraft:entry-update', function (event) {
+                if (!event.detail) return;
+                applyBundle(config, event.detail);
+                if (lastMountArgs) window.__sc.mount(lastMountArgs[0], lastMountArgs[1]);
+            });
             if (missing.length > 0) {
                 const message = 'Named export' + (missing.length === 1 ? '' : 's')
                     + " declared in YAML scope but not found in bundle: " + missing.join(', ');
@@ -322,6 +377,53 @@ if (bundleConfigEl) {
 }
 
 let app = null;
+
+// On a dev server, send each new version of the code to the server so CSS
+// tools that scan files see its classes without waiting for sync. Mirrors the
+// React frame: posts go one at a time, and only the newest waiting code is
+// sent next.
+const devCfg = (function () {
+    try { return JSON.parse((bundleConfigEl && bundleConfigEl.textContent) || '{}'); } catch { return {}; }
+})();
+const frameId = 'f' + Math.random().toString(36).slice(2, 12);
+let postedCode = null;
+let waitingCode = null;
+let posting = false;
+let latestCode = null;
+let forceNext = false;
+function postToDevServer(code) {
+    if (!devCfg.devServerOrigin) return;
+    latestCode = code;
+    if (code === postedCode && !forceNext) return;
+    waitingCode = code;
+    if (posting) return;
+    posting = true;
+    const next = waitingCode;
+    const force = forceNext;
+    waitingCode = null;
+    forceNext = false;
+    const url = devCfg.devServerOrigin + '/__statecraft/frame?id=' + frameId + (force ? '&force=1' : '');
+    fetch(url, { method: 'POST', body: next })
+        .catch(function () {})
+        .then(function () {
+            postedCode = next;
+            posting = false;
+            if (waitingCode !== null) postToDevServer(waitingCode);
+        });
+}
+
+// A stylesheet update sent before Vite's websocket connects is lost. When it
+// connects, ask the server to rebuild the stylesheet for the latest code.
+const viteClient = (devCfg.preambles || []).find(function (src) { return src.endsWith('@vite/client'); });
+if (devCfg.devServerOrigin && viteClient) {
+    import(viteClient).then(function (client) {
+        client.createHotContext('/@statecraft/frame').on('vite:ws:connect', function () {
+            if (latestCode === null) return;
+            forceNext = true;
+            postToDevServer(latestCode);
+        });
+    }).catch(function () {});
+}
 
 // CSS-wrapper specs come from resolver.ts buildCssScope when the DS is
 // kind: css and framework: vue. The parent realm cannot construct Vue
@@ -458,9 +560,16 @@ function reportError(err) {
     }
 }
 
+// Counts mount calls, so a mount that waits for an async installFrame does
+// not finish after a newer one has started.
+let mountGeneration = 0;
+
 window.__sc = {
     ready: true,
     mount(source, rawScope) {
+        lastMountArgs = [source, rawScope];
+        const generation = ++mountGeneration;
+        postToDevServer(source || '');
         try {
             if (app) {
                 app.unmount();
@@ -506,9 +615,10 @@ window.__sc = {
             // NOTE: this whole module is inside a template literal in
             // buildVueFrameSrcdoc.ts; backticks in comments would close it
             // early, so identifiers here are not backtick-quoted.
+            let installing = null;
             if (typeof iframeInstallFrame === 'function') {
                 try {
-                    iframeInstallFrame(next);
+                    installing = iframeInstallFrame(next);
                 } catch (installErr) {
                     // Surface and keep going: a half-installed plugin still
                     // renders more of the frame than a blank one, and the
@@ -516,6 +626,35 @@ window.__sc = {
                     reportError(installErr);
                 }
             }
+            // An install that returns a promise, such as the Nuxt app a Nuxt
+            // design system creates, finishes before the frame mounts.
+            if (installing && typeof installing.then === 'function') {
+                installing.then(
+                    () => finishMount(next, scope, hasFrame, generation),
+                    (installErr) => {
+                        reportError(installErr);
+                        finishMount(next, scope, hasFrame, generation);
+                    },
+                );
+                return;
+            }
+            finishMount(next, scope, hasFrame, generation);
+        } catch (err) {
+            reportError(err);
+        }
+    },
+    unmount() {
+        mountGeneration++;
+        if (app) {
+            try { app.unmount(); } catch { /* noop */ }
+            app = null;
+        }
+    },
+};
+
+function finishMount(next, scope, hasFrame, generation) {
+        if (generation !== mountGeneration) return;
+        try {
             // Register every entry of scope that looks like a Vue component
             // (plain object or function) as a global component, so templates
             // can use them by name without per-state import boilerplate. The
@@ -550,14 +689,7 @@ window.__sc = {
         } catch (err) {
             reportError(err);
         }
-    },
-    unmount() {
-        if (app) {
-            try { app.unmount(); } catch { /* noop */ }
-            app = null;
-        }
-    },
-};
+}
 
 window.parent.postMessage({ type: 'sc:vue-ready' }, '*');
 `.trim();

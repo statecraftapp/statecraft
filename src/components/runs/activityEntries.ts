@@ -63,7 +63,7 @@ export function toActivityEntries(turns: ActivityTurn[]): ActivityEntry[] {
       if (prev && prev.kind === 'tool') {
         prev.detail = `${prev.detail ?? ''}\n\n${t.content}`.trim();
       } else {
-        out.push({ kind: 'tool', id, at, summary: 'Tool result', icon: 'terminal', detail: t.content });
+        out.push({ kind: 'tool', id, at, summary: t.content.split('\n')[0]?.slice(0, 120) || 'Tool result', icon: 'terminal', detail: t.content });
       }
       return;
     }

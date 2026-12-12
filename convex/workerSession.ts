@@ -54,6 +54,10 @@ async function runsInStatus(
   if (kind === 'dsImport' && status === 'publishing') {
     q = q.filter((f) => f.neq(f.field('publishingClaimedAtMs'), undefined));
   }
+  // A run the user's coding agent carries out was never held by a worker.
+  if (kind === 'dsImport' || kind === 'journeyImport') {
+    q = q.filter((f) => f.eq(f.field('codingAgent'), undefined));
+  }
   return q.take(limit);
 }
 

@@ -964,6 +964,33 @@ impl ConvexHttpClient {
         Ok(())
     }
 
+    /// Record, or clear with `None`, the dev server the daemon runs for a
+    /// design system. The canvas reads it to load frames from the server.
+    pub async fn set_dev_server(
+        &self,
+        design_system_id: &str,
+        info: Option<&crate::importer::dev_server::DevServerInfo>,
+        started_at_ms: f64,
+    ) -> Result<()> {
+        let dev_server = info.map(|i| {
+            json!({
+                "origin": i.origin,
+                "entry": i.entry,
+                "peers": i.peers.iter().map(|(s, p)| json!({ "specifier": s, "path": p })).collect::<Vec<_>>(),
+                "preambles": i.preambles,
+                "startedAtMs": started_at_ms,
+            })
+        });
+        let mut args = json!({ "designSystemId": design_system_id, "devServer": dev_server });
+        // Without an id the record is shared by all of this person's computers.
+        if let Ok(id) = crate::auth::machine_id() {
+            args["machineId"] = json!(id);
+        }
+        self.mutation("designSystems:setDevServer", args)
+        .await?;
+        Ok(())
+    }
+
     /// Slim polling target for `statecraft live status --wait`. Returns
     /// `None` when (workspace, slug) doesn't resolve; the CLI maps this to
     /// exit code 3.
@@ -1634,6 +1661,9 @@ impl ConvexHttpClient {
     /// (e.g. Shiki's grammars) would benefit from bounded concurrency later, but
     /// correctness first. The caller is responsible for cleaning up on a later
     /// publish rejection (the orphaned blobs are otherwise swept server-side).
+    /// How many bundle files `put_all_assets` sends at once.
+    const PARALLEL_ASSET_UPLOADS: usize = 8;
+
     async fn put_all_assets(
         &self,
         urls: Vec<String>,
@@ -1646,26 +1676,32 @@ impl ConvexHttpClient {
                 urls.len()
             );
         }
-        let mut out = Vec::with_capacity(assets.len());
-        for (url, asset) in urls.into_iter().zip(assets.into_iter()) {
-            let crate::importer::bundler::BundleAsset {
-                relative_path,
-                bytes,
-                content_type,
-            } = asset;
-            let size = bytes.len() as f64;
-            let storage_id = self
-                .put_to_upload_url(&url, &content_type, bytes)
-                .await
-                .with_context(|| format!("PUT bundle asset {relative_path}"))?;
-            out.push(BundleAssetUpload {
-                path: relative_path,
-                storage_id,
-                content_type,
-                size,
-            });
-        }
-        Ok(out)
+        use futures_util::{StreamExt, TryStreamExt};
+        // A bundle with lazy chunks can have hundreds of small files, and each
+        // PUT is a round trip. Send several at once. `buffered` keeps the
+        // results in the order of `assets`.
+        futures_util::stream::iter(urls.into_iter().zip(assets))
+            .map(|(url, asset)| async move {
+                let crate::importer::bundler::BundleAsset {
+                    relative_path,
+                    bytes,
+                    content_type,
+                } = asset;
+                let size = bytes.len() as f64;
+                let storage_id = self
+                    .put_to_upload_url(&url, &content_type, bytes)
+                    .await
+                    .with_context(|| format!("PUT bundle asset {relative_path}"))?;
+                Ok::<_, anyhow::Error>(BundleAssetUpload {
+                    path: relative_path,
+                    storage_id,
+                    content_type,
+                    size,
+                })
+            })
+            .buffered(Self::PARALLEL_ASSET_UPLOADS)
+            .try_collect()
+            .await
     }
 
     /// Upload every asset of a multi-asset bundle: mint one URL per asset and
@@ -1940,6 +1976,38 @@ impl ConvexHttpClient {
         Ok(())
     }
 
+
+    /// Save the manifest's `repo:` block as the design system's repository.
+    /// `manifest_path` is where the manifest sits in that repository.
+    pub async fn set_repo_from_manifest(
+        &self,
+        design_system_id: &str,
+        repo: Option<&crate::live_source::manifest::ManifestRepo>,
+        manifest_path: Option<&str>,
+    ) -> Result<()> {
+        let mut args = json!({ "designSystemId": design_system_id, "repo": repo });
+        if let Some(p) = manifest_path {
+            args["manifestPath"] = json!(p);
+        }
+        self.mutation("designSystems:setRepoFromManifest", args).await?;
+        Ok(())
+    }
+
+    /// `set_repo_from_manifest` for `statecraft publish` with a token.
+    pub async fn set_repo_from_manifest_via_token(
+        &self,
+        token: &str,
+        design_system_id: &str,
+        repo: Option<&crate::live_source::manifest::ManifestRepo>,
+        manifest_path: Option<&str>,
+    ) -> Result<()> {
+        let mut args = json!({ "token": token, "designSystemId": design_system_id, "repo": repo });
+        if let Some(p) = manifest_path {
+            args["manifestPath"] = json!(p);
+        }
+        self.mutation("designSystems:setRepoFromManifestViaToken", args).await?;
+        Ok(())
+    }
     /// Manifest-only mutation paired with `publish_live_manifest_via_token`.
     /// Used by `statecraft publish` when the bundle hash matches the row's
     /// current `published_js_hash`: the bundle bytes don't need to roll, but

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-import-run-in-browser"
+description = "Enables the open_import_run_in_browser command without any pre-configured scope."
+commands.allow = ["open_import_run_in_browser"]
+
+[[permission]]
+identifier = "deny-open-import-run-in-browser"
+description = "Denies the open_import_run_in_browser command without any pre-configured scope."
+commands.deny = ["open_import_run_in_browser"]

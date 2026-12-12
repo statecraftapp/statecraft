@@ -362,12 +362,17 @@ export const markJourneysPicked = mutation({
         workspaceId: parent.workspaceId,
         userId: parent.userId,
         parentRunId,
-        status: 'queued',
+        // The user's coding agent builds its own picks, read from
+        // `wait_for_user` (`agentRuns.ts`). Only the worker needs `queued`.
+        status: parent.codingAgent ? 'building' : 'queued',
+        codingAgent: parent.codingAgent,
         repoSource: parent.repoSource,
         designSystemId: parent.designSystemId,
         framework: parent.framework,
         journeys: [],
-        targetedJourney: { name: j.name, summary: j.summary },
+        targetedJourney: parent.codingAgent
+          ? { name: j.name, summary: j.summary, keyFiles: j.keyFiles }
+          : { name: j.name, summary: j.summary },
         queuedUserPrompts: [],
         createdAt: now,
         updatedAt: now,

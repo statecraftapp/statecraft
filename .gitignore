@@ -12,6 +12,7 @@ dist
 dist-canvas
 dist-ssr
 public/builtin-bundles
+public/canvas-runtime
 assets/logo/.build
 *.local
 

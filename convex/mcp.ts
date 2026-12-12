@@ -15,6 +15,7 @@ import { createProjectForUser, deleteProjectCascade } from './projects';
 import { pendingEditsFor, reapPreviewIfNoPendingEdits } from './lib/pendingEdits';
 import { stateAuthoringRules } from './lib/stateAuthoring';
 import { auth } from './auth';
+import { WAIT_FOR_USER_MS, WAIT_POLL_MS } from './agentRuns';
 import { throwAppError } from './lib/appErrors';
 
 const PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
@@ -178,22 +179,30 @@ Follow these steps to turn an existing flow in a checked-out codebase into a liv
    - Locate the router / route files, page components, layout / navigation chrome, and fixture or realistic sample data for the requested journey.
    - Note the primary screens in the flow (typically 3–7 distinct states: entry state, active / filled interaction states, key modal / drawer or validation states, and confirmation / result state).
 
-2. **Create the project and load its design-system rules**:
-   - Call \`list_workspaces\` if \`workspaceId\` or \`designSystemId\` is unknown. (If the workspace has no design system yet, import the repository's components first via \`design_system_guide\` -> \`check_local_design_system\` -> \`publish_local_design_system\`.)
-   - Call \`create_project\` with \`workspaceId\`, \`designSystemId\`, a clear \`name\`, and a concise \`goal\`.
+2. **Start the import so the user can follow it in Statecraft**:
+   - Call \`list_workspaces\` if \`workspaceId\` or \`designSystemId\` is unknown. (If the workspace has no design system yet, import the repository's components first: call \`start_design_system_import\` and follow what it says.)
+   - If the user named the journey, call \`start_journey_import\` with \`journeyName\` and a one-line \`journeySummary\`. Build it under the \`runId\` it returns.
+   - If they did not, call \`start_journey_import\` without \`journeyName\`, look through the code for the main journeys (usually 3 to 8), and call \`propose_journeys\` with them. Then call \`wait_for_user\` until it returns the journeys the user picked, each with its own \`runId\`, and build each one as below.
+   - Call \`report_import_progress\` with a short line at each step (for example "Reading the checkout routes"). It also returns any notes the user typed for you.
+   - Pass \`repoUrl\` when you know the repository's https address, otherwise \`folderName\`, and pass your own name as \`agentName\`.
+
+3. **Create the project and load its design-system rules**:
+   - Call \`create_project\` with the journey's \`runId\`, a clear \`name\`, and a concise \`goal\`. The run supplies the workspace and design system.
    - Call \`read_design_system\` on the returned \`projectId\`. Every state MUST obey the authoring rules and reference ONLY components listed in \`scope:\` plus plain HTML elements.
 
-3. **Author each screen with \`commit_state\`**:
+4. **Author each screen with \`commit_state\`**:
    - Translate each screen of the repository's route/page into static Statecraft JSX or Vue markup using the design system's real components, realistic domain labels/copy from the repo, and faithful page chrome.
    - Do not import modules, define hooks/reactive handlers, or fetch over the network inside state code — each state represents one concrete UI snapshot.
    - Fix any validation errors returned by \`commit_state\` immediately before moving on.
 
-4. **Wire interactive transitions**:
+5. **Wire interactive transitions**:
    - For each clickable progression between states (buttons, tabs, rows, links), call \`commit_transition\` with \`{ projectId, fromStateId, toStateId, label }\`.
    - Update the \`fromStateId\` code via \`commit_state\` to attach \`data-transition="<transitionId>"\` to the triggering element so clicking it in Preview / Present navigates between screens.
 
-5. **Verify and finish**:
-   - Call \`get_render_errors\` to check for any reported runtime or parse issues, and call \`editor_link\` to share the project URL.`;
+6. **Verify and finish**:
+   - Call \`get_render_errors\` to check for any reported runtime or parse issues.
+   - Call \`finish_import\` with the journey's \`runId\` and a one-line summary. If you cannot finish, call it with \`failed: true\` and the reason.
+   - Call \`editor_link\` to share the project URL.`;
 
 // --------------------------------------------------------------- tools
 
@@ -261,12 +270,13 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        workspaceId: { type: 'string', description: 'The workspace id, from list_workspaces.' },
-        designSystemId: { type: 'string', description: 'A design system id in that workspace, from list_workspaces.' },
+        workspaceId: { type: 'string', description: 'The workspace id, from list_workspaces. Not needed with runId.' },
+        designSystemId: { type: 'string', description: 'A design system id in that workspace, from list_workspaces. Not needed with runId.' },
         name: { type: 'string', description: 'The project name, for example "Checkout".' },
         goal: { type: 'string', description: 'Optional. What the user is trying to do in this journey.' },
+        runId: { type: 'string', description: 'Optional. The journey import this project belongs to, from start_journey_import or wait_for_user.' },
       },
-      required: ['workspaceId', 'designSystemId', 'name'],
+      required: ['name'],
     },
     annotations: WRITES,
     ...WRITE,
@@ -380,6 +390,135 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
     annotations: READ_ONLY,
     ...READ,
+  },
+  {
+    name: 'start_design_system_import',
+    title: 'Start a design-system import',
+    description:
+      "Starts importing a repository's components as a design system, so the user can follow it, review it and press Publish in Statecraft. Call this first. Then call design_system_guide, write statecraft.yaml, run check_local_design_system with the runId until it passes, and call wait_for_user. Publish with publish_local_design_system and the runId only when wait_for_user says the user pressed Publish.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: { type: 'string', description: 'Workspace id or slug, from list_workspaces. Optional when the user has one workspace.' },
+        repoUrl: { type: 'string', description: "Optional. The repository's https address, for example https://github.com/acme/ui." },
+        branch: { type: 'string', description: 'Optional. The branch, when it is not the default.' },
+        folderName: { type: 'string', description: "Optional. The folder's name, when there is no repoUrl." },
+        agentName: { type: 'string', description: 'Your name, for example "Claude Code" or "Codex". Shown to the user.' },
+      },
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
+  {
+    name: 'start_journey_import',
+    title: 'Start a journey import',
+    description:
+      'Starts importing a user journey from the code as a Statecraft project, so the user can follow it in Statecraft. Call journey_import_guide first for the steps.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspaceId: { type: 'string', description: 'Workspace id or slug, from list_workspaces. Optional when the user has one workspace.' },
+        designSystemId: { type: 'string', description: 'Optional when the workspace has one design system. From list_workspaces.' },
+        journeyName: { type: 'string', description: 'Optional. The journey to build, for example "Checkout". Leave it out to propose several for the user to pick.' },
+        journeySummary: { type: 'string', description: 'Optional. One line on what the journey covers.' },
+        repoUrl: { type: 'string', description: "Optional. The repository's https address." },
+        branch: { type: 'string', description: 'Optional. The branch, when it is not the default.' },
+        folderName: { type: 'string', description: "Optional. The folder's name, when there is no repoUrl." },
+        agentName: { type: 'string', description: 'Your name, for example "Claude Code" or "Codex". Shown to the user.' },
+      },
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
+  {
+    name: 'report_import_progress',
+    title: 'Report import progress',
+    description:
+      'Adds a short line to the activity log the user sees for an import, for example "Found 24 components". Returns any notes the user typed for you; act on them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The import run id.' },
+        message: { type: 'string', description: 'One short sentence on what you are doing or found.' },
+      },
+      required: ['runId', 'message'],
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
+  {
+    name: 'propose_journeys',
+    title: 'Propose journeys',
+    description:
+      'Lists the journeys you found in the code, for the user to pick from in Statecraft. Then call wait_for_user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The run from start_journey_import.' },
+        journeys: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              name: { type: 'string', description: 'For example "Checkout".' },
+              summary: { type: 'string', description: 'One line on what the journey covers.' },
+              keyFiles: { type: 'array', items: { type: 'string' }, description: 'Repository paths central to it.' },
+              estStateCount: { type: 'number', description: 'About how many screens it has.' },
+            },
+            required: ['name', 'summary'],
+          },
+        },
+      },
+      required: ['runId', 'journeys'],
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
+  {
+    name: 'wait_for_user',
+    title: 'Wait for the user',
+    description:
+      'Waits up to 20 seconds for the user to act on an import in Statecraft. For a design system: returns "publish", "change" with their feedback, or "waiting". For a journey list: returns "build" with the journeys they picked, or "waiting". On "waiting", call it again. On "stop", stop.',
+    inputSchema: {
+      type: 'object',
+      properties: { runId: { type: 'string', description: 'The import run id.' } },
+      required: ['runId'],
+    },
+    annotations: READ_ONLY,
+    ...READ,
+  },
+  {
+    name: 'resume_import',
+    title: 'Continue an import',
+    description:
+      'Says where an import stands and what to do next. Call this when the user asks to continue a Statecraft import and gives its runId.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The import run id.' },
+        agentName: { type: 'string', description: 'Your name, for example "Claude Code". Shown to the user.' },
+      },
+      required: ['runId'],
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
+  {
+    name: 'finish_import',
+    title: 'Finish an import',
+    description:
+      'Ends a journey import once its project is built, or ends any import you cannot complete (failed: true). A design-system import ends by itself when publish_local_design_system succeeds.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The import run id.' },
+        message: { type: 'string', description: 'One line for the user: what you built, or why you stopped.' },
+        failed: { type: 'boolean', description: 'True when you could not complete the import.' },
+      },
+      required: ['runId', 'message'],
+    },
+    annotations: WRITES,
+    ...WRITE,
   },
   {
     name: 'read_handoff_context',
@@ -540,6 +679,10 @@ async function callTool(
     return { content: text(JOURNEY_IMPORT_GUIDE) };
   }
 
+  if (name === 'wait_for_user') {
+    return await waitForUser(ctx, access, str(args.runId));
+  }
+
   if (name === 'read_handoff_context') {
     const selectedStateIds = Array.isArray(args.selectedStateIds)
       ? args.selectedStateIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -626,18 +769,145 @@ async function callTool(
   }
 
   if (name === 'create_project') {
+    const runId = str(args.runId);
+    let workspaceId = str(args.workspaceId);
+    let designSystemId = str(args.designSystemId);
+    if (runId) {
+      const target = await ctx.runQuery(internal.agentRuns._runTarget, { userId: access.userId, runId });
+      if (!target.ok) return toolError(target.error);
+      if (target.projectId) {
+        return {
+          content: text(`This run already has a project. Its projectId is ${target.projectId}. Call read_design_system next.`),
+          structuredContent: { projectId: target.projectId },
+        };
+      }
+      workspaceId = target.workspaceId;
+      designSystemId = target.designSystemId;
+    }
     const r = await ctx.runMutation(internal.mcp._createProject, {
       userId: access.userId,
-      workspaceId: str(args.workspaceId),
-      designSystemId: str(args.designSystemId),
+      workspaceId,
+      designSystemId,
       name: str(args.name),
       goal: typeof args.goal === 'string' ? args.goal : undefined,
     });
     if (!r.ok) return toolError(r.error);
+    if (runId) {
+      const linked = await ctx.runMutation(internal.agentRuns._linkProjectToRun, {
+        userId: access.userId,
+        runId,
+        projectId: r.projectId,
+      });
+      if (!linked.ok) return toolError(linked.error);
+    }
     return {
       content: text(`Created the project. Its projectId is ${r.projectId}. Call read_design_system next.`),
       structuredContent: { projectId: r.projectId },
     };
+  }
+
+  if (name === 'start_design_system_import') {
+    const r = await ctx.runMutation(internal.agentRuns._startDsImport, {
+      userId: access.userId,
+      workspaceId: optStr(args.workspaceId),
+      repoUrl: optStr(args.repoUrl),
+      branch: optStr(args.branch),
+      folderName: optStr(args.folderName),
+      agentName: optStr(args.agentName),
+    });
+    if (!r.ok) return toolError(r.error);
+    const runUrl = `${appUrl()}${r.path}`;
+    return {
+      content: text(
+        [
+          `Started the import. Its runId is ${r.runId}. The user can follow it at ${runUrl}; give them that link.`,
+          'Next: call design_system_guide, write statecraft.yaml, and run check_local_design_system with this runId until it passes. Call report_import_progress with a short line at each step.',
+          `Then call wait_for_user. Pass workspaceId "${r.workspaceSlug}" and this runId to publish_local_design_system, and only once wait_for_user says the user pressed Publish.`,
+        ].join('\n'),
+      ),
+      structuredContent: { runId: r.runId, runUrl, workspaceSlug: r.workspaceSlug },
+    };
+  }
+
+  if (name === 'start_journey_import') {
+    const r = await ctx.runMutation(internal.agentRuns._startJourneyImport, {
+      userId: access.userId,
+      workspaceId: optStr(args.workspaceId),
+      designSystemId: optStr(args.designSystemId),
+      journeyName: optStr(args.journeyName),
+      journeySummary: optStr(args.journeySummary),
+      repoUrl: optStr(args.repoUrl),
+      branch: optStr(args.branch),
+      folderName: optStr(args.folderName),
+      agentName: optStr(args.agentName),
+    });
+    if (!r.ok) return toolError(r.error);
+    const runUrl = `${appUrl()}${r.path}`;
+    const next = r.survey
+      ? 'Next: find the main journeys in the code, call propose_journeys with them, then call wait_for_user until the user picks.'
+      : 'Next: call create_project with this runId, then read_design_system, then write the states.';
+    return {
+      content: text(`Started the import. Its runId is ${r.runId}. The user can follow it at ${runUrl}; give them that link.\n${next}`),
+      structuredContent: { runId: r.runId, runUrl },
+    };
+  }
+
+  if (name === 'report_import_progress') {
+    const r = await ctx.runMutation(internal.agentRuns._reportProgress, {
+      userId: access.userId,
+      runId: str(args.runId),
+      message: str(args.message),
+    });
+    if (!r.ok) return toolError(r.error);
+    if (r.stopped) {
+      return { content: text(`The import has ended (${r.status}). Stop working on it.`), structuredContent: r };
+    }
+    const notes = r.notes.length ? `\nThe user wrote:\n${r.notes.map((n) => `- ${n}`).join('\n')}\nAct on this.` : '';
+    return { content: text(`Noted.${notes}`), structuredContent: r };
+  }
+
+  if (name === 'propose_journeys') {
+    const journeys = Array.isArray(args.journeys)
+      ? args.journeys
+          .filter((j): j is Record<string, unknown> => !!j && typeof j === 'object')
+          .map((j) => ({
+            name: str(j.name),
+            summary: str(j.summary),
+            keyFiles: Array.isArray(j.keyFiles) ? j.keyFiles.filter((f): f is string => typeof f === 'string') : undefined,
+            estStateCount: typeof j.estStateCount === 'number' ? j.estStateCount : undefined,
+          }))
+      : [];
+    const r = await ctx.runMutation(internal.agentRuns._proposeJourneys, {
+      userId: access.userId,
+      runId: str(args.runId),
+      journeys,
+    });
+    if (!r.ok) return toolError(r.error);
+    return {
+      content: text(`Listed ${r.count} journeys for the user. Tell them to pick in Statecraft, then call wait_for_user.`),
+      structuredContent: r,
+    };
+  }
+
+  if (name === 'resume_import') {
+    const r = await ctx.runMutation(internal.agentRuns._resumeInfo, {
+      userId: access.userId,
+      runId: str(args.runId),
+      agentName: optStr(args.agentName),
+    });
+    if (!r.ok) return toolError(r.error);
+    return { content: text(r.text), structuredContent: { status: r.status } };
+  }
+
+  if (name === 'finish_import') {
+    const r = await ctx.runMutation(internal.agentRuns._finishImport, {
+      userId: access.userId,
+      runId: str(args.runId),
+      failed: args.failed === true,
+      message: str(args.message),
+    });
+    if (!r.ok) return toolError(r.error);
+    return { content: text('The import is finished.') };
   }
 
   const editOps: Record<string, () => EditOp | null> = {
@@ -691,6 +961,33 @@ function str(x: unknown): string {
   return typeof x === 'string' ? x : '';
 }
 
+function optStr(x: unknown): string | undefined {
+  return typeof x === 'string' && x.trim() ? x : undefined;
+}
+
+// Waits for the user to act on an import, up to WAIT_FOR_USER_MS. Well under
+// the CLI's 30-second request limit, so the agent calls again on "waiting".
+async function waitForUser(ctx: ActionCtx, access: Access, runId: string) {
+  const begun = await ctx.runMutation(internal.agentRuns._beginWait, { userId: access.userId, runId });
+  if (!begun.ok) return toolError(begun.error);
+  const deadline = Date.now() + WAIT_FOR_USER_MS;
+  for (;;) {
+    const d = await ctx.runQuery(internal.agentRuns._waitDecision, { runId: begun.runId });
+    if (d.decision !== 'waiting' || Date.now() + WAIT_POLL_MS > deadline) {
+      if (d.decision === 'change') await ctx.runMutation(internal.agentRuns._ackChange, { runId: begun.runId });
+      const lines = [d.message];
+      if (d.decision === 'change') {
+        lines.push(d.feedback.length ? d.feedback.map((f) => `- ${f}`).join('\n') : '(The user gave no details. Check the run page.)');
+      }
+      if (d.decision === 'build') {
+        for (const j of d.journeys) lines.push(`- ${j.name} (runId ${j.runId}): ${j.summary}`);
+      }
+      return { content: text(lines.join('\n')), structuredContent: d };
+    }
+    await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
+  }
+}
+
 // ------------------------------------------------------------ protocol
 
 type Rpc = { jsonrpc: '2.0'; id?: number | string | null; method?: string; params?: Record<string, unknown> };
@@ -708,6 +1005,8 @@ async function handle(ctx: ActionCtx, access: Access, msg: Rpc) {
   const isNotification = msg.id === undefined;
   switch (msg.method) {
     case 'initialize': {
+      // Lets the import page skip the set-up step for this person.
+      await ctx.runMutation(internal.agentRuns._recordConnection, { userId: access.userId });
       const asked = typeof msg.params?.protocolVersion === 'string' ? msg.params.protocolVersion : '';
       return ok(msg.id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
@@ -717,7 +1016,7 @@ async function handle(ctx: ActionCtx, access: Access, msg: Rpc) {
           "Statecraft holds design projects: multi-screen journeys (states joined by transitions) built from the user's real design system.",
           'To change a project: list_projects, then read_design_system (the rules and the component catalog), then read_project, then commit_state and commit_transition. Use only components from the catalog.',
           'When commit_state returns errors, fix them and call it again. The editor shows every change live; give the user the editor_link if they want to watch. Call get_render_errors after changes.',
-          'For a new project: list_workspaces, then create_project with a workspace and one of its design systems. To import an existing flow from a repository into Statecraft, call journey_import_guide first. For handoff (implementation plans or production code), call read_handoff_context. To port visual component edits back into repository files, call list_pending_component_edits, update the component files, run check_local_design_system, and publish_local_design_system with clearPendingEdits: true. When a workspace has no design system yet and a component repository is checked out locally, prefer importing those components with design_system_guide, check_local_design_system, and publish_local_design_system; use list_libraries and install_library only when no local repository is available.',
+          'For a new project: list_workspaces, then create_project with a workspace and one of its design systems. To import an existing flow from a repository into Statecraft, call journey_import_guide first. To import a repository\'s components as a design system, call start_design_system_import first and follow what it says. To continue an import, call resume_import with its runId. For handoff (implementation plans or production code), call read_handoff_context. To port visual component edits back into repository files, call list_pending_component_edits, update the component files, run check_local_design_system, and publish_local_design_system with clearPendingEdits: true. When a workspace has no design system yet and a component repository is checked out locally, prefer importing those components with start_design_system_import; use list_libraries and install_library only when no local repository is available.',
         ].join(' '),
       });
     }

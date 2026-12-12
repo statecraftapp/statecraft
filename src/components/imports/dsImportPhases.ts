@@ -55,10 +55,46 @@ export function phasesForDsRun(run: Run): {
   // Set where the status text differs from the ribbon description.
   let statusText: string | undefined;
 
+  // The user's own coding agent carries out this run on their computer
+  // (`convex/agentRuns.ts`). Its phases are its own.
+  const agent = run.codingAgent?.name;
+
   if (run.status === 'queued') {
     currentKey = 'analyze';
     description = 'Queued — waiting for a worker';
     isLive = true;
+  } else if (agent && run.status === 'analyzing') {
+    isLive = true;
+    switch (run.currentPhase) {
+      case 'agent_check_passed':
+        currentKey = 'build';
+        description = `The check passed on your computer. ${agent} is finishing up`;
+        break;
+      case 'agent_check_failed':
+        currentKey = 'build';
+        description = `The check failed on your computer. ${agent} is fixing it`;
+        break;
+      case 'refinement_queued':
+        currentKey = 'review';
+        description = `Waiting for ${agent} to pick up your changes`;
+        break;
+      case 'agent_refining':
+        currentKey = 'build';
+        description = `${agent} is making your changes`;
+        break;
+      default:
+        currentKey = 'analyze';
+        description = `${agent} is reading the code`;
+    }
+    elapsedSinceMs = run.updatedAt;
+  } else if (agent && run.status === 'publishing') {
+    currentKey = 'publish';
+    isLive = true;
+    description =
+      run.currentPhase === 'agent_publishing'
+        ? `${agent} is building the design system on your computer and uploading it`
+        : `Waiting for ${agent} to publish from your computer`;
+    elapsedSinceMs = run.updatedAt;
   } else if (run.status === 'analyzing') {
     currentKey = 'analyze';
     isLive = true;
@@ -190,6 +226,7 @@ export function phasesForDsRun(run: Run): {
 }
 
 function whichPhaseFailedDs(run: Run): DsPhaseKey {
+  if (run.currentPhase === 'publish_failed') return 'publish';
   if (run.currentPhase === 'build_stuck') return 'build';
   if (run.currentPhase?.startsWith('try_build')) return 'build';
   if (run.currentPhase === 'awaiting_publish_confirmation') return 'publish';

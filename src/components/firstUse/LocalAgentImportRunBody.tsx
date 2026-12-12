@@ -21,7 +21,11 @@ import {
   type RunCardProps,
 } from '../../ui';
 
-function phaseOrderFor(taskKind?: LocalAgentTaskKind): Array<{ key: LocalAgentPhase; label: string }> {
+function phaseOrderFor(
+  taskKind?: LocalAgentTaskKind,
+  fetchesRepo = false,
+): Array<{ key: LocalAgentPhase; label: string }> {
+  const fetch = fetchesRepo ? [{ key: 'fetch' as const, label: 'Fetch repo' }] : [];
   switch (taskKind) {
     case 'journey_import':
       return [
@@ -53,6 +57,7 @@ function phaseOrderFor(taskKind?: LocalAgentTaskKind): Array<{ key: LocalAgentPh
       ];
     default:
       return [
+        ...fetch,
         { key: 'survey', label: 'Survey repo' },
         { key: 'manifest', label: 'Write manifest' },
         { key: 'check', label: 'Check bundle' },
@@ -149,7 +154,7 @@ function agentLargeTile(clientId: string) {
 }
 
 function derivePhases(snap: LocalAgentRunSnapshot): ImportPhase[] {
-  const order = phaseOrderFor(snap.taskKind);
+  const order = phaseOrderFor(snap.taskKind, Boolean(snap.repoUrl));
   const activeIdx = order.findIndex((p) => p.key === snap.phase);
   return order.map((item, idx) => {
     if (snap.state === 'succeeded') {
@@ -239,7 +244,9 @@ function deriveRunStatus(
     return {
       tone: 'neutral',
       lead: 'Cancelled.',
-      text: 'Choose another repository folder or restart whenever ready.',
+      text: snap.repoUrl
+        ? 'Change the repository, or try again.'
+        : 'Choose another folder, or try again.',
     };
   }
   return {
@@ -320,7 +327,7 @@ export function LocalAgentImportRunBody({
     snap.state === 'failed' || snap.state === 'cancelled' ? (
       <Row gap={2}>
         <Button size="sm" variant="secondary" onClick={onBack}>
-          {backLabel}
+          {snap.repoUrl && backLabel === 'Choose another folder' ? 'Change the repository' : backLabel}
         </Button>
         <Button
           size="sm"
@@ -365,6 +372,27 @@ export function LocalAgentImportRunBody({
         }
         actions={footerActions}
       />
+
+      {snap.importRunUrl && (isRunning || snap.state === 'launched_external') ? (
+        <Notice
+          tone="accent"
+          icon="layers"
+          title={
+            snap.taskKind === 'journey_import'
+              ? 'Follow the import in Statecraft.'
+              : 'Review the import in Statecraft.'
+          }
+          action={
+            <Button asChild size="sm" variant="primary">
+              <a href={snap.importRunUrl}>Review in Statecraft</a>
+            </Button>
+          }
+        >
+          {snap.taskKind === 'journey_import'
+            ? `If ${snap.clientLabel} lists several journeys, pick the ones to import there.`
+            : `${snap.clientLabel} publishes the design system after you review it there and press Publish.`}
+        </Notice>
+      ) : null}
 
       {snap.error ? (
         <Notice tone="error" title={errorTitleFor(snap.taskKind)}>

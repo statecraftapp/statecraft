@@ -406,6 +406,33 @@ export async function assertGitRepoSource(
   connectionId: Id<'gitConnections'>;
   gitProvider: 'gitlab' | 'generic';
 }> {
+  const checked = await checkGitRepoSource(ctx, userId, source, resource);
+  if (!checked.connectionId) {
+    return throwAppError('PRECONDITION', {
+      resource,
+      hint: 'git-not-connected',
+      message: `You haven't connected ${checked.host} yet. Add a credential for it under Account → Integrations, then retry.`,
+    });
+  }
+  return { ...checked, connectionId: checked.connectionId };
+}
+
+/**
+ * Like {@link assertGitRepoSource}, but a missing credential is allowed: the
+ * repository is then fetched without one, which works for a public one. A
+ * credential that stopped working is still an error.
+ */
+export async function checkGitRepoSource(
+  ctx: QueryCtx,
+  userId: Id<'users'>,
+  source: { host?: string; repoPath?: string; connectionId?: Id<'gitConnections'> },
+  resource: string,
+): Promise<{
+  host: string;
+  repoPath: string;
+  connectionId?: Id<'gitConnections'>;
+  gitProvider: 'gitlab' | 'generic';
+}> {
   const host = source.host ? normalizeGitHost(source.host) : null;
   const guard = host ? checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) }) : { ok: false as const, message: undefined };
   if (!host || !guard.ok) {
@@ -426,11 +453,7 @@ export async function assertGitRepoSource(
   }
   const connection = await findGitConnection(ctx, userId, host, parsed.path, source.connectionId);
   if (!connection) {
-    return throwAppError('PRECONDITION', {
-      resource,
-      hint: 'git-not-connected',
-      message: `You haven't connected ${host} yet. Add a credential for it under Account → Integrations, then retry.`,
-    });
+    return { host, repoPath: parsed.path, gitProvider: 'generic' };
   }
   if (connection.requiresReconnect) {
     return throwAppError('PRECONDITION', {

@@ -9,6 +9,7 @@ import { DesignSystemDetailBody, StatusPill } from '../components/DesignSystemDe
 import { ComponentEditControl } from '../components/componentEditing/ComponentsEditList';
 import { PendingEditsSection } from '../components/componentEditing/PendingEditsSection';
 import { ConnectSourceButton } from '../components/componentEditing/ConnectSourceButton';
+import { RepoSourceStatus, RepoUpdateStatus, UpdateFromRepoButton } from '../components/UpdateFromRepo';
 import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
@@ -154,11 +155,13 @@ export function DesignSystemDetailRoute() {
               >
                 Edit YAML
               </Button>
-              {/* Only when there's nothing to connect TO. A design system with a
-                  source already has one; changing it is a re-import, not a
-                  reconnection. Built-ins are excluded — their components live in
-                  Statecraft, not in any repo. */}
-              {row && !row.repoSource && !row.builtinKey && (
+              {/* Connect is offered until there is a repository: with no source,
+                  or with only a folder. A repository set in statecraft.yaml is
+                  changed there. Built-ins live in Statecraft, not in a repo. */}
+              {row?.repoSource && row.repoSource.kind !== 'folder' && (
+                <UpdateFromRepoButton designSystemId={row._id} repoUpdate={row.repoUpdate} />
+              )}
+              {row && (!row.repoSource || row.repoSource.kind === 'folder') && !row.builtinKey && (
                 <ConnectSourceButton
                   workspaceId={wsId}
                   designSystemId={dsId}
@@ -168,6 +171,20 @@ export function DesignSystemDetailRoute() {
             </>
           }
         />
+
+        {/* Gallery libraries come from Statecraft, so a missing repo is expected. */}
+        {row && !row.builtinKey && !row.installedFromBuiltinKey && (
+          <Stack paddingBottom={6} gap={3}>
+            <RepoSourceStatus
+              workspaceId={wsId}
+              designSystemId={row._id}
+              designSystemName={name}
+              repoSource={row.repoSource}
+              fromManifest={row.repoSourceFromManifest}
+            />
+            {row.repoUpdate && <RepoUpdateStatus repoUpdate={row.repoUpdate} />}
+          </Stack>
+        )}
 
         <PendingEditsSection
           workspaceId={wsId}

@@ -69,6 +69,7 @@ const SHIM_NAMES = [
   'IntersectionObserver',
   'matchMedia',
   'visualViewport',
+  'OffscreenCanvas',
 ];
 
 // Same construction as `loadBundleScopeFromText`. The empty body matters: jsdom

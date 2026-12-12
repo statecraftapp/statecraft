@@ -106,14 +106,183 @@ struct LocalSlot {
     ready: Option<statecraft_sync_core::local_stack::Ready>,
 }
 
-/// Deep-link payload from `statecraft://import-components?server=…&workspace=…`,
+/// Deep-link payload from
+/// `statecraft://import-components?server=…&workspace=…&task=…&repo=…&branch=…&designSystem=…`,
 /// consumed by the desktop companion UI to open the local coding-agent import
 /// picker against a team server.
-#[derive(Debug, Clone, serde::Serialize)]
+///
+/// Any web page can open this link, so every field is checked and anything
+/// that fails is dropped. The link carries no free text: nothing in it reaches
+/// the agent's prompt except a checked repository address and branch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingImportRequest {
     pub server: Option<String>,
     pub workspace_ref: Option<String>,
+    /// `journey_import` for `task=journey`; otherwise `design_system_import`.
+    /// Matches `LocalAgentTaskKind`'s JSON names.
+    pub task: &'static str,
+    /// An https repository address the import can clone.
+    pub repo: Option<String>,
+    pub branch: Option<String>,
+    /// The design system a journey import builds on, as a Convex id.
+    pub design_system: Option<String>,
+}
+
+impl PendingImportRequest {
+    /// Read and check the link's query.
+    pub fn from_url(url: &url::Url) -> Self {
+        let mut out = PendingImportRequest { task: "design_system_import", ..Default::default() };
+        for (k, v) in url.query_pairs() {
+            let value = v.trim();
+            match k.as_ref() {
+                "server" => out.server = server_origin(value),
+                "workspace" => {
+                    if !value.is_empty()
+                        && value.len() <= 128
+                        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        out.workspace_ref = Some(value.to_string());
+                    }
+                }
+                "task" => {
+                    if value == "journey" {
+                        out.task = "journey_import";
+                    }
+                }
+                "repo" => {
+                    if value.len() <= 500
+                        && statecraft_sync_core::local_agent_run::is_fetchable_repo_url(value)
+                    {
+                        out.repo = Some(value.to_string());
+                    }
+                }
+                "branch" => {
+                    if is_safe_branch(value) {
+                        out.branch = Some(value.to_string());
+                    }
+                }
+                "designSystem" => {
+                    if !value.is_empty()
+                        && value.len() <= 64
+                        && value.chars().all(|c| c.is_ascii_alphanumeric())
+                    {
+                        out.design_system = Some(value.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        // A branch means nothing without a repository.
+        if out.repo.is_none() {
+            out.branch = None;
+        }
+        // Only a journey import builds on an existing design system.
+        if out.task != "journey_import" {
+            out.design_system = None;
+        }
+        out
+    }
+}
+
+/// `scheme://host[:port]` of an http or https address.
+fn server_origin(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    Some(match parsed.port() {
+        Some(p) => format!("{}://{host}:{p}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    })
+}
+
+/// 1 to 200 characters of letters, digits, `.`, `_`, `/` and `-`, with no
+/// `..` and no leading `-` or `/`, so it cannot read as a git option or path.
+fn is_safe_branch(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 200
+        && !raw.contains("..")
+        && !raw.starts_with(['-', '/'])
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'))
+}
+
+#[cfg(test)]
+mod import_request_tests {
+    use super::PendingImportRequest;
+
+    fn parse(query: &str) -> PendingImportRequest {
+        let url = url::Url::parse(&format!("statecraft://import-components?{query}")).unwrap();
+        PendingImportRequest::from_url(&url)
+    }
+
+    #[test]
+    fn reads_a_full_request() {
+        let r = parse(
+            "server=https%3A%2F%2Fteam.example.com%2Fw%2Fx&workspace=acme&task=journey&repo=https%3A%2F%2Fgithub.com%2Facme%2Fapp&branch=release%2F2.0",
+        );
+        assert_eq!(r.server.as_deref(), Some("https://team.example.com"));
+        assert_eq!(r.workspace_ref.as_deref(), Some("acme"));
+        assert_eq!(r.task, "journey_import");
+        assert_eq!(r.repo.as_deref(), Some("https://github.com/acme/app"));
+        assert_eq!(r.branch.as_deref(), Some("release/2.0"));
+    }
+
+    #[test]
+    fn keeps_a_design_system_only_for_a_journey_import() {
+        assert_eq!(
+            parse("task=journey&designSystem=k57abc123").design_system.as_deref(),
+            Some("k57abc123")
+        );
+        assert_eq!(parse("designSystem=k57abc123").design_system, None);
+        assert_eq!(parse("task=journey&designSystem=k57%22%3B").design_system, None);
+    }
+
+    #[test]
+    fn anything_but_journey_is_a_design_system_import() {
+        assert_eq!(parse("task=handoff_code").task, "design_system_import");
+        assert_eq!(parse("").task, "design_system_import");
+    }
+
+    #[test]
+    fn drops_unsafe_repositories() {
+        for repo in [
+            "http://github.com/acme/ui",
+            "https://github.com/acme",
+            "https://github.com/acme/../../etc",
+            "https://user@github.com/acme/ui",
+            "https://github.com/acme/ui?x=1",
+            "file:///etc/passwd",
+            "ssh://github.com/acme/ui",
+        ] {
+            let q = format!("repo={}", urlencode(repo));
+            assert_eq!(parse(&q).repo, None, "{repo}");
+        }
+    }
+
+    #[test]
+    fn drops_unsafe_branches_and_branches_without_a_repository() {
+        let repo = urlencode("https://github.com/acme/ui");
+        for branch in ["", "-upload-pack=x", "a..b", "/abs", "has space", "semi;colon", &"x".repeat(201)] {
+            let q = format!("repo={repo}&branch={}", urlencode(branch));
+            assert_eq!(parse(&q).branch, None, "{branch}");
+        }
+        assert_eq!(parse("branch=main").branch, None);
+        assert_eq!(parse(&format!("repo={repo}&branch=main")).branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn drops_unsafe_servers_and_workspaces() {
+        assert_eq!(parse("server=javascript%3Aalert(1)").server, None);
+        assert_eq!(parse("workspace=a%2Fb").workspace_ref, None);
+    }
+
+    fn urlencode(raw: &str) -> String {
+        url::form_urlencoded::byte_serialize(raw.as_bytes()).collect()
+    }
 }
 
 #[derive(Default)]

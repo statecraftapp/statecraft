@@ -10,19 +10,20 @@ import { Button, Card, CopyField, Divider, Input, Row, Stack, Text } from '../..
 import { useAnthropicKeyReady } from './useAnthropicKeyReady';
 import {
   buildMcpImportOneLiner,
+  buildMcpJourneyImportOneLiner,
   canManageLocalMachine,
   localSettingsLabel,
 } from '../../lib/localMachine';
 
 /**
- * Inline Anthropic API key gate for agent-driven import screens.
+ * Inline Anthropic API key gate for import screens that run on the server.
  *
  * Renders nothing while key status is loading or once either a user BYO key
  * or an operator `ANTHROPIC_API_KEY` is present. When neither is configured,
- * lets the user paste and encrypt a key in place — or take a zero-key path
- * (registering an existing `statecraft.yaml`, having a local coding agent
- * author `statecraft.yaml` via `statecraft publish --build-only`, or picking
- * a prebuilt open-source library).
+ * lets the user paste and encrypt a key in place, or take a path that needs no
+ * key: their own coding agent does the import (design system or journey, see
+ * `convex/agentRuns.ts`), they register an existing `statecraft.yaml`, or they
+ * pick a prebuilt open-source library.
  */
 export function InlineAnthropicKeyGate({
   workspaceId,
@@ -31,7 +32,7 @@ export function InlineAnthropicKeyGate({
 }: {
   workspaceId?: Id<'workspaces'>;
   onPickLibrary?: () => void;
-  /** True on design-system import screens; false on journey import (which requires an AI run). */
+  /** True on design-system import screens, false on journey import screens. */
   offerManifestPaths?: boolean;
 }) {
   const { loading, ready } = useAnthropicKeyReady();
@@ -52,10 +53,9 @@ export function InlineAnthropicKeyGate({
     (workspaceId && workspaces?.find((w) => w._id === workspaceId)?.slug) ||
     workspaceId ||
     undefined;
-  const oneLiner = buildMcpImportOneLiner(
-    workspaceRef,
-    workspaces?.length ?? 1,
-  );
+  const oneLiner = offerManifestPaths
+    ? buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1)
+    : buildMcpJourneyImportOneLiner({ workspaceRef, workspaceCount: workspaces?.length ?? 1 });
 
   const handleSave = async () => {
     const trimmed = value.trim();
@@ -72,21 +72,18 @@ export function InlineAnthropicKeyGate({
     }
   };
 
-  const hasZeroKeyOptions =
-    Boolean(onPickLibrary) || Boolean(offerManifestPaths && workspaceId);
+  const hasZeroKeyOptions = Boolean(onPickLibrary) || Boolean(workspaceId);
 
   return (
     <Card
       tone="raised"
       padding={4.5}
-      title="Anthropic API key required for AI import"
+      title="Add an Anthropic API key"
     >
       <Stack gap={3.5}>
         <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-          Statecraft&apos;s built-in import agent uses Claude to read repository
-          code and assemble a working setup. Paste an Anthropic API key (
-          <code>sk-ant-…</code>) below to unlock automatic import. Keys are
-          stored encrypted in this Statecraft database.
+          An import that runs on this server uses Claude, so it needs an Anthropic API key. Paste a
+          key that starts with <code>sk-ant-</code>. Statecraft stores it encrypted.
         </Text>
 
         <Row gap={2} wrap>
@@ -121,24 +118,24 @@ export function InlineAnthropicKeyGate({
           <Stack gap={3}>
             <Divider label="No API key?" />
             <Stack gap={2}>
-              <Text as="p" size="xs" tone="secondary" lineHeight="normal">
-                {offerManifestPaths ? (
-                  <>
-                    Connect a coding agent with <code>{mcpSetupCmd}</code>
+              {workspaceId ? (
+                <>
+                  <Text as="p" size="xs" tone="secondary" lineHeight="normal">
+                    Use your own coding agent instead. Connect it with <code>{mcpSetupCmd}</code>
                     {localMachineAvailable ? ` (or ${localSettingsLabel()})` : ''}, then ask in your
                     repository:
-                  </>
-                ) : (
-                  'Or start from a prebuilt open-source library without an API key.'
-                )}
-              </Text>
-              {offerManifestPaths ? (
-                <CopyField
-                  size="sm"
-                  label="Ask your coding agent"
-                  value={oneLiner}
-                />
-              ) : null}
+                  </Text>
+                  <CopyField
+                    size="sm"
+                    label="Ask your coding agent"
+                    value={oneLiner}
+                  />
+                </>
+              ) : (
+                <Text as="p" size="xs" tone="secondary" lineHeight="normal">
+                  Or start from a prebuilt open-source library without an API key.
+                </Text>
+              )}
               {((offerManifestPaths && workspaceId && localMachineAvailable) ||
                 Boolean(onPickLibrary)) ? (
                 <Row gap={2} wrap>

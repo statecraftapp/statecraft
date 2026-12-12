@@ -154,6 +154,7 @@ export function usePublicPlayData(shareSlug: string | null): PublicPlayState {
         const fetchBundleUrls: BundleUrlFetcher = async () => ({
           js: ds.bundleJsUrl,
           css: ds.bundleCssUrl,
+          peers: ds.bundlePeers,
         });
         // Adapter id is only used as a stable cache/label key inside the
         // resolver runtime; deriving it from the share slug keeps it

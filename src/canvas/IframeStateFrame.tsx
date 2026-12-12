@@ -1,7 +1,7 @@
 // Single frame-host component for isolated origins (`canvas.*` and `play.*`).
 // Never mount this in the editor bundle (`editor.*`), where `srcdoc` frames
 // would inherit the editor's origin and auth state (issue #311).
-import React, { useEffect, useImperativeHandle, useMemo, useRef } from 'react';
+import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { LiveProvider } from 'react-live';
 import { CanvasRouterIsolation } from './routerIsolation';
@@ -13,6 +13,7 @@ import { createVueRuntimeHandle, type VueRuntimeHandle } from '../components/fra
 import { buildReactFrameSrcdoc } from '../components/frameHost/buildReactFrameSrcdoc';
 import { createReactRuntimeHandle, type ReactRuntimeHandle } from '../components/frameHost/reactLiveRuntime';
 import { useIframeContainer } from '../components/frameHost/useIframeContainer';
+import { useFrameSwap, type ShownFrame } from '../components/frameHost/useFrameSwap';
 import { guardFrameSrcdoc } from '../components/frameHost/frameLoopGuard';
 import { toHostCoords } from '../components/frameHost/frameCoords';
 import { useDesignSystem } from '../store/DesignSystemContext';
@@ -120,7 +121,14 @@ export const IframeStateFrame: React.FC<Props> = ({
     // #222: bound runaway reloads — freeze past a rolling-window cap.
     // `guardedSrcdoc` is what actually reaches the iframe.
     const guardedSrcdoc = guardFrameSrcdoc(stateId, srcdoc);
-    const handle = useIframeContainer(iframeRef, guardedSrcdoc);
+    // Frames that run their code inside the iframe (Vue, and the React realm
+    // path) keep the document they loaded until a replacement has rendered
+    // behind them (see `useFrameSwap`). The legacy path loads new documents
+    // in place.
+    const inFrameRuntime = framework === 'vue' || useReactRealm;
+    const [shown, setShown] = useState<ShownFrame>(() => ({ key: 0, srcdoc: guardedSrcdoc }));
+    const activeSrcdoc = inFrameRuntime ? shown.srcdoc : guardedSrcdoc;
+    const handle = useIframeContainer(iframeRef, activeSrcdoc, shown.key);
 
     // Security: if the banned-identifier walker flagged this state, render
     // a benign placeholder instead of handing the source to react-live or
@@ -216,6 +224,17 @@ export const IframeStateFrame: React.FC<Props> = ({
     // `tokensCssFromYaml` (Phase B) key off. Runs whenever the handle or
     // mode changes — including the initial iframe load.
     const { themeMode } = useDesignSystem();
+    const swap = useFrameSwap({
+        enabled: inFrameRuntime,
+        framework,
+        handle,
+        shown,
+        srcdoc: guardedSrcdoc,
+        code: safeCodeToRender,
+        themeMode,
+        scope: adapter.scope ?? {},
+        onSwap: setShown,
+    });
     useEffect(() => {
         if (!handle) return;
         handle.iframeDoc.documentElement.setAttribute('data-theme', themeMode);
@@ -532,20 +551,31 @@ export const IframeStateFrame: React.FC<Props> = ({
     // In-iframe runtimes (Vue, and the React realm path) render only the
     // iframe; mounting happens via the in-iframe runtime driven by the effects
     // above. There is no parent-side React tree to portal in.
-    if (framework === 'vue' || useReactRealm) {
+    if (inFrameRuntime) {
+        const frameStyle: React.CSSProperties = {
+            width: '100%',
+            height: '100%',
+            border: 0,
+            display: 'block',
+            background: 'transparent',
+        };
+        // The hidden copy comes after the frame on screen, so removing the
+        // old frame does not move the copy in the DOM and reload it.
         return (
-            <iframe
-                ref={iframeRef}
-                srcDoc={guardedSrcdoc}
-                title="state-frame"
-                style={{
-                    width: '100%',
-                    height: '100%',
-                    border: 0,
-                    display: 'block',
-                    background: 'transparent',
-                }}
-            />
+            <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+                <iframe key={shown.key} ref={iframeRef} srcDoc={shown.srcdoc} title="state-frame" style={frameStyle} />
+                {swap.standby && (
+                    <iframe
+                        key={swap.standby.key}
+                        ref={swap.standbyRef}
+                        srcDoc={swap.standby.srcdoc}
+                        title="state-frame-loading"
+                        aria-hidden
+                        tabIndex={-1}
+                        style={{ ...frameStyle, position: 'absolute', inset: 0, visibility: 'hidden', pointerEvents: 'none' }}
+                    />
+                )}
+            </div>
         );
     }
 

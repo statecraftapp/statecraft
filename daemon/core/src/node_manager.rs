@@ -39,7 +39,9 @@
 //! not a binary, so PATH lookups would always miss).
 
 use std::path::Path;
-use std::sync::OnceLock;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 // `Command` returned to callers is `tokio::process::Command`, which the
 // bundler's spawn helpers (`output_grouped`, `output_grouped_with_timeout`)
@@ -406,6 +408,21 @@ pub fn check_pin_runs_vite(required: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Node floor for Statecraft's build driver, which runs the repo's own bundler.
+/// The driver is compiled for Node 20. The repo's bundler may need more, and
+/// reports that itself.
+pub fn check_pin_runs_driver(required: &str) -> Result<(), String> {
+    let Some(major) = required.split('.').next().and_then(|p| p.parse::<u64>().ok()) else {
+        return Ok(());
+    };
+    if major < 20 {
+        return Err(format!(
+            "Node {required} cannot run Statecraft's build driver, which needs Node 20 or later"
+        ));
+    }
+    Ok(())
+}
+
 /// Parse the leading major out of a pin (`24`, `24.1.0`) and reject
 /// out-of-range majors with a human-readable reason suitable for an
 /// ImportError detail line.
@@ -763,6 +780,12 @@ pub fn node_versions_match(required: &str, actual: &str) -> bool {
 /// spawn would have happened, so returning an un-wrapped Command here
 /// is safe.
 pub fn build_command(bin: &str, install_cwd: &Path) -> Command {
+    let mut cmd = build_command_inner(bin, install_cwd);
+    apply_manifest_env(&mut cmd, install_cwd);
+    cmd
+}
+
+fn build_command_inner(bin: &str, install_cwd: &Path) -> Command {
     let pin = match effective_node_pin(install_cwd) {
         Some(p) => p,
         None => return Command::new(bin),
@@ -789,6 +812,12 @@ pub fn build_command(bin: &str, install_cwd: &Path) -> Command {
 /// every binary inside the shell pipeline sees the right Node, rather
 /// than wrapping just the leading binary.
 pub fn build_sh_command(script: &str, install_cwd: &Path) -> Command {
+    let mut cmd = build_sh_command_inner(script, install_cwd);
+    apply_manifest_env(&mut cmd, install_cwd);
+    cmd
+}
+
+fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
     let pin = match effective_node_pin(install_cwd) {
         Some(p) => p,
         None => return plain_sh(script),
@@ -911,6 +940,9 @@ mod tests {
         // floor, so it must not be rejected on the missing minor.
         assert!(check_pin_runs_vite("20").is_ok());
         assert!(check_pin_runs_vite("22").is_ok());
+        assert!(check_pin_runs_driver("18.20.4").is_err());
+        assert!(check_pin_runs_driver("20.5.1").is_ok());
+        assert!(check_pin_runs_driver("24").is_ok());
         // Unparseable is check_pin_major's business, not ours.
         assert!(check_pin_runs_vite("lts/*").is_ok());
     }
@@ -1289,5 +1321,55 @@ mod tests {
         assert_eq!(shell_quote("foo bar"), "'foo bar'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote("/a/b/c"), "'/a/b/c'");
+    }
+}
+
+/// The manifest's top-level `env:` for each install folder. Every process a
+/// build starts is made by [`build_command`] or [`build_sh_command`] from the
+/// install folder, so registering the map once per build reaches the install,
+/// the workspace build, the bundler and the dev server.
+static MANIFEST_ENV: OnceLock<Mutex<HashMap<PathBuf, BTreeMap<String, String>>>> = OnceLock::new();
+
+fn env_key(install_cwd: &Path) -> PathBuf {
+    install_cwd.canonicalize().unwrap_or_else(|_| install_cwd.to_path_buf())
+}
+
+/// Record the manifest's `env:` for commands run from `install_cwd`. An empty
+/// map clears it.
+pub fn register_manifest_env(install_cwd: &Path, env: &BTreeMap<String, String>) {
+    let mut map = MANIFEST_ENV.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if env.is_empty() {
+        map.remove(&env_key(install_cwd));
+    } else {
+        map.insert(env_key(install_cwd), env.clone());
+    }
+}
+
+fn apply_manifest_env(cmd: &mut Command, install_cwd: &Path) {
+    let Some(lock) = MANIFEST_ENV.get() else { return };
+    let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = map.get(&env_key(install_cwd)) {
+        cmd.envs(env);
+    }
+}
+
+#[cfg(test)]
+mod manifest_env_tests {
+    use super::*;
+
+    #[test]
+    fn registered_env_reaches_commands_from_that_folder_only() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let env = BTreeMap::from([("DATABASE_URL".to_string(), "postgresql://localhost/db".to_string())]);
+        register_manifest_env(a.path(), &env);
+        let has = |cmd: &Command| {
+            cmd.as_std().get_envs().any(|(k, v)| k == "DATABASE_URL" && v.is_some())
+        };
+        assert!(has(&build_sh_command("true", a.path())));
+        assert!(has(&build_command("node", a.path())));
+        assert!(!has(&build_command("node", b.path())));
+        register_manifest_env(a.path(), &BTreeMap::new());
+        assert!(!has(&build_command("node", a.path())));
     }
 }

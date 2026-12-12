@@ -62,6 +62,7 @@ fn main() {
                 "take_pending_import_request",
                 "use_this_mac",
                 "open_editor_in_browser",
+                "open_import_run_in_browser",
             ]),
         ),
     )

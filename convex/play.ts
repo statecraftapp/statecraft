@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { bundlePeerUrls } from './lib/bundlePeers';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { readYjsBytesByIds, readYjsMetasForProject } from './lib/yjsLog';
 import { query } from './_generated/server';
@@ -93,6 +94,7 @@ export const getProjectByShareSlug = query({
     // same threat model as the signed storage URL this replaces.
     let bundleJsUrl: string | null = null;
     let bundleCssUrl: string | null = null;
+    let bundlePeers: Record<string, string> = {};
     if (dsRow && dsRow.bundleContentHash && dsRow.bundleEntryPath) {
       const base = (
         process.env.DS_ASSET_BASE_URL ??
@@ -104,6 +106,7 @@ export const getProjectByShareSlug = query({
       const hasCss = (dsRow.bundleAssets ?? []).some((a) => a.path === 'bundle.css');
       bundleJsUrl = assetUrl(dsRow.bundleEntryPath);
       bundleCssUrl = hasCss ? assetUrl('bundle.css') : null;
+      bundlePeers = bundlePeerUrls(dsRow.bundleAssets ?? [], assetUrl);
     } else {
       bundleJsUrl =
         dsRow && dsRow.bundleStorageId
@@ -148,6 +151,9 @@ export const getProjectByShareSlug = query({
             framework: dsRow.framework ?? 'react',
             bundleJsUrl,
             bundleCssUrl,
+            // The published bundle only. A dev server's link would let anyone
+            // with this share link read the repository's source files.
+            bundlePeers,
           }
         : null,
     };

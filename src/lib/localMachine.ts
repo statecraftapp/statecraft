@@ -213,12 +213,46 @@ export async function cancelLocalAgentImport(
   return run
 }
 
+/**
+ * What to ask a coding agent. With a repository address, the agent clones it
+ * and writes the address into `statecraft.yaml` as the `repo:` block.
+ */
 export function buildMcpImportOneLiner(
   workspaceRef?: string,
   workspaceCount = 1,
+  repo?: { url: string; branch?: string },
 ): string {
-  if (workspaceRef && workspaceCount > 1) {
-    return `Import this repo's components into Statecraft (workspace ${workspaceRef})`
+  const ws = workspaceRef && workspaceCount > 1 ? ` (workspace ${workspaceRef})` : ''
+  if (repo?.url) {
+    const branch = repo.branch ? `, branch ${repo.branch}` : ''
+    return `Clone ${repo.url}${branch} and import its components into Statecraft${ws}`
   }
-  return "Import this repo's components into Statecraft"
+  return `Import this repo's components into Statecraft${ws}`
+}
+
+/**
+ * What to ask a coding agent for a journey import. Without a journey name the
+ * agent lists the journeys it finds and the user picks in Statecraft.
+ */
+export function buildMcpJourneyImportOneLiner(opts: {
+  workspaceRef?: string
+  workspaceCount?: number
+  designSystemName?: string
+  designSystemCount?: number
+  journeyName?: string
+  repo?: { url: string; branch?: string }
+}): string {
+  const where: string[] = []
+  if (opts.workspaceRef && (opts.workspaceCount ?? 1) > 1) where.push(`workspace ${opts.workspaceRef}`)
+  if (opts.designSystemName && (opts.designSystemCount ?? 1) > 1) where.push(`design system ${opts.designSystemName}`)
+  const suffix = where.length ? ` (${where.join(', ')})` : ''
+  const name = opts.journeyName?.trim()
+  const what = name ? `the ${name} journey` : 'its user journeys'
+  if (opts.repo?.url) {
+    const branch = opts.repo.branch ? `, branch ${opts.repo.branch}` : ''
+    return `Clone ${opts.repo.url}${branch} and import ${what} into Statecraft${suffix}`
+  }
+  return name
+    ? `Import the ${name} journey from this repo into Statecraft${suffix}`
+    : `Import this repo's user journeys into Statecraft${suffix}`
 }

@@ -28,7 +28,9 @@ export function localAgentImportCopy(
             ? companionServerHost
               ? `${snap.clientLabel} opened with the import request pre-filled. The browser tab on ${companionServerHost} opens Projects automatically when publish completes.`
               : `${snap.clientLabel} opened with the import request pre-filled. This window switches to Projects automatically as soon as publish completes.`
-            : `${snap.clientLabel} is inspecting the repository, writing statecraft.yaml, verifying the Vite bundle against existing node_modules, and publishing.`;
+            : snap.phase === 'fetch'
+              ? `Fetching ${snap.repoUrl ?? 'the repository'} to this computer. ${snap.clientLabel} starts when it is done.`
+              : `${snap.clientLabel} is reading the repository, writing statecraft.yaml and checking the build. You review the import in Statecraft before it is published.`;
 
   const succeededStatusText = companionServerHost
     ? `Live rebuilds registered on this Mac for ${companionServerHost}.`

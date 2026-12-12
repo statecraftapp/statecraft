@@ -342,6 +342,18 @@ export interface DesignSystemAdapter {
          * sees the static `HOST_PEERS` table, never a design system's own
          * YAML. */
         peers?: Array<{ specifier: string; url: string }>;
+        /** Packages the bundle itself provides, as specifier to URL: the
+         * design system's own Vue, with its template compiler, built by its
+         * own bundler. It replaces the host's esm.sh Vue in the frame's
+         * importmap, so frames and components share one Vue. Absent for
+         * bundles from the built-in bundler. */
+        ownPeers?: Record<string, string>;
+        /** Scripts to run before the bundle, in order. Set only when the frame
+         * loads from the design system's dev server. */
+        preambles?: string[];
+        /** The dev server's address, including any path it is served under,
+         * when the frame loads from it. Frames post their code there. */
+        devServerOrigin?: string;
     };
     /**
      * Fields `reactIframeLoad` carries that `vueIframeLoad` deliberately does
@@ -406,6 +418,33 @@ export interface ReactIframeLoad {
      * styled-components v6 against the host's v5). Used to live in the parent
      * document's importmap, but the parent no longer evaluates the bundle. */
     peers?: Array<{ specifier: string; url: string }>;
+    /** Shared packages the bundle itself provides, as specifier to URL: the
+     * design system's own React, react-dom and routers, built by its own
+     * bundler. They replace the host's esm.sh pins in the frame's importmap,
+     * locked ones included, so the frame runs one React: the design system's.
+     * Absent for bundles from the built-in bundler. */
+    ownPeers?: Record<string, string>;
+    /** Scripts to run before the bundle, in order. Set only when the frame
+     * loads from the design system's dev server: Vite's client, for hot
+     * updates, and React Fast Refresh's setup. */
+    preambles?: string[];
+    /** The dev server's address, including any path it is served under, when
+     * the frame loads from it. Frames post their code there as it changes. */
+    devServerOrigin?: string;
+}
+
+/** The design system's dev server, as the daemon reports it. Paths are
+ * relative to `origin`. See `devServer` in `convex/schema.ts`. */
+export interface DevServerInfo {
+    /** Empty when `basePath` is set. */
+    origin: string;
+    entry: string;
+    peers: Array<{ specifier: string; path: string }>;
+    preambles: string[];
+    startedAtMs: number;
+    /** On a team server, the signed path on the canvas address that the
+     * server's proxy forwards to the dev server. */
+    basePath?: string;
 }
 
 /** Serialisable provider spec: a structural subset of the YAML `providers[]`

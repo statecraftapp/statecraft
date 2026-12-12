@@ -19,6 +19,7 @@
 
 // Type-only imports, erased at compile time, so this module stays free of any
 // Babel / Convex / React runtime coupling.
+import type { DevServerInfo } from '../types/designSystem'
 import type { State, StickyNote, Transition } from '../types'
 
 export const HANDSHAKE_READY = 'sc:canvas-ready' as const
@@ -256,7 +257,14 @@ export interface SetDesignSystemCommand {
     framework: 'react' | 'vue'
     yaml: string
     createdAt?: number
-    bundleUrls?: { jsUrl: string; cssUrl: string | null } | null
+    bundleUrls?: {
+      jsUrl: string
+      cssUrl: string | null
+      /** Packages the bundle provides itself. See `ReactIframeLoad.ownPeers`. */
+      peers?: Record<string, string>
+      /** Dev servers to try in order: the user's own, then the team server's. */
+      devServers?: DevServerInfo[]
+    } | null
   } | null
 }
 

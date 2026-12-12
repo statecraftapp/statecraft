@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { bundlePeerUrls } from './lib/bundlePeers';
 import {
   internalMutation,
   internalQuery,
@@ -14,8 +15,8 @@ import {
 import { peekBearerToken, resolveBearerToken } from './workspaceApiTokens';
 import { deleteProjectCascade } from './projects';
 import { throwAppError } from './lib/appErrors';
-import { parseOwnerRepo, assertGithubInstall } from './lib/outboundRun';
-import { assertGitRepoSource } from './lib/gitCredential';
+import { parseOwnerRepo } from './lib/outboundRun';
+import { checkGitRepoSource } from './lib/gitCredential';
 import { gitRepoSourceFields } from './repoSourceFields';
 import { deleteShotsFor } from './designSystemShots';
 import {
@@ -32,7 +33,11 @@ import { deletePreviewRowsFor } from './lib/pendingEdits';
 // in `convex/designSystemGallery.ts`.
 import { findBySlug, slugify } from './lib/designSystemNaming';
 import type { Doc, Id } from './_generated/dataModel';
-import type { MutationCtx } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import { auth } from './auth';
+import { DEV_SERVER_SHAPE, orderDevServers } from './lib/devServerAccess';
+import { queueRepoUpdate } from './lib/repoUpdate';
+import { repoSourceFromUrl } from './lib/repoUrl';
 
 // Inverse of `slugify` for the cosmetic "display name" we stamp on a
 // CI-bootstrapped row when the manifest omits a top-level `name:`. Engineers
@@ -75,7 +80,9 @@ const BUNDLE_CSS_MAX_BYTES = 16 * 1024 * 1024;
 const BUNDLE_TOTAL_MAX_BYTES = 40 * 1024 * 1024;
 // Hard cap on the number of emitted assets per bundle, so a pathological build
 // can't mint thousands of upload URLs / storage blobs.
-const BUNDLE_MAX_ASSET_COUNT = 600;
+// Mirrors `BUNDLE_MAX_ASSET_COUNT` in daemon/core/src/importer/uploader.rs. The
+// asset list is stored on the design-system row, about 140 bytes per file.
+const BUNDLE_MAX_ASSET_COUNT = 2000;
 
 // Optional multi-asset publish args, shared by `publishLiveBundle` (desktop)
 // and `publishLiveManifestViaToken` (CI). Absent on single-file publishes,
@@ -201,7 +208,7 @@ function stripCssPlaceholder(yaml: string): string {
  * `listSlimForWorkspace` (which returns exactly this) and `listForWorkspace`
  * (which adds the bodies on top for the daemon).
  */
-function slimRow(r: Doc<'designSystems'>) {
+function slimRow(r: Doc<'designSystems'>, personalDevServerStartedAtMs?: number) {
   return {
     _id: r._id,
     _creationTime: r._creationTime,
@@ -209,6 +216,14 @@ function slimRow(r: Doc<'designSystems'>) {
     name: r.name,
     slug: r.slug,
     updatedAt: r.updatedAt,
+    // These change when a dev server starts or stops, so the editor re-sends
+    // the design system to the canvas. The first is the team server's, the
+    // second the caller's own desktop app's.
+    devServerStartedAtMs: r.devServer?.startedAtMs,
+    personalDevServerStartedAtMs,
+    // Shown on the settings page next to "Update from repo".
+    repoUpdate: r.repoUpdate,
+    repoSourceFromManifest: r.repoSourceFromManifest ?? false,
     builtinKey: r.builtinKey,
     // Provenance for the new-project DS picker: distinguishes installed
     // gallery clones from honest imports of the same name (issue #182).
@@ -276,7 +291,18 @@ export const listSlimForWorkspace = query({
       .query('designSystems')
       .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
       .collect();
-    return rows.map(slimRow);
+    const userId = await auth.getUserId(ctx);
+    const personal = userId
+      ? await ctx.db
+          .query('personalDevServers')
+          .withIndex('by_user', (q) => q.eq('userId', userId))
+          .collect()
+      : [];
+    const startedAt = new Map<Id<'designSystems'>, number>();
+    for (const p of personal) {
+      startedAt.set(p.designSystemId, Math.max(startedAt.get(p.designSystemId) ?? 0, p.devServer.startedAtMs));
+    }
+    return rows.map((r) => slimRow(r, startedAt.get(r._id)));
   },
 });
 
@@ -476,9 +502,21 @@ export const connectRepoSource = mutation({
         ref: v.optional(v.string()),
       }),
       v.object({ kind: v.literal('folder'), label: v.string() }),
+      // A repository's full https address, as typed. Parsed into the
+      // `github` or `git` form above.
+      v.object({ kind: v.literal('url'), url: v.string(), ref: v.optional(v.string()) }),
     ),
   },
-  handler: async (ctx, { workspaceId, designSystemId, source }) => {
+  handler: async (ctx, { workspaceId, designSystemId, source: given }) => {
+    const source =
+      given.kind === 'url'
+        ? (() => {
+            const parsed = repoSourceFromUrl({ url: given.url, branch: given.ref }, 'connect');
+            return parsed.kind === 'github'
+              ? { kind: 'github' as const, repo: parsed.repo!, ref: parsed.ref }
+              : { kind: 'git' as const, host: parsed.host!, repoPath: parsed.repoPath!, ref: parsed.ref };
+          })()
+        : given;
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
     const ds = await ctx.db.get(designSystemId);
@@ -496,6 +534,14 @@ export const connectRepoSource = mutation({
       });
     }
 
+    if (ds!.repoSourceFromManifest) {
+      throwAppError('CONFLICT', {
+        resource: 'design-system',
+        hint: 'repo-set-in-manifest',
+        message: 'The repository is set in statecraft.yaml. To change it, edit that file and publish.',
+      });
+    }
+
     if (source.kind === 'github') {
       const spec = source.repo.trim();
       const parsed = parseOwnerRepo(spec);
@@ -506,26 +552,23 @@ export const connectRepoSource = mutation({
           message: 'Enter the repository as owner/name — for example statecraftapp/statecraft.',
         });
       }
-      // Required now rather than at the first run. Without an installation
-      // Statecraft cannot read the repo, so every downstream action (inlining a
-      // component, previewing, handing off) would fail, and this is the moment
-      // the message can still be acted on.
-      await assertGithubInstall(ctx, member.userId, parsed!.owner, {
-        resource: 'design-system',
-        verb: 'connecting',
-      });
+      // No GitHub App or token needed: a public repository is fetched without
+      // one. A private one fails the update that connecting starts, and the
+      // settings page shows why. Sending work back asks for access when needed.
       await ctx.db.patch(designSystemId, {
         repoSource: { kind: 'github', repo: spec, ref: source.ref?.trim() || undefined },
         updatedAt: Date.now(),
       });
+      // The team server fetches the repo, publishes it and starts its dev
+      // server, so frames use the repo's own code from the start.
+      await queueRepoUpdate(ctx, designSystemId, member.userId);
       return { kind: 'github' as const, repo: spec };
     }
 
     if (source.kind === 'git') {
-      // Same gate as the github arm, for the same reason: without a usable
-      // credential every downstream action fails, and this is the moment the
-      // message can still be acted on.
-      const resolved = await assertGitRepoSource(ctx, member.userId, source, 'design-system');
+      // A stored credential is used when there is one. Without one the
+      // repository is fetched anonymously, as on the github arm.
+      const resolved = await checkGitRepoSource(ctx, member.userId, source, 'design-system');
       await ctx.db.patch(designSystemId, {
         repoSource: {
           kind: 'git',
@@ -537,6 +580,7 @@ export const connectRepoSource = mutation({
         },
         updatedAt: Date.now(),
       });
+      await queueRepoUpdate(ctx, designSystemId, member.userId);
       return { kind: 'git' as const, host: resolved.host, repoPath: resolved.repoPath };
     }
 
@@ -549,6 +593,37 @@ export const connectRepoSource = mutation({
       updatedAt: Date.now(),
     });
     return { kind: 'folder' as const, label };
+  },
+});
+
+/**
+ * Remove a design system's repository or folder. The team server then stops
+ * its dev server and deletes its copy (see `planHosting`), and frames go back
+ * to the published bundle. A repository set in statecraft.yaml is removed
+ * there instead, because the next publish would set it again.
+ */
+export const removeRepoSource = mutation({
+  args: { workspaceId: v.id('workspaces'), designSystemId: v.id('designSystems') },
+  handler: async (ctx, { workspaceId, designSystemId }) => {
+    await requireMembership(ctx, workspaceId, 'editor');
+    const ds = await ctx.db.get(designSystemId);
+    if (!ds) return throwAppError('NOT_FOUND', { resource: 'design-system' });
+    if (ds.workspaceId !== workspaceId) {
+      return throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'design-system' });
+    }
+    if (ds.repoSourceFromManifest) {
+      return throwAppError('CONFLICT', {
+        resource: 'design-system',
+        hint: 'repo-set-in-manifest',
+        message: 'The repository is set in statecraft.yaml. Delete the repo: block from that file and publish, then remove it here.',
+      });
+    }
+    await ctx.db.patch(designSystemId, {
+      repoSource: undefined,
+      repoUpdate: undefined,
+      devServer: undefined,
+      updatedAt: Date.now(),
+    });
   },
 });
 
@@ -883,6 +958,64 @@ export const recordBuildState = mutation({
 });
 
 /**
+ * The dev servers the caller's canvas should try, in order: their own desktop
+ * app's, then the team server's. The canvas uses the first it can reach, and
+ * the published bundle if it reaches none.
+ */
+async function devServersFor(ctx: QueryCtx, row: Doc<'designSystems'>, userId: Id<'users'>) {
+  // Every computer's record, newest first. The canvas uses the first one it
+  // can reach, so another computer's record is skipped.
+  const personal = await ctx.db
+    .query('personalDevServers')
+    .withIndex('by_design_system_user', (q) => q.eq('designSystemId', row._id).eq('userId', userId))
+    .collect();
+  return orderDevServers(
+    personal.map((p) => p.devServer),
+    row.devServer,
+  );
+}
+
+export async function deletePersonalDevServers(ctx: MutationCtx, designSystemId: Id<'designSystems'>) {
+  const rows = await ctx.db
+    .query('personalDevServers')
+    .withIndex('by_design_system_user', (q) => q.eq('designSystemId', designSystemId))
+    .collect();
+  for (const r of rows) await ctx.db.delete(r._id);
+}
+
+/**
+ * Record, or clear with `null`, the dev server the caller's desktop app runs
+ * for this design system. Only the caller's own canvas uses it. It never
+ * changes the team server's dev server. See `personalDevServers` in the schema.
+ */
+export const setDevServer = mutation({
+  args: {
+    designSystemId: v.id('designSystems'),
+    devServer: v.union(DEV_SERVER_SHAPE, v.null()),
+    // Which computer the server runs on. Each computer has its own record.
+    machineId: v.optional(v.string()),
+  },
+  handler: async (ctx, { designSystemId, devServer, machineId }) => {
+    const row = await ctx.db.get(designSystemId);
+    if (!row) return;
+    const { userId } = await requireMembership(ctx, row.workspaceId, 'editor');
+    const existing = await ctx.db
+      .query('personalDevServers')
+      .withIndex('by_design_system_user', (q) =>
+        q.eq('designSystemId', designSystemId).eq('userId', userId).eq('machineId', machineId),
+      )
+      .first();
+    if (!devServer) {
+      if (existing) await ctx.db.delete(existing._id);
+      return;
+    }
+    const { basePath: _basePath, ...personal } = devServer;
+    if (existing) await ctx.db.patch(existing._id, { devServer: personal });
+    else await ctx.db.insert('personalDevServers', { designSystemId, userId, machineId, devServer: personal });
+  },
+});
+
+/**
  * Token-authed sibling of `recordBuildState`. Plumbed now so the CI publish
  * path can wire it later without a schema migration. v1 of `statecraft
  * publish` doesn't call this, so CI-published rows have no `lastBuild` until
@@ -998,6 +1131,7 @@ export const remove = mutation({
     await deleteShotsFor(ctx, designSystemId);
 
     await deleteDesignSystemBody(ctx, designSystemId);
+    await deletePersonalDevServers(ctx, designSystemId);
     await ctx.db.delete(designSystemId);
 
     if (row.bundleStorageId) {
@@ -1033,7 +1167,8 @@ export const getBundleUrls = query({
   handler: async (ctx, { designSystemId }) => {
     const row = await ctx.db.get(designSystemId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    await requireMembership(ctx, row.workspaceId);
+    const { userId } = await requireMembership(ctx, row!.workspaceId);
+    const devServers = await devServersFor(ctx, row!, userId);
     // Multi-asset (code-split / Web Worker) bundle: the entry references the
     // worker + split chunks by relative URL, so it can't be served from an
     // opaque signed storage URL (siblings wouldn't resolve). Return the
@@ -1053,6 +1188,8 @@ export const getBundleUrls = query({
       return {
         js: assetUrl(row.bundleEntryPath),
         css: hasCss ? assetUrl('bundle.css') : null,
+        peers: bundlePeerUrls(row.bundleAssets ?? [], assetUrl),
+        devServers,
       };
     }
     const js = row.bundleStorageId
@@ -1061,7 +1198,12 @@ export const getBundleUrls = query({
     const css = row.bundleCssStorageId
       ? await ctx.storage.getUrl(row.bundleCssStorageId)
       : null;
-    return { js, css };
+    return {
+      js,
+      css,
+      peers: {} as Record<string, string>,
+      devServers,
+    };
   },
 });
 
@@ -2814,3 +2956,90 @@ export const _devSeedCanonicalDs = internalMutation({
   },
 });
 
+// ---------------------------------------------------------------------------
+// The `repo:` block in `statecraft.yaml`.
+
+const MANIFEST_REPO = v.object({
+  url: v.string(),
+  branch: v.optional(v.string()),
+  path: v.optional(v.string()),
+});
+
+type RepoSource = NonNullable<Doc<'designSystems'>['repoSource']>;
+
+function sameRepo(a: RepoSource | undefined, b: RepoSource): boolean {
+  return (
+    !!a &&
+    a.kind === b.kind &&
+    (a.repo ?? '') === (b.repo ?? '') &&
+    (a.host ?? '') === (b.host ?? '') &&
+    (a.repoPath ?? '') === (b.repoPath ?? '') &&
+    (a.ref ?? '') === (b.ref ?? '')
+  );
+}
+
+/**
+ * Make the manifest's `repo:` block the design system's repository, and fetch
+ * it when it changed. With no block, a repository the manifest set earlier
+ * stays, but the editor may change it again.
+ */
+async function applyManifestRepo(
+  ctx: MutationCtx,
+  row: Doc<'designSystems'>,
+  userId: Id<'users'>,
+  repo: { url: string; branch?: string } | null,
+  manifestPath: string | undefined,
+): Promise<void> {
+  if (!repo) {
+    if (row.repoSourceFromManifest) await ctx.db.patch(row._id, { repoSourceFromManifest: undefined });
+    return;
+  }
+  const source = repoSourceFromUrl(repo, 'manifest');
+  const changed = !sameRepo(row.repoSource, source) || (manifestPath !== undefined && manifestPath !== row.manifestPath);
+  if (!changed && row.repoSourceFromManifest) return;
+  await ctx.db.patch(row._id, {
+    repoSource: source,
+    repoSourceFromManifest: true,
+    ...(manifestPath !== undefined ? { manifestPath } : {}),
+  });
+  if (changed) await queueRepoUpdate(ctx, row._id, userId);
+}
+
+/** Save the manifest's `repo:` block. Called by the desktop app after a publish. */
+export const setRepoFromManifest = mutation({
+  args: {
+    designSystemId: v.id('designSystems'),
+    repo: v.union(MANIFEST_REPO, v.null()),
+    manifestPath: v.optional(v.string()),
+  },
+  handler: async (ctx, { designSystemId, repo, manifestPath }) => {
+    const row = await ctx.db.get(designSystemId);
+    if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
+    const member = await requireMembership(ctx, row!.workspaceId, 'editor');
+    await applyManifestRepo(ctx, row!, member.userId, repo, manifestPath);
+  },
+});
+
+/** `setRepoFromManifest` for `statecraft publish` with a publish token. */
+export const setRepoFromManifestViaToken = mutation({
+  args: {
+    token: v.string(),
+    designSystemId: v.id('designSystems'),
+    repo: v.union(MANIFEST_REPO, v.null()),
+    manifestPath: v.optional(v.string()),
+  },
+  handler: async (ctx, { token, designSystemId, repo, manifestPath }) => {
+    const resolved = await resolveBearerToken(ctx, token);
+    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+    const row = await ctx.db.get(designSystemId);
+    if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
+    if (row!.workspaceId !== resolved!.workspaceId) {
+      throwAppError('TOKEN_INVALID', {
+        hint: 'wrong-workspace',
+        message: `Design system '${row!.slug}' is not in this token's workspace`,
+      });
+    }
+    await requireMembershipForUser(ctx, row!.workspaceId, resolved!.userId, 'editor');
+    await applyManifestRepo(ctx, row!, resolved!.userId, repo, manifestPath);
+  },
+});

@@ -13,6 +13,8 @@
 pub mod build_errors;
 pub mod bundler;
 pub mod css_engines;
+pub mod native_build;
+pub mod dev_server;
 pub mod uploader;
 pub mod utility_surface;
 pub mod workspace;

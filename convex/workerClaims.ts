@@ -17,6 +17,7 @@ import { resolveServiceToken, normalizeBearer } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import {
   WORKER_SCOPE,
+  isCodingAgentRun,
   isRunOfKind,
   newAttemptId,
   patchRun,
@@ -128,6 +129,8 @@ async function claimNext(ctx: MutationCtx, spec: ClaimSpec<RunKind>) {
     .order('asc');
   for await (const row of rows) {
     if (!isRunOfKind(row, spec.kind)) continue;
+    // The user's coding agent carries out these runs; see `agentRuns.ts`.
+    if (isCodingAgentRun(row)) continue;
     if (spec.accept && !spec.accept(row)) continue;
     const now = Date.now();
     const patch = { ...spec.patch(row, now), attemptId: newAttemptId(now), updatedAt: now };

@@ -3,7 +3,8 @@ import { useMutation } from 'convex/react';
 import { GitHubLogoIcon, DesktopIcon, Link2Icon } from '@radix-ui/react-icons';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
-import { RepoField, type GitSourceValue } from '../outbound/RepoField';
+import { RepoUrlFields } from '../git/RepoUrlFields';
+import { EMPTY_REPO_URL, isRepoUrl } from '../git/repoUrl';
 import { OutboundModalShell } from '../outbound/OutboundModalShell';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
@@ -20,15 +21,8 @@ import { Button, MenuItem, Popover, Stack, Text } from '../../ui';
 // Same shape as Handoff deliberately: one button → a destination popover → that
 // destination's modal. Two sources, and the modal falls out of which you pick.
 //
-// This RECORDS where the source lives; it does not re-read the catalogue from
-// it. Both modals say so, because the failure it prevents is quiet: connect a
-// repo whose components don't match this row's, and the inline agent goes
-// hunting for components that aren't there.
-
-// 'repo' covers every remote host — the choice between them is made INSIDE the
-// modal by `RepoField`, which only shows a host picker when more than one is
-// actually possible. A third popover row per host would have made the menu grow
-// with the provider list for no gain (issue #207).
+// A repository is the main choice: the team server fetches it, builds it and
+// keeps its dev server running. A folder only works on the machine that has it.
 type SourceKind = 'repo' | 'folder';
 
 const MENU_WIDTH = 300;
@@ -75,7 +69,7 @@ export const ConnectSourceButton: React.FC<{
         <Stack role="menu" aria-label="Source kinds">
           <MenuItem
             icon={<GitHubLogoIcon />}
-            description="Point at the repo these components live in"
+            description="Your team sees new styles straight away"
             onClick={() => {
               setMenuOpen(false);
               setPicked('repo');
@@ -87,7 +81,7 @@ export const ConnectSourceButton: React.FC<{
             icon={<DesktopIcon />}
             description={
               canUseFolder
-                ? 'Choose the checkout these components live in'
+                ? 'Only you see new styles straight away'
                 : 'Run Statecraft locally or open the desktop app to connect a folder'
             }
             disabled={!canUseFolder}
@@ -113,7 +107,6 @@ export const ConnectSourceButton: React.FC<{
         <ConnectFolderModal
           workspaceId={workspaceId}
           designSystemId={designSystemId}
-          designSystemName={designSystemName}
           onClose={() => setPicked(null)}
         />
       )}
@@ -121,12 +114,11 @@ export const ConnectSourceButton: React.FC<{
   );
 };
 
-/** Shared caveat. Connecting records a location; it does not re-read anything. */
-const MismatchNote: React.FC<{ name: string }> = ({ name }) => (
+/** What a folder connection does not give the rest of the team. */
+const FolderNote: React.FC = () => (
   <Text as="p" size="sm" tone="secondary" lineHeight="normal">
-    This records where <strong>{name}</strong>&rsquo;s components live so they can be edited and
-    handed off. It doesn&rsquo;t re-read the catalogue — so point it at the repo these components
-    actually came from. If they don&rsquo;t match, re-import the design system instead.
+    Only you will see new styles straight away. Everyone else sees them after you publish. Pull
+    requests need a repository.
   </Text>
 );
 
@@ -137,15 +129,10 @@ const ConnectRepoModal: React.FC<{
   onClose: () => void;
 }> = ({ workspaceId, designSystemId, designSystemName, onClose }) => {
   const connect = useMutation(api.designSystems.connectRepoSource);
-  const [repo, setRepo] = React.useState('');
-  const [gitSource, setGitSource] = React.useState<GitSourceValue | null>(null);
-  const [ghReady, setGhReady] = React.useState(false);
+  const [repo, setRepo] = React.useState(EMPTY_REPO_URL);
   const [submitting, setSubmitting] = React.useState(false);
   const { error, handleError, clearError } = useErrorState();
-
-  // A GitLab path may nest, so the two-segment rule is GitHub's alone.
-  const repoValid = gitSource ? true : /^[^/\s]+\/[^/\s]+$/.test(repo.trim());
-  const canSubmit = repoValid && ghReady && !submitting;
+  const canSubmit = isRepoUrl(repo.url) && !submitting;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -156,14 +143,7 @@ const ConnectRepoModal: React.FC<{
       await connect({
         workspaceId,
         designSystemId: designSystemId as Id<'designSystems'>,
-        source: gitSource
-          ? {
-              kind: 'git',
-              host: gitSource.host,
-              repoPath: gitSource.repoPath,
-              connectionId: gitSource.connectionId,
-            }
-          : { kind: 'github', repo: repo.trim() },
+        source: { kind: 'url', url: repo.url.trim(), ref: repo.branch.trim() || undefined },
       });
       onClose();
     } catch (err) {
@@ -176,7 +156,7 @@ const ConnectRepoModal: React.FC<{
   return (
     <OutboundModalShell
       title="Connect a repository"
-      subtitle="Point this design system at the repository its components are written in, so they can be edited as projects and handed off as pull or merge requests."
+      subtitle="Connect the repository these components are written in. Statecraft fetches it, builds it and keeps it running, so your team sees new styles straight away."
       onClose={onClose}
       footer={
         <>
@@ -191,15 +171,10 @@ const ConnectRepoModal: React.FC<{
     >
       <Stack as="form" id="connect-repo-form" onSubmit={submit} gap={4}>
         {error ? <ErrorBanner error={error} onDismiss={clearError} compact /> : null}
-        <MismatchNote name={designSystemName} />
-        <RepoField
-          allowed={['github', 'gitlab']}
-          value={repo}
-          onChange={setRepo}
-          gitSource={gitSource}
-          onGitSourceChange={setGitSource}
-          onReadyChange={setGhReady}
-        />
+        <RepoUrlFields value={repo} onChange={setRepo} onPanel />
+        <Text as="p" size="sm" tone="secondary" lineHeight="normal">
+          Statecraft builds <strong>{designSystemName}</strong> from this repository from now on.
+        </Text>
       </Stack>
     </OutboundModalShell>
   );
@@ -208,9 +183,8 @@ const ConnectRepoModal: React.FC<{
 const ConnectFolderModal: React.FC<{
   workspaceId: Id<'workspaces'>;
   designSystemId: string;
-  designSystemName: string;
   onClose: () => void;
-}> = ({ workspaceId, designSystemId, designSystemName, onClose }) => {
+}> = ({ workspaceId, designSystemId, onClose }) => {
   const connect = useMutation(api.designSystems.connectRepoSource);
   const [path, setPath] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
@@ -279,7 +253,7 @@ const ConnectFolderModal: React.FC<{
     >
       <Stack as="form" id="connect-folder-form" onSubmit={submit} gap={4}>
         {error ? <ErrorBanner error={error} onDismiss={clearError} compact /> : null}
-        <MismatchNote name={designSystemName} />
+        <FolderNote />
         <Stack gap={2} align="start">
           <Button variant="secondary" onClick={() => void choose()}>
             {path ? 'Choose a different folder…' : 'Choose folder…'}

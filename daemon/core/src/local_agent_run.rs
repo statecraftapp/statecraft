@@ -11,6 +11,7 @@
 //!   deeplinks (`cursor://anysphere.cursor-deeplink/prompt?text=...`,
 //!   `claude://new?q=...`).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,194 @@ pub struct LocalAgentTaskOptions {
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clear_pending_edits: Option<bool>,
+    /// Design-system import from a repository: its full https address. The
+    /// repository is cloned before the agent starts, and the agent writes the
+    /// address into `statecraft.yaml`. See [`repo_to_fetch`] and [`fetch_repo`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
+    /// Branch of `repo_url`. `None` uses the repository's default branch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo_branch: Option<String>,
+}
+
+/// Where a repository given by address is cloned for a coding-agent import:
+/// `~/.statecraft/repos/<host>/<path>`, named from the address as given.
+fn repo_folder_for(url: &str) -> Result<PathBuf> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .ok_or_else(|| anyhow::anyhow!("Give the repository's full https address, for example https://github.com/acme/ui."))?;
+    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
+    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
+    let safe = |p: &&str| *p != "." && *p != ".." && !p.contains(['\\', ':', '@', '?', '#']);
+    // The host, then at least an owner and a name.
+    if parts.len() < 3 || !parts.iter().all(safe) {
+        bail!("Give the repository's full https address, for example https://github.com/acme/ui.");
+    }
+    let home = directories::BaseDirs::new()
+        .map(|b| b.home_dir().to_path_buf())
+        .ok_or_else(|| anyhow::anyhow!("no home folder"))?;
+    let mut dir = home.join(".statecraft").join("repos");
+    for p in parts {
+        dir.push(p);
+    }
+    Ok(dir)
+}
+
+/// Can a repository at this address be fetched for a coding-agent import?
+/// The same rules `repo_folder_for` applies: an https address with an owner
+/// and a name, and no path part that could leave the clone folder.
+pub fn is_fetchable_repo_url(url: &str) -> bool {
+    repo_folder_for(url).is_ok()
+}
+
+/// The repository an import should fetch before the agent starts: given by
+/// address, with no folder.
+fn repo_to_fetch(folder: Option<&Path>, task: &LocalAgentTaskOptions) -> Option<(String, Option<String>)> {
+    let is_import = matches!(
+        task.kind,
+        LocalAgentTaskKind::DesignSystemImport | LocalAgentTaskKind::JourneyImport
+    );
+    if folder.is_some_and(|f| !f.as_os_str().is_empty()) || !is_import {
+        return None;
+    }
+    let url = task.repo_url.as_deref().map(str::trim).filter(|u| !u.is_empty())?;
+    let branch = task.repo_branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
+    Some((url.to_string(), branch.map(str::to_string)))
+}
+
+/// Run one git command, copying its progress lines into the run's detail and
+/// its stage lines into the activity log. Uses this computer's own Git sign-in,
+/// with prompts off so a missing one fails instead of waiting.
+async fn run_git_step(
+    args: Vec<String>,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    seq: &mut usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+) -> Result<()> {
+    let mut child = Command::new("git")
+        .args(&args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("running git")?;
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let mut buf = [0u8; 4096];
+    let mut pending = String::new();
+    let mut tail: Vec<String> = Vec::new();
+    let mut last_emit = 0.0;
+    loop {
+        tokio::select! {
+            read = tokio::io::AsyncReadExt::read(&mut stderr, &mut buf) => {
+                let n = read.unwrap_or(0);
+                if n == 0 { break; }
+                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                // Git rewrites its progress line with \r and ends stages with \n.
+                while let Some(i) = pending.find(['\r', '\n']) {
+                    let ended = pending.as_bytes()[i] == b'\n';
+                    let line = pending[..i].trim().to_string();
+                    pending.drain(..=i);
+                    if line.is_empty() { continue; }
+                    let mut snap = lock_recover(snapshot);
+                    snap.detail = Some(clamp_line(&line, 200));
+                    snap.updated_at_ms = now_ms();
+                    if ended {
+                        *seq += 1;
+                        let at = now_ms();
+                        snap.activities.push(LocalAgentActivity {
+                            id: format!("fetch-{seq}"),
+                            kind: "tool".to_string(),
+                            at,
+                            text: clamp_line(&line, 200),
+                            detail: None,
+                            icon: Some("download".to_string()),
+                        });
+                        if !line.starts_with("Cloning into") {
+                            tail.push(line);
+                        }
+                        if tail.len() > 6 { tail.remove(0); }
+                    }
+                    let now = now_ms();
+                    if ended || now - last_emit > 250.0 {
+                        last_emit = now;
+                        let out = snap.clone();
+                        drop(snap);
+                        if let Some(cb) = on_update { cb(&out); }
+                    }
+                }
+            }
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    let _ = child.kill().await;
+                    bail!("Cancelled.");
+                }
+            }
+        }
+    }
+    let status = child.wait().await.context("running git")?;
+    if !status.success() {
+        bail!("{}", tail.join("\n"));
+    }
+    Ok(())
+}
+
+/// Clone the repository into `dir`, or bring an earlier clone up to date on
+/// the branch asked for. Git refuses rather than overwrite uncommitted changes.
+async fn fetch_repo(
+    url: &str,
+    branch: Option<&str>,
+    dir: &Path,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+) -> Result<()> {
+    let mut seq = 0usize;
+    let at = |rest: &[&str]| {
+        let mut args = vec!["-C".to_string(), dir.display().to_string()];
+        args.extend(rest.iter().map(|a| a.to_string()));
+        args
+    };
+    // A clone stopped part way, for example by a crash, has a `.git` folder
+    // but no commit. Start it again.
+    if dir.join(".git").is_dir() {
+        let has_commit = Command::new("git")
+            .args(["-C", &dir.display().to_string(), "rev-parse", "--verify", "HEAD"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|s| s.success());
+        if !has_commit {
+            std::fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
+        }
+    }
+    let steps = if dir.join(".git").is_dir() {
+        let mut steps = vec![at(&["fetch", "--progress", "origin"])];
+        if let Some(b) = branch {
+            steps.push(at(&["checkout", b]));
+        }
+        steps.push(at(&["pull", "--ff-only", "--progress"]));
+        steps
+    } else {
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut args = vec!["clone".to_string(), "--progress".to_string()];
+        if let Some(b) = branch {
+            args.extend(["--branch".to_string(), b.to_string()]);
+        }
+        args.extend(["--".to_string(), url.to_string(), dir.display().to_string()]);
+        vec![args]
+    };
+    for step in steps {
+        run_git_step(step, snapshot, &mut seq, cancel_rx, on_update).await?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +262,9 @@ pub enum LocalAgentRunState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalAgentPhase {
+    /// Cloning or updating the repository given by address. Only runs given
+    /// `repo_url` have this step.
+    Fetch,
     Survey,
     Manifest,
     Check,
@@ -116,6 +308,16 @@ pub struct LocalAgentRunSnapshot {
     pub created_project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_text: Option<String>,
+    /// The repository address this run fetches first, when it was given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
+    /// The Statecraft import run the agent started (`start_design_system_import`
+    /// or `start_journey_import`), and the editor page that shows it. The user
+    /// reviews and publishes there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_run_url: Option<String>,
     pub activities: Vec<LocalAgentActivity>,
 }
 
@@ -227,13 +429,44 @@ fn build_handoff_args_hint(task: &LocalAgentTaskOptions) -> String {
     parts.join(", ")
 }
 
+/// A value quoted as a JSON string, so it cannot break out of the prompt's
+/// argument list.
+fn json_quote(raw: &str) -> String {
+    serde_json::to_string(raw).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Who runs the task and in which folder, for the prompt.
+struct PromptAgent<'a> {
+    /// The coding agent's name, for example "Claude Code". The agent passes it
+    /// to Statecraft as `agentName`, and the run page shows it.
+    label: &'a str,
+    /// The folder's name, used when there is no repository address.
+    folder_name: &'a str,
+}
+
 fn build_task_prompt(
     workspace_ref: Option<&str>,
     task: &LocalAgentTaskOptions,
     folder_for_desktop: Option<&Path>,
     is_scratch: bool,
+    agent: &PromptAgent<'_>,
 ) -> String {
     let ws = workspace_ref.map(str::trim).filter(|s| !s.is_empty());
+    let label = json_quote(agent.label);
+    let source_args = match task.repo_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+        Some(url) => {
+            let branch = task
+                .repo_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(|b| format!(", branch {}", json_quote(b)))
+                .unwrap_or_default();
+            format!("repoUrl {}{branch}", json_quote(url))
+        }
+        None => format!("folderName {}", json_quote(agent.folder_name)),
+    };
+    let ws_arg = ws.map(|w| format!(", workspaceId {}", json_quote(w))).unwrap_or_default();
     let target_clause = match folder_for_desktop {
         Some(folder) if !is_scratch => format!("the repository at `{}`", folder.display()),
         _ => "this repository".to_string(),
@@ -245,24 +478,31 @@ fn build_task_prompt(
                 Some(w) => format!(" into Statecraft workspace `{w}`"),
                 None => " into Statecraft".to_string(),
             };
+            let repo_clause = match task.repo_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+                Some(url) => {
+                    let branch = task
+                        .repo_branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(|b| format!(", branch `{b}`"))
+                        .unwrap_or_default();
+                    format!(
+                        " The repository's address is `{url}`{branch}. Add it to `statecraft.yaml` as the `repo:` block, exactly as given."
+                    )
+                }
+                None => String::new(),
+            };
             format!(
                 "Import {target_clause}'s React or Vue components{ws_clause} using the `statecraft` MCP server: \
-                 call `design_system_guide` first, inspect the codebase and write `statecraft.yaml` (`source: {{ live: true }}`), \
-                 verify it with `check_local_design_system` (fixing any schema, alias, CSS, or frame provider issues until clean), \
-                 and publish it with `publish_local_design_system`."
+                 1) call `start_design_system_import` with agentName {label}, {source_args}{ws_arg}, and give the user the run link it returns; \
+                 2) call `design_system_guide`, inspect the codebase and write `statecraft.yaml` (`source: {{ live: true }}`); \
+                 3) run `check_local_design_system` with the runId until it passes (fixing any schema, alias, CSS, or frame provider issues), calling `report_import_progress` with a short line at each step; \
+                 4) call `wait_for_user` with the runId, again each time it says \"waiting\", while the user reviews the import in Statecraft; on \"change\", make the changes, check again and wait again; \
+                 5) only when it says \"publish\", call `publish_local_design_system` with the runId.{repo_clause}"
             )
         }
         LocalAgentTaskKind::JourneyImport => {
-            let ws_hint = ws
-                .map(|w| format!("workspaceId `{w}`"))
-                .unwrap_or_else(|| "the user's workspace from `list_workspaces`".to_string());
-            let ds_hint = task
-                .design_system_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|d| format!("designSystemId `{d}`"))
-                .unwrap_or_else(|| "an installed design system from `list_workspaces` (or import the repository's components first if none exists)".to_string());
             let name_hint = task
                 .project_name
                 .as_deref()
@@ -276,14 +516,29 @@ fn build_task_prompt(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("the primary user flow in this application");
+            let ds_arg = task
+                .design_system_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|d| format!(", designSystemId {}", json_quote(d)))
+                .unwrap_or_default();
+            let journey_arg = task
+                .project_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|n| format!(", journeyName {}", json_quote(n)))
+                .unwrap_or_default();
             format!(
                 "Import a user journey from {target_clause} into Statecraft using the `statecraft` MCP server (do not modify repository files): \
                  1) call `journey_import_guide` first; \
-                 2) inspect {target_clause}'s routes, pages, layout chrome, and copy for: {focus}; \
-                 3) create a new project via `create_project` using {ws_hint} and {ds_hint}.{name_hint} \
-                 4) call `read_design_system` on the new `projectId` and author each key screen in the flow via `commit_state` (using only components in `scope:`); \
-                 5) wire interactive transitions (`data-transition`) across states via `commit_transition` and `commit_state`; \
-                 6) call `editor_link` and summarize the imported states."
+                 2) call `start_journey_import` with agentName {label}, {source_args}{ws_arg}{ds_arg}{journey_arg}, and give the user the run link it returns. Pass journeyName when the request below names a single journey. Without a journey name, propose the main journeys with `propose_journeys` and call `wait_for_user` (again each time it says \"waiting\") until the user picks; \
+                 3) inspect {target_clause}'s routes, pages, layout chrome, and copy for: {focus}; \
+                 4) for each journey, call `create_project` with that journey's runId.{name_hint} \
+                 5) call `read_design_system` on the new `projectId` and author each key screen in the flow via `commit_state` (using only components in `scope:`), calling `report_import_progress` with a short line as you go; \
+                 6) wire interactive transitions (`data-transition`) across states via `commit_transition` and `commit_state`; \
+                 7) call `finish_import` with the runId and a one-line summary, then call `editor_link` and summarize the imported states."
             )
         }
         LocalAgentTaskKind::HandoffPlan => {
@@ -479,8 +734,11 @@ pub fn start(
     let label = client_label_for(&spec.client_id)?;
     let task_kind = spec.task.kind;
 
+    let fetch = repo_to_fetch(spec.folder.as_deref(), &spec.task);
     let (folder, is_scratch) = match spec.folder.as_deref() {
         Some(raw) if !raw.as_os_str().is_empty() => (validate_import_folder(raw)?, false),
+        // Statecraft makes this folder itself, so it needs no picker approval.
+        _ if fetch.is_some() => (repo_folder_for(&fetch.as_ref().expect("checked").0)?, false),
         _ if matches!(
             task_kind,
             LocalAgentTaskKind::EditorChat | LocalAgentTaskKind::HandoffPlan
@@ -525,20 +783,31 @@ pub fn start(
         started_at_ms,
         updated_at_ms: started_at_ms,
         state: LocalAgentRunState::Running,
-        phase: LocalAgentPhase::Survey,
-        headline: format!("Starting {label}…"),
-        detail: Some(initial_detail_for(task_kind, &repo_name, is_scratch)),
+        phase: if fetch.is_some() { LocalAgentPhase::Fetch } else { LocalAgentPhase::Survey },
+        headline: if fetch.is_some() {
+            "Fetching the repository…".to_string()
+        } else {
+            format!("Starting {label}…")
+        },
+        detail: Some(match &fetch {
+            Some((url, _)) => url.clone(),
+            None => initial_detail_for(task_kind, &repo_name, is_scratch),
+        }),
         error: None,
         created_project_id: None,
         result_text: None,
+        repo_url: fetch.as_ref().map(|(url, _)| url.clone()),
+        import_run_id: None,
+        import_run_url: None,
         activities: vec![LocalAgentActivity {
             id: "act-0".to_string(),
             kind: "phase".to_string(),
             at: started_at_ms,
-            text: if is_scratch {
-                format!("Started {label}")
-            } else {
-                format!("Started {label} in {repo_name}")
+            text: match (&fetch, is_scratch) {
+                (Some((url, Some(b))), _) => format!("Fetching {url}, branch {b}"),
+                (Some((url, None)), _) => format!("Fetching {url}"),
+                (None, true) => format!("Started {label}"),
+                (None, false) => format!("Started {label} in {repo_name}"),
             },
             detail: (!is_scratch).then(|| folder.display().to_string()),
             icon: None,
@@ -556,100 +825,109 @@ pub fn start(
         cb(&initial);
     }
 
-    match spec.client_id.as_str() {
-        "cursor" => {
-            let prompt = build_task_prompt(
-                spec.workspace_ref.as_deref(),
-                &spec.task,
-                None,
-                is_scratch,
-            );
-            let deeplink = format!(
-                "cursor://anysphere.cursor-deeplink/prompt?text={}",
-                percent_encode_query(&prompt)
-            );
-            if !is_scratch {
-                let _ = open_os_target(&folder.display().to_string(), Some("Cursor"));
-            }
-            open_os_target(&deeplink, None)
-                .context("opening Cursor prompt deeplink (`cursor://`)")?;
+    let external = matches!(spec.client_id.as_str(), "cursor" | "claude-desktop");
+    let on_update = spec.on_update;
+    let workspace_ref = spec.workspace_ref;
+    let task = spec.task;
+    let client_id = spec.client_id;
 
-            let mut snap = lock_recover(&snapshot);
-            snap.state = LocalAgentRunState::LaunchedExternal;
-            snap.phase = LocalAgentPhase::Publish;
-            snap.headline = "Opened in Cursor.".to_string();
-            snap.detail = Some(external_detail_for(task_kind, "Cursor Composer"));
-            let ts = now_ms();
-            snap.updated_at_ms = ts;
-            snap.activities.push(LocalAgentActivity {
-                id: "act-1".to_string(),
-                kind: "tool".to_string(),
-                at: ts,
-                text: "Opened Cursor with prompt pre-filled".to_string(),
-                detail: None,
-                icon: Some("laptop".to_string()),
-            });
-            let done_snap = snap.clone();
-            drop(snap);
-            if let Some(cb) = spec.on_update.as_ref() {
-                cb(&done_snap);
-            }
-            return Ok((handle, Box::pin(async move { done_snap })));
-        }
-        "claude-desktop" => {
-            let prompt = build_task_prompt(
-                spec.workspace_ref.as_deref(),
-                &spec.task,
-                Some(&folder),
-                is_scratch,
-            );
-            let deeplink = format!("claude://new?q={}", percent_encode_query(&prompt));
-            open_os_target(&deeplink, None)
-                .context("opening Claude Desktop deeplink (`claude://`)")?;
-
-            let mut snap = lock_recover(&snapshot);
-            snap.state = LocalAgentRunState::LaunchedExternal;
-            snap.phase = LocalAgentPhase::Publish;
-            snap.headline = "Opened in Claude Desktop.".to_string();
-            snap.detail = Some(external_detail_for(task_kind, "Claude Desktop"));
-            let ts = now_ms();
-            snap.updated_at_ms = ts;
-            snap.activities.push(LocalAgentActivity {
-                id: "act-1".to_string(),
-                kind: "tool".to_string(),
-                at: ts,
-                text: "Opened Claude Desktop with prompt pre-filled".to_string(),
-                detail: None,
-                icon: Some("laptop".to_string()),
-            });
-            let done_snap = snap.clone();
-            drop(snap);
-            if let Some(cb) = spec.on_update.as_ref() {
-                cb(&done_snap);
-            }
-            return Ok((handle, Box::pin(async move { done_snap })));
-        }
-        _ => {}
+    if external && fetch.is_none() {
+        let done = open_external(
+            &client_id, task_kind, workspace_ref.as_deref(), &task, &folder, is_scratch, &snapshot, on_update.as_ref(),
+        )?;
+        return Ok((handle, Box::pin(async move { done })));
     }
 
-    let cli_bin = mcp_config::find_agent_cli_binary(&spec.client_id, None).ok_or_else(|| {
+    let cli_bin = if external { None } else { Some(mcp_config::find_agent_cli_binary(&client_id, None).ok_or_else(|| {
         anyhow::anyhow!(
             "{label} CLI executable was not found on this machine. Install `{}` first or pick another coding agent.",
-            if spec.client_id == "claude-code" { "claude" } else { "codex" }
+            if client_id == "claude-code" { "claude" } else { "codex" }
         )
-    })?;
+    })?) };
 
-    let prompt = build_task_prompt(spec.workspace_ref.as_deref(), &spec.task, None, is_scratch);
+    let prompt = build_task_prompt(
+        workspace_ref.as_deref(),
+        &task,
+        None,
+        is_scratch,
+        &PromptAgent { label, folder_name: &repo_name },
+    );
     let snap_for_task = Arc::clone(&snapshot);
-    let client_id = spec.client_id;
-    let on_update = spec.on_update;
+    let mut cancel_rx = cancel_rx;
 
     let fut = Box::pin(async move {
+        if let Some((url, branch)) = &fetch {
+            if let Err(err) =
+                fetch_repo(url, branch.as_deref(), &folder, &snap_for_task, &mut cancel_rx, on_update.as_ref()).await
+            {
+                let cancelled = *cancel_rx.borrow();
+                let mut snap = lock_recover(&snap_for_task);
+                snap.state = if cancelled { LocalAgentRunState::Cancelled } else { LocalAgentRunState::Failed };
+                snap.headline = if cancelled {
+                    "Cancelled.".to_string()
+                } else {
+                    "Could not fetch the repository.".to_string()
+                };
+                snap.error = (!cancelled).then(|| {
+                    format!(
+                        "Check the address, and that Git on this computer can sign in to {url}.\n\n{}",
+                        format!("{err:#}").trim()
+                    )
+                });
+                snap.updated_at_ms = now_ms();
+                let out = snap.clone();
+                drop(snap);
+                if let Some(cb) = on_update.as_ref() {
+                    cb(&out);
+                }
+                return out;
+            }
+            let mut snap = lock_recover(&snap_for_task);
+            snap.phase = LocalAgentPhase::Survey;
+            snap.headline = format!("Starting {label}…");
+            snap.detail = Some(initial_detail_for(task_kind, &repo_name, is_scratch));
+            let at = now_ms();
+            snap.updated_at_ms = at;
+            snap.activities.push(LocalAgentActivity {
+                id: "fetch-done".to_string(),
+                kind: "phase".to_string(),
+                at,
+                text: format!("Started {label} in {repo_name}"),
+                detail: Some(folder.display().to_string()),
+                icon: None,
+            });
+            let out = snap.clone();
+            drop(snap);
+            if let Some(cb) = on_update.as_ref() {
+                cb(&out);
+            }
+        }
+        if external {
+            return match open_external(
+                &client_id, task_kind, workspace_ref.as_deref(), &task, &folder, is_scratch, &snap_for_task,
+                on_update.as_ref(),
+            ) {
+                Ok(done) => done,
+                Err(err) => {
+                    let mut snap = lock_recover(&snap_for_task);
+                    snap.state = LocalAgentRunState::Failed;
+                    snap.headline = format!("Could not open {label}.");
+                    snap.error = Some(format!("{err:#}"));
+                    snap.updated_at_ms = now_ms();
+                    let out = snap.clone();
+                    drop(snap);
+                    if let Some(cb) = on_update.as_ref() {
+                        cb(&out);
+                    }
+                    out
+                }
+            };
+        }
         run_cli_subprocess(
             &client_id,
             task_kind,
             is_scratch,
-            &cli_bin,
+            cli_bin.as_deref().expect("CLI agents have a binary"),
             &statecraft_cmd,
             &folder,
             &prompt,
@@ -791,6 +1069,103 @@ fn configure_codex_args(
         cmd.arg("--skip-git-repo-check");
     }
     cmd.args(["-C", &folder.display().to_string(), prompt]);
+}
+
+/// Open Cursor or Claude Desktop with the prompt filled in. The run ends
+/// there: the person carries on in that app.
+#[allow(clippy::too_many_arguments)]
+fn open_external(
+    client_id: &str,
+    task_kind: LocalAgentTaskKind,
+    workspace_ref: Option<&str>,
+    task: &LocalAgentTaskOptions,
+    folder: &Path,
+    is_scratch: bool,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+) -> Result<LocalAgentRunSnapshot> {
+    let (agent_label, folder_name) = {
+        let snap = lock_recover(snapshot);
+        (snap.client_label.clone(), snap.repo_name.clone())
+    };
+    let agent = PromptAgent { label: &agent_label, folder_name: &folder_name };
+    match client_id {
+        "cursor" => {
+            let prompt = build_task_prompt(
+                workspace_ref,
+                task,
+                None,
+                is_scratch,
+                &agent,
+            );
+            let deeplink = format!(
+                "cursor://anysphere.cursor-deeplink/prompt?text={}",
+                percent_encode_query(&prompt)
+            );
+            if !is_scratch {
+                let _ = open_os_target(&folder.display().to_string(), Some("Cursor"));
+            }
+            open_os_target(&deeplink, None)
+                .context("opening Cursor prompt deeplink (`cursor://`)")?;
+
+            let mut snap = lock_recover(snapshot);
+            snap.state = LocalAgentRunState::LaunchedExternal;
+            snap.phase = LocalAgentPhase::Publish;
+            snap.headline = "Opened in Cursor.".to_string();
+            snap.detail = Some(external_detail_for(task_kind, "Cursor Composer"));
+            let ts = now_ms();
+            snap.updated_at_ms = ts;
+            snap.activities.push(LocalAgentActivity {
+                id: "act-1".to_string(),
+                kind: "tool".to_string(),
+                at: ts,
+                text: "Opened Cursor with prompt pre-filled".to_string(),
+                detail: None,
+                icon: Some("laptop".to_string()),
+            });
+            let done_snap = snap.clone();
+            drop(snap);
+            if let Some(cb) = on_update {
+                cb(&done_snap);
+            }
+            Ok(done_snap)
+        }
+        "claude-desktop" => {
+            let prompt = build_task_prompt(
+                workspace_ref,
+                task,
+                Some(folder),
+                is_scratch,
+                &agent,
+            );
+            let deeplink = format!("claude://new?q={}", percent_encode_query(&prompt));
+            open_os_target(&deeplink, None)
+                .context("opening Claude Desktop deeplink (`claude://`)")?;
+
+            let mut snap = lock_recover(snapshot);
+            snap.state = LocalAgentRunState::LaunchedExternal;
+            snap.phase = LocalAgentPhase::Publish;
+            snap.headline = "Opened in Claude Desktop.".to_string();
+            snap.detail = Some(external_detail_for(task_kind, "Claude Desktop"));
+            let ts = now_ms();
+            snap.updated_at_ms = ts;
+            snap.activities.push(LocalAgentActivity {
+                id: "act-1".to_string(),
+                kind: "tool".to_string(),
+                at: ts,
+                text: "Opened Claude Desktop with prompt pre-filled".to_string(),
+                detail: None,
+                icon: Some("laptop".to_string()),
+            });
+            let done_snap = snap.clone();
+            drop(snap);
+            if let Some(cb) = on_update {
+                cb(&done_snap);
+            }
+            Ok(done_snap)
+        }
+        _ => unreachable!("only external clients"),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -937,7 +1312,6 @@ async fn run_cli_subprocess(
             snap.created_project_id = parser_state.created_project_id.clone();
         }
 
-        let sidecar_exists = !is_scratch && folder.join(".statecraft/live.json").is_file();
         let exit_ok = exit_status.is_some_and(|s| s.success());
 
         if let Some(err_msg) = parser_state.explicit_error.take() {
@@ -960,7 +1334,7 @@ async fn run_cli_subprocess(
                 });
             snap.error = Some(fallback);
         } else {
-            finalize_task_verdict(&mut snap, &parser_state, task_kind, sidecar_exists);
+            finalize_task_verdict(&mut snap, &parser_state, task_kind);
         }
         snap.clone()
     };
@@ -975,11 +1349,10 @@ fn finalize_task_verdict(
     snap: &mut LocalAgentRunSnapshot,
     tracker: &StreamTracker,
     task_kind: LocalAgentTaskKind,
-    sidecar_exists: bool,
 ) {
     match task_kind {
         LocalAgentTaskKind::DesignSystemImport => {
-            if tracker.saw_publish_call || sidecar_exists {
+            if tracker.publish_succeeded {
                 snap.state = LocalAgentRunState::Succeeded;
                 snap.phase = LocalAgentPhase::Publish;
                 snap.headline = "Published components to workspace.".to_string();
@@ -996,7 +1369,9 @@ fn finalize_task_verdict(
             }
         }
         LocalAgentTaskKind::JourneyImport => {
-            if snap.created_project_id.is_some() || tracker.saw_state_commit {
+            if tracker.finish_succeeded
+                || (snap.created_project_id.is_some() && tracker.saw_state_commit)
+            {
                 snap.state = LocalAgentRunState::Succeeded;
                 snap.phase = LocalAgentPhase::Publish;
                 snap.headline = "Imported user journey into Statecraft.".to_string();
@@ -1046,7 +1421,7 @@ fn finalize_task_verdict(
             }
         }
         LocalAgentTaskKind::ComponentEdits => {
-            if tracker.saw_publish_call {
+            if tracker.publish_succeeded {
                 snap.state = LocalAgentRunState::Succeeded;
                 snap.phase = LocalAgentPhase::Publish;
                 snap.headline = "Applied component edits and republished bundle.".to_string();
@@ -1086,6 +1461,12 @@ fn finalize_task_verdict(
 struct StreamTracker {
     next_seq: usize,
     saw_publish_call: bool,
+    /// A `publish_local_design_system` call returned without an error.
+    publish_succeeded: bool,
+    /// A `finish_import` call without `failed: true` returned without an error.
+    finish_succeeded: bool,
+    /// Tool calls waiting for their result: id to (tool name, `failed` argument).
+    pending_calls: HashMap<String, (String, bool)>,
     saw_create_project_call: bool,
     saw_state_commit: bool,
     saw_repo_write: bool,
@@ -1514,6 +1895,21 @@ fn apply_tool_call(
                 Some("terminal"),
             );
         }
+        "start_design_system_import" | "start_journey_import" => {
+            snap.headline = "Starting the import in Statecraft…".to_string();
+            push_activity(
+                snap,
+                tracker,
+                "tool",
+                "Started the import in Statecraft".to_string(),
+                None,
+                Some("layers"),
+            );
+        }
+        "wait_for_user" => {
+            snap.headline = "Waiting for you in Statecraft…".to_string();
+            snap.detail = Some("Review the import on its page in Statecraft.".to_string());
+        }
         "check_local_design_system" => {
             advance_phase(snap, LocalAgentPhase::Check);
             snap.headline = "Building Vite bundle and render-checking components…".to_string();
@@ -1561,6 +1957,74 @@ fn apply_tool_call(
                 Some("terminal"),
             );
         }
+    }
+}
+
+/// Text after `marker`, up to the first character `stop` rejects.
+fn text_after(text: &str, marker: &str, keep: impl Fn(char) -> bool) -> Option<String> {
+    let idx = text.find(marker)?;
+    let value: String = text[idx + marker.len()..].chars().take_while(|c| keep(*c)).collect();
+    let value = value.trim_end_matches(['.', ',']).to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+/// The import run id and page from a `start_*_import` result. Reads the
+/// structured result when the agent's stream carries it, else the text
+/// (`Its runId is <id>. The user can follow it at <url>; ...`).
+fn import_run_from_result(structured: Option<&Value>, text: &str) -> (Option<String>, Option<String>) {
+    let field = |k: &str| {
+        structured
+            .and_then(|sc| sc.get(k))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    let id = field("runId").or_else(|| {
+        text_after(text, "Its runId is ", |c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
+    let url = field("runUrl").or_else(|| text_after(text, "follow it at ", |c| !c.is_whitespace() && c != ';'));
+    (id, url)
+}
+
+/// A Statecraft tool call came back. Records the results the verdict and the
+/// run page link depend on.
+fn apply_tool_result(
+    snap: &mut LocalAgentRunSnapshot,
+    tracker: &mut StreamTracker,
+    tool_name: &str,
+    input_failed: bool,
+    is_error: bool,
+    structured: Option<&Value>,
+    text: &str,
+) {
+    let short_name = tool_name.strip_prefix("mcp__statecraft__").unwrap_or(tool_name);
+    match short_name {
+        "publish_local_design_system" if !is_error => {
+            tracker.publish_succeeded = true;
+            snap.headline = "Published components to workspace.".to_string();
+        }
+        "publish_local_design_system" => {
+            push_activity(
+                snap,
+                tracker,
+                "tool",
+                "Publishing did not finish".to_string(),
+                Some(clamp_line(text, 240)),
+                Some("package"),
+            );
+        }
+        "start_design_system_import" | "start_journey_import" if !is_error => {
+            let (id, url) = import_run_from_result(structured, text);
+            if snap.import_run_id.is_none() {
+                snap.import_run_id = id;
+            }
+            if snap.import_run_url.is_none() {
+                snap.import_run_url = url;
+            }
+        }
+        "finish_import" if !is_error && !input_failed => {
+            tracker.finish_succeeded = true;
+        }
+        _ => {}
     }
 }
 
@@ -1613,6 +2077,14 @@ fn apply_claude_stream_line(
                         }
                         "tool_use" => {
                             if let Some(name) = block.get("name").and_then(Value::as_str) {
+                                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                    let failed = block
+                                        .get("input")
+                                        .and_then(|i| i.get("failed"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    tracker.pending_calls.insert(id.to_string(), (name.to_string(), failed));
+                                }
                                 apply_tool_call(snap, tracker, folder, name, block.get("input"));
                             }
                         }
@@ -1629,14 +2101,25 @@ fn apply_claude_stream_line(
             {
                 for block in content {
                     if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        let mut text = String::new();
                         if let Some(s) = block.get("content").and_then(Value::as_str) {
-                            inspect_tool_result_text(snap, tracker, s);
+                            text.push_str(s);
                         } else if let Some(arr) = block.get("content").and_then(Value::as_array) {
                             for item in arr {
                                 if let Some(s) = item.get("text").and_then(Value::as_str) {
-                                    inspect_tool_result_text(snap, tracker, s);
+                                    text.push_str(s);
+                                    text.push('\n');
                                 }
                             }
+                        }
+                        inspect_tool_result_text(snap, tracker, &text);
+                        let pending = block
+                            .get("tool_use_id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| tracker.pending_calls.remove(id));
+                        if let Some((name, input_failed)) = pending {
+                            let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                            apply_tool_result(snap, tracker, &name, input_failed, is_error, None, &text);
                         }
                     }
                 }
@@ -1706,14 +2189,39 @@ fn apply_codex_stream_line(
                             .and_then(Value::as_str)
                             .unwrap_or("mcp_tool");
                         apply_tool_call(snap, tracker, folder, tool, item.get("arguments"));
-                    } else if let Some(res) = item.get("result") {
-                        if let Some(content) = res.get("content").and_then(Value::as_array) {
+                    } else {
+                        let tool = item
+                            .get("tool")
+                            .or_else(|| item.get("name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("mcp_tool");
+                        let res = item.get("result");
+                        let mut text = String::new();
+                        if let Some(content) = res.and_then(|r| r.get("content")).and_then(Value::as_array) {
                             for block in content {
                                 if let Some(s) = block.get("text").and_then(Value::as_str) {
-                                    inspect_tool_result_text(snap, tracker, s);
+                                    text.push_str(s);
+                                    text.push('\n');
                                 }
                             }
                         }
+                        inspect_tool_result_text(snap, tracker, &text);
+                        let is_error = item.get("status").and_then(Value::as_str) == Some("failed")
+                            || item.get("error").is_some_and(|e| !e.is_null())
+                            || res
+                                .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        let input_failed = item
+                            .get("arguments")
+                            .and_then(|a| a.get("failed"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let structured =
+                            res.and_then(|r| r.get("structured_content").or_else(|| r.get("structuredContent")));
+                        apply_tool_result(snap, tracker, tool, input_failed, is_error, structured, &text);
+                    }
+                    if let Some(res) = item.get("result").filter(|_| event_type == "item.completed") {
                         if let Some(pid) = res
                             .get("structured_content")
                             .or_else(|| res.get("structuredContent"))
@@ -1770,6 +2278,100 @@ fn apply_codex_stream_line(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn fetch_repo_clones_then_switches_branch_and_logs_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let git = |dir: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "init.defaultBranch=main"])
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        std::fs::create_dir_all(&src).unwrap();
+        git(&src, &["init"]);
+        std::fs::write(src.join("a.txt"), "main").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-m", "main"]);
+        git(&src, &["checkout", "-b", "next"]);
+        std::fs::write(src.join("a.txt"), "next").unwrap();
+        git(&src, &["commit", "-am", "next"]);
+        git(&src, &["checkout", "main"]);
+
+        let mut snap = blank_snapshot(LocalAgentTaskKind::DesignSystemImport);
+        snap.activities.clear();
+        let snapshot = Arc::new(Mutex::new(snap));
+        let (_tx, mut rx) = watch::channel(false);
+        let dest = tmp.path().join("clone");
+        let url = src.display().to_string();
+
+        fetch_repo(&url, None, &dest, &snapshot, &mut rx, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "main");
+        assert!(
+            lock_recover(&snapshot).activities.iter().any(|a| a.text.starts_with("Cloning into")),
+            "{:?}",
+            lock_recover(&snapshot).activities
+        );
+
+        fetch_repo(&url, Some("next"), &dest, &snapshot, &mut rx, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "next");
+
+        // A clone left without a commit is cloned again.
+        let broken = tmp.path().join("broken");
+        std::fs::create_dir_all(broken.join(".git")).unwrap();
+        fetch_repo(&url, None, &broken, &snapshot, &mut rx, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(broken.join("a.txt")).unwrap(), "main");
+
+        let err = fetch_repo(&url, Some("missing"), &dest, &snapshot, &mut rx, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("missing"), "{err:#}");
+    }
+
+    #[test]
+    fn repo_folder_is_named_from_the_address() {
+        let dir = repo_folder_for("https://gitlab.example.com/acme/design/ui.git/").unwrap();
+        assert!(dir.ends_with(".statecraft/repos/gitlab.example.com/acme/design/ui"));
+    }
+
+    #[test]
+    fn repo_folder_rejects_addresses_that_are_not_plain_https() {
+        for bad in [
+            "github.com/acme/ui",
+            "http://github.com/acme/ui",
+            "https://github.com",
+            "https://github.com/../etc",
+            "https://user@github.com/acme/ui",
+            "https://github.com/acme/ui?x=1",
+        ] {
+            assert!(repo_folder_for(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn import_prompt_carries_the_repository_address() {
+        let task = LocalAgentTaskOptions {
+            kind: LocalAgentTaskKind::DesignSystemImport,
+            repo_url: Some("https://github.com/acme/ui".into()),
+            repo_branch: Some("next".into()),
+            ..Default::default()
+        };
+        let prompt = build_task_prompt(
+            None,
+            &task,
+            None,
+            false,
+            &PromptAgent { label: "Claude Code", folder_name: "acme" },
+        );
+        assert!(prompt.contains("`https://github.com/acme/ui`, branch `next`"), "{prompt}");
+        assert!(prompt.contains("`repo:` block"), "{prompt}");
+    }
+
     fn blank_snapshot(task_kind: LocalAgentTaskKind) -> LocalAgentRunSnapshot {
         LocalAgentRunSnapshot {
             run_id: "run-1".to_string(),
@@ -1787,6 +2389,9 @@ mod tests {
             error: None,
             created_project_id: None,
             result_text: None,
+            repo_url: None,
+            import_run_id: None,
+            import_run_url: None,
             activities: Vec::new(),
         }
     }
@@ -1864,7 +2469,7 @@ mod tests {
         assert_eq!(snap.phase, LocalAgentPhase::Check);
         assert!(tracker.saw_state_commit);
 
-        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::JourneyImport, false);
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::JourneyImport);
         assert_eq!(snap.state, LocalAgentRunState::Succeeded);
     }
 
@@ -1883,7 +2488,7 @@ mod tests {
         .to_string();
         apply_claude_stream_line(&mut snap, &mut tracker, root, &event);
         snap.result_text = tracker.last_full_text.clone();
-        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffPlan, false);
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffPlan);
         assert_eq!(snap.state, LocalAgentRunState::Succeeded);
         assert_eq!(snap.result_text.as_deref(), Some(long_plan.trim()));
     }
@@ -1910,5 +2515,164 @@ mod tests {
         );
         assert_eq!(snap.phase, LocalAgentPhase::Publish);
         assert!(tracker.saw_publish_call);
+    }
+
+    #[test]
+    fn design_system_import_needs_a_publish_that_returned_without_error() {
+        let root = Path::new("/tmp/acme");
+        let call = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__statecraft__publish_local_design_system","input":{"manifestPath":"/tmp/acme/statecraft.yaml","runId":"r1"}}]}}"#;
+
+        // Started but failed: not a success.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::DesignSystemImport);
+        let mut tracker = StreamTracker::default();
+        apply_claude_stream_line(&mut snap, &mut tracker, root, call);
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"The user has not pressed Publish yet."}]}}"#,
+        );
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::DesignSystemImport);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+
+        // Returned without error: success.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::DesignSystemImport);
+        let mut tracker = StreamTracker::default();
+        apply_claude_stream_line(&mut snap, &mut tracker, root, call);
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"Published `acme-ui`."}]}]}}"#,
+        );
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::DesignSystemImport);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+    }
+
+    #[test]
+    fn codex_failed_publish_is_not_a_success() {
+        let root = Path::new("/tmp/acme");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::DesignSystemImport);
+        let mut tracker = StreamTracker::default();
+        apply_codex_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"publish_local_design_system","arguments":{},"status":"failed","result":{"content":[{"type":"text","text":"Publishing failed."}],"isError":true}}}"#,
+        );
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::DesignSystemImport);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    #[test]
+    fn journey_import_needs_a_finish_or_a_project_with_states() {
+        let root = Path::new("/tmp/acme");
+
+        // A project with no states is not a success.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::JourneyImport);
+        let tracker = StreamTracker::default();
+        snap.created_project_id = Some("p1".into());
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::JourneyImport);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+
+        // finish_import without failed: success.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::JourneyImport);
+        let mut tracker = StreamTracker::default();
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"f1","name":"mcp__statecraft__finish_import","input":{"runId":"r1","message":"Built checkout"}}]}}"#,
+        );
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"f1","content":"The import is finished."}]}}"#,
+        );
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::JourneyImport);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+
+        // finish_import with failed: true is not a success.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::JourneyImport);
+        let mut tracker = StreamTracker::default();
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"f2","name":"mcp__statecraft__finish_import","input":{"runId":"r1","message":"No routes","failed":true}}]}}"#,
+        );
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"f2","content":"The import is finished."}]}}"#,
+        );
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::JourneyImport);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    #[test]
+    fn captures_the_import_run_link_from_the_start_tool() {
+        let root = Path::new("/tmp/acme");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::DesignSystemImport);
+        let mut tracker = StreamTracker::default();
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s1","name":"mcp__statecraft__start_design_system_import","input":{"agentName":"Claude Code"}}]}}"#,
+        );
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"s1","content":"Started the import. Its runId is k57abc_1. The user can follow it at https://team.example.com/w/ws1/design-system-import/k57abc_1; give them that link."}]}}"#,
+        );
+        assert_eq!(snap.import_run_id.as_deref(), Some("k57abc_1"));
+        assert_eq!(
+            snap.import_run_url.as_deref(),
+            Some("https://team.example.com/w/ws1/design-system-import/k57abc_1")
+        );
+
+        let json = serde_json::to_value(&snap).unwrap();
+        assert_eq!(json["importRunId"], "k57abc_1");
+        assert!(json["importRunUrl"].as_str().unwrap().starts_with("https://team.example.com/"));
+
+        // Codex carries the structured result.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::JourneyImport);
+        let mut tracker = StreamTracker::default();
+        apply_codex_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"item.completed","item":{"type":"mcp_tool_call","tool":"start_journey_import","arguments":{},"status":"completed","result":{"content":[{"type":"text","text":"Started."}],"structured_content":{"runId":"r9","runUrl":"https://team.example.com/w/ws1/journey-import/r9"}}}}"#,
+        );
+        assert_eq!(snap.import_run_id.as_deref(), Some("r9"));
+        assert_eq!(snap.import_run_url.as_deref(), Some("https://team.example.com/w/ws1/journey-import/r9"));
+    }
+
+    #[test]
+    fn import_prompts_start_a_run_and_quote_their_arguments() {
+        let task = LocalAgentTaskOptions {
+            kind: LocalAgentTaskKind::DesignSystemImport,
+            ..Default::default()
+        };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme \"ui\"" };
+        let prompt = build_task_prompt(Some("team"), &task, None, false, &agent);
+        assert!(prompt.contains("`start_design_system_import` with agentName \"Claude Code\""), "{prompt}");
+        assert!(prompt.contains(r#"folderName "acme \"ui\"""#), "{prompt}");
+        assert!(prompt.contains(r#"workspaceId "team""#), "{prompt}");
+        assert!(prompt.contains("`wait_for_user`"), "{prompt}");
+
+        let task = LocalAgentTaskOptions {
+            kind: LocalAgentTaskKind::JourneyImport,
+            project_name: Some("Checkout".into()),
+            ..Default::default()
+        };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("`start_journey_import`"), "{prompt}");
+        assert!(prompt.contains(r#"journeyName "Checkout""#), "{prompt}");
+        assert!(prompt.contains("`finish_import`"), "{prompt}");
     }
 }

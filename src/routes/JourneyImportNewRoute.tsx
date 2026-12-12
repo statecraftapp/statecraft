@@ -5,6 +5,7 @@ import { ImportFromRepoForm } from '../components/journeyImport/ImportFromRepoFo
 import { LocalAgentJourneyImportForm } from '../components/journeyImport/LocalAgentJourneyImportForm';
 import { ImportSourceLanding } from '../components/git/ImportSourceLanding';
 import type { ImportSource } from '../components/git/importSources';
+import { TeamServerImportStart } from '../components/imports/TeamServerImportStart';
 import { canManageLocalMachine } from '../lib/localMachine';
 import { Page, Stack } from '../ui';
 
@@ -64,18 +65,27 @@ export function JourneyImportNewRoute() {
               onSourceChange={setSource}
               onCancel={handleCancel}
             />
-          ) : source ? (
+          ) : source && source !== 'folder' ? (
             <ImportFromRepoForm
               workspaceId={wsId}
               source={source}
               onSourceChange={setSource}
               onCancel={handleCancel}
             />
-          ) : (
+          ) : localMachine ? (
             <ImportSourceLanding
               title="Import a journey"
               blurb="Point the agent at your code and it rebuilds a real user journey as an editable Statecraft project."
               onPick={setSource}
+            />
+          ) : (
+            // A browser on a team server: the user's own coding agent first,
+            // then the imports that run on the server.
+            <TeamServerImportStart
+              workspaceId={wsId}
+              kind="journey"
+              onPickSource={setSource}
+              onCancel={handleCancel}
             />
           )}
         </Page>

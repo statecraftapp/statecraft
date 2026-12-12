@@ -318,6 +318,11 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     .withIndex('by_user', (q) => q.eq('userId', userId))
     .collect();
   for (const p of prefs) await ctx.db.delete(p._id);
+  const agentConnections = await ctx.db
+    .query('codingAgentConnections')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect();
+  for (const c of agentConnections) await ctx.db.delete(c._id);
 
   const notifs = await ctx.db
     .query('notifications')

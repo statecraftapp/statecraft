@@ -1,0 +1,385 @@
+// "Update from repo": keep a clone of a design system's repo, publish it, and
+// run its dev server. See `convex/repoUpdates.ts` for the request side.
+//
+// Each update makes a fresh clone in its own folder, publishes from it, then
+// moves the dev server over and deletes the previous clone. A failed update
+// leaves the previous clone and dev server running.
+//
+// Dev servers live outside any run, for as long as the worker runs. When the
+// worker starts it starts them again from the clones it kept.
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile } from 'node:child_process';
+import { promises as fs, existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { createServer } from 'node:net';
+import path from 'node:path';
+import { promisify } from 'node:util';
+import type { ConvexHttpClient } from 'convex/browser';
+import type { FunctionReturnType } from 'convex/server';
+import { api } from '../../../../convex/_generated/api.js';
+import type { Id } from '../../../../convex/_generated/dataModel.js';
+import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
+import { buildChildEnv } from '../childEnv.js';
+import { log } from '../log.js';
+import { cloneTargetFor, credentialFrom, shallowCloneRepo } from '../repoIngest/git.js';
+import { pickLastJsonLine, spawnAndCollect } from '../dsImport/processPublishRun.js';
+
+const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
+const PUBLISH_TIMEOUT_MS = 30 * 60 * 1000;
+const SERVE_START_TIMEOUT_MS = 2 * 60 * 1000;
+const READY_PREFIX = 'STATECRAFT_SERVE_READY ';
+
+/** Where clones are kept. One folder per design system, one per update in it. */
+const ROOT = process.env.STATECRAFT_HOSTED_DIR ?? path.join(homedir(), 'statecraft-hosted');
+
+/** Set on a team server, where browsers reach dev servers through the proxy. */
+const BEHIND_PROXY = process.env.STATECRAFT_DEV_SERVER_PROXY === '1';
+
+const exec = promisify(execFile);
+
+interface DevServerRecord {
+  origin: string;
+  entry: string;
+  peers: Array<{ specifier: string; path: string }>;
+  preambles: string[];
+  startedAtMs: number;
+  basePath?: string;
+}
+
+interface Hosted {
+  child: ChildProcess;
+  cloneDir: string;
+}
+
+const hosted = new Map<string, Hosted>();
+
+export interface HostingDeps {
+  raw: ConvexHttpClient;
+  serviceToken: string;
+  pollIntervalMs: number;
+  isShuttingDown: () => boolean;
+}
+
+/** How often the worker checks that every connected repo has a dev server. */
+const RECONCILE_INTERVAL_MS = 30 * 1000;
+/** A dev server that fails to start, or stops, is started again after this. */
+const RESTART_AFTER_MS = 2 * 60 * 1000;
+const lastStartAt = new Map<string, number>();
+
+/**
+ * Keep a dev server running for every design system connected to a repo, and
+ * handle update requests, until shutdown.
+ */
+export async function runHosting(deps: HostingDeps): Promise<void> {
+  const { raw, serviceToken } = deps;
+  try {
+    await raw.mutation(api.repoUpdates.startHosting, { serviceToken });
+  } catch (err) {
+    log.errorWithCause('hosting: start failed', err);
+  }
+
+  let nextReconcileAt = 0;
+  while (!deps.isShuttingDown()) {
+    if (Date.now() >= nextReconcileAt) {
+      await reconcile(deps).catch((err) => log.errorWithCause('hosting: reconcile failed', err));
+      nextReconcileAt = Date.now() + RECONCILE_INTERVAL_MS;
+    }
+    try {
+      const claimed = await raw.mutation(api.repoUpdates.claimRepoUpdate, { serviceToken });
+      if (claimed) {
+        await processUpdate(deps, claimed);
+        continue;
+      }
+    } catch (err) {
+      log.errorWithCause('hosting: claim failed', err);
+    }
+    await new Promise((r) => setTimeout(r, deps.pollIntervalMs));
+  }
+}
+
+/**
+ * Start the dev servers that should be running and are not, stop the ones
+ * for design systems no longer connected, and delete their clones. Convex
+ * queues an update for each connected design system with no clone.
+ */
+async function reconcile(deps: HostingDeps): Promise<void> {
+  const { raw, serviceToken } = deps;
+  const clones: string[] = [];
+  for (const id of await fs.readdir(ROOT).catch(() => [] as string[])) {
+    if (await latestClone(ROOT, id)) clones.push(id);
+  }
+  const { serve, connected } = await raw.mutation(api.repoUpdates.reconcileHosting, { serviceToken, clones });
+
+  const keep = new Set<string>(connected);
+  for (const id of await fs.readdir(ROOT).catch(() => [] as string[])) {
+    if (keep.has(id)) continue;
+    const running = hosted.get(id);
+    if (running) {
+      hosted.delete(id);
+      running.child.kill('SIGTERM');
+    }
+    await fs.rm(path.join(ROOT, id), { recursive: true, force: true });
+    log.info('hosting: removed a design system that is no longer connected', { designSystemId: id });
+  }
+
+  for (const ds of serve) {
+    if (deps.isShuttingDown()) return;
+    if (hosted.has(ds.designSystemId)) continue;
+    if (Date.now() - (lastStartAt.get(ds.designSystemId) ?? 0) < RESTART_AFTER_MS) continue;
+    const cloneDir = await latestClone(ROOT, ds.designSystemId);
+    if (!cloneDir) continue;
+    lastStartAt.set(ds.designSystemId, Date.now());
+    try {
+      await startDevServer(deps, ds.designSystemId, ds.slug, path.join(cloneDir, ds.manifestPath));
+      log.info('hosting: dev server started', { designSystemId: ds.designSystemId });
+    } catch (err) {
+      log.errorWithCause('hosting: dev server did not start', err, { designSystemId: ds.designSystemId });
+    }
+  }
+}
+
+/** Stop every dev server. Called on worker shutdown. */
+export function stopAllDevServers(): void {
+  for (const { child } of hosted.values()) child.kill('SIGTERM');
+  hosted.clear();
+}
+
+type Claimed = NonNullable<FunctionReturnType<typeof api.repoUpdates.claimRepoUpdate>>;
+
+async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void> {
+  const { raw, serviceToken } = deps;
+  const { designSystemId, attemptId, slug } = claimed;
+  const finish = (fields: { ok: boolean; error?: string; commit?: string; tokenIdToRevoke?: Id<'workspaceApiTokens'>; devServer?: DevServerRecord | null }) =>
+    raw.mutation(api.repoUpdates.finishRepoUpdate, { serviceToken, designSystemId, attemptId, ...fields });
+
+  const target = cloneTargetFor(toRepoRef(claimed.repoSource));
+  if (!target) {
+    await finish({ ok: false, error: 'This design system is not connected to a GitHub or GitLab repository.' });
+    return;
+  }
+
+  const cloneDir = path.join(ROOT, designSystemId, attemptId);
+  let tokenId: Id<'workspaceApiTokens'> | undefined;
+  try {
+    log.info('hosting: update started', { designSystemId, slug });
+    const credential = await raw.action(api.repoUpdates.getRepoCredentialForUpdate, {
+      serviceToken,
+      designSystemId,
+      attemptId,
+    });
+    const ref = claimed.repoSource && 'ref' in claimed.repoSource ? claimed.repoSource.ref : undefined;
+    const cloned = await shallowCloneRepo({
+      ...target,
+      ref: ref || undefined,
+      credential: credentialFrom(credential),
+      runId: `hosted-${attemptId}`,
+    });
+    await fs.mkdir(path.dirname(cloneDir), { recursive: true });
+    await moveDir(cloned.repoRoot, cloneDir);
+    const commit = (await exec('git', ['rev-parse', '--short', 'HEAD'], { cwd: cloneDir })).stdout.trim();
+
+    const minted = await raw.mutation(api.repoUpdates.mintPublishTokenForUpdate, {
+      serviceToken,
+      designSystemId,
+      attemptId,
+    });
+    tokenId = minted.tokenId;
+    const manifest = path.join(cloneDir, claimed.manifestPath);
+    if (!existsSync(manifest)) {
+      // A design system an agent imported keeps its manifest in Statecraft.
+      if (!claimed.storedManifest) {
+        throw new UpdateError(`The repo has no \`${claimed.manifestPath}\` at commit ${commit}.`);
+      }
+      await fs.writeFile(manifest, claimed.storedManifest);
+    }
+    const published = await spawnAndCollect(
+      BIN,
+      ['publish', '--slug', slug, '--manifest', manifest],
+      cloneDir,
+      minted.token,
+      { timeoutMs: PUBLISH_TIMEOUT_MS },
+    );
+    if (published.kind !== 'ok') {
+      throw new UpdateError(
+        published.kind === 'timeout' ? 'Publishing took more than 30 minutes.' : `Could not run ${BIN}: ${published.message}`,
+      );
+    }
+    const payload = (pickLastJsonLine(published.stdout) ?? {}) as { status?: string; error?: { title?: string; detail?: string; suggestion?: string } };
+    if (payload.status !== 'published' && payload.status !== 'nochange') {
+      const e = payload.error ?? {};
+      throw new UpdateError(
+        [e.title, e.detail, e.suggestion].filter(Boolean).join('\n\n') || `Publishing failed. ${tail(published.stderr)}`,
+      );
+    }
+
+    // The new clone is published, so it can serve. Move the dev server over.
+    await fs.writeFile(readyMarker(cloneDir), commit);
+    let devServer: DevServerRecord | null = null;
+    try {
+      devServer = await startDevServer(deps, designSystemId, slug, manifest);
+    } catch (err) {
+      // The bundle is published, so frames still work without a dev server.
+      log.errorWithCause('hosting: dev server did not start', err, { designSystemId });
+    }
+    await finish({ ok: true, commit, tokenIdToRevoke: tokenId, devServer });
+    await removeOtherClones(ROOT, designSystemId, cloneDir);
+    log.info('hosting: update done', { designSystemId, slug, commit, devServer: Boolean(devServer) });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    log.errorWithCause('hosting: update failed', err, { designSystemId });
+    await fs.rm(cloneDir, { recursive: true, force: true }).catch(() => {});
+    await finish({ ok: false, error: message, tokenIdToRevoke: tokenId }).catch(() => {});
+  }
+}
+
+/**
+ * Start the dev server for a clone, replacing any running one for the same
+ * design system, and record it in Convex.
+ */
+async function startDevServer(
+  deps: HostingDeps,
+  designSystemId: Id<'designSystems'>,
+  slug: string,
+  manifest: string,
+): Promise<DevServerRecord> {
+  const args = ['design-system', 'serve', '--manifest', manifest, '--slug', slug, '--design-system-id', designSystemId];
+  // Behind the team server's proxy, the port is part of a path Convex signs,
+  // so pick it first.
+  let basePath: string | undefined;
+  if (BEHIND_PROXY) {
+    const port = await freePort();
+    const signed = await deps.raw.mutation(api.repoUpdates.devServerPath, {
+      serviceToken: deps.serviceToken,
+      designSystemId,
+      port,
+    });
+    if (!signed) throw new Error('This server has no DEV_SERVER_ACCESS_SECRET, so it cannot proxy dev servers.');
+    basePath = signed;
+    args.push('--port', String(port), '--base', basePath);
+  }
+  const child = spawn(BIN, args, {
+    cwd: path.dirname(manifest),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    // The dev server runs the repo's own code, so it gets no tokens.
+    env: buildChildEnv({ STATECRAFT_NON_INTERACTIVE: '1' }),
+  });
+
+  const ready = await new Promise<Omit<DevServerRecord, 'startedAtMs' | 'basePath'>>((resolve, reject) => {
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      reject(new Error(`The dev server did not start within 2 minutes. ${tail(err)}`));
+    }, SERVE_START_TIMEOUT_MS);
+    child.stderr?.on('data', (c: Buffer) => {
+      err = (err + c.toString('utf8')).slice(-8000);
+    });
+    child.stdout?.on('data', (c: Buffer) => {
+      out += c.toString('utf8');
+      const line = out.split('\n').find((l) => l.startsWith(READY_PREFIX));
+      if (!line) return;
+      clearTimeout(timer);
+      const info = JSON.parse(line.slice(READY_PREFIX.length)) as {
+        origin: string;
+        entry: string;
+        peers: Record<string, string>;
+        preambles: string[];
+      };
+      resolve({
+        origin: info.origin,
+        entry: info.entry,
+        peers: Object.entries(info.peers).map(([specifier, p]) => ({ specifier, path: p })),
+        preambles: info.preambles,
+      });
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`The dev server stopped with code ${code}. ${tail(err)}`));
+    });
+  });
+
+  const previous = hosted.get(designSystemId);
+  hosted.set(designSystemId, { child, cloneDir: path.dirname(manifest) });
+  previous?.child.kill('SIGTERM');
+
+  const record: DevServerRecord = { ...ready, startedAtMs: Date.now(), ...(basePath ? { basePath } : {}) };
+  // If it stops later, clear the record so frames use the published bundle.
+  child.removeAllListeners('exit');
+  child.on('exit', (code) => {
+    if (hosted.get(designSystemId)?.child !== child) return;
+    hosted.delete(designSystemId);
+    log.warn('hosting: dev server stopped', { designSystemId, code });
+    if (!deps.isShuttingDown()) {
+      void deps.raw
+        .mutation(api.repoUpdates.setHostedDevServer, { serviceToken: deps.serviceToken, designSystemId, devServer: null })
+        .catch(() => {});
+    }
+  });
+  await deps.raw.mutation(api.repoUpdates.setHostedDevServer, {
+    serviceToken: deps.serviceToken,
+    designSystemId,
+    devServer: record,
+  });
+  return record;
+}
+
+class UpdateError extends Error {}
+
+/** A free port on 127.0.0.1. */
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const server = createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+  });
+}
+
+/**
+ * The newest clone of a design system in `root` that published. A clone an
+ * update was still working on when the worker stopped has no marker, and is
+ * skipped.
+ */
+export async function latestClone(root: string, designSystemId: string): Promise<string | null> {
+  const dir = path.join(root, designSystemId);
+  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  let best: { dir: string; at: number } | null = null;
+  for (const name of names) {
+    const full = path.join(dir, name);
+    const marker = await fs.stat(readyMarker(full)).catch(() => null);
+    if (marker && (!best || marker.mtimeMs > best.at)) best = { dir: full, at: marker.mtimeMs };
+  }
+  return best?.dir ?? null;
+}
+
+/** Written beside a clone once it has published. Holds the commit. */
+export function readyMarker(cloneDir: string): string {
+  return `${cloneDir}.ready`;
+}
+
+/** Delete a design system's clones in `root` other than `keep` and its marker. */
+export async function removeOtherClones(root: string, designSystemId: string, keep: string): Promise<void> {
+  const dir = path.join(root, designSystemId);
+  for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
+    const full = path.join(dir, name);
+    if (full !== keep && full !== readyMarker(keep)) await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** Rename, or copy when the clone is on another disk. */
+async function moveDir(from: string, to: string): Promise<void> {
+  try {
+    await fs.rename(from, to);
+  } catch {
+    await fs.cp(from, to, { recursive: true });
+    await fs.rm(from, { recursive: true, force: true });
+  }
+}
+
+function tail(text: string): string {
+  return text.trim().split('\n').slice(-15).join('\n');
+}

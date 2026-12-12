@@ -101,6 +101,10 @@ export const CanvasDesignSystemProvider: React.FC<{ children: React.ReactNode }>
     // Only used to arm the dev stall warning below.
     let received = false
     let stallTimer: ReturnType<typeof setTimeout> | null = null
+    // The design system frames are showing. A new build of it, such as after
+    // a publish, keeps it on screen until the new build resolves, so frames
+    // are not unmounted for the pending card.
+    let readyId: string | null = null
 
     const handleSetDesignSystem = async (spec: SetDesignSystemCommand['spec']) => {
       received = true
@@ -111,6 +115,7 @@ export const CanvasDesignSystemProvider: React.FC<{ children: React.ReactNode }>
       const requestToken = ++activeRequest
 
       if (!spec) {
+        readyId = null
         setActiveAdapter(PLACEHOLDER_ADAPTER)
         setActiveAdapterStatus({ kind: 'none' })
         setSelectedAdapterId(null)
@@ -118,11 +123,15 @@ export const CanvasDesignSystemProvider: React.FC<{ children: React.ReactNode }>
       }
 
       setSelectedAdapterId(spec.id)
-      setActiveAdapterStatus({ kind: 'pending', name: spec.name })
+      if (spec.id !== readyId) {
+        readyId = null
+        setActiveAdapterStatus({ kind: 'pending', name: spec.name })
+      }
 
       const parsed = parseDesignSystemYaml(spec.yaml)
       if (!parsed.ok) {
         if (requestToken !== activeRequest) return
+        readyId = null
         setActiveAdapter(PLACEHOLDER_ADAPTER)
         setActiveAdapterStatus({
           kind: 'error',
@@ -140,6 +149,8 @@ export const CanvasDesignSystemProvider: React.FC<{ children: React.ReactNode }>
       const fetchBundleUrls: BundleUrlFetcher = async () => ({
         js: spec.bundleUrls?.jsUrl ?? null,
         css: spec.bundleUrls?.cssUrl ?? null,
+        peers: spec.bundleUrls?.peers,
+        devServers: spec.bundleUrls?.devServers ?? [],
       })
 
       // Bundle progress reporting used to bridge the parent-realm bundle
@@ -162,10 +173,12 @@ export const CanvasDesignSystemProvider: React.FC<{ children: React.ReactNode }>
           framework: adapter.framework ?? spec.framework,
           createdAt: adapter.createdAt ?? spec.createdAt,
         }
+        readyId = spec.id
         setActiveAdapter(stamped)
         setActiveAdapterStatus({ kind: 'ready', adapter: stamped })
       } catch (err) {
         if (requestToken !== activeRequest) return
+        readyId = null
         setActiveAdapter(PLACEHOLDER_ADAPTER)
         setActiveAdapterStatus({
           kind: 'error',

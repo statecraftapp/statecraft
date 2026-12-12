@@ -130,7 +130,7 @@ function servePublicSubdir(subdir: string) {
     }
     const ext = path.extname(filePath)
     const contentType =
-      ext === '.js' ? 'text/javascript; charset=utf-8'
+      ext === '.js' || ext === '.mjs' ? 'text/javascript; charset=utf-8'
       : ext === '.css' ? 'text/css; charset=utf-8'
       : ext === '.map' ? 'application/json; charset=utf-8'
       : 'application/octet-stream'
@@ -149,6 +149,9 @@ function serveBuiltinBundlesPlugin(): Plugin {
       // from `public/canvas-shims/*.js` so prod and dev resolve to the
       // same module instance the DS bundle imports.
       server.middlewares.use('/canvas-shims', servePublicSubdir('canvas-shims'))
+      // `/canvas-runtime/react-live.mjs`: the JSX compiler every React frame
+      // loads. Built by `npm run build:canvas-runtime`.
+      server.middlewares.use('/canvas-runtime', servePublicSubdir('canvas-runtime'))
     },
   }
 }

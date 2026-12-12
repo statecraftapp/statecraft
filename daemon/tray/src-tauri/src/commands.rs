@@ -189,9 +189,33 @@ fn is_app_relative_path(path: &str) -> bool {
         && !path.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
+/// The editor path of `url` when it is on the team server at `site_url`.
+/// `None` for any other site, so a run link cannot open somewhere else.
+fn team_server_path_of(site_url: &str, url: &str) -> Option<String> {
+    let base = site_url.trim_end_matches('/');
+    let rest = url.trim().strip_prefix(base)?;
+    if rest.is_empty() {
+        return Some("/".to_string());
+    }
+    is_app_relative_path(rest).then(|| rest.to_string())
+}
+
 #[cfg(test)]
 mod open_path_tests {
-    use super::is_app_relative_path;
+    use super::{is_app_relative_path, team_server_path_of};
+
+    #[test]
+    fn run_links_must_be_on_the_team_server() {
+        let site = "https://team.example.com";
+        assert_eq!(
+            team_server_path_of(site, "https://team.example.com/w/ws1/design-system-import/r1").as_deref(),
+            Some("/w/ws1/design-system-import/r1")
+        );
+        assert_eq!(team_server_path_of(site, "https://team.example.com.evil.io/w/x"), None);
+        assert_eq!(team_server_path_of(site, "https://evil.io/https://team.example.com/w"), None);
+        assert_eq!(team_server_path_of(site, "https://team.example.com//evil.io"), None);
+        assert_eq!(team_server_path_of("https://team.example.com/", "https://team.example.com/w/x").as_deref(), Some("/w/x"));
+    }
 
     #[test]
     fn accepts_editor_paths() {
@@ -622,6 +646,16 @@ pub async fn use_this_mac(
 #[tauri::command]
 pub fn open_editor_in_browser(app: AppHandle) -> Result<(), String> {
     open_in_browser(&app, "/")
+}
+
+/// Open an import run's page (`importRunUrl` from a coding-agent run) in the
+/// browser. Only a page on the signed-in team server opens.
+#[tauri::command]
+pub fn open_import_run_in_browser(app: AppHandle, url: String) -> Result<(), String> {
+    let server = deployment::team_server().ok_or("This Mac does not use a team server.")?;
+    let path = team_server_path_of(&server.site_url, &url)
+        .ok_or_else(|| format!("That link is not on {}.", server.site_url))?;
+    open_in_browser(&app, &path)
 }
 
 /// Open `path` on the team server's editor in the browser. `path` must be
@@ -1610,7 +1644,15 @@ pub async fn start_local_agent_import(
     };
 
     let task_opts = task.unwrap_or_else(LocalAgentTaskOptions::default);
-    let resolved_folder = match folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // An import given a repository address works in a clone that the run
+    // makes itself, so it needs no picker approval.
+    let fetches_repo = matches!(
+        task_opts.kind,
+        LocalAgentTaskKind::DesignSystemImport | LocalAgentTaskKind::JourneyImport
+    ) && task_opts.repo_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    let resolved_folder = if fetches_repo && folder.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none() {
+        None
+    } else { match folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
             let canon =
                 std::fs::canonicalize(raw).map_err(|_| format!("Not a folder: {raw}"))?;
@@ -1632,7 +1674,7 @@ pub async fn start_local_agent_import(
             None
         }
         None => return Err("Choose a repository folder first.".to_string()),
-    };
+    } };
 
     let cli_source = resolve_cli_source(&app);
     let (handle, fut) = statecraft_sync_core::local_agent_run::start(StartAgentImportSpec {

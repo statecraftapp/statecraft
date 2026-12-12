@@ -8,7 +8,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 
 export const NO_ANTHROPIC_KEY_MESSAGE =
-  'No Anthropic API key is set. Add your key in Account → Integrations, or ask whoever runs this server to set ANTHROPIC_API_KEY. Then try again.';
+  'No Anthropic API key is set, so this cannot run on the server. Add your key in Account → Integrations, or ask whoever runs this server to set ANTHROPIC_API_KEY. Imports also work without a key when you use your own coding agent.';
 
 export function createAnthropic(apiKey: string): Anthropic {
   if (!apiKey.trim()) {

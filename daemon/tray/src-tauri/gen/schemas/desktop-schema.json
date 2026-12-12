@@ -693,6 +693,12 @@
           "markdownDescription": "Enables the open_folder command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_import_run_in_browser command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-import-run-in-browser",
+          "markdownDescription": "Enables the open_import_run_in_browser command without any pre-configured scope."
+        },
+        {
           "description": "Enables the open_oauth_handoff command without any pre-configured scope.",
           "type": "string",
           "const": "allow-open-oauth-handoff",
@@ -961,6 +967,12 @@
           "type": "string",
           "const": "deny-open-folder",
           "markdownDescription": "Denies the open_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the open_import_run_in_browser command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-import-run-in-browser",
+          "markdownDescription": "Denies the open_import_run_in_browser command without any pre-configured scope."
         },
         {
           "description": "Denies the open_oauth_handoff command without any pre-configured scope.",

@@ -130,6 +130,25 @@ pub fn state_dir() -> Result<PathBuf> {
     Ok(home.join(STATE_DIR_NAME))
 }
 
+/// A random id for this computer, kept in `~/.statecraft/machine-id` and
+/// made on first use. It tells one person's computers apart, for example in
+/// their dev-server records. It says nothing about the computer itself.
+pub fn machine_id() -> Result<String> {
+    let path = state_dir()?.join("machine-id");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let id = existing.trim();
+        if !id.is_empty() {
+            return Ok(id.to_string());
+        }
+    }
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    std::fs::write(&path, format!("{id}\n")).with_context(|| format!("writing {}", path.display()))?;
+    Ok(id)
+}
+
 /// Absolute path to this process's credential file.
 pub fn auth_path() -> Result<PathBuf> {
     auth_path_for(current_store())

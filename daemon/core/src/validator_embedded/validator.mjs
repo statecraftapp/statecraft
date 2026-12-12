@@ -13087,6 +13087,36 @@ const BuildZ = object({
   ),
   extraPackages: record(string$1().min(1), string$1().min(1)).optional().describe(
     "npm packages installed into the BUILD SCRATCH as name → semver range. Three uses. (1) `pluginsSource` / `frameInstallSource` resolve their bare imports from the scratch, and under pnpm only a DIRECT dependency is resolvable — so a Nuxt app that gets `unplugin-vue-components` through `@nuxt/kit` cannot import it. (2) Pinning a version the repo's own config was written against (its exact `unocss`, say). (3) A package a REPO-OWNED file imports that the repo cannot resolve — Nuxt's generated `.nuxt/app.config.mjs` reaching for a transitive `defu`. That third one works because a listed package is offered to any importer as a FALLBACK: normal resolution runs first and always wins, so a package the repo can already resolve keeps its own copy and nothing is overridden. A name that is also an external (a peer like `vue`) is excluded — those resolve through the iframe importmap at render time. Adding it to the repo's package.json is not an option: the manifest exists so the working tree stays untouched."
+  ),
+  bundler: _enum(["legacy", "builtin", "vite", "webpack", "rspack", "rsbuild", "nextjs", "rollup", "tsup", "tsdown", "nuxt", "astro"]).optional().describe(
+    "Which bundler builds the design system. `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` and `astro` build with the repo's own bundler and config. React frames use the repo's own React (18 or later), and Vue frames the repo's own Vue 3. `webpack`, `rspack`, `rollup`, `tsup` and `tsdown` need `bundlerConfig`. `legacy` (the default) uses Statecraft's built-in bundler. Statecraft does not work out the bundler: name it here."
+  ),
+  bundlerConfig: string$1().min(1).optional().describe(
+    "Bundler config file, relative to the manifest. Required with `bundler: webpack`, `rspack`, `rollup`, `tsup` and `tsdown`. With `bundler: vite` or `rsbuild`, leave it out to let the bundler find its own config file. `nextjs`, `nuxt` and `astro` always use the Next, Nuxt or Astro config in `bundlerRoot`, or the folder of statecraft.yaml."
+  ),
+  bundlerConfigIndex: union([number().int().min(0), string$1().min(1)]).optional().describe(
+    "Which configuration to use when `bundlerConfig` exports more than one. For a list, give its number, counting from 0: Rollup configs often export one build for JavaScript and one for type declarations, so use the JavaScript one. For an object of configurations, give the key: electron-vite exports `main`, `preload` and `renderer`, so use `renderer`. A name also picks the configuration in a list with that `name`, such as `client` in Rsbuild."
+  ),
+  bundlerArgs: array(string$1()).optional().describe(
+    "Extra command-line arguments for a bundler config that reads the command line, for example with `process.argv` or yargs. Statecraft runs the config as its own command, such as `webpack --mode production`, `vite build --mode production` or `rollup -c rollup.config.mjs`, and adds these after it. Example: `[--env, target=lib]`. They do not change the mode: `--mode` is always `production` for the published bundle."
+  ),
+  classScanner: union([
+    _enum(["tailwind4", "tailwind3", "unocss", "panda", "none"]),
+    object({ tool: _enum(["tailwind4", "tailwind3", "unocss", "panda", "none"]), config: string$1().min(1).optional() })
+  ]).optional().describe(
+    "The CSS tool that finds class names in the repo's files, so classes typed in frames are styled straight away: `tailwind4`, `tailwind3`, `unocss`, `panda` or `none`. For Tailwind, Statecraft adds the frame folders to the stylesheets in `styles`, so list the stylesheet that loads the tool there. `tailwind3` needs the path to the Tailwind config, relative to the manifest: `{ tool: tailwind3, config: tailwind.config.js }`. For `unocss`, Statecraft passes frame code to the UnoCSS plugin in the repo's bundler config; list `uno.css` in `styles`. `panda` needs the path to the Panda config: `{ tool: panda, config: panda.config.ts }`; Statecraft runs the repo's Panda 2 or later on the frames. With tsup and tsdown only `tailwind4` is supported, and with Rollup only Tailwind. Leave it out and a class typed in a frame is styled only once a build has seen it."
+  ),
+  bundlerRoot: string$1().min(1).optional().describe(
+    "Folder the bundler runs from, relative to the manifest. Use it in a monorepo when the app's bundler config is in another package. Defaults to the manifest's folder."
+  ),
+  styles: array(string$1().min(1)).optional().describe(
+    "Global stylesheets the bundle imports, with `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`: files relative to the manifest, or package specifiers such as `@fontsource/inter`. An app usually imports these in its own entry file (for example `src/main.tsx`), which the bundle does not use. List every stylesheet that file imports, including the one with the Tailwind import."
+  ),
+  pluginFilter: object({ exclude: array(string$1().min(1)).default([]) }).optional().describe(
+    "With `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, plugins in the repo's bundler config to leave out. Name a Vite, Rollup, tsdown or tsup (esbuild) plugin by its `name`, and a webpack, Rspack, Rsbuild or Next.js plugin by its class name, such as `HtmlWebpackPlugin`. Use it for a plugin that only applies to a whole app, such as a PWA or error-upload plugin, when the build names it as the cause of a failure."
+  ),
+  devServerMemoryMb: number().int().min(256).optional().describe(
+    "With `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, the most memory in megabytes the dev server's Node process may use for JavaScript, for example 4096. Leave it out to use Node's default, which depends on the computer's memory."
   )
 }).describe(
   "CI-publish build configuration. Only consulted by `statecraft publish`; the runtime resolver ignores it."
@@ -13129,7 +13159,9 @@ const DesignSystemYamlZ = object({
   install: object({
     installCwd: string$1().optional(),
     installCommand: string$1().optional(),
-    packageManager: _enum(["npm", "pnpm", "yarn", "bun"]).optional(),
+    // `pnpm`, or `pnpm@12.3.4` to run that exact version (through Corepack
+    // for pnpm and Yarn; Bun must already be at that version).
+    packageManager: string$1().regex(/^(npm|pnpm|yarn|bun)(@[0-9A-Za-z.+-]+)?$/).optional(),
     skipInstall: boolean().optional(),
     runInstallScripts: boolean().optional(),
     workspaceBuildCommand: string$1().optional(),
@@ -13163,6 +13195,11 @@ const DesignSystemYamlZ = object({
   // Directories on Sass's load path, so a shared file's own bare
   // `@use 'abstracts/mixins'` resolves.
   scssLoadPaths: array(string$1()).optional(),
+  // Environment variables set on every process the build starts: install,
+  // workspace build, bundler and dev server. For build-time checks such as
+  // a config that throws without `DATABASE_URL`. The file is committed, so
+  // use placeholder values, not secrets.
+  env: record(string$1().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), string$1()).optional(),
   defines: array(object({ key: string$1(), value: string$1() })).optional(),
   cssEngine: string$1().optional(),
   pandaConfig: string$1().optional(),

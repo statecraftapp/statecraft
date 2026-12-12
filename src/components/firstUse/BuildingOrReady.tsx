@@ -9,6 +9,7 @@ import { isDsImportAwaitingReview } from '../../../convex/lib/dsImportPublish';
 import { FirstUseShell } from './FirstUseShell';
 import { Button, Card, Row, RunCard, Stack, Text } from '../../ui';
 import { repoSourceLabel } from '../../utils/repoSourceLabel';
+import { CodingAgentStatus } from '../runs/CodingAgentStatus';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 
 /**
@@ -78,7 +79,9 @@ export function BuildingOrReady({
   const lede = published
     ? 'Every project in this workspace can now render against your real components.'
     : awaitingReview
-      ? 'The agent finished. Check what it found, then publish it to the workspace.'
+      ? run.codingAgent
+        ? `${run.codingAgent.name} finished. Check what it found, then publish it to the workspace.`
+        : 'The agent finished. Check what it found, then publish it to the workspace.'
       : failed
         ? 'Open the run to see what went wrong. You can correct it in plain English and try again.'
         : 'This usually takes about 10 minutes.';
@@ -95,6 +98,12 @@ export function BuildingOrReady({
           elapsedSinceMs={elapsedSinceMs}
           status={status}
         />
+        <CodingAgentStatus
+          runId={run._id}
+          status={run.status}
+          codingAgent={run.codingAgent}
+          waitingForUser={awaitingReview}
+        />
         {/* The agent's own account of what it is doing. A phase track and a
             clock say "something is happening"; ten minutes of that with no
             detail reads as a hang. This is the run page's own activity log,
@@ -110,7 +119,9 @@ export function BuildingOrReady({
         {!published && !awaitingReview && !failed ? (
           <Card tone="outline" padding={4} paddingX={4.5}>
             <Text as="p" size="sm" tone="strong" lineHeight="relaxed">
-              {runtimeConfig().localMode
+              {run.codingAgent
+                ? `${run.codingAgent.name} is doing this import on your computer. Keep it open until the import is ready for you to review.`
+                : runtimeConfig().localMode
                 ? 'You can leave this page. Keep Statecraft running until the import finishes.'
                 : serverOptions?.email === true
                   ? 'You can close this tab. The import keeps running, and Statecraft will email you when it is ready.'

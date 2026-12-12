@@ -41,6 +41,7 @@ import { processPreviewRun } from './preview/processRun.js';
 import { startTrackedRun, type RunKind } from './runEnvelope.js';
 import { describeError } from './errors.js';
 import { recordFailure } from './failRun.js';
+import { runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
 
 // How long the claim has to keep failing before it is worth an alert.
 const CLAIM_ESCALATE_AFTER_MS = 5 * 60_000;
@@ -127,6 +128,18 @@ async function main() {
   };
   process.on('SIGTERM', () => onSignal('SIGTERM'));
   process.on('SIGINT', () => onSignal('SIGINT'));
+
+  // "Update from repo" and the dev servers it keeps. Not in a worker that
+  // exits when idle, since that would stop the dev servers with it.
+  const hosting =
+    config.exitAfterIdleMs > 0
+      ? Promise.resolve()
+      : runHosting({
+          raw: convex.raw,
+          serviceToken: config.serviceToken,
+          pollIntervalMs: config.pollIntervalMs,
+          isShuttingDown: () => shutdown,
+        });
 
   // Tracks the last time anything happened (a run was claimed, or a run
   // finished). Idle-exit checks `Date.now() - lastNonIdleAt` against
@@ -391,6 +404,8 @@ async function main() {
       }),
     );
   }
+  stopAllDevServers();
+  await Promise.race([hosting, sleep(1000)]);
   log.info('exit');
   process.exit(0);
 }

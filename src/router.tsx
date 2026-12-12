@@ -184,10 +184,14 @@ const projectRoute = createRoute({
 // (a hand-edited URL, a stale bookmark from before a source was renamed) to
 // `undefined`, which the route renders as the picker rather than as a broken
 // form.
+//
+// `?server` asks for the import that runs on the server, on a machine where the
+// user's coding agent would otherwise handle a repository source.
 const validateImportSearch = (
   search: Record<string, unknown>,
-): { source?: ImportSource } => ({
+): { source?: ImportSource; server?: true } => ({
   source: isImportSource(search.source) ? search.source : undefined,
+  server: search.server === true || search.server === 'true' ? true : undefined,
 });
 
 // First use. Full-screen and outside the app IA (no AppShell), so a user who

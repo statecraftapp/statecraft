@@ -9,6 +9,7 @@ import { securityHeaders } from '../lib/csp.mjs';
 import {
   createServerCanvasRoute,
   createServerEditorRoute,
+  devServerTarget,
   isConvexSitePath,
   resolveServerUrls,
   startRouter,
@@ -135,6 +136,78 @@ test('isConvexSitePath separates Convex HTTP actions from Convex API and editor 
   for (const p of nonSitePaths) {
     assert.equal(isConvexSitePath(p), false, `expected ${p} NOT to route to Convex HTTP actions`);
   }
+});
+
+test('the canvas route proxies signed /dev/ paths to dev servers, and nothing else', async (t) => {
+  const secret = 'test-dev-server-secret';
+  process.env.DEV_SERVER_ACCESS_SECRET = secret;
+  const { signedDevServerPath } = await import('../../../convex/lib/devServerAccess.ts');
+  t.after(() => {
+    delete process.env.DEV_SERVER_ACCESS_SECRET;
+  });
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-dev-proxy-test-'));
+  fs.mkdirSync(path.join(tmp, 'editor'));
+  fs.mkdirSync(path.join(tmp, 'canvas'));
+  fs.writeFileSync(path.join(tmp, 'editor', 'index.html'), '<!doctype html><head></head><body>EDITOR</body>');
+  fs.writeFileSync(path.join(tmp, 'canvas', 'canvas.html'), '<!doctype html><head></head><body>CANVAS</body>');
+  const dev = await startMockUpstream('dev');
+  const other = await startMockUpstream('other');
+  const devPort = Number(new URL(dev.url).port);
+  const otherPort = Number(new URL(other.url).port);
+  const router = await startRouter({
+    port: 0,
+    address: '127.0.0.1',
+    routes: {
+      'canvas.example.com': createServerCanvasRoute({
+        canvasRoot: path.join(tmp, 'canvas'),
+        editorRoot: path.join(tmp, 'editor'),
+        config: { version: 'test' },
+        siteUrl: other.url,
+        devServerSecret: secret,
+      }),
+    },
+  });
+  t.after(async () => {
+    await router.close();
+    await Promise.all([dev.close(), other.close()]);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  const base = await signedDevServerPath('k97dsid', devPort);
+  assert.match(base, /^\/dev\/k97dsid\/\d+\/[\w-]+\.[\w-]+\/$/);
+  assert.equal(devServerTarget(base, secret), dev.url);
+
+  // Module requests and frame posts reach the dev server with the path intact.
+  const get = await requestHttp(router.port, { host: 'canvas.example.com', path: `${base}@vite/client` });
+  assert.equal(get.status, 200);
+  assert.deepEqual(JSON.parse(get.text), { upstream: 'dev', method: 'GET', url: `${base}@vite/client`, bytes: 0 });
+  const post = await requestHttp(router.port, {
+    host: 'canvas.example.com',
+    method: 'POST',
+    path: `${base}__statecraft/frame?id=f1`,
+    body: '<Button />',
+  });
+  assert.equal(JSON.parse(post.text).bytes, 10);
+
+  // Hot updates: the websocket upgrade is proxied too.
+  const upgraded = await requestUpgrade(router.port, { host: 'canvas.example.com', path: base });
+  assert.match(upgraded, /101 Switching Protocols/);
+  assert.match(upgraded, /X-Upstream: dev/);
+
+  // A changed port, design system or signature is refused, so no other
+  // loopback port can be reached.
+  const otherPortPath = base.replace(`/${devPort}/`, `/${otherPort}/`);
+  const otherDsPath = base.replace('/k97dsid/', '/k97other/');
+  const badSig = base.replace(/\.[\w-]+\/$/, '.AAAA/');
+  for (const p of [otherPortPath, otherDsPath, badSig, '/dev/k97dsid/']) {
+    const res = await requestHttp(router.port, { host: 'canvas.example.com', path: `${p}x.js` });
+    assert.equal(res.status, 404, p);
+    const up = await requestUpgrade(router.port, { host: 'canvas.example.com', path: p });
+    assert.match(up, /404 Not Found/, p);
+  }
+  assert.equal(devServerTarget(base, 'another-secret'), null);
+  assert.equal(devServerTarget(base, undefined), null);
 });
 
 function startMockUpstream(label) {

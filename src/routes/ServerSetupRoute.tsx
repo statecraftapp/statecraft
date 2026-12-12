@@ -699,8 +699,8 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
         badge={status.set.ANTHROPIC_API_KEY ? <Ok>Set</Ok> : <Off>Not set</Off>}
         subtitle={
           status.set.ANTHROPIC_API_KEY
-            ? "Used for agent tasks by anyone who has not added their own key. Usage is billed to this key's account."
-            : 'Each person adds their own key in Account > Integrations. Set ANTHROPIC_API_KEY to share one.'
+            ? "Used for agent tasks on this server by anyone who has not added their own key. Usage is billed to this key's account."
+            : 'Not needed for imports: people can import design systems and journeys with their own coding agent. Agent tasks that run on this server need a key. Each person can add their own in Account > Integrations, or set ANTHROPIC_API_KEY to share one.'
         }
       />
       <IntegrationRow divider title="GitLab sign-in for repositories" badge={gitlab.badge}>

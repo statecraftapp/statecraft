@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { RunActivity } from '../components/runs/RunActivity';
+import { CodingAgentStatus } from '../components/runs/CodingAgentStatus';
 import { RunErrorNotice } from '../components/runs/RunErrorNotice';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
@@ -113,6 +114,13 @@ function RunDetail({
       <Stack gap={7} width="100%" maxWidth={1040}>
         <JourneyRunCard run={run} workspaceId={workspaceId} />
 
+        <CodingAgentStatus
+          runId={run._id}
+          status={run.status}
+          codingAgent={run.codingAgent}
+          waitingForUser={run.status === 'awaiting_pick'}
+        />
+
         {errorDetail ? <RunErrorNotice message={errorDetail} /> : null}
 
         {isActive && run.projectId ? (
@@ -149,7 +157,7 @@ function RunDetail({
           isLive={isActive}
           startedAt={run.createdAt}
           failed={run.status === 'failed'}
-          composer={isActive ? <LiveInterventionInput runId={run._id} /> : undefined}
+          composer={isActive ? <LiveInterventionInput runId={run._id} codingAgentName={run.codingAgent?.name} /> : undefined}
         />
       </Stack>
     </Stack>
@@ -213,10 +221,20 @@ function journeyStepperState(run: Run): {
   } else if (run.status === 'surveying') {
     currentKey = 'survey';
     isLive = true;
-    description = 'Surveying the repo for candidate journeys';
+    description = run.codingAgent
+      ? `${run.codingAgent.name} is looking for journeys in the code`
+      : 'Surveying the repo for candidate journeys';
+  } else if (run.status === 'building' && run.codingAgent) {
+    // The user's own coding agent (`convex/agentRuns.ts`).
+    currentKey = 'build';
+    isLive = true;
+    description =
+      run.currentPhase === 'agent_started'
+        ? `${run.codingAgent.name} is reading the code`
+        : `${run.codingAgent.name} is writing the states. They appear on the canvas as it works`;
   } else if (run.status === 'awaiting_pick') {
     currentKey = 'pick';
-    description = 'Survey complete — pick journeys to import';
+    description = 'Pick the journeys to import';
     awaitingUser = true;
   } else if (run.status === 'building') {
     currentKey = 'build';
@@ -361,7 +379,7 @@ function JourneyRunCard({
     status = {
       tone: 'success',
       lead: 'Journey imported.',
-      text: 'The journey is now an editable Statecraft project — every state, transition, and component.',
+      text: 'You can now edit its states and transitions in the project.',
     };
     actions = (
       <Button asChild variant="primary">
@@ -455,7 +473,11 @@ function JourneyPicker({
     <Stack gap={3}>
       <GroupedList
         title="Pick journeys to import"
-        meta={`The agent found ${n} user-facing ${n === 1 ? 'journey' : 'journeys'} in this repo. Each pick spawns its own build — they run in parallel.`}
+        meta={
+          run.codingAgent
+            ? `${run.codingAgent.name} found ${n} ${n === 1 ? 'journey' : 'journeys'}. It builds each one you pick as a project, one after another.`
+            : `The agent found ${n} user-facing ${n === 1 ? 'journey' : 'journeys'} in this repo. Each pick spawns its own build — they run in parallel.`
+        }
         footer={
           <>
             <Text as="div" size="sm" tone="tertiary">
@@ -610,7 +632,9 @@ function CancelButton({ run }: { run: Run }) {
   const handleClick = async () => {
     if (submitting || isCancelRequested) return;
     const ok = window.confirm(
-      'Cancel this run? The agent will stop at the next turn boundary. Any states it has already committed stay in the project.',
+      run.codingAgent
+        ? `Cancel this import? ${run.codingAgent.name} stops the next time it checks in. States it has already written stay in the project.`
+        : 'Cancel this import? The agent stops after its current step. States it has already written stay in the project.',
     );
     if (!ok) return;
     setSubmitting(true);
@@ -659,7 +683,7 @@ function PendingQueueBanner({ run }: { run: Run }) {
   );
 }
 
-function LiveInterventionInput({ runId }: { runId: Id<'runs'> }) {
+function LiveInterventionInput({ runId, codingAgentName }: { runId: Id<'runs'>; codingAgentName?: string }) {
   const append = useMutation(api.journeyImports.appendQueuedPrompt);
   const [text, setText] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -692,7 +716,11 @@ function LiveInterventionInput({ runId }: { runId: Id<'runs'> }) {
       submitting={submitting}
       disabled={submitting}
       error={error ? `${error.title}: ${error.message}` : null}
-      placeholder={'Send the agent an instruction. It sees it at the next turn boundary, usually within a few seconds. e.g. "Skip the email-verify branch — we don\'t need it."'}
+      placeholder={
+        codingAgentName
+          ? `Send ${codingAgentName} an instruction, such as "Leave out the email check". It sees it the next time it reports progress.`
+          : 'Send the agent an instruction, such as "Leave out the email check". It sees it after its current step.'
+      }
     />
   );
 }

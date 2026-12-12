@@ -1,5 +1,6 @@
 import type {
   DesignSystemAdapter,
+  DevServerInfo,
   ComponentDefinition,
   ColorToken,
   LengthToken,
@@ -238,6 +239,9 @@ interface VueIframeAdapterInputs {
   vueVersion?: string;
   /** DS-declared peers (YAML `peers:`) → iframe importmap entries. */
   peers?: readonly { specifier: string; url: string }[];
+  ownPeers?: Record<string, string>;
+  preambles?: string[];
+  devServerOrigin?: string;
 }
 function buildVueIframeAdapter(input: VueIframeAdapterInputs): DesignSystemAdapter {
   return {
@@ -266,6 +270,9 @@ function buildVueIframeAdapter(input: VueIframeAdapterInputs): DesignSystemAdapt
         input.peers && input.peers.length > 0
           ? input.peers.map((p) => ({ specifier: p.specifier, url: p.url }))
           : undefined,
+      ownPeers: input.ownPeers && Object.keys(input.ownPeers).length > 0 ? input.ownPeers : undefined,
+      preambles: input.preambles && input.preambles.length > 0 ? input.preambles : undefined,
+      devServerOrigin: input.devServerOrigin,
     },
   };
 }
@@ -287,6 +294,9 @@ interface ReactIframeAdapterInputs {
   frameTokensCss: string | undefined;
   declaredModes: ThemeMode[];
   frameStylesheetsOverride?: string[];
+  ownPeers?: Record<string, string>;
+  preambles?: string[];
+  devServerOrigin?: string;
 }
 function buildReactIframeAdapter(input: ReactIframeAdapterInputs): DesignSystemAdapter {
   return {
@@ -316,6 +326,9 @@ function buildReactIframeAdapter(input: ReactIframeAdapterInputs): DesignSystemA
       baseExternals: input.baseExternals,
       assetsMap: input.assetsMap,
       bundleJsUrl: input.bundleJsUrl,
+      ownPeers: input.ownPeers,
+      preambles: input.preambles,
+      devServerOrigin: input.devServerOrigin,
     }),
   };
 }
@@ -422,9 +435,15 @@ function buildReactIframeLoad(args: {
   assetsMap: Record<string, string>;
   bundleJsUrl?: string;
   cssWrappers?: ReactCssWrapperSpec[];
+  ownPeers?: Record<string, string>;
+  preambles?: string[];
+  devServerOrigin?: string;
 }): ReactIframeLoad {
-  const { yaml, baseExternals, assetsMap, bundleJsUrl, cssWrappers } = args;
+  const { yaml, baseExternals, assetsMap, bundleJsUrl, cssWrappers, ownPeers, preambles, devServerOrigin } = args;
   return {
+    devServerOrigin,
+    ownPeers: ownPeers && Object.keys(ownPeers).length > 0 ? ownPeers : undefined,
+    preambles: preambles && preambles.length > 0 ? preambles : undefined,
     bundleJsUrl,
     scopeNames: [...yaml.scope],
     scopeNamespace: yaml.scopeNamespace,
@@ -526,6 +545,14 @@ export function rebaseAdapterToOrigin(
         bundleJsUrl: adapter.reactIframeLoad.bundleJsUrl
           ? rebaseSameOriginUrl(adapter.reactIframeLoad.bundleJsUrl, targetOrigin, sourceOrigin)
           : undefined,
+        ownPeers: adapter.reactIframeLoad.ownPeers
+          ? Object.fromEntries(
+              Object.entries(adapter.reactIframeLoad.ownPeers).map(([spec, url]) => [
+                spec,
+                rebaseSameOriginUrl(url, targetOrigin, sourceOrigin),
+              ]),
+            )
+          : undefined,
       }
     : undefined;
   const vueIframeLoad = adapter.vueIframeLoad
@@ -559,7 +586,37 @@ export function rebaseAdapterToOrigin(
  */
 export type BundleUrlFetcher = (
   designSystemId: string,
-) => Promise<{ js: string | null; css: string | null }>;
+) => Promise<{
+  js: string | null;
+  css: string | null;
+  /** Packages the bundle provides itself, as specifier to URL. See `ReactIframeLoad.ownPeers`. */
+  peers?: Record<string, string>;
+  /** Dev servers to try in order: the user's own desktop app's, then the team
+   * server's. */
+  devServers?: DevServerInfo[];
+  /** The id the dev servers report, when the caller's `convexId` is not the
+   * design system's id (the public play viewer). */
+  designSystemId?: string;
+}>;
+
+/**
+ * Whether this machine can reach the design system's dev server. The server
+ * runs on the machine with the repo and listens on 127.0.0.1, so on any other
+ * machine the request fails, or reaches something else, and frames use the
+ * published bundle.
+ */
+async function devServerReachable(root: string, designSystemId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${root}__statecraft/design-system`, {
+      signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return false;
+    const body = (await res.json()) as { designSystemId?: string };
+    return body.designSystemId === designSystemId;
+  } catch {
+    return false;
+  }
+}
 
 export async function resolveCustomAdapter(
   yaml: DesignSystemYaml,
@@ -576,6 +633,9 @@ export async function resolveCustomAdapter(
   const isLocalSource = yaml.source.kind === 'live';
   let resolvedBundleJs: string | null = null;
   let resolvedBundleCss: string | null = null;
+  let resolvedBundlePeers: Record<string, string> = {};
+  let resolvedPreambles: string[] | undefined;
+  let resolvedDevServerOrigin: string | undefined;
   if (isLocalSource) {
     if (!fetchBundleUrls) {
       throw new ResolveError(
@@ -585,6 +645,25 @@ export async function resolveCustomAdapter(
     const fetched = await fetchBundleUrls(convexId);
     resolvedBundleJs = fetched.js;
     resolvedBundleCss = fetched.css;
+    resolvedBundlePeers = fetched.peers ?? {};
+    // On the machine that has the repo, load everything from the repo's own
+    // dev server: its React or Vue, its components and its CSS, kept current
+    // by the dev server's hot updates. The dev server injects the CSS itself.
+    // On a team server the dev server is behind the server's proxy, at a
+    // signed path on this page's own address.
+    // The first dev server this browser can reach wins.
+    for (const dev of fetched.devServers ?? []) {
+      const devOrigin = dev.basePath ? (typeof window === 'undefined' ? '' : window.location.origin) : dev.origin;
+      if (!devOrigin) continue;
+      const devRoot = devOrigin + (dev.basePath ?? '/');
+      if (!(await devServerReachable(devRoot, fetched.designSystemId ?? convexId))) continue;
+      resolvedBundleJs = devOrigin + dev.entry;
+      resolvedBundleCss = null;
+      resolvedBundlePeers = Object.fromEntries(dev.peers.map((p) => [p.specifier, devOrigin + p.path]));
+      resolvedPreambles = dev.preambles.map((p) => devOrigin + p);
+      resolvedDevServerOrigin = devRoot.replace(/\/$/, '');
+      break;
+    }
     if (!resolvedBundleJs) {
       throw new ResolveError(
         `"${displayName}" hasn't been published yet — the engineer's daemon needs to do its first build before the canvas can render.`,
@@ -778,6 +857,9 @@ export async function resolveCustomAdapter(
         frameTokensCss,
         vueVersion: yaml.vueVersion,
         peers: yaml.peers,
+        ownPeers: resolvedBundlePeers,
+        preambles: resolvedPreambles,
+        devServerOrigin: resolvedDevServerOrigin,
       });
     }
 
@@ -794,6 +876,9 @@ export async function resolveCustomAdapter(
       frameExtras,
       frameTokensCss,
       declaredModes,
+      ownPeers: resolvedBundlePeers,
+      preambles: resolvedPreambles,
+      devServerOrigin: resolvedDevServerOrigin,
     });
   }
 

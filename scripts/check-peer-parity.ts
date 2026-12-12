@@ -648,6 +648,45 @@ diffSets(
 }
 
 // ---------------------------------------------------------------------------
+// A bundle that provides its own React replaces the host's pins, locked ones
+// included, and removes the prefix keys so no subpath can still load React
+// from esm.sh. See `applyOwnPeers` in `src/adapters/hostPeers.ts`.
+{
+  const OWN = 'https://canvas.example/api/ds-assets/ds/hash/peers/';
+  const merged = buildFrameImportmapEntries(
+    'react',
+    [{ specifier: 'react', url: 'https://esm.sh/sentinel@9.9.9' }],
+    { 'react-live': 'https://canvas.example/canvas-runtime/react-live.mjs' },
+    {
+      react: `${OWN}react.js`,
+      'react/jsx-runtime': `${OWN}react__jsx-runtime.js`,
+      'react-dom': `${OWN}react-dom.js`,
+      'react-dom/client': `${OWN}react-dom__client.js`,
+    },
+  );
+  const bad: string[] = [];
+  if (merged['react'] !== `${OWN}react.js`) bad.push('`react` is not the bundle\'s own file');
+  if (merged['react-dom/client'] !== `${OWN}react-dom__client.js`) {
+    bad.push('`react-dom/client` is not the bundle\'s own file');
+  }
+  for (const prefix of ['react/', 'react-dom/']) {
+    if (prefix in merged) bad.push(`prefix key \`${prefix}\` survived, so a subpath could load esm.sh React`);
+  }
+  const esmReact = Object.entries(merged).filter(([, url]) => /esm\.sh\/react(-dom)?@/.test(url));
+  for (const [key, url] of esmReact) bad.push(`\`${key}\` still points at esm.sh React: ${url}`);
+  if (merged['react-live'] !== 'https://canvas.example/canvas-runtime/react-live.mjs') {
+    bad.push('`react-live` lost its frame-only pin');
+  }
+  if (bad.length > 0) {
+    failures.push('own peers');
+    console.log('✗ a bundle\'s own React replaces the host pins');
+    for (const b of bad) console.log(`    ${b}`);
+  } else {
+    console.log('✓ a bundle\'s own React replaces the host pins');
+  }
+}
+
+// ---------------------------------------------------------------------------
 
 if (failures.length > 0) {
   console.error(`\n${failures.length} parity check(s) failed.`);

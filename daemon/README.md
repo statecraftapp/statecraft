@@ -1,147 +1,136 @@
-# statecraft — Rust daemon (Phase 2)
+# Statecraft daemon
 
-Rust port of the Phase-1 Node spike (`daemon-spike/`). Same folder-per-project
-format, same Convex/Yjs pipe, same auth file — just written to be the
-long-term base for the Tauri tray app in Phase 3.
-
-- Yjs runs via the `yrs` crate (wire-compatible with Y.js).
-- Sync is **HTTP polling** every 2s.
-- String → Y.Text diffs go through the `similar` crate.
-- On-disk layout is workspace-nested: each project lives under
-  `<workspace-slug>/<project-slug>/` with `project.json`, `transitions.json`,
-  `states/*.jsx`, `states/_order.json`, …. Every frame is a state in
-  `states/`; a draft/sketch is just a frame you leave out of
-  `transitions.json` (the old separate `canvas/` folder was removed in the
-  frame unification). Workspace-scoped design systems land
-  at `<workspace-slug>/_design-systems/*.yaml`. Older flat layouts (projects
-  directly under the sync root, design systems under
-  `_workspace/<slug>/design-systems/`) are migrated in place on the next run.
-- State dir depends on the build variant: `~/.statecraft/` for prod,
-  `~/.statecraft-dev/` for dev. On first launch each variant migrates
-  the legacy `~/.statecraft-spike/` dir (used by earlier builds and the
-  Node spike) **only if** the stored `deploymentUrl` matches its own
-  URL, so prod and dev installs can coexist without stealing each
-  other's tokens. See `daemon/tray/README.md` for the full matrix.
-
-## Two poll cadences
-
-The daemon runs two independent polling loops against Convex:
-
-- **Per-project Yjs poll (~2s)** — inside every running `SyncEngine`. Pulls
-  new `yjsUpdates` rows for its project and applies them to the local Y.Doc;
-  drives the "edits round-trip within 2s" experience.
-- **Workspace/project discovery (~30s)** — one process-wide loop that calls
-  `list_accessible_projects` and reconciles the running engine pool against
-  the result. Picks up **new workspaces and projects** that have appeared on
-  Convex since the last tick — whether created in the browser, the desktop
-  app, or via the CLI's CRUD verbs (`statecraft workspace create`,
-  `project create`, `design-system create`) — without a daemon restart. Adds
-  engines + folders for newcomers; stops engines and **archives the on-disk
-  folder** for any project/workspace that disappears from the accessible set —
-  whether deleted in the browser, un-shared, or removed from a workspace.
-  Unchanged engines are left alone, preserving Yjs state, in-flight flushes,
-  and the user's presence badge.
-
-  Archiving moves the folder under `<sync-root>/_archived/` with a UTC
-  timestamp suffix (project → `_archived/<ws-slug>/<proj-slug>-<stamp>/`,
-  whole workspace → `_archived/<ws-slug>-<stamp>/`) rather than deleting it,
-  so nothing is ever truly lost and a re-shared project is recoverable. The
-  daemon can't cheaply tell a true deletion from lost access — both vanish
-  from `list_accessible_projects` / `list_my_workspaces` — so it archives in
-  all of these cases to keep the folder a faithful mirror of what the user can
-  see; because the move is non-destructive, an over-eager archive is harmless.
-  As a guard against a buggy-but-successful empty fetch, archiving is
-  suppressed on any tick where the fetch returns zero projects **and** zero
-  workspaces while engines were previously live (engines still stop; folders
-  stay put until a confirmed non-empty reconcile).
-
-The tray surfaces a manual refresh icon next to the "Sync folder" label. The
-CLI's `statecraft sync` runs the same discovery/reconcile loop on a ~30s
-interval (in addition to re-running discovery on each invocation), so it
-archives removed folders with identical semantics.
+This folder holds the Rust code for the `statecraft` command-line tool and the
+desktop app. Both keep a folder on your computer in sync with the Statecraft
+backend, so you can edit states as files in any editor.
 
 ## Build
 
-```
+```sh
 cd daemon
-cargo build --release
+cargo build --release -p statecraft
 ```
 
-Binary lands at `daemon/target/release/statecraft`.
+The binary is written to `daemon/target/release/statecraft`.
+
+The binary includes JavaScript bundles from `core/src/*_embedded/`. These are
+built from the TypeScript in `src/` and committed to git, so `cargo build`
+works without Node. If you change their sources, rebuild them with the
+`build:*` scripts in the root `package.json`. `npm run check` fails if they
+are out of date.
 
 ## Use
 
-```
-# Sign in to the local stack (`statecraft local start`), in a browser
-./target/release/statecraft login
+```sh
+# Start Statecraft on this computer and open the editor
+statecraft local start
 
 # Sign in to a team server, using its editor URL
-./target/release/statecraft login --server https://editor.example.com
+statecraft login --server https://editor.example.com
 
-# …or headless (no browser): password flow.
-STATECRAFT_PASSWORD=… ./target/release/statecraft login --email you@example.com
+# Sign in without a browser
+STATECRAFT_PASSWORD=… statecraft login --email you@example.com
 
-# Sync a folder
-./target/release/statecraft sync ~/statecraft-local
+# Keep a folder in sync
+statecraft sync ~/Statecraft
+
+# Connect a coding agent such as Claude Code, Cursor or Codex
+statecraft mcp
 ```
 
-Leave it running. Edit `.jsx` files in Cursor / with Claude Code; changes
-propagate to the browser within ~2s (poll interval) + the flush batching
-window.
+Run `statecraft --help` to see every command.
 
-## Subcommands
+## Files on disk
 
-- `login` / `logout` — auth session
-- `sync <folder>` — continuous folder ↔ workspace sync
-- `import [path]` — bring a design system in from a local repo. See
-  [`docs/import.md`](docs/import.md) for the full CLI + wizard reference.
-- `reimport <slug>` — re-run scan + build against an existing design
-  system, preserving its row id so any projects referencing it keep
-  working. Same flag surface as `import` minus `--name` and `--yes`.
-- `list-workspaces` — print workspace ids accessible to the signed-in user
+Each project is a folder:
 
-## Layout
+```
+<workspace>/
+  <project>/
+    project.json
+    transitions.json
+    states/
+      _order.json
+      sign-in.jsx
+      …
+  _design-systems/
+    <design-system>.yaml
+```
+
+Every frame on the canvas is a file in `states/`. A frame that is not in
+`transitions.json` is a draft.
+
+Settings and sign-in tokens are kept in `~/.statecraft/`. Development builds
+use `~/.statecraft-dev/` so the 2 can run side by side. Tokens are stored as
+plain text in `auth.json` (desktop app) or `cli-auth.json` (command line).
+
+## How sync works
+
+The daemon uses [Yjs](https://yjs.dev), through the `yrs` crate, so edits from
+the browser and from files on disk merge without conflicts.
+
+It runs 2 loops:
+
+- **Project sync.** Each open project polls the backend for new edits and
+  writes them to disk. It also pushes changes from disk to the backend. Idle
+  projects poll less often: at most every 10 seconds on a local backend.
+- **Project discovery.** Every 8 seconds (5 seconds on a local backend), the
+  daemon checks which projects you can access. It starts syncing new ones and
+  stops syncing ones you can no longer see.
+
+When a project disappears, the daemon moves its folder to
+`<sync folder>/_archived/` with a timestamp. It does not delete anything. If a
+check returns no projects at all, the daemon does not archive anything, in
+case the empty result is an error.
+
+## How design systems are built
+
+A design system's `statecraft.yaml` says how to build it. Without
+`build.bundler`, the daemon builds it with the built-in bundler in
+`core/src/importer/bundler.rs`.
+
+With `build.bundler`, the daemon runs the build driver: a Node script, built
+from `services/build-driver/` and embedded in the binary. The driver runs the
+repo's own bundler with the repo's own config. Statecraft sets only the
+entries, the output files and the shared packages such as React. The driver
+writes `bundle.js`, `bundle.css`, `assets/` and `peers/`, the shared packages
+that frames load.
+
+After each build on a computer with the repository, the daemon starts the
+bundler's dev server for live frames (`core/src/importer/dev_server.rs`):
+
+- The canvas posts each frame's code to the dev server, so the repo's CSS tool
+  sees new class names.
+- A changed stylesheet replaces the old one in the frame.
+- A changed component updates in the frame without a reload. Vite and Nuxt
+  use Vite's own updates. webpack, Rspack and Rsbuild use webpack's hot
+  updates. Rollup, tsup and tsdown frames import the new build.
+- Next.js frames reload, because Next's copy of webpack cannot write hot
+  updates as ES modules.
+
+Every 30 seconds, the daemon restarts a dev server that stopped, at most once
+every 2 minutes.
+
+## Code layout
 
 ```
 daemon/
-  core/              cargo library crate — all sync logic
-    src/
-      lib.rs
-      convex_client.rs   HTTP POST /api/{query,mutation,action} wrapper
-      auth.rs            token persistence (file for now)
-      yjs_schema.rs      Y.Doc structure helpers (mirrors src/collab/yjsSchema.ts)
-      serializer.rs      folder ↔ Y.Doc with atomic writes + char-diff
-      watcher.rs         notify-debouncer-full per project folder
-      sync_engine.rs     per-project poll + flush + disk-write loops
-  cli/               cargo bin crate — thin CLI
-    src/main.rs
+  core/    library with the sync, import and validation logic
+  cli/     the statecraft command-line tool
+  tray/    the macOS desktop app, built with Tauri
 ```
 
-The desktop app (`tray/`) also depends on `core/`.
+Useful starting points in `core/src/`:
 
-## Known gaps vs. the plan (carried over from Phase 1)
+- `convex_client.rs` calls the backend over HTTP.
+- `sync_engine.rs` syncs 1 project.
+- `sync_daemon.rs` finds projects and starts or stops their sync.
+- `serializer.rs` converts between project folders and Yjs documents.
+- `importer/` builds a design system from a local repository.
+- `importer/native_build.rs` runs the build driver.
 
-- ~~No compaction~~ — CLOSED (issue #266). Compaction is server-side now
-  (`convex/yjsCompaction.ts`) and runs regardless of who is attached, so the
-  daemon needs no compaction code of its own. It merges a bounded window of
-  updates into that window's OLDEST row in place and deletes the rest, which
-  keeps `_creationTime` and creation order intact — so the daemon's `since`
-  watermark keeps its place instead of re-downloading a snapshot after every
-  compaction. The browser compactor this note referred to was deleted: it was
-  gated on the tab being solo, and it counted the daemon as a collaborator, so
-  it never ran for any synced project.
-- No offline-divergence snapshot flow — relies on Yjs's commutative merge,
-  which is correct but produces no visible audit trail.
-- `projects.body` seed migration not implemented. If a project has no
-  `yjsUpdates` rows yet (never opened in browser since the Yjs migration),
-  the daemon will render it as empty. Open the project in the browser once
-  to seed, then the daemon sees the content.
-- Plaintext token in the build-specific state dir's `auth.json`
-  (`~/.statecraft/` or `~/.statecraft-dev/`). Keychain in Phase 3.
-- Single-flavor error recovery: if a poll/push call fails the loop warns
-  and retries; no backoff, no offline queueing.
+## Known limits
 
-## Verification
-
-End-to-end against the dev Convex deployment — same 6 steps as the Node
-spike's `daemon-spike/README.md` checklist, substituting the Rust binary.
+- Sign-in tokens are stored as plain text, not in the system keychain.
+- If you edit offline, edits merge when you reconnect, but there is no record
+  of what merged.

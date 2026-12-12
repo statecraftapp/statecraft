@@ -68,6 +68,9 @@ export function createReactRuntimeHandle(iframeWindow: Window): ReactRuntimeHand
     const renderStatusListeners = new Set<(error: string | null) => void>();
     const readyResolvers: Array<() => void> = [];
     let pending: { compiledCode: string; options: ReactMountOptions } | null = null;
+    // The code last mounted. A frame on a webpack or Rspack dev server reloads
+    // itself when the build's JavaScript changes, and needs its code again.
+    let mounted: { compiledCode: string; options: ReactMountOptions } | null = null;
 
     const getApi = (): ReactIframeApi | null => {
         const api = (iframeWindow as unknown as { __sc?: ReactIframeApi }).__sc;
@@ -78,6 +81,7 @@ export function createReactRuntimeHandle(iframeWindow: Window): ReactRuntimeHand
         const api = getApi();
         if (!api || !pending) return;
         const { compiledCode, options } = pending;
+        mounted = pending;
         pending = null;
         api.mount(compiledCode, options);
     };
@@ -87,6 +91,7 @@ export function createReactRuntimeHandle(iframeWindow: Window): ReactRuntimeHand
         const data = e.data;
         if (!data || typeof data !== 'object') return;
         if (data.type === 'sc:react-ready') {
+            if (!pending && mounted) pending = mounted;
             flushPending();
             while (readyResolvers.length) {
                 const r = readyResolvers.shift();
@@ -132,6 +137,7 @@ export function createReactRuntimeHandle(iframeWindow: Window): ReactRuntimeHand
             renderStatusListeners.clear();
             readyResolvers.length = 0;
             pending = null;
+            mounted = null;
             const api = getApi();
             if (api) {
                 try { api.unmount(); } catch { /* noop */ }

@@ -31,14 +31,44 @@ import { buildFrameSrcdoc, type BuildFrameSrcdocOptions } from './buildFrameSrcd
 // react-live ships sucrase; loading it in-iframe preserves the exact
 // transpile/eval semantics of the legacy LiveProvider path rather than
 // reimplementing them.
-const REACT_LIVE_URL = 'https://esm.sh/react-live@4.1.8?external=react,react-dom';
+//
+// The canvas serves its own build of react-live (`vite.canvas-runtime.config.ts`)
+// with `react` left as a bare import. The frame's importmap then decides which
+// React it runs on: the design system's own, when the bundle provides one, or
+// the host's esm.sh pin. Frames load it without esm.sh.
+const REACT_LIVE_PATH = '/canvas-runtime/react-live.mjs';
 
 // `react-live` is an iframe-only runtime peer the host page doesn't ship. It
 // runs sucrase in-iframe; keeping it loaded the same way preserves the legacy
 // `<LiveProvider>` transpile/eval semantics that react-live's parent-realm
 // version had. It is passed as `alsoLocked` because it is this frame's own
 // transpiler: a design system must not repoint it.
-const FRAME_ONLY_PINS: Record<string, string> = { 'react-live': REACT_LIVE_URL };
+//
+// Absolute rather than origin-relative: a srcdoc frame resolves importmap URLs
+// against `about:srcdoc` in WebKit (issue #221).
+function frameOnlyPins(origin: string): Record<string, string> {
+    return { 'react-live': `${origin}${REACT_LIVE_PATH}` };
+}
+
+/**
+ * Make a bundle-served URL absolute on this origin, for the same WebKit reason.
+ * `/api/ds-assets/` is proxied by this origin; see the bundle import below.
+ */
+function sameOriginAssetUrl(url: string, origin: string): string {
+    try {
+        const parsed = new URL(url, origin);
+        if (parsed.pathname.indexOf('/api/ds-assets/') === 0) {
+            return origin + parsed.pathname + parsed.search;
+        }
+        return parsed.href;
+    } catch {
+        return url;
+    }
+}
+
+function escapeAttr(s: string): string {
+    return s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+}
 
 function escapeCDataClose(s: string): string {
     return s.replace(/<\/(script|style)/gi, '<\\/$1');
@@ -69,10 +99,18 @@ export function buildReactFrameSrcdoc(
     // Host baseline + this frame's own pins, with the design system's declared
     // `peers:` applied over any host pin that is not locked. See
     // `buildFrameImportmapEntries` for the rule; `buildVueFrameSrcdoc` shares it.
+    const origin = window.location.origin;
+    const ownPeers = Object.fromEntries(
+        Object.entries(adapter.reactIframeLoad?.ownPeers ?? {}).map(([spec, url]) => [
+            spec,
+            sameOriginAssetUrl(url, origin),
+        ]),
+    );
     const imports = buildFrameImportmapEntries(
         'react',
         adapter.reactIframeLoad?.peers,
-        FRAME_ONLY_PINS,
+        frameOnlyPins(origin),
+        ownPeers,
     );
     const importmapJson = JSON.stringify({ imports }, null, 2);
     const importmapScript = `<script type="importmap">\n${escapeCDataClose(
@@ -81,7 +119,12 @@ export function buildReactFrameSrcdoc(
 
     const bootstrapScript = `<script type="module">\n${REACT_BOOTSTRAP_MODULE}\n        </script>`;
 
-    const injected = `        ${importmapScript}\n        ${configScript}\n        ${bootstrapScript}\n    </body>`;
+    // Dev-server frames run Vite's client and React Fast Refresh's setup
+    // before anything else. Module scripts run in document order.
+    const preambleScripts = (adapter.reactIframeLoad?.preambles ?? [])
+        .map((src) => `<script type="module" src="${escapeAttr(src)}"></script>`)
+        .join('\n        ');
+    const injected = `        ${importmapScript}\n        ${preambleScripts}\n        ${configScript}\n        ${bootstrapScript}\n    </body>`;
     return base.replace('    </body>', injected);
 }
 
@@ -366,11 +409,13 @@ function ErrorCard(props) {
 // No debounce (unlike the legacy path's PreviewOrError): the bundle is fully
 // loaded before window.__sc is published, so scope is complete at first mount
 // and there is no resolving window for an error to flash through.
+let lastRenderError = null;
 function PreviewOrError() {
     const ctx = React.useContext(LiveContext);
     const err = (ctx && ctx.error) || null;
     const reported = err || bootError || null;
     React.useEffect(function () {
+        lastRenderError = reported;
         try { window.parent.postMessage({ type: 'sc:react-render', error: reported }, '*'); } catch (e) {}
     }, [reported]);
     if (reported) return React.createElement(ErrorCard, { message: reported });
@@ -455,11 +500,86 @@ function wrapRouterIsolation(node) {
 
 let root = null;
 
+// On a dev server, send each new version of the code to the server so CSS
+// tools that scan files see its classes without waiting for sync. Posts are
+// sent one at a time, and only the newest waiting code is sent next.
+const frameId = 'f' + Math.random().toString(36).slice(2, 12);
+let postedCode = null;
+let waitingCode = null;
+let posting = false;
+let latestCode = null;
+// Set when the server must rebuild the stylesheet even for code it has.
+let forceNext = false;
+function postToDevServer(code) {
+    if (!cfg.devServerOrigin) return;
+    latestCode = code;
+    if (code === postedCode && !forceNext) return;
+    waitingCode = code;
+    if (posting) return;
+    posting = true;
+    const next = waitingCode;
+    const force = forceNext;
+    waitingCode = null;
+    forceNext = false;
+    const url = cfg.devServerOrigin + '/__statecraft/frame?id=' + frameId + (force ? '&force=1' : '');
+    fetch(url, { method: 'POST', body: next })
+        .catch(function () {})
+        .then(function () {
+            postedCode = next;
+            posting = false;
+            if (waitingCode !== null) postToDevServer(waitingCode);
+        });
+}
+
+// A stylesheet update sent before Vite's websocket connects is lost. When it
+// connects, ask the server to rebuild the stylesheet for the latest code.
+const viteClient = (cfg.preambles || []).find(function (src) { return src.endsWith('@vite/client'); });
+if (cfg.devServerOrigin && viteClient) {
+    import(viteClient).then(function (client) {
+        client.createHotContext('/@statecraft/frame').on('vite:ws:connect', function () {
+            if (latestCode === null) return;
+            forceNext = true;
+            postToDevServer(latestCode);
+        });
+    }).catch(function () {});
+}
+
+// The scope object react-live compiles against. A new object makes react-live
+// compile the code again, so it is replaced only when the bundle's exports
+// change.
+let liveScope = scope;
+let lastMount = null;
+
+// On a Vite dev server, an edit that no component module accepts, such as a
+// file that also exports a constant, reaches the generated entry. The entry
+// passes its new exports here. Mount the current code again with them, in
+// place of a full reload of the frame.
+window.addEventListener('statecraft:entry-update', function (event) {
+    const next = event.detail;
+    if (!next) return;
+    bundleMod = next;
+    resolveByNames(next, cfg.scopeNames, cfg.scopeNamespace, scope);
+    if (next.frameComponent) scope.frameComponent = next.frameComponent;
+    liveScope = Object.assign({}, scope);
+    if (lastMount) window.__sc.mount(lastMount.code, lastMount.opts);
+});
+
 window.__sc = {
     ready: true,
     mount(code, opts) {
+        const mode = (opts && opts.themeMode) || 'light';
+        // The same code, theme and scope as the last mount, such as when the
+        // canvas swaps in a frame it has already mounted: rendering again
+        // would rebuild the tree, and react-live would show nothing while it
+        // compiles. Report the last render instead.
+        if (root && lastMount && lastMount.code === code && lastMount.mode === mode && lastMount.scope === liveScope) {
+            window.parent.postMessage({ type: 'sc:react-mounted' }, '*');
+            try { window.parent.postMessage({ type: 'sc:react-render', error: lastRenderError }, '*'); } catch (e) {}
+            return;
+        }
+        lastMount = { code: code, opts: opts, mode: mode, scope: liveScope };
+        postToDevServer(code);
         try {
-            const mode = (opts && opts.themeMode) || 'light';
             let providersTree = null;
             if (cfg.providers && cfg.providers.length) {
                 const providerSource = bundleMod ? Object.assign({}, scope, bundleMod) : scope;
@@ -468,7 +588,7 @@ window.__sc = {
             }
             const live = React.createElement(
                 LiveProvider,
-                { code: code, scope: scope },
+                { code: code, scope: liveScope },
                 wrapRouterIsolation(React.createElement(PreviewOrError, null)),
             );
             let tree = live;

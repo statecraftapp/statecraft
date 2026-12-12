@@ -57,6 +57,7 @@
     "allow-show-join-team-server",
     "allow-take-pending-import-request",
     "allow-use-this-mac",
-    "allow-open-editor-in-browser"
+    "allow-open-editor-in-browser",
+    "allow-open-import-run-in-browser"
   ]
 }

@@ -39,7 +39,7 @@
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
 import { readFile } from 'node:fs/promises';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import type { TraceMap } from '@jridgewell/trace-mapping';
 import {
@@ -56,7 +56,7 @@ import type { ParsedDs } from './yamlScope.js';
 import { CanvasRouterIsolation } from './serverRouterIsolation.js';
 import { resolveNextShim } from './peerShims.js';
 import { classifyError, clampStack, type RenderError } from './renderErrors.js';
-import { renderVueSnippet, vueRuntime } from './vueRender.js';
+import { renderVueSnippet, vueRuntime, type VueRuntime } from './vueRender.js';
 import { isBindableIdentifier, resolveForwardedGlobals } from './realmGlobals.js';
 import { log } from './log.js';
 
@@ -65,6 +65,24 @@ import { log } from './log.js';
 // has to land somewhere). createRequire bound to this file's URL gives us
 // one that resolves from the worker's node_modules.
 const cjsRequire = createRequire(import.meta.url);
+
+/**
+ * The React a snippet renders with. Usually the worker's own React. A bundle
+ * built with the repo's own bundler carries its own React under `peers/`, and
+ * its components only work with that copy, so the harness renders with it.
+ */
+interface ReactRuntime {
+  React: typeof React;
+  renderToStaticMarkup: (element: React.ReactElement) => string;
+  /** Wraps an element in the router providers the canvas adds. */
+  wrapRouter: (element: React.ReactElement) => React.ReactElement;
+}
+
+const HOST_RUNTIME: ReactRuntime = {
+  React,
+  renderToStaticMarkup,
+  wrapRouter: (element) => React.createElement(CanvasRouterIsolation, null, element),
+};
 
 export interface StateToRender {
   /** Stable id, used to correlate the result. */
@@ -227,8 +245,10 @@ export async function renderDsComponents(args: {
 
   let scope: Record<string, unknown>;
   let realm: Record<string, unknown>;
+  let runtime: ReactRuntime | undefined;
+  let ownVue: VueRuntime | undefined;
   try {
-    ({ scope, realm } = loadBundleScopeFromText(
+    ({ scope, realm, runtime, vueRuntime: ownVue } = loadBundleScopeFromText(
       bundleJs,
       args.framework,
       dirname(args.bundleJsPath),
@@ -255,7 +275,7 @@ export async function renderDsComponents(args: {
 
   const results: ComponentRenderResult[] = [];
   for (const c of args.components) {
-    const outcome = await renderSnippet(args.framework, c.snippet, scope);
+    const outcome = await renderSnippet(args.framework, c.snippet, scope, runtime, ownVue);
     results.push(
       outcome.ok ? { name: c.name, ok: true } : { name: c.name, ok: false, error: outcome.error },
     );
@@ -281,10 +301,12 @@ function renderSnippet(
   framework: 'react' | 'vue',
   source: string,
   scope: Record<string, unknown>,
+  runtime: ReactRuntime = HOST_RUNTIME,
+  ownVue?: VueRuntime,
 ): Promise<{ ok: true } | { ok: false; error: RenderError }> {
   return framework === 'vue'
-    ? renderVueSnippet(source, scope)
-    : Promise.resolve(renderReactSnippet(source, scope));
+    ? renderVueSnippet(source, scope, ownVue)
+    : Promise.resolve(renderReactSnippet(source, scope, runtime));
 }
 
 /**
@@ -295,6 +317,7 @@ function renderSnippet(
 function renderReactSnippet(
   jsx: string,
   scope: Record<string, unknown>,
+  runtime: ReactRuntime,
 ): { ok: true } | { ok: false; error: RenderError } {
   // Babel-transform the JSX into a React.createElement call expression.
   let transformedCode: string;
@@ -314,9 +337,9 @@ function renderReactSnippet(
   // gives us the React element to render. Any thrown error inside the
   // component's body (synchronous render) propagates here.
   try {
-    const fn = makeThunkFn(transformedCode, scope);
+    const fn = makeThunkFn(transformedCode, scope, runtime.React);
     const element = fn() as React.ReactElement;
-    renderWithProviders(element, scope);
+    renderWithProviders(element, scope, runtime);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: classifyError(err) };
@@ -337,8 +360,13 @@ function renderReactSnippet(
  * context renders here exactly as it will on the canvas, and throws here
  * if the frame doesn't supply it.
  */
-function renderWithProviders(element: React.ReactElement, scope: Record<string, unknown>): void {
-  const routed = React.createElement(CanvasRouterIsolation, null, element);
+function renderWithProviders(
+  element: React.ReactElement,
+  scope: Record<string, unknown>,
+  runtime: ReactRuntime,
+): void {
+  const { React } = runtime;
+  const routed = runtime.wrapRouter(element);
   const FrameComponent = scope.frameComponent as React.ComponentType<{
     children?: React.ReactNode;
   }> | undefined;
@@ -347,7 +375,7 @@ function renderWithProviders(element: React.ReactElement, scope: Record<string, 
       ? React.createElement(FrameComponent, null, routed)
       : routed;
   // renderToStaticMarkup will throw if any descendant throws during render.
-  renderToStaticMarkup(wrapped);
+  runtime.renderToStaticMarkup(wrapped);
 }
 
 /**
@@ -360,6 +388,7 @@ function renderWithProviders(element: React.ReactElement, scope: Record<string, 
 function makeThunkFn(
   transformedCode: string,
   scope: Record<string, unknown>,
+  React: ReactRuntime['React'],
 ): () => unknown {
   // The wrapped form is `(() => (...))`: Babel returns this as the
   // expression result. We want to extract it as a value, so we wrap in
@@ -466,6 +495,8 @@ async function loadBundleScope(parsedDs: ParsedDs): Promise<Record<string, unkno
  */
 class BundleEvalError extends Error {
   module?: string;
+  /** The realm the bundle ran in, for `globalSetByBundle`. */
+  realm?: Record<string, unknown>;
 }
 
 /**
@@ -520,6 +551,59 @@ export function moduleOfError(err: unknown): string | undefined {
 function loadBundleScopeFromText(
   bundleJs: string,
   framework: 'react' | 'vue',
+  baseDir?: string,
+  entryPath?: string,
+  peerResolve?: PeerResolve,
+): ReturnType<typeof loadBundleScopeOnce> {
+  // Module bodies get `globalThis` as a parameter bound to the realm, but a
+  // bare name with no binding resolves in the worker's own Node scope. A
+  // library that sets `globalThis.FLAG = false` and then reads `FLAG` (as
+  // vue-i18n does with `__INTLIFY_PROD_DEVTOOLS__`) works in a browser and
+  // throws here. When the name that was "not defined" is one the bundle
+  // itself put on the realm, evaluate again in a fresh realm with that name
+  // bound to the value it set. Nothing is written to the worker's globals.
+  //
+  // The bound value is the one the failed run set. A bundle that sets the name
+  // again later updates the realm but not the bound name.
+  const carried: Record<string, unknown> = {};
+  let firstError: unknown;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return loadBundleScopeOnce(bundleJs, framework, baseDir, entryPath, peerResolve, carried);
+    } catch (err) {
+      firstError ??= err;
+      const realm = err instanceof BundleEvalError ? err.realm : undefined;
+      const name = globalSetByBundle(err);
+      if (name && !(name in carried)) carried[name] = realm?.[name];
+      closeRealm(realm);
+      if (!name || attempt >= 8 || Object.keys(carried).length <= attempt) {
+        // A module that declares the carried name at its top level fails with
+        // "already been declared", which says less than the first error.
+        throw attempt > 0 && /has already been declared/.test(String((err as Error)?.message)) ? firstError : err;
+      }
+    }
+  }
+}
+
+function closeRealm(realm: Record<string, unknown> | undefined): void {
+  try {
+    (realm?.close as (() => void) | undefined)?.call(realm);
+  } catch {
+    // Closing is clean-up only.
+  }
+}
+
+/** The name in a "`X` is not defined" load error, when the bundle itself set `X` on the realm. */
+export function globalSetByBundle(err: unknown): string | null {
+  if (!(err instanceof BundleEvalError) || !err.realm) return null;
+  const m = /([A-Za-z_$][\w$]*) is not defined/.exec(err.message);
+  if (!m) return null;
+  return Object.prototype.hasOwnProperty.call(err.realm, m[1]) ? m[1] : null;
+}
+
+function loadBundleScopeOnce(
+  bundleJs: string,
+  framework: 'react' | 'vue',
   /**
    * Directory the bundle was read from, when it came off disk. Set for the
    * DS-import render check (`--emit-bundle` writes the entry and its chunks
@@ -538,7 +622,14 @@ function loadBundleScopeFromText(
    * call in `requireShim`; only the embedded-CLI path passes it.
    */
   peerResolve?: PeerResolve,
-): { scope: Record<string, unknown>; realm: Record<string, unknown> } {
+  /** Names the bundle set on an earlier realm and reads by bare name. See `loadBundleScopeFromText`. */
+  carried: Record<string, unknown> = {},
+): {
+  scope: Record<string, unknown>;
+  realm: Record<string, unknown>;
+  runtime?: ReactRuntime;
+  vueRuntime?: VueRuntime;
+} {
   // JSDOM gives us a realm with `window`, `document`, etc. The bundle's
   // top-level may touch these (e.g., feature detection, portal container
   // creation). We don't use the JSDOM document for rendering (that's done
@@ -777,6 +868,20 @@ function loadBundleScopeFromText(
       addEventListener: () => {},
       removeEventListener: () => {},
     },
+    // Text-measuring code creates one when it loads. `getContext` returns
+    // null, as jsdom's own `<canvas>` does without the `canvas` package, so
+    // code written for a missing context takes that path.
+    OffscreenCanvas: class OffscreenCanvas {
+      width: number;
+      height: number;
+      constructor(width = 0, height = 0) {
+        this.width = width;
+        this.height = height;
+      }
+      getContext(): null {
+        return null;
+      }
+    },
   };
   // Only fill genuine gaps, and put them on the realm as well as in scope: a
   // bare `ResizeObserver` is a free identifier resolved through the function
@@ -828,6 +933,13 @@ function loadBundleScopeFromText(
     injectedValues.push(undefined);
   }
 
+  for (const [name, value] of Object.entries(carried)) {
+    if (injectedNames.includes(name)) continue;
+    injectedNames.push(name);
+    injectedValues.push(value);
+    realm[name] = value;
+  }
+
   /**
    * Evaluate one module body with the same globals the entry gets. A function
    * declaration so `requireShim`, defined above, can call it: chunks are only
@@ -848,28 +960,31 @@ function loadBundleScopeFromText(
      */
     filename: string,
   ): void {
-    const fn = compileFunction(
-      code,
-      [
-        'exports',
-        'module',
-        'require',
-        'window',
-        'document',
-        'globalThis',
-        ...injectedNames,
-      ],
-      { filename },
-    ) as (...args: unknown[]) => void;
-    fn(
-      exp,
-      mod,
-      req,
-      realm.window ?? realm,
-      realm.document,
-      realm,
-      ...injectedValues,
-    );
+    // A module may declare its own top-level binding with the name of a
+    // forwarded global, as Vue's runtime does with `const Text`. A parameter
+    // of the same name makes that a SyntaxError, though in a browser the
+    // module's own binding simply shadows the global. Compiling runs none of
+    // the module's code, so drop the clashing name and compile again.
+    const names = [...injectedNames];
+    const values = [...injectedValues];
+    let fn: (...args: unknown[]) => void;
+    for (;;) {
+      try {
+        fn = compileFunction(
+          code,
+          ['exports', 'module', 'require', 'window', 'document', 'globalThis', ...names],
+          { filename },
+        ) as (...args: unknown[]) => void;
+        break;
+      } catch (err) {
+        const clash = err instanceof SyntaxError ? /Identifier '([^']+)' has already been declared/.exec(err.message) : null;
+        const at = clash ? names.indexOf(clash[1]) : -1;
+        if (at < 0) throw err;
+        names.splice(at, 1);
+        values.splice(at, 1);
+      }
+    }
+    fn(exp, mod, req, realm.window ?? realm, realm.document, realm, ...values);
   }
 
   /**
@@ -943,7 +1058,9 @@ function loadBundleScopeFromText(
     // of undefined (reading 'defineComponent')` names neither the design
     // system nor the module. Replacing the error wholesale threw that away and
     // left the agent with a message it could not act on.
-    throw asBundleEvalError(err, moduleMaps, baseDir);
+    const wrapped = asBundleEvalError(err, moduleMaps, baseDir);
+    wrapped.realm = realm;
+    throw wrapped;
   }
 
   // Some bundles assign exports to `module.exports` (replaces the object);
@@ -959,5 +1076,74 @@ function loadBundleScopeFromText(
   // Prism's `global.Prism = Prism` lands here. That is the only way to tell a
   // genuinely missing name from one the bundle supplies at runtime. See
   // `dsImport/freeIdentifiers.ts`.
-  return { scope: final, realm };
+  const runtime =
+    framework === 'react' && baseDir ? loadOwnReactRuntime(baseDir, loadChunk) : undefined;
+  const ownVue = framework === 'vue' && baseDir ? loadOwnVueRuntime(baseDir, loadChunk) : undefined;
+  return { scope: final, realm, runtime, vueRuntime: ownVue };
+}
+
+/**
+ * The bundle's own Vue, when it ships one under `peers/`. `undefined` means the
+ * bundle imports Vue as a bare specifier and renders with the worker's Vue.
+ */
+function loadOwnVueRuntime(
+  baseDir: string,
+  loadChunk: (id: string, fromDir: string) => Record<string, unknown>,
+): VueRuntime | undefined {
+  const has = (file: string) => existsSync(join(baseDir, 'peers', file));
+  if (!has('vue.js') || !has('vue__server-renderer.js')) return undefined;
+  const ownVue = loadChunk('./peers/vue.js', baseDir) as unknown as VueRuntime['Vue'];
+  const server = loadChunk('./peers/vue__server-renderer.js', baseDir) as {
+    renderToString?: VueRuntime['renderToString'];
+  };
+  if (typeof ownVue.createSSRApp !== 'function' || typeof server.renderToString !== 'function') return undefined;
+  return { Vue: ownVue, renderToString: server.renderToString };
+}
+
+/** Default export of a chunk compiled to CommonJS, or the chunk itself. */
+function interopDefault(mod: Record<string, unknown>): Record<string, unknown> {
+  return (mod.default as Record<string, unknown> | undefined) ?? mod;
+}
+
+/**
+ * The bundle's own React, when it ships one under `peers/`. Built by the build
+ * driver (`services/build-driver/src/peers.ts`). `undefined` means the bundle
+ * imports React as a bare specifier and renders with the worker's React.
+ */
+function loadOwnReactRuntime(
+  baseDir: string,
+  loadChunk: (id: string, fromDir: string) => Record<string, unknown>,
+): ReactRuntime | undefined {
+  const has = (file: string) => existsSync(join(baseDir, 'peers', file));
+  if (!has('react.js') || !has('react-dom__server.js')) return undefined;
+  const ownReact = interopDefault(loadChunk('./peers/react.js', baseDir)) as unknown as typeof React;
+  const server = loadChunk('./peers/react-dom__server.js', baseDir) as {
+    renderToStaticMarkup?: (element: React.ReactElement) => string;
+  };
+  const render = server.renderToStaticMarkup ?? interopDefault(server).renderToStaticMarkup;
+  if (typeof render !== 'function') return undefined;
+
+  const providers: ((el: React.ReactElement) => React.ReactElement)[] = [];
+  if (has('react-router-dom.js')) {
+    const { MemoryRouter } = loadChunk('./peers/react-router-dom.js', baseDir) as {
+      MemoryRouter?: React.ElementType;
+    };
+    if (MemoryRouter) providers.push((el) => ownReact.createElement(MemoryRouter, null, el));
+  }
+  if (has('wouter.js') && has('wouter__memory-location.js')) {
+    const { Router } = loadChunk('./peers/wouter.js', baseDir) as { Router?: React.ElementType };
+    const { memoryLocation } = loadChunk('./peers/wouter__memory-location.js', baseDir) as {
+      memoryLocation?: (opts: { path: string }) => { hook: unknown };
+    };
+    if (Router && memoryLocation) {
+      const hook = memoryLocation({ path: '/' }).hook;
+      providers.push((el) => ownReact.createElement(Router, { hook }, el));
+    }
+  }
+  return {
+    React: ownReact,
+    renderToStaticMarkup: render as ReactRuntime['renderToStaticMarkup'],
+    // Innermost first, matching the canvas: wouter inside react-router.
+    wrapRouter: (el) => providers.reduceRight((acc, wrap) => wrap(acc), el),
+  };
 }

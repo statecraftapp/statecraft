@@ -636,6 +636,7 @@ export function buildFrameImportmapEntries(
   framework: 'react' | 'vue',
   peers: ReadonlyArray<DeclaredPeer> | undefined,
   alsoLocked: Record<string, string> = {},
+  ownPeers: Record<string, string> = {},
 ): Record<string, string> {
   const imports = buildImportmapEntries(framework);
   for (const [key, url] of Object.entries(alsoLocked)) imports[key] = url;
@@ -644,6 +645,29 @@ export function buildFrameImportmapEntries(
     if (isLockedPeerSpecifier(peer.specifier)) continue;
     if (peer.specifier in alsoLocked) continue;
     imports[peer.specifier] = peer.url;
+  }
+  return applyOwnPeers(imports, ownPeers);
+}
+
+/**
+ * Point the importmap at the packages a bundle provides itself.
+ *
+ * A bundle built with the design system's own bundler ships its own React
+ * (see `bundlePeerUrls` in `convex/lib/bundlePeers.ts`). Those files replace
+ * the host pins, locked ones included: the lock exists so a frame has exactly
+ * one React, and the bundle's React is the one its components already use.
+ *
+ * The `react/` and `react-dom/` prefix entries go too. Left in place, any
+ * subpath the bundle does not provide would load a second React from esm.sh.
+ */
+export function applyOwnPeers(
+  imports: Record<string, string>,
+  ownPeers: Record<string, string>,
+): Record<string, string> {
+  if (Object.keys(ownPeers).length === 0) return imports;
+  for (const [specifier, url] of Object.entries(ownPeers)) {
+    imports[specifier] = url;
+    delete imports[`${specifier}/`];
   }
   return imports;
 }

@@ -87,11 +87,13 @@ export const VANISHED_RUN_STATUS = {
 /**
  * Is the worker holding this row right now?
  *
+ * Never, for a run the user's coding agent is carrying out.
  * A DS-import row in `publishing` is worker-held only when
  * `publishingClaimedAtMs` is set. Without it the row is waiting to be claimed.
  * `cancel_requested` is set only on worker-held rows, so it counts as held.
  */
 export function isWorkerHeld(row: RunDoc): boolean {
+  if (isCodingAgentRun(row)) return false;
   if (row.status === CANCEL_REQUESTED) return true;
   const held: readonly string[] = WORKER_OWNED[row.kind];
   if (!held.includes(row.status)) return false;
@@ -99,6 +101,15 @@ export function isWorkerHeld(row: RunDoc): boolean {
     return row.publishingClaimedAtMs !== undefined;
   }
   return true;
+}
+
+/**
+ * Is the user's own coding agent carrying out this run, in place of the
+ * worker? The worker never claims, holds or sweeps such a run. See
+ * `convex/agentRuns.ts`.
+ */
+export function isCodingAgentRun(row: RunDoc): boolean {
+  return (row.kind === 'dsImport' || row.kind === 'journeyImport') && row.codingAgent !== undefined;
 }
 
 export function isTerminal(status: string): boolean {

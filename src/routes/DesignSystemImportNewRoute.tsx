@@ -3,8 +3,8 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { AppShell } from '../components/AppShell';
 import { ImportFromRepoForm } from '../components/dsImport/ImportFromRepoForm';
 import { LocalAgentDsImportForm } from '../components/dsImport/LocalAgentDsImportForm';
-import { ImportSourceLanding } from '../components/git/ImportSourceLanding';
 import type { ImportSource } from '../components/git/importSources';
+import { TeamServerImportStart } from '../components/imports/TeamServerImportStart';
 import { canManageLocalMachine } from '../lib/localMachine';
 import { Page, Stack } from '../ui';
 
@@ -19,13 +19,13 @@ export function DesignSystemImportNewRoute() {
   const navigate = useNavigate();
   // Validated in the route definition, so this is already `ImportSource |
   // undefined`; an unrecognised value has been dropped rather than passed on.
-  const { source } = useSearch({ from: '/w/$workspaceId/design-system-import/new' });
+  const { source, server } = useSearch({ from: '/w/$workspaceId/design-system-import/new' });
 
-  const setSource = (next: ImportSource) =>
+  const setSource = (next: ImportSource, onServer = false) =>
     navigate({
       to: '/w/$workspaceId/design-system-import/new',
       params: { workspaceId: wsId },
-      search: { source: next },
+      search: { source: next, server: onServer || undefined },
       replace: true,
     });
 
@@ -34,8 +34,19 @@ export function DesignSystemImportNewRoute() {
     { label: 'Import design system' },
   ];
 
+  // Which form. A repository source on this machine goes to the user's own
+  // coding agent too, unless `?server` asks for the import that runs on the
+  // server. A browser on a team server cannot run the agent itself, so it gets
+  // the steps to start one; picking a repository there runs on the server.
   const localMachine = canManageLocalMachine();
-  const useLocalAgentFlow = localMachine && (!source || source === 'folder');
+  const remoteSource = source && source !== 'folder' ? source : undefined;
+  const view: 'localAgent' | 'server' | 'teamServer' = localMachine
+    ? server && remoteSource
+      ? 'server'
+      : 'localAgent'
+    : remoteSource
+      ? 'server'
+      : 'teamServer';
 
   const handleCancel = () =>
     navigate({
@@ -47,25 +58,27 @@ export function DesignSystemImportNewRoute() {
     <AppShell chrome="detail" breadcrumb={breadcrumb}>
       <Stack scroll grow>
         <Page>
-          {useLocalAgentFlow ? (
+          {view === 'localAgent' ? (
             <LocalAgentDsImportForm
               workspaceId={wsId}
               source={source}
               onSourceChange={setSource}
+              onPickServerSource={(next) => setSource(next, true)}
               onCancel={handleCancel}
             />
-          ) : source ? (
+          ) : view === 'server' && remoteSource ? (
             <ImportFromRepoForm
               workspaceId={wsId}
-              source={source}
-              onSourceChange={setSource}
+              source={remoteSource}
+              onSourceChange={(next) => setSource(next, localMachine)}
               onCancel={handleCancel}
             />
           ) : (
-            <ImportSourceLanding
-              title="Import a design system"
-              blurb="An agent reads your code, works out the bundle entry, install and styling, and lists your components. You review the result and publish."
-              onPick={setSource}
+            <TeamServerImportStart
+              workspaceId={wsId}
+              kind="designSystem"
+              onPickSource={(next) => setSource(next)}
+              onCancel={handleCancel}
             />
           )}
         </Page>

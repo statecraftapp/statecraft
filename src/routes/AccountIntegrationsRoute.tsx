@@ -73,7 +73,7 @@ export function AccountIntegrationsRoute() {
         <div>
           <SettingsSection
             title="Anthropic"
-            help="Agent features (chat, imports, handoff) call Anthropic's API with your key."
+            help="Agent features that run on this server use your key, such as the AI chat, handoffs and imports on the server."
           >
             <AnthropicKeyPanel />
           </SettingsSection>

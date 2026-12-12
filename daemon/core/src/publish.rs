@@ -46,7 +46,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::convex_client::ConvexHttpClient;
-use crate::importer::bundler::{build_live_bundle, LiveBundleSpec};
+use crate::importer::bundler::build_live_bundle;
 use crate::importer::uploader::{
     check_bundle_asset_count, check_bundle_size, check_bundle_total_size,
 };
@@ -264,6 +264,9 @@ pub enum CiPublishError {
     /// them. Common cause: the agent inferred a name from a compound
     /// component access pattern (`CardList.Card` → `CardListCard`) or
     /// from an internal-only export the barrel doesn't re-export.
+    /// The bundle built, but loading it threw, so every frame would fail.
+    #[error("The bundle built, but loading it failed: {message}\n\n{}", crate::render_check::BUNDLE_LOAD_SUGGESTION)]
+    BundleLoadFailed { message: String },
     #[error("Manifest declares {} scope name(s) that aren't exported by the bundle: {missing_list}. Remove them from `scope:` (and from any `components:` entries that reference them) — the canvas can't render JSX that uses these.", missing.len())]
     ScopeMissingFromBundle {
         missing: Vec<String>,
@@ -278,6 +281,26 @@ pub enum CiPublishError {
     /// likely succeeds.
     #[error("publish failed: {0}")]
     Publish(#[source] anyhow::Error),
+}
+
+/// Save the manifest's `repo:` block with the design system, after a
+/// successful publish.
+async fn save_repo(
+    client: &ConvexHttpClient,
+    token: &str,
+    design_system_id: &str,
+    manifest: &crate::live_source::manifest::Manifest,
+) -> Result<(), CiPublishError> {
+    let result = client
+        .set_repo_from_manifest_via_token(token, design_system_id, manifest.repo.as_ref(), manifest.path_in_repo().as_deref())
+        .await;
+    match result {
+        Ok(()) => Ok(()),
+        // Without a `repo:` block this only clears an old one. A server too
+        // old to have the mutation has nothing to clear.
+        Err(_) if manifest.repo.is_none() => Ok(()),
+        Err(e) => Err(CiPublishError::Publish(e.context("setRepoFromManifestViaToken"))),
+    }
 }
 
 pub async fn run_ci_publish(
@@ -453,9 +476,7 @@ pub async fn run_ci_publish(
 
     // All build inputs come from the manifest via the shared mapping
     // (`bundle_inputs`), identical to the desktop daemon's `build_loop`
-    // (issue #49). The only CI-specific override is `--skip-install`. The
-    // CSS engine id is resolved against the registry here; manifest values
-    // were already registry-validated at `load_manifest` time.
+    // (issue #49). The only CI-specific override is `--skip-install`.
     let mut inputs = manifest.bundle_inputs();
     if spec.skip_install_override {
         inputs.install.skip_install = true;
@@ -464,55 +485,19 @@ pub async fn run_ci_publish(
     // canvas already supplies the library's global theme context — mirrors
     // the desktop daemon's `build_loop`.
     let has_frame = inputs.frame_abs.is_some() || inputs.frame_source.is_some();
-    let resolved_css_engine = inputs
-        .css_engine_id
-        .as_deref()
-        .and_then(crate::importer::css_engines::lookup);
 
     let artifacts = build_live_bundle(
-        LiveBundleSpec {
-            repo_root: &repo_root,
-            scratch: scratch.clone(),
-            entry_abs: inputs.entry_abs.clone(),
-            entry_source: inputs.entry_source.clone(),
-            frame_abs: inputs.frame_abs.clone(),
-            frame_source: inputs.frame_source.clone(),
-            frame_language: inputs.frame_language.clone(),
-            frame_install_abs: inputs.frame_install_abs.clone(),
-            frame_install_source: inputs.frame_install_source.clone(),
-            plugins_abs: inputs.plugins_abs.clone(),
-            plugins_source: inputs.plugins_source.clone(),
-            extra_packages: inputs.extra_packages.clone(),
-            user_peers: &inputs.user_peers,
-            framework: inputs.framework,
-            vue_version: inputs.vue_version.clone(),
-            install: inputs.install.clone(),
-            scss_shared: inputs.scss_shared.clone(),
-            scss_load_paths: inputs.scss_load_paths.clone(),
-            aliases: inputs.aliases.clone(),
-            resolve_conditions: inputs.resolve_conditions.clone(),
-            tailwind_mode: inputs.tailwind_mode,
-            tailwind_globals_css: inputs.tailwind_globals_css.clone(),
-            tailwind_config: inputs.tailwind_config.clone(),
-            tailwind_content: inputs.tailwind_content.clone(),
-            css_engine: resolved_css_engine,
-            panda_config: inputs.panda_config.clone(),
-            css_engine_imports: inputs.css_engine_imports.clone(),
-            css_engine_imports_replace_defaults: inputs.css_engine_imports_replace_defaults,
-            unocss_build: inputs.unocss_build.clone(),
-            unocss_extra_safelist: manifest.unocss_extra_safelist.clone(),
-            // Vite `define:` entries flow from the manifest's `defines:`
-            // block. They were hardcoded empty here until issue #49 closed
-            // that gap, so CI and the daemon now honour the same globals.
-            defines: &inputs.defines,
+        inputs.live_spec(
+            &repo_root,
+            scratch.clone(),
+            manifest.unocss_extra_safelist.clone(),
             // Source maps only when the caller asked for the bundle on disk,
             // which is the DS-import worker's render-harness path. A real
             // publish must not carry them: `collect_bundle_assets` walks all
             // of `dist/`, so every `.map` would be uploaded as a bundle asset.
-            sourcemap: matches!(spec.mode, PublishMode::BuildOnly)
-                && spec.emit_bundle_js.is_some(),
-        },
-        false,
+            matches!(spec.mode, PublishMode::BuildOnly) && spec.emit_bundle_js.is_some(),
+        ),
+        inputs.install.run_install_scripts,
         // CI publish is a one-shot CLI flow with no daemon shutdown hook to
         // wire into. Process-group reaping of vite's grandchildren still
         // happens inside `output_grouped` regardless of the registry.
@@ -520,6 +505,17 @@ pub async fn run_ci_publish(
     )
     .await
     .map_err(|e| CiPublishError::Build(Box::new(e)))?;
+
+    // A bundle can build and still throw when it loads. The DS-import worker
+    // (`BuildOnly`) runs its own render harness on the bundle.
+    if !matches!(spec.mode, PublishMode::BuildOnly) {
+        let bundle_js = scratch.join("dist").join("bundle.js");
+        match crate::render_check::bundle_load_error(inputs.framework.as_str(), &bundle_js).await {
+            Ok(Some(message)) => return Err(CiPublishError::BundleLoadFailed { message }),
+            Ok(None) => {}
+            Err(reason) => tracing::warn!("[publish] could not check that the bundle loads: {reason}"),
+        }
+    }
 
     let js_hash = format!("{:x}", Sha256::digest(&artifacts.js_bytes));
     let css_hash = artifacts
@@ -602,7 +598,14 @@ pub async fn run_ci_publish(
         .into_iter()
         .map(PublishWarning::from),
     );
-    let scope_set: HashSet<&str> = manifest.scope.iter().map(String::as_str).collect();
+    // Names that only `providers` uses are exported for the canvas's provider
+    // chain, not for state JSX.
+    let scope_set: HashSet<&str> = manifest
+        .scope
+        .iter()
+        .chain(manifest.provider_names.iter())
+        .map(String::as_str)
+        .collect();
     let missing: Vec<String> = bundle_exports
         .iter()
         .filter(|n| !scope_set.contains(n.as_str()))
@@ -752,6 +755,7 @@ pub async fn run_ci_publish(
             )
             .await
             .map_err(|e| CiPublishError::Publish(e.context("updateManifestViaToken")))?;
+        save_repo(client, token, &resolved.design_system_id, &manifest).await?;
         return Ok(PublishOutcome::NoChange {
             design_system_id: resolved.design_system_id,
             js_hash,
@@ -858,6 +862,7 @@ pub async fn run_ci_publish(
             .map_err(|e| CiPublishError::Publish(e.context("publishLiveManifestViaToken")))?;
     }
 
+    save_repo(client, token, &resolved.design_system_id, &manifest).await?;
     Ok(PublishOutcome::Published {
         design_system_id: resolved.design_system_id,
         js_hash,

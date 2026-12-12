@@ -1,7 +1,7 @@
 //! Drive a Vite library-mode build against the user's component tree.
 //!
 //! Design choice: we place the scratch dir inside the user's repo
-//! (`.statecraft-import-scratch/<ts>/`) rather than under `~/.statecraft-spike`.
+//! (`.statecraft-import-scratch/<ts>/`) rather than under `~/.statecraft`.
 //! Two benefits:
 //!   - Node's upward `node_modules` resolution finds the user's installed
 //!     deps without us having to symlink or junction (painful on Windows).
@@ -157,7 +157,7 @@ fn infer_asset_content_type(relative_path: &str) -> String {
 
 /// Recursively collect every file under `dir` into `out` as [`BundleAsset`]s,
 /// keying each by its forward-slash path relative to `base` (the `dist/` root).
-fn collect_bundle_assets(
+pub(super) fn collect_bundle_assets(
     dir: &Path,
     base: &Path,
     out: &mut Vec<BundleAsset>,
@@ -610,6 +610,50 @@ pub struct InstallOverrides {
     /// registry; anything else is treated as a scope. See
     /// [`crate::live_source::manifest::ManifestInstall::registry`].
     pub registry: std::collections::BTreeMap<String, String>,
+    /// The version from `install.packageManager: <pm>@<version>`. pnpm and
+    /// Yarn run through Corepack at this version. Bun must already be at it.
+    pub package_manager_version: Option<String>,
+    /// Top-level `env:` from the manifest, set on every process the build
+    /// starts (see [`crate::node_manager::register_manifest_env`]).
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+/// The toolchain for an explicit `install.packageManager`. With a version,
+/// pnpm and Yarn run as `corepack <pm>@<version>`. Bun has no Corepack
+/// support, so the installed `bun` must report that version.
+pub(super) fn explicit_toolchain(
+    pm: PackageManager,
+    version: Option<&str>,
+) -> Result<ToolchainInfo, ImportError> {
+    let node_version = probe_node_version()?;
+    let Some(version) = version else {
+        // An explicit `install.packageManager` means "run this binary", so it
+        // opts out of the lockfile-derived version pin too.
+        return Ok(ToolchainInfo { node_version, package_manager: pm, corepack: false, pinned_version: None });
+    };
+    if pm == PackageManager::Bun {
+        let found = std::process::Command::new("bun")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+        if found.as_deref() != Some(version) {
+            return Err(ImportError {
+                title: "Wrong Bun version".into(),
+                detail: format!(
+                    "`install.packageManager` asks for bun@{version}, but the installed Bun is {}.",
+                    found.as_deref().unwrap_or("not found")
+                ),
+                suggestion: Some(format!(
+                    "Install Bun {version} on this machine, or change `install.packageManager` in statecraft.yaml."
+                )),
+                log_path: None,
+            });
+        }
+        return Ok(ToolchainInfo { node_version, package_manager: pm, corepack: false, pinned_version: None });
+    }
+    Ok(ToolchainInfo { node_version, package_manager: pm, corepack: true, pinned_version: Some(version.to_string()) })
 }
 
 /// Normalise a `install.registry` key to a scope with its leading `@`, or
@@ -2791,7 +2835,19 @@ fn css_declares_data_uri_glyphs(css: &str) -> bool {
     GLYPH_PROPS.iter().any(|prop| {
         declaration_values(css, prop)
             .iter()
-            .any(|v| v.contains("data:image/svg+xml"))
+            .any(|v| v.contains("data:image/svg+xml") || value_names_svg_file(v))
+    })
+}
+
+/// A `url(...)` whose path, before any query or fragment, ends in `.svg`.
+/// Builds with the repo's own Vite keep SVGs of 4 KB or more as files, so a
+/// glyph property can point at an `.svg` in the bundle's assets.
+fn value_names_svg_file(value: &str) -> bool {
+    value.split("url(").skip(1).any(|rest| {
+        let inner = rest.split(')').next().unwrap_or("");
+        let inner = inner.trim().trim_matches(|c| c == '"' || c == '\'');
+        let path = inner.split(['?', '#']).next().unwrap_or("");
+        path.to_ascii_lowercase().ends_with(".svg")
     })
 }
 
@@ -3899,12 +3955,11 @@ fn has_node_modules(repo_root: &Path) -> bool {
     // An empty `node_modules/` (left over from a previous `rm -rf` that
     // hit a permission glitch, or a fresh `mkdir node_modules` someone
     // ran by mistake) should not short-circuit install: it is
-    // indistinguishable from "missing" for our purposes. Also missing
-    // `.package-lock.json` / `.modules.yaml` is a strong signal nothing
-    // was actually installed by npm/pnpm.
-    let has_lock = nm.join(".package-lock.json").exists()
-        || nm.join(".modules.yaml").exists()
-        || nm.join(".pnpm").is_dir();
+    // indistinguishable from "missing" for our purposes. npm writes
+    // `.package-lock.json` and pnpm writes `.modules.yaml` when an install
+    // finishes. pnpm creates `.pnpm/` when it starts, so a failed pnpm install
+    // leaves `.pnpm/` alone, which must not count as installed.
+    let has_lock = nm.join(".package-lock.json").exists() || nm.join(".modules.yaml").exists();
     if !has_lock {
         // No lockfile-derived marker. Fall back to "any non-dot entry".
         let Ok(mut entries) = fs::read_dir(&nm) else {
@@ -4699,6 +4754,7 @@ pub(crate) fn detect_node_version_mismatch(install_cwd: &Path) -> Option<NodeVer
 async fn preflight_node_pin(
     install_cwd: &Path,
     scratch: &Path,
+    repo_bundler: bool,
     warnings: &mut Vec<BuildWarning>,
 ) -> Result<(), ImportError> {
     // Report a stale pin before deciding anything with it. This fires whichever
@@ -4773,18 +4829,29 @@ async fn preflight_node_pin(
             log_path: None,
         });
     }
-    // Vite 7 has its own Node floor, and the pinned Node is what our bundle
-    // build will run under. Refuse before provisioning rather than after.
-    if let Err(reason) = crate::node_manager::check_pin_runs_vite(&mismatch.required) {
+    // The pinned Node is what the build runs under. With the repo's own
+    // bundler, only Statecraft's build driver has a floor of its own: the
+    // repo's bundler reports its own limit. The built-in bundler uses Vite 7,
+    // which has a higher floor. Refuse before provisioning rather than after.
+    let floor = if repo_bundler {
+        crate::node_manager::check_pin_runs_driver(&mismatch.required)
+    } else {
+        crate::node_manager::check_pin_runs_vite(&mismatch.required)
+    };
+    if let Err(reason) = floor {
         return Err(ImportError {
             title: "Node version too old for the bundler".to_string(),
             detail: format!("{reason}.\n\nSource: {}", mismatch.source),
-            suggestion: Some(format!(
-                "Raise the pin in `{}` to Node 20.19+ or 22.12+. The repo's own \
-                 build may well be fine on {}, but Statecraft's bundler runs \
-                 under the same pinned Node and cannot be.",
-                mismatch.source, mismatch.required,
-            )),
+            suggestion: Some(if repo_bundler {
+                format!("Raise the pin in `{}` to Node 20 or later.", mismatch.source)
+            } else {
+                format!(
+                    "Raise the pin in `{}` to Node 20.19+ or 22.12+. The repo's own \
+                     build may well be fine on {}, but Statecraft's bundler runs \
+                     under the same pinned Node and cannot be.",
+                    mismatch.source, mismatch.required,
+                )
+            }),
             log_path: None,
         });
     }
@@ -5157,7 +5224,7 @@ fn frame_is_package_manager_dist(frame: &str) -> bool {
 /// `install.runInstallScripts` exists to let it. Naming what changed lets the
 /// author decide; silently modifying their checkout is the failure we least
 /// want, and until now nothing said it had happened.
-struct RepoWriteProbe {
+pub(crate) struct RepoWriteProbe {
     repo_root: PathBuf,
     /// `None` when this is not a git checkout, or `git` is not on PATH. Both
     /// are ordinary and both mean the probe stays quiet.
@@ -5165,7 +5232,7 @@ struct RepoWriteProbe {
 }
 
 impl RepoWriteProbe {
-    fn capture(repo_root: &Path) -> Self {
+    pub(crate) fn capture(repo_root: &Path) -> Self {
         Self {
             repo_root: repo_root.to_path_buf(),
             before: git_dirty_paths(repo_root),
@@ -5250,18 +5317,45 @@ fn git_status_entry(entry: &str) -> Option<(&str, &str)> {
 }
 
 /// Report the files the install wrote into the repo, if any.
+/// The paths in a repo-write warning: at most `REPO_WRITE_REPORT_MAX`, then a
+/// count of the rest.
+fn repo_write_list(paths: &[String]) -> String {
+    let named: Vec<String> = paths.iter().take(REPO_WRITE_REPORT_MAX).cloned().collect();
+    let more = paths.len().saturating_sub(named.len());
+    if more > 0 {
+        format!("{}, +{more} more", named.join(", "))
+    } else {
+        named.join(", ")
+    }
+}
+
+/// A warning when the build wrote into the repo. Statecraft writes only to
+/// its scratch folder, so the repo's own plugins wrote these files, such as a
+/// plugin that generates `.d.ts` files or a component list.
+pub(crate) fn build_repo_write_warning(probe: &RepoWriteProbe) -> Option<BuildWarning> {
+    let paths = probe.newly_dirty();
+    if paths.is_empty() {
+        return None;
+    }
+    Some(BuildWarning::new(
+        "repo_modified_by_build",
+        format!(
+            "The build wrote {} path(s) into your repo: {}. Statecraft writes only to its \
+             own build folder, so one of the repo's plugins wrote them. If that plugin is \
+             only needed by the app, add its name to `build.pluginFilter.exclude` in \
+             statecraft.yaml.",
+            paths.len(),
+            repo_write_list(&paths),
+        ),
+    ))
+}
+
 fn repo_write_warning(probe: &RepoWriteProbe) -> Option<BuildWarning> {
     let paths = probe.newly_dirty();
     if paths.is_empty() {
         return None;
     }
-    let named: Vec<String> = paths.iter().take(REPO_WRITE_REPORT_MAX).cloned().collect();
-    let more = paths.len().saturating_sub(named.len());
-    let list = if more > 0 {
-        format!("{}, +{more} more", named.join(", "))
-    } else {
-        named.join(", ")
-    };
+    let list = repo_write_list(&paths);
     Some(BuildWarning::new(
         "repo_modified_by_install",
         format!(
@@ -5671,6 +5765,10 @@ async fn install_deps(
     // and proceeds with the download. Set it unconditionally: if
     // we're not going through Corepack the env var is a no-op.
     cmd.env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
+    // Statecraft owns the install, and the build needs dev dependencies.
+    // `NODE_ENV=production`, from `env:` in statecraft.yaml or the daemon's
+    // own environment, makes npm, pnpm and Yarn 1 leave them out.
+    cmd.env_remove("NODE_ENV");
     match toolchain.package_manager {
         PackageManager::Npm => {
             for flag in registry_flags(npm_registries, PackageManager::Npm) {
@@ -6059,7 +6157,9 @@ async fn run_install_command(
         // See `install_deps` for the rationale: Corepack will prompt
         // for download permission without this when the pinned PM
         // version isn't local yet.
-        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+        // See `install_deps`: the build needs dev dependencies.
+        .env_remove("NODE_ENV");
     if let Some(url) = npm_registries
         .get("default")
         .or_else(|| npm_registries.get("*"))
@@ -6147,6 +6247,7 @@ async fn run_install_command(
                 let mut retry_cmd = crate::node_manager::build_sh_command(&script, install_cwd);
                 retry_cmd
                     .current_dir(install_cwd)
+                    .env_remove("NODE_ENV")
                     .env("COREPACK_ENABLE_STRICT", "0")
                     .env("COREPACK_ENABLE_PROJECT_SPEC", "0")
                     .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
@@ -6249,19 +6350,40 @@ fn workspace_build_path_with_node_modules_bin(install_cwd: &Path) -> std::ffi::O
 /// tries to resolve them. Failures land in
 /// `<scratch>/workspace-build.log` so they don't get confused with
 /// install-phase or vite-phase failures.
+/// The package manager and exact version `install.packageManager` names, such
+/// as `pnpm@10.33.0`. Bun has no Corepack route, and its version is checked
+/// before install instead.
+fn manifest_pm_pin(install: &InstallOverrides) -> Option<(&'static str, &str)> {
+    let pm = install.package_manager?;
+    let version = install.package_manager_version.as_deref()?;
+    (pm != PackageManager::Bun).then(|| (pm.binary(), version))
+}
+
 async fn run_workspace_build_command(
     install_cwd: &Path,
     scratch: &Path,
     command: &str,
+    pin: Option<(&str, &str)>,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<(), ImportError> {
+    // With a pinned package manager, a bare `pnpm` in the command runs the
+    // pinned version too, as the install did. The prepend is inside the
+    // script, for the reason given in `run_install_command`.
+    let pinned_script;
+    let script = match pin.and_then(|(pm, version)| write_pm_pin_shim(scratch, pm, version)) {
+        Some(dir) => {
+            pinned_script = format!("PATH=\"{}:$PATH\"; {command}", dir.display());
+            pinned_script.as_str()
+        }
+        None => command,
+    };
     // Same wrap as `run_install_command`: version-manager-routed when
     // the repo pins a Node version that doesn't match the daemon's.
     // The `PATH` env we set below is preserved through fnm/volta's
     // exec (they prepend the version's bin dir to whatever PATH the
     // parent passed) and through nvm's `nvm use` (which prepends
     // similarly inside its bash wrapper).
-    let mut cmd = crate::node_manager::build_sh_command(command, install_cwd);
+    let mut cmd = crate::node_manager::build_sh_command(script, install_cwd);
     cmd.current_dir(install_cwd)
         // See `install_deps` for the rationale: Corepack will prompt
         // for download permission without this when the pinned PM
@@ -6304,30 +6426,21 @@ async fn run_workspace_build_command(
             classified.log_path = log_path;
             return Err(classified);
         }
-        let head_source = if !stderr.trim().is_empty() {
-            stderr.as_str()
-        } else {
-            stdout.as_str()
-        };
-        let head: String = head_source
-            .lines()
-            .take(8)
-            .collect::<Vec<_>>()
-            .join("\n");
+        // Monorepo tools print each package's output to stdout, so the
+        // error is read from both streams.
+        let excerpt = error_lines_excerpt(&combined);
         return Err(ImportError {
             title: "Workspace build command failed".to_string(),
             detail: format!(
                 "`{command}` exited {:?} from `{}`\n\n{}",
                 output.status.code(),
                 install_cwd.display(),
-                head.trim_end(),
+                excerpt.trim_end(),
             ),
             suggestion: Some(
-                "The post-install workspace build step failed. Run the \
-                 same command yourself from the install cwd to reproduce \
-                 — most failures here come from a sibling package's own \
-                 build script, not from the daemon's plumbing. The full \
-                 stdout + stderr lives at the log path printed below."
+                "`install.workspaceBuildCommand` failed in one of the repo's own packages. \
+                 Run the same command from the install folder to see the whole output, which is also in the log below. \
+                 If a package needs an environment variable to build, set it in `env:` in statecraft.yaml."
                     .to_string(),
             ),
             log_path,
@@ -6520,22 +6633,124 @@ fn write_install_log_inner(
 /// full stderr for known error-code markers and, if found, return the
 /// marker line plus the next few lines (which usually carry the detail
 /// message — `No matching version found for foo@1.2.3`, `Cannot find
-/// module ...`, etc.). Falls back to the first-N-lines slice when no
+/// module ...`, etc.). Falls back to [`error_lines_excerpt`] when no
 /// marker is present.
 fn install_failure_excerpt(stderr: &str) -> String {
     const CONTEXT_LINES: usize = 4;
-    const FALLBACK_LINES: usize = 8;
     let lines: Vec<&str> = stderr.lines().collect();
     if let Some(idx) = lines.iter().position(|line| is_priority_install_error_line(line)) {
         let end = (idx + 1 + CONTEXT_LINES).min(lines.len());
         return lines[idx..end].join("\n");
     }
-    lines
-        .iter()
-        .take(FALLBACK_LINES)
-        .copied()
-        .collect::<Vec<_>>()
-        .join("\n")
+    error_lines_excerpt(stderr)
+}
+
+/// The `wanted` engines in a pnpm ERR_PNPM_UNSUPPORTED_ENGINE message, such
+/// as `{"pnpm":"12.3.4"}`. `text` is lowercased.
+fn pnpm_wanted_engines(text: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    let start = text.find("wanted: {")? + "wanted: ".len();
+    let end = start + text[start..].find('}')? + 1;
+    serde_json::from_str(&text[start..end]).ok()
+}
+
+/// The lines of a command's output that report an error, from the end, where
+/// the cause usually is. Tools print progress and warnings first, so the
+/// first lines are rarely the error. Falls back to the last 8 lines.
+pub(crate) fn error_lines_excerpt(output: &str) -> String {
+    const MAX_LINES: usize = 10;
+    let is_error = |line: &str| {
+        let l = line.to_ascii_lowercase();
+        // Size reports such as `dist/loggable-error.js  0.70 kB` are not errors.
+        if l.contains(" kb") || l.contains(" mb") {
+            return false;
+        }
+        l.contains("error")
+            || l.contains("err_")
+            || l.contains("err!")
+            || l.contains("failed")
+            || l.contains("elifecycle")
+            || l.contains("cannot find")
+            || l.contains("not found")
+    };
+    let lines: Vec<&str> = output.lines().filter(|l| !l.trim().is_empty()).collect();
+    let mut picked: Vec<&str> = Vec::new();
+    for line in lines.iter().rev() {
+        if is_error(line) && !picked.contains(line) {
+            picked.push(line);
+            if picked.len() == MAX_LINES {
+                break;
+            }
+        }
+    }
+    if picked.is_empty() {
+        let start = lines.len().saturating_sub(8);
+        return lines[start..].join("\n");
+    }
+    picked.reverse();
+    picked.join("\n")
+}
+
+#[cfg(test)]
+mod manifest_pm_pin_tests {
+    use super::*;
+
+    #[test]
+    fn the_pinned_version_applies_to_pnpm_and_yarn_but_not_bun() {
+        let mut install = InstallOverrides {
+            package_manager: Some(PackageManager::Pnpm),
+            package_manager_version: Some("10.33.0".into()),
+            ..Default::default()
+        };
+        assert_eq!(manifest_pm_pin(&install), Some(("pnpm", "10.33.0")));
+        install.package_manager = Some(PackageManager::Bun);
+        assert_eq!(manifest_pm_pin(&install), None);
+        install.package_manager = Some(PackageManager::Yarn);
+        install.package_manager_version = None;
+        assert_eq!(manifest_pm_pin(&install), None);
+    }
+
+    #[test]
+    fn the_pin_script_runs_the_named_version_through_corepack() {
+        let scratch = tempfile::tempdir().unwrap();
+        let dir = write_pm_pin_shim(scratch.path(), "pnpm", "10.33.0").unwrap();
+        let script = std::fs::read_to_string(dir.join("pnpm")).unwrap();
+        assert_eq!(script, "#!/bin/sh\nexec corepack pnpm@10.33.0 \"$@\"\n");
+    }
+}
+
+#[cfg(test)]
+mod error_lines_excerpt_tests {
+    use super::error_lines_excerpt;
+
+    #[test]
+    fn takes_error_lines_from_the_end_and_skips_size_reports() {
+        let out = "packages/logger build: vite v7.3.7 building\n\
+packages/logger build: dist/loggable-error.js  0.70 kB\n\
+packages/logger build: transforming...\n\
+packages/database build: Error: PrismaConfigEnvError: Cannot resolve environment variable: DATABASE_URL.\n\
+packages/database build: [ELIFECYCLE] Command failed with exit code 1.\n";
+        let excerpt = error_lines_excerpt(out);
+        assert!(excerpt.contains("DATABASE_URL"));
+        assert!(excerpt.contains("ELIFECYCLE"));
+        assert!(!excerpt.contains("loggable-error"));
+        assert!(!excerpt.contains("transforming"));
+    }
+
+    #[test]
+    fn reads_pnpm_wanted_engines() {
+        let msg = "error: err_pnpm_unsupported_engine\n  unsupported engine for /repo: wanted: {\"pnpm\":\"12.3.4\"} (current: {\"node\":\"\",\"pnpm\":\"12.28.0\"})";
+        let wanted = super::pnpm_wanted_engines(msg).unwrap();
+        assert_eq!(wanted.get("pnpm").map(String::as_str), Some("12.3.4"));
+        assert!(!wanted.contains_key("node"));
+    }
+
+    #[test]
+    fn falls_back_to_the_last_lines() {
+        let out = (1..=20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let excerpt = error_lines_excerpt(&out);
+        assert!(excerpt.starts_with("line 13"));
+        assert!(excerpt.ends_with("line 20"));
+    }
 }
 
 /// Match the first line of an actionable install error across the
@@ -6732,20 +6947,23 @@ fn classify_install_error(
 
     // pnpm / yarn `catalog:` deps. Resolved at workspace root only — if
     // the user pointed install at a non-workspace dir this fails with a
-    // catalog token in the stderr.
-    if lower.contains("catalog:")
-        || lower.contains("err_pnpm_workspace_catalog")
-        || lower.contains("invalid version: catalog:")
+    // catalog error. Only error lines count: a repo that uses catalogs prints
+    // `catalog:` in progress output that failed for another reason, such as a
+    // pnpm version the repo does not accept.
+    if lower.contains("invalid version: catalog:")
+        || lower.contains("unsupported url type \"catalog:\"")
+        || lower.contains("err_pnpm_catalog")
+        || lower.lines().any(|line| {
+            line.contains("catalog:") && (line.contains("err_pnpm") || line.contains("error") || line.contains("err!"))
+        })
     {
         return ImportError {
-            title: "Catalog deps detected".to_string(),
+            title: "Catalog dependencies did not resolve".to_string(),
             detail,
             suggestion: Some(
-                "pnpm `catalog:` deps only resolve at the workspace root \
-                 (where `pnpm-workspace.yaml` lives). Re-run `import` \
-                 (or `local update`) with --install-cwd pointing at that \
-                 directory, e.g. --install-cwd .. for a one-level-up \
-                 monorepo."
+                "`catalog:` dependencies resolve only from the workspace root, \
+                 the folder with `pnpm-workspace.yaml`. Set `install.installCwd` \
+                 in statecraft.yaml to that folder, for example `..`."
                     .to_string(),
             ),
             log_path: None,
@@ -7153,6 +7371,31 @@ fn classify_install_error(
     // running 25). pnpm halts cleanly here; npm and yarn typically
     // warn rather than fail, so the pattern is pnpm-specific.
     if lower.contains("err_pnpm_unsupported_engine") {
+        // pnpm names what it wanted, such as `wanted: {"pnpm":"12.3.4"}`. A
+        // package-manager pin is not a Node problem.
+        if let Some(wanted) = pnpm_wanted_engines(&lower) {
+            if let Some(version) = wanted.get("pnpm").filter(|_| !wanted.contains_key("node")) {
+                return ImportError {
+                    title: "Repo pins a pnpm version".to_string(),
+                    detail,
+                    suggestion: Some(
+                        if version.chars().all(|c| c.is_ascii_digit() || c == '.') {
+                            format!(
+                                "The repo's `engines` asks for pnpm {version}. Statecraft does not read `engines`. \
+                                 Set `install.packageManager: pnpm@{version}` in statecraft.yaml to run that version."
+                            )
+                        } else {
+                            format!(
+                                "The repo's `engines` asks for pnpm `{version}`. Statecraft does not read `engines`. \
+                                 Set `install.packageManager` in statecraft.yaml to `pnpm@` followed by an exact \
+                                 version in that range."
+                            )
+                        },
+                    ),
+                    log_path: None,
+                };
+            }
+        }
         return ImportError {
             title: "Repo pins a Node version the daemon doesn't have".to_string(),
             detail,
@@ -7482,6 +7725,17 @@ fn extract_error_excerpt(log: &str) -> String {
 
 /// Last `n` lines of `s`, for the unclassified fallback, where any text at
 /// all is more useful than a bare exit code.
+/// The useful part of a failed build's log: the error lines if any, else the
+/// last 40 lines.
+pub(super) fn error_excerpt(log: &str) -> String {
+    let e = extract_error_excerpt_capped(log, 60, 8192);
+    if e.is_empty() {
+        tail_lines(&strip_ansi(log), 40)
+    } else {
+        e
+    }
+}
+
 fn tail_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let start = lines.len().saturating_sub(n);
@@ -7844,6 +8098,9 @@ pub struct LiveBundleSpec<'a> {
     /// plugins + (panda only) pre-build codegen subprocess into the
     /// scratch toolchain. `None` is the default — no engine.
     pub css_engine: Option<&'a crate::importer::css_engines::CssEngineSpec>,
+    /// `styleCache.kind` names a runtime CSS-in-JS library, so a bundle with
+    /// no CSS file is expected.
+    pub runtime_style_cache: bool,
     /// Repo-relative path to `panda.config.*`. Required when
     /// `css_engine == Some(panda)`; ignored otherwise. The bundler
     /// canonicalises this against `repo_root` before passing
@@ -7917,6 +8174,9 @@ pub struct LiveBundleSpec<'a> {
     /// `bundleAssets` (`collect_bundle_assets` walks all of `dist/`) and
     /// change the published bytes for no one's benefit.
     pub sourcemap: bool,
+    /// Build with the repo's own bundler instead (`build.bundler`). `None`
+    /// keeps the built-in bundler.
+    pub native: Option<super::native_build::NativeBuildOptions>,
 }
 
 /// Where an alias points. Modelled as an enum rather than two `Option`s
@@ -8042,12 +8302,27 @@ pub async fn build_live_bundle(
     run_install_scripts: bool,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<BundleArtifacts, ImportError> {
+    if let Some(native) = spec.native.clone() {
+        use super::native_build::BundlerChoice;
+        if native.bundler != BundlerChoice::Legacy {
+            return super::native_build::build(&spec, &native, run_install_scripts, registry).await;
+        }
+    }
+    build_legacy_bundle(spec, run_install_scripts, registry).await
+}
+
+async fn build_legacy_bundle(
+    spec: LiveBundleSpec<'_>,
+    run_install_scripts: bool,
+    registry: Option<&Arc<BuildProcessRegistry>>,
+) -> Result<BundleArtifacts, ImportError> {
     // Resolve the install cwd: sidecar's `installCwd` joined onto repo
     // root if set (may walk up via `../`), else repo root itself. Path
     // existence was validated at init time; if it's gone now, surface a
     // clean error rather than letting Command::current_dir error out.
     let install_cwd: PathBuf =
         resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref())?;
+    crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
 
     // Toolchain probe runs against the install cwd so the lockfile
     // heuristic finds the right lockfile (e.g. monorepo root). The user
@@ -8062,14 +8337,7 @@ pub async fn build_live_bundle(
     // install spawn) may flip `corepack` on when the bare binary is
     // missing and we provision Corepack to run the install instead.
     let mut toolchain = match spec.install.package_manager {
-        Some(pm) => ToolchainInfo {
-            node_version: probe_node_version()?,
-            package_manager: pm,
-            corepack: false,
-            // An explicit `install.packageManager` means "run this binary",
-            // so it opts out of the lockfile-derived version pin too.
-            pinned_version: None,
-        },
+        Some(pm) => explicit_toolchain(pm, spec.install.package_manager_version.as_deref())?,
         None => detect_toolchain(&install_cwd)?,
     };
 
@@ -8302,87 +8570,8 @@ pub async fn build_live_bundle(
     // set `--skip-install` (they're managing node_modules themselves) or
     // when they passed a verbatim `--install-command` (which is its own
     // owner of install behaviour).
-    let force_install_for_workspace_build = spec.install.workspace_build_command.is_some()
-        && !spec.install.skip_install
-        && spec.install.install_command.is_none();
-    // Issue #278 follow-up. Collected at the install branch, where the package
-    // manager is known, and folded into the build's warnings below. Declared
-    // ahead of `preflight_node_pin` because that runs before every install
-    // branch and has a contradiction of its own to report (#300).
-    let mut install_warnings: Vec<BuildWarning> = Vec::new();
-    // Node pin gate before any install branch (including skip-install
-    // and cached-node_modules, whose later vite/workspace-build spawns
-    // still wrap with the pinned Node): install the pinned version via
-    // the user's version manager, or bail cleanly.
-    preflight_node_pin(&install_cwd, &spec.scratch, &mut install_warnings).await?;
-    // Snapshot the working tree around the whole install branch, so whatever
-    // the install writes into the repo is named rather than silent (#294).
-    // Outside the branches on purpose: a custom `installCommand` is the arm
-    // most likely to write, and it is the one arm with no package-manager
-    // knowledge to guard it. Diffed after `LockfileGuard` has dropped, so a
-    // lockfile it already restored is not reported.
-    let repo_writes = RepoWriteProbe::capture(spec.repo_root);
-    if spec.install.skip_install {
-        // No-op. Vite will fail later with a clear error if dependencies
-        // really are missing — that's the engineer's signal that they
-        // need to remove --skip-install or run install themselves.
-    } else if let Some(cmd) = spec.install.install_command.as_deref() {
-        tracing::info!(
-            "[bundler] running custom install command in {}",
-            install_cwd.display()
-        );
-        // A custom command is an opaque shell string, so only the base entry
-        // is deliverable (as an env var). Report the scoped entries the same
-        // way the package-manager arms do, keyed on whichever manager the
-        // command names.
-        if let Some(pm) = cmd.split_whitespace().next().and_then(PackageManager::from_str_opt) {
-            install_warnings.extend(registry_support_warnings(&spec.install.registry, pm));
-        }
-        run_install_command(
-            &install_cwd,
-            spec.repo_root,
-            &spec.scratch,
-            cmd,
-            &spec.install.registry,
-            registry,
-        )
-        .await?;
-    } else if force_install_for_workspace_build || !has_node_modules(&install_cwd) {
-        // Make sure the resolved package manager can run before we spawn
-        // it — provisioning Corepack on demand when the bare binary is
-        // missing (e.g. a yarn repo on a machine with no yarn and a Node
-        // that no longer bundles Corepack). May flip `toolchain.corepack`.
-        preflight_package_manager(&mut toolchain, &install_cwd).await;
-        tracing::info!(
-            "[bundler] running {} install in {} (run_install_scripts={}; force_for_workspace_build={})",
-            toolchain.package_manager.binary(),
-            install_cwd.display(),
-            run_install_scripts,
-            force_install_for_workspace_build,
-        );
-        install_warnings.extend(registry_support_warnings(
-            &spec.install.registry,
-            toolchain.package_manager,
-        ));
-        install_deps(
-            &install_cwd,
-            spec.repo_root,
-            &spec.scratch,
-            &toolchain,
-            run_install_scripts,
-            &spec.install.registry,
-            registry,
-        )
-        .await?;
-    } else {
-        tracing::info!(
-            "[bundler] skipping install — node_modules already populated at {}",
-            install_cwd.display()
-        );
-    }
-    if let Some(w) = repo_write_warning(&repo_writes) {
-        install_warnings.push(w);
-    }
+    let install_warnings =
+        install_phase(&spec, &install_cwd, &mut toolchain, run_install_scripts, registry).await?;
 
     // CSS-engine host peer check. Some engines (Macaron today) resolve packages
     // relative to the demo root at build time rather than the scratch, so the
@@ -8398,72 +8587,7 @@ pub async fn build_live_bundle(
     // siblings have their `dist/` populated before the bundler tries
     // to resolve them. Composes with all three install modes above
     // (skip_install / install_command / default).
-    if let Some(cmd) = spec.install.workspace_build_command.as_deref() {
-        tracing::info!(
-            "[bundler] running workspace build command in {}",
-            install_cwd.display()
-        );
-        run_workspace_build_command(&install_cwd, &spec.scratch, cmd, registry).await?;
-
-        // Deferred entry-existence check (issue #249). `load_manifest` skips
-        // its parse-time check when a workspace build command is set, because
-        // the entry is allowed to be that command's output, and this is the
-        // first moment the question has a real answer.
-        if !spec.entry_abs.exists() {
-            let entry_rel = spec
-                .entry_abs
-                .strip_prefix(spec.repo_root)
-                .unwrap_or(&spec.entry_abs)
-                .to_string_lossy()
-                .replace('\\', "/");
-            return Err(ImportError {
-                title: "Build entry missing after the workspace build".to_string(),
-                detail: format!(
-                    "`{cmd}` finished, but `{entry_rel}` still doesn't exist.",
-                ),
-                suggestion: Some(format!(
-                    "Your `build.entry` points at a build artifact, which is supported — but the \
-                     workspace build command has to actually produce it. Check what `{cmd}` writes \
-                     (its own vite/tsup/rollup config's `outDir` + output filename, which is often \
-                     `.js`/`.cjs` rather than `.mjs`, or a `dist/` under the repo root rather than \
-                     the package) and point `build.entry` at that exact path. The build log below \
-                     has the command's output."
-                )),
-                log_path: None,
-            });
-        }
-
-        // Same deferral for `aliases:`. An alias may point at something this
-        // command generates. The Nuxt shape needs exactly that (`#build` is
-        // a copied `.nuxt/`, `#imports` a generated shim), so
-        // `load_manifest` skips its existence check whenever a workspace
-        // build command is set, and this is where the question gets its
-        // real answer.
-        for alias in &spec.aliases {
-            // An inline alias has nothing on disk to check; we synthesise it
-            // into the scratch ourselves. With the old two-field model this
-            // arm joined an empty path onto repo_root, which exists, so the
-            // check passed for the wrong reason.
-            let AliasTarget::Path(alias_path) = &alias.target else {
-                continue;
-            };
-            let resolved = spec.repo_root.join(alias_path);
-            if !resolved.exists() {
-                return Err(ImportError {
-                    title: format!("Alias `{}` points at nothing", alias.name),
-                    detail: format!(
-                        "`{cmd}` finished, but `{}` (from `aliases:`) still doesn't exist.",
-                        alias_path,
-                    ),
-                    suggestion: Some(format!(
-                        "An alias is allowed to point at a path the workspace build command                          generates — but the command has to actually produce it. Check what                          `{cmd}` writes and point `{}` at that exact path, or drop the alias.                          The build log below has the command's output.",
-                        alias.name,
-                    )),
-                    log_path: None,
-                });
-            }
-        }
-    }
+    workspace_build_phase(&spec, &install_cwd, registry).await?;
 
     ensure_scratch_toolchain(&spec.scratch, &spec.extra_packages, registry).await?;
 
@@ -8501,7 +8625,7 @@ pub async fn build_live_bundle(
                 install_cwd.display(),
                 cmd_str,
             );
-            run_workspace_build_command(&install_cwd, &spec.scratch, &cmd_str, registry).await?;
+            run_workspace_build_command(&install_cwd, &spec.scratch, &cmd_str, manifest_pm_pin(&spec.install), registry).await?;
         }
     }
 
@@ -8740,7 +8864,7 @@ pub async fn build_live_bundle(
     let mut warnings = scan_css_warnings(
         &js_bytes,
         css_bytes.as_deref(),
-        spec.css_engine.map(|e| e.runtime).unwrap_or(false),
+        spec.runtime_style_cache || spec.css_engine.map(|e| e.runtime).unwrap_or(false),
     );
 
     // #259, same rule as the three above: report when the build ignored
@@ -8832,6 +8956,177 @@ pub async fn build_live_bundle(
 /// user directory that happens to collide with the name is left alone, and a
 /// failure is swallowed: a leftover scratch is untidy, a green build turned red
 /// by a cleanup is not.
+/// Install the repo's dependencies for a build. Shared by the built-in bundler
+/// and by the build that uses the repo's own bundler
+/// (`super::native_build`). Returns warnings to fold into the build's warnings.
+pub(super) async fn install_phase(
+    spec: &LiveBundleSpec<'_>,
+    install_cwd: &Path,
+    toolchain: &mut ToolchainInfo,
+    run_install_scripts: bool,
+    registry: Option<&Arc<BuildProcessRegistry>>,
+) -> Result<Vec<BuildWarning>, ImportError> {
+    let force_install_for_workspace_build = spec.install.workspace_build_command.is_some()
+        && !spec.install.skip_install
+        && spec.install.install_command.is_none();
+    // Issue #278 follow-up. Collected at the install branch, where the package
+    // manager is known, and folded into the build's warnings below. Declared
+    // ahead of `preflight_node_pin` because that runs before every install
+    // branch and has a contradiction of its own to report (#300).
+    let mut install_warnings: Vec<BuildWarning> = Vec::new();
+    // Node pin gate before any install branch (including skip-install
+    // and cached-node_modules, whose later vite/workspace-build spawns
+    // still wrap with the pinned Node): install the pinned version via
+    // the user's version manager, or bail cleanly.
+    let repo_bundler = spec.native.as_ref().is_some_and(|o| o.bundler.is_repo_bundler());
+    preflight_node_pin(&install_cwd, &spec.scratch, repo_bundler, &mut install_warnings).await?;
+    // Snapshot the working tree around the whole install branch, so whatever
+    // the install writes into the repo is named rather than silent (#294).
+    // Outside the branches on purpose: a custom `installCommand` is the arm
+    // most likely to write, and it is the one arm with no package-manager
+    // knowledge to guard it. Diffed after `LockfileGuard` has dropped, so a
+    // lockfile it already restored is not reported.
+    let repo_writes = RepoWriteProbe::capture(spec.repo_root);
+    if spec.install.skip_install {
+        // No-op. Vite will fail later with a clear error if dependencies
+        // really are missing — that's the engineer's signal that they
+        // need to remove --skip-install or run install themselves.
+    } else if let Some(cmd) = spec.install.install_command.as_deref() {
+        tracing::info!(
+            "[bundler] running custom install command in {}",
+            install_cwd.display()
+        );
+        // A custom command is an opaque shell string, so only the base entry
+        // is deliverable (as an env var). Report the scoped entries the same
+        // way the package-manager arms do, keyed on whichever manager the
+        // command names.
+        if let Some(pm) = cmd.split_whitespace().next().and_then(PackageManager::from_str_opt) {
+            install_warnings.extend(registry_support_warnings(&spec.install.registry, pm));
+        }
+        run_install_command(
+            &install_cwd,
+            spec.repo_root,
+            &spec.scratch,
+            cmd,
+            &spec.install.registry,
+            registry,
+        )
+        .await?;
+    } else if force_install_for_workspace_build || !has_node_modules(&install_cwd) {
+        // Make sure the resolved package manager can run before we spawn
+        // it — provisioning Corepack on demand when the bare binary is
+        // missing (e.g. a yarn repo on a machine with no yarn and a Node
+        // that no longer bundles Corepack). May flip `toolchain.corepack`.
+        preflight_package_manager(toolchain, install_cwd).await;
+        tracing::info!(
+            "[bundler] running {} install in {} (run_install_scripts={}; force_for_workspace_build={})",
+            toolchain.package_manager.binary(),
+            install_cwd.display(),
+            run_install_scripts,
+            force_install_for_workspace_build,
+        );
+        install_warnings.extend(registry_support_warnings(
+            &spec.install.registry,
+            toolchain.package_manager,
+        ));
+        install_deps(
+            &install_cwd,
+            spec.repo_root,
+            &spec.scratch,
+            &toolchain,
+            run_install_scripts,
+            &spec.install.registry,
+            registry,
+        )
+        .await?;
+    } else {
+        tracing::info!(
+            "[bundler] skipping install — node_modules already populated at {}",
+            install_cwd.display()
+        );
+    }
+    if let Some(w) = repo_write_warning(&repo_writes) {
+        install_warnings.push(w);
+    }
+    Ok(install_warnings)
+}
+
+/// Run the manifest's `install.workspaceBuildCommand`, then check the entry and
+/// any path aliases exist. Shared like [`install_phase`].
+pub(super) async fn workspace_build_phase(
+    spec: &LiveBundleSpec<'_>,
+    install_cwd: &Path,
+    registry: Option<&Arc<BuildProcessRegistry>>,
+) -> Result<(), ImportError> {
+    if let Some(cmd) = spec.install.workspace_build_command.as_deref() {
+        tracing::info!(
+            "[bundler] running workspace build command in {}",
+            install_cwd.display()
+        );
+        run_workspace_build_command(&install_cwd, &spec.scratch, cmd, manifest_pm_pin(&spec.install), registry).await?;
+
+        // Deferred entry-existence check (issue #249). `load_manifest` skips
+        // its parse-time check when a workspace build command is set, because
+        // the entry is allowed to be that command's output, and this is the
+        // first moment the question has a real answer.
+        if !spec.entry_abs.exists() {
+            let entry_rel = spec
+                .entry_abs
+                .strip_prefix(spec.repo_root)
+                .unwrap_or(&spec.entry_abs)
+                .to_string_lossy()
+                .replace('\\', "/");
+            return Err(ImportError {
+                title: "Build entry missing after the workspace build".to_string(),
+                detail: format!(
+                    "`{cmd}` finished, but `{entry_rel}` still doesn't exist.",
+                ),
+                suggestion: Some(format!(
+                    "Your `build.entry` points at a build artifact, which is supported — but the \
+                     workspace build command has to actually produce it. Check what `{cmd}` writes \
+                     (its own vite/tsup/rollup config's `outDir` + output filename, which is often \
+                     `.js`/`.cjs` rather than `.mjs`, or a `dist/` under the repo root rather than \
+                     the package) and point `build.entry` at that exact path. The build log below \
+                     has the command's output."
+                )),
+                log_path: None,
+            });
+        }
+
+        // Same deferral for `aliases:`. An alias may point at something this
+        // command generates. The Nuxt shape needs exactly that (`#build` is
+        // a copied `.nuxt/`, `#imports` a generated shim), so
+        // `load_manifest` skips its existence check whenever a workspace
+        // build command is set, and this is where the question gets its
+        // real answer.
+        for alias in &spec.aliases {
+            // An inline alias has nothing on disk to check; we synthesise it
+            // into the scratch ourselves. With the old two-field model this
+            // arm joined an empty path onto repo_root, which exists, so the
+            // check passed for the wrong reason.
+            let AliasTarget::Path(alias_path) = &alias.target else {
+                continue;
+            };
+            let resolved = spec.repo_root.join(alias_path);
+            if !resolved.exists() {
+                return Err(ImportError {
+                    title: format!("Alias `{}` points at nothing", alias.name),
+                    detail: format!(
+                        "`{cmd}` finished, but `{}` (from `aliases:`) still doesn't exist.",
+                        alias_path,
+                    ),
+                    suggestion: Some(format!(
+                        "An alias is allowed to point at a path the workspace build command                          generates — but the command has to actually produce it. Check what                          `{cmd}` writes and point `{}` at that exact path, or drop the alias.                          The build log below has the command's output.",
+                        alias.name,
+                    )),
+                    log_path: None,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
     let (Some(slug), Some(base)) = (
         scratch.file_name(),
@@ -8856,12 +9151,16 @@ fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
     }
 }
 
-fn ensure_local_scratch_dir(scratch: &Path) -> std::io::Result<()> {
+pub(super) fn ensure_local_scratch_dir(scratch: &Path) -> std::io::Result<()> {
     fs::create_dir_all(scratch)?;
     if let Some(parent) = scratch.parent() {
+        // `*` also ignores this `.gitignore`, so the folder never shows in
+        // `git status`. A file holding the earlier seed (`*` then
+        // `!.gitignore`, which kept the folder visible) is rewritten.
         let gi = parent.join(".gitignore");
-        if !gi.exists() {
-            let _ = fs::write(&gi, "*\n!.gitignore\n");
+        let seeded = fs::read_to_string(&gi).ok();
+        if seeded.is_none() || seeded.as_deref() == Some("*\n!.gitignore\n") {
+            let _ = fs::write(&gi, "*\n");
         }
     }
     Ok(())
@@ -11310,6 +11609,24 @@ mod css_warning_tests {
 mod tests {
     use super::*;
 
+    #[test]
+    fn node_modules_from_a_failed_pnpm_install_is_not_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let nm = dir.path().join("node_modules");
+        // pnpm creates `.pnpm/` first; a failed install leaves only that.
+        fs::create_dir_all(nm.join(".pnpm").join("react@19.0.0")).unwrap();
+        assert!(!has_node_modules(dir.path()));
+        // A finished pnpm install has `.modules.yaml`.
+        fs::write(nm.join(".modules.yaml"), "layoutVersion: 5\n").unwrap();
+        assert!(has_node_modules(dir.path()));
+        // A finished npm install has `.package-lock.json`.
+        let npm = tempfile::tempdir().unwrap();
+        fs::create_dir_all(npm.path().join("node_modules")).unwrap();
+        assert!(!has_node_modules(npm.path()));
+        fs::write(npm.path().join("node_modules").join(".package-lock.json"), "{}").unwrap();
+        assert!(has_node_modules(npm.path()));
+    }
+
     // Pin readers + version-match logic moved to `crate::node_manager`;
     // see `daemon/core/src/node_manager.rs` for the parallel tests.
 
@@ -11611,12 +11928,12 @@ mod tests {
             "ERR_PNPM_WORKSPACE_CATALOG  invalid version: catalog: in package.json",
             "Dependency install failed",
         );
-        assert_eq!(err.title, "Catalog deps detected");
+        assert_eq!(err.title, "Catalog dependencies did not resolve");
         assert!(
             err.suggestion
                 .as_deref()
                 .unwrap_or_default()
-                .contains("--install-cwd"),
+                .contains("install.installCwd"),
             "missing --install-cwd hint in: {:?}",
             err.suggestion,
         );
@@ -11977,6 +12294,30 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("node"),
         );
+    }
+
+    #[test]
+    fn classify_install_error_recognises_a_missing_catalog_entry() {
+        let err = classify_install_error(
+            "pnpm",
+            Some(1),
+            " ERR_PNPM_CATALOG_ENTRY_NOT_FOUND_FOR_SPEC  No catalog entry 'react' was found for catalog 'default'.",
+            "Dependency install failed",
+        );
+        assert_eq!(err.title, "Catalog dependencies did not resolve");
+    }
+
+    #[test]
+    fn classify_install_error_prefers_the_pnpm_version_to_catalog_text() {
+        // A repo that uses catalogs prints `catalog:` beside an unrelated error.
+        let err = classify_install_error(
+            "pnpm",
+            Some(1),
+            "Progress: resolved 1\n  dependencies: react catalog:\nERR_PNPM_UNSUPPORTED_ENGINE\n  × Unsupported engine for /repo: wanted: {\"pnpm\":\">=10.0.0 <11.0.0\"} (current: {\"node\":\"26.3.0\",\"pnpm\":\"12.28.0\"})",
+            "Dependency install failed",
+        );
+        assert_ne!(err.title, "Catalog dependencies did not resolve");
+        assert!(err.suggestion.as_deref().unwrap_or_default().contains("install.packageManager"), "{err:?}");
     }
 
     #[test]
@@ -12361,6 +12702,16 @@ mod tests {
                 "{prop}"
             );
         }
+    }
+
+    #[test]
+    fn an_svg_file_on_a_mask_is_a_glyph_source() {
+        // Vite keeps an SVG of 4 KB or more as a file, so the mask points at it.
+        let js = b"export{F as Icon};";
+        let css = br#".i-check{mask-image:url("./assets/check-a1b2.svg?v=1")}"#;
+        assert!(scan_missing_icon_source(js, Some(css), &["Icon".to_string()], false).is_none());
+        let css = br#".i-check{mask-image:url(./assets/check-a1b2.png)}"#;
+        assert!(scan_missing_icon_source(js, Some(css), &["Icon".to_string()], false).is_some());
     }
 
     #[test]
@@ -13371,6 +13722,30 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_writes_into_the_repo_names_the_files_and_the_field() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/components.d.ts"), "export {}\n").unwrap();
+        if !git_init(repo) {
+            return; // no git on this machine
+        }
+        for args in [&["add", "-A"][..], &["commit", "-qm", "x"][..]] {
+            let _ = std::process::Command::new("git").arg("-C").arg(repo).args(args).output();
+        }
+        let probe = RepoWriteProbe::capture(repo);
+        assert!(build_repo_write_warning(&probe).is_none());
+        // A plugin rewrites a generated file and adds a new one.
+        std::fs::write(repo.join("src/components.d.ts"), "export { A }\n").unwrap();
+        std::fs::write(repo.join("src/Button.module.scss.d.ts"), "export {}\n").unwrap();
+        let w = build_repo_write_warning(&probe).expect("a warning");
+        assert_eq!(w.code, "repo_modified_by_build");
+        assert!(w.message.contains("src/components.d.ts"), "{}", w.message);
+        assert!(w.message.contains("src/Button.module.scss.d.ts"), "{}", w.message);
+        assert!(w.message.contains("build.pluginFilter.exclude"), "{}", w.message);
+    }
+
+    #[test]
     fn the_repo_write_probe_is_silent_when_nothing_changed() {
         // The negative control, and the one that matters: this runs on every
         // build of every repo, so a false positive is a warning every author
@@ -13624,7 +13999,7 @@ mod tests {
             ensure_local_scratch_dir(&scratch).unwrap();
             let gi = tmp.path().join(base).join(".gitignore");
             assert!(gi.exists(), "{base}: expected a .gitignore beside the scratch");
-            assert_eq!(std::fs::read_to_string(&gi).unwrap(), "*\n!.gitignore\n");
+            assert_eq!(std::fs::read_to_string(&gi).unwrap(), "*\n");
         }
         let nested = tmp.path().join("client").join(LIVE_SCRATCH_DIR).join("acme");
         ensure_local_scratch_dir(&nested).unwrap();

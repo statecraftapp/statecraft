@@ -104,7 +104,10 @@ pub const BUNDLE_TOTAL_MAX_BYTES: usize = 40 * 1024 * 1024;
 /// error, raised after the full walk of `dist/` and before any PUT.
 /// TeyvatGuide's 8,735 files (issue #259) would have landed there had the size
 /// cap not caught them first.
-pub const BUNDLE_MAX_ASSET_COUNT: usize = 600;
+///
+/// 2,000 keeps the asset list on the design-system row, at about 140 bytes per
+/// file, well under Convex's 1 MB document limit.
+pub const BUNDLE_MAX_ASSET_COUNT: usize = 2_000;
 
 /// The advice attached to both multi-asset refusals.
 ///
@@ -118,7 +121,9 @@ const TOTAL_SIZE_SUGGESTION: &str = "Look at `<scratch>/dist/` and see which hal
      a syntax-highlighter code block, narrowing the set of bundled languages/grammars is usually \
      the biggest win. If it's `dist/assets/`, the weight is files the build emitted — fonts, \
      images and media imported from a component — and the fix is to import fewer of them, or to \
-     serve them from a URL via the manifest's `assets:` block instead.";
+     serve them from a URL via the manifest's `assets:` block instead. With `build.bundler`, a \
+     component that imports the app's stores, routes or editors pulls the app in with it: export \
+     fewer components through `build.entrySource`.";
 
 /// Pre-upload size check for the multi-asset path: refuses early when the
 /// summed asset bytes exceed [`BUNDLE_TOTAL_MAX_BYTES`], so the daemon doesn't
@@ -160,9 +165,16 @@ pub fn check_bundle_asset_count(count: usize) -> Result<(), ImportError> {
             detail: format!(
                 "The build emitted {count} files; the cap is {BUNDLE_MAX_ASSET_COUNT}.\n",
             ),
-            suggestion: Some(TOTAL_SIZE_SUGGESTION.to_string()),
+            suggestion: Some(ASSET_COUNT_SUGGESTION.to_string()),
             log_path: None,
         });
     }
     Ok(())
 }
+
+/// Most files over the cap are chunks for lazy imports, which the bundler
+/// writes one per imported module.
+const ASSET_COUNT_SUGGESTION: &str = "Look in `<scratch>/dist/assets/` to see which package the files come from. \
+Each lazy `import()` in the code the entry reaches makes a file of its own, such as one for every icon in \
+`lucide-react/dynamic`, or one for every page when a component imports the app's routes. Export fewer components \
+through `build.entrySource` in statecraft.yaml, leaving out those that load such a set.";

@@ -2,7 +2,7 @@ import { stderr, exit, argv, stdout, stdin } from "node:process";
 import { compileFunction } from "node:vm";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { resolve as resolve$1, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import require$$1$2 from "stream";
@@ -392058,6 +392058,7 @@ function requireServerRenderer() {
 }
 var serverRendererExports = requireServerRenderer();
 const vueRuntime = vue$1;
+const HOST_VUE_RUNTIME = { Vue: vue$1, renderToString: serverRendererExports.renderToString };
 const VUE_BUILTIN_TAGS = /* @__PURE__ */ new Set([
   "Transition",
   "transition",
@@ -392098,7 +392099,8 @@ function collectComponentTags(node2, out) {
   for (const child of n.children ?? []) collectComponentTags(child, out);
   for (const branch of n.branches ?? []) collectComponentTags(branch, out);
 }
-async function renderVueSnippet(source, scope) {
+async function renderVueSnippet(source, scope, runtime = HOST_VUE_RUNTIME) {
+  const { Vue: V } = runtime;
   const registrable = new Set(
     Object.keys(scope).filter((k) => {
       if (k === "installFrame") return false;
@@ -392134,8 +392136,8 @@ async function renderVueSnippet(source, scope) {
     };
   }
   try {
-    const renderFn = new Function("Vue", code)(vue$1);
-    const app = vueExports.createSSRApp({
+    const renderFn = new Function("Vue", code)(V);
+    const app = V.createSSRApp({
       render: renderFn,
       // Non-component values (data, refs, plain objects the template
       // interpolates) reach the template through the render proxy. The global
@@ -392165,7 +392167,7 @@ async function renderVueSnippet(source, scope) {
       const m = /Failed to resolve component:\s*([\w.-]+)/.exec(msg);
       if (m) unresolvedInComponents.add(m[1]);
     };
-    await serverRendererExports.renderToString(app);
+    await runtime.renderToString(app);
     if (unresolvedInComponents.size > 0) {
       const names = [...unresolvedInComponents].sort();
       return {
@@ -392490,6 +392492,11 @@ const log = {
   errorWithCause: (msg, err, fields) => emit("error", msg, { ...fields ?? {}, error: describeError(err) }, err)
 };
 const cjsRequire = createRequire(import.meta.url);
+const HOST_RUNTIME = {
+  React: React$1,
+  renderToStaticMarkup: server_nodeExports.renderToStaticMarkup,
+  wrapRouter: (element) => reactExports.createElement(CanvasRouterIsolation, null, element)
+};
 async function renderDsComponents(args) {
   if (args.components.length === 0) {
     return { results: [], ok: true };
@@ -392511,8 +392518,10 @@ async function renderDsComponents(args) {
   }
   let scope;
   let realm;
+  let runtime;
+  let ownVue;
   try {
-    ({ scope, realm } = loadBundleScopeFromText(
+    ({ scope, realm, runtime, vueRuntime: ownVue } = loadBundleScopeFromText(
       bundleJs,
       args.framework,
       dirname(args.bundleJsPath),
@@ -392535,7 +392544,7 @@ async function renderDsComponents(args) {
   }
   const results = [];
   for (const c of args.components) {
-    const outcome = await renderSnippet(args.framework, c.snippet, scope);
+    const outcome = await renderSnippet(args.framework, c.snippet, scope, runtime, ownVue);
     results.push(
       outcome.ok ? { name: c.name, ok: true } : { name: c.name, ok: false, error: outcome.error }
     );
@@ -392543,10 +392552,10 @@ async function renderDsComponents(args) {
   const definedGlobals = args.probeGlobals ? args.probeGlobals.filter((name) => realm[name] !== void 0) : void 0;
   return { results, ok: results.every((r) => r.ok), definedGlobals };
 }
-function renderSnippet(framework, source, scope) {
-  return framework === "vue" ? renderVueSnippet(source, scope) : Promise.resolve(renderReactSnippet(source, scope));
+function renderSnippet(framework, source, scope, runtime = HOST_RUNTIME, ownVue) {
+  return framework === "vue" ? renderVueSnippet(source, scope, ownVue) : Promise.resolve(renderReactSnippet(source, scope, runtime));
 }
-function renderReactSnippet(jsx, scope) {
+function renderReactSnippet(jsx, scope, runtime) {
   let transformedCode;
   try {
     const wrapped = `(() => (${jsx}))`;
@@ -392560,21 +392569,22 @@ function renderReactSnippet(jsx, scope) {
     return { ok: false, error: { message, category: "parse_error" } };
   }
   try {
-    const fn = makeThunkFn(transformedCode, scope);
+    const fn = makeThunkFn(transformedCode, scope, runtime.React);
     const element = fn();
-    renderWithProviders(element, scope);
+    renderWithProviders(element, scope, runtime);
     return { ok: true };
   } catch (err) {
     return { ok: false, error: classifyError(err) };
   }
 }
-function renderWithProviders(element, scope) {
-  const routed = reactExports.createElement(CanvasRouterIsolation, null, element);
+function renderWithProviders(element, scope, runtime) {
+  const { React: React2 } = runtime;
+  const routed = runtime.wrapRouter(element);
   const FrameComponent = scope.frameComponent;
-  const wrapped = typeof FrameComponent === "function" ? reactExports.createElement(FrameComponent, null, routed) : routed;
-  server_nodeExports.renderToStaticMarkup(wrapped);
+  const wrapped = typeof FrameComponent === "function" ? React2.createElement(FrameComponent, null, routed) : routed;
+  runtime.renderToStaticMarkup(wrapped);
 }
-function makeThunkFn(transformedCode, scope) {
+function makeThunkFn(transformedCode, scope, React2) {
   const scopeKeys = Object.keys(scope);
   const unbindable = scopeKeys.filter((k) => !isBindableIdentifier(k));
   if (unbindable.length > 0) {
@@ -392585,7 +392595,7 @@ function makeThunkFn(transformedCode, scope) {
   const scopeValues = scopeKeys.map((k) => scope[k]);
   const body = `return ${transformedCode.replace(/;\s*$/, "")};`;
   const fn = new Function("React", "Fragment", ...scopeKeys, body);
-  const thunk = fn(React$1, reactExports.Fragment, ...scopeValues);
+  const thunk = fn(React2, React2.Fragment, ...scopeValues);
   return thunk;
 }
 const IMPORT_META_BINDING = "__scImportMeta";
@@ -392608,6 +392618,8 @@ function importMetaValue(baseDir) {
 }
 class BundleEvalError extends Error {
   module;
+  /** The realm the bundle ran in, for `globalSetByBundle`. */
+  realm;
 }
 function asBundleEvalError(err, maps, baseDir) {
   if (err instanceof BundleEvalError) return err;
@@ -392632,6 +392644,36 @@ function moduleOfError(err) {
   return err instanceof BundleEvalError ? err.module : void 0;
 }
 function loadBundleScopeFromText(bundleJs, framework, baseDir, entryPath, peerResolve) {
+  const carried = {};
+  let firstError;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return loadBundleScopeOnce(bundleJs, framework, baseDir, entryPath, peerResolve, carried);
+    } catch (err) {
+      firstError ??= err;
+      const realm = err instanceof BundleEvalError ? err.realm : void 0;
+      const name = globalSetByBundle(err);
+      if (name && !(name in carried)) carried[name] = realm?.[name];
+      closeRealm(realm);
+      if (!name || attempt >= 8 || Object.keys(carried).length <= attempt) {
+        throw attempt > 0 && /has already been declared/.test(String(err?.message)) ? firstError : err;
+      }
+    }
+  }
+}
+function closeRealm(realm) {
+  try {
+    realm?.close?.call(realm);
+  } catch {
+  }
+}
+function globalSetByBundle(err) {
+  if (!(err instanceof BundleEvalError) || !err.realm) return null;
+  const m = /([A-Za-z_$][\w$]*) is not defined/.exec(err.message);
+  if (!m) return null;
+  return Object.prototype.hasOwnProperty.call(err.realm, m[1]) ? m[1] : null;
+}
+function loadBundleScopeOnce(bundleJs, framework, baseDir, entryPath, peerResolve, carried = {}) {
   const dom = new apiExports.JSDOM("<!DOCTYPE html><html><body></body></html>", {
     url: "https://localhost/",
     pretendToBeVisual: true
@@ -392746,6 +392788,20 @@ function loadBundleScopeFromText(bundleJs, framework, baseDir, entryPath, peerRe
       },
       removeEventListener: () => {
       }
+    },
+    // Text-measuring code creates one when it loads. `getContext` returns
+    // null, as jsdom's own `<canvas>` does without the `canvas` package, so
+    // code written for a missing context takes that path.
+    OffscreenCanvas: class OffscreenCanvas {
+      width;
+      height;
+      constructor(width = 0, height = 0) {
+        this.width = width;
+        this.height = height;
+      }
+      getContext() {
+        return null;
+      }
     }
   };
   const shimNames = Object.keys(browserShims).filter((name) => realm[name] == null);
@@ -392763,29 +392819,33 @@ function loadBundleScopeFromText(bundleJs, framework, baseDir, entryPath, peerRe
     injectedNames.push(name);
     injectedValues.push(void 0);
   }
+  for (const [name, value2] of Object.entries(carried)) {
+    if (injectedNames.includes(name)) continue;
+    injectedNames.push(name);
+    injectedValues.push(value2);
+    realm[name] = value2;
+  }
   function evalModule(code, exp, mod, req, filename) {
-    const fn = compileFunction(
-      code,
-      [
-        "exports",
-        "module",
-        "require",
-        "window",
-        "document",
-        "globalThis",
-        ...injectedNames
-      ],
-      { filename }
-    );
-    fn(
-      exp,
-      mod,
-      req,
-      realm.window ?? realm,
-      realm.document,
-      realm,
-      ...injectedValues
-    );
+    const names = [...injectedNames];
+    const values = [...injectedValues];
+    let fn;
+    for (; ; ) {
+      try {
+        fn = compileFunction(
+          code,
+          ["exports", "module", "require", "window", "document", "globalThis", ...names],
+          { filename }
+        );
+        break;
+      } catch (err) {
+        const clash = err instanceof SyntaxError ? /Identifier '([^']+)' has already been declared/.exec(err.message) : null;
+        const at = clash ? names.indexOf(clash[1]) : -1;
+        if (at < 0) throw err;
+        names.splice(at, 1);
+        values.splice(at, 1);
+      }
+    }
+    fn(exp, mod, req, realm.window ?? realm, realm.document, realm, ...values);
   }
   function loadChunk(id, fromDir) {
     const abs2 = resolve$1(fromDir, id);
@@ -392835,10 +392895,52 @@ function loadBundleScopeFromText(bundleJs, framework, baseDir, entryPath, peerRe
   try {
     evalModule(cjsCode, exportsObj, moduleObj, requireShim2, entryFilename);
   } catch (err) {
-    throw asBundleEvalError(err, moduleMaps, baseDir);
+    const wrapped = asBundleEvalError(err, moduleMaps, baseDir);
+    wrapped.realm = realm;
+    throw wrapped;
   }
   const final = moduleObj.exports && moduleObj.exports !== exportsObj ? moduleObj.exports : exportsObj;
-  return { scope: final, realm };
+  const runtime = framework === "react" && baseDir ? loadOwnReactRuntime(baseDir, loadChunk) : void 0;
+  const ownVue = framework === "vue" && baseDir ? loadOwnVueRuntime(baseDir, loadChunk) : void 0;
+  return { scope: final, realm, runtime, vueRuntime: ownVue };
+}
+function loadOwnVueRuntime(baseDir, loadChunk) {
+  const has = (file) => existsSync(join(baseDir, "peers", file));
+  if (!has("vue.js") || !has("vue__server-renderer.js")) return void 0;
+  const ownVue = loadChunk("./peers/vue.js", baseDir);
+  const server = loadChunk("./peers/vue__server-renderer.js", baseDir);
+  if (typeof ownVue.createSSRApp !== "function" || typeof server.renderToString !== "function") return void 0;
+  return { Vue: ownVue, renderToString: server.renderToString };
+}
+function interopDefault(mod) {
+  return mod.default ?? mod;
+}
+function loadOwnReactRuntime(baseDir, loadChunk) {
+  const has = (file) => existsSync(join(baseDir, "peers", file));
+  if (!has("react.js") || !has("react-dom__server.js")) return void 0;
+  const ownReact = interopDefault(loadChunk("./peers/react.js", baseDir));
+  const server = loadChunk("./peers/react-dom__server.js", baseDir);
+  const render2 = server.renderToStaticMarkup ?? interopDefault(server).renderToStaticMarkup;
+  if (typeof render2 !== "function") return void 0;
+  const providers = [];
+  if (has("react-router-dom.js")) {
+    const { MemoryRouter } = loadChunk("./peers/react-router-dom.js", baseDir);
+    if (MemoryRouter) providers.push((el) => ownReact.createElement(MemoryRouter, null, el));
+  }
+  if (has("wouter.js") && has("wouter__memory-location.js")) {
+    const { Router: Router2 } = loadChunk("./peers/wouter.js", baseDir);
+    const { memoryLocation: memoryLocation2 } = loadChunk("./peers/wouter__memory-location.js", baseDir);
+    if (Router2 && memoryLocation2) {
+      const hook = memoryLocation2({ path: "/" }).hook;
+      providers.push((el) => ownReact.createElement(Router2, { hook }, el));
+    }
+  }
+  return {
+    React: ownReact,
+    renderToStaticMarkup: render2,
+    // Innermost first, matching the canvas: wouter inside react-router.
+    wrapRouter: (el) => providers.reduceRight((acc, wrap) => wrap(acc), el)
+  };
 }
 var jsxRuntime$2 = { exports: {} };
 var reactJsxRuntime_production_min = {};

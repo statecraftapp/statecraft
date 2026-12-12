@@ -43,6 +43,26 @@ Statecraft runs locally on your computer or on a self-hosted server you run for
 your team. There is no hosted service, no account to create, and no extra API
 key required on your own machine.
 
+Statecraft stores projects in the open-source
+[Convex backend](https://github.com/get-convex/convex-backend), running on your
+own machine or server. The first time you start Statecraft, it downloads a
+pinned release of the backend from GitHub and checks its SHA-256 hash before
+running it. Statecraft turns off the backend's usage reporting, so it sends
+nothing to Convex.
+
+## How Statecraft compares
+
+- **Storybook** shows each component on its own, one state at a time.
+  Statecraft puts whole screens built from those components on a canvas and
+  links them into flows you can click through, including error and recovery
+  branches.
+- **Figma** draws pictures of components. Statecraft renders your real
+  components with their real props, so every screen is one your engineers can
+  build. You can also hand the screens off as code.
+- **Coding agents** such as Claude Code can build screens, but you review them
+  one at a time in a browser. Statecraft shows the agent's work as a map of the
+  whole journey, and lets you edit it visually.
+
 ## Features
 
 - **Start from flows you've already shipped.** Point your coding agent at a
@@ -219,14 +239,53 @@ When Statecraft runs on your computer, it uses your coding agent to import
 design systems and journeys, write component edits back to your code, hand off
 designs, and power the AI chat.
 
-A few features use an agent built into Statecraft instead, and need an
-Anthropic API key. These include imports from GitHub, GitLab or Figma, pull
-request previews, and every agent feature in a team server's editor. See
+On a team server, people import design systems and journeys with their own
+coding agent too. Each person runs this once, with the server's address:
+
+```sh
+statecraft login --server https://statecraft.example.com && statecraft mcp install
+```
+
+The server needs no Anthropic API key for these imports.
+
+Some features use an agent that runs on the Statecraft server instead, and
+need an Anthropic API key. These include imports that run on the server (from
+GitHub, GitLab or Figma), pull request previews, and the other agent features in
+a team server's editor. See
 [When you need an Anthropic API key](https://statecraftapp.com/docs/anthropic-api-key).
 
 Agents run the code of the repositories they import, on the machine that runs
 Statecraft. Read [`SECURITY.md`](https://github.com/statecraftapp/statecraft/blob/main/SECURITY.md) before you import a repository
 you do not trust.
+
+## Build a design system with your own bundler
+
+Statecraft can build your components with the bundler your app already uses.
+Your config, plugins, aliases and CSS tools run as they do in the app, and
+frames use your own React or Vue. Name the bundler in `statecraft.yaml`:
+
+```yaml
+build:
+  framework: react
+  bundler: vite
+  entry: ./src/components/index.ts
+  styles:
+    - ./src/index.css
+  classScanner: tailwind4
+```
+
+`build.bundler` takes `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`,
+`nuxt`, `astro`, `rollup`, `tsup` or `tsdown`. Statecraft does not work out
+the bundler for you. Without `build.bundler`, it uses its own built-in bundler.
+
+On a computer with the repository, Statecraft also keeps your bundler's dev
+server running. A class typed in a frame is styled within 10 to 330 ms,
+depending on the bundler. A component edit shows in the frame without a page
+reload. Next.js frames still
+reload on a component edit.
+
+Run `statecraft mcp`, then ask your coding agent to call
+`design_system_guide`. It lists every `statecraft.yaml` field.
 
 ## Contributing
 

@@ -1542,6 +1542,56 @@ EXAMPLES:
     Import {
         #[command(subcommand)]
         command: DsImportCmd,
+    },    /// Update a design system from its GitHub or GitLab repository on the
+    /// server. The server fetches the repo, builds and publishes it, and
+    /// restarts the design system's dev server. The same as "Update from
+    /// repo" on the design system's settings page.
+    #[command(long_about = "\
+Update a design system from its GitHub or GitLab repository on the server.
+The server fetches the repo, builds and publishes it, and restarts the
+design system's dev server. The same as \"Update from repo\" on the design
+system's settings page.
+
+Waits for the update to finish and prints the commit, unless you pass
+--no-wait. Exits with code 1 if the update fails.
+
+EXAMPLES:
+
+  statecraft design-system update acme/bazaar-ui
+  statecraft design-system update bazaar-ui --no-wait
+")]
+    Update {
+        /// The design system, as `workspace/slug` or `slug`.
+        design_system: String,
+        /// Return once the update is requested.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Run the repo's own dev server (Vite, webpack, Rspack, Rsbuild, Next.js, Rollup, tsup or Nuxt) for a design system, in a checkout
+    /// that `statecraft publish` has already built. Frames load the design
+    /// system from it and see changes without a build. Prints one line,
+    /// `STATECRAFT_SERVE_READY <json>`, when the server is ready, and runs
+    /// until stopped or until its standard input closes.
+    ///
+    /// Team servers run this for you. On your own machine, `statecraft sync`
+    /// runs it for each design system registered with `live register`.
+    #[command(hide = true)]
+    Serve {
+        /// Path to `statecraft.yaml`.
+        #[arg(long, default_value = "statecraft.yaml")]
+        manifest: PathBuf,
+        /// The design system's slug, used to name its build folder.
+        #[arg(long)]
+        slug: String,
+        /// The design system's id. The canvas checks it before using the server.
+        #[arg(long)]
+        design_system_id: String,
+        /// Path the server is reached under, such as `/dev/<id>/`.
+        #[arg(long)]
+        base: Option<String>,
+        /// Port to listen on, on 127.0.0.1. Picks a free one when left out.
+        #[arg(long)]
+        port: Option<u16>,
     },
 }
 
@@ -2051,6 +2101,16 @@ async fn run(command: Cmd) -> Result<()> {
                 )
                 .await
             }
+            DesignSystemCmd::Update { design_system, no_wait } => {
+                cmd_design_system_update(&design_system, !no_wait).await
+            }
+            DesignSystemCmd::Serve {
+                manifest,
+                slug,
+                design_system_id,
+                base,
+                port,
+            } => cmd_design_system_serve(&manifest, &slug, &design_system_id, base.as_deref(), port).await,
             DesignSystemCmd::Preview { command } => match command {
                 DsPreviewCmd::Status {
                     design_system,
@@ -8637,6 +8697,14 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
             );
             std::process::exit(1);
         }
+        Err(CiPublishError::BundleLoadFailed { message }) => {
+            emit_failure(
+                "The bundle fails to load",
+                format!("The bundle built, but loading it threw: {message}"),
+                Some(statecraft_sync_core::render_check::BUNDLE_LOAD_SUGGESTION.to_string()),
+            );
+            std::process::exit(1);
+        }
         Err(CiPublishError::Build(import_err)) => {
             emit_failure(
                 &import_err.title,
@@ -10507,5 +10575,73 @@ components:
     fn declared_component_names_is_empty_without_a_components_block() {
         assert_eq!(declared_component_names("slug: x\n"), Vec::<String>::new());
         assert_eq!(declared_component_names("{{ not yaml"), Vec::<String>::new());
+    }
+}
+
+async fn cmd_design_system_serve(
+    manifest: &std::path::Path,
+    slug: &str,
+    design_system_id: &str,
+    base: Option<&str>,
+    port: Option<u16>,
+) -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let server = statecraft_sync_core::importer::dev_server::serve_manifest(manifest, slug, design_system_id, base, port)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    println!(
+        "{}{}",
+        statecraft_sync_core::importer::dev_server::READY_PREFIX,
+        serde_json::to_string(&server.info)?
+    );
+    // Run until stopped, or until the parent process closes stdin.
+    let mut stdin = tokio::io::stdin();
+    let mut buf = [0u8; 64];
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = async { while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {} } => {}
+    }
+    drop(server);
+    Ok(())
+}
+
+async fn cmd_design_system_update(ds_ref: &str, wait: bool) -> Result<()> {
+    let client = signed_in_client()?;
+    let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
+    client
+        .mutation("repoUpdates:requestRepoUpdate", serde_json::json!({ "designSystemId": ds.id }))
+        .await?;
+    println!("Requested an update of {ws_slug}/{} from its repo.", ds.slug);
+    if !wait {
+        return Ok(());
+    }
+    let mut last_status = String::new();
+    loop {
+        let update = client
+            .query("repoUpdates:getRepoUpdate", serde_json::json!({ "designSystemId": ds.id }))
+            .await?;
+        let status = update.get("status").and_then(|s| s.as_str()).unwrap_or("").to_string();
+        if status != last_status {
+            match status.as_str() {
+                "queued" => println!("Waiting for the server to start the update."),
+                "running" => println!("Fetching, building and publishing. This usually takes 1 to 5 minutes."),
+                _ => {}
+            }
+            last_status = status.clone();
+        }
+        match status.as_str() {
+            "done" => {
+                match update.get("commit").and_then(|c| c.as_str()) {
+                    Some(commit) => println!("Updated to commit {commit}."),
+                    None => println!("Updated."),
+                }
+                return Ok(());
+            }
+            "failed" => {
+                let error = update.get("error").and_then(|e| e.as_str()).unwrap_or("The update failed.");
+                anyhow::bail!("The update failed.\n\n{error}");
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_secs(2)).await,
+        }
     }
 }

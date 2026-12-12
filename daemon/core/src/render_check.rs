@@ -178,6 +178,39 @@ pub async fn check_states(
     }
 }
 
+/// Load the bundle in the same browser-like realm the render check uses, and
+/// render one empty state. `Ok(Some(message))` means loading the bundle threw,
+/// so every frame would fail. `Err` means the check could not run.
+///
+/// A bundle can build and still fail to load. One example is a plugin that
+/// replaces `vue` imports with `window.Vue`, which no frame sets.
+pub async fn bundle_load_error(framework: &str, bundle_js: &Path) -> Result<Option<String>, String> {
+    let code = if framework == "vue" {
+        "<template><span></span></template>"
+    } else {
+        "<></>"
+    };
+    let probe = [StateToCheck {
+        state_id: "statecraft-load-check".into(),
+        name: "Bundle load".into(),
+        code: code.into(),
+    }];
+    match check_states(framework, bundle_js, &probe).await {
+        Outcome::Unavailable { reason } => Err(reason),
+        Outcome::Ok(report) => Ok(report.fatal.as_ref().map(|f| match f.module.as_deref() {
+            Some(m) if !f.message.contains(m) => format!("{} (in {m})", f.message),
+            _ => f.message.clone(),
+        })),
+    }
+}
+
+/// The suggestion shown when the bundle fails to load.
+pub const BUNDLE_LOAD_SUGGESTION: &str = "Loading the bundle threw before any component rendered, so every frame would fail. \
+Look at the module named in the error. If a plugin that only the whole app needs produced it, add the plugin to \
+`build.pluginFilter.exclude` in statecraft.yaml. If it is a module that only the server or the app's own page supplies, \
+point it at a stub file with `aliases`. If it comes from an export a frame does not need, remove that export from \
+`build.entrySource`.";
+
 async fn run_check(
     framework: &str,
     bundle_js: &Path,

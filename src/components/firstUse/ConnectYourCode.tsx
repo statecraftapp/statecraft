@@ -4,8 +4,8 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { InlineAnthropicKeyGate } from '../account/InlineAnthropicKeyGate';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
-import { GitHostSourceFields, toGitRepoSource } from '../git/GitHostSourceFields';
-import { GithubRepoField } from '../github/GithubRepoField';
+import { RepoUrlFields } from '../git/RepoUrlFields';
+import { EMPTY_REPO_URL, isRepoUrl } from '../git/repoUrl';
 import { SourceConnectPanel } from '../git/SelectedSourceBar';
 import {
   IMPORT_SOURCE_LABEL,
@@ -52,9 +52,7 @@ export function ConnectYourCode({
   const { byId, gitlabConnections, otherConnections } = useImportSources();
   const { error, handleError, setError, clearError } = useErrorState();
 
-  const [repoSpec, setRepoSpec] = useState('');
-  const [gitConnectionId, setGitConnectionId] = useState('');
-  const [gitRepoPath, setGitRepoPath] = useState('');
+  const [repo, setRepo] = useState(EMPTY_REPO_URL);
   const [submitting, setSubmitting] = useState(false);
 
   const isGithub = source === 'github';
@@ -68,39 +66,21 @@ export function ConnectYourCode({
     if (submitting) return;
     clearError();
 
-    let repoSource;
-    if (isGithub) {
-      const repo = repoSpec.trim();
-      if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) {
-        setError({
-          code: 'VALIDATION',
-          title: 'Check the repository',
-          message: 'Enter it as owner/name, for example acme-corp/acme-web.',
-        });
-        return;
-      }
-      repoSource = { kind: 'github' as const, repo };
-    } else {
-      const picked = toGitRepoSource(connections, gitConnectionId, gitRepoPath);
-      if (!picked) {
-        setError({
-          code: 'VALIDATION',
-          title: 'Check the repository',
-          message: 'Pick a connection and enter the project path.',
-        });
-        return;
-      }
-      repoSource = {
-        kind: 'git' as const,
-        host: picked.host,
-        repoPath: picked.repoPath,
-        connectionId: picked.connectionId,
-      };
+    if (!isRepoUrl(repo.url)) {
+      setError({
+        code: 'VALIDATION',
+        title: 'Check the repository',
+        message: 'Enter the full address, for example https://github.com/acme/ui.',
+      });
+      return;
     }
 
     setSubmitting(true);
     try {
-      const { runId } = await create({ workspaceId, repoSource });
+      const { runId } = await create({
+        workspaceId,
+        repoUrl: { url: repo.url.trim(), branch: repo.branch.trim() || undefined },
+      });
       onStarted(runId);
     } catch (err) {
       handleError(err, "Could not start the import");
@@ -111,7 +91,7 @@ export function ConnectYourCode({
   return (
     <FirstUseShell
       heading="Where are your components?"
-      lede="Point at the repository. If your library is a package inside a monorepo, the agent finds it."
+      lede="Give the repository's address. If your library is a package inside a monorepo, the agent finds it."
       onBack={onBack}
     >
       <Stack gap={6}>
@@ -125,31 +105,7 @@ export function ConnectYourCode({
 
         {!connected ? <SourceConnectPanel source={source} /> : null}
 
-        {isGithub ? (
-          // The product's repo picker, not a second one: it lists the repos of
-          // whichever installation matches the owner being typed, and still
-          // accepts a free-typed `owner/name` — which is how you reach a
-          // public repo before installing the App anywhere. It also owns the
-          // install nudge, including the `state` round-trip that returns to
-          // this exact screen.
-          <GithubRepoField
-            value={repoSpec}
-            onChange={setRepoSpec}
-            installReason="You only need it for a private repository."
-            autoFocus
-          />
-        ) : connections.length > 0 ? (
-          // A fragment of fields, so it needs a block of its own here.
-          <div>
-            <GitHostSourceFields
-              connections={connections}
-              connectionId={gitConnectionId}
-              onConnectionIdChange={setGitConnectionId}
-              repoPath={gitRepoPath}
-              onRepoPathChange={setGitRepoPath}
-            />
-          </div>
-        ) : null}
+        <RepoUrlFields value={repo} onChange={setRepo} />
 
         <Card tone="outline" padding={4} paddingX={4.5}>
           {isGithub ? (

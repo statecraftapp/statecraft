@@ -775,6 +775,11 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
       let folder = null;
       if (rawFolder) {
         folder = await check(rawFolder);
+      } else if (taskKind === 'design_system_import' && typeof task?.repoUrl === 'string') {
+        // The run clones the repository first and shows its progress.
+        if (!/^https:\/\/\S+\/\S+$/.test(task.repoUrl.trim())) {
+          throw new ApiError(400, 'Give the repository’s full https address');
+        }
       } else if (taskKind !== 'editor_chat' && taskKind !== 'handoff_plan') {
         throw new ApiError(400, 'Choose a repository folder first');
       }

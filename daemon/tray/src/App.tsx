@@ -97,9 +97,47 @@ type McpSetupStatus = {
   clients: McpClientStatus[]
 }
 
+type ImportTaskKind = 'design_system_import' | 'journey_import'
+
 type PendingImportRequest = {
   server: string | null
   workspaceRef: string | null
+  task: ImportTaskKind
+  repo: string | null
+  branch: string | null
+  designSystem: string | null
+}
+
+/** What the browser asked the import screen to do, from the link. */
+type ImportRequest = {
+  workspaceRef: string | null
+  task: ImportTaskKind
+  repo: string | null
+  branch: string | null
+  designSystem: string | null
+}
+
+const DEFAULT_IMPORT_REQUEST: ImportRequest = {
+  workspaceRef: null,
+  task: 'design_system_import',
+  repo: null,
+  branch: null,
+  designSystem: null,
+}
+
+/** A run snapshot with the Statecraft import run the agent started, when it has. */
+type RunWithImportLink = LocalAgentRunSnapshot & {
+  importRunId?: string
+  importRunUrl?: string
+}
+
+function hostOf(origin: string | null | undefined): string | null {
+  if (!origin) return null
+  try {
+    return new URL(origin).host
+  } catch {
+    return origin
+  }
 }
 
 function normalizeOrigin(raw: string | null | undefined): string | null {
@@ -183,7 +221,9 @@ export function App() {
   const [info, setInfo] = useState<ModeInfo | null>(null)
   const [screen, setScreen] = useState<Screen>('loading')
   const [joinPrefill, setJoinPrefill] = useState<string>('')
-  const [importWorkspaceRef, setImportWorkspaceRef] = useState<string | null>(null)
+  // Set when a link, rather than the user, asked to join a server.
+  const [joinFromLink, setJoinFromLink] = useState(false)
+  const [importRequest, setImportRequest] = useState<ImportRequest>(DEFAULT_IMPORT_REQUEST)
   const openImportAfterSignInRef = useRef(false)
 
   const refresh = useCallback(async () => {
@@ -199,13 +239,18 @@ export function App() {
       )
       if (!pending) return false
       const next = currentInfo ?? (await refresh())
-      if (pending.workspaceRef) {
-        setImportWorkspaceRef(pending.workspaceRef)
-      }
+      setImportRequest({
+        workspaceRef: pending.workspaceRef,
+        task: pending.task === 'journey_import' ? 'journey_import' : 'design_system_import',
+        repo: pending.repo,
+        branch: pending.branch,
+        designSystem: pending.designSystem,
+      })
       const reqOrigin = normalizeOrigin(pending.server)
       const curOrigin = normalizeOrigin(next.server)
       if (next.mode !== 'teamServer' || (reqOrigin && reqOrigin !== curOrigin)) {
         if (pending.server) setJoinPrefill(pending.server)
+        setJoinFromLink(Boolean(pending.server))
         openImportAfterSignInRef.current = true
         if (window.location.hash) history.replaceState(null, '', window.location.pathname)
         setScreen('join')
@@ -283,6 +328,7 @@ export function App() {
           }}
           onTeam={() => {
             setJoinPrefill('')
+            setJoinFromLink(false)
             go('join')
           }}
         />
@@ -292,13 +338,17 @@ export function App() {
         <Join
           initialAddress={joinPrefill}
           leavingThisMac={info.mode === 'thisMac'}
+          fromLink={joinFromLink}
+          currentServer={info.mode === 'teamServer' ? info.server : null}
           onJoined={async () => {
             await refresh()
             setJoinPrefill('')
+            setJoinFromLink(false)
             go('team')
           }}
           onBack={async () => {
             setJoinPrefill('')
+            setJoinFromLink(false)
             openImportAfterSignInRef.current = false
             const next = await refresh()
             go(
@@ -328,8 +378,11 @@ export function App() {
       return (
         <TeamAgentImport
           info={info}
-          workspaceRef={importWorkspaceRef}
-          onBack={() => go('team')}
+          request={importRequest}
+          onBack={() => {
+            setImportRequest(DEFAULT_IMPORT_REQUEST)
+            go('team')
+          }}
         />
       )
     case 'team':
@@ -337,10 +390,14 @@ export function App() {
         <Team
           info={info}
           refresh={refresh}
-          onImportComponents={() => go('import')}
+          onImportComponents={() => {
+            setImportRequest(DEFAULT_IMPORT_REQUEST)
+            go('import')
+          }}
           onUseThisMac={() => go('confirmThisMac')}
           onJoinOther={() => {
             setJoinPrefill('')
+            setJoinFromLink(false)
             go('join')
           }}
         />
@@ -425,11 +482,17 @@ function Choose({
 function Join({
   initialAddress = '',
   leavingThisMac,
+  fromLink = false,
+  currentServer = null,
   onJoined,
   onBack,
 }: {
   initialAddress?: string
   leavingThisMac: boolean
+  /** A link, not the user, filled in the address. */
+  fromLink?: boolean
+  /** The team server this Mac uses now, if any. */
+  currentServer?: string | null
   onJoined: () => Promise<void>
   onBack: () => Promise<void>
 }) {
@@ -467,6 +530,17 @@ function Join({
         onBack={() => void onBack()}
       >
         <Stack as="form" onSubmit={submit} gap={5}>
+          {fromLink && initialAddress ? (
+            <Notice
+              tone="warning"
+              title={`A link asked Statecraft to connect to ${hostOf(initialAddress) ?? initialAddress}.`}
+            >
+              {currentServer &&
+              normalizeOrigin(currentServer) !== normalizeOrigin(initialAddress)
+                ? `Connecting signs this Mac out of ${hostOf(currentServer) ?? currentServer}. Only connect if you trust ${hostOf(initialAddress) ?? initialAddress}.`
+                : `Only connect if you trust ${hostOf(initialAddress) ?? initialAddress}.`}
+            </Notice>
+          ) : null}
           {leavingThisMac ? (
             <Notice tone="accent" title="Local Statecraft pauses while connected.">
               Projects and databases stored on this Mac remain intact and resume when switching
@@ -589,13 +663,15 @@ function ConfirmThisMac({
 
 function TeamAgentImport({
   info,
-  workspaceRef,
+  request,
   onBack,
 }: {
   info: ModeInfo
-  workspaceRef: string | null
+  request: ImportRequest
   onBack: () => void
 }) {
+  const { workspaceRef, task: taskKind, repo, branch, designSystem } = request
+  const isJourney = taskKind === 'journey_import'
   const [mcp, setMcp] = useState<McpSetupStatus | null>(null)
   const [installingId, setInstallingId] = useState<string | null>(null)
   const [busyClientId, setBusyClientId] = useState<string | null>(null)
@@ -609,7 +685,9 @@ function TeamAgentImport({
       .catch((err) => setError(err instanceof Error ? err.message : String(err)))
   }, [])
 
-  const startWithFolder = async (clientId: string, folder: string) => {
+  // Starts the run. With a repository address and no folder, the run clones
+  // the repository itself.
+  const startRun = async (clientId: string, folder: string | null) => {
     setError(null)
     setBusyClientId(clientId)
     try {
@@ -617,6 +695,11 @@ function TeamAgentImport({
         client: clientId,
         folder,
         workspaceRef: workspaceRef ?? null,
+        task: {
+          kind: taskKind,
+          ...(repo && !folder ? { repoUrl: repo, repoBranch: branch ?? undefined } : {}),
+          ...(designSystem ? { designSystemId: designSystem } : {}),
+        },
       })
       setActiveRun(snap)
       setLiveSnap(snap)
@@ -626,8 +709,21 @@ function TeamAgentImport({
       setBusyClientId(null)
     }
   }
+  const startWithFolder = (clientId: string, folder: string) => startRun(clientId, folder)
+
+  const openRunPage = async (url: string) => {
+    try {
+      await invoke('open_import_run_in_browser', { url })
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
 
   const pickAndRun = async (client: McpClientStatus) => {
+    if (repo) {
+      await startRun(client.id, null)
+      return
+    }
     setError(null)
     setBusyClientId(client.id)
     try {
@@ -662,6 +758,12 @@ function TeamAgentImport({
       current,
       info.serverHost,
     )
+    const runUrl = (current as RunWithImportLink).importRunUrl
+    const reviewButton = runUrl ? (
+      <Button size="sm" variant="primary" onClick={() => void openRunPage(runUrl)}>
+        Review in Statecraft
+      </Button>
+    ) : null
     return (
       <DesktopChrome>
         <FirstUseStep
@@ -677,6 +779,22 @@ function TeamAgentImport({
                 }
           }
         >
+          {runUrl && current.state === 'running' ? (
+            <Notice
+              tone="accent"
+              title={isJourney ? 'Follow the import in Statecraft.' : 'Review the import in Statecraft.'}
+              action={reviewButton}
+            >
+              {isJourney
+                ? `Pick the journeys to build on the import page. ${current.clientLabel} waits for you there.`
+                : `${current.clientLabel} waits for you to press Publish on the import page.`}
+            </Notice>
+          ) : null}
+          {error ? (
+            <Notice tone="error" title="Could not open the import page.">
+              {error}
+            </Notice>
+          ) : null}
           <LocalAgentImportRunBody
             initialSnapshot={activeRun}
             pollRun={(runId) =>
@@ -690,20 +808,26 @@ function TeamAgentImport({
               setActiveRun(null)
               setLiveSnap(null)
             }}
-            onRetry={(clientId, folder) => void startWithFolder(clientId, folder)}
+            onRetry={(clientId, folder) =>
+              void (repo ? startRun(clientId, null) : startWithFolder(clientId, folder))
+            }
             succeededStatusText={succeededStatusText}
             succeededActions={
               <Row gap={2}>
                 <Button size="sm" variant="secondary" onClick={onBack}>
                   Done
                 </Button>
-                <Button
-                  size="sm"
-                  variant="primary"
-                  onClick={() => void invoke('open_editor_in_browser')}
-                >
-                  Open editor in browser
-                </Button>
+                {runUrl ? (
+                  reviewButton
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    onClick={() => void invoke('open_editor_in_browser')}
+                  >
+                    Open editor in browser
+                  </Button>
+                )}
               </Row>
             }
           />
@@ -725,11 +849,29 @@ function TeamAgentImport({
   return (
     <DesktopChrome>
       <FirstUseStep
-        heading="Import your components"
-        lede={`Choose a React or Vue repository on this Mac and let your coding agent bundle and publish its real components to ${info.serverHost ?? 'the team server'} — reusing existing dependencies with no extra API key.`}
+        heading={isJourney ? 'Import a user journey' : 'Import your components'}
+        lede={
+          repo
+            ? `Your coding agent fetches the repository to this Mac and imports it into ${info.serverHost ?? 'the team server'}. You review the result in Statecraft. No API key is needed.`
+            : `Choose a ${isJourney ? 'repository' : 'React or Vue repository'} on this Mac. Your coding agent imports it into ${info.serverHost ?? 'the team server'}, and you review the result in Statecraft. No API key is needed.`
+        }
         onBack={onBack}
       >
         <Stack gap={4}>
+          {repo ? (
+            <GroupedList>
+              <GroupedRow
+                lead={
+                  <IconTile size={36} tone="well">
+                    <Icon name="gitBranch" size={16} />
+                  </IconTile>
+                }
+                title={repo}
+                status={branch ? `Branch ${branch}` : 'Default branch'}
+                chevron={false}
+              />
+            </GroupedList>
+          ) : null}
           {error ? (
             <Notice tone="error" title="Could not start component import.">
               {error}
@@ -755,9 +897,13 @@ function TeamAgentImport({
                       ? 'Opens folder in Cursor Composer with prompt pre-filled'
                       : 'Opens Claude Desktop with prompt pre-filled'
                   const buttonLabel = isBusy
-                    ? 'Choosing folder…'
+                    ? repo
+                      ? 'Starting…'
+                      : 'Choosing folder…'
                     : client.canRunInApp
-                      ? 'Choose folder & import…'
+                      ? repo
+                        ? 'Import'
+                        : 'Choose folder and import…'
                       : `Open in ${client.label}…`
                   const primary = Boolean(client.canRunInApp) || !hasInAppCli
                   return (

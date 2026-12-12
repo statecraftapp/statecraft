@@ -101,6 +101,8 @@ async function generatedSecrets() {
     localSignInSecret: randomBytes(32).toString('base64url'),
     agentKeyEncSecret: randomBytes(32).toString('base64url'),
     relayVerifySecret: randomBytes(32).toString('base64url'),
+    // Signs the paths to design systems' dev servers on a team server.
+    devServerAccessSecret: randomBytes(32).toString('base64url'),
     // Encrypts GitHub App installation tokens; must be base64 of 32 bytes.
     githubTokenKey: randomBytes(32).toString('base64'),
   };
@@ -326,6 +328,27 @@ function workerIdentity() {
   return { uid, gid, home: process.env.STATECRAFT_WORKER_HOME };
 }
 
+/**
+ * Let the worker reach its own folder on the data volume and nothing else
+ * there. Everything else in the data directory becomes owner-only, then the
+ * directory itself lets other users pass through to a path they already know,
+ * but not list it. New files the stack writes are owner-only too.
+ */
+function shareHostedWithWorker(p) {
+  const worker = workerIdentity();
+  if (worker.uid === undefined) return;
+  process.umask(0o077);
+  for (const name of fs.readdirSync(p.dataDir)) {
+    const file = path.join(p.dataDir, name);
+    if (file === p.hosted) continue;
+    const stat = fs.lstatSync(file);
+    if (!stat.isSymbolicLink()) fs.chmodSync(file, stat.mode & 0o700);
+  }
+  fs.chownSync(p.hosted, worker.uid, worker.gid);
+  fs.chmodSync(p.hosted, 0o700);
+  fs.chmodSync(p.dataDir, 0o711);
+}
+
 function relayIdentity() {
   const uid = Number(process.env.STATECRAFT_RELAY_UID);
   const gid = Number(process.env.STATECRAFT_RELAY_GID);
@@ -518,9 +541,12 @@ async function main() {
   const lock = JSON.parse(fs.readFileSync(path.join(bundle, 'backend.lock.json'), 'utf8'));
   const p = layout(opts.dataDir);
   fs.mkdirSync(p.convexDir, { recursive: true });
-  // Only this user may enter the data directory: the database, its files and
-  // secrets.json are all under it. On a server the worker runs as someone else.
+  // Only this user may read the data directory: the database, its files and
+  // secrets.json are all under it. On a server the worker runs as someone
+  // else, and may reach only its own folder (`shareHostedWithWorker`).
   fs.chmodSync(p.dataDir, 0o700);
+  fs.mkdirSync(p.hosted, { recursive: true });
+  if (opts.server) shareHostedWithWorker(p);
 
   // One stack per data directory. A second start reports the running one.
   // A stack.json whose launcher is gone was left by a launcher that did not
@@ -649,6 +675,7 @@ async function main() {
     JOURNEY_GH_TOKEN_KEY: secrets.githubTokenKey,
     FOLDER_RELAY_URL: publicRelayUrl,
     FOLDER_RELAY_VERIFY_SECRET: secrets.relayVerifySecret,
+    DEV_SERVER_ACCESS_SECRET: server ? secrets.devServerAccessSecret : null,
     ...operatorEnv,
   });
 
@@ -717,7 +744,10 @@ async function main() {
         FOLDER_RELAY_URL: internalRelayUrl,
         STATECRAFT_APP_URL: editorOrigin,
         STATECRAFT_BIN: process.env.STATECRAFT_BIN ?? 'statecraft',
+        STATECRAFT_HOSTED_DIR: p.hosted,
         NODE_ENV: 'production',
+        // Browsers reach dev servers through the front port's `/dev/` route.
+        ...(server ? { STATECRAFT_DEV_SERVER_PROXY: '1' } : {}),
         ...(allowPrivateHosts ? { STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' } : {}),
         // The shared fallback key, if the operator set one. The worker strips
         // it from everything it spawns (services/journey-worker/src/childEnv.ts).
@@ -799,6 +829,7 @@ async function main() {
             canvasHeaders: securityHeaders('canvas', origins),
             playHeaders: securityHeaders('play', origins),
             siteUrl: internalSiteUrl,
+            devServerSecret: secrets.devServerAccessSecret,
           }),
         },
       });

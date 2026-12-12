@@ -11,6 +11,7 @@
  * components.
  */
 
+import type { DevServerInfo } from '../types/designSystem'
 import { useEffect, useRef } from 'react'
 import { useConvex, useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
@@ -104,7 +105,7 @@ export function useParentDesignSystemBridge({ ports, workspaceId, activeAdapterI
 
     // Dedupe before the bundle-URL query — see `lastSentRef` above for why
     // the key is `(rowId, updatedAt)` rather than the signed URLs.
-    const key = `${row._id}|${row.updatedAt ?? 0}`
+    const key = `${row._id}|${row.updatedAt ?? 0}|${row.devServerStartedAtMs ?? 0}|${row.personalDevServerStartedAtMs ?? 0}`
     if (alreadySent(key)) {
       return
     }
@@ -137,13 +138,23 @@ export function useParentDesignSystemBridge({ ports, workspaceId, activeAdapterI
       // non-bundle design systems, which is what we want to forward. Convex's
       // shape is `{ js, css }`; the bridge re-keys to `{ jsUrl, cssUrl }` to
       // match the resolver's `BundleUrlFetcher`.
-      let bundleUrls: { jsUrl: string; cssUrl: string | null } | null = null
+      let bundleUrls: {
+        jsUrl: string
+        cssUrl: string | null
+        peers?: Record<string, string>
+        devServers?: DevServerInfo[]
+      } | null = null
       try {
         const fetched = await convex.query(api.designSystems.getBundleUrls, {
           designSystemId: row._id,
         })
         if (fetched && fetched.js) {
-          bundleUrls = { jsUrl: fetched.js, cssUrl: fetched.css ?? null }
+          bundleUrls = {
+            jsUrl: fetched.js,
+            cssUrl: fetched.css ?? null,
+            peers: fetched.peers,
+            devServers: fetched.devServers ?? [],
+          }
         }
       } catch (err) {
         console.warn('[ds-bridge] bundle url fetch failed', err)

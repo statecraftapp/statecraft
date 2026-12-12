@@ -55,6 +55,8 @@ const PRESENCE_PING_MS: u64 = 45_000;
 // subprocess spawns on a stable workspace. Per-DS sequential inside the
 // tick keeps memory bounded.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+/// How often to check the dev servers. See `dev_server::supervise`.
+const DEV_SERVER_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 pub type WrittenPaths = Arc<Mutex<Vec<(Instant, PathBuf)>>>;
 
@@ -444,12 +446,50 @@ impl WorkspaceSyncEngine {
             }
         });
 
+        // Dev servers: start again any that stopped, and restart any whose
+        // projects changed, so a new project's frames get their styles.
+        let dev_engine = Arc::clone(&engine);
+        let dev_stop = Arc::clone(&stop_notify);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sleep(DEV_SERVER_CHECK_INTERVAL) => {
+                        dev_engine.supervise_dev_servers().await;
+                    }
+                    _ = dev_stop.notified() => {
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(engine)
+    }
+
+    async fn supervise_dev_servers(&self) {
+        let Some(workspace_folder) = self.ds_folder.parent() else { return };
+        for (slug, info) in crate::importer::dev_server::supervise(&self.workspace_id, workspace_folder).await {
+            let Some(known) = self.known_for_slug(&slug) else { continue };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as f64)
+                .unwrap_or(0.0);
+            if let Err(e) = self.client().set_dev_server(&known.id, info.as_ref(), now).await {
+                warn!("[dev-server] recording the dev server for `{slug}` failed: {e:#}");
+            }
+        }
     }
 
     pub async fn stop(&self) {
         let _ = self.stop_tx.send(()).await;
         self.stop_notify.notify_waiters();
+        // Stop the dev servers and tell the server they are gone, so frames
+        // go back to the published bundle.
+        for slug in crate::importer::dev_server::stop_workspace(&self.workspace_id).await {
+            if let Some(known) = self.known_for_slug(&slug) {
+                let _ = self.client().set_dev_server(&known.id, None, 0.0).await;
+            }
+        }
     }
 
     /// Force one immediate `pull_and_apply` pass, ignoring the engine's

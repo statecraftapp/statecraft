@@ -37,7 +37,7 @@ use crate::convex_client::{
     BuildStateUpdate, BundleAssetUpload, DesignSystemStatus, DesignSystemStatusError,
     PublishedBundle,
 };
-use crate::importer::bundler::{build_live_bundle, LiveBundleSpec, LIVE_SCRATCH_DIR};
+use crate::importer::bundler::{build_live_bundle, LIVE_SCRATCH_DIR};
 use crate::importer::ImportError;
 use crate::workspace_sync_engine::WorkspaceSyncEngine;
 use crate::workspace_watcher::is_ignored_path;
@@ -267,11 +267,6 @@ pub async fn run_live_build(
     // panda's config-path requirement before any subprocess runs.
     let inputs = manifest.bundle_inputs();
     let entry_abs = inputs.entry_abs.clone();
-    let css_engine = inputs
-        .css_engine_id
-        .as_deref()
-        .and_then(crate::importer::css_engines::lookup);
-
     // Row YAML to mirror onto Convex: the manifest with its CI-only build
     // blocks stripped. That is the same body `statecraft publish` puts on the
     // row, and the same `strip_ci_only_blocks` the import seed used. Pushing it
@@ -332,46 +327,22 @@ pub async fn run_live_build(
         );
     }
 
+    let spec = inputs.live_spec(
+        &manifest_dir,
+        scratch.clone(),
+        manifest.unocss_extra_safelist.clone(),
+        // The desktop daemon always publishes what it builds.
+        false,
+    );
+    // Worked out now because the build takes the spec. Started after a
+    // successful build, so dependencies are installed.
+    let serve_plan = engine.ds_folder.parent().and_then(|workspace_folder| {
+        let folders = crate::importer::dev_server::frame_folders(workspace_folder, &known.id);
+        crate::importer::dev_server::plan(&spec, &folders, &known.id)
+    });
+
     let artifacts = match build_live_bundle(
-        LiveBundleSpec {
-            repo_root: &manifest_dir,
-            scratch: scratch.clone(),
-            entry_abs,
-            entry_source: inputs.entry_source.clone(),
-            frame_abs: inputs.frame_abs.clone(),
-            // Inline `frameSource` now works on the local daemon path too:
-            // the manifest is the single source of truth, so a manifest
-            // authored by the DS-import agent (frameSource, no frame file)
-            // rebuilds correctly here, not just via CI publish (issue #49).
-            frame_source: inputs.frame_source.clone(),
-            frame_language: inputs.frame_language.clone(),
-            frame_install_abs: inputs.frame_install_abs.clone(),
-            frame_install_source: inputs.frame_install_source.clone(),
-            plugins_abs: inputs.plugins_abs.clone(),
-            plugins_source: inputs.plugins_source.clone(),
-            extra_packages: inputs.extra_packages.clone(),
-            user_peers: &inputs.user_peers,
-            framework: inputs.framework,
-            vue_version: inputs.vue_version.clone(),
-            install: inputs.install.clone(),
-            scss_shared: inputs.scss_shared.clone(),
-            scss_load_paths: inputs.scss_load_paths.clone(),
-            aliases: inputs.aliases.clone(),
-            resolve_conditions: inputs.resolve_conditions.clone(),
-            tailwind_mode: inputs.tailwind_mode,
-            tailwind_globals_css: inputs.tailwind_globals_css.clone(),
-            tailwind_config: inputs.tailwind_config.clone(),
-            tailwind_content: inputs.tailwind_content.clone(),
-            css_engine,
-            panda_config: inputs.panda_config.clone(),
-            css_engine_imports: inputs.css_engine_imports.clone(),
-            css_engine_imports_replace_defaults: inputs.css_engine_imports_replace_defaults,
-            unocss_build: inputs.unocss_build.clone(),
-            unocss_extra_safelist: manifest.unocss_extra_safelist.clone(),
-            defines: &inputs.defines,
-            // The desktop daemon always publishes what it builds.
-            sourcemap: false,
-        },
+        spec,
         run_install_scripts,
         Some(engine.process_registry()),
     )
@@ -410,6 +381,8 @@ pub async fn run_live_build(
     };
 
     warnings.extend(artifacts.warnings.iter().cloned());
+
+    ensure_dev_server(engine, slug, &known.id, serve_plan).await;
 
     // Snapshot bundle exports before the upload moves the bytes. They go
     // to the server as `bundleExports` metadata for surfacing in
@@ -515,6 +488,7 @@ pub async fn run_live_build(
                 engine.workspace_id
             );
         }
+        save_repo(engine, &known.id, &manifest).await;
         // No-op is still a successful build outcome: the engineer's
         // current source tree compiles cleanly. Publish ok so a prior
         // FAIL status (e.g. they just reverted a broken edit by Cmd-Z)
@@ -802,6 +776,7 @@ pub async fn run_live_build(
         return Err(BuildError::Publish(err.context("publishLocalBundle")));
     }
     engine.clear_build_phase(slug);
+    save_repo(engine, &known.id, &manifest).await;
 
     // Optimistic update of `known.published_bundle` so a follow-up build
     // within the next poll window sees the new hash and short-circuits.
@@ -1001,6 +976,22 @@ async fn publish_build_status(
 /// `None` when the sidecar or manifest can't be read. Callers that are only
 /// checking something (the resume sweep) skip; the build path reports the
 /// underlying error properly instead of coming through here.
+/// Whether the design system builds with the repo's own bundler, and so gets a
+/// dev server. See `importer::dev_server`.
+fn uses_dev_server(workspace_id: &str, slug: &str) -> bool {
+    let Ok((repo_root, sidecar_entry)) = load_sources(workspace_id, slug) else {
+        return false;
+    };
+    let Ok(manifest) = load_manifest(&repo_root.join(&sidecar_entry.manifest_path)) else {
+        return false;
+    };
+    manifest
+        .build
+        .native
+        .as_ref()
+        .is_some_and(|n| n.bundler.is_repo_bundler())
+}
+
 fn scratch_for_registered_slug(workspace_id: &str, slug: &str) -> Option<PathBuf> {
     let (repo_root, sidecar_entry) = load_sources(workspace_id, slug).ok()?;
     let manifest = load_manifest(&repo_root.join(&sidecar_entry.manifest_path)).ok()?;
@@ -1065,6 +1056,33 @@ fn load_sources(
         })?;
 
     Ok((repo_root, sidecar_entry))
+}
+
+/// Start, restart or stop the design system's dev server to match this build,
+/// and tell the server where it is. A failure here does not fail the build:
+/// frames fall back to the published bundle.
+async fn ensure_dev_server(
+    engine: &WorkspaceSyncEngine,
+    slug: &str,
+    design_system_id: &str,
+    plan: Option<crate::importer::dev_server::ServePlan>,
+) {
+    use crate::importer::dev_server::{ensure, Ensured};
+    let update = match ensure(&engine.workspace_id, slug, plan).await {
+        Ok(Ensured::Unchanged) => return,
+        Ok(Ensured::Started(info)) => {
+            tracing::info!("[dev-server] `{slug}` running at {}", info.origin);
+            Some(info)
+        }
+        Ok(Ensured::Stopped) => None,
+        Err(e) => {
+            warn!("[dev-server] `{slug}` did not start: {e}");
+            None
+        }
+    };
+    if let Err(e) = engine.client().set_dev_server(design_system_id, update.as_ref(), now_ms()).await {
+        warn!("[dev-server] recording the dev server for `{slug}` failed: {e:#}");
+    }
 }
 
 fn now_ms() -> f64 {
@@ -1219,7 +1237,11 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
             (Some(_), None) => true, // never built before
             (None, _) => false,      // empty repo? skip
         };
-        if !needs_rebuild {
+        // A design system built with the repo's own Vite also needs its dev
+        // server, which starts after a build. The build is quick when nothing
+        // changed, and publishing skips an unchanged bundle.
+        let wants_dev_server = uses_dev_server(&engine.workspace_id, &entry.slug);
+        if !needs_rebuild && !wants_dev_server {
             debug!(
                 "[ws:{}] resume: {} unchanged since last build, skipping",
                 engine.workspace_id, entry.slug
@@ -1274,5 +1296,21 @@ mod tests {
             std::sync::Arc::clone(&manual).try_acquire_owned().is_ok(),
             "the reserved lane is what stops a user's rebuild queueing behind the backlog",
         );
+    }
+}
+
+/// Save the manifest's `repo:` block with the design system, so the team
+/// server fetches that repository and runs its dev server. Best effort: a
+/// failure is logged and the next build tries again.
+async fn save_repo(engine: &WorkspaceSyncEngine, design_system_id: &str, manifest: &crate::live_source::manifest::Manifest) {
+    if let Err(err) = engine
+        .client()
+        .set_repo_from_manifest(design_system_id, manifest.repo.as_ref(), manifest.path_in_repo().as_deref())
+        .await
+    {
+        if manifest.repo.is_none() {
+            return;
+        }
+        warn!("[ws:{}] saving the repository from statecraft.yaml failed: {err:#}", engine.workspace_id);
     }
 }

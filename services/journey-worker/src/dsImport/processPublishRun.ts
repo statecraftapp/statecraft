@@ -363,12 +363,12 @@ function buildPublishArgs(
   return args;
 }
 
-type SpawnOutcome =
+export type SpawnOutcome =
   | { kind: 'ok'; exitCode: number; stdout: string; stderr: string }
   | { kind: 'timeout'; stdout: string; stderr: string }
   | { kind: 'spawn_failed'; message: string };
 
-function spawnAndCollect(
+export function spawnAndCollect(
   bin: string,
   args: string[],
   cwd: string,
@@ -465,7 +465,7 @@ function spawnAndCollect(
   });
 }
 
-function pickLastJsonLine(stdout: string): unknown | null {
+export function pickLastJsonLine(stdout: string): unknown | null {
   const lines = stdout
     .split(/\r?\n/)
     .map((l) => l.trim())

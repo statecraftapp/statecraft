@@ -198,6 +198,27 @@ export default defineSchema({
     .index('by_component', ['componentContext.designSystemId', 'componentContext.componentName']),
 
 
+  // A dev server a desktop app runs for a design system, from the repo on
+  // that person's machine. One row per person per computer. Only that
+  // person's canvas uses it, ahead of the team server's
+  // `designSystems.devServer`, and only on the computer that can reach it.
+  personalDevServers: defineTable({
+    designSystemId: v.id('designSystems'),
+    userId: v.id('users'),
+    // Random id the daemon keeps in `~/.statecraft/machine-id`. Absent on
+    // rows from daemons older than this field.
+    machineId: v.optional(v.string()),
+    devServer: v.object({
+      origin: v.string(),
+      entry: v.string(),
+      peers: v.array(v.object({ specifier: v.string(), path: v.string() })),
+      preambles: v.array(v.string()),
+      startedAtMs: v.number(),
+    }),
+  })
+    .index('by_design_system_user', ['designSystemId', 'userId', 'machineId'])
+    .index('by_user', ['userId']),
+
   designSystems: defineTable({
     workspaceId: v.id('workspaces'),
     name: v.string(),
@@ -425,6 +446,47 @@ export default defineSchema({
     //
     // Absent for any DS that isn't `kind: live` and for live rows that
     // haven't had a build since the column shipped.
+    // The repo's own Vite dev server that the team server runs for this
+    // design system, for everyone in the workspace. Frames load components,
+    // React and CSS from it, so a new class shows without a build. Only the
+    // team server's worker writes it. A desktop app records its own dev
+    // server in `personalDevServers`. Paths are relative to `origin`. Absent
+    // when no dev server is running.
+    devServer: v.optional(
+      v.object({
+        origin: v.string(),
+        entry: v.string(),
+        peers: v.array(v.object({ specifier: v.string(), path: v.string() })),
+        preambles: v.array(v.string()),
+        startedAtMs: v.number(),
+        // Set when a team server runs the dev server. Browsers reach it at
+        // this signed path on the canvas address, through the server's proxy,
+        // and `origin` is the loopback address only the proxy can reach. See
+        // `lib/devServerAccess.ts`.
+        basePath: v.optional(v.string()),
+      }),
+    ),
+    // The latest "Update from repo" request. The team server's worker fetches
+    // the repo into a clone it keeps, publishes it, and runs its dev server.
+    // See `convex/repoUpdates.ts`.
+    repoUpdate: v.optional(
+      v.object({
+        status: v.union(
+          v.literal('queued'),
+          v.literal('running'),
+          v.literal('done'),
+          v.literal('failed'),
+        ),
+        requestedAtMs: v.number(),
+        requestedBy: v.id('users'),
+        attemptId: v.optional(v.string()),
+        claimedAtMs: v.optional(v.number()),
+        completedAtMs: v.optional(v.number()),
+        // The commit the clone is at after the update.
+        commit: v.optional(v.string()),
+        error: v.optional(v.string()),
+      }),
+    ),
     lastBuild: v.optional(
       v.object({
         attemptId: v.string(),
@@ -520,6 +582,9 @@ export default defineSchema({
         label: v.optional(v.string()),
       }),
     ),
+    // True when `repoSource` came from the `repo:` block in `statecraft.yaml`.
+    // The editor then shows it read-only: the file is the source of truth.
+    repoSourceFromManifest: v.optional(v.boolean()),
     // Repo-relative path to the manifest that builds this design system —
     // `statecraft.yaml` at the root for most, but not all. The preview build
     // needs it to invoke `statecraft publish` inside a clone; hardcoding the
@@ -557,6 +622,8 @@ export default defineSchema({
     // row's whole life; a reaped row is deleted rather than un-flagged.
     isEphemeral: v.optional(v.boolean()),
   })
+    .index('by_repo_update_status', ['repoUpdate.status'])
+    .index('by_repo_source_kind', ['repoSource.kind'])
     .index('by_workspace', ['workspaceId'])
     .index('by_workspace_slug', ['workspaceId', 'slug'])
     .index('by_workspace_builtin', ['workspaceId', 'builtinKey'])
@@ -925,6 +992,15 @@ export default defineSchema({
     .index('by_screenshot_storage', ['screenshotStorageId']),
 
   runTurns: defineTable(runTurnFields).index('by_run', ['runId', 'turnIndex']),
+
+  // When a person's coding agent last started a session with this server
+  // through `statecraft mcp` (the MCP `initialize` message). The import page
+  // uses it to skip the set-up step for someone already connected. One row
+  // per user. See `convex/agentRuns.ts`.
+  codingAgentConnections: defineTable({
+    userId: v.id('users'),
+    lastConnectedAt: v.number(),
+  }).index('by_user', ['userId']),
 
   // System-level tokens for the journey-worker (and any future background
   // service) to authenticate to Convex. Mirrors `workspaceApiTokens` in

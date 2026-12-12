@@ -8,6 +8,8 @@ import { useErrorState } from '../../hooks/useErrorState';
 import { McpCodingAgentsCard } from '../account/McpCodingAgentsCard';
 import { LocalAgentImportRunBody } from '../firstUse/LocalAgentImportRunBody';
 import { SelectedSourceBar } from '../git/SelectedSourceBar';
+import { RepoUrlFields } from '../git/RepoUrlFields';
+import { EMPTY_REPO_URL, isRepoUrl } from '../git/repoUrl';
 import {
   IMPORT_SOURCE_LABEL,
   importSourceTile,
@@ -29,7 +31,6 @@ import {
   Button,
   CopyField,
   Disclosure,
-  Eyebrow,
   GroupedList,
   PageHeader,
   Row,
@@ -42,11 +43,14 @@ export function LocalAgentDsImportForm({
   workspaceId,
   source,
   onSourceChange,
+  onPickServerSource,
   onCancel,
 }: {
   workspaceId: Id<'workspaces'>;
   source?: ImportSource;
   onSourceChange: (source: ImportSource) => void;
+  /** Run the import on the server instead of with a coding agent here. */
+  onPickServerSource: (source: ImportSource) => void;
   onCancel: () => void;
 }) {
   const navigate = useNavigate();
@@ -56,10 +60,16 @@ export function LocalAgentDsImportForm({
   const [activeRun, setActiveRun] = useState<LocalAgentRunSnapshot | null>(null);
   const [liveSnap, setLiveSnap] = useState<LocalAgentRunSnapshot | null>(null);
   const { error, handleError, clearError } = useErrorState();
+  const [repo, setRepo] = useState(EMPTY_REPO_URL);
+  const repoArg = isRepoUrl(repo.url)
+    ? { url: repo.url.trim(), branch: repo.branch.trim() || undefined }
+    : undefined;
+  const [lastRepo, setLastRepo] = useState<typeof repoArg>(undefined);
 
   const workspaceRef =
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
-  const oneLiner = buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1);
+  const oneLiner = buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1, repoArg);
+  const folderOneLiner = buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1);
   const isLocalOnly = runtimeConfig().localMode;
 
   const startWithFolder = async (clientId: string, folder: string) => {
@@ -72,6 +82,25 @@ export function LocalAgentDsImportForm({
         workspaceRef,
         task: { kind: 'design_system_import' },
       });
+      setActiveRun(snap);
+      setLiveSnap(snap);
+    } catch (e) {
+      handleError(e, 'Could not start coding agent');
+    } finally {
+      setBusyClientId(null);
+    }
+  };
+
+  const startWithRepo = async (clientId: string, target: NonNullable<typeof repoArg>) => {
+    clearError();
+    setBusyClientId(clientId);
+    try {
+      const snap = await startLocalAgentImport({
+        client: clientId,
+        workspaceRef,
+        task: { kind: 'design_system_import', repoUrl: target.url, repoBranch: target.branch },
+      });
+      setLastRepo(target);
       setActiveRun(snap);
       setLiveSnap(snap);
     } catch (e) {
@@ -106,12 +135,22 @@ export function LocalAgentDsImportForm({
             title={
               current.state === 'succeeded'
                 ? 'Components published'
-                : `Importing ${current.repoName}`
+                : current.state === 'failed'
+                  ? 'Import stopped'
+                  : current.state === 'cancelled'
+                    ? 'Import cancelled'
+                    : `Importing ${current.repoName}`
             }
             description={
               current.state === 'succeeded'
                 ? 'Live component bundle published and registered for continuous local rebuilds.'
-                : `${current.clientLabel} is inspecting the repository, writing statecraft.yaml, verifying the Vite bundle against existing node_modules, and publishing.`
+                : current.state === 'failed'
+                  ? 'Review the error below, or try again.'
+                  : current.state === 'cancelled'
+                    ? 'Nothing was published to the workspace.'
+                : current.phase === 'fetch'
+                  ? `Fetching ${current.repoUrl ?? 'the repository'} to this computer. ${current.clientLabel} starts when it is done.`
+                  : `${current.clientLabel} is reading the repository, writing statecraft.yaml and checking the build. You review the import in Statecraft before it is published.`
             }
             spaceBelow={0}
           />
@@ -124,7 +163,9 @@ export function LocalAgentDsImportForm({
               setActiveRun(null);
               setLiveSnap(null);
             }}
-            onRetry={(clientId, folder) => void startWithFolder(clientId, folder)}
+            onRetry={(clientId, folder) =>
+              void (lastRepo ? startWithRepo(clientId, lastRepo) : startWithFolder(clientId, folder))
+            }
             succeededStatusText="Ready in Design systems."
             succeededActions={
               <Row gap={2}>
@@ -155,7 +196,7 @@ export function LocalAgentDsImportForm({
       <Stack gap={6} width="100%" maxWidth={680}>
         <PageHeader
           title="Import a design system"
-          description="Choose a React or Vue repository on this computer. Your coding agent reads it and brings in its real components."
+          description="Give the address of a React or Vue repository. A coding agent on this computer reads it and brings in its real components."
           spaceBelow={0}
         />
 
@@ -164,23 +205,49 @@ export function LocalAgentDsImportForm({
         {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
 
         <Stack gap={3}>
-          <Eyebrow>Import with a coding agent</Eyebrow>
+          <RepoUrlFields value={repo} onChange={setRepo} />
           <McpCodingAgentsCard
-            onPickAndRun={(client) => void handlePickAndRun(client)}
+            runActionLabel="Import"
+            onPickAndRun={(client) => {
+              if (!repoArg) {
+                handleError(new Error('Enter the repository’s address first.'), 'Could not start coding agent');
+                return;
+              }
+              void startWithRepo(client.id, repoArg);
+            }}
             busyClientId={busyClientId}
           />
           <Disclosure summary="Already working in an open terminal or another MCP client?">
             <Stack gap={2} paddingTop={2}>
               <Text size="xs" tone="secondary">
-                Run <code>statecraft mcp install</code> once if needed, then ask
-                inside the repository:
+                Run <code>statecraft mcp install</code> once if needed. Then ask your agent:
               </Text>
               <CopyField size="sm" label="Ask your coding agent" value={oneLiner} />
             </Stack>
           </Disclosure>
         </Stack>
 
-        {!source && !isLocalOnly && remoteRows.length > 0 ? (
+        <Disclosure summary="Import from a folder on this computer instead">
+          <Stack gap={3} paddingTop={2}>
+            <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+              Use this if your code is not in a repository Statecraft can reach. Only you will see
+              new styles straight away. Everyone else sees them after you publish. Pull requests
+              need a repository.
+            </Text>
+            <McpCodingAgentsCard
+              onPickAndRun={(client) => void handlePickAndRun(client)}
+              busyClientId={busyClientId}
+            />
+            <Text size="xs" tone="secondary">
+              Or ask inside the folder:
+            </Text>
+            <CopyField size="sm" label="Ask your coding agent" value={folderOneLiner} />
+          </Stack>
+        </Disclosure>
+
+        {/* In local mode the server import is offered only to someone who
+            picked a repository source from the import menu. */}
+        {(!isLocalOnly || (source !== undefined && source !== 'folder')) && remoteRows.length > 0 ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
             meta="Runs on the server"
@@ -194,7 +261,7 @@ export function LocalAgentDsImportForm({
                     title={IMPORT_SOURCE_LABEL[row.source]}
                     status={row.detail}
                     trailing={importSourceTrailing(row)}
-                    onClick={() => onSourceChange(row.source)}
+                    onClick={() => onPickServerSource(row.source)}
                   />
                 ))}
               </GroupedList>

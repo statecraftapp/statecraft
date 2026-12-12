@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { RunActivity } from '../components/runs/RunActivity';
 import { RepoMark } from '../components/runs/RepoMark';
 import { RunErrorNotice } from '../components/runs/RunErrorNotice';
+import { CodingAgentStatus } from '../components/runs/CodingAgentStatus';
 import {
   Button,
   Card,
@@ -116,8 +117,11 @@ type Turn = Doc<'runTurns'>;
 // app or a browser on one machine can serve. Elsewhere (a team server's
 // editor), publishing or refining one can only fail, so the page says where to
 // go instead of offering the button.
+//
+// A run the user's coding agent carries out never needs this: the agent reads
+// the folder itself and picks up Publish from the run.
 function needsDesktopApp(run: Run): boolean {
-  return run.repoSource.kind === 'folder' && !canImportFolder();
+  return !run.codingAgent && run.repoSource.kind === 'folder' && !canImportFolder();
 }
 
 // Start serving a folder run's folder before asking for a worker. The run is
@@ -125,7 +129,7 @@ function needsDesktopApp(run: Run): boolean {
 // session has forgotten the path (the app or the stack restarted), ask for the
 // folder again. Returns false if the user cancels that. A no-op for any other run.
 async function ensureFolderServed(run: Run): Promise<boolean> {
-  if (run.repoSource.kind !== 'folder' || !canImportFolder()) return true;
+  if (run.codingAgent || run.repoSource.kind !== 'folder' || !canImportFolder()) return true;
   const outcome = await resumeFolderImportServe(run._id, 'designSystem');
   if (outcome === 'served') return true;
   const picked = await pickImportFolder();
@@ -177,6 +181,7 @@ function RunDetail({
       <ComponentsSection
         components={run.proposedComponents}
         renderStatus={run.componentRenderStatus}
+        codingAgentName={run.codingAgent?.name}
       />
     ) : null;
 
@@ -186,6 +191,24 @@ function RunDetail({
         <Stack gap={2}>
           <DsRunCard run={run} workspaceId={workspaceId} />
         </Stack>
+
+        <CodingAgentStatus
+          runId={run._id}
+          status={run.status}
+          codingAgent={run.codingAgent}
+          waitingForUser={
+            isDsImportAwaitingReview(run) ||
+            run.currentPhase === 'publish_approved' ||
+            run.currentPhase === 'refinement_queued'
+          }
+          detail={
+            run.currentPhase === 'publish_approved' || run.currentPhase === 'agent_publishing'
+              ? 'It publishes from the computer where it was started. This page updates when it is done.'
+              : run.currentPhase === 'refinement_queued'
+                ? 'It picks up your changes on the computer where it was started.'
+                : undefined
+          }
+        />
 
         {showError && run.lastError ? <RunErrorNotice message={run.lastError} hint={run.classifiedHint} /> : null}
         {renderErrorDetail ? <RunErrorNotice message={renderErrorDetail} /> : null}
@@ -279,7 +302,8 @@ function DsRunCard({ run, workspaceId }: { run: Run; workspaceId: Id<'workspaces
   useEffect(() => {
     if (boundRef.current) return;
     if (!published || !run?.finalDesignSystemId) return;
-    if (run.repoSource.kind !== 'folder' || !canImportFolder()) return;
+    // The coding agent's publish records the folder on its own computer.
+    if (run.codingAgent || run.repoSource.kind !== 'folder' || !canImportFolder()) return;
     boundRef.current = true;
     void bindDesignSystemFolder({
       workspaceId: run.workspaceId,
@@ -358,11 +382,17 @@ function DsRunCard({ run, workspaceId }: { run: Run; workspaceId: Id<'workspaces
   } else if (isDsImportAwaitingReview(run)) {
     // The publish gate: the build landed and the manifest is staged. Nothing
     // goes live until the user hits Publish.
-    status = {
-      tone: 'turn',
-      lead: 'Build passed and the manifest is staged.',
-      text: 'Review the config below, then publish — nothing goes live in this workspace until you do.',
-    };
+    status = run.codingAgent
+      ? {
+          tone: 'turn',
+          lead: 'The check passed on your computer.',
+          text: `Review the components below, then press Publish. ${run.codingAgent.name} publishes from your computer when you do. To change something, ask for it below.`,
+        }
+      : {
+          tone: 'turn',
+          lead: 'Build passed and the manifest is staged.',
+          text: 'Review the config below, then publish — nothing goes live in this workspace until you do.',
+        };
   } else if (run.currentPhase === 'render_check_failed') {
     // Catastrophic render failure: the worker built the bundle but nothing
     // renders (a bundle-level load failure, or every component erroring), so it
@@ -411,7 +441,7 @@ function DsRunCard({ run, workspaceId }: { run: Run; workspaceId: Id<'workspaces
       </Row>
     );
   } else if (run.status === 'cancel_requested') {
-    status = { ...status, text: 'Cancelling at next turn boundary…' };
+    status = { ...status, text: 'Cancelling the import…' };
   }
 
   return (
@@ -496,9 +526,12 @@ function OverviewSection({
 function ComponentsSection({
   components,
   renderStatus,
+  codingAgentName,
 }: {
   components: Run['proposedComponents'];
   renderStatus: Run['componentRenderStatus'];
+  /** Set for an import the user's coding agent carries out, which cannot publish failing components. */
+  codingAgentName?: string;
 }) {
   const list = components ?? [];
   const included = list.filter((c) => c.included);
@@ -522,9 +555,13 @@ function ComponentsSection({
     <>
       {errorNames.length > 0 ? (
         <Notice tone="warning" title={`${okCount} of ${checked.length} render.`}>
-          {errorNames.join(', ')} built but {errorNames.length === 1 ? 'throws' : 'throw'} on
-          mount — {errorNames.length === 1 ? 'it' : 'they'} will still publish, but may error on
-          the canvas.
+          {codingAgentName
+            ? `${errorNames.join(', ')} ${errorNames.length === 1 ? 'fails' : 'fail'} to render. ${codingAgentName} must fix ${errorNames.length === 1 ? 'it' : 'them'} or leave ${errorNames.length === 1 ? 'it' : 'them'} out before you can publish.`
+            : <>
+                {errorNames.join(', ')} built but {errorNames.length === 1 ? 'throws' : 'throw'} on
+                mount — {errorNames.length === 1 ? 'it' : 'they'} will still publish, but may error on
+                the canvas.
+              </>}
           {errors.some((e) => e.message) ? (
             <Stack gap={0.5} paddingTop={1.5}>
               {errors.map((e) =>
@@ -827,7 +864,10 @@ function CancelButton({ run }: { run: Run }) {
   const [busy, setBusy] = useState(false);
   const cancelErr = useErrorState();
   const click = async () => {
-    if (!confirm('Cancel this import? The agent stops at its next turn boundary.')) {
+    const question = run.codingAgent
+      ? `Cancel this import? ${run.codingAgent.name} stops the next time it checks in.`
+      : 'Cancel this import? The agent stops after its current step.';
+    if (!confirm(question)) {
       return;
     }
     setBusy(true);

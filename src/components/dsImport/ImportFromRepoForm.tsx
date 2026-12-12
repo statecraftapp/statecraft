@@ -3,19 +3,16 @@ import { useMutation } from 'convex/react';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
-import { RepoCombobox } from '../github/RepoCombobox';
-import { useGithubRepoAccess } from '../github/useGithubRepoAccess';
-import { GithubAccessNotice } from '../github/GithubAccessNotice';
-import { GitHostSourceFields, toGitRepoSource } from '../git/GitHostSourceFields';
+import { RepoUrlFields } from '../git/RepoUrlFields';
+import { EMPTY_REPO_URL, isRepoUrl } from '../git/repoUrl';
 import { SelectedSourceBar, SourceConnectPanel } from '../git/SelectedSourceBar';
 import { useImportSources, type ImportSource } from '../git/importSources';
-import { RefField, type RefFieldSource } from '../git/RefField';
 import { useErrorState } from '../../hooks/useErrorState';
 import { ErrorBanner } from '../ErrorBanner';
 import { InlineAnthropicKeyGate } from '../account/InlineAnthropicKeyGate';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
 import { pickImportFolder, startFolderImportServe } from '../../lib/folderImport';
-import { Button, Card, Field, FieldLabel, PageHeader, Row, SegmentedControl, Stack, Text } from '../../ui';
+import { Button, Card, FieldLabel, PageHeader, Row, SegmentedControl, Stack, Text } from '../../ui';
 import { FolderPath } from '../../ui/FirstUse/FirstUse';
 import { ReadOnlyNote } from '../imports/ReadOnlyNote';
 
@@ -51,54 +48,20 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
   const { loading: keyLoading, ready: keyReady } = useAnthropicKeyReady();
   const navigate = useNavigate();
 
-  // 'gitlab' and 'git' (issue #207) are both any-HTTPS-host credentials, and
-  // both submit as `repoSource.kind: 'git'` — they differ only in which
-  // connections they offer. Unlike 'folder' they work on the web, since the
-  // clone runs on the Fly worker.
+  // GitHub, GitLab and other hosts all take the repository's full address.
+  // The server parses it and uses the person's credential for that host.
   const [folderPath, setFolderPath] = useState<string | null>(null);
   const { gitlabConnections, otherConnections } = useImportSources();
-  const [gitConnectionId, setGitConnectionId] = useState('');
-  const [gitRepoPath, setGitRepoPath] = useState('');
   const activeGitConnections = source === 'gitlab' ? gitlabConnections : otherConnections;
-
-  const [repoSpec, setRepoSpec] = useState('');
-  const [ref, setRef] = useState('');
+  const [repo, setRepo] = useState(EMPTY_REPO_URL);
   // `auto` lets the agent detect. The control also offers explicit react/vue
   // for users who'd rather skip the detection round-trip.
   const [frameworkHint, setFrameworkHint] = useState<'auto' | 'react' | 'vue'>('auto');
   const [submitting, setSubmitting] = useState(false);
   const { error, handleError, setError, clearError } = useErrorState();
 
-  // GitHub App install or GitHub token, whichever covers the typed owner.
-  const gh = useGithubRepoAccess(repoSpec);
-  const installLoading = gh.loading;
-
-
-  // Which repo the branch picker should list refs for.
-  const refSource: RefFieldSource | null =
-    source === 'github'
-      ? repoSpec.trim()
-        ? { kind: 'github', repo: repoSpec.trim() }
-        : null
-      : source === 'folder'
-        ? null
-        : gitRepoPath.trim() && activeGitConnections.length > 0
-          ? {
-              kind: 'git',
-              host: (activeGitConnections.find((c) => c.id === gitConnectionId) ??
-                activeGitConnections[0]).host,
-              repoPath: gitRepoPath.trim(),
-              connectionId: (activeGitConnections.find((c) => c.id === gitConnectionId) ??
-                activeGitConnections[0]).id,
-            }
-          : null;
-
-  // Switching between GitLab and another host leaves a path that belongs to
-  // neither. Clearing beats carrying it across, which would submit a real path
-  // against the wrong credential.
   useEffect(() => {
-    setGitRepoPath('');
-    setRef('');
+    setRepo(EMPTY_REPO_URL);
   }, [source]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -131,43 +94,11 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
       return;
     }
 
-    // Both connected-host sources land here. The UI tells GitLab apart from the
-    // rest because our support for it is genuinely deeper; `repoSource` does
-    // not, and deliberately — see `.claude/docs/git-hosts.md`.
-    if (source === 'git' || source === 'gitlab') {
-      const picked = toGitRepoSource(activeGitConnections, gitConnectionId, gitRepoPath);
-      if (!picked) return;
-      setSubmitting(true);
-      try {
-        const { runId } = await create({
-          workspaceId,
-          repoSource: {
-            kind: 'git',
-            host: picked.host,
-            repoPath: picked.repoPath,
-            connectionId: picked.connectionId,
-            ref: ref.trim() || undefined,
-          },
-          frameworkHint: frameworkHint === 'auto' ? undefined : frameworkHint,
-        });
-        navigate({
-          to: '/w/$workspaceId/design-system-import/$runId',
-          params: { workspaceId, runId },
-        });
-      } catch (err) {
-        handleError(err, 'Failed to start import');
-        setSubmitting(false);
-      }
-      return;
-    }
-
-    const repoTrim = repoSpec.trim();
-    if (!repoTrim) return;
-    if (!/^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?\/[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(repoTrim)) {
+    if (!isRepoUrl(repo.url)) {
       setError({
         code: 'VALIDATION',
-        title: 'Check the repo',
-        message: 'Repo must be in "owner/name" form (e.g. shadcn-ui/ui).',
+        title: 'Check the repository',
+        message: 'Enter the full address, for example https://github.com/acme/ui.',
       });
       return;
     }
@@ -175,11 +106,7 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
     try {
       const { runId } = await create({
         workspaceId,
-        repoSource: {
-          kind: 'github',
-          repo: repoTrim,
-          ref: ref.trim() || undefined,
-        },
+        repoUrl: { url: repo.url.trim(), branch: repo.branch.trim() || undefined },
         frameworkHint: frameworkHint === 'auto' ? undefined : frameworkHint,
       });
       navigate({
@@ -196,11 +123,7 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
     submitting ||
     keyLoading ||
     !keyReady ||
-    (source === 'github'
-      ? installLoading || !repoSpec.trim()
-      : source === 'folder'
-        ? !folderPath
-        : !gitConnectionId || !gitRepoPath.trim());
+    (source === 'folder' ? !folderPath : !isRepoUrl(repo.url));
 
   return (
     <Stack align="center">
@@ -221,14 +144,6 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
           <SourceConnectPanel source={source} />
         ) : null}
 
-        {source === 'github' && gh.connectHint && (
-          <GithubAccessNotice
-            hint={gh.connectHint}
-            repoOwner={gh.repoOwner}
-            noAccessYet={!!gh.installations && gh.installations.length === 0}
-          />
-        )}
-
         <Card
           tone="raised"
           padding={5}
@@ -245,16 +160,7 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
           }
         >
           <Stack gap={5.5}>
-            {(source === 'git' || source === 'gitlab') && activeGitConnections.length > 0 ? (
-              <GitHostSourceFields
-                connections={activeGitConnections}
-                connectionId={gitConnectionId}
-                onConnectionIdChange={setGitConnectionId}
-                repoPath={gitRepoPath}
-                onRepoPathChange={setGitRepoPath}
-                size="lg"
-              />
-            ) : null}
+            {source !== 'folder' ? <RepoUrlFields value={repo} onChange={setRepo} /> : null}
 
             {source === 'folder' && (
               <Stack gap={1.5}>
@@ -278,27 +184,6 @@ export function ImportFromRepoForm({ workspaceId, source, onSourceChange, onCanc
                 </Text>
               </Stack>
             )}
-
-            {source === 'github' && (
-              <Field label="Repository" labelStyle="sentence">
-                <RepoCombobox
-                  value={repoSpec}
-                  onChange={setRepoSpec}
-                  size="lg"
-                  ghReady={gh.pickerReady}
-                  repos={gh.filteredRepos}
-                  totalCount={gh.repos?.length ?? 0}
-                  loading={gh.reposLoading}
-                  error={gh.reposError}
-                  manageRepoAccessUrl={gh.manageUrl}
-                />
-              </Field>
-            )}
-
-            {/* Branch, for every remote source rather than just GitHub — the submit
-                path was already sending `ref` on the git arm while the input only
-                rendered on the GitHub one. */}
-            {refSource && <RefField source={refSource} value={ref} onChange={setRef} size="lg" />}
 
             <Stack gap={1.5}>
               <FieldLabel labelStyle="sentence">Framework</FieldLabel>

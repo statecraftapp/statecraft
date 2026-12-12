@@ -28,6 +28,7 @@
 // - refuses any Host header it does not serve. Without that, a site using
 //   DNS rebinding could point its own hostname at 127.0.0.1 and read the
 //   editor page, secret included, as same-origin.
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -408,6 +409,26 @@ export function createServerEditorRoute({ editorRoot, config, headers = {}, conv
 }
 
 /**
+ * The loopback origin of the dev server a `/dev/...` path points at, or `null`
+ * when the path's signature does not check out. Convex signs these paths for
+ * workspace members only; see `convex/lib/devServerAccess.ts` for the format.
+ * Checking here means a request can reach no loopback port but a dev server's.
+ */
+export function devServerTarget(pathname, secret) {
+  if (!secret) return null;
+  const m = /^\/dev\/([a-z0-9]+)\/(\d{4,5})\/([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\//.exec(pathname);
+  if (!m) return null;
+  const [, designSystemId, port, nonce, sig] = m;
+  const expected = createHmac('sha256', secret).update(`${designSystemId}:${port}:${nonce}`).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
+  const n = Number(port);
+  if (n < 1024 || n > 65535) return null;
+  return `http://127.0.0.1:${n}`;
+}
+
+/**
  * Team-server handler for the `canvas` origin. Serves both the framed
  * cross-origin `canvas.html` sandbox (`/?projectId=…`, `/?surface=…`,
  * `/canvas.html`) and top-level public Play links (`/p/<shareSlug>/s/<stateId>`),
@@ -420,6 +441,7 @@ export function createServerCanvasRoute({
   canvasHeaders = {},
   playHeaders = {},
   siteUrl,
+  devServerSecret,
 }) {
   const canvasRootAbs = path.resolve(canvasRoot);
   const editorRootAbs = path.resolve(editorRoot);
@@ -429,10 +451,21 @@ export function createServerCanvasRoute({
   const playIndexHtml = injectConfig(fs.readFileSync(editorIndexAbs, 'utf8'), config);
   const publicConfig = publicConfigJson(config);
 
-  return (req, res) => {
+  // Design systems' dev servers, run by the worker. Hot updates use a
+  // websocket on the same path, hence `upgrade`.
+  const handle = (req, res) => {
     const url = new URL(req.url ?? '/', 'http://local');
     if (url.pathname.startsWith('/api/ds-assets/')) {
       proxy(req, res, siteUrl);
+      return;
+    }
+    if (url.pathname.startsWith('/dev/')) {
+      const target = devServerTarget(url.pathname, devServerSecret);
+      if (!target) {
+        res.writeHead(404).end('Not found');
+        return;
+      }
+      proxy(req, res, target);
       return;
     }
     if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -469,6 +502,16 @@ export function createServerCanvasRoute({
     }
     serveStaticFile(req, res, file, rel, config, canvasHeaders);
   };
+  const upgrade = (req, socket, head) => {
+    const url = new URL(req.url ?? '/', 'http://local');
+    const target = url.pathname.startsWith('/dev/') ? devServerTarget(url.pathname, devServerSecret) : null;
+    if (!target) {
+      socket.end('HTTP/1.1 404 Not Found\r\n\r\n');
+      return;
+    }
+    proxyUpgrade(req, socket, head, target);
+  };
+  return { handle, upgrade };
 }
 
 /**

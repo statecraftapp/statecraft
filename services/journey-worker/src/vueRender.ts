@@ -52,6 +52,19 @@ import { classifyError, clampStack, type RenderError } from './renderErrors.js';
 export const vueRuntime = Vue;
 
 /**
+ * The Vue a snippet renders with. A bundle built with the repo's own bundler
+ * ships its own Vue under `peers/`, and its components only render with that
+ * copy, so the harness renders with it too. See `loadOwnVueRuntime` in
+ * `renderHarness.ts`.
+ */
+export interface VueRuntime {
+  Vue: typeof Vue;
+  renderToString: typeof renderToString;
+}
+
+const HOST_VUE_RUNTIME: VueRuntime = { Vue, renderToString };
+
+/**
  * Vue's own template built-ins. The compiler resolves these itself (no
  * `resolveComponent` call is emitted), so they must be exempt from the
  * unresolved-component check below. They arrive tagged as COMPONENT in the AST
@@ -143,7 +156,9 @@ function collectComponentTags(node: unknown, out: Set<string>): void {
 export async function renderVueSnippet(
   source: string,
   scope: Record<string, unknown>,
+  runtime: VueRuntime = HOST_VUE_RUNTIME,
 ): Promise<{ ok: true } | { ok: false; error: RenderError }> {
+  const { Vue: V } = runtime;
   // The scope keys that can satisfy a component tag. Registration below uses the
   // same filter, so this set is exactly "what the template can resolve".
   const registrable = new Set(
@@ -210,8 +225,8 @@ export async function renderVueSnippet(
   }
 
   try {
-    const renderFn = new Function('Vue', code)(Vue) as () => unknown;
-    const app = Vue.createSSRApp({
+    const renderFn = new Function('Vue', code)(V) as () => unknown;
+    const app = V.createSSRApp({
       render: renderFn,
       // Non-component values (data, refs, plain objects the template
       // interpolates) reach the template through the render proxy. The global
@@ -269,7 +284,7 @@ export async function renderVueSnippet(
       const m = /Failed to resolve component:\s*([\w.-]+)/.exec(msg);
       if (m) unresolvedInComponents.add(m[1]);
     };
-    await renderToString(app);
+    await runtime.renderToString(app);
     if (unresolvedInComponents.size > 0) {
       const names = [...unresolvedInComponents].sort();
       return {

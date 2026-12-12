@@ -91,6 +91,19 @@ export const queuedUserPromptValidator = v.object({
   consumedAt: v.optional(v.number()),
 });
 
+// Set on a design-system or journey import that the user's own coding agent
+// (Claude Code, Codex, Cursor, ...) carries out through `statecraft mcp`,
+// in place of the worker. The worker never claims or sweeps such a run; the
+// agent reads the user's decisions from the same fields the worker would.
+// See `convex/agentRuns.ts`.
+export const codingAgentValidator = v.object({
+  // The name the agent gave, for example "Claude Code".
+  name: v.string(),
+  // When the agent last called a Statecraft tool for this run. The run page
+  // uses it to tell the user when the agent has stopped.
+  lastSeenAt: v.number(),
+});
+
 // ── Trace ────────────────────────────────────────────────────────────────────
 // Capture a live web page and rebuild it as a frame in the user's design
 // system. See `.claude/docs/trace.md`.
@@ -467,6 +480,7 @@ export const journeyImportRunValidator = v.object({
   // turn boundary by the worker. Idempotent via per-prompt `consumedAt`.
   // Phase 4 surface.
   queuedUserPrompts: v.array(queuedUserPromptValidator),
+  codingAgent: v.optional(codingAgentValidator),
 });
 
 // ── Design-system import ─────────────────────────────────────────────────────
@@ -642,6 +656,7 @@ export const dsImportRunValidator = v.object({
     ),
   ),
   queuedUserPrompts: v.array(queuedUserPromptValidator),
+  codingAgent: v.optional(codingAgentValidator),
   // Set on finalize() — the `designSystems` row the import minted.
   finalDesignSystemId: v.optional(v.id('designSystems')),
   classifiedHint: v.optional(v.string()),

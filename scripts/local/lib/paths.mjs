@@ -17,6 +17,9 @@ export function layout(dataDir) {
     storage: path.join(dataDir, 'convex', 'storage'),
     binDir: path.join(dataDir, 'bin'),
     logs: path.join(dataDir, 'logs'),
+    // Repos the worker keeps to run design systems' dev servers. On the data
+    // volume, so the dev servers come back after a restart or redeploy.
+    hosted: path.join(dataDir, 'hosted'),
   };
 }
 

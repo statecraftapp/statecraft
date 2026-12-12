@@ -12,6 +12,7 @@ import {
   normalizeBearer,
   peekServiceToken,
 } from './serviceTokens';
+import { repoSourceFromUrl } from './lib/repoUrl';
 import { throwAppError } from './lib/appErrors';
 import { parseOwnerRepo } from './lib/repoPath';
 import { gitRepoSourceFields } from './repoSourceFields';
@@ -99,7 +100,10 @@ async function findAvailableDsSlug(
 export const create = mutation({
   args: {
     workspaceId: v.id('workspaces'),
-    repoSource: v.object({
+    // A repository's full https address, as typed. Parsed into `repoSource`.
+    // Give this or `repoSource`.
+    repoUrl: v.optional(v.object({ url: v.string(), branch: v.optional(v.string()) })),
+    repoSource: v.optional(v.object({
       // - 'github' → shallow-cloned on the Fly worker.
       // - 'folder' → issue #223: the user's daemon serves files over the relay,
       //   the worker materializes them into a temp tree; no GitHub grant. Only a
@@ -112,13 +116,24 @@ export const create = mutation({
       ref: v.optional(v.string()),
       label: v.optional(v.string()),
       ...gitRepoSourceFields,
-    }),
+    })),
     // Pre-pick the framework to skip detection. Optional — the agent detects
     // from package.json + file extensions when absent.
     frameworkHint: v.optional(v.union(v.literal('react'), v.literal('vue'))),
   },
-  handler: async (ctx, args) => {
-    const member = await requireMembership(ctx, args.workspaceId, 'editor');
+  handler: async (ctx, { repoUrl, ...rest }) => {
+    const member = await requireMembership(ctx, rest.workspaceId, 'editor');
+    const repoSource = repoUrl
+      ? repoSourceFromUrl(repoUrl, 'connect', 'design-system-import')
+      : rest.repoSource;
+    if (!repoSource) {
+      return throwAppError('VALIDATION', {
+        resource: 'design-system-import',
+        hint: 'repo-required',
+        message: 'Give the repository’s address.',
+      });
+    }
+    const args = { ...rest, repoSource };
 
     // Repo-source shape validation. Folder runs (issue #223) carry no repo and
     // no GitHub install: the user's daemon serves files over the relay, and the
@@ -139,7 +154,9 @@ export const create = mutation({
       // Issue #207: any HTTPS host with a stored credential. See the identical
       // arm in `journeyImports.create` for why the credential is required here
       // while a GitHub install isn't.
-      await assertGitRepoSource(ctx, member.userId, args.repoSource, 'design-system-import');
+      const checked = await assertGitRepoSource(ctx, member.userId, args.repoSource, 'design-system-import');
+      // An address carries no connection; record the one that will be used.
+      args.repoSource = { ...args.repoSource, connectionId: checked.connectionId };
     } else {
       if (!args.repoSource.repo) {
         throwAppError('VALIDATION', {
@@ -271,6 +288,18 @@ export const submitRefinement = mutation({
       content: trimmed,
       kind: 'message',
     });
+    // The user's coding agent picks the request up from `wait_for_user`
+    // (`agentRuns.ts`); there is no worker or folder serve to wait for.
+    if (row.codingAgent) {
+      await patchRun(ctx, runId, KIND, {
+        status: 'analyzing',
+        currentPhase: 'refinement_queued',
+        lastError: undefined,
+        classifiedHint: undefined,
+        updatedAt: Date.now(),
+      });
+      return;
+    }
     // Clear lastError / classifiedHint on retry from failed so the UI
     // doesn't keep showing the old error banner during the re-run. The
     // agent's refinement prompt still gets the prior context via the
@@ -441,6 +470,18 @@ export const publishToWorkspace = mutation({
       });
     }
 
+    // The user's coding agent publishes from its own computer once
+    // `wait_for_user` sees `publishing` (`agentRuns.ts`).
+    if (row.codingAgent) {
+      await patchRun(ctx, runId, KIND, {
+        status: 'publishing',
+        currentPhase: 'publish_approved',
+        lastError: undefined,
+        classifiedHint: undefined,
+        updatedAt: Date.now(),
+      });
+      return { status: 'publishing' as const };
+    }
     if (!folderServedRecently(row, Date.now())) {
       await deferUntilFolderServed(ctx, runId, 'publish');
       return { status: 'awaiting_folder_serve' as const };

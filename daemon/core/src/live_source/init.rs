@@ -475,6 +475,8 @@ fn resolve_manifest(
                 run_install_scripts: install.run_install_scripts,
                 workspace_build_command: install.workspace_build_command.clone(),
                 registry: Default::default(),
+                package_manager_version: None,
+                env: Default::default(),
             };
             let m_aliases: Vec<ManifestAlias> = bundle
                 .aliases

@@ -1,8 +1,9 @@
-//! statecraft-sync-core — Rust port of the Phase-1 Node spike.
+//! statecraft-sync-core: sync, import and validation logic shared by the CLI
+//! and the desktop app.
 //!
 //! Layered as:
 //!   convex_client — HTTP transport, encoding/decoding convex_encoded_json
-//!   auth          — token storage (plaintext file for v0; keyring in Tauri)
+//!   auth          — token storage (plain-text file)
 //!   yjs_schema    — mirrors src/collab/yjsSchema.ts via yrs
 //!   serializer    — folder-per-project ↔ Y.Doc
 //!   watcher       — notify-debouncer-full per project folder

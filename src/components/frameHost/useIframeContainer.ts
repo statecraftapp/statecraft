@@ -14,11 +14,13 @@ export interface IframeContainerHandle {
  * DesignSystemContext) propagate across the boundary.
  *
  * Returns `null` until the contentDocument is ready. Re-resolves when the
- * srcdoc changes (e.g. adapter swap creates a fresh document).
+ * srcdoc changes (e.g. adapter swap creates a fresh document), and when
+ * `instance` changes because the ref now points at a different iframe.
  */
 export function useIframeContainer(
     iframeRef: React.RefObject<HTMLIFrameElement | null>,
     srcdoc: string,
+    instance?: number | null,
 ): IframeContainerHandle | null {
     const [handle, setHandle] = useState<IframeContainerHandle | null>(null);
 
@@ -46,7 +48,7 @@ export function useIframeContainer(
             iframe.removeEventListener('load', onLoad);
             setHandle(null);
         };
-    }, [iframeRef, srcdoc]);
+    }, [iframeRef, srcdoc, instance]);
 
     return handle;
 }

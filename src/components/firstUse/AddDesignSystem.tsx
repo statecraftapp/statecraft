@@ -5,7 +5,6 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
-import { desktopImportComponentsLink } from '../../lib/desktop';
 import {
   buildMcpImportOneLiner,
   canManageLocalMachine,
@@ -17,7 +16,6 @@ import {
 } from '../../lib/localMachine';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { McpCodingAgentsCard } from '../account/McpCodingAgentsCard';
-import { ClaudeMark, CursorMark } from '../icons/AgentMarks';
 import {
   IMPORT_SOURCE_LABEL,
   importSourceTile,
@@ -27,17 +25,14 @@ import {
 } from '../git/importSources';
 import { FirstUseShell } from './FirstUseShell';
 import { LocalAgentImportRun } from './LocalAgentImportRun';
+import { RepoUrlFields } from '../git/RepoUrlFields';
+import { CodingAgentImportPanel } from '../imports/CodingAgentImportPanel';
+import { EMPTY_REPO_URL, isRepoUrl } from '../git/repoUrl';
 import {
-  Button,
-  Card,
   CopyField,
   Disclosure,
   Divider,
-  Eyebrow,
   GroupedList,
-  Icon,
-  IconTile,
-  Row,
   Stack,
   Text,
   TextLink,
@@ -47,11 +42,12 @@ import { ChoiceRow } from '../../ui/FirstUse/FirstUse';
 /**
  * First-use entry screen (`/w/$workspaceId/start`).
  *
- * On a local machine (`Statecraft.app` or `statecraft local`), clicking
- * "Choose folder & import…" opens the native OS folder dialog and runs the
- * user's installed coding agent (`Claude Code` or `Codex`) directly in-app
- * with a live Chalk `RunCard` + `ActivityLog`, reusing existing `node_modules`
- * and existing CLI credentials (zero `ANTHROPIC_API_KEY` and zero copy/paste).
+ * It asks for the repository's address first. On a local machine
+ * (`Statecraft.app` or `statecraft local`), "Import" clones the repository to
+ * `~/.statecraft/repos/` and runs the user's installed coding agent (`Claude
+ * Code` or `Codex`) on it in-app, with its own sign-in. The agent writes the
+ * address into `statecraft.yaml`, so the team server fetches the repository
+ * and runs its dev server. A folder on this computer is the fallback.
  *
  * The run lives in the desktop app or launcher, not in Convex, so its ID is
  * kept in localStorage. After a reload this screen finds the run again rather
@@ -81,6 +77,11 @@ export function AddDesignSystem({
     () => localMachine && localStorage.getItem(localRunKey(workspaceId)) !== null,
   );
   const { error, handleError, clearError } = useErrorState();
+  const [repo, setRepo] = useState(EMPTY_REPO_URL);
+  const repoReady = isRepoUrl(repo.url);
+  const repoArg = repoReady ? { url: repo.url.trim(), branch: repo.branch.trim() || undefined } : undefined;
+  // Retrying a repository import fetches it again rather than reusing the folder.
+  const [lastRepo, setLastRepo] = useState<typeof repoArg>(undefined);
 
   const setActiveRun = (snap: LocalAgentRunSnapshot | null) => {
     if (snap) localStorage.setItem(localRunKey(workspaceId), snap.runId);
@@ -115,10 +116,25 @@ export function AddDesignSystem({
 
   const workspaceRef =
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
-  const oneLiner = buildMcpImportOneLiner(
-    workspaceRef,
-    workspaces?.length ?? 1,
-  );
+  const repoOneLiner = buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1, repoArg);
+
+  const runWithRepo = async (clientId: string, target: NonNullable<typeof repoArg>) => {
+    clearError();
+    setBusyClientId(clientId);
+    try {
+      const snap = await startLocalAgentImport({
+        client: clientId,
+        workspaceRef,
+        task: { kind: 'design_system_import', repoUrl: target.url, repoBranch: target.branch },
+      });
+      setLastRepo(target);
+      setActiveRun(snap);
+    } catch (e) {
+      handleError(e, 'Could not start coding agent');
+    } finally {
+      setBusyClientId(null);
+    }
+  };
 
   const runWithFolder = async (clientId: string, folder: string) => {
     clearError();
@@ -167,139 +183,75 @@ export function AddDesignSystem({
       <LocalAgentImportRun
         initialSnapshot={activeRun}
         onBack={() => setActiveRun(null)}
-        onRetry={(clientId, folder) => void runWithFolder(clientId, folder)}
+        onRetry={(clientId, folder) =>
+          void (lastRepo ? runWithRepo(clientId, lastRepo) : runWithFolder(clientId, folder))
+        }
       />
     );
   }
 
-  const serverSetupCmd =
-    typeof window !== 'undefined' && !runtimeConfig().localMode
-      ? `statecraft login --server ${window.location.origin} && statecraft mcp install`
-      : 'statecraft mcp install';
-  // Statecraft Desktop is macOS only, so other browsers lead with the terminal.
-  const onMac = typeof navigator !== 'undefined' && /Mac/i.test(navigator.userAgent);
-
-  const terminalSteps = (
-    <Stack gap={2.5} paddingTop={onMac ? 2 : 0}>
-      <Text size="xs" tone="secondary">
-        On the computer that has your repository, run this once. It signs in and
-        connects your coding agent to Statecraft:
-      </Text>
-      <CopyField size="sm" label="MCP install command" value={serverSetupCmd} />
-      <Text size="xs" tone="secondary">
-        Then open the repository in Claude Code, Codex or Cursor and ask:
-      </Text>
-      <CopyField size="sm" label="Ask your coding agent" value={oneLiner} />
-    </Stack>
-  );
-
   return (
     <FirstUseShell
       heading="Import your components"
-      lede="Statecraft uses a coding agent on your computer to read a React or Vue repository and bring in its real components."
+      lede="Statecraft reads a React or Vue repository and brings in its real components. Your team can then design with them, see new styles straight away, and send changes back as pull requests."
     >
       <Stack gap={7}>
-        <Stack gap={3}>
-          <Eyebrow>Import with a coding agent</Eyebrow>
-          <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-            You need Claude Code, Codex or Cursor installed on the computer that has your
-            repository. The import uses that agent and its sign-in. It takes about 10 minutes.
-          </Text>
+        {localMachine ? (
+          <>
+            <Stack gap={4}>
+              <RepoUrlFields value={repo} onChange={setRepo} />
 
-          {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
+              <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                A coding agent on this computer reads the repository: Claude Code, Codex or Cursor,
+                with its own sign-in. It takes about 10 minutes.
+              </Text>
 
-          {localMachine ? (
-            <>
+              {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
+
               <McpCodingAgentsCard
-                onPickAndRun={(client) => void handlePickAndRun(client)}
+                runActionLabel="Import"
+                onPickAndRun={(client) => {
+                  if (!repoArg) {
+                    handleError(new Error('Enter the repository’s address first.'), 'Could not start coding agent');
+                    return;
+                  }
+                  void runWithRepo(client.id, repoArg);
+                }}
                 busyClientId={busyClientId}
               />
               <Disclosure summary="Already working in an open terminal or another MCP client?">
                 <Stack gap={2} paddingTop={2}>
                   <Text size="xs" tone="secondary">
-                    Run <code>statecraft mcp install</code> once. Then ask your
-                    agent, inside your repository:
+                    Run <code>statecraft mcp install</code> once. Then ask your agent:
                   </Text>
-                  <CopyField
-                    size="sm"
-                    label="Ask your coding agent"
-                    value={oneLiner}
-                  />
+                  <CopyField size="sm" label="Ask your coding agent" value={repoOneLiner} />
                 </Stack>
               </Disclosure>
-            </>
-          ) : !onMac ? (
-            <Card tone="raised" padding={4.5}>
-              {terminalSteps}
-            </Card>
-          ) : (
-            <>
-              <Card
-                tone="raised"
-                padding={4.5}
-                footer={
-                  <Row gap={3} justify="between" wrap grow>
-                    <Text size="xs" tone="secondary">
-                      Need the Mac app?{' '}
-                      <TextLink
-                        href="https://github.com/statecraftapp/statecraft/releases/latest"
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        Download Statecraft Desktop →
-                      </TextLink>
-                    </Text>
-                    <Button
-                      variant="primary"
-                      onClick={() => {
-                        window.location.href = desktopImportComponentsLink(
-                          window.location.origin,
-                          workspaceRef,
-                        );
-                      }}
-                    >
-                      Choose folder in Statecraft Desktop…
-                    </Button>
-                  </Row>
-                }
-              >
-                <Stack gap={3}>
-                  <Row gap={2}>
-                    <IconTile size={34} tone="well">
-                      <ClaudeMark size={17} />
-                    </IconTile>
-                    <IconTile size={34} tone="well">
-                      <CursorMark size={16} />
-                    </IconTile>
-                    <IconTile size={34} tone="well">
-                      <Icon name="terminal" size={15} />
-                    </IconTile>
-                  </Row>
-                  <Stack gap={1}>
-                    <Text as="div" size="base" weight="medium">
-                      Import a local repository with Statecraft Desktop
-                    </Text>
-                    <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-                      Choose a repository folder on your Mac. Statecraft Desktop runs
-                      your coding agent on it. This page moves on to Projects when
-                      the import finishes.
-                    </Text>
-                  </Stack>
-                </Stack>
-              </Card>
+            </Stack>
 
-              <Disclosure summary="Use the terminal instead of the Mac app">
-                {terminalSteps}
-              </Disclosure>
-            </>
-          )}
-        </Stack>
+            <Disclosure summary="Import from a folder on this computer instead">
+              <Stack gap={3} paddingTop={2}>
+                <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                  Use this if your code is not in a repository Statecraft can reach. Only you will see
+                  new styles straight away. Everyone else sees them after you publish. Pull requests
+                  need a repository.
+                </Text>
+                <McpCodingAgentsCard
+                  onPickAndRun={(client) => void handlePickAndRun(client)}
+                  busyClientId={busyClientId}
+                />
+              </Stack>
+            </Disclosure>
+          </>
+        ) : (
+          // A browser on a team server. The coding agent starts the import's
+          // run itself, and StartRoute resumes onto it (`resumableForFirstUse`),
+          // so the panel does not watch for it.
+          <CodingAgentImportPanel workspaceId={workspaceId} kind="designSystem" watch={false} />
+        )}
 
         {!isLocalFirstUse ? (
-          <Disclosure
-            summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Runs on the server"
-          >
+          <Disclosure summary="Import on this server instead">
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>
                 {rows

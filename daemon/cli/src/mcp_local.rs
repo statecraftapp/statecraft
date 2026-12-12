@@ -38,7 +38,7 @@ use statecraft_sync_core::render_check::{self, StateToCheck};
 const PROTOCOL_VERSIONS: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 
 const LOCAL_INSTRUCTIONS_SUFFIX: &str = "\
-Local design-system import tools run directly on this machine: call `design_system_guide` first for the exact `statecraft.yaml` schema, author `statecraft.yaml` in the repository, run `check_local_design_system` to verify YAML schema + Vite bundle + headless component rendering (reusing existing `node_modules`), and once clean call `publish_local_design_system` to publish and register live rebuilds.";
+To import a local repository's components as a design system: call `start_design_system_import` first and give the user the run link it returns. Then call `design_system_guide` for the exact `statecraft.yaml` schema, write `statecraft.yaml` in the repository, and run `check_local_design_system` with the `runId` until it passes, calling `report_import_progress` with a short line at each step. Then call `wait_for_user` (again on \"waiting\") while the user reviews the import in Statecraft. Call `publish_local_design_system` with the `runId` only when `wait_for_user` says the user pressed Publish. To republish an existing design system, call `publish_local_design_system` without a `runId`.";
 
 pub fn is_local_tool(name: &str) -> bool {
     matches!(
@@ -75,6 +75,10 @@ pub fn local_tool_definitions() -> Vec<Value> {
                     "slug": {
                         "type": "string",
                         "description": "Optional 3-32 char lowercase kebab-case slug override (defaults to `slug:` in `statecraft.yaml` or the repository folder name)."
+                    },
+                    "runId": {
+                        "type": "string",
+                        "description": "The import run from `start_design_system_import`. Records this check on the run page so the user can follow it."
                     }
                 },
                 "required": ["manifestPath"]
@@ -83,7 +87,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         json!({
             "name": "publish_local_design_system",
             "title": "Publish local design system",
-            "description": "Run `check_local_design_system`, register the repository for continuous live rebuilds on this machine, and upload the compiled JS/CSS bundle + component catalog to Statecraft so the editor opens ready to design.",
+            "description": "Run `check_local_design_system`, register the repository for continuous live rebuilds on this machine, and upload the compiled JS/CSS bundle + component catalog to Statecraft so the editor opens ready to design. For a new import, pass the `runId` and call this only after `wait_for_user` says the user pressed Publish.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -110,6 +114,10 @@ pub fn local_tool_definitions() -> Vec<Value> {
                     "clearPendingEdits": {
                         "type": "boolean",
                         "description": "Clear pending visual component edits on this design system after publishing (defaults to false; set to true only after porting pending component edits into the repository source files)."
+                    },
+                    "runId": {
+                        "type": "string",
+                        "description": "The import run from `start_design_system_import`. Required for a new import: publishing only works once `wait_for_user` says the user pressed Publish. Leave it out when republishing an existing design system."
                     }
                 },
                 "required": ["manifestPath"]
@@ -200,31 +208,106 @@ where
             Ok((summary, structured)) => tool_ok(summary, Some(structured)),
             Err(err) => tool_err(format!("{err:#}"), None),
         },
-        "check_local_design_system" => match run_check_tool(args).await {
-            Ok((ok, summary, structured)) => {
-                if ok {
-                    tool_ok(summary, Some(structured))
-                } else {
-                    tool_err(summary, Some(structured))
+        "check_local_design_system" => {
+            let run_id = run_id_arg(args);
+            let started_ms = now_epoch_ms_f64();
+            let (ok, mut summary, structured, record) = match run_check_tool(args).await {
+                Ok(out) => out,
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    let record = CheckRecord::failure("manifest_path", &msg);
+                    (false, msg, Value::Null, record)
+                }
+            };
+            if let Some(run_id) = run_id {
+                let recorded = match resolve_client.await {
+                    Ok(client) => record_check(&client, &run_id, started_ms, ok, &summary, &record).await,
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = recorded {
+                    summary.push_str(&format!(
+                        "\n\nThe run page in Statecraft was not updated: {err:#}"
+                    ));
                 }
             }
-            Err(err) => tool_err(format!("{err:#}"), None),
-        },
+            let structured = if structured.is_null() { None } else { Some(structured) };
+            if ok {
+                tool_ok(summary, structured)
+            } else {
+                tool_err(summary, structured)
+            }
+        }
         "publish_local_design_system" => {
             let client = match resolve_client.await {
                 Ok(c) => c,
                 Err(err) => return tool_err(format!("{err:#}"), None),
             };
-            match run_publish_tool(&client, args, signal_sync).await {
-                Ok((ok, summary, structured)) => {
-                    if ok {
-                        tool_ok(summary, Some(structured))
-                    } else {
-                        tool_err(summary, Some(structured))
+            let run_id = run_id_arg(args);
+            if let Some(run_id) = run_id.as_deref() {
+                match client
+                    .mutation("agentRuns:beginPublish", json!({ "runId": run_id }))
+                    .await
+                {
+                    Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {}
+                    Ok(reply) => {
+                        let msg = reply
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("The user has not pressed Publish yet. Call wait_for_user with this runId.");
+                        return tool_err(msg.to_string(), None);
+                    }
+                    Err(err) => return tool_err(format!("Could not check the import run: {err:#}"), None),
+                }
+            }
+            let outcome = run_publish_tool(&client, args, signal_sync).await;
+            let Some(run_id) = run_id else {
+                return match outcome {
+                    Ok((true, summary, structured)) => tool_ok(summary, Some(structured)),
+                    Ok((false, summary, structured)) => tool_err(summary, Some(structured)),
+                    Err(err) => tool_err(format!("{err:#}"), None),
+                };
+            };
+            let (summary, structured, failure) = match outcome {
+                Ok((true, summary, structured)) => {
+                    let ds_id = structured
+                        .get("designSystemId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    match client
+                        .mutation(
+                            "agentRuns:completePublish",
+                            json!({ "runId": run_id, "designSystemId": ds_id }),
+                        )
+                        .await
+                    {
+                        Ok(_) => return tool_ok(summary, Some(structured)),
+                        Err(err) => {
+                            let msg = format!(
+                                "{summary}\n\nThe design system is published, but the run page in Statecraft was not updated: {err:#}"
+                            );
+                            return tool_ok(msg, Some(structured));
+                        }
                     }
                 }
-                Err(err) => tool_err(format!("{err:#}"), None),
-            }
+                Ok((false, summary, structured)) => (summary.clone(), Some(structured), summary),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    (msg.clone(), None, msg)
+                }
+            };
+            let _ = client
+                .mutation(
+                    "agentRuns:failPublish",
+                    json!({ "runId": run_id, "error": failure }),
+                )
+                .await;
+            tool_err(
+                format!(
+                    "{summary}\n\nPublishing failed. The user can press Publish again on the run page, or ask for changes. Fix what you can, then call wait_for_user with this runId."
+                ),
+                structured,
+            )
         }
         other => tool_err(format!("Unknown local tool `{other}`."), None),
     }
@@ -510,6 +593,7 @@ async fn check_manifest_and_build(
             tailwind_config: inputs.tailwind_config.clone(),
             tailwind_content: inputs.tailwind_content.clone(),
             css_engine,
+            runtime_style_cache: inputs.runtime_style_cache,
             panda_config: inputs.panda_config.clone(),
             css_engine_imports: inputs.css_engine_imports.clone(),
             css_engine_imports_replace_defaults: inputs.css_engine_imports_replace_defaults,
@@ -517,6 +601,7 @@ async fn check_manifest_and_build(
             unocss_extra_safelist: manifest.unocss_extra_safelist.clone(),
             defines: &inputs.defines,
             sourcemap: true,
+            native: inputs.native.clone(),
         },
         run_install_scripts,
         None,
@@ -751,14 +836,12 @@ async fn run_headless_render_check(
     states: &[StateToCheck],
 ) -> RenderSummary {
     if states.is_empty() {
-        return RenderSummary {
-            ran: true,
-            unavailable_reason: None,
-            fatal: None,
-            total: 0,
-            passed: 0,
-            failed: Vec::new(),
+        // No states to render, but the bundle must still load.
+        let (ran, unavailable_reason, fatal) = match render_check::bundle_load_error(framework, bundle_js_path).await {
+            Ok(fatal) => (true, None, fatal.map(|m| format!("{m}\n\n{}", render_check::BUNDLE_LOAD_SUGGESTION))),
+            Err(reason) => (false, Some(reason), None),
         };
+        return RenderSummary { ran, unavailable_reason, fatal, total: 0, passed: 0, failed: Vec::new() };
     }
 
     match render_check::check_states(framework, bundle_js_path, states).await {
@@ -899,7 +982,7 @@ fn format_check_report(checked: &CheckedBundle, strict_render: bool) -> (bool, S
     (ok, lines.join("\n"), structured)
 }
 
-async fn run_check_tool(args: &Value) -> Result<(bool, String, Value)> {
+async fn run_check_tool(args: &Value) -> Result<(bool, String, Value, CheckRecord)> {
     let raw_manifest = args
         .get("manifestPath")
         .and_then(Value::as_str)
@@ -908,9 +991,201 @@ async fn run_check_tool(args: &Value) -> Result<(bool, String, Value)> {
     let manifest_abs = resolve_manifest_path(raw_manifest)?;
 
     match check_manifest_and_build(&manifest_abs, slug_override).await {
-        Ok(checked) => Ok(format_check_report(&checked, true)),
-        Err(CheckFailure::Failed { summary, structured }) => Ok((false, summary, structured)),
+        Ok(checked) => {
+            let (ok, summary, structured) = format_check_report(&checked, true);
+            let record = CheckRecord::from_checked(&checked, ok);
+            Ok((ok, summary, structured, record))
+        }
+        Err(CheckFailure::Failed { summary, structured }) => {
+            let record = CheckRecord::from_failure(&structured, &summary);
+            Ok((false, summary, structured, record))
+        }
     }
+}
+
+/// The `runId` argument, when given.
+fn run_id_arg(args: &Value) -> Option<String> {
+    args.get("runId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// What one check reports to its import run (`agentRuns:recordCheck`).
+#[derive(Default)]
+struct CheckRecord {
+    framework: Option<String>,
+    name: Option<String>,
+    slug: Option<String>,
+    statecraft_yaml: Option<String>,
+    ds_yaml: Option<String>,
+    components: Option<Vec<Value>>,
+    render_status: Option<Vec<Value>>,
+    stage: Option<String>,
+    error: Option<String>,
+}
+
+impl CheckRecord {
+    fn failure(stage: &str, error: &str) -> Self {
+        CheckRecord {
+            stage: Some(stage.to_string()),
+            error: Some(error.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn from_failure(structured: &Value, summary: &str) -> Self {
+        let stage = structured
+            .get("stage")
+            .and_then(Value::as_str)
+            .unwrap_or("check_failed");
+        let mut record = CheckRecord::failure(stage, summary);
+        record.slug = structured.get("slug").and_then(Value::as_str).map(ToOwned::to_owned);
+        record
+    }
+
+    fn from_checked(checked: &CheckedBundle, ok: bool) -> Self {
+        let components = manifest_components(&checked.row_yaml);
+        let render_status = render_statuses(&components, &checked.render_summary);
+        let mut record = CheckRecord {
+            framework: Some(checked.manifest.build.framework.as_str().to_string()),
+            name: checked.manifest.name.clone(),
+            slug: Some(checked.slug.clone()),
+            components: Some(components.iter().map(ManifestComponent::to_json).collect()),
+            render_status: Some(render_status),
+            ..Default::default()
+        };
+        if ok {
+            record.statecraft_yaml = Some(checked.manifest.yaml.clone());
+            record.ds_yaml = Some(checked.row_yaml.clone());
+        } else {
+            record.stage = Some("render_check".to_string());
+            record.error = Some(match checked.render_summary.fatal.as_deref() {
+                Some(fatal) => format!("The bundle threw when it loaded: {fatal}"),
+                None => format!(
+                    "{} of {} components did not render.",
+                    checked.render_summary.failed.len(),
+                    checked.render_summary.total
+                ),
+            });
+        }
+        record
+    }
+}
+
+/// One entry of `components:` in the design system's YAML.
+#[derive(Debug, Clone, PartialEq)]
+struct ManifestComponent {
+    name: String,
+    description: Option<String>,
+    category: Option<String>,
+    snippet: Option<String>,
+}
+
+impl ManifestComponent {
+    fn to_json(&self) -> Value {
+        let mut out = json!({ "name": self.name });
+        if let Some(d) = &self.description {
+            out["description"] = json!(d);
+        }
+        if let Some(c) = &self.category {
+            out["category"] = json!(c);
+        }
+        if let Some(sn) = &self.snippet {
+            out["snippet"] = json!(sn);
+        }
+        out
+    }
+}
+
+/// The components listed in the design system's YAML, named as the render
+/// check names them (`tagName`, else `label`).
+fn manifest_components(row_yaml: &str) -> Vec<ManifestComponent> {
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(row_yaml) else {
+        return Vec::new();
+    };
+    let Some(items) = doc
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("components".into())))
+        .and_then(serde_yaml::Value::as_sequence)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let map = item.as_mapping()?;
+            let field = |k: &str| -> Option<String> {
+                map.get(serde_yaml::Value::String(k.into()))
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            };
+            let name = field("tagName").or_else(|| field("label"))?;
+            Some(ManifestComponent {
+                name,
+                description: field("description"),
+                category: field("category"),
+                snippet: field("snippet"),
+            })
+        })
+        .collect()
+}
+
+/// Each component's render result, for the run page's component list.
+fn render_statuses(components: &[ManifestComponent], summary: &RenderSummary) -> Vec<Value> {
+    components
+        .iter()
+        .map(|c| {
+            if !summary.ran {
+                return json!({ "name": c.name, "status": "skipped" });
+            }
+            if let Some(fatal) = summary.fatal.as_deref() {
+                return json!({ "name": c.name, "status": "error", "message": fatal });
+            }
+            if c.snippet.is_none() {
+                return json!({ "name": c.name, "status": "skipped" });
+            }
+            match summary.failed.iter().find(|f| f.name == c.name) {
+                Some(f) => json!({ "name": c.name, "status": "error", "message": f.message }),
+                None => json!({ "name": c.name, "status": "ok" }),
+            }
+        })
+        .collect()
+}
+
+async fn record_check(
+    client: &ConvexHttpClient,
+    run_id: &str,
+    started_ms: f64,
+    ok: bool,
+    summary: &str,
+    record: &CheckRecord,
+) -> Result<()> {
+    let mut args = json!({
+        "runId": run_id,
+        "ok": ok,
+        "summary": summary,
+        "startedAtMs": started_ms,
+    });
+    let mut set = |key: &str, value: Option<Value>| {
+        if let Some(v) = value {
+            args[key] = v;
+        }
+    };
+    set("framework", record.framework.clone().map(Value::String));
+    set("name", record.name.clone().map(Value::String));
+    set("slug", record.slug.clone().map(Value::String));
+    set("statecraftYaml", record.statecraft_yaml.clone().map(Value::String));
+    set("dsYaml", record.ds_yaml.clone().map(Value::String));
+    set("components", record.components.clone().map(Value::Array));
+    set("renderStatus", record.render_status.clone().map(Value::Array));
+    set("stage", record.stage.clone().map(Value::String));
+    set("error", record.error.clone().map(Value::String));
+    client.mutation("agentRuns:recordCheck", args).await?;
+    Ok(())
 }
 
 async fn resolve_target_workspace(
@@ -1136,6 +1411,15 @@ async fn run_publish_tool(
         return Err(err).context("publishing live bundle to workspace");
     }
 
+    // The manifest's `repo:` block becomes the design system's repository, so
+    // the team server fetches it and runs its dev server.
+    let saved = client
+        .set_repo_from_manifest(&ds_id, checked.manifest.repo.as_ref(), checked.manifest.path_in_repo().as_deref())
+        .await;
+    if checked.manifest.repo.is_some() {
+        saved.context("saving the repository from statecraft.yaml")?;
+    }
+
     if let Some(mtime) = max_mtime_under(&repo_root) {
         let _ = write_build_marker(&checked.scratch, mtime);
     }
@@ -1178,10 +1462,12 @@ async fn run_publish_tool(
         }
     }
 
+    // Editor routes take the workspace's id, not its slug.
     let editor_url = format!(
-        "{}/w/{}",
+        "{}/w/{}/design-systems/{}",
         statecraft_sync_core::deployment::site_url().trim_end_matches('/'),
-        workspace.slug
+        workspace.id,
+        ds_id
     );
 
     let cleared_line = if clear_pending_edits {
@@ -1302,7 +1588,11 @@ fn run_list_local(args: &Value) -> Result<(String, Value)> {
 
 const DESIGN_SYSTEM_GUIDE: &str = r##"# Importing a Local Component Repository into Statecraft (`statecraft.yaml`)
 
-Follow this 3-step workflow to bring a checked-out React or Vue repository's real components into Statecraft in ~30 seconds (reusing existing `node_modules` with zero external API keys):
+Follow these steps to bring a checked-out React or Vue repository's real components into Statecraft. Everything builds on this computer, reusing existing `node_modules`, with no API key.
+
+0. **Start the import run** (skip only when republishing a design system that already exists):
+   - Call `start_design_system_import` with `repoUrl` (when the request gives one), `folderName`, `workspaceId` and your own name as `agentName`. Give the user the run link it returns: they follow the import, review it and press Publish there.
+   - Call `report_import_progress` with the `runId` and one short line at each step below, for example "Found 24 components in src/components". It returns any notes the user typed for you. Act on them.
 
 1. **Survey the repo**:
    - Check `package.json` for framework (`react` or `vue`), Tailwind (`v3` vs `v4`), or CSS-in-JS (`vanilla-extract`, `panda`, `linaria`, `stylex`, `compiled`, `pigment-css`, `macaron`, `unocss`).
@@ -1312,15 +1602,28 @@ Follow this 3-step workflow to bring a checked-out React or Vue repository's rea
 
 2. **Write `statecraft.yaml` at the repository root** (or package root):
    - Always set `source: { live: true }`.
+   - Add a `repo:` block with the repository's https `url`, the `branch` if one was given, and `path`: the folder of this `statecraft.yaml` within the repository (leave it out at the root). Statecraft needs it to update the design system from the repository and to open pull requests.
+     - If the import request gives the address, copy it exactly.
+     - If it does not and the folder is a git checkout, ask the user for the address. Do not work it out from `git remote` or any other file.
+     - If there is no repository, or the user does not give an address, leave `repo:` out.
    - If the repository already has a single barrel exporting all UI components, set `build.entry: ./src/components/index.ts`. If components live across separate files with no single barrel, use inline `build.entrySource:` to re-export them cleanly without modifying application source files.
    - Put global CSS imports and context providers in inline `build.frameSource:` (or `build.frame: ./path/to/Frame.tsx`). Every canvas frame wraps states inside that default-exported component (`({ children }) => ...`).
    - For Tailwind, configure `tailwind.build:` (`mode: v4` or `mode: v3`, `globalsCss: [...]`, plus `config:` for `v3`).
    - Declare every exported component identifier in `scope:` and populate `components:` + `tokens:` so the Statecraft palette and Properties Inspector work smoothly.
 
-3. **Verify and publish**:
-   - Call `check_local_design_system` with `{ "manifestPath": "<abs-path>/statecraft.yaml" }`.
-   - Fix any schema errors, missing `aliases:`, missing `scope:` exports, or headless component render errors (add missing context providers to `build.frameSource` or required props to `components[].snippet`).
-   - Once `check_local_design_system` passes, call `publish_local_design_system` with `{ "manifestPath": "<abs-path>/statecraft.yaml", "slug": "<kebab-slug>", "workspaceId": "<optional-workspace-id-or-slug>" }`.
+3. **Check**:
+   - Call `check_local_design_system` with `{ "manifestPath": "<abs-path>/statecraft.yaml", "runId": "<runId>" }`. Each check shows on the run page.
+   - Fix any schema errors, missing `aliases:`, missing `scope:` exports, or headless component render errors (add missing context providers to `build.frameSource` or required props to `components[].snippet`). Check again until it passes.
+
+4. **Wait for the user's review**:
+   - Call `wait_for_user` with the `runId`. The user reviews the components in Statecraft. On "waiting", call it again.
+   - On "change", make the changes the user asked for, check again until it passes, then call `wait_for_user` again.
+   - On "stop", stop.
+
+5. **Publish**:
+   - Only when `wait_for_user` returns "publish", call `publish_local_design_system` with `{ "manifestPath": "<abs-path>/statecraft.yaml", "slug": "<kebab-slug>", "workspaceId": "<workspace-id-or-slug>", "runId": "<runId>" }`.
+   - If publishing fails, tell the user why, fix what you can, and call `wait_for_user` again.
+   - If you cannot complete the import, call `finish_import` with the `runId`, `failed: true` and the reason.
 
 ---
 
@@ -1331,6 +1634,13 @@ name: Acme UI
 slug: acme-ui
 source:
   live: true
+
+# The repository's https address, as the request or the user gave it. The
+# team server fetches this repository and keeps a dev server running for it.
+repo:
+  url: https://github.com/acme/ui
+  branch: main
+  # path: packages/ui   # the folder of this file, when it is not at the root
 
 build:
   framework: react
@@ -1416,4 +1726,235 @@ components:
 - **`components[].props[].group`** (optional): One of `layout | typography | appearance | content | state`.
 - **Monorepos**: If `statecraft.yaml` sits in a subpackage (`packages/ui/statecraft.yaml`) whose `node_modules` is hoisted to the workspace root, set `install: { installCwd: ../.. }`. Existing `node_modules` directories are reused automatically without running `npm/pnpm/yarn install`.
 - **Vue repositories**: Set `build.framework: vue`. Component `snippet` values use template markup (`<MyButton variant="primary">Save</MyButton>`). For Vue plugins like Vuetify or PrimeVue, use `build.frameInstallSource: |` exporting `export default (app) => { app.use(...); }`.
+
+## Building with the repo's own Vite (`build.bundler: vite`)
+
+Use this for a React 18 or later, or Vue, repo that builds with Vite. Statecraft runs the repo's own Vite with its own `vite.config.*`, so aliases, plugins, Tailwind and PostCSS work as they do in the app. Frames use the repo's own React, or the repo's own Vue 3.
+
+Statecraft does not work out which bundler a repo uses. Set `build.bundler` to the one the app's production build runs, from its `build` script in package.json. Ask the person if the script does not make it clear. Without `build.bundler`, Statecraft uses its built-in bundler.
+
+With `bundler: vite`, Statecraft ignores `tailwind:`, `build.plugins` and `build.extraPackages`. Instead:
+
+1. Set `build.bundler: vite`.
+2. List the app's global stylesheets in `build.styles`. Find them in the app's entry file (for example `src/main.tsx`), which the bundle does not use. Include the stylesheet with the Tailwind import.
+3. Set `build.classScanner` to the CSS tool that finds class names in files: `tailwind4` (the stylesheet has `@import "tailwindcss"` or imports `tailwindcss/theme.css` and `tailwindcss/utilities.css`), `{ tool: tailwind3, config: tailwind.config.js }` (the stylesheet has `@tailwind utilities`), `unocss` (the bundler config loads UnoCSS's plugin; list `uno.css` in `build.styles`), `{ tool: panda, config: panda.config.ts }` (the repo uses Panda CSS 2 or later), or `none`. Ask the person if none of these is clear. Without it, a class typed in a frame is styled only once a build has seen it.
+4. Set `build.bundlerConfig` only if the config file is not in the manifest's folder under a standard name. Set `build.bundlerRoot` if it is in another package.
+5. Run `check_local_design_system`. If it reports that a plugin failed, and that plugin only matters to the whole app (for example a PWA, Sentry upload or type-checker plugin), add its name to `build.pluginFilter.exclude`. Statecraft still applies the config settings an excluded plugin adds, such as the JSX runtime and `resolve.dedupe`, so a framework plugin such as React Router's `react-router` can be excluded too. The build output lists the settings it kept.
+
+These settings work with every bundler:
+
+- `aliases:` maps an import name to a path in the repo. Use it when the app imports a workspace design system from its built `dist` folder, so frames show edits to its source: `aliases: [{ name: "@acme/ui", path: ../../packages/ui/src }]`. Use it too for path aliases that `entrySource` needs but the bundler config does not provide.
+- `env:` sets environment variables on every process the build starts. Use it when the build fails because a config checks for a variable such as `DATABASE_URL` or `NEXTAUTH_SECRET`. The file is committed, so give placeholder values, never real secrets. Statecraft sets `NODE_ENV` itself for the build and the dev server, and leaves it out of the install so dev dependencies are installed. A `NODE_ENV` in `env:` reaches only `install.workspaceBuildCommand`.
+- `install.packageManager` takes a version, such as `pnpm@12.3.4`. Use it when the repo pins its package manager's version somewhere other than `packageManager` in package.json, for example in `engines` or `devEngines`.
+- `install.workspaceBuildCommand` builds the repo's own packages before the bundle. Use it when the build cannot find a file in another package of the same workspace, usually under its `dist` folder. Use the command the repo uses, for example its Turborepo or Nx build of the app's dependencies.
+
+Leave out `build.devServerMemoryMb` unless the person asks for a memory limit. It sets the most memory, in megabytes, the dev server may use for JavaScript.
+
+```yaml
+build:
+  framework: react
+  bundler: vite
+  entry: ./src/components/index.ts
+  styles:
+    - ./src/index.css
+  classScanner: tailwind4
+  pluginFilter:
+    exclude: [vite-plugin-pwa]
+```
+
+## Building with the repo's own webpack or Rspack (`build.bundler: webpack` or `rspack`)
+
+Use this for a React 18 or later repo that builds with webpack 5 or Rspack 1 or later. It works like `bundler: vite`, with these differences:
+
+1. Set `build.bundler: webpack` or `build.bundler: rspack`.
+2. Set `build.bundlerConfig` to the config file the app's production build uses, for example `webpack.config.js` or `rspack.config.mjs`. It is required. The file must export one configuration, or a function that returns one.
+3. Name plugins in `build.pluginFilter.exclude` by class name, for example `HtmlWebpackPlugin` or `HtmlRspackPlugin`. Leave out plugins that only build the app's HTML page or copy files.
+
+Statecraft runs the config as a production build, from the config's folder. It sets only the output: entries, ES module output and one shared runtime.
+
+A config that reads the command line, for example with `process.argv` or yargs, sees `webpack --mode production` (or `rspack`, `rsbuild build`, `next build`). Add other arguments it reads with `build.bundlerArgs`, for example `bundlerArgs: [--env, target=lib]`. The check names the config file and line that reads the command line.
+
+For a repo that builds with Rsbuild, set `build.bundler: rsbuild`. Leave out `build.bundlerConfig` when the config is `rsbuild.config.*` in the manifest's folder: Rsbuild finds it. Rsbuild's HTML step runs as two plugins, `HtmlRspackPlugin` and `RsbuildHtmlPlugin`; list both in `build.pluginFilter.exclude`. Rsbuild also builds Vue components through `@rsbuild/plugin-vue`; set `build.framework: vue`.
+
+```yaml
+build:
+  framework: react
+  bundler: webpack
+  bundlerConfig: ./webpack.config.js
+  entry: ./src/components/index.ts
+  styles:
+    - ./src/index.css
+  pluginFilter:
+    exclude: [HtmlWebpackPlugin]
+```
+
+## Building a Next.js repo (`build.bundler: nextjs`)
+
+Use this for a React repo that is a Next.js 15 or later app. Statecraft asks the repo's installed Next.js for the webpack config `next build --webpack` would use, for the browser only, and builds the components with it. Next's SWC compiler, `next/font`, CSS modules and the PostCSS config work as in the app. Tailwind set up in `next.config`'s `turbopack.rules` also runs.
+
+1. Set `build.bundler: nextjs`. Leave out `build.bundlerConfig`. Set `build.bundlerRoot` if the Next app is in another package.
+2. List the global stylesheets the root layout imports (for example `src/app/globals.css`) in `build.styles`.
+3. Point `build.entry` at a file that exports the components. Do not export pages, layouts or server components: frames run in the browser.
+
+Frames have no Next.js server or router:
+
+- `next/image` shows each image at its own address.
+- Files in `public/` are not available.
+- `next/link`, `next/navigation` and `next/router` use Statecraft's stand-ins. Links do not navigate, and `usePathname` returns `/`.
+
+```yaml
+build:
+  framework: react
+  bundler: nextjs
+  entry: ./src/components/index.ts
+  styles:
+    - ./src/app/globals.css
+```
+
+## Building a Nuxt repo (`build.bundler: nuxt`)
+
+Use this for a Vue repo that is a Nuxt 3 or later app. Statecraft loads the repo's installed Nuxt and builds the components with Nuxt's own client Vite config, with its modules, layers, auto-imports and component registration. Each frame gets a Nuxt app, set up by the repo's own Nuxt plugins, so `useNuxtApp`, `NuxtLink` and module composables work.
+
+1. Set `build.framework: vue` and `build.bundler: nuxt`. Leave out `build.bundlerConfig`. Set `build.bundlerRoot` if the Nuxt app is in another package.
+2. List the stylesheets in `css:` in `nuxt.config` (for example `app/assets/css/main.css`) in `build.styles`.
+3. Point `build.entry` at a file outside `components/` that exports the components, for example `app/statecraft.ts` with `export { default as UiButton } from './components/UiButton.vue'`. Nuxt treats every file in `components/` as a component. Do not export pages or layouts.
+
+Frames have no Nuxt server, so server routes and data fetched from them do not work. Frames use the repo's own Vue.
+
+```yaml
+build:
+  framework: vue
+  bundler: nuxt
+  entry: ./app/statecraft.ts
+  styles:
+    - ./app/assets/css/main.css
+```
+
+## Building an Astro repo (`build.bundler: astro`)
+
+Use this for an Astro 3 or later app whose components are React or Vue, through `@astrojs/react` or `@astrojs/vue`. Statecraft loads the repo's installed Astro and builds with the Vite settings in `astro.config`, including `vite.plugins` (such as Tailwind) and the plugins the integrations add. `.astro` components cannot be used in frames.
+
+1. Set `build.framework` to `react` or `vue`, and `build.bundler: astro`. Leave out `build.bundlerConfig`. Set `build.bundlerRoot` if the Astro app is in another package.
+2. List the global stylesheet, for example `src/styles/global.css` with the Tailwind import, in `build.styles`.
+3. Point `build.entry` at a file that exports the components, for example `src/components/index.ts`.
+
+```yaml
+build:
+  framework: react
+  bundler: astro
+  entry: ./src/components/index.ts
+  styles:
+    - ./src/styles/global.css
+```
+
+## Building a component library with Rollup, tsdown or tsup (`build.bundler: rollup`, `tsdown` or `tsup`)
+
+Use this for a React 18 or later, or Vue 3, component library that builds with Rollup 3 or later, tsdown, or tsup 8 or later. Statecraft runs the library's own config and plugins, and sets only the entries, the externals and the output.
+
+1. Set `build.bundler` to `rollup`, `tsdown` or `tsup`.
+2. Set `build.bundlerConfig` to the config file, for example `rollup.config.mjs`, `tsdown.config.ts` or `tsup.config.ts`. It is required. For tsdown or tsup options in package.json, use `package.json`.
+3. If the config exports a list, for example one build for JavaScript and one for type declarations, set `build.bundlerConfigIndex` to the number of the JavaScript build, counting from 0. A name also works: the key of an object export, such as `renderer` in electron-vite, or the `name` of a configuration in a list, such as `client` in Rsbuild. The check lists the builds when it is needed.
+4. List the library's global stylesheet, for example the one with the Tailwind import, in `build.styles`.
+
+Library configs usually leave React out of the bundle. Statecraft bundles React and every other package into the design system, so frames use the library's React. A Rollup config needs `@rollup/plugin-node-resolve` and `@rollup/plugin-commonjs` for that. tsdown handles CSS only with the `@tsdown/css` package installed, and runs PostCSS plugins such as Tailwind only with `css: { transformer: 'postcss' }` in its config. Name plugins in `build.pluginFilter.exclude` by their `name`, for example `terser`.
+
+For Vue, set `build.framework: vue`. The config needs a Vue plugin, such as `unplugin-vue`. Statecraft sets Vue's feature flags, such as `__VUE_OPTIONS_API__`, unless the config or `defines` sets them.
+
+`build.classScanner` supports only `tailwind4` with tsup and tsdown, and only `tailwind4` or `tailwind3` with Rollup. UnoCSS and Panda stop the build with an error.
+
+```yaml
+build:
+  framework: react
+  bundler: rollup
+  bundlerConfig: ./rollup.config.mjs
+  bundlerConfigIndex: 0
+  entry: ./src/index.ts
+  styles:
+    - ./src/styles.css
+```
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ROW_YAML: &str = r#"
+components:
+  - label: Button
+    tagName: Button
+    category: Actions
+    description: Starts an action.
+    snippet: "<Button>Save</Button>"
+  - label: Badge
+    tagName: Badge
+    snippet: "<Badge>New</Badge>"
+  - label: Divider
+    tagName: Divider
+"#;
+
+    fn summary(ran: bool, fatal: Option<&str>, failed: &[&str]) -> RenderSummary {
+        RenderSummary {
+            ran,
+            unavailable_reason: None,
+            fatal: fatal.map(ToOwned::to_owned),
+            total: 2,
+            passed: 2 - failed.len(),
+            failed: failed
+                .iter()
+                .map(|n| RenderFailureItem {
+                    name: (*n).to_string(),
+                    category: "render_threw".into(),
+                    message: format!("{n} threw"),
+                    module: None,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn reads_components_from_the_row_yaml() {
+        let components = manifest_components(ROW_YAML);
+        assert_eq!(components.len(), 3);
+        assert_eq!(components[0].name, "Button");
+        assert_eq!(components[0].category.as_deref(), Some("Actions"));
+        assert_eq!(components[0].description.as_deref(), Some("Starts an action."));
+        assert_eq!(components[2].snippet, None);
+    }
+
+    #[test]
+    fn render_status_per_component() {
+        let components = manifest_components(ROW_YAML);
+
+        let statuses = render_statuses(&components, &summary(true, None, &["Badge"]));
+        assert_eq!(statuses[0]["status"], "ok");
+        assert_eq!(statuses[1]["status"], "error");
+        assert_eq!(statuses[1]["message"], "Badge threw");
+        // No snippet, so nothing was rendered.
+        assert_eq!(statuses[2]["status"], "skipped");
+
+        let statuses = render_statuses(&components, &summary(false, None, &[]));
+        assert!(statuses.iter().all(|s| s["status"] == "skipped"));
+
+        let statuses = render_statuses(&components, &summary(true, Some("boom"), &[]));
+        assert!(statuses.iter().all(|s| s["status"] == "error" && s["message"] == "boom"));
+    }
+
+    #[test]
+    fn a_failed_check_records_its_stage() {
+        let record = CheckRecord::from_failure(
+            &json!({ "ok": false, "stage": "scope_exports", "slug": "acme-ui" }),
+            "Scope mismatch",
+        );
+        assert_eq!(record.stage.as_deref(), Some("scope_exports"));
+        assert_eq!(record.slug.as_deref(), Some("acme-ui"));
+        assert_eq!(record.error.as_deref(), Some("Scope mismatch"));
+        assert!(record.statecraft_yaml.is_none());
+    }
+
+    #[test]
+    fn run_id_is_optional_and_trimmed() {
+        assert_eq!(run_id_arg(&json!({ "runId": "  r1 " })).as_deref(), Some("r1"));
+        assert_eq!(run_id_arg(&json!({ "runId": "" })), None);
+        assert_eq!(run_id_arg(&json!({})), None);
+    }
+}

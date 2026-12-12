@@ -690,6 +690,12 @@ export async function cascadeDeleteWorkspace(
     .collect();
   for (const ds of designSystems) {
     await deleteDesignSystemBody(ctx, ds._id);
+    for (const p of await ctx.db
+      .query('personalDevServers')
+      .withIndex('by_design_system_user', (q) => q.eq('designSystemId', ds._id))
+      .collect()) {
+      await ctx.db.delete(p._id);
+    }
     await ctx.db.delete(ds._id);
   }
 

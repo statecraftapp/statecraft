@@ -56,6 +56,10 @@ pub struct Manifest {
     /// same target from CI and from a laptop, instead of the slug living
     /// only in a workflow file the desktop daemon never reads.
     pub slug: Option<String>,
+    /// Top-level `repo:`, the repository this manifest is in. `statecraft
+    /// publish` saves it with the design system, so the team server can fetch
+    /// the repository and run its dev server.
+    pub repo: Option<ManifestRepo>,
     pub build: ManifestBuild,
     /// Top-level `vueVersion:` — optional exact Vue version (e.g. `3.5.13`)
     /// pinning BOTH the scratch `@vue/compiler-sfc` and the in-iframe runtime
@@ -87,6 +91,14 @@ pub struct Manifest {
     /// stylesheet, so a manifest that has one gets a hedged warning rather than
     /// a confident one.
     pub has_stylesheets: bool,
+    /// Whether `styleCache.kind` names a runtime CSS-in-JS library, such as
+    /// `emotion` or `styled-components`. Such a bundle has no CSS file, so the
+    /// empty-CSS warning does not apply.
+    pub runtime_style_cache: bool,
+    /// Bundle exports that `providers` uses: each provider's and sibling's
+    /// `import`, and the first name of every `$ref` and `$factory`. These need
+    /// not be in `scope`, so the scope warning leaves them out.
+    pub provider_names: Vec<String>,
     /// Extra UnoCSS safelist entries: the author's `unocss.build.safelist:`
     /// plus icon utility classes harvested from `components[].snippet`. Merged
     /// here rather than in the bundler so there is one answer to "what does
@@ -292,6 +304,9 @@ pub struct ManifestBuild {
     /// Empty when absent. See `LiveBundleSpec::extra_packages` for why a
     /// manifest needs this at all.
     pub extra_packages: std::collections::BTreeMap<String, String>,
+    /// Build with the repo's own bundler (`build.bundler`). `None` keeps the
+    /// built-in bundler.
+    pub native: Option<crate::importer::native_build::NativeBuildOptions>,
 }
 
 /// Install-time configuration parsed from the manifest's top-level `install:`
@@ -313,6 +328,12 @@ pub struct ManifestInstall {
     pub install_command: Option<String>,
     /// `npm` / `pnpm` / `yarn` / `bun`. `None` → lockfile heuristic.
     pub package_manager: Option<String>,
+    /// The version after `@` in `install.packageManager`, such as `12.3.4`
+    /// in `pnpm@12.3.4`. pnpm and Yarn run through Corepack at this version.
+    pub package_manager_version: Option<String>,
+    /// Top-level `env:`. Set on every process the build starts: install,
+    /// workspace build, bundler and dev server.
+    pub env: std::collections::BTreeMap<String, String>,
     pub skip_install: bool,
     pub run_install_scripts: bool,
     /// Shell command run after install, before `vite build` (monorepos).
@@ -384,8 +405,30 @@ pub struct ManifestDefine {
     pub value: String,
 }
 
+/// The manifest's `repo:` block. Given by the author, never inferred.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ManifestRepo {
+    /// Full `https://` address of the repository.
+    pub url: String,
+    /// Branch to fetch. `None` uses the repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Folder in the repository that holds this manifest. `None` is the
+    /// repository's root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
+    #[error("manifest at {path}: `repo.url` must be the repository's full https address, for example `https://github.com/acme/ui`. Got `{got}`.")]
+    BadRepoUrl { path: PathBuf, got: String },
+    #[error("manifest at {path}: `env` names must use letters, digits and `_`, and must not start with a digit. Got `{got}`.")]
+    BadEnvName { path: PathBuf, got: String },
+    #[error("manifest at {path}: `build.classScanner` must be `tailwind4`, `tailwind3`, `unocss`, `panda` or `none`. Got `{got}`.")]
+    BadClassScanner { path: PathBuf, got: String },
+    #[error("manifest at {path}: `build.devServerMemoryMb` must be a whole number of megabytes, 256 or more. Got `{got}`.")]
+    BadDevServerMemory { path: PathBuf, got: u64 },
     #[error("manifest not found at {0}")]
     NotFound(PathBuf),
     #[error("manifest at {path} can't be read: {source}")]
@@ -408,6 +451,17 @@ pub enum ManifestError {
     MissingBuild { path: PathBuf },
     #[error("manifest at {path}: build.framework must be `react` or `vue`, got `{got}`")]
     UnknownFramework { path: PathBuf, got: String },
+    #[error("manifest at {path}: build.bundler must be `legacy`, `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, got `{got}`")]
+    UnknownBundler { path: PathBuf, got: String },
+    #[error("manifest at {path}: `build.bundler: {bundler}` needs `build.bundlerConfig`, the config file the repo's production build uses, for example `{bundler}.config.js`.")]
+    BundlerConfigRequired { path: PathBuf, bundler: String },
+    #[error("manifest at {path}: build.{field} path `{value}` doesn't exist (looked at {resolved})")]
+    BundlerPathMissing {
+        path: PathBuf,
+        field: &'static str,
+        value: String,
+        resolved: PathBuf,
+    },
     #[error("manifest at {path}: build.entry path `{entry}` doesn't resolve to an existing file (looked at {resolved})")]
     EntryMissing {
         path: PathBuf,
@@ -490,7 +544,7 @@ pub enum ManifestError {
         install_cwd: String,
         resolved: PathBuf,
     },
-    #[error("manifest at {path}: install.packageManager `{got}` is not supported — pick one of npm | pnpm | yarn | bun")]
+    #[error("manifest at {path}: `install.packageManager` must be npm, pnpm, yarn or bun, with an optional version such as `pnpm@12.3.4`. Got `{got}`.")]
     BadPackageManager { path: PathBuf, got: String },
     #[error("manifest at {path}: scssShared path `{scss_shared}` doesn't resolve to an existing file (looked at {resolved})")]
     ScssSharedMissing {
@@ -590,6 +644,7 @@ const SERVER_OWNED_KEYS: &[&str] = &[
 /// answer "did you mean…"; the structs stay the authority for what is read.
 const KNOWN_BUILD_KEYS: &[&str] = &[
     "aliases",
+    "build.classScanner",
     "build.entry",
     "build.entrySource",
     "build.extraPackages",
@@ -605,6 +660,7 @@ const KNOWN_BUILD_KEYS: &[&str] = &[
     "cssEngineImports",
     "cssEngineImportsReplaceDefaults",
     "defines",
+    "env",
     "install.installCommand",
     "install.installCwd",
     "install.packageManager",
@@ -1378,6 +1434,11 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
         .filter(|f| !f.is_empty())
         .collect();
     let has_stylesheets = parsed.stylesheets.iter().any(|s| !s.trim().is_empty());
+    let runtime_style_cache = parsed
+        .style_cache
+        .as_ref()
+        .and_then(|c| c.kind.as_deref())
+        .is_some_and(|k| !k.trim().is_empty() && k.trim() != "none");
     let component_snippets: Vec<String> = parsed
         .components
         .iter()
@@ -1397,10 +1458,19 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     // exists, then apply the rule that `installCommand` suppresses
     // `packageManager` and `skipInstall`, so the effective triple is identical
     // on the daemon and CI paths.
-    let install = match parsed.install {
+    let mut install = match parsed.install {
         Some(raw) => parse_install(&abs, manifest_dir, raw)?,
         None => ManifestInstall::default(),
     };
+    for key in parsed.env.keys() {
+        let valid = !key.is_empty()
+            && !key.starts_with(|c: char| c.is_ascii_digit())
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(ManifestError::BadEnvName { path: abs.clone(), got: key.clone() });
+        }
+    }
+    install.env = parsed.env;
 
     // Aliases — validate each name (shared with the import-flow validator)
     // and confirm the path resolves to an existing file/dir against the
@@ -1651,12 +1721,16 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
         }
     }
 
+    let native = native_build_options(&abs, manifest_dir, &build_raw)?;
+
+    let repo = parsed.repo.map(|r| validate_repo(&abs, r)).transpose()?;
     Ok(Manifest {
         warnings,
         path: abs,
         yaml,
         name: parsed.name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         slug: parsed.slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        repo,
         build: ManifestBuild {
             entry_abs,
             entry_source,
@@ -1669,6 +1743,7 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
             plugins_abs,
             plugins_source,
             extra_packages: build_raw.extra_packages.clone(),
+            native,
         },
         vue_version,
         peers,
@@ -1679,6 +1754,8 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
             .filter(|s| !s.is_empty()),
         font_families,
         has_stylesheets,
+        runtime_style_cache,
+        provider_names: provider_names(&parsed.providers),
         unocss_extra_safelist,
         css_engine,
         panda_config: parsed.panda_config.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
@@ -1693,6 +1770,106 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
         scss_load_paths,
         defines,
     })
+}
+
+/// Read `build.bundler` and the fields that go with it.
+fn native_build_options(
+    manifest_path: &Path,
+    manifest_dir: &Path,
+    build: &BuildRaw,
+) -> Result<Option<crate::importer::native_build::NativeBuildOptions>, ManifestError> {
+    use crate::importer::native_build::{BundlerChoice, NativeBuildOptions};
+    let choice = match build.bundler.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => BundlerChoice::Legacy,
+        Some(raw) => BundlerChoice::parse(raw).ok_or_else(|| ManifestError::UnknownBundler {
+            path: manifest_path.to_path_buf(),
+            got: raw.to_string(),
+        })?,
+    };
+    if choice == BundlerChoice::Legacy {
+        return Ok(None);
+    }
+    let existing = |field: &'static str, value: &str| -> Result<PathBuf, ManifestError> {
+        let resolved = resolve_relative(manifest_dir, value);
+        resolved.canonicalize().map_err(|_| ManifestError::BundlerPathMissing {
+            path: manifest_path.to_path_buf(),
+            field,
+            value: value.to_string(),
+            resolved: resolved.clone(),
+        })
+    };
+    let config_root = match build.bundler_root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(root) => existing("bundlerRoot", root)?,
+        None => manifest_dir.to_path_buf(),
+    };
+    let config_file = match build.bundler_config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(file) => Some(existing("bundlerConfig", file)?),
+        // webpack, Rspack, Rollup, tsup and tsdown find their config only from
+        // their command lines, and Statecraft does not guess the file name.
+        None if matches!(
+            choice,
+            BundlerChoice::Webpack
+                | BundlerChoice::Rspack
+                | BundlerChoice::Rollup
+                | BundlerChoice::Tsup
+                | BundlerChoice::Tsdown
+        ) =>
+        {
+            return Err(ManifestError::BundlerConfigRequired {
+                path: manifest_path.to_path_buf(),
+                bundler: choice.as_str().to_string(),
+            });
+        }
+        None => None,
+    };
+    let styles = build
+        .styles
+        .iter()
+        .map(|s| {
+            let s = s.trim();
+            if manifest_dir.join(s).exists() || s.starts_with('.') || s.starts_with('/') {
+                existing("styles", s)
+            } else {
+                // A package specifier, resolved by the bundler.
+                Ok(PathBuf::from(s))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let filter = build.plugin_filter.as_ref();
+    let dev_server_memory_mb = match build.dev_server_memory_mb {
+        Some(mb) if mb < 256 => {
+            return Err(ManifestError::BadDevServerMemory { path: manifest_path.to_path_buf(), got: mb })
+        }
+        other => other,
+    };
+    let class_scanner = match &build.class_scanner {
+        None => None,
+        Some(raw) => {
+            let (tool, config) = match raw {
+                ClassScannerRaw::Tool(t) => (t.trim().to_string(), None),
+                ClassScannerRaw::Full { tool, config } => (tool.trim().to_string(), config.clone()),
+            };
+            if !matches!(tool.as_str(), "tailwind4" | "tailwind3" | "unocss" | "panda" | "none") {
+                return Err(ManifestError::BadClassScanner { path: manifest_path.to_path_buf(), got: tool });
+            }
+            let config = match config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(c) => Some(existing("classScanner.config", c)?.to_string_lossy().into_owned()),
+                None => None,
+            };
+            Some(crate::importer::native_build::ClassScanner { tool, config })
+        }
+    };
+    Ok(Some(NativeBuildOptions {
+        bundler: choice,
+        config_root,
+        config_file,
+        config_index: build.bundler_config_index.clone(),
+        bundler_args: build.bundler_args.clone(),
+        class_scanner,
+        styles,
+        plugin_exclude: filter.map(|f| f.exclude.clone()).unwrap_or_default(),
+        dev_server_memory_mb,
+    }))
 }
 
 /// Parse + validate the manifest's `install:` block. Mirrors the
@@ -1742,18 +1919,26 @@ fn parse_install(
         }
     });
 
-    let package_manager = match raw.package_manager.map(|s| s.trim().to_lowercase()) {
-        Some(ref s) if s.is_empty() => None,
-        Some(s) => match s.as_str() {
-            "npm" | "pnpm" | "yarn" | "bun" => Some(s),
-            _ => {
+    // `pnpm` or `pnpm@12.3.4`. The version is used as given.
+    let (package_manager, package_manager_version) = match raw.package_manager.map(|s| s.trim().to_string()) {
+        Some(ref s) if s.is_empty() => (None, None),
+        Some(s) => {
+            let (name, version) = match s.split_once('@') {
+                Some((n, v)) => (n.to_lowercase(), Some(v.to_string())),
+                None => (s.to_lowercase(), None),
+            };
+            let version_ok = version.as_deref().map_or(true, |v| {
+                !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+            });
+            if !matches!(name.as_str(), "npm" | "pnpm" | "yarn" | "bun") || !version_ok {
                 return Err(ManifestError::BadPackageManager {
                     path: abs.to_path_buf(),
                     got: s,
-                })
+                });
             }
-        },
-        None => None,
+            (Some(name), version)
+        }
+        None => (None, None),
     };
 
     let workspace_build_command = raw.workspace_build_command.and_then(|s| {
@@ -1782,6 +1967,8 @@ fn parse_install(
             install_cwd,
             install_command,
             package_manager: None,
+            package_manager_version: None,
+            env: Default::default(),
             skip_install: false,
             run_install_scripts: raw.run_install_scripts,
             workspace_build_command,
@@ -1799,6 +1986,8 @@ fn parse_install(
         install_cwd,
         install_command,
         package_manager,
+        package_manager_version,
+        env: Default::default(),
         skip_install: raw.skip_install,
         run_install_scripts: raw.run_install_scripts,
         workspace_build_command,
@@ -2306,11 +2495,63 @@ pub struct ManifestBundleInputs {
     /// Resolved CSS-engine id (already registry-validated at load time);
     /// the caller does `css_engines::lookup` to get the `&'static` spec.
     pub css_engine_id: Option<String>,
+    /// See [`Manifest::runtime_style_cache`].
+    pub runtime_style_cache: bool,
     pub panda_config: Option<String>,
     pub css_engine_imports: Vec<String>,
     pub css_engine_imports_replace_defaults: bool,
     pub unocss_build: Option<crate::importer::bundler::UnocssBuildSpec>,
     pub defines: Vec<(String, String)>,
+    pub native: Option<crate::importer::native_build::NativeBuildOptions>,
+}
+
+impl ManifestBundleInputs {
+    /// The build spec for these inputs. Shared by the daemon's build loop,
+    /// `statecraft publish` and `statecraft design-system serve`.
+    pub fn live_spec<'a>(
+        &'a self,
+        repo_root: &'a std::path::Path,
+        scratch: std::path::PathBuf,
+        unocss_extra_safelist: Vec<String>,
+        sourcemap: bool,
+    ) -> crate::importer::bundler::LiveBundleSpec<'a> {
+        crate::importer::bundler::LiveBundleSpec {
+        repo_root,
+        scratch,
+        entry_abs: self.entry_abs.clone(),
+        entry_source: self.entry_source.clone(),
+        frame_abs: self.frame_abs.clone(),
+        frame_source: self.frame_source.clone(),
+        frame_language: self.frame_language.clone(),
+        frame_install_abs: self.frame_install_abs.clone(),
+        frame_install_source: self.frame_install_source.clone(),
+        plugins_abs: self.plugins_abs.clone(),
+        plugins_source: self.plugins_source.clone(),
+        extra_packages: self.extra_packages.clone(),
+        user_peers: &self.user_peers,
+        framework: self.framework,
+        vue_version: self.vue_version.clone(),
+        install: self.install.clone(),
+        scss_shared: self.scss_shared.clone(),
+        scss_load_paths: self.scss_load_paths.clone(),
+        aliases: self.aliases.clone(),
+        resolve_conditions: self.resolve_conditions.clone(),
+        tailwind_mode: self.tailwind_mode,
+        tailwind_globals_css: self.tailwind_globals_css.clone(),
+        tailwind_config: self.tailwind_config.clone(),
+        tailwind_content: self.tailwind_content.clone(),
+        css_engine: self.css_engine_id.as_deref().and_then(crate::importer::css_engines::lookup),
+        runtime_style_cache: self.runtime_style_cache,
+        panda_config: self.panda_config.clone(),
+        css_engine_imports: self.css_engine_imports.clone(),
+        css_engine_imports_replace_defaults: self.css_engine_imports_replace_defaults,
+        unocss_build: self.unocss_build.clone(),
+        unocss_extra_safelist,
+        defines: &self.defines,
+        sourcemap,
+        native: self.native.clone(),
+    }
+    }
 }
 
 impl Manifest {
@@ -2329,6 +2570,8 @@ impl Manifest {
                 .package_manager
                 .as_deref()
                 .and_then(PackageManager::from_str_opt),
+            package_manager_version: self.install.package_manager_version.clone(),
+            env: self.install.env.clone(),
             skip_install: self.install.skip_install,
             run_install_scripts: self.install.run_install_scripts,
             workspace_build_command: self.install.workspace_build_command.clone(),
@@ -2386,6 +2629,7 @@ impl Manifest {
                 .map(|t| t.content.clone())
                 .unwrap_or_default(),
             css_engine_id: self.css_engine.clone(),
+            runtime_style_cache: self.runtime_style_cache,
             panda_config: self.panda_config.clone(),
             css_engine_imports: self.css_engine_imports.clone(),
             css_engine_imports_replace_defaults: self.css_engine_imports_replace_defaults,
@@ -2400,6 +2644,7 @@ impl Manifest {
                 .iter()
                 .map(|d| (d.key.clone(), d.value.clone()))
                 .collect(),
+            native: self.build.native.clone(),
         }
     }
 }
@@ -2483,6 +2728,41 @@ pub fn rewrite_import_seed_preamble(yaml: &str) -> String {
     result
 }
 
+impl Manifest {
+    /// Where this manifest sits in its repository, when it names one.
+    pub fn path_in_repo(&self) -> Option<String> {
+        self.repo.as_ref().map(|r| r.manifest_path_in_repo(&self.path))
+    }
+}
+
+impl ManifestRepo {
+    /// Where the manifest file at `manifest` sits in the repository: its file
+    /// name under `path`.
+    pub fn manifest_path_in_repo(&self, manifest: &Path) -> String {
+        let name = manifest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "statecraft.yaml".to_string());
+        match &self.path {
+            Some(dir) => format!("{dir}/{name}"),
+            None => name,
+        }
+    }
+}
+
+/// Check `repo.url` is a full https address with a host and a path, and trim
+/// the optional fields. The server checks the host itself.
+fn validate_repo(path: &Path, repo: ManifestRepo) -> Result<ManifestRepo, ManifestError> {
+    let url = repo.url.trim().to_string();
+    let rest = url.strip_prefix("https://").unwrap_or("");
+    let (host, repo_path) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.is_empty() || repo_path.trim_matches('/').is_empty() || url.contains(char::is_whitespace) {
+        return Err(ManifestError::BadRepoUrl { path: path.to_path_buf(), got: repo.url });
+    }
+    let trimmed = |v: Option<String>| v.map(|s| s.trim().trim_matches('/').to_string()).filter(|s| !s.is_empty());
+    Ok(ManifestRepo { url, branch: trimmed(repo.branch), path: trimmed(repo.path) })
+}
+
 /// Strip the top-level `build:` block (entry / framework / frame) from
 /// a manifest YAML before it's uploaded to Convex. The block is repo-local
 /// bundler configuration consumed by `statecraft publish`; persisting it
@@ -2537,6 +2817,8 @@ pub fn strip_ci_only_blocks(yaml: &str) -> String {
         "scssShared",
         "scssLoadPaths",
         "defines",
+        // Saved with the design system as its repository, not as YAML.
+        "repo",
         // Build-only: the editor's YAML schema has no notion of it, and
         // nothing on the canvas needs it.
     ];
@@ -2751,6 +3033,8 @@ struct ManifestRaw {
     name: Option<String>,
     #[serde(default)]
     slug: Option<String>,
+    #[serde(default)]
+    repo: Option<ManifestRepo>,
     build: Option<BuildRaw>,
     /// Top-level `vueVersion:` — optional exact Vue version pin (compiler +
     /// runtime). `None` falls back to the host default.
@@ -2801,6 +3085,9 @@ struct ManifestRaw {
     #[serde(default)]
     unocss: Option<UnocssRaw>,
     install: Option<InstallRaw>,
+    /// Top-level `env:` map, set on every process the build starts.
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
     /// Top-level `aliases:` list — Vite resolve.alias entries.
     #[serde(default)]
     aliases: Vec<AliasRaw>,
@@ -2850,6 +3137,12 @@ struct ManifestRaw {
     /// Server-owned, read for the missing-face warning only.
     #[serde(default)]
     stylesheets: Vec<String>,
+    /// Server-owned, read so the empty-CSS warning skips CSS-in-JS libraries.
+    #[serde(rename = "styleCache", default)]
+    style_cache: Option<StyleCacheRaw>,
+    /// Server-owned, read so the scope warning skips names only providers use.
+    #[serde(default)]
+    providers: Vec<serde_yaml::Value>,
     /// Server-owned, read so `components[].snippet` can contribute icon
     /// utility classes to the UnoCSS safelist.
     #[serde(default)]
@@ -3008,6 +3301,91 @@ struct BuildRaw {
     /// Extra scratch devDependencies, name → semver range.
     #[serde(rename = "extraPackages", default)]
     extra_packages: std::collections::BTreeMap<String, String>,
+    /// Which bundler builds the design system: `legacy` (the built-in
+    /// bundler, the default) or one of the repo's own bundlers. See
+    /// `importer::native_build`.
+    #[serde(default)]
+    bundler: Option<String>,
+    /// The repo's bundler config file, relative to the manifest.
+    #[serde(rename = "bundlerConfig", default)]
+    bundler_config: Option<String>,
+    /// Which config to use when the config file exports a list (a number,
+    /// counting from 0) or an object of configurations (a key).
+    #[serde(rename = "bundlerConfigIndex", default)]
+    bundler_config_index: Option<crate::importer::native_build::ConfigSelect>,
+    /// Extra command-line arguments for the repo's bundler config, added
+    /// after the command Statecraft runs, such as `webpack --mode production`.
+    #[serde(rename = "bundlerArgs", default)]
+    bundler_args: Vec<String>,
+    /// The tool that finds class names in frames: `tailwind4`, `tailwind3`
+    /// or `none`, or `{ tool, config }`.
+    #[serde(rename = "classScanner", default)]
+    class_scanner: Option<ClassScannerRaw>,
+    /// Directory to search for the bundler config, relative to the manifest.
+    #[serde(rename = "bundlerRoot", default)]
+    bundler_root: Option<String>,
+    /// Global stylesheets the bundle imports: files relative to the manifest,
+    /// or package specifiers such as `@fontsource/inter`. An app usually
+    /// imports these in its own entry file, which the bundle does not use.
+    #[serde(default)]
+    styles: Vec<String>,
+    /// Plugins in the repo's bundler config to leave out of the build.
+    #[serde(rename = "pluginFilter", default)]
+    plugin_filter: Option<PluginFilterRaw>,
+    /// Most memory, in megabytes, the dev server's Node process may use for
+    /// JavaScript. Absent leaves Node's own default.
+    #[serde(rename = "devServerMemoryMb", default)]
+    dev_server_memory_mb: Option<u64>,
+}
+
+/// The bundle exports `providers` names. See [`Manifest::provider_names`].
+fn provider_names(providers: &[serde_yaml::Value]) -> Vec<String> {
+    fn walk(v: &serde_yaml::Value, out: &mut Vec<String>) {
+        match v {
+            serde_yaml::Value::Mapping(map) => {
+                for (k, val) in map {
+                    let key = k.as_str().unwrap_or_default();
+                    if matches!(key, "import" | "$ref" | "$factory") {
+                        if let Some(name) = val.as_str().and_then(|s| s.split('.').next()) {
+                            if !name.is_empty() && !out.iter().any(|n| n == name) {
+                                out.push(name.to_string());
+                            }
+                        }
+                    }
+                    walk(val, out);
+                }
+            }
+            serde_yaml::Value::Sequence(items) => items.iter().for_each(|i| walk(i, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    providers.iter().for_each(|p| walk(p, &mut out));
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct StyleCacheRaw {
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+/// `build.classScanner`: a tool name, or the name with the tool's config file.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ClassScannerRaw {
+    Tool(String),
+    Full {
+        tool: String,
+        #[serde(default)]
+        config: Option<String>,
+    },
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginFilterRaw {
+    #[serde(default)]
+    exclude: Vec<String>,
 }
 
 /// Wrapper for the top-level `tailwind:` block. Only `build` is
@@ -3301,6 +3679,110 @@ mod unknown_key_tests {
     }
 
     /// End to end: the manifest from issue #258 must not load at all.
+    fn write_repo_manifest(repo: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("entry.ts"), "export const a = 1;\n").unwrap();
+        let manifest = dir.path().join("statecraft.yaml");
+        std::fs::write(
+            &manifest,
+            format!("name: T\nslug: t\nsource:\n  live: true\n{repo}build:\n  framework: react\n  entry: entry.ts\n"),
+        )
+        .unwrap();
+        (dir, manifest)
+    }
+
+    #[test]
+    fn bundlers_without_their_own_config_lookup_need_a_bundler_config() {
+        let (dir, path) = write_repo_manifest("");
+        let base = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(dir.path().join("webpack.config.js"), "module.exports = {}\n").unwrap();
+        std::fs::write(&path, format!("{base}  bundler: rspack\n")).unwrap();
+        let err = load_manifest(&path).unwrap_err();
+        assert!(matches!(err, ManifestError::BundlerConfigRequired { .. }), "{err}");
+        std::fs::write(&path, format!("{base}  bundler: webpack\n  bundlerConfig: webpack.config.js\n")).unwrap();
+        let m = load_manifest(&path).unwrap();
+        let native = m.build.native.unwrap();
+        assert_eq!(native.bundler, crate::importer::native_build::BundlerChoice::Webpack);
+        assert!(native.config_file.unwrap().ends_with("webpack.config.js"));
+        // Rsbuild finds its own config file, as Vite does.
+        std::fs::write(&path, format!("{base}  bundler: rsbuild\n")).unwrap();
+        let m = load_manifest(&path).unwrap();
+        let native = m.build.native.unwrap();
+        assert_eq!(native.bundler, crate::importer::native_build::BundlerChoice::Rsbuild);
+        assert!(native.config_file.is_none());
+        // Rollup, tsup and tsdown need their config named, and may say which entry of a list.
+        for bundler in ["rollup", "tsup", "tsdown"] {
+            std::fs::write(&path, format!("{base}  bundler: {bundler}\n")).unwrap();
+            assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::BundlerConfigRequired { .. }));
+        }
+        std::fs::write(&path, format!("{base}  bundler: rollup\n  bundlerConfig: webpack.config.js\n  bundlerConfigIndex: 1\n")).unwrap();
+        assert_eq!(
+            load_manifest(&path).unwrap().build.native.unwrap().config_index,
+            Some(crate::importer::native_build::ConfigSelect::Index(1))
+        );
+        std::fs::write(&path, format!("{base}  bundler: rollup\n  bundlerConfig: webpack.config.js\n  bundlerConfigIndex: renderer\n")).unwrap();
+        assert_eq!(
+            load_manifest(&path).unwrap().build.native.unwrap().config_index,
+            Some(crate::importer::native_build::ConfigSelect::Key("renderer".into()))
+        );
+        std::fs::write(&path, format!("{base}  bundler: tsup\n  bundlerConfig: webpack.config.js\n")).unwrap();
+        let native = load_manifest(&path).unwrap().build.native.unwrap();
+        assert_eq!(native.bundler, crate::importer::native_build::BundlerChoice::Tsup);
+        assert_eq!(native.config_index, None);
+        assert!(native.bundler_args.is_empty());
+        std::fs::write(&path, format!("{base}  bundler: tsup\n  bundlerConfig: webpack.config.js\n  bundlerArgs: [--env, target=lib]\n")).unwrap();
+        let native = load_manifest(&path).unwrap().build.native.unwrap();
+        assert_eq!(native.bundler_args, vec!["--env".to_string(), "target=lib".to_string()]);
+    }
+
+    #[test]
+    fn load_manifest_reads_the_dev_server_memory_limit() {
+        let (_dir, path) = write_repo_manifest("");
+        let base = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{base}  bundler: vite\n  devServerMemoryMb: 4096\n")).unwrap();
+        let m = load_manifest(&path).unwrap();
+        assert_eq!(m.build.native.as_ref().and_then(|n| n.dev_server_memory_mb), Some(4096));
+        assert!(!strip_ci_only_blocks(&m.yaml).contains("devServerMemoryMb"));
+
+        std::fs::write(&path, format!("{base}  bundler: vite\n")).unwrap();
+        let m = load_manifest(&path).unwrap();
+        assert_eq!(m.build.native.as_ref().and_then(|n| n.dev_server_memory_mb), None);
+
+        std::fs::write(&path, format!("{base}  bundler: vite\n  devServerMemoryMb: 100\n")).unwrap();
+        let err = load_manifest(&path).expect_err("too small");
+        assert!(matches!(err, ManifestError::BadDevServerMemory { got: 100, .. }), "{err}");
+    }
+
+    #[test]
+    fn load_manifest_reads_the_repo_block() {
+        let (_dir, path) = write_repo_manifest("repo:\n  url: https://github.com/acme/ui\n  branch: main\n  path: /packages/ui/\n");
+        let m = load_manifest(&path).unwrap();
+        let repo = m.repo.clone().expect("repo block");
+        assert_eq!(repo.url, "https://github.com/acme/ui");
+        assert_eq!(repo.branch.as_deref(), Some("main"));
+        assert_eq!(repo.path.as_deref(), Some("packages/ui"));
+        assert_eq!(m.path_in_repo().as_deref(), Some("packages/ui/statecraft.yaml"));
+        assert!(!strip_ci_only_blocks(&m.yaml).contains("repo:"));
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+    }
+
+    #[test]
+    fn load_manifest_without_a_repo_block_has_none() {
+        let (_dir, path) = write_repo_manifest("");
+        let m = load_manifest(&path).unwrap();
+        assert!(m.repo.is_none());
+        assert!(m.path_in_repo().is_none());
+    }
+
+    #[test]
+    fn load_manifest_rejects_a_repo_url_that_is_not_a_full_https_address() {
+        for bad in ["acme/ui", "github.com/acme/ui", "http://github.com/acme/ui", "https://github.com", "https://github.com/"] {
+            let (_dir, path) = write_repo_manifest(&format!("repo:\n  url: {bad}\n"));
+            let err = load_manifest(&path).expect_err(bad);
+            assert!(matches!(err, ManifestError::BadRepoUrl { .. }), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn load_manifest_rejects_defines_nested_under_build() {
         let dir = tempfile::tempdir().unwrap();

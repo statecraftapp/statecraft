@@ -79,6 +79,7 @@ async function buildWeb() {
   const env = blankViteEnv();
   step('Building the design-system bundles the canvas ships with');
   run('npm', ['run', 'build:shadcn-bundle'], { env });
+  run('npm', ['run', 'build:canvas-runtime'], { env });
   step('Building the editor');
   run('npx', ['vite', 'build', '--outDir', path.join(out, 'editor'), '--emptyOutDir'], { env });
   step('Building the canvas');

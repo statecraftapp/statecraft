@@ -1,4 +1,4 @@
-// Three of the four Node bundles the daemon embeds are generated files that are also
+// Four of the five Node bundles the daemon embeds are generated files that are also
 // committed, and nothing checked they still matched their sources.
 //
 // That matters most for `bundle_load_check.mjs` (issue #275). Its claim is that
@@ -9,10 +9,10 @@
 // have refused and did not, which is the defect #275 was filed about in the
 // first place.
 //
-// Rebuilds each into a temp directory and byte-compares. Costs three Vite
+// Rebuilds each into a temp directory and byte-compares. Costs four Vite
 // library builds, a couple of seconds each.
 //
-// The fourth, `render_check.mjs` (issue #285), is deliberately not here. Two
+// The fifth, `render_check.mjs` (issue #285), is deliberately not here. Two
 // builds of unchanged source produce different bytes — treeshaking the
 // `source-map` package inside `@babel/standalone` is not reproducible — so a
 // byte-compare would fail at random, and a guard that fails at random is worse
@@ -53,6 +53,13 @@ const EMBEDDED: Embedded[] = [
     committed: 'daemon/core/src/state_validator_embedded/state_validator.mjs',
     fileName: 'state_validator.mjs',
     script: 'npm run build:state-validator',
+  },
+  {
+    name: 'build-driver',
+    config: 'vite.build-driver.config.ts',
+    committed: 'daemon/core/src/build_driver_embedded/build_driver.mjs',
+    fileName: 'build_driver.mjs',
+    script: 'npm run build:build-driver',
   },
   {
     name: 'validator',
