@@ -141,3 +141,41 @@ test('a queued user prompt reaches the agent with the next tool result', async (
   assert.match(completed[0].result, /\[live intervention\]/);
   assert.match(completed[0].result, /Make the button blue/);
 });
+
+test('fails within a minute when no agent picks the task up', async () => {
+  let clock = 1_000;
+  const { channel, ended } = fakeChannel([{ createdAt: 1_000, lastSeenAt: 500 }]);
+  await assert.rejects(
+    runTaskWithLocalAgent({
+      ...base,
+      channel,
+      now: () => clock,
+      sleep: async () => {
+        clock += 10_000;
+      },
+    }),
+    (err: unknown) => err instanceof LocalAgentStoppedError && /within 1 minute/.test(err.message),
+  );
+  assert.ok(clock <= 1_000 + 70_000, `failed after ${clock - 1_000} ms`);
+  assert.deepEqual(ended, ['cancelled']);
+});
+
+test('an agent that has read the task gets the full silence limit', async () => {
+  let clock = 1_000;
+  const { channel } = fakeChannel([
+    { createdAt: 1_000, lastSeenAt: 1_500 },
+    { createdAt: 1_000, lastSeenAt: 1_500 },
+  ]);
+  await assert.rejects(
+    runTaskWithLocalAgent({
+      ...base,
+      channel,
+      now: () => clock,
+      sleep: async () => {
+        clock += 10_000;
+      },
+    }),
+    /stopped responding/,
+  );
+  assert.ok(clock > 1_000 + 10 * 60_000);
+});

@@ -381,7 +381,7 @@ export const HandoffModal: React.FC<{
     ((isLocalWrite && !!folderDesignSystemId) || (repoValid && ghReady)) &&
     coordsReady &&
     !conflict &&
-    !(assetsFolderInvalid && !isLocalWrite) &&
+    !assetsFolderInvalid &&
     !submitting;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -398,7 +398,7 @@ export const HandoffModal: React.FC<{
         parentId: kind === 'notion' ? parentId : undefined,
         verifyCommand: writesCode ? verifyCommand : undefined,
         allowDependencyChanges: writesCode ? allowDeps : undefined,
-        assetsFolder: writesCode && !isLocalWrite ? chosenAssetsFolder ?? undefined : undefined,
+        assetsFolder: writesCode ? chosenAssetsFolder ?? undefined : undefined,
       },
       scope,
     );
@@ -772,7 +772,7 @@ export const HandoffModal: React.FC<{
           </>
         )}
 
-        {writesCode && !isLocalWrite && asksAssetsFolder ? (
+        {writesCode && asksAssetsFolder ? (
           <AssetsFolderField
             value={assetsFolder}
             onChange={setAssetsFolder}

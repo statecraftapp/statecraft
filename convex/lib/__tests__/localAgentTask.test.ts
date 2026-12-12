@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chooseAgentRoute, decideAgentTask, formatAgentTask, parseTaskTools } from '../localAgentTask';
+import {
+  agentStartProblem,
+  chooseAgentRoute,
+  decideAgentTask,
+  formatAgentTask,
+  parseTaskTools,
+  pickRunAgent,
+} from '../localAgentTask';
 
 test('a key on the server or the user keeps the run on the server', () => {
   assert.equal(chooseAgentRoute({ hasKey: true, localMachine: true, codingAgent: 'claude-code' }).kind, 'server');
@@ -65,4 +72,28 @@ test('the task text names the task, the worker prompt and every tool', () => {
   assert.match(text, /Task t1: Build the states/);
   assert.match(text, /You build states\./);
   assert.match(text, /### commit_state/);
+});
+
+test('a follow-up goes to the agent the run started with, with or without a key', () => {
+  const clients = [
+    { id: 'cursor', label: 'Cursor', canRunInApp: false },
+    { id: 'claude-code', label: 'Claude Code', canRunInApp: true },
+    { id: 'codex', label: 'Codex', canRunInApp: true },
+  ];
+  assert.equal(pickRunAgent(clients, 'Codex')?.id, 'codex');
+  assert.equal(pickRunAgent(clients, 'Cursor')?.id, 'claude-code');
+  assert.equal(pickRunAgent(clients)?.id, 'claude-code');
+  assert.equal(pickRunAgent([{ label: 'Cursor', canRunInApp: false }], 'Cursor'), null);
+});
+
+test('a run fails at once when its coding agent cannot be started', () => {
+  assert.equal(agentStartProblem({ localMachine: true, agentFound: true, agentName: 'Codex' }), null);
+  assert.match(
+    agentStartProblem({ localMachine: false, agentFound: false, agentName: 'Codex' }) ?? '',
+    /Codex.*desktop app/,
+  );
+  assert.match(
+    agentStartProblem({ localMachine: true, agentFound: false, agentName: 'Claude Code' }) ?? '',
+    /cannot start Claude Code/,
+  );
 });

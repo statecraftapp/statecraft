@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
-import { chooseAgentRoute } from '../../../convex/lib/localAgentTask';
+import { agentStartProblem, chooseAgentRoute, pickRunAgent } from '../../../convex/lib/localAgentTask';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
 import {
   canManageLocalMachine,
@@ -28,8 +28,9 @@ export type WorkerRunAgentKind = Extract<
  *
  * With the coding agent route, pass `codingAgentName` to the run's `create`
  * mutation, then call `startAgent` with the new run. Call `startAgent` again
- * before sending a follow-up to a run that has a coding agent
- * (`localAgentTasks.forRun`).
+ * after sending a follow-up to a run that has a coding agent
+ * (`localAgentTasks.forRun`). A run keeps the route it started with: the
+ * follow-up goes to the coding agent even if a key was added since.
  */
 export function useCodingAgentRoute() {
   const key = useAnthropicKeyReady();
@@ -59,13 +60,24 @@ export function useCodingAgentRoute() {
   const codingAgent = route.kind === 'codingAgent' ? route.agent : null;
 
   const startAgent = useCallback(
-    async (runId: Id<'runs'>, kind: WorkerRunAgentKind, workspaceRef?: string) => {
-      if (!codingAgent) return;
+    async (runId: Id<'runs'>, kind: WorkerRunAgentKind, workspaceRef?: string, agentName?: string) => {
+      // The run is already handed to a coding agent, so start one even when
+      // the route for new runs is now the server.
+      let runAgent = codingAgent && (!agentName || codingAgent.label === agentName) ? codingAgent : null;
+      if (!runAgent && localMachine) {
+        const status = await getMcpStatus().catch(() => null);
+        runAgent = status ? pickRunAgent(status.clients, agentName) : null;
+      }
+      const problem = agentStartProblem({ localMachine, agentFound: !!runAgent, agentName });
+      if (problem || !runAgent) {
+        await reportStopped({ runId, error: problem ?? undefined });
+        return;
+      }
       await attach({ runId });
       let localRunId: string;
       try {
         const snap = await startLocalAgentImport({
-          client: codingAgent.id,
+          client: runAgent.id,
           folder: null,
           workspaceRef,
           task: { kind, statecraftRunId: runId },
@@ -91,7 +103,7 @@ export function useCodingAgentRoute() {
         }
       })();
     },
-    [attach, codingAgent, reportStopped],
+    [attach, codingAgent, localMachine, reportStopped],
   );
 
   return {
@@ -120,7 +132,7 @@ export function useFollowUpWithAgent(runId: Id<'runs'>, kind: WorkerRunAgentKind
     async <T,>(send: () => Promise<T>): Promise<T> => {
       if (handoff) await attach(runId);
       const result = await send();
-      if (handoff) await startAgent(runId, kind);
+      if (handoff) await startAgent(runId, kind, undefined, handoff.name);
       return result;
     },
     [attach, handoff, kind, runId, startAgent],

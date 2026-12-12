@@ -22,7 +22,13 @@ import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import type { SecretBlob } from './lib/secretBox';
 import { encryptConnectionSecret } from './lib/gitConnectionSecrets';
-import { checkGitHostForSsrf, gitHostBaseUrl, gitHostOptions, normalizeGitHost } from './lib/ssrfGuard';
+import {
+  checkGitHostForSsrf,
+  checkGitHostTokenTransport,
+  gitHostBaseUrl,
+  gitHostOptions,
+  normalizeGitHost,
+} from './lib/ssrfGuard';
 import { githubApiUrl, githubHost, gitlabHost, gitlabUrl } from './lib/providerUrls';
 import { parseRepoPath } from './lib/repoPath';
 import { generateOAuthState } from './lib/oauthState';
@@ -51,8 +57,10 @@ export type GitProvider = 'gitlab' | 'generic';
 // -----------------------------------------------------------------------------
 
 function requireSafeHost(rawHost: string): string {
-  // A stored credential is a token, which an SSH address cannot carry.
-  const check = checkGitHostForSsrf(rawHost, { ...gitHostOptions(process.env), allowSsh: false });
+  // A stored credential is a token, which an SSH address cannot carry, and
+  // which goes over http only to a loopback or private address.
+  const ssrf = checkGitHostForSsrf(rawHost, { ...gitHostOptions(process.env), allowSsh: false });
+  const check = ssrf.ok ? checkGitHostTokenTransport(rawHost) : ssrf;
   if (!check.ok) {
     throwAppError('VALIDATION', {
       resource: 'git-connection',

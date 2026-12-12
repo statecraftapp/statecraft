@@ -25,7 +25,8 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::auth;
-use crate::change_request_cli::ChangeRequestHost;
+use crate::change_request_cli::{self, ChangeRequestHost};
+use crate::change_request_git;
 use crate::locks::lock_recover;
 use crate::mcp_config;
 
@@ -598,6 +599,9 @@ struct PromptAgent<'a> {
     label: &'a str,
     /// The folder's name, used when there is no repository address.
     folder_name: &'a str,
+    /// Statecraft makes the branch, commit, push and request for a change
+    /// request, so the agent only edits files. See [`crate::change_request_git`].
+    git_by_statecraft: bool,
 }
 
 fn build_task_prompt(
@@ -716,6 +720,9 @@ fn build_task_prompt(
         LocalAgentTaskKind::HandoffCode => {
             let args_hint = build_handoff_args_hint(task);
             let steps = match task.change_request.as_ref() {
+                Some(_) if agent.git_by_statecraft => "4) run the repository's existing typecheck/build/test commands to verify the implementation compiles cleanly. Do not create branches or commits, and do not push: Statecraft does that when you finish; \
+                     5) end with a summary of the change. Make its first line a short title for the commit, under 72 characters, then list the modified files and the verification results."
+                    .to_string(),
                 Some(cr) => format!(
                     "4) run the repository's existing typecheck/build/test commands to verify the implementation compiles cleanly; \
                      {}",
@@ -934,7 +941,9 @@ pub fn start(
     let label = client_label_for(&spec.client_id)?;
     let task_kind = spec.task.kind;
     prepare_change_request(&mut spec.task, now_ms() as u128)?;
-    let pushes = spec.task.change_request.is_some();
+    // Codex keeps its `workspace-write` sandbox, which cannot write to `.git`
+    // or reach the network, so Statecraft does the git steps for it.
+    let git_by_statecraft = spec.client_id == "codex" && spec.task.change_request.is_some();
 
     if is_worker_task(task_kind)
         && spec.task.statecraft_run_id.as_deref().map(str::trim).unwrap_or("").is_empty()
@@ -1058,7 +1067,7 @@ pub fn start(
         &task,
         None,
         is_scratch,
-        &PromptAgent { label, folder_name: &repo_name },
+        &PromptAgent { label, folder_name: &repo_name, git_by_statecraft },
     );
     let snap_for_task = Arc::clone(&snapshot);
     let mut cancel_rx = cancel_rx;
@@ -1131,11 +1140,29 @@ pub fn start(
                 }
             };
         }
-        run_cli_subprocess(
+        let untracked_before = if git_by_statecraft {
+            let branch = task.change_request.as_ref().and_then(|cr| cr.branch.as_deref()).unwrap_or_default();
+            match change_request_git::prepare_branch(&folder, branch).await {
+                Ok(files) => files,
+                Err(err) => {
+                    return finish_snapshot(
+                        &snap_for_task,
+                        on_update.as_ref(),
+                        LocalAgentRunState::Failed,
+                        "Could not create the branch.".to_string(),
+                        Some(format!("{err:#}")),
+                    );
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let after_agent = git_by_statecraft.then(|| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
+        let out = run_cli_subprocess(
             &client_id,
             task_kind,
-            pushes,
             is_scratch,
+            git_by_statecraft,
             cli_bin.as_deref().expect("CLI agents have a binary"),
             &statecraft_cmd,
             &folder,
@@ -1144,7 +1171,13 @@ pub fn start(
             cancel_rx,
             on_update,
         )
-        .await
+        .await;
+        match (after_agent, task.change_request.as_ref()) {
+            (Some((snapshot, on_update, cancel_rx)), Some(cr)) if out.state == LocalAgentRunState::Running => {
+                finish_change_request(cr, &folder, &untracked_before, snapshot, on_update, cancel_rx).await
+            }
+            _ => out,
+        }
     });
 
     Ok((handle, fut))
@@ -1276,19 +1309,15 @@ fn configure_claude_args(
     cmd.args(["--", prompt]);
 }
 
-/// Codex arguments. `pushes` is set for a code handoff that ends in a pull
-/// request or merge request. That run commits into `.git`, pushes over the
-/// network and runs `gh` or `glab`, which Codex's `workspace-write` sandbox
-/// blocks. It gets the same access Claude Code's `Bash` tool has.
+/// Codex arguments. A code handoff that ends in a pull request or merge
+/// request keeps `workspace-write`: Statecraft does its git steps.
 fn configure_codex_args(
     cmd: &mut Command,
     task_kind: LocalAgentTaskKind,
-    pushes: bool,
     folder: &Path,
     prompt: &str,
 ) {
     let sandbox = match task_kind {
-        LocalAgentTaskKind::HandoffCode if pushes => "danger-full-access",
         LocalAgentTaskKind::DesignSystemImport
         | LocalAgentTaskKind::HandoffCode
         | LocalAgentTaskKind::ComponentEdits => "workspace-write",
@@ -1326,7 +1355,7 @@ fn open_external(
         let snap = lock_recover(snapshot);
         (snap.client_label.clone(), snap.repo_name.clone())
     };
-    let agent = PromptAgent { label: &agent_label, folder_name: &folder_name };
+    let agent = PromptAgent { label: &agent_label, folder_name: &folder_name, git_by_statecraft: false };
     match client_id {
         "cursor" => {
             let prompt = build_task_prompt(
@@ -1410,8 +1439,10 @@ fn open_external(
 async fn run_cli_subprocess(
     client_id: &str,
     task_kind: LocalAgentTaskKind,
-    pushes: bool,
     is_scratch: bool,
+    // Statecraft has more steps after the agent (see `finish_change_request`),
+    // so a successful agent leaves the run `Running` rather than `Succeeded`.
+    more_steps: bool,
     cli_bin: &Path,
     statecraft_cmd: &str,
     folder: &Path,
@@ -1444,7 +1475,7 @@ async fn run_cli_subprocess(
         .to_string();
         configure_claude_args(&mut cmd, task_kind, is_scratch, &inline_mcp, prompt);
     } else {
-        configure_codex_args(&mut cmd, task_kind, pushes, folder, prompt);
+        configure_codex_args(&mut cmd, task_kind, folder, prompt);
     }
 
     let mut child = match cmd.spawn() {
@@ -1574,6 +1605,9 @@ async fn run_cli_subprocess(
             snap.error = Some(fallback);
         } else {
             finalize_task_verdict(&mut snap, &parser_state, task_kind);
+            if more_steps && snap.state == LocalAgentRunState::Succeeded {
+                snap.state = LocalAgentRunState::Running;
+            }
         }
         snap.clone()
     };
@@ -1582,6 +1616,184 @@ async fn run_cli_subprocess(
         cb(&final_snap);
     }
     final_snap
+}
+
+/// Set the run's final state, tell the listener, and return the snapshot.
+fn finish_snapshot(
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+    state: LocalAgentRunState,
+    headline: String,
+    error: Option<String>,
+) -> LocalAgentRunSnapshot {
+    let mut snap = lock_recover(snapshot);
+    snap.state = state;
+    snap.headline = headline;
+    snap.error = error;
+    snap.updated_at_ms = now_ms();
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+    out
+}
+
+/// Show a step of the git work in the run's headline and activity log.
+fn note_step(
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+    id: &str,
+    text: String,
+) {
+    let mut snap = lock_recover(snapshot);
+    let at = now_ms();
+    snap.state = LocalAgentRunState::Running;
+    snap.headline = text.clone();
+    snap.detail = None;
+    snap.updated_at_ms = at;
+    snap.activities.push(LocalAgentActivity {
+        id: id.to_string(),
+        kind: "tool".to_string(),
+        at,
+        text,
+        detail: None,
+        icon: Some("gitBranch".to_string()),
+    });
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+}
+
+/// After the agent has finished: commit its changes, push the branch, and
+/// open the request when `gh` or `glab` is ready. For agents that only edit
+/// files. The branch was made before the agent started.
+async fn finish_change_request(
+    cr: &ChangeRequestOptions,
+    folder: &Path,
+    untracked_before: &[String],
+    snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+    mut cancel_rx: watch::Receiver<bool>,
+) -> LocalAgentRunSnapshot {
+    let on_update = on_update.as_ref();
+    let branch = cr.branch.as_deref().unwrap_or_default();
+    let request = cr.host.request_name();
+    let (label, summary) = {
+        let snap = lock_recover(&snapshot);
+        (snap.client_label.clone(), snap.result_text.clone())
+    };
+    let (title, body) = change_request_git::summary_message(summary.as_deref());
+
+    note_step(&snapshot, on_update, "git-commit", format!("Committing to {branch}"));
+    match change_request_git::commit_changes(folder, untracked_before, &title, &body).await {
+        Ok(true) => {}
+        Ok(false) => {
+            return finish_snapshot(
+                &snapshot,
+                on_update,
+                LocalAgentRunState::Failed,
+                format!("{label} made no changes, so nothing was committed."),
+                Some(format!("The branch `{branch}` has no new commits and was not pushed.")),
+            );
+        }
+        Err(err) => {
+            return finish_snapshot(
+                &snapshot,
+                on_update,
+                LocalAgentRunState::Failed,
+                "Could not commit the changes.".to_string(),
+                Some(format!("The changes are on the branch `{branch}`, not committed.\n\n{err:#}")),
+            );
+        }
+    }
+
+    note_step(&snapshot, on_update, "git-push", format!("Pushing {branch}"));
+    let push = vec![
+        "-C".to_string(),
+        folder.display().to_string(),
+        "push".to_string(),
+        "--progress".to_string(),
+        "-u".to_string(),
+        "origin".to_string(),
+        branch.to_string(),
+    ];
+    let mut seq = 0usize;
+    if let Err(err) = run_git_step(push, &snapshot, &mut seq, &mut cancel_rx, on_update).await {
+        let cancelled = *cancel_rx.borrow();
+        return finish_snapshot(
+            &snapshot,
+            on_update,
+            if cancelled { LocalAgentRunState::Cancelled } else { LocalAgentRunState::Failed },
+            if cancelled { "Cancelled.".to_string() } else { "Could not push the branch.".to_string() },
+            (!cancelled).then(|| {
+                format!(
+                    "The change is committed on the branch `{branch}`. Check that git on this computer can push to `origin`.\n\n{}",
+                    format!("{err:#}").trim()
+                )
+            }),
+        );
+    }
+
+    let mut lines = vec![format!("Branch: {branch}")];
+    let tool = cr
+        .open_request
+        .then(|| change_request_cli::find_tool(cr.host.tool()))
+        .flatten();
+    let ready = match &tool {
+        Some(_) => change_request_cli::check(cr.host).await.ready(),
+        None => false,
+    };
+    let mut headline = format!("Pushed {branch}. Open the {request} from it.");
+    if let (Some(bin), true) = (tool, ready) {
+        note_step(&snapshot, on_update, "git-request", format!("Opening the {request}"));
+        let args = change_request_git::open_request_args(cr.host, branch, cr.base_branch.as_deref(), &title, &body);
+        match change_request_git::open_request(&bin, folder, &args).await {
+            Ok(url) => {
+                headline = format!("Opened the {request}.");
+                if let Some(url) = url {
+                    lines.push(format!("{}: {url}", capitalise(request)));
+                }
+            }
+            Err(err) => {
+                return finish_snapshot(
+                    &snapshot,
+                    on_update,
+                    LocalAgentRunState::Failed,
+                    format!("Pushed {branch}, but could not open the {request}."),
+                    Some(format!("Open the {request} from the branch `{branch}`.\n\n{err:#}")),
+                );
+            }
+        }
+    }
+
+    let mut snap = lock_recover(&snapshot);
+    snap.state = LocalAgentRunState::Succeeded;
+    snap.phase = LocalAgentPhase::Publish;
+    snap.headline = headline;
+    snap.detail = None;
+    snap.error = None;
+    snap.result_text = Some(match snap.result_text.take().filter(|t| !t.trim().is_empty()) {
+        Some(text) => format!("{}\n\n{text}", lines.join("\n")),
+        None => lines.join("\n"),
+    });
+    snap.updated_at_ms = now_ms();
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+    out
+}
+
+fn capitalise(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 fn finalize_task_verdict(
@@ -2618,7 +2830,7 @@ mod tests {
             &task,
             None,
             false,
-            &PromptAgent { label: "Claude Code", folder_name: "acme" },
+            &PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false },
         );
         assert!(prompt.contains("`https://github.com/acme/ui`, branch `next`"), "{prompt}");
         assert!(prompt.contains("`repo:` block"), "{prompt}");
@@ -2910,7 +3122,7 @@ mod tests {
             kind: LocalAgentTaskKind::DesignSystemImport,
             ..Default::default()
         };
-        let agent = PromptAgent { label: "Claude Code", folder_name: "acme \"ui\"" };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme \"ui\"", git_by_statecraft: false };
         let prompt = build_task_prompt(Some("team"), &task, None, false, &agent);
         assert!(prompt.contains("`start_design_system_import` with agentName \"Claude Code\""), "{prompt}");
         assert!(prompt.contains(r#"folderName "acme \"ui\"""#), "{prompt}");
@@ -2948,7 +3160,7 @@ mod tests {
             statecraft_run_id: Some("k57\"run".into()),
             ..Default::default()
         };
-        let agent = PromptAgent { label: "Claude Code", folder_name: "Statecraft run" };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "Statecraft run", git_by_statecraft: false };
         let prompt = build_task_prompt(None, &task, None, true, &agent);
         assert!(prompt.contains("trace run"), "{prompt}");
         assert!(prompt.contains(r#"{ "runId": "k57\"run" }"#), "{prompt}");
@@ -3014,7 +3226,7 @@ mod tests {
             "assetsFolder": "public/img",
         }))
         .unwrap();
-        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
         let prompt = build_task_prompt(None, &task, None, false, &agent);
         assert!(prompt.contains(r#"`assetsFolder`: `"public/img"`"#), "{prompt}");
         assert!(prompt.contains("`save_handoff_images`"), "{prompt}");
@@ -3029,7 +3241,7 @@ mod tests {
     fn a_pull_request_prompt_commits_pushes_and_opens_it_with_gh() {
         let mut task = code_handoff(json!({ "host": "github", "baseBranch": "main", "openRequest": true }));
         prepare_change_request(&mut task, 1).unwrap();
-        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
         let prompt = build_task_prompt(None, &task, None, false, &agent);
         assert!(prompt.contains("`git switch -c statecraft/handoff-1`"), "{prompt}");
         assert!(prompt.contains("`git push -u origin statecraft/handoff-1`"), "{prompt}");
@@ -3044,7 +3256,7 @@ mod tests {
     fn a_merge_request_prompt_opens_it_with_glab() {
         let mut task = code_handoff(json!({ "host": "gitlab", "openRequest": true }));
         prepare_change_request(&mut task, 1).unwrap();
-        let agent = PromptAgent { label: "Codex", folder_name: "acme" };
+        let agent = PromptAgent { label: "Codex", folder_name: "acme", git_by_statecraft: false };
         let prompt = build_task_prompt(None, &task, None, false, &agent);
         assert!(
             prompt.contains("`glab mr create --source-branch statecraft/handoff-1 --fill --yes`"),
@@ -3057,7 +3269,7 @@ mod tests {
     fn without_the_cli_the_agent_pushes_the_branch_only() {
         let mut task = code_handoff(json!({ "host": "github", "openRequest": false }));
         prepare_change_request(&mut task, 1).unwrap();
-        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
         let prompt = build_task_prompt(None, &task, None, false, &agent);
         assert!(prompt.contains("`git push -u origin statecraft/handoff-1`"), "{prompt}");
         assert!(!prompt.contains("gh pr create"), "{prompt}");
@@ -3068,24 +3280,36 @@ mod tests {
     fn a_code_handoff_without_a_change_request_does_not_commit() {
         let task = code_handoff(serde_json::Value::Null);
         assert!(task.change_request.is_none());
-        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
         let prompt = build_task_prompt(None, &task, None, false, &agent);
         assert!(prompt.contains("do not create git commits or push branches"), "{prompt}");
         assert!(!prompt.contains("git switch"), "{prompt}");
     }
 
     #[test]
-    fn codex_gets_full_access_only_for_a_code_handoff_that_pushes() {
-        let sandbox = |kind, pushes| {
+    fn codex_keeps_workspace_write_for_a_code_handoff() {
+        let sandbox = |kind| {
             let mut cmd = Command::new("codex");
-            configure_codex_args(&mut cmd, kind, pushes, Path::new("/nonexistent"), "go");
+            configure_codex_args(&mut cmd, kind, Path::new("/nonexistent"), "go");
             let args: Vec<String> =
                 cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             let at = args.iter().position(|a| a == "--sandbox").unwrap();
             args[at + 1].clone()
         };
-        assert_eq!(sandbox(LocalAgentTaskKind::HandoffCode, true), "danger-full-access");
-        assert_eq!(sandbox(LocalAgentTaskKind::HandoffCode, false), "workspace-write");
-        assert_eq!(sandbox(LocalAgentTaskKind::HandoffPlan, false), "read-only");
+        assert_eq!(sandbox(LocalAgentTaskKind::HandoffCode), "workspace-write");
+        assert_eq!(sandbox(LocalAgentTaskKind::HandoffPlan), "read-only");
+    }
+
+    #[test]
+    fn a_codex_change_request_prompt_leaves_git_to_statecraft() {
+        let mut task = code_handoff(json!({ "host": "github", "openRequest": true }));
+        prepare_change_request(&mut task, 1).unwrap();
+        let agent = PromptAgent { label: "Codex", folder_name: "acme", git_by_statecraft: true };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("Do not create branches or commits"), "{prompt}");
+        assert!(prompt.contains("first line a short title"), "{prompt}");
+        assert!(!prompt.contains("git switch"), "{prompt}");
+        assert!(!prompt.contains("git push"), "{prompt}");
+        assert!(!prompt.contains("gh pr create"), "{prompt}");
     }
 }

@@ -1235,8 +1235,17 @@ pub async fn start_component_apply(
                 // approving 17 paths needs to recognise the change without
                 // reading a wall of text.
                 const SHOWN: usize = 15;
-                let mut lines: Vec<String> =
-                    files.iter().take(SHOWN).map(|f| format!("  {}", f.rel)).collect();
+                let mut lines: Vec<String> = files
+                    .iter()
+                    .take(SHOWN)
+                    .map(|f| {
+                        if f.create {
+                            format!("  {} (new image)", f.rel)
+                        } else {
+                            format!("  {}", f.rel)
+                        }
+                    })
+                    .collect();
                 if files.len() > SHOWN {
                     lines.push(format!("  …and {} more", files.len() - SHOWN));
                 }

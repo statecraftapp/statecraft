@@ -71,7 +71,8 @@ export interface SsrfCheck {
     | 'bad_scheme'
     | 'no_host'
     | 'private_host'
-    | 'blocked_port';
+    | 'blocked_port'
+    | 'insecure_http';
   message?: string;
 }
 
@@ -176,6 +177,24 @@ export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): Ss
     };
   }
   return { ok: true };
+}
+
+/**
+ * May Statecraft send an access token to this git host? Over https, yes. Over
+ * http the token can be read on the way, so only to a loopback or private
+ * address (`isPrivateHost`). This is a string check: a hostname that is not
+ * obviously private is refused. The worker re-checks the addresses an http host
+ * resolves to before git runs (`services/journey-worker/src/repoIngest/git.ts`).
+ */
+export function checkGitHostTokenTransport(rawHost: string): SsrfCheck {
+  const parts = parseGitHost(rawHost);
+  if (!parts || parts.transport !== 'http' || isPrivateHost(parts.hostname)) return { ok: true };
+  return { ok: false, reason: 'insecure_http', message: insecureHttpTokenMessage(parts.hostname) };
+}
+
+/** Why a token is not sent to an http host with a public address. */
+export function insecureHttpTokenMessage(hostname: string): string {
+  return `${hostname} uses http, so Statecraft will not send your access token to it. Use the host's https address.`;
 }
 
 /** How git reaches a host. */

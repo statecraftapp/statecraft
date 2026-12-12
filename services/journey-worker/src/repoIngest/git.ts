@@ -54,8 +54,11 @@ import {
   checkGitHostForSsrf,
   gitHostName,
   gitHostOptions,
+  insecureHttpTokenMessage,
   isBlockedHost,
+  isPrivateHost,
   isSshGitHost,
+  parseGitHost,
   type SsrfOptions,
 } from '../../../../convex/lib/ssrfGuard.js';
 
@@ -150,6 +153,30 @@ export async function hostResolvesPrivate(
   }
 }
 
+/**
+ * Why an access token must not go to this host, or null when it may. Over
+ * http a token can be read on the way, so it goes only to a host whose every
+ * address, resolved now, is loopback or private (`isPrivateHost`). https and
+ * SSH hosts return null. A host that does not resolve is refused.
+ */
+export async function httpTokenRefusal(
+  host: string,
+  resolve: (hostname: string) => Promise<string[]> = async (h) =>
+    (await lookup(h, { all: true })).map((a) => a.address),
+): Promise<string | null> {
+  const parts = parseGitHost(host);
+  if (!parts || parts.transport !== 'http') return null;
+  const h = parts.hostname.replace(/^\[|\]$/g, '');
+  let addresses: string[];
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) {
+    addresses = [h];
+  } else {
+    addresses = await resolve(h).catch(() => []);
+  }
+  if (addresses.length > 0 && addresses.every((a) => isPrivateHost(a))) return null;
+  return insecureHttpTokenMessage(parts.hostname);
+}
+
 export async function shallowCloneRepo(args: {
   /** Stored host, e.g. `github.com`, `git.acme.com:8443`, `http://localhost:3000`. */
   host: string;
@@ -193,6 +220,12 @@ export async function shallowCloneRepo(args: {
       `Refusing to clone from ${host} — it resolves to a private or internal address.`,
       'blocked_host',
     );
+  }
+  // A token goes over http only to loopback and private addresses. Checked on
+  // the addresses the host resolves to now, right before git runs.
+  if (hadToken) {
+    const refusal = await httpTokenRefusal(host);
+    if (refusal) throw new RepoCloneError(refusal, 'blocked_host');
   }
 
   const canonicalUrl = canonicalCloneUrl(host, repoPath);

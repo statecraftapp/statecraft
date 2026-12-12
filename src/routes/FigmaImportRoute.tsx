@@ -317,7 +317,7 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
     try {
       if (handoff) await agentRoute.attach(run._id);
       await markPicked({ runId: run._id, frameNodeIds: [...picked] });
-      if (handoff) await agentRoute.startAgent(run._id, 'figma_import');
+      if (handoff) await agentRoute.startAgent(run._id, 'figma_import', undefined, handoff.name);
       // No navigation needed — the reactive getById query re-renders this route
       // into the building phase as soon as the status flips.
     } catch (err) {

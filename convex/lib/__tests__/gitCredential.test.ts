@@ -4,6 +4,7 @@ import { getFunctionName } from 'convex/server';
 import type { ActionCtx, QueryCtx } from '../../_generated/server';
 import type { Id } from '../../_generated/dataModel';
 import { findServerInstallationForOwner, resolveRepoCredential } from '../gitCredential';
+import { checkGitHostTokenTransport } from '../ssrfGuard';
 
 const ME = 'users:me' as Id<'users'>;
 const ADMIN = 'users:admin' as Id<'users'>;
@@ -92,4 +93,38 @@ test('a server installation is found for any member, but not for the installer o
 test('a suspended server installation is not used', async () => {
   const ctx = fakeQueryCtx([ME, ADMIN], [install(ADMIN, 'acme', 7, Date.now())]);
   assert.equal(await findServerInstallationForOwner(ctx, ME, 'acme'), null);
+});
+
+test('a stored token is never handed out for an http host with a public address', async () => {
+  const connection = {
+    _id: 'conn:1',
+    host: 'http://git.example.com',
+    provider: 'generic',
+    authScheme: 'basic',
+    requiresReconnect: false,
+  };
+  const { ctx } = fakeActionCtx({ 'gitConnections:_findForUser': connection });
+  const ref = { kind: 'git' as const, host: 'http://git.example.com', repoPath: 'acme/ui' };
+  const cred = await resolveRepoCredential(ctx, ME, ref, READ);
+  assert.equal(cred?.requiresReconnect, true);
+  assert.equal(cred && 'reason' in cred ? cred.reason : null, 'insecure_http');
+});
+
+test('http hosts on loopback and private addresses may carry a token, public ones may not', () => {
+  const allowed = [
+    'http://localhost:3000',
+    'http://127.0.0.1',
+    'http://10.0.0.5:8080',
+    'http://[::1]:3000',
+    'http://git.corp.internal',
+    'https://git.example.com',
+    'gitlab.com',
+  ];
+  for (const host of allowed) assert.equal(checkGitHostTokenTransport(host).ok, true, host);
+  for (const host of ['http://git.example.com', 'http://8.8.8.8', 'http://gitea:3000']) {
+    const check = checkGitHostTokenTransport(host);
+    assert.equal(check.ok, false, host);
+    assert.equal(check.reason, 'insecure_http');
+    assert.match(check.message ?? '', /https/);
+  }
 });

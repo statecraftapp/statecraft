@@ -18,7 +18,13 @@ import { isStaleAttemptError, type ConvexClientWrapper, type ClaimedExportRun } 
 import { makeExportTools, type ExportToolContext, type StagedEntry } from './tools.js';
 import { buildExportSystemPrompt, buildExportUserMessage } from './prompts.js';
 import { runOutboundProcessor, type OutboundRunConvex } from '../outbound/runOutboundProcessor.js';
-import { applyToLocalFolder, applyViaMailbox, collectChangedFiles, type LocalApplyResult } from './applyLocal.js';
+import {
+  applyToLocalFolder,
+  applyViaMailbox,
+  collectChangedFiles,
+  collectNewImages,
+  type LocalApplyResult,
+} from './applyLocal.js';
 import { localFolderPathFor } from '../localFolder.js';
 import { dsSourceTreeFromEntry } from './writeGuard.js';
 import { buildProjectUrl, buildDesignSystemUrl } from '../outbound/appUrl.js';
@@ -191,10 +197,8 @@ export async function processExportRun(
       return design;
     },
     // Copy the design's images into the clone and point the design at the
-    // copies. A folder run is skipped: its apply step writes only files the
-    // folder already has, so it cannot add an image.
+    // copies. On a folder run the apply step adds them as new files.
     prepareDesign: async ({ run: r, repoRoot, design, parsedDs }) => {
-      if (hasNoPr(r)) return design;
       const folder = r.assetsFolder ?? parsedDs?.handoffAssetsFolder ?? DEFAULT_ASSETS_FOLDER;
       const result = await copyHandoffImages({
         design,
@@ -345,9 +349,16 @@ export async function processExportRun(
           return;
         }
         await updateRun({ status: 'generating', currentPhase: 'applying_locally' });
-        const { files, skippedNew } = await collectChangedFiles(repoRoot, folderHashes, {
-          maxFileBytes: applyDir ? null : undefined,
-        });
+        const maxFileBytes = applyDir ? null : undefined;
+        const changed = await collectChangedFiles(repoRoot, folderHashes, { maxFileBytes });
+        const newImages = await collectNewImages(
+          repoRoot,
+          (images?.files ?? []).map((f) => f.path),
+          folderHashes,
+          { maxFileBytes },
+        );
+        const files = [...changed.files, ...newImages.files];
+        const skippedNew = [...changed.skippedNew, ...newImages.skipped];
         if (skippedNew.length > 0) {
           log.warn('export: skipped oversized files in local apply', { runId, skippedNew });
         }

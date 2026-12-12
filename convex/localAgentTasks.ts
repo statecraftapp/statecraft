@@ -363,7 +363,9 @@ export const forRun = query({
 
 /**
  * The desktop app starts the user's coding agent on this run. Clears what an
- * earlier agent session reported when it ended.
+ * earlier agent session reported when it ended. Leaves `lastSeenAt` alone:
+ * only the agent itself sets it, so the worker can tell whether an agent has
+ * read a task.
  */
 export const attachAgent = mutation({
   args: { runId: v.id('runs') },
@@ -372,7 +374,7 @@ export const attachAgent = mutation({
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     const handoff = await handoffForRun(ctx, runId);
     if (!handoff || handoff.userId !== userId) return;
-    await ctx.db.patch(handoff._id, { agentError: undefined, lastSeenAt: Date.now() });
+    await ctx.db.patch(handoff._id, { agentError: undefined });
   },
 });
 

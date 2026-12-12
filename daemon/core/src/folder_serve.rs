@@ -1992,6 +1992,7 @@ mod tests {
                 sha256_before: String::new(),
                 sha256_after: String::new(),
                 bytes: 3_000_000,
+                create: false,
             })
             .collect();
         assert!(!vet_plan_with_limits(&plan, &allowed, Some(&prefixes), Some(ApplyLimits::RELAY))

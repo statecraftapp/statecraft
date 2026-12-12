@@ -10,7 +10,8 @@
 // the model's. Everything else the worker does for the run is unchanged.
 //
 // The agent ends the task with `finish_run_task`. The run fails with a
-// readable message when the agent says it stopped, or when it goes silent.
+// readable message when the agent says it stopped, when no agent picks the
+// task up within a minute, or when the agent goes silent.
 
 import type { ConvexClientWrapper } from './convexClient.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';
@@ -20,6 +21,12 @@ import { wrapUntrusted } from './untrusted.js';
 
 /** How long the agent may go without calling Statecraft before the run fails. */
 export const AGENT_SILENCE_LIMIT_MS = 10 * 60_000;
+/**
+ * How long a new task may wait for an agent to read it. An agent that is
+ * running reads it within seconds, so a longer wait means none was started,
+ * for example because the desktop app is closed.
+ */
+export const AGENT_PICKUP_LIMIT_MS = 60_000;
 const POLL_MS = 1_000;
 /** Cancel checks happen on every this-many polls. */
 const STATUS_EVERY = 5;
@@ -124,6 +131,7 @@ export async function runTaskWithLocalAgent(opts: {
   logLabel: string;
   pollMs?: number;
   silenceLimitMs?: number;
+  pickupLimitMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }): Promise<LocalAgentTaskResult> {
@@ -131,6 +139,7 @@ export async function runTaskWithLocalAgent(opts: {
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const pollMs = opts.pollMs ?? POLL_MS;
   const silenceLimit = opts.silenceLimitMs ?? AGENT_SILENCE_LIMIT_MS;
+  const pickupLimit = opts.pickupLimitMs ?? AGENT_PICKUP_LIMIT_MS;
   const toolsByName = new Map(opts.tools.map((t) => [t.name, t]));
 
   const taskId = await opts.channel.publishTask({
@@ -150,6 +159,8 @@ export async function runTaskWithLocalAgent(opts: {
   // call is not silent.
   let lastActivity = now();
   let announced = false;
+  // Has an agent read or worked on this task yet?
+  let pickedUp = false;
 
   for (;;) {
     if (polls++ % STATUS_EVERY === 0 && (await opts.isCancelled())) {
@@ -196,6 +207,13 @@ export async function runTaskWithLocalAgent(opts: {
     if (state.agentError) {
       await opts.channel.endTask(taskId, 'cancelled').catch(() => undefined);
       throw new LocalAgentStoppedError(`${state.agentName} stopped: ${state.agentError}`);
+    }
+    if (iterations > 0 || (state.lastSeenAt ?? -1) >= state.createdAt) pickedUp = true;
+    if (!pickedUp && now() - state.createdAt > pickupLimit) {
+      await opts.channel.endTask(taskId, 'cancelled').catch(() => undefined);
+      throw new LocalAgentStoppedError(
+        `${state.agentName} did not start work on this run within 1 minute. Open the Statecraft desktop app on the computer that started the run, then try again.`,
+      );
     }
     const seen = Math.max(lastActivity, state.createdAt, state.lastSeenAt ?? 0);
     if (now() - seen > silenceLimit) {

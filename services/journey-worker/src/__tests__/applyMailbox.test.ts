@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
-import { applyViaMailbox, type LocalApplyFile } from '../export/applyLocal';
+import { applyViaMailbox, collectChangedFiles, collectNewImages, type LocalApplyFile } from '../export/applyLocal';
 
 // Temporary folders made by these tests. They are removed when the file's tests end.
 const tempDirs: string[] = [];
@@ -87,4 +88,54 @@ test('with no app watching, the change fails without writing', async () => {
   });
   assert.equal(res.ok, false);
   assert.match(res.message ?? '', /Nothing was written/);
+});
+
+test('copied images go in the plan as new files, next to the changed files', async () => {
+  const repo = tempDir('sc-apply-repo-');
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(path.join(repo, 'public/images'), { recursive: true });
+  writeFileSync(path.join(repo, 'src/App.tsx'), 'after');
+  writeFileSync(path.join(repo, 'public/images/logo-abc.png'), 'png');
+  writeFileSync(path.join(repo, 'public/images/old-def.png'), 'same');
+  const hashes = new Map([
+    ['src/App.tsx', 'hash-before'],
+    // Already in the folder with the same bytes, so it is neither new nor changed.
+    ['public/images/old-def.png', createHash('sha256').update('same').digest('hex')],
+  ]);
+  const changed = await collectChangedFiles(repo, hashes, { maxFileBytes: null });
+  const images = await collectNewImages(
+    repo,
+    ['public/images/logo-abc.png', 'public/images/old-def.png', 'public/images/gone.png'],
+    hashes,
+    { maxFileBytes: null },
+  );
+  assert.deepEqual(
+    images.files.map((f) => [f.rel, f.create, f.sha256Before]),
+    [['public/images/logo-abc.png', true, '']],
+  );
+  assert.equal((await collectNewImages(repo, ['public/images/logo-abc.png'], hashes, { maxFileBytes: 1 })).skipped.length, 1);
+
+  const dir = tempDir('sc-mailbox-');
+  const stop = fakeDaemon(dir, 'rejected');
+  try {
+    await applyViaMailbox({
+      applyDir: dir,
+      runId: 'r',
+      files: [...changed.files, ...images.files],
+      summary: 's',
+      timeouts: fast,
+    });
+    const plan = JSON.parse(readFileSync(path.join(dir, 'plan.claimed.json'), 'utf8')) as {
+      files: Array<{ rel: string; create?: boolean }>;
+    };
+    assert.deepEqual(
+      plan.files.map((f) => [f.rel, f.create ?? false]),
+      [
+        ['src/App.tsx', false],
+        ['public/images/logo-abc.png', true],
+      ],
+    );
+  } finally {
+    stop();
+  }
 });

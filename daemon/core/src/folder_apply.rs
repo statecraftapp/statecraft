@@ -24,7 +24,10 @@
 //!    cannot construct. It is not a flag and not a string from the server.
 //! 2. The path must already be in the serve allow-set. That gives
 //!    "no file creation" for free: the agent may only overwrite files the
-//!    daemon already agreed to expose.
+//!    daemon already agreed to expose. The one exception is a new image the
+//!    worker copied from the design ([`PlannedFile::create`]): it must be an
+//!    image type, must not exist yet, and all of them must sit in one folder.
+//!    The user sees each one in the confirmation.
 //! 3. No deletes, ever.
 //! 4. Not execution-capable (`.git/**`, `.github/**`, `*.config.ts`, …).
 //! 5. Extension on the writable allow-list.
@@ -65,6 +68,11 @@ const WRITABLE_EXTENSIONS: &[&str] = &[
     "tsx", "ts", "jsx", "js", "mjs", "cjs", "vue", "svelte", "css", "scss", "sass", "less",
     "json", "html", "md", "mdx", "svg", "txt", "yml", "yaml", "graphql", "gql",
 ];
+
+/// Extensions a new file may have: the image types a handoff copies from the
+/// design (`IMAGE_EXTENSIONS` in `convex/lib/handoffImages.ts`). None of them
+/// is run by a toolchain.
+const NEW_FILE_EXTENSIONS: &[&str] = &["png", "jpg", "gif", "webp", "avif"];
 
 /// Asks the user to approve a set of file writes, showing them the list.
 ///
@@ -117,6 +125,10 @@ pub struct PlannedFile {
     #[serde(rename = "sha256After")]
     pub sha256_after: String,
     pub bytes: usize,
+    /// A new file: an image the worker copied from the design into the
+    /// assets folder. It must not exist yet. See [`new_file_reject_reason`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub create: bool,
 }
 
 /// Why a planned file was refused. Returned per-path so the UI can say which
@@ -262,6 +274,35 @@ pub fn reject_reason_with_limit(
     None
 }
 
+/// Vet one proposed new file. A new file skips the serve allow-set and the
+/// design system's source tree, because an image is copied into an assets
+/// folder that is usually outside both. In their place: the path must be
+/// plain and inside the folder, outside any folder a toolchain runs code from,
+/// and an image type. [`check_preconditions`] then checks it does not exist,
+/// and [`resolve_create_target`] that no link leads outside the folder.
+pub fn new_file_reject_reason(rel: &str, bytes: usize, max_file_bytes: Option<usize>) -> Option<String> {
+    let norm = match crate::folder_serve::normalize_rel_pub(rel) {
+        Some(n) => n,
+        None => return Some("path is absolute or escapes the folder".to_string()),
+    };
+    if norm != rel {
+        return Some("a new file needs a plain path inside the folder".to_string());
+    }
+    if is_execution_capable_rel(&norm) {
+        return Some("runs as code on your machine (git hooks, CI, build config)".to_string());
+    }
+    let lower = normalized(&norm);
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && NEW_FILE_EXTENSIONS.contains(&ext) => {}
+        _ => return Some("only images copied from the design can be added as new files".to_string()),
+    }
+    if max_file_bytes.is_some_and(|max| bytes > max) {
+        return Some("file is too large to write".to_string());
+    }
+    None
+}
+
 /// Size caps for one apply. The relay path uses [`ApplyLimits::RELAY`],
 /// because every body crosses the relay as a frame. The Local-mode mailbox
 /// passes no limits: the bodies are already on this machine's disk.
@@ -383,15 +424,26 @@ pub fn vet_plan_with_limits(
     }
     let max_file_bytes = limits.map(|l| l.max_file_bytes);
     for f in plan {
-        if let Some(reason) = reject_reason_with_limit(
-            &f.rel,
-            allowed_serve_set,
-            allowed_prefixes,
-            f.bytes,
-            max_file_bytes,
-        ) {
+        let reason = if f.create {
+            new_file_reject_reason(&f.rel, f.bytes, max_file_bytes)
+        } else {
+            reject_reason_with_limit(&f.rel, allowed_serve_set, allowed_prefixes, f.bytes, max_file_bytes)
+        };
+        if let Some(reason) = reason {
             out.push(RejectedPath { rel: f.rel.clone(), reason });
         }
+    }
+    // New files all go in the one assets folder the handoff chose.
+    let folders: HashSet<&str> = plan
+        .iter()
+        .filter(|f| f.create)
+        .map(|f| f.rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or(""))
+        .collect();
+    if folders.len() > 1 {
+        out.push(RejectedPath {
+            rel: String::new(),
+            reason: "new files must all go in one assets folder".to_string(),
+        });
     }
     out
 }
@@ -416,6 +468,13 @@ pub fn check_preconditions(root: &Path, plan: &[PlannedFile]) -> Result<Vec<Stri
     let mut drifted = Vec::new();
     for f in plan {
         let abs = root.join(&f.rel);
+        if f.create {
+            // A new file must not exist yet, not even as a link.
+            if !matches!(fs::symlink_metadata(&abs), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                drifted.push(f.rel.clone());
+            }
+            continue;
+        }
         let current = match fs::read(&abs) {
             Ok(b) => b,
             // Gone since we read it, which counts as drift too.
@@ -466,6 +525,48 @@ pub fn resolve_write_target(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(candidate)
 }
 
+/// Resolve a new file's path for writing, making its folders as needed.
+/// Refuses a path whose folders go through a link or leave the root, and a
+/// path that already exists.
+pub fn resolve_create_target(root: &Path, rel: &str) -> Result<PathBuf> {
+    let root = fs::canonicalize(root)
+        .with_context(|| format!("resolving root {}", root.display()))?;
+    let parts: Vec<std::path::Component> = Path::new(rel).components().collect();
+    let Some((file, dirs)) = parts.split_last() else {
+        return Err(anyhow!("{rel} is empty"));
+    };
+    let mut at = root.clone();
+    for part in dirs {
+        let std::path::Component::Normal(name) = part else {
+            return Err(anyhow!("{rel} is not a plain path inside the folder"));
+        };
+        at.push(name);
+        match fs::symlink_metadata(&at) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(anyhow!("{rel} goes through a link"));
+            }
+            Ok(meta) if !meta.is_dir() => return Err(anyhow!("{rel}: {} is not a folder", at.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&at).with_context(|| format!("creating {}", at.display()))?;
+            }
+            Err(e) => return Err(e).with_context(|| format!("stat {}", at.display())),
+        }
+    }
+    let std::path::Component::Normal(name) = file else {
+        return Err(anyhow!("{rel} is not a plain path inside the folder"));
+    };
+    let real_parent = fs::canonicalize(&at).with_context(|| format!("resolving {}", at.display()))?;
+    if real_parent != root && !real_parent.starts_with(&root) {
+        return Err(anyhow!("{rel} resolves outside the folder"));
+    }
+    let candidate = real_parent.join(name);
+    if fs::symlink_metadata(&candidate).is_ok() {
+        return Err(anyhow!("{rel} already exists"));
+    }
+    Ok(candidate)
+}
+
 /// One entry in the on-disk journal, so a crash mid-apply is diagnosable and
 /// reversible rather than mysterious.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -474,6 +575,9 @@ pub struct JournalEntry {
     #[serde(rename = "backupPath")]
     pub backup_path: PathBuf,
     pub applied: bool,
+    /// A new file with no backup. Undo it by deleting it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub created: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,8 +622,9 @@ pub fn commit_staged(
     for f in plan {
         journal.entries.push(JournalEntry {
             rel: f.rel.clone(),
-            backup_path: backup_root.join(&f.rel),
+            backup_path: if f.create { PathBuf::new() } else { backup_root.join(&f.rel) },
             applied: false,
+            created: f.create,
         });
     }
     let jpath = journal_path(run_id)?;
@@ -533,11 +638,27 @@ pub fn commit_staged(
 
     let mut written = Vec::new();
     for (i, f) in plan.iter().enumerate() {
-        let target = resolve_write_target(root, &f.rel)?;
         let staged = staging.join(&f.rel);
         if !staged.is_file() {
             return Err(anyhow!("staged body missing for {}", f.rel));
         }
+        if f.create {
+            let target = resolve_create_target(root, &f.rel)?;
+            let bytes = fs::read(&staged).with_context(|| format!("reading staged {}", f.rel))?;
+            // `create_new` fails if anything, a link included, took the name
+            // since the check above.
+            let mut out = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+                .with_context(|| format!("creating {}", f.rel))?;
+            std::io::Write::write_all(&mut out, &bytes).with_context(|| format!("writing {}", f.rel))?;
+            journal.entries[i].applied = true;
+            let _ = fs::write(&jpath, serde_json::to_string_pretty(&journal)?);
+            written.push(f.rel.clone());
+            continue;
+        }
+        let target = resolve_write_target(root, &f.rel)?;
         let backup = backup_root.join(&f.rel);
         if let Some(d) = backup.parent() {
             fs::create_dir_all(d).ok();
@@ -675,6 +796,7 @@ mod tests {
                 sha256_before: String::new(),
                 sha256_after: String::new(),
                 bytes: 1,
+                create: false,
             })
             .collect();
         assert!(!vet_plan(&big, &allowed, Some(&prefixes)).is_empty());
@@ -692,6 +814,7 @@ mod tests {
             sha256_before: sha256_hex(b"original"),
             sha256_after: sha256_hex(b"edited"),
             bytes: 6,
+            create: false,
         }];
         assert!(check_preconditions(root, &good).unwrap().is_empty());
 
@@ -719,6 +842,7 @@ mod tests {
             sha256_before: sha256_hex(b"before"),
             sha256_after: sha256_hex(b"after"),
             bytes: 5,
+            create: false,
         }];
 
         let (written, journal) =
@@ -764,5 +888,93 @@ mod tests {
 
         fs::write(root.join("src/real.tsx"), b"x").unwrap();
         assert!(resolve_write_target(root, "src/real.tsx").is_ok());
+    }
+
+    fn new_image(rel: &str, bytes: &[u8]) -> PlannedFile {
+        PlannedFile {
+            rel: rel.into(),
+            sha256_before: String::new(),
+            sha256_after: sha256_hex(bytes),
+            bytes: bytes.len(),
+            create: true,
+        }
+    }
+
+    #[test]
+    fn a_new_file_must_be_an_image_in_one_plain_folder() {
+        let allowed = set(&["src/components/Button.tsx"]);
+        let prefixes = vec!["src/components".to_string()];
+        // Outside the serve set and the source tree, but an image: accepted.
+        let ok = vec![new_image("public/images/logo-abc.png", b"png"), new_image("public/images/b.jpg", b"j")];
+        assert!(vet_plan(&ok, &allowed, Some(&prefixes)).is_empty());
+
+        for rel in [
+            "public/images/run.sh",
+            "public/images/Button.tsx",
+            "public/images/logo.svg",
+            ".git/hooks/x.png",
+            ".github/x.png",
+            "../outside.png",
+            "/etc/x.png",
+            "public/./images/x.png",
+        ] {
+            let plan = vec![new_image(rel, b"x")];
+            assert!(!vet_plan(&plan, &allowed, Some(&prefixes)).is_empty(), "expected refusal: {rel}");
+        }
+
+        let two_folders = vec![new_image("public/a.png", b"a"), new_image("assets/b.png", b"b")];
+        assert!(!vet_plan(&two_folders, &allowed, Some(&prefixes)).is_empty());
+    }
+
+    #[test]
+    fn a_new_file_that_already_exists_counts_as_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let plan = vec![new_image("public/images/a.png", b"a")];
+        assert!(check_preconditions(root, &plan).unwrap().is_empty());
+        fs::create_dir_all(root.join("public/images")).unwrap();
+        fs::write(root.join("public/images/a.png"), b"other").unwrap();
+        assert_eq!(check_preconditions(root, &plan).unwrap(), vec!["public/images/a.png"]);
+    }
+
+    #[test]
+    fn a_new_file_is_never_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("public")).unwrap();
+            assert!(resolve_create_target(&root, "public/a.png").is_err());
+            fs::create_dir_all(root.join("assets")).unwrap();
+            std::os::unix::fs::symlink(outside.join("x.png"), root.join("assets/x.png")).unwrap();
+            assert!(resolve_create_target(&root, "assets/x.png").is_err());
+        }
+        let made = resolve_create_target(&root, "static/img/a.png").unwrap();
+        assert!(made.parent().unwrap().is_dir());
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing was made outside the folder");
+    }
+
+    #[test]
+    fn commit_creates_a_new_image_with_no_backup() {
+        let repo = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        fs::create_dir_all(staging.path().join("public/images")).unwrap();
+        fs::write(staging.path().join("public/images/a.png"), b"png").unwrap();
+        let plan = vec![new_image("public/images/a.png", b"png")];
+        let (written, journal) =
+            commit_staged(repo.path(), "run_create_test", &plan, staging.path(), 1).expect("commit");
+        assert_eq!(written, vec!["public/images/a.png".to_string()]);
+        assert_eq!(fs::read(repo.path().join("public/images/a.png")).unwrap(), b"png");
+        let j: ApplyJournal = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert!(j.entries[0].created && j.entries[0].applied);
+
+        // A second commit of the same plan refuses to overwrite it.
+        assert!(commit_staged(repo.path(), "run_create_test", &plan, staging.path(), 2).is_err());
+
+        let _ = fs::remove_dir_all(apply_state_dir("apply-backups", "run_create_test").unwrap());
+        let _ = fs::remove_file(journal_path("run_create_test").unwrap());
     }
 }

@@ -2,9 +2,10 @@
 //! merge request (`glab`, for GitLab) from the user's own checkout.
 //!
 //! A handoff to a pull request or merge request in Local mode runs the user's
-//! coding agent in a folder they chose. The agent commits to a new branch,
-//! pushes it with the user's own git credentials, and opens the request with
-//! this tool. [`check`] tells the handoff screen whether the tool is installed
+//! coding agent in a folder they chose. The change goes on a new branch,
+//! which is pushed with the user's own git credentials, and the request is
+//! opened with this tool. Claude Code does these steps itself. For Codex,
+//! Statecraft does them (see [`crate::change_request_git`]). [`check`] tells the handoff screen whether the tool is installed
 //! and signed in, and which command fixes it when it is not.
 
 use std::path::PathBuf;

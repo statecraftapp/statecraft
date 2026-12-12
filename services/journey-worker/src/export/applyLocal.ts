@@ -49,6 +49,23 @@ export interface LocalApplyFile {
   sha256After: string;
   bytes: number;
   contents: Buffer;
+  /**
+   * A new file: an image copied from the design into the assets folder. The
+   * daemon accepts a new file only when it is an image that does not exist
+   * yet, and every new file is in one folder.
+   */
+  create?: boolean;
+}
+
+/** The plan entry for a file: metadata only, no content. */
+function planEntry(f: LocalApplyFile) {
+  return {
+    rel: f.rel,
+    sha256Before: f.sha256Before,
+    sha256After: f.sha256After,
+    bytes: f.bytes,
+    ...(f.create ? { create: true } : {}),
+  };
 }
 
 export interface LocalApplyResult {
@@ -75,7 +92,8 @@ function sha256(buf: Buffer): string {
  * Creation is deliberately not detected. The daemon refuses any path it did
  * not serve, so a new file could only be rejected. Surfacing that here as an
  * explicit skip is clearer than letting the daemon reject it after the user has
- * already been shown it.
+ * already been shown it. The one kind of new file the daemon accepts, an
+ * image copied from the design, comes from `collectNewImages`.
  */
 export async function collectChangedFiles(
   repoRoot: string,
@@ -107,6 +125,37 @@ export async function collectChangedFiles(
     files.push({ rel, sha256Before: before, sha256After: after, bytes: buf.byteLength, contents: buf });
   }
   return { files, skippedNew };
+}
+
+/**
+ * The images copied from the design that the folder does not have yet, as new
+ * files for the plan. Reads each one back from the edited tree. An image at a
+ * path the folder already has is left to `collectChangedFiles`.
+ */
+export async function collectNewImages(
+  repoRoot: string,
+  imagePaths: string[],
+  baseHashes: Map<string, string>,
+  opts: { maxFileBytes?: number | null } = {},
+): Promise<{ files: LocalApplyFile[]; skipped: string[] }> {
+  const maxFileBytes = opts.maxFileBytes === undefined ? MAX_FILE_BYTES : opts.maxFileBytes;
+  const files: LocalApplyFile[] = [];
+  const skipped: string[] = [];
+  for (const rel of imagePaths) {
+    if (baseHashes.has(rel)) continue;
+    let buf: Buffer;
+    try {
+      buf = await fs.readFile(path.join(repoRoot, rel));
+    } catch {
+      continue;
+    }
+    if (maxFileBytes !== null && buf.byteLength > maxFileBytes) {
+      skipped.push(rel);
+      continue;
+    }
+    files.push({ rel, sha256Before: '', sha256After: sha256(buf), bytes: buf.byteLength, contents: buf, create: true });
+  }
+  return { files, skipped };
 }
 
 /**
@@ -212,12 +261,7 @@ export async function applyToLocalFolder(args: {
       {
         type: 'apply_plan',
         summary,
-        files: files.map((f) => ({
-          rel: f.rel,
-          sha256Before: f.sha256Before,
-          sha256After: f.sha256After,
-          bytes: f.bytes,
-        })),
+        files: files.map(planEntry),
       },
       CONFIRM_TIMEOUT_MS,
     );
@@ -361,12 +405,7 @@ export async function applyViaMailbox(args: {
     await fs.rm(path.join(applyDir, 'result.json'), { force: true });
     await writeJsonAtomic(path.join(applyDir, 'plan.json'), {
       summary,
-      files: files.map((f) => ({
-        rel: f.rel,
-        sha256Before: f.sha256Before,
-        sha256After: f.sha256After,
-        bytes: f.bytes,
-      })),
+      files: files.map(planEntry),
     });
     const plan = await waitFor(
       () => readJsonIfPresent(path.join(applyDir, 'plan-result.json')),

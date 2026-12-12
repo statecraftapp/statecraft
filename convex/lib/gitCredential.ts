@@ -41,7 +41,7 @@ import {
   type RepoRef,
 } from './repoCredential';
 import { parseOwnerRepo, parseRepoPath } from './repoPath';
-import { checkGitHostForSsrf, normalizeGitHost, gitHostOptions } from './ssrfGuard';
+import { checkGitHostForSsrf, checkGitHostTokenTransport, normalizeGitHost, gitHostOptions } from './ssrfGuard';
 import { githubHost } from './providerUrls';
 import { decryptConnectionToken } from './gitConnectionSecrets';
 import { throwAppError } from './appErrors';
@@ -271,6 +271,10 @@ async function resolveStoredCredential(
   if (!guard.ok) {
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'reconnect' };
   }
+  // A token goes over http only to a loopback or private address.
+  if (!checkGitHostTokenTransport(host).ok) {
+    return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'insecure_http' };
+  }
 
   const connection: Doc<'gitConnections'> | null = await ctx.runQuery(
     internal.gitConnections._findForUser,
@@ -349,6 +353,9 @@ export async function resolveConnectionAccessToken(
   ctx: ActionCtx,
   connection: Doc<'gitConnections'>,
 ): Promise<string | null> {
+  // Every use of a stored token comes through here, so no token is sent over
+  // http to a public address, whichever path asks for it.
+  if (!checkGitHostTokenTransport(connection.host).ok) return null;
   const refreshed = await ensureLiveAccessToken(ctx, connection);
   if (!refreshed.ok) return null;
   const blob = await ctx.runQuery(internal.gitConnections._decryptForConnection, {

@@ -19,6 +19,7 @@
 
 import { noGithubCredentialMessage } from '../githubRemedy.js';
 import { githubHost } from '../../../../convex/lib/providerUrls.js';
+import { gitHostName, insecureHttpTokenMessage } from '../../../../convex/lib/ssrfGuard.js';
 import { promises as fs } from 'node:fs';
 import { log } from '../log.js';
 import { describeError } from '../errors.js';
@@ -419,7 +420,9 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
             ? 'This repository isn\'t included in the Statecraft GitHub App installation. Add it under Account → Integrations → "Manage on GitHub", then retry.'
             : reason === 'reconnect'
               ? `Your ${target.host} credential stopped working. Reconnect it under Account → Integrations, then retry.`
-              : "Statecraft's GitHub App installation is suspended. Re-enable it on GitHub and retry.";
+              : reason === 'insecure_http'
+                ? `${insecureHttpTokenMessage(gitHostName(target.host))} Change the host under Account → Integrations, then retry.`
+                : "Statecraft's GitHub App installation is suspended. Re-enable it on GitHub and retry.";
       await fail(`repo_${reason}`, message);
       return;
     }

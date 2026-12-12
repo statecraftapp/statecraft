@@ -42,7 +42,10 @@ export type CredentialBlockedReason =
   | 'needs_write'
   // A stored connection went bad: token revoked, refresh rotation lost, or host
   // rejecting it. The connection row carries `requiresReconnect`.
-  | 'reconnect';
+  | 'reconnect'
+  // The host uses http and does not have a loopback or private address, so the
+  // token would cross the network unencrypted. See `checkGitHostTokenTransport`.
+  | 'insecure_http';
 
 /**
  * Where a credential came from. `installation` is a GitHub App installation

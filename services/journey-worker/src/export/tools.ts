@@ -102,7 +102,7 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
           images: ctx.images?.files.length
             ? {
                 files: ctx.images.files.map((f) => f.path),
-                note: `${copiedImagesNote(ctx.images.folder)} The files are already in the repository and are committed with your changes.`,
+                note: `${copiedImagesNote(ctx.images.folder)} The files are already in the repository and are included with your changes.`,
               }
             : undefined,
           designSystem: ctx.parsedDs

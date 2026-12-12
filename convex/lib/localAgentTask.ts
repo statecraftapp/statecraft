@@ -23,6 +23,39 @@ export function chooseAgentRoute<Agent>(args: {
   return { kind: 'needsKey' };
 }
 
+/**
+ * The coding agent that carries on a run already handed to one. A run keeps
+ * the route it started with, so a key added since does not matter. Prefers
+ * the agent the run started with, then any agent the app can start.
+ */
+export function pickRunAgent<Agent extends { label: string; canRunInApp?: boolean }>(
+  clients: Agent[],
+  agentName?: string,
+): Agent | null {
+  const usable = clients.filter((c) => c.canRunInApp);
+  return usable.find((c) => c.label === agentName) ?? usable[0] ?? null;
+}
+
+/**
+ * Why the coding agent cannot be started for a run handed to it, or null
+ * when it can. The run fails with this message straight away, instead of
+ * waiting for an agent that will not come.
+ */
+export function agentStartProblem(args: {
+  localMachine: boolean;
+  agentFound: boolean;
+  agentName?: string;
+}): string | null {
+  const name = args.agentName?.trim() || 'your coding agent';
+  if (!args.localMachine) {
+    return `This run uses ${name} on your computer. Open the run in the Statecraft desktop app and try again.`;
+  }
+  if (!args.agentFound) {
+    return `Statecraft cannot start ${name} on this computer. Check that it is installed and signed in, then try again.`;
+  }
+  return null;
+}
+
 /** Run statuses where the worker is not working on the run, so no task can come. */
 const STOP_STATUSES = new Set([
   'idle',
