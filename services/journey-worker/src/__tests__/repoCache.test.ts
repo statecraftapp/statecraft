@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import {
   acquireDirLock,
   acquireRepoCheckout,
@@ -11,6 +11,17 @@ import {
   repoCacheKey,
 } from '../repoIngest/repoCache';
 import { gitEnv } from '../repoIngest/git';
+
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 test('spellings of one repository share a cache key', () => {
   const a = repoCacheKey('GitHub.com', 'Acme/Design-System.git');
@@ -22,7 +33,7 @@ test('spellings of one repository share a cache key', () => {
 });
 
 test('one run at a time holds a checkout', async () => {
-  const base = mkdtempSync(path.join(tmpdir(), 'sc-repo-cache-'));
+  const base = tempDir('sc-repo-cache-');
   const first = await acquireRepoCheckout('github.com', 'acme/ds', base);
   assert.ok(first);
   assert.equal(await acquireRepoCheckout('github.com', 'acme/ds', base), null);
@@ -37,7 +48,7 @@ test('one run at a time holds a checkout', async () => {
 });
 
 test('a lock left by a dead process, or an old lock, is taken over', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-repo-lock-'));
+  const dir = tempDir('sc-repo-lock-');
   // A pid that is not running.
   writeFileSync(path.join(dir, 'lock'), JSON.stringify({ pid: 2 ** 22 + 7, host: hostname(), at: Date.now() }));
   const release = await acquireDirLock(dir);
@@ -55,7 +66,7 @@ test('a lock left by a dead process, or an old lock, is taken over', async () =>
 });
 
 test('eviction removes old and excess checkouts, but not one in use', async () => {
-  const base = mkdtempSync(path.join(tmpdir(), 'sc-repo-evict-'));
+  const base = tempDir('sc-repo-evict-');
   const now = Date.now();
   const day = 24 * 3600_000;
   const entry = (name: string, ageDays: number) => {
@@ -88,7 +99,7 @@ test('git sees the user credentials in Local mode only', () => {
 test('a kept checkout moves to the new commit and keeps node_modules until a lockfile changes', async () => {
   const { execFileSync } = await import('node:child_process');
   const { updateCachedCheckout } = await import('../repoIngest/git');
-  const origin = mkdtempSync(path.join(tmpdir(), 'sc-origin-'));
+  const origin = tempDir('sc-origin-');
   const git = (...args: string[]) =>
     execFileSync('git', ['-C', origin, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args]);
   git('init', '--quiet', '-b', 'main');
@@ -97,7 +108,7 @@ test('a kept checkout moves to the new commit and keeps node_modules until a loc
   git('add', '.');
   git('commit', '--quiet', '-m', 'one');
 
-  const dir = path.join(mkdtempSync(path.join(tmpdir(), 'sc-kept-')), 'checkout');
+  const dir = path.join(tempDir('sc-kept-'), 'checkout');
   const urls = { cloneUrl: `file://${origin}`, canonicalUrl: `file://${origin}`, ref: 'main', tokenOpts: [] };
   await updateCachedCheckout(dir, urls);
   mkdirSync(path.join(dir, 'node_modules', 'x'), { recursive: true });

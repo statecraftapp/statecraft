@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   IGNORED_DIR_NAMES,
@@ -20,6 +20,17 @@ import {
   localFolderPathFor,
   resolveLocalFolder,
 } from '../localFolder';
+
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const cases = JSON.parse(
@@ -41,7 +52,7 @@ test('the folder filter matches the cases the daemon is tested against', () => {
 });
 
 function makeRepo(): string {
-  const root = mkdtempSync(path.join(tmpdir(), 'sc-local-folder-'));
+  const root = tempDir('sc-local-folder-');
   const write = (rel: string, body = 'x') => {
     mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
     writeFileSync(path.join(root, rel), body);

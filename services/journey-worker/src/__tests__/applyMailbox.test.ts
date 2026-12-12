@@ -1,9 +1,20 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { applyViaMailbox, type LocalApplyFile } from '../export/applyLocal';
+
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 // 70 files of 3 MB each: over every cap the relay path has.
 const big = Buffer.alloc(3_000_000, 97);
@@ -41,7 +52,7 @@ function fakeDaemon(dir: string, answer: 'accepted' | 'rejected'): () => void {
 }
 
 test('an approved change of any size is staged and applied', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-mailbox-'));
+  const dir = tempDir('sc-mailbox-');
   const stop = fakeDaemon(dir, 'accepted');
   try {
     const res = await applyViaMailbox({ applyDir: dir, runId: 'r', files, summary: 's', timeouts: fast });
@@ -53,7 +64,7 @@ test('an approved change of any size is staged and applied', async () => {
 });
 
 test('a declined change writes nothing', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-mailbox-'));
+  const dir = tempDir('sc-mailbox-');
   const stop = fakeDaemon(dir, 'rejected');
   try {
     const res = await applyViaMailbox({ applyDir: dir, runId: 'r', files, summary: 's', timeouts: fast });
@@ -66,7 +77,7 @@ test('a declined change writes nothing', async () => {
 });
 
 test('with no app watching, the change fails without writing', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-mailbox-'));
+  const dir = tempDir('sc-mailbox-');
   const res = await applyViaMailbox({
     applyDir: dir,
     runId: 'r',
