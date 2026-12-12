@@ -12,7 +12,9 @@
  * Each `PeerEntry` answers all four questions in one row. Consumers derive
  * what they need by filtering on the field that matters to them:
  *
- *   - host page importmap (`index.html`)     → entries where `importmapUrl !== null`
+ *   - host page importmap (`index.html`)     → entries where `importmapUrl !== null`,
+ *     with React and the routing libraries pointed at the /vendor/ copies
+ *     (`pageImportmapEntries` in vite.vendor-modules.ts)
  *   - iframe srcdoc importmaps (React/Vue)   → entries where `importmapUrl !== null`
  *   - Vite externals (`computeBaseExternals`)→ entries where `externalSpec !== null`
  *   - daemon externals (`bundler.rs`)        → `liveBaselineExternals(framework)`
@@ -382,6 +384,11 @@ export function vueEsmUrl(version: string): string {
   return `https://esm.sh/vue@${version}/dist/vue.esm-browser.prod.js`;
 }
 
+/** esm.sh URL for `@vue/shared` at `version`. */
+export function vueSharedEsmUrl(version: string): string {
+  return `https://esm.sh/@vue/shared@${version}`;
+}
+
 /**
  * Vue-side peers. CSS-in-JS for Vue is rare in the wild (Naive UI uses a plain
  * runtime, Element Plus uses scoped CSS), so peers are added lazily as users
@@ -419,7 +426,7 @@ const VUE_PEERS: PeerEntry[] = [
     // `@vue/shared` inlined at one version beside a `vue` pinned at another is
     // a mismatch nothing would report.
     specifier: '@vue/shared',
-    importmapUrl: `https://esm.sh/@vue/shared@${DEFAULT_VUE_VERSION}`,
+    importmapUrl: vueSharedEsmUrl(DEFAULT_VUE_VERSION),
     externalSpec: '@vue/shared',
     locked: true,
     workerResolver: 'worker-node',

@@ -299,6 +299,9 @@ export function AddDesignSystem({
                 Try an open-source component library →
               </TextLink>
             </Text>
+            <Text as="p" size="xs" tone="tertiary">
+              These libraries load from public websites, so they need internet access.
+            </Text>
           </Stack>
         </Stack>
       </Stack>

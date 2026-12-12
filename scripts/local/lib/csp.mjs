@@ -32,7 +32,7 @@ export function securityHeaders(page, o) {
   ]);
   const full = join([
     ['default-src', "'self'"],
-    ['script-src', "'self'", "'unsafe-inline'", "'unsafe-eval'", 'blob:', ...convex, 'https://esm.sh', 'https://cdn.tailwindcss.com'],
+    ['script-src', "'self'", "'unsafe-inline'", "'unsafe-eval'", 'blob:', ...convex, 'https://esm.sh'],
     ['style-src', "'self'", "'unsafe-inline'", 'https:', page === 'canvas' ? o.editorOrigin : null],
     ['font-src', "'self'", 'data:', 'https:', ...convex],
     ['img-src', "'self'", 'data:', 'blob:', 'https:', ...convex],

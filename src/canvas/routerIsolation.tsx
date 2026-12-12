@@ -12,14 +12,15 @@
  * For a wrapper's provider context to reach the DS bundle's consumer
  * components, both sides must resolve the routing package to the same
  * module instance. We get that by:
- *   1. Pinning the package in `HOST_PEERS` + `index.html`'s
- *      `<script type="importmap">` so iframe-side bare imports resolve to a
- *      specific esm.sh URL.
+ *   1. Pinning the package in the page's `<script type="importmap">`
+ *      (`index.html` / `canvas.html`, from `pageImportmapEntries` in
+ *      vite.vendor-modules.ts) so bare imports resolve to the pinned copy
+ *      served under /vendor/.
  *   2. Adding the same specifier to the daemon's `REACT_IDENTITY_EXTERNALS`
  *      so live-built bundles emit a bare `import "<pkg>"` instead of inlining
  *      a private copy.
  *   3. Externalising it in `vite.config.ts`'s `REACT_URL_MAP` so the editor's
- *      own static imports land at the same esm.sh URL, giving one browser
+ *      own static imports land at the same /vendor/ URL, giving one browser
  *      module cache entry and one context instance.
  *
  * The `@tanstack/react-router` case is more delicate because the editor

@@ -2,6 +2,7 @@ import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'node:path'
 import fs from 'node:fs'
+import { pageImportmapTag, VENDOR_URLS, vendorModulesPlugin } from './vite.vendor-modules'
 
 // Vite config for the cross-origin canvas bundle. Builds `canvas.html` →
 // `dist-canvas/`. Served by the local stack at `canvas.localhost:6311` and in dev
@@ -9,38 +10,45 @@ import fs from 'node:fs'
 // /etc/hosts).
 //
 // Kept deliberately minimal: no Convex client, no auth, no editor chrome.
-// The canvas origin holds no secrets (see CLAUDE.md / plan). Plugins from
-// the editor's vite.config.ts that are *also* needed here (the React-to-
-// esm.sh rewrite for hook sharing with dynamically-loaded DSes) are
-// duplicated rather than imported, to keep the two configs independently
-// auditable.
+// The canvas origin holds no secrets (see CLAUDE.md / plan). The React
+// rewrite for hook sharing with dynamically-loaded DSes is duplicated from
+// the editor's vite.config.ts rather than imported, to keep the two configs
+// independently auditable. Both take the /vendor/ URLs and the page
+// importmap from vite.vendor-modules.ts.
 
-const REACT_URL_MAP = new Map<string, string>([
-  ['react', 'https://esm.sh/react@18.3.1'],
-  ['react-dom', 'https://esm.sh/react-dom@18.3.1'],
-  ['react-dom/client', 'https://esm.sh/react-dom@18.3.1/client'],
-  ['react/jsx-runtime', 'https://esm.sh/react@18.3.1/jsx-runtime'],
-  ['react/jsx-dev-runtime', 'https://esm.sh/react@18.3.1/jsx-dev-runtime'],
-  // Routing libraries — externalised so the canvas wrapper
-  // (`src/canvas/routerIsolation.tsx`) and any DS bundle that imports
-  // them resolve to a single shared esm.sh URL. See the matching block
-  // in `vite.config.ts` for the full rationale.
-  ['react-router-dom', 'https://esm.sh/react-router-dom@7.18.7?external=react,react-dom'],
-  ['wouter', 'https://esm.sh/wouter@3.5.0?external=react,react-dom'],
-  ['wouter/memory-location', 'https://esm.sh/wouter@3.5.0/memory-location?external=react,react-dom'],
-])
+const REACT_URL_MAP = new Map<string, string>(Object.entries(VENDOR_URLS))
 
 const REACT_MATCH = /^(react|react-dom)(\/.*)?$/
 const ROUTING_MATCH = /^(react-router-dom|wouter)(\/.*)?$/
 
-function rewriteReactToEsmShPlugin(): Plugin {
+function rewriteReactToVendorPlugin(): Plugin {
   return {
-    name: 'statecraft-canvas:rewrite-react-to-esm-sh',
+    name: 'statecraft-canvas:rewrite-react-to-vendor',
     enforce: 'pre',
     resolveId(source) {
       const target = REACT_URL_MAP.get(source)
       if (target) return { id: target, external: true }
       return null
+    },
+  }
+}
+
+// Replaces the `<!--@host-peers-importmap-->` placeholder in canvas.html
+// with the page importmap, the same one index.html gets.
+function injectPageImportmapPlugin(): Plugin {
+  const tag = pageImportmapTag()
+  return {
+    name: 'statecraft-canvas:inject-page-importmap',
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html) {
+        if (!html.includes('<!--@host-peers-importmap-->')) {
+          throw new Error(
+            'canvas.html must contain `<!--@host-peers-importmap-->` so the importmap plugin knows where to inject the importmap.',
+          )
+        }
+        return html.replace('<!--@host-peers-importmap-->', tag)
+      },
     },
   }
 }
@@ -81,7 +89,7 @@ function cspPolicy(convexOrigins: string): string {
   // bytes once and `import()`s a blob URL backed by the same buffer, so a
   // second state-frame mount hits the in-realm module cache instead of
   // refetching. The remote URL never executes (we only fetch it).
-  // `*.convex.site` + the configured Convex origins (script-src/connect-src/worker-src):
+  // The configured Convex origins (script-src/connect-src/worker-src):
   // a multi-asset (code-split / Web Worker) DS bundle has its entry + split
   // chunks `import()`ed from the `/api/ds-assets/` HTTP route, and spawns its
   // worker (a MODULE worker — classic workers can't load cross-origin) from the
@@ -89,18 +97,18 @@ function cspPolicy(convexOrigins: string): string {
   // the bundle never resolves and the component renders nothing. Mirrors the
   // editor's CSP in `vite.config.ts`; the two CSPs are independent and BOTH must
   // carry these for a worker DS to render.
-  `script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://*.convex.cloud https://*.convex.site${convexOrigins} https://esm.sh https://cdn.tailwindcss.com`,
+  `script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:${convexOrigins} https://esm.sh`,
   "style-src 'self' 'unsafe-inline' https:",
   "font-src 'self' data: https:",
   "img-src 'self' data: blob: https:",
-  `connect-src 'self' https://*.convex.cloud https://*.convex.site${convexOrigins} https://esm.sh https://fonts.googleapis.com https://fonts.gstatic.com https://api.fontshare.com https://cdn.fontshare.com`,
+  `connect-src 'self'${convexOrigins} https://esm.sh https://fonts.googleapis.com https://fonts.gstatic.com https://api.fontshare.com https://cdn.fontshare.com`,
   // The canvas spawns per-state srcdoc child iframes inside itself.
   "frame-src 'self'",
   // Who can embed *this* page as an iframe: the dev editor.
   "frame-ancestors http://localhost:* http://127.0.0.1:* http://editor.localhost:*",
   "form-action 'none'",
   "base-uri 'self'",
-  `worker-src 'self' blob: https://*.convex.site${convexOrigins}`,
+  `worker-src 'self' blob:${convexOrigins}`,
   "manifest-src 'self'",
   "object-src 'none'",
 ].join('; ')
@@ -228,7 +236,9 @@ export default defineConfig(({ mode }) => {
   // white screen. See the matching note in `vite.config.ts`.
   cacheDir: 'node_modules/.vite/canvas',
   plugins: [
-    rewriteReactToEsmShPlugin(),
+    injectPageImportmapPlugin(),
+    rewriteReactToVendorPlugin(),
+    vendorModulesPlugin(),
     rewriteRootToCanvasHtml(),
     serveBuiltinBundlesPlugin(),
     devCspPlugin(

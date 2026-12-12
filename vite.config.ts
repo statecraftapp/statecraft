@@ -2,41 +2,33 @@ import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import fs from 'node:fs'
 import path from 'node:path'
-import { buildImportmapEntries } from './src/adapters/hostPeers'
+import { pageImportmapTag, VENDOR_URLS, vendorModulesPlugin } from './vite.vendor-modules'
 
-// Keep these in sync with the importmap in index.html and the pinned version
-// in package.json. Any custom design system imported via esm.sh at runtime
-// uses `?external=react,react-dom`, so the browser resolves those bare imports
-// to the same URLs via the importmap — guaranteeing a single React instance
-// across our app and any dynamically-loaded package (Chakra, MUI, etc.).
-// Without this, hook-based components break with "Invalid hook call".
-const REACT_URL_MAP = new Map<string, string>([
-  ['react', 'https://esm.sh/react@18.3.1'],
-  ['react-dom', 'https://esm.sh/react-dom@18.3.1'],
-  ['react-dom/client', 'https://esm.sh/react-dom@18.3.1/client'],
-  ['react/jsx-runtime', 'https://esm.sh/react@18.3.1/jsx-runtime'],
-  ['react/jsx-dev-runtime', 'https://esm.sh/react@18.3.1/jsx-dev-runtime'],
-  // Routing libraries — externalised here so the canvas's
-  // `<CanvasRouterIsolation>` wrapper (the editor's own static import in
-  // `src/canvas/routerIsolation.tsx`) and any DS bundle that imports the
-  // same package land at one shared esm.sh URL. The browser's module
-  // cache then dedupes them to a single module instance, so the wrapper's
-  // `<MemoryRouter>` actually provides a NavigationContext the DS
-  // bundle's `<Link>` can read. The editor doesn't otherwise depend on
-  // these packages, so externalising them costs nothing.
-  ['react-router-dom', 'https://esm.sh/react-router-dom@7.18.7?external=react,react-dom'],
-  ['wouter', 'https://esm.sh/wouter@3.5.0?external=react,react-dom'],
-  ['wouter/memory-location', 'https://esm.sh/wouter@3.5.0/memory-location?external=react,react-dom'],
-])
+// The app's own `react`, `react-dom`, `react-router-dom` and `wouter` imports
+// point at the pinned copies served from /vendor/ (see vite.vendor-modules.ts),
+// the same URLs the importmap in index.html uses. Any custom design system
+// imported via esm.sh at runtime uses `?external=react,react-dom`, so the
+// browser resolves its bare imports through the importmap to the same files.
+// That gives one React instance across the app and any dynamically-loaded
+// package (Chakra, MUI, etc.). Without it, hook-based components break with
+// "Invalid hook call".
+//
+// The routing libraries are included so the canvas's
+// `<CanvasRouterIsolation>` wrapper (`src/canvas/routerIsolation.tsx`) and any
+// design-system bundle that imports the same package share one module
+// instance. The wrapper's `<MemoryRouter>` then provides a NavigationContext
+// the bundle's `<Link>` can read. The editor does not otherwise depend on
+// these packages.
+const REACT_URL_MAP = new Map<string, string>(Object.entries(VENDOR_URLS))
 
 const REACT_MATCH = /^(react|react-dom)(\/.*)?$/
 const ROUTING_MATCH = /^(react-router-dom|wouter)(\/.*)?$/
 
-// Intercepts at Vite's main resolveId so our source files' imports point at
-// esm.sh URLs. Handles the source-file and prod-build paths.
-function rewriteReactToEsmShPlugin(): Plugin {
+// Intercepts at Vite's main resolveId so the source files' imports point at
+// the /vendor/ URLs. Handles the source-file and prod-build paths.
+function rewriteReactToVendorPlugin(): Plugin {
   return {
-    name: 'statecraft:rewrite-react-to-esm-sh',
+    name: 'statecraft:rewrite-react-to-vendor',
     enforce: 'pre',
     resolveId(source) {
       const target = REACT_URL_MAP.get(source)
@@ -99,8 +91,8 @@ function serveBuiltinBundlesPlugin(): Plugin {
 //     means the editor can't render a single state. The AST identifier
 //     ban in Phase 3 is the layered defense against the eval-realm escape.
 //   - `'unsafe-inline'` on `script-src` covers the three hand-authored
-//     inline scripts in `index.html` (the React importmap shim and the
-//     esm.sh preload module).
+//     inline scripts in `index.html` (the importmap, the `require()` shim
+//     and the React preload module).
 //   - `'unsafe-inline'` on `style-src` is required for every CSS-in-JS
 //     runtime each design system ships with (Emotion / Ant Design
 //     cssinjs / Griffel / styled-components / Styletron — all pump
@@ -112,12 +104,13 @@ function serveBuiltinBundlesPlugin(): Plugin {
 // Hosts allow-listed in `connect-src` / `script-src` (the two directives
 // where loosening to `https:` would defeat the security goal — script-src
 // gates RCE, connect-src gates exfil):
-//   `*.convex.cloud` (WS sync + signed storage URLs for `kind: local`)
-//   `*.convex.site` + the configured Convex origins (Convex HTTP routes — unsubscribe
-//     AND the `/api/ds-assets/` route that serves code-split /
-//     Web-Worker design-system bundles; both also in `script-src`/`worker-src`)
-//   `esm.sh` (every dynamic ESM import — host peers + `kind: npm`)
-//   `cdn.tailwindcss.com` (Tailwind Play CDN inside DS-opt-in iframes)
+//   the configured Convex origins (WS sync, storage URLs for `kind: local`,
+//     and the HTTP routes, including the `/api/ds-assets/` route that serves
+//     code-split / Web-Worker design-system bundles; also in
+//     `script-src`/`worker-src`)
+//   `esm.sh` (design-system host peers and `kind: npm` imports)
+// React, the routing libraries, fonts and the Tailwind script come from
+// 'self'.
 // `style-src`, `font-src`, `img-src` use the `https:` wildcard — CSS,
 // fonts, and images can't reach JS state (auth tokens) and CSS-based
 // network beacons would already pass through `img-src https:` regardless.
@@ -126,9 +119,10 @@ function serveBuiltinBundlesPlugin(): Plugin {
 function cspPolicy(convexOrigins: string): string {
   return [
   "default-src 'self'",
-  // `*.convex.cloud` here is load-bearing for `kind: local` design systems:
-  // the resolver imports the daemon-published bundle via `import(<storage
-  // url>)`, which CSP routes through `script-src` (not `connect-src`).
+  // The configured Convex origins here are load-bearing for `kind: local`
+  // design systems: the resolver imports the daemon-published bundle via
+  // `import(<storage url>)`, which CSP routes through `script-src` (not
+  // `connect-src`).
   // Without it, Firefox + Chrome refuse to evaluate the module with
   // "Loading failed for the module" / "Refused to execute script", and the
   // resolver surfaces a generic "error loading dynamically imported
@@ -138,11 +132,11 @@ function cspPolicy(convexOrigins: string): string {
   // and `import()`s a blob URL backed by the same buffer so a second
   // state-frame mount hits the in-realm module cache instead of
   // refetching. The remote URL never executes (we only fetch it).
-  // `*.convex.site` + the configured Convex origins cover multi-asset (code-split /
+  // The configured Convex origins also cover multi-asset (code-split /
   // Web Worker) design-system bundles: their entry + split chunks load via
-  // `import()` of the `/api/ds-assets/<id>/<hash>/…` HTTP route (Convex HTTP
-  // actions live on `*.convex.site`, or on the configured site URL). `worker-src` below also lists them for the module-worker script.
-  `script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: https://*.convex.cloud https://*.convex.site${convexOrigins} https://esm.sh https://cdn.tailwindcss.com`,
+  // `import()` of the `/api/ds-assets/<id>/<hash>/…` HTTP route on the
+  // configured site URL. `worker-src` below also lists them for the module-worker script.
+  `script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:${convexOrigins} https://esm.sh`,
   // CSP enforces resource type per directive: `style-src https:` only allows
   // HTTPS stylesheets (link rel=stylesheet / @import / inline `style=""`),
   // not arbitrary HTTPS scripts. Same for fonts. Honest threat assessment:
@@ -158,7 +152,7 @@ function cspPolicy(convexOrigins: string): string {
   "media-src 'self'",
   // The dev policy adds `ws://localhost:*` + `ws://127.0.0.1:*` below for
   // Vite HMR.
-  `connect-src 'self' https://*.convex.cloud https://*.convex.site${convexOrigins} wss://*.convex.cloud https://esm.sh`,
+  `connect-src 'self'${convexOrigins} https://esm.sh`,
   // `frame-src` must allow the cross-origin canvas iframe
   // (canvas.localhost in dev). The
   // canvas origin holds no secrets and isolates the JS attack surface
@@ -168,10 +162,10 @@ function cspPolicy(convexOrigins: string): string {
   "frame-ancestors 'none'",
   "form-action 'self'",
   "base-uri 'self'",
-  // `*.convex.site` + the configured Convex origins: a code-split DS bundle spawns its
+  // The configured Convex origins: a code-split DS bundle spawns its
   // worker as a module worker fetched from the `/api/ds-assets/` route (must be
   // a MODULE worker — browsers block classic workers loaded cross-origin).
-  `worker-src 'self' blob: https://*.convex.site${convexOrigins}`,
+  `worker-src 'self' blob:${convexOrigins}`,
   "manifest-src 'self'",
   "object-src 'none'",
 ].join('; ');
@@ -179,23 +173,15 @@ function cspPolicy(convexOrigins: string): string {
 
 // Injects the host page's <script type="importmap"> at index.html
 // transform time, derived from `src/adapters/hostPeers.ts` (issue #74's
-// single source of truth). Replaces the `<!--@host-peers-importmap-->`
+// single source of truth) with React and the routing libraries pointed at
+// /vendor/ (`pageImportmapEntries` in vite.vendor-modules.ts). Replaces the
+// `<!--@host-peers-importmap-->`
 // placeholder in index.html with the generated tag so the iframe srcdoc
 // builders and the host page can't drift on peer pins. Fires for both
 // `vite dev` (transformIndexHtml in middleware mode) and `vite build`
 // (HTML transform during bundling).
 function injectHostPeersImportmapPlugin(): Plugin {
-  const json = JSON.stringify(
-    { imports: buildImportmapEntries('react') },
-    null,
-    2,
-  )
-  const indent = '      '
-  const indented = json
-    .split('\n')
-    .map((line) => indent + line)
-    .join('\n')
-  const tag = `<script type="importmap">\n${indented}\n    </script>`
+  const tag = pageImportmapTag()
   return {
     name: 'statecraft:inject-host-peers-importmap',
     transformIndexHtml: {
@@ -294,7 +280,8 @@ export default defineConfig(({ mode }) => {
   cacheDir: 'node_modules/.vite/editor',
   plugins: [
     injectHostPeersImportmapPlugin(),
-    rewriteReactToEsmShPlugin(),
+    rewriteReactToVendorPlugin(),
+    vendorModulesPlugin(),
     serveBuiltinBundlesPlugin(),
     devCspPlugin(
       [env.VITE_CONVEX_URL, wsOf(env.VITE_CONVEX_URL), env.VITE_CONVEX_SITE_URL || dsAssetsTarget]

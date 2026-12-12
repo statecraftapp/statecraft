@@ -279,7 +279,7 @@ export interface DesignSystemAdapter {
     frameFonts?: FontSpec[];
     /**
      * Tailwind Play CDN configuration, if the design system opts in. The
-     * iframe loads `https://cdn.tailwindcss.com`, writes `tailwind.config`
+     * iframe loads the Play CDN script from `/vendor/`, writes `tailwind.config`
      * before eval, and injects a `<style type="text/tailwindcss">` for
      * user-defined utilities. Preflight works naturally because it only
      * affects the iframe document.

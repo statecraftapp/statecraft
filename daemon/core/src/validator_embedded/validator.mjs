@@ -12619,6 +12619,9 @@ const DEFAULT_VUE_VERSION = "3.5.47";
 function vueEsmUrl(version2) {
   return `https://esm.sh/vue@${version2}/dist/vue.esm-browser.prod.js`;
 }
+function vueSharedEsmUrl(version2) {
+  return `https://esm.sh/@vue/shared@${version2}`;
+}
 const VUE_PEERS = [
   {
     specifier: "vue",
@@ -12640,7 +12643,7 @@ const VUE_PEERS = [
     // `@vue/shared` inlined at one version beside a `vue` pinned at another is
     // a mismatch nothing would report.
     specifier: "@vue/shared",
-    importmapUrl: `https://esm.sh/@vue/shared@${DEFAULT_VUE_VERSION}`,
+    importmapUrl: vueSharedEsmUrl(DEFAULT_VUE_VERSION),
     externalSpec: "@vue/shared",
     locked: true,
     workerResolver: "worker-node"

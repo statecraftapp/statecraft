@@ -37,12 +37,12 @@ const WORKER_GUARD_SHIM = `<script>
 })();
 </script>`;
 
-const FONT_LINKS = `
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://api.fontshare.com/v2/css?f[]=switzer@400,500,600,700&display=swap" rel="stylesheet">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-`.trim();
+// Inter and JetBrains Mono, served from this page's origin (public/fonts/).
+// Absolute, because a srcdoc frame resolves URLs against `about:srcdoc` in
+// WebKit (issue #221).
+function fontLinks(): string {
+    return `<link href="${window.location.origin}/fonts/fonts.css" rel="stylesheet">`;
+}
 
 // `height: 100%` (not min-height) on html+body+#frame-root so `h-full` /
 // `min-h-full` inside the preview JSX resolve to the iframe's full height —
@@ -83,7 +83,11 @@ html, body {
 `.trim();
 }
 
-const TAILWIND_CDN = 'https://cdn.tailwindcss.com';
+// The Tailwind Play CDN script (v3.4.17), served from this page's origin
+// (public/vendor/). Absolute for the same WebKit reason as `fontLinks`.
+function tailwindScriptUrl(): string {
+    return `${window.location.origin}/vendor/tailwindcss-play-3.4.17.js`;
+}
 
 function escapeCDataClose(s: string): string {
     // Prevent a </script> or ]]> in user CSS from breaking out of the tag.
@@ -137,7 +141,7 @@ export function buildFrameSrcdoc(
         ${CUSTOM_ELEMENTS_DEDUPE_SHIM}
         ${HISTORY_SECURITY_ERROR_GUARD}
         ${OPAQUE_ORIGIN_URL_GUARD}
-        ${FONT_LINKS}
+        ${fontLinks()}
         ${customFonts}
         ${stylesheetLinks}
         <style>${buildBaseReset(options.scrollable ?? false)}</style>
@@ -188,7 +192,7 @@ function buildTailwindBlock(tw: NonNullable<DesignSystemAdapter['frameTailwind']
     const configScript = tw.config
         ? `<script>window.tailwind = window.tailwind || {}; window.tailwind.config = ${escapeCDataClose(JSON.stringify(tw.config))};</script>`
         : '';
-    const cdn = `<script src="${TAILWIND_CDN}"></script>`;
+    const cdn = `<script src="${tailwindScriptUrl()}"></script>`;
     const customCss = tw.customCss
         ? `<style type="text/tailwindcss">${escapeCDataClose(tw.customCss)}</style>`
         : '';

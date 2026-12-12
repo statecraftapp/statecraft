@@ -202,6 +202,11 @@ function StatusSection({ status }: { status: Status }) {
             subtitle="Lets the server read folders on people's computers during an import."
             badge={report.relay ? <Ok>Running</Ok> : <Warn>Stopped</Warn>}
           />
+          <IntegrationRow
+            divider
+            title="Open-source component libraries"
+            subtitle="The library templates load from public websites such as esm.sh. People need internet access to use them."
+          />
         </div>
       ) : (
         <Step>The server has not checked itself yet. It does this a few seconds after it starts.</Step>

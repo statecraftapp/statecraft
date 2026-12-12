@@ -21,9 +21,9 @@ const TRANSPARENT_1PX =
 /**
  * Drops @font-face blocks whose `unicode-range` excludes U+0041 (Latin "A").
  *
- * Every preview frame loads Switzer, Inter and JetBrains Mono from cross-origin
- * CDNs, and Google Fonts splits each weight into ~5 unicode-range subsets
- * (latin, latin-ext, cyrillic, greek, vietnamese). All of them get base64'd
+ * Every preview frame loads Inter (latin and latin-ext subsets) and JetBrains
+ * Mono, and design-system fonts from Google Fonts split each weight into ~5
+ * unicode-range subsets (latin, latin-ext, cyrillic, greek, vietnamese). All of them get base64'd
  * into the CSS, and that CSS is prepended to *every* capture's SVG. Untrimmed
  * that is several hundred KB per component, encodeURIComponent'd, N times.
  *

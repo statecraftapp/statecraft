@@ -67,10 +67,14 @@ Fonts committed in this repository are not under the MIT licence.
 | --- | --- | --- |
 | `extension/vendor/fonts/jetbrains-mono-500.woff2` | JetBrains Mono | SIL Open Font License 1.1. Text in `extension/vendor/fonts/LICENSE-JetBrainsMono.txt`. |
 | `extension/vendor/fonts/switzer-{400,500,600}.woff2` (not in this repository; downloaded by `extension/build.mjs` and embedded in the built extension) | Switzer, from Fontshare | ITF Free Font License: <https://www.fontshare.com/licenses/itf-ffl>. The licence does not allow the font files in a public repository, so each build fetches its own copy. |
+| `public/fonts/inter-latin-*-normal.woff2`, `public/fonts/inter-latin-ext-*-normal.woff2` | Inter, weights 300 to 700, from `@fontsource/inter` 5.2.8 (Google Fonts v20) | SIL Open Font License 1.1, copyright 2016 The Inter Project Authors. Text in `public/fonts/LICENSE-Inter.txt`. |
+| `public/fonts/JetBrainsMono-*.woff2` | JetBrains Mono, weights 300 to 700 | SIL Open Font License 1.1, copyright 2020 The JetBrains Mono Project Authors. Text in `public/fonts/LICENSE-JetBrainsMono.txt`. |
 
-The editor does not ship font files. It loads Switzer from `api.fontshare.com`
-and JetBrains Mono from `fonts.googleapis.com` at runtime
-(`src/ui/Root/global.css`).
+The editor and every preview frame load these fonts from their own origin
+through `public/fonts/fonts.css`. The editor does not ship Switzer, because
+its licence does not allow redistribution. The interface font stack
+(`--font-sans` in `src/ui/Root/chalk-tokens.css`) names Switzer first and uses
+Inter when Switzer is not installed.
 
 ## Code and build output in this repository
 
@@ -79,11 +83,19 @@ and JetBrains Mono from `fonts.googleapis.com` at runtime
 | `src/components/shadcn-ui/` | Components based on shadcn/ui (<https://github.com/shadcn-ui/ui>) | MIT, copyright (c) 2023 shadcn |
 | `public/builtin-css/heroui.css` | Tailwind output of the HeroUI plugin (`@heroui/react` 2.8.6), built by `scripts/regen-plugin-css.sh` | MIT (HeroUI, Tailwind CSS) |
 | `public/builtin-css/konsta.css` | Tailwind output of Konsta UI (`konsta` 3.1.4), built by `scripts/regen-plugin-css.sh` | MIT (Konsta UI, Tailwind CSS) |
+| `public/vendor/tailwindcss-play-3.4.17.js` | The Tailwind CSS Play CDN script, version 3.4.17, from `https://cdn.tailwindcss.com/3.4.17`. Preview frames load it from their own origin when a design system turns Tailwind on. | MIT (Tailwind CSS, copyright Tailwind Labs, Inc.), plus the licences of the packages it bundles, such as PostCSS (MIT) |
 | `daemon/core/src/*_embedded/*.mjs` | Bundles built from this repository's own scripts, including npm dependencies such as Babel | MIT (Statecraft), plus the licences of the bundled packages |
 
 `public/builtin-bundles/` is built by `npm run build:shadcn-bundle` and is not
 committed. It bundles shadcn/ui-based components with Radix UI (MIT) and Lucide
 icons (ISC).
+
+`/vendor/react@18.3.1/`, `/vendor/react-dom@18.3.1/`,
+`/vendor/react-router-dom@7.18.7/` and `/vendor/wouter@3.5.0/` are built from
+the installed npm packages by `vite.vendor-modules.ts` during every editor and
+canvas build, and are not committed. React and ReactDOM are MIT, copyright
+Facebook, Inc. and its affiliates. React Router is MIT, copyright React
+Training LLC, Remix Software Inc. and Shopify Inc. wouter is under the Unlicense.
 
 Built-in design systems listed in `convex/builtin/` load their packages from
 `esm.sh` at runtime. Statecraft does not redistribute them.

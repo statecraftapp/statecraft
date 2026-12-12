@@ -4,8 +4,9 @@
    <UiRoot> (Root.tsx). Nothing else in src/ imports CSS for the app; components
    carry their own CSS Modules. See .claude/docs/ui-library.md. */
 
-@import url('https://api.fontshare.com/v2/css?f[]=switzer@300,400,500,600,700&display=swap');
-@import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@300;400;500;600;700&display=swap');
+/* Inter and JetBrains Mono, served from this origin (public/fonts/). Switzer's
+   licence does not allow redistribution, so --font-sans falls back to Inter. */
+@import url('/fonts/fonts.css');
 /* Shared Chalk/Iron palette + spacing + type + vibrancy materials (issue #192).
    Also imported by src/marketing/landing.css and inlined by the Trace extension
    (extension/build.mjs). */
