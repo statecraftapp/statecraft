@@ -80,7 +80,11 @@ function sha256(buf: Buffer): string {
 export async function collectChangedFiles(
   repoRoot: string,
   baseHashes: Map<string, string>,
+  // Per-file ceiling. `null` (Local mode) means none; the relay path keeps
+  // the daemon's 2 MB.
+  opts: { maxFileBytes?: number | null } = {},
 ): Promise<{ files: LocalApplyFile[]; skippedNew: string[] }> {
+  const maxFileBytes = opts.maxFileBytes === undefined ? MAX_FILE_BYTES : opts.maxFileBytes;
   const files: LocalApplyFile[] = [];
   const skippedNew: string[] = [];
   for (const [rel, before] of baseHashes) {
@@ -96,7 +100,7 @@ export async function collectChangedFiles(
     }
     const after = sha256(buf);
     if (after === before) continue;
-    if (buf.byteLength > MAX_FILE_BYTES) {
+    if (maxFileBytes !== null && buf.byteLength > maxFileBytes) {
       skippedNew.push(rel);
       continue;
     }
@@ -269,5 +273,152 @@ export async function applyToLocalFolder(args: {
     } catch {
       /* ignore */
     }
+  }
+}
+
+// ---- Local mode: hand the change to the daemon through a directory ------------
+//
+// In Local mode the worker and the daemon are on the same machine, so the
+// change goes through a directory the daemon owns (`folderApplyDir` on the
+// run) instead of the relay. The steps are the same as above, and the daemon
+// still does every check and asks the user:
+//
+//   1. The daemon writes `daemon.json` and refreshes it while it waits.
+//   2. This side writes `plan.json`: paths and hashes, no content.
+//   3. The daemon checks the plan, asks the user, and writes `plan-result.json`.
+//   4. If accepted, this side writes the bodies under `staging/` and then
+//      `commit.json`.
+//   5. The daemon re-checks the staged bodies against the plan, writes them
+//      into the folder, and writes `result.json`.
+//
+// There is no file-count or size cap here; the relay's caps exist because of
+// its message size.
+
+/** How long to wait for the daemon to show it is watching the directory. */
+const MAILBOX_PAIR_WAIT_MS = 90_000;
+/** A heartbeat older than this means the daemon is not watching. */
+const MAILBOX_HEARTBEAT_STALE_MS = 15_000;
+/** How long the daemon may take to write the change once committed. */
+const MAILBOX_COMMIT_TIMEOUT_MS = 10 * 60_000;
+const MAILBOX_POLL_MS = 500;
+
+async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+  const tmp = `${file}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(value), 'utf8');
+  await fs.rename(tmp, file);
+}
+
+async function readJsonIfPresent(file: string): Promise<Record<string, unknown> | null> {
+  try {
+    return JSON.parse(await fs.readFile(file, 'utf8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function waitFor<T>(
+  check: () => Promise<T | null>,
+  timeoutMs: number,
+  pollMs = MAILBOX_POLL_MS,
+): Promise<T | null> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await check();
+    if (v !== null) return v;
+    if (Date.now() >= deadline) return null;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+export async function applyViaMailbox(args: {
+  applyDir: string;
+  runId: string;
+  files: LocalApplyFile[];
+  summary: string;
+  /** Test hook. */
+  timeouts?: { pairMs?: number; confirmMs?: number; commitMs?: number; pollMs?: number };
+}): Promise<LocalApplyResult> {
+  const { applyDir, runId, files, summary } = args;
+  const pollMs = args.timeouts?.pollMs ?? MAILBOX_POLL_MS;
+  if (files.length === 0) {
+    return { ok: false, written: [], message: 'No files changed, so there was nothing to apply.' };
+  }
+  const notWritten = (message: string): LocalApplyResult => ({ ok: false, written: [], message });
+  try {
+    const watching = await waitFor(async () => {
+      const hb = await readJsonIfPresent(path.join(applyDir, 'daemon.json'));
+      const at = typeof hb?.updatedAt === 'number' ? hb.updatedAt : 0;
+      return Date.now() - at <= MAILBOX_HEARTBEAT_STALE_MS ? true : null;
+    }, args.timeouts?.pairMs ?? MAILBOX_PAIR_WAIT_MS, pollMs);
+    if (!watching) {
+      return notWritten(
+        'Statecraft could not reach the app on this computer to confirm the change. Nothing was written. Open Statecraft, then try again.',
+      );
+    }
+
+    // -- Phase 1: propose. Metadata only. ------------------------------------
+    await fs.rm(path.join(applyDir, 'plan-result.json'), { force: true });
+    await fs.rm(path.join(applyDir, 'result.json'), { force: true });
+    await writeJsonAtomic(path.join(applyDir, 'plan.json'), {
+      summary,
+      files: files.map((f) => ({
+        rel: f.rel,
+        sha256Before: f.sha256Before,
+        sha256After: f.sha256After,
+        bytes: f.bytes,
+      })),
+    });
+    const plan = await waitFor(
+      () => readJsonIfPresent(path.join(applyDir, 'plan-result.json')),
+      args.timeouts?.confirmMs ?? CONFIRM_TIMEOUT_MS,
+      pollMs,
+    );
+    if (!plan) return notWritten('No one confirmed the change in time. Nothing was written.');
+    if (plan.status !== 'accepted') {
+      return {
+        ok: false,
+        written: [],
+        rejected: plan.rejectedPaths as LocalApplyResult['rejected'],
+        conflicts: plan.conflicts as string[] | undefined,
+        message: (plan.reason as string) ?? 'The change was not applied.',
+      };
+    }
+
+    // -- Phase 2: bodies, then commit. ---------------------------------------
+    const staging = path.join(applyDir, 'staging');
+    for (const f of files) {
+      const dest = path.resolve(staging, f.rel);
+      if (!dest.startsWith(staging + path.sep)) {
+        return notWritten(`Refusing to stage ${f.rel}: it is outside the staging directory. Nothing was written.`);
+      }
+      await fs.mkdir(path.dirname(dest), { recursive: true });
+      await fs.writeFile(dest, f.contents);
+    }
+    await writeJsonAtomic(path.join(applyDir, 'commit.json'), {});
+    const result = await waitFor(
+      () => readJsonIfPresent(path.join(applyDir, 'result.json')),
+      args.timeouts?.commitMs ?? MAILBOX_COMMIT_TIMEOUT_MS,
+      pollMs,
+    );
+    if (!result) {
+      return notWritten('The app on this computer did not report back after the change was approved. Check the folder with `git diff`.');
+    }
+    const written = (result.written as string[]) ?? [];
+    if (result.status === 'applied') {
+      return { ok: true, written, journalPath: result.journalPath as string | undefined };
+    }
+    return {
+      ok: false,
+      written,
+      journalPath: result.journalPath as string | undefined,
+      message:
+        (result.reason as string) ??
+        `Applied ${written.length} of ${files.length} files before stopping.`,
+    };
+  } catch (err) {
+    log.error('apply_local (mailbox) failed', { runId, error: String(err) });
+    return notWritten(
+      `Couldn't hand the change to the app on this computer: ${err instanceof Error ? err.message : String(err)}. Nothing was written.`,
+    );
   }
 }

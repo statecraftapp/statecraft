@@ -11,7 +11,7 @@ import {
 } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
-import { mintFolderGrant } from './lib/folderRelay';
+import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { parseOwnerRepo } from './lib/repoPath';
 import { gitRepoSourceFields } from './repoSourceFields';
@@ -197,14 +197,21 @@ export const create = mutation({
 // mints a fresh rendezvous secret, stores only its hash on the row, and hands
 // back the plaintext + the relay endpoint exactly once.
 export const authorizeFolderServe = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
+  // `localPath` is Local mode only: the daemon records the folder's path and
+  // the worker reads it directly, with no relay. See `recordLocalFolder`.
+  args: { runId: runIdArg, localPath: v.optional(v.string()) },
+  handler: async (ctx, { runId, localPath }) => {
     const row = await requireRunOfKind(ctx, runId, KIND);
     // Any workspace member could read the run, but only its owner may serve
     // files from their own machine for it — bind the serve grant to userId.
     const member = await requireMembership(ctx, row.workspaceId, 'editor');
     if (row.userId !== member.userId) {
       throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'journey-import' });
+    }
+    if (localPath !== undefined) {
+      const fields = recordLocalFolder(row, 'journey-import', localPath);
+      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: Date.now() });
+      return { runId, direct: true as const };
     }
     // Folder-kind / not-terminal / relay-configured checks + secret minting are
     // shared with DS import — see convex/lib/folderRelay.ts.

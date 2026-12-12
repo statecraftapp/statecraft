@@ -6,7 +6,8 @@
 //
 //   convex-local-backend   Convex's open-source backend (SQLite + files on disk)
 //   worker                 services/journey-worker, polling for agent runs
-//   relay                  services/relay, for folder imports
+//   relay                  services/relay, for folder imports (team server
+//                          only; on one machine the worker reads the folder)
 //   editor + canvas        the prebuilt web app
 //   sync (--sync)          `statecraft sync --local`, folder sync into
 //                          ~/Statecraft; one machine only
@@ -673,7 +674,9 @@ async function main() {
     DS_ASSET_BASE_URL: canvasOrigin,
     AGENT_KEY_ENC_SECRET: secrets.agentKeyEncSecret,
     JOURNEY_GH_TOKEN_KEY: secrets.githubTokenKey,
-    FOLDER_RELAY_URL: publicRelayUrl,
+    // On one machine the daemon records the folder's path and the worker
+    // reads it from disk, so there is no relay.
+    FOLDER_RELAY_URL: server ? publicRelayUrl : null,
     FOLDER_RELAY_VERIFY_SECRET: secrets.relayVerifySecret,
     DEV_SERVER_ACCESS_SECRET: server ? secrets.devServerAccessSecret : null,
     ...operatorEnv,
@@ -720,19 +723,21 @@ async function main() {
     // their own if this launcher dies without stopping them.
     const exitWithParent = path.join(bundle, 'exit-with-parent.mjs');
     const relayScript = path.join(bundle, 'relay', 'relay.mjs');
-    startChild('relay', process.execPath, ['--import', exitWithParent, relayScript], {
-      cwd: path.join(bundle, 'relay'),
-      env: {
-        PORT: String(relayPort),
-        HOST: '127.0.0.1',
-        CONVEX_SITE_URL: internalSiteUrl,
-        FOLDER_RELAY_VERIFY_SECRET: secrets.relayVerifySecret,
-      },
-      logsDir: p.logs,
-      restart: true,
-      identity: server ? relayIdentity() : {},
-      match: relayScript,
-    });
+    if (server) {
+      startChild('relay', process.execPath, ['--import', exitWithParent, relayScript], {
+        cwd: path.join(bundle, 'relay'),
+        env: {
+          PORT: String(relayPort),
+          HOST: '127.0.0.1',
+          CONVEX_SITE_URL: internalSiteUrl,
+          FOLDER_RELAY_VERIFY_SECRET: secrets.relayVerifySecret,
+        },
+        logsDir: p.logs,
+        restart: true,
+        identity: relayIdentity(),
+        match: relayScript,
+      });
+    }
     const workerDir = path.join(bundle, 'worker', 'services', 'journey-worker');
     startChild('worker', process.execPath, ['--import', exitWithParent, '--import', 'tsx', 'src/boot.ts'], {
       cwd: workerDir,
@@ -741,7 +746,7 @@ async function main() {
         CONVEX_SERVICE_TOKEN: minted.token,
         MAX_PARALLEL_RUNS: parallelRuns,
         WORKER_NAME: server ? 'server' : 'local',
-        FOLDER_RELAY_URL: internalRelayUrl,
+        ...(server ? { FOLDER_RELAY_URL: internalRelayUrl } : {}),
         STATECRAFT_APP_URL: editorOrigin,
         STATECRAFT_BIN: process.env.STATECRAFT_BIN ?? 'statecraft',
         STATECRAFT_HOSTED_DIR: p.hosted,
@@ -749,6 +754,20 @@ async function main() {
         // Browsers reach dev servers through the front port's `/dev/` route.
         ...(server ? { STATECRAFT_DEV_SERVER_PROXY: '1' } : {}),
         ...(allowPrivateHosts ? { STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' } : {}),
+        // On one machine the worker reads chosen folders from disk, keeps
+        // clones in the data directory, and runs git with the user's own SSH
+        // agent and git config. A team server passes none of these.
+        ...(server
+          ? {}
+          : {
+              LOCAL_SINGLE_USER: '1',
+              STATECRAFT_CACHE_DIR: p.cache,
+              ...Object.fromEntries(
+                ['SSH_AUTH_SOCK', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL', 'XDG_CONFIG_HOME']
+                  .filter((k) => process.env[k])
+                  .map((k) => [k, process.env[k]]),
+              ),
+            }),
         // The shared fallback key, if the operator set one. The worker strips
         // it from everything it spawns (services/journey-worker/src/childEnv.ts).
         ...(process.env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY } : {}),

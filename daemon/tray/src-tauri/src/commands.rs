@@ -905,6 +905,16 @@ pub async fn start_folder_import_serve(
     state
         .record_folder_import_path(run_id.clone(), folder.clone())
         .await;
+    // Local mode: the worker on this machine reads the folder directly, so
+    // the path goes on the run and the app does not need to stay open.
+    if statecraft_sync_core::folder_serve::record_local_folder_if_local(
+        &client, &run_id, &kind, &folder,
+    )
+    .await
+    .map_err(|e| format!("Could not start serving the folder: {e:#}"))?
+    {
+        return Ok(());
+    }
     spawn_folder_serve_authorized(client, run_id, kind, folder).await
 }
 
@@ -959,6 +969,26 @@ pub async fn resume_folder_import_serve(
         .build_client()
         .await
         .ok_or_else(|| "Not signed in".to_string())?;
+    let kind = run_kind.unwrap_or_else(|| "designSystem".to_string());
+    // Local mode: the run already carries the folder's path, so there is
+    // nothing to re-serve and no reason to ask for the folder again. A path
+    // this session still knows is recorded again; otherwise the worker reads
+    // the recorded one and names it if it has gone.
+    let local = client
+        .local_single_user()
+        .await
+        .map_err(|e| format!("Could not start serving the folder: {e:#}"))?;
+    if local {
+        if let Some(folder) = state.folder_import_path(&run_id).await {
+            if folder.is_dir() {
+                client
+                    .record_local_folder(&run_id, &kind, &folder, None)
+                    .await
+                    .map_err(|e| format!("Could not start serving the folder: {e:#}"))?;
+            }
+        }
+        return Ok(());
+    }
     let Some(folder) = state.folder_import_path(&run_id).await else {
         return Err("NEEDS_REPICK".to_string());
     };
@@ -968,7 +998,6 @@ pub async fn resume_folder_import_serve(
     if !folder.is_dir() || !state.is_authorized_import_root(&folder).await {
         return Err("NEEDS_REPICK".to_string());
     }
-    let kind = run_kind.unwrap_or_else(|| "designSystem".to_string());
     spawn_folder_serve_authorized(client, run_id, kind, folder).await
 }
 
@@ -1126,6 +1155,16 @@ pub async fn serve_folder_for_design_system(
     // every serve still runs the full read filter regardless.
     state.record_import_root(entry.root.clone()).await;
     let folder = entry.root;
+    // Local mode: the worker reads the bound folder directly from its path on
+    // the run, so nothing is served.
+    if statecraft_sync_core::folder_serve::record_local_folder_if_local(
+        &client, &run_id, &run_kind, &folder,
+    )
+    .await
+    .map_err(|e| format!("Could not start serving the folder: {e:#}"))?
+    {
+        return Ok(());
+    }
     tauri::async_runtime::spawn(async move {
         if let Err(err) = statecraft_sync_core::folder_serve::serve_folder_run(
             &client, &run_id, &run_kind, &folder,
@@ -1245,6 +1284,33 @@ pub async fn start_component_apply(
         confirmed: false,
         confirm,
     };
+
+    // Local mode: the worker on this machine reads the folder itself and hands
+    // its change over through a mailbox. The same vetting and the same native
+    // confirmation run here before anything is written.
+    if client.local_single_user().await.map_err(|e| format!("{e:#}"))? {
+        let mailbox =
+            statecraft_sync_core::folder_apply::apply_state_dir("apply-mailbox", &run_id)
+                .map_err(|e| format!("{e:#}"))?;
+        statecraft_sync_core::folder_serve::prepare_apply_mailbox(&mailbox)
+            .map_err(|e| format!("{e:#}"))?;
+        let canonical = std::fs::canonicalize(&folder)
+            .map_err(|_| format!("Not a folder: {}", folder.display()))?;
+        client
+            .record_local_folder(&run_id, "componentApply", &canonical, Some(&mailbox))
+            .await
+            .map_err(|e| format!("Could not start serving the folder: {e:#}"))?;
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = statecraft_sync_core::folder_serve::apply_via_mailbox(
+                &canonical, &run_id, &mailbox, session,
+            )
+            .await
+            {
+                tracing::warn!(run_id, error = format!("{err:#}"), "folder-apply ended with error");
+            }
+        });
+        return Ok(());
+    }
 
     tauri::async_runtime::spawn(async move {
         if let Err(err) = statecraft_sync_core::folder_serve::serve_folder_run_with_mode(

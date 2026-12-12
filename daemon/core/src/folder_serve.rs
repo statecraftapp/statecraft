@@ -46,7 +46,8 @@ use serde_json::{json, Value};
 
 use crate::convex_client::{ConvexHttpClient, FolderServeGrant};
 use crate::folder_apply::{
-    check_preconditions, commit_staged, sha256_hex, vet_plan, ApplySession, PlannedFile, ServeMode,
+    check_preconditions, commit_staged, sha256_hex, vet_plan_with_limits, ApplyLimits, ApplySession,
+    PlannedFile, ServeMode,
 };
 use crate::relay_client::RelayConnection;
 
@@ -337,7 +338,9 @@ async fn serve_inner(
             "apply_plan" => {
                 let id = frame.get("id").cloned().unwrap_or(Value::Null);
                 if let ServeMode::Apply(session) = &mut mode {
-                    let resp = handle_apply_plan(&root, &allowed, session, &frame, id).await;
+                    let limits = Some(ApplyLimits::RELAY);
+                    let resp =
+                        handle_apply_plan(&root, &allowed, session, &frame, id, limits).await;
                     if let Err(e) = conn.send_json(&resp).await {
                         tracing::warn!(run_id, error = %e, "folder-apply: send failed");
                         break;
@@ -378,6 +381,230 @@ async fn serve_inner(
     }
     tracing::info!(run_id, attempts_left, "folder-apply: worker disconnected, waiting for it to come back");
     }
+    Ok(())
+}
+
+// ---- Local mode -------------------------------------------------------------
+//
+// In Local mode the worker runs on this machine. It reads the chosen folder
+// directly, so nothing is served over the relay. The daemon records the
+// folder's canonical path on the run, and that is the only fact the worker
+// uses to find it.
+//
+// Write-back still goes through the daemon, because the daemon is what vets
+// the paths and asks the user. The two sides talk through a mailbox directory
+// the daemon owns (`apply_state_dir("apply-mailbox", run_id)`), recorded on the
+// run next to the path. Every file is written to `<name>.tmp` and renamed:
+//
+//   1. The daemon clears the mailbox and keeps `daemon.json` fresh
+//      (`{"pid", "updatedAt"}`, every 2 s) while it waits.
+//   2. The worker writes `plan.json`: `{"summary", "files": [PlannedFile]}`.
+//   3. The daemon claims it (renames it to `plan.claimed.json`), runs the same
+//      vetting, staleness check and confirmation as the relay path, with no
+//      size caps, and writes `plan-result.json`.
+//   4. On `accepted`, the worker writes each body to `staging/<rel>` and then
+//      `commit.json`. The daemon re-hashes the staged bodies, commits them, and
+//      writes `result.json`. On anything else the exchange ends there.
+
+/// Local mode: record `folder` on the run so the worker on this machine reads
+/// it directly. Returns `false` on a team server. Nothing is recorded there and
+/// the caller serves over the relay as before.
+pub async fn record_local_folder_if_local(
+    client: &ConvexHttpClient,
+    run_id: &str,
+    run_kind: &str,
+    folder: &Path,
+) -> Result<bool> {
+    if !client
+        .local_single_user()
+        .await
+        .context("asking the server whether it runs in Local mode")?
+    {
+        return Ok(false);
+    }
+    let root = std::fs::canonicalize(folder)
+        .with_context(|| format!("resolving folder {}", folder.display()))?;
+    if !root.is_dir() {
+        return Err(anyhow!("{} is not a directory", root.display()));
+    }
+    client.record_local_folder(run_id, run_kind, &root, None).await?;
+    Ok(true)
+}
+
+const MAILBOX_HEARTBEAT: &str = "daemon.json";
+const MAILBOX_STALE: &[&str] = &[
+    "plan.json",
+    "plan.claimed.json",
+    "plan-result.json",
+    "commit.json",
+    "commit.claimed.json",
+    "result.json",
+];
+
+/// How long each step of the mailbox exchange waits.
+#[derive(Debug, Clone, Copy)]
+pub struct MailboxWaits {
+    /// For the worker's plan. The run reads, edits and verifies first.
+    pub plan: std::time::Duration,
+    /// For the bodies, once the user has approved.
+    pub commit: std::time::Duration,
+    pub poll: std::time::Duration,
+    pub heartbeat: std::time::Duration,
+}
+
+impl MailboxWaits {
+    pub const DEFAULT: MailboxWaits = MailboxWaits {
+        plan: std::time::Duration::from_secs(2 * 60 * 60),
+        commit: std::time::Duration::from_secs(10 * 60),
+        poll: std::time::Duration::from_millis(500),
+        heartbeat: std::time::Duration::from_secs(2),
+    };
+}
+
+fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_vec(value)?)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    Ok(())
+}
+
+fn write_heartbeat(mailbox: &Path) -> Result<()> {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    write_json_atomic(
+        &mailbox.join(MAILBOX_HEARTBEAT),
+        &json!({ "pid": std::process::id(), "updatedAt": now_ms }),
+    )
+}
+
+/// Create the mailbox, clear what an earlier exchange left behind, and write
+/// the first heartbeat. Call before recording the mailbox on the run, so a
+/// worker that finds it there also finds the daemon waiting.
+pub fn prepare_apply_mailbox(mailbox: &Path) -> Result<()> {
+    std::fs::create_dir_all(mailbox)
+        .with_context(|| format!("creating {}", mailbox.display()))?;
+    for name in MAILBOX_STALE {
+        let _ = std::fs::remove_file(mailbox.join(name));
+    }
+    let _ = std::fs::remove_dir_all(mailbox.join("staging"));
+    write_heartbeat(mailbox)
+}
+
+/// Wait for a file to appear, then claim it by renaming. `None` on timeout.
+async fn wait_and_claim(
+    from: &Path,
+    to: &Path,
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+) -> Option<Value> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if std::fs::rename(from, to).is_ok() {
+            let parsed = std::fs::read(to)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            return Some(parsed.unwrap_or_else(|| json!({ "malformed": true })));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// Local mode write-back: answer one plan through the mailbox. See the
+/// section comment above for the protocol. Call [`prepare_apply_mailbox`]
+/// first.
+pub async fn apply_via_mailbox(
+    root: &Path,
+    run_id: &str,
+    mailbox: &Path,
+    session: ApplySession,
+) -> Result<()> {
+    apply_via_mailbox_with(root, run_id, mailbox, session, MailboxWaits::DEFAULT).await
+}
+
+/// As [`apply_via_mailbox`], with the waits as a parameter.
+pub async fn apply_via_mailbox_with(
+    root: &Path,
+    run_id: &str,
+    mailbox: &Path,
+    mut session: ApplySession,
+    waits: MailboxWaits,
+) -> Result<()> {
+    let root = std::fs::canonicalize(root)
+        .with_context(|| format!("resolving folder {}", root.display()))?;
+    // The uncapped allow-set from the same walk the read path uses. A path the
+    // worker could not have read can never be written.
+    let allowed = build_manifest(&root).allowed;
+    session.staging_dir = mailbox.join("staging");
+
+    let beat_dir = mailbox.to_path_buf();
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            if let Err(e) = write_heartbeat(&beat_dir) {
+                tracing::warn!(error = %e, "folder-apply: heartbeat write failed");
+            }
+            tokio::time::sleep(waits.heartbeat).await;
+        }
+    });
+
+    let outcome = mailbox_exchange(&root, run_id, mailbox, &allowed, &mut session, waits).await;
+
+    heartbeat.abort();
+    let _ = heartbeat.await;
+    let _ = std::fs::remove_file(mailbox.join(MAILBOX_HEARTBEAT));
+    outcome
+}
+
+async fn mailbox_exchange(
+    root: &Path,
+    run_id: &str,
+    mailbox: &Path,
+    allowed: &HashSet<String>,
+    session: &mut ApplySession,
+    waits: MailboxWaits,
+) -> Result<()> {
+    let Some(plan) = wait_and_claim(
+        &mailbox.join("plan.json"),
+        &mailbox.join("plan.claimed.json"),
+        waits.plan,
+        waits.poll,
+    )
+    .await
+    else {
+        tracing::info!(run_id, "folder-apply: no plan arrived, stopping");
+        return Ok(());
+    };
+    let resp = if plan.get("malformed").is_some() {
+        json!({ "type": "apply_plan_result", "id": Value::Null,
+            "status": "rejected", "reason": "malformed plan" })
+    } else {
+        handle_apply_plan(root, allowed, session, &plan, Value::Null, None).await
+    };
+    write_json_atomic(&mailbox.join("plan-result.json"), &resp)?;
+    if resp.get("status").and_then(|s| s.as_str()) != Some("accepted") {
+        return Ok(());
+    }
+
+    if wait_and_claim(
+        &mailbox.join("commit.json"),
+        &mailbox.join("commit.claimed.json"),
+        waits.commit,
+        waits.poll,
+    )
+    .await
+    .is_none()
+    {
+        tracing::info!(run_id, "folder-apply: the change was approved but never arrived");
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(mailbox.join("commit.claimed.json"));
+    let result = handle_apply_commit(root, run_id, session, Value::Null);
+    write_json_atomic(&mailbox.join("result.json"), &result)?;
     Ok(())
 }
 
@@ -1045,6 +1272,7 @@ async fn handle_apply_plan(
     session: &mut ApplySession,
     frame: &Value,
     id: Value,
+    limits: Option<ApplyLimits>,
 ) -> Value {
     let files: Vec<PlannedFile> = match frame.get("files").cloned() {
         Some(v) => match serde_json::from_value(v) {
@@ -1060,7 +1288,8 @@ async fn handle_apply_plan(
         }
     };
 
-    let rejected = vet_plan(&files, allowed, session.allowed_prefixes.as_deref());
+    let rejected =
+        vet_plan_with_limits(&files, allowed, session.allowed_prefixes.as_deref(), limits);
     if !rejected.is_empty() {
         // Log the per-path reasons here, on the machine that made the decision.
         // The wire summary is deliberately coarse, and this is the only place
@@ -1601,5 +1830,172 @@ mod tests {
         // confirming the base64 branch ran rather than the text one.
         let text_resp = handle_read(&root, &allowed, "logo.woff2", 0, false, json!(2));
         assert!(text_resp.get("totalChars").is_some());
+    }
+
+    /// The worker keeps its own copy of these rules
+    /// (`services/journey-worker/src/folderFilter.ts`) and tests it against the
+    /// same file, so a rule changed on one side fails a test on the other.
+    #[test]
+    fn filter_rules_match_the_shared_cases() {
+        let cases: Value = serde_json::from_str(include_str!("folder_filter_cases.json")).unwrap();
+        let names = |key: &str| -> Vec<String> {
+            cases[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect()
+        };
+        let own = |list: &[&str]| -> Vec<String> { list.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(names("ignoredDirNames"), own(crate::workspace_watcher::IGNORED_DIR_NAMES));
+        assert_eq!(names("yarnServedSubdirs"), own(YARN_SERVED_SUBDIRS));
+        assert_eq!(names("nxPrunedSubdirs"), own(NX_PRUNED_SUBDIRS));
+        for case in cases["sensitive"].as_array().unwrap() {
+            let (rel, want) = (case[0].as_str().unwrap(), case[1].as_bool().unwrap());
+            assert_eq!(is_sensitive_rel(rel), want, "sensitive: {rel}");
+        }
+        for case in cases["pruned"].as_array().unwrap() {
+            let (rel, want) = (case[0].as_str().unwrap(), case[1].as_bool().unwrap());
+            assert_eq!(is_pruned_rel(Path::new(rel)), want, "pruned: {rel}");
+        }
+    }
+
+    // ---- Local-mode write-back mailbox ----
+
+    const FAST: MailboxWaits = MailboxWaits {
+        plan: std::time::Duration::from_secs(10),
+        commit: std::time::Duration::from_secs(10),
+        poll: std::time::Duration::from_millis(20),
+        heartbeat: std::time::Duration::from_millis(50),
+    };
+
+    fn yes_session() -> ApplySession {
+        ApplySession {
+            allowed_prefixes: Some(vec!["src".to_string()]),
+            staging_dir: PathBuf::new(),
+            plan: Vec::new(),
+            confirmed: false,
+            confirm: std::sync::Arc::new(|_files| {
+                Box::pin(async { true })
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
+            }),
+        }
+    }
+
+    fn planned(rel: &str, before: &[u8], after: &[u8]) -> Value {
+        json!({
+            "rel": rel,
+            "sha256Before": sha256_hex(before),
+            "sha256After": sha256_hex(after),
+            "bytes": after.len(),
+        })
+    }
+
+    async fn wait_for(path: &Path) -> Value {
+        for _ in 0..400 {
+            if let Ok(b) = fs::read(path) {
+                if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                    return v;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("{} never appeared", path.display());
+    }
+
+    fn write_atomic(path: &Path, v: &Value) {
+        write_json_atomic(path, v).unwrap();
+    }
+
+    #[tokio::test]
+    async fn mailbox_applies_an_approved_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/Button.tsx"), b"old").unwrap();
+        let mailbox = tmp.path().join("mailbox");
+        prepare_apply_mailbox(&mailbox).unwrap();
+        assert!(mailbox.join("daemon.json").is_file());
+
+        let task = tokio::spawn({
+            let (root, mailbox) = (root.clone(), mailbox.clone());
+            async move {
+                apply_via_mailbox_with(&root, "run1", &mailbox, yes_session(), FAST).await
+            }
+        });
+
+        write_atomic(
+            &mailbox.join("plan.json"),
+            &json!({ "summary": "s", "files": [planned("src/Button.tsx", b"old", b"new")] }),
+        );
+        let plan = wait_for(&mailbox.join("plan-result.json")).await;
+        assert_eq!(plan["status"], "accepted", "{plan}");
+        fs::create_dir_all(mailbox.join("staging/src")).unwrap();
+        fs::write(mailbox.join("staging/src/Button.tsx"), b"new").unwrap();
+        write_atomic(&mailbox.join("commit.json"), &json!({}));
+        let result = wait_for(&mailbox.join("result.json")).await;
+        assert_eq!(result["status"], "applied", "{result}");
+        task.await.unwrap().unwrap();
+        assert_eq!(fs::read(root.join("src/Button.tsx")).unwrap(), b"new");
+        assert!(!mailbox.join("daemon.json").exists(), "the heartbeat goes when the loop ends");
+    }
+
+    #[tokio::test]
+    async fn mailbox_rejects_a_drifted_or_out_of_scope_plan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/Button.tsx"), b"edited since").unwrap();
+        fs::write(root.join("README.md"), b"x").unwrap();
+        let mailbox = tmp.path().join("mailbox");
+        prepare_apply_mailbox(&mailbox).unwrap();
+        let task = tokio::spawn({
+            let (root, mailbox) = (root.clone(), mailbox.clone());
+            async move {
+                apply_via_mailbox_with(&root, "run2", &mailbox, yes_session(), FAST).await
+            }
+        });
+        write_atomic(
+            &mailbox.join("plan.json"),
+            &json!({ "summary": "s", "files": [planned("README.md", b"x", b"y")] }),
+        );
+        let plan = wait_for(&mailbox.join("plan-result.json")).await;
+        assert_eq!(plan["status"], "rejected", "{plan}");
+        task.await.unwrap().unwrap();
+        assert_eq!(fs::read(root.join("README.md")).unwrap(), b"x");
+
+        // A second exchange: in scope, but the file changed underneath.
+        prepare_apply_mailbox(&mailbox).unwrap();
+        let task = tokio::spawn({
+            let (root, mailbox) = (root.clone(), mailbox.clone());
+            async move {
+                apply_via_mailbox_with(&root, "run2", &mailbox, yes_session(), FAST).await
+            }
+        });
+        write_atomic(
+            &mailbox.join("plan.json"),
+            &json!({ "summary": "s", "files": [planned("src/Button.tsx", b"old", b"new")] }),
+        );
+        let plan = wait_for(&mailbox.join("plan-result.json")).await;
+        assert_eq!(plan["status"], "rejected");
+        assert_eq!(plan["conflicts"][0], "src/Button.tsx");
+        task.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn mailbox_vetting_has_no_size_caps() {
+        let allowed: HashSet<String> = (0..65).map(|i| format!("src/f{i}.ts")).collect();
+        let prefixes = vec!["src".to_string()];
+        let plan: Vec<PlannedFile> = (0..65)
+            .map(|i| PlannedFile {
+                rel: format!("src/f{i}.ts"),
+                sha256_before: String::new(),
+                sha256_after: String::new(),
+                bytes: 3_000_000,
+            })
+            .collect();
+        assert!(!vet_plan_with_limits(&plan, &allowed, Some(&prefixes), Some(ApplyLimits::RELAY))
+            .is_empty());
+        assert!(vet_plan_with_limits(&plan, &allowed, Some(&prefixes), None).is_empty());
     }
 }

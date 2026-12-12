@@ -20,6 +20,8 @@ export function layout(dataDir) {
     // Repos the worker keeps to run design systems' dev servers. On the data
     // volume, so the dev servers come back after a restart or redeploy.
     hosted: path.join(dataDir, 'hosted'),
+    // The worker's kept repository clones and design-system build output.
+    cache: path.join(dataDir, 'cache'),
   };
 }
 

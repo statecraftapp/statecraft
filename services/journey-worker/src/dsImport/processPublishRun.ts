@@ -34,6 +34,14 @@ import {
 } from '../repoIngest/git.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
+import { outOfFolderArgs } from './bundlerRunner.js';
+import {
+  LocalFolderMissingError,
+  localBuildDir,
+  localFolderPathFor,
+  resolveLocalFolder,
+} from '../localFolder.js';
+import { workerCacheDir } from '../config.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 
 const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
@@ -84,7 +92,23 @@ export async function processPublishRun(
   // against a real tree exactly like the clone path.
   let cloneDir: string;
   let cleanupClone: () => Promise<void> = async () => undefined;
-  if (run.repoSource.kind === 'folder') {
+  // Local mode: publish builds the user's folder in place, writing only into
+  // this Statecraft-owned directory. See `localFolder.ts`.
+  let buildDir: string | undefined;
+  const localPath = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
+  if (localPath) {
+    try {
+      cloneDir = await resolveLocalFolder(localPath);
+      buildDir = await localBuildDir(workerCacheDir(), run._id);
+    } catch (err) {
+      await failTerminal(
+        err instanceof Error ? err.message : String(err),
+        err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
+      );
+      return;
+    }
+    log.info('ds-publish: building local folder in place', { runId: run._id, repoRoot: cloneDir });
+  } else if (run.repoSource.kind === 'folder') {
     if (!folderRelayUrl) {
       await failTerminal(
         'This worker is not configured for folder import (FOLDER_RELAY_URL is unset).',
@@ -217,8 +241,8 @@ export async function processPublishRun(
         manifestPath,
       });
     } else {
-      manifestPath = path.join(cloneDir, '_statecraft_publish.yaml');
-      dsYamlPath = path.join(cloneDir, '_dsyaml.yaml');
+      manifestPath = path.join(buildDir ?? cloneDir, '_statecraft_publish.yaml');
+      dsYamlPath = path.join(buildDir ?? cloneDir, '_dsyaml.yaml');
       const statecraftYaml = run.generatedManifest?.statecraftYaml;
       const dsYaml = run.generatedManifest?.dsYaml;
       if (!statecraftYaml || !dsYaml) {
@@ -239,6 +263,7 @@ export async function processPublishRun(
       prepared.slug,
       run.proposedConfig ?? {},
     );
+    if (buildDir) args.push(...outOfFolderArgs(cloneDir, buildDir));
     log.info('ds-publish: invoking statecraft publish (real)', {
       runId: run._id,
       bin: BIN,

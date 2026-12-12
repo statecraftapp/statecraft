@@ -31,7 +31,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership, requireMembershipForUser } from './workspaces';
 import { resolveBearerToken } from './workspaceApiTokens';
 import { throwAppError } from './lib/appErrors';
-import { mintFolderGrant } from './lib/folderRelay';
+import { checkLocalPath, mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { parseDs } from './lib/dsScope';
 import { patchRun, requireRunOfKind } from './lib/runs';
@@ -271,14 +271,37 @@ export const clearAllViaToken = mutation({
  * compromised server could mint this grant and still not get a byte written.
  */
 export const authorizeFolderApply = mutation({
-  args: { runId: v.id('runs') },
-  handler: async (ctx, { runId }) => {
+  // Local mode only: `localPath` is the folder and `localApplyDir` is the
+  // daemon's own directory where the worker leaves the proposed change for it.
+  // The daemon still checks the change and asks the user before writing.
+  args: {
+    runId: v.id('runs'),
+    localPath: v.optional(v.string()),
+    localApplyDir: v.optional(v.string()),
+  },
+  handler: async (ctx, { runId, localPath, localApplyDir }) => {
     const run = await requireRunOfKind(ctx, runId, 'export');
     const member = await requireMembership(ctx, run.workspaceId, 'editor');
     // Bound to the person who started the run rather than to any member: this
     // writes to one specific machine, and it should be that person's machine.
     if (run.userId !== member.userId) {
       throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'export' });
+    }
+    if (localPath !== undefined) {
+      if (localApplyDir === undefined) {
+        throwAppError('VALIDATION', { resource: 'component-apply', hint: 'no-apply-dir' });
+      }
+      const fields = recordLocalFolder(
+        { repoSource: { kind: 'folder' }, status: run.status },
+        'component-apply',
+        localPath,
+      );
+      await patchRun(ctx, runId, 'export', {
+        ...fields,
+        folderApplyDir: checkLocalPath(localApplyDir, 'component-apply'),
+        updatedAt: Date.now(),
+      });
+      return { runId, direct: true as const };
     }
     const grant = await mintFolderGrant(
       // A run created before issue #244 has no `repoSource`; a local apply is

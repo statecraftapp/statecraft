@@ -51,7 +51,7 @@ use crate::importer::uploader::{
     check_bundle_asset_count, check_bundle_size, check_bundle_total_size,
 };
 use crate::importer::ImportError;
-use crate::live_source::manifest::{load_manifest, ManifestError};
+use crate::live_source::manifest::{load_manifest_with_root, ManifestError};
 use crate::live_source::scope_detect;
 
 /// Which slice of the publish pipeline to run. Three modes, three cost
@@ -145,6 +145,14 @@ pub struct CiPublishSpec {
     /// `--emit-css <path>` (BuildOnly only): companion to `emit_bundle_js`
     /// for the bundle's CSS. Only written when the build produced CSS bytes.
     pub emit_bundle_css: Option<PathBuf>,
+    /// `--repo-root <dir>`: the repository the manifest describes. Relative
+    /// paths in the manifest resolve against it, and it is the build's root.
+    /// `None` means the manifest's own directory. Set when the manifest lives
+    /// outside the repository, so the build writes nothing into it.
+    pub repo_root: Option<PathBuf>,
+    /// `--scratch-dir <dir>`: the build scratch directory, used as given. `None`
+    /// means `<root>/.statecraft-ci-build/<slug>`.
+    pub scratch_dir: Option<PathBuf>,
 }
 
 /// Non-fatal issue surfaced alongside a successful publish. Bundle is live
@@ -310,7 +318,7 @@ pub async fn run_ci_publish(
 ) -> Result<PublishOutcome, CiPublishError> {
     let start = Instant::now();
 
-    let manifest = load_manifest(&spec.manifest_path)?;
+    let manifest = load_manifest_with_root(&spec.manifest_path, spec.repo_root.as_deref())?;
 
     // The yaml that gets uploaded onto the row. `--yaml-for-row` (DS-import
     // worker flow) overrides; otherwise strip every CI-only block from the
@@ -445,11 +453,15 @@ pub async fn run_ci_publish(
     // manifest. The bundler resolves vite.config + node_modules from here;
     // monorepos can override with `--install-cwd` for the install step
     // separately.
-    let repo_root = manifest
-        .path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    // `--repo-root` replaces it when the manifest lives outside the repo.
+    let repo_root = match spec.repo_root.as_deref() {
+        Some(root) => root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+        None => manifest
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
 
     // Scratch dir lives inside the user's repo (mirroring the daemon's
     // `<repo>/.statecraft-live-build/<slug>/` layout) so that
@@ -467,12 +479,17 @@ pub async fn run_ci_publish(
     // `.statecraft-live-build/` here.
     // Nested under `install.installCwd` when the app lives in a subdirectory,
     // matching the daemon exactly. See `scratch_dir_for`.
-    let scratch = crate::importer::bundler::scratch_dir_for(
-        &repo_root,
-        manifest.install.install_cwd.as_deref(),
-        &spec.slug,
-        crate::importer::bundler::CI_SCRATCH_DIR,
-    );
+    // `--scratch-dir` replaces all of this, so a build of a user's own folder
+    // writes its scratch somewhere Statecraft owns.
+    let scratch = match spec.scratch_dir.clone() {
+        Some(dir) => dir,
+        None => crate::importer::bundler::scratch_dir_for(
+            &repo_root,
+            manifest.install.install_cwd.as_deref(),
+            &spec.slug,
+            crate::importer::bundler::CI_SCRATCH_DIR,
+        ),
+    };
 
     // All build inputs come from the manifest via the shared mapping
     // (`bundle_inputs`), identical to the desktop daemon's `build_loop`

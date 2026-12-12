@@ -218,6 +218,18 @@ pub fn reject_reason(
     allowed_prefixes: Option<&[String]>,
     bytes: usize,
 ) -> Option<String> {
+    reject_reason_with_limit(rel, allowed_serve_set, allowed_prefixes, bytes, Some(MAX_APPLY_FILE_BYTES))
+}
+
+/// As [`reject_reason`], with the per-file byte ceiling as a parameter.
+/// `None` means no ceiling, which only the Local-mode mailbox uses.
+pub fn reject_reason_with_limit(
+    rel: &str,
+    allowed_serve_set: &HashSet<String>,
+    allowed_prefixes: Option<&[String]>,
+    bytes: usize,
+    max_file_bytes: Option<usize>,
+) -> Option<String> {
     let norm = match crate::folder_serve::normalize_rel_pub(rel) {
         Some(n) => n,
         None => return Some("path is absolute or escapes the folder".to_string()),
@@ -244,10 +256,28 @@ pub fn reject_reason(
         }
         _ => {}
     }
-    if bytes > MAX_APPLY_FILE_BYTES {
+    if max_file_bytes.is_some_and(|max| bytes > max) {
         return Some("file is too large to write".to_string());
     }
     None
+}
+
+/// Size caps for one apply. The relay path uses [`ApplyLimits::RELAY`],
+/// because every body crosses the relay as a frame. The Local-mode mailbox
+/// passes no limits: the bodies are already on this machine's disk.
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyLimits {
+    pub max_files: usize,
+    pub max_file_bytes: usize,
+    pub max_total_bytes: usize,
+}
+
+impl ApplyLimits {
+    pub const RELAY: ApplyLimits = ApplyLimits {
+        max_files: MAX_APPLY_FILES,
+        max_file_bytes: MAX_APPLY_FILE_BYTES,
+        max_total_bytes: MAX_APPLY_TOTAL_BYTES,
+    };
 }
 
 /// Vet a whole plan. Returns the rejections; an empty vec means every path
@@ -318,26 +348,48 @@ pub fn vet_plan(
     allowed_serve_set: &HashSet<String>,
     allowed_prefixes: Option<&[String]>,
 ) -> Vec<RejectedPath> {
+    vet_plan_with_limits(plan, allowed_serve_set, allowed_prefixes, Some(ApplyLimits::RELAY))
+}
+
+/// As [`vet_plan`], with the size caps as a parameter. `None` skips the count,
+/// total and per-file byte caps. Every other rule applies unchanged.
+pub fn vet_plan_with_limits(
+    plan: &[PlannedFile],
+    allowed_serve_set: &HashSet<String>,
+    allowed_prefixes: Option<&[String]>,
+    limits: Option<ApplyLimits>,
+) -> Vec<RejectedPath> {
     let mut out = Vec::new();
-    if plan.len() > MAX_APPLY_FILES {
-        out.push(RejectedPath {
-            rel: String::new(),
-            reason: format!("too many files in one apply ({} > {MAX_APPLY_FILES})", plan.len()),
-        });
-        return out;
+    if let Some(limits) = limits {
+        if plan.len() > limits.max_files {
+            out.push(RejectedPath {
+                rel: String::new(),
+                reason: format!(
+                    "too many files in one apply ({} > {})",
+                    plan.len(),
+                    limits.max_files
+                ),
+            });
+            return out;
+        }
+        let total: usize = plan.iter().map(|f| f.bytes).sum();
+        if total > limits.max_total_bytes {
+            out.push(RejectedPath {
+                rel: String::new(),
+                reason: "the change is too large to apply".to_string(),
+            });
+            return out;
+        }
     }
-    let total: usize = plan.iter().map(|f| f.bytes).sum();
-    if total > MAX_APPLY_TOTAL_BYTES {
-        out.push(RejectedPath {
-            rel: String::new(),
-            reason: "the change is too large to apply".to_string(),
-        });
-        return out;
-    }
+    let max_file_bytes = limits.map(|l| l.max_file_bytes);
     for f in plan {
-        if let Some(reason) =
-            reject_reason(&f.rel, allowed_serve_set, allowed_prefixes, f.bytes)
-        {
+        if let Some(reason) = reject_reason_with_limit(
+            &f.rel,
+            allowed_serve_set,
+            allowed_prefixes,
+            f.bytes,
+            max_file_bytes,
+        ) {
             out.push(RejectedPath { rel: f.rel.clone(), reason });
         }
     }

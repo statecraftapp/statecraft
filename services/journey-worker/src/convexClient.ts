@@ -557,6 +557,9 @@ export interface ClaimedDsRun {
   lastSuccessfulConfig?: Record<string, unknown>;
   finalDesignSystemId?: Id<'designSystems'>;
   attemptId?: string;
+  // Local mode only: the folder's path on this machine, recorded by the
+  // daemon. Set means the worker reads the folder directly.
+  folderLocalPath?: string;
   // Set when the row was spawned by a PR-review parent's `spawnDsBuildChild`.
   // `processPublishRun.ts` branches on this to read the manifest from the
   // PR's checkout (instead of the placeholder `generatedManifest`) and to
@@ -741,6 +744,9 @@ export interface ClaimedRun {
   // than minting a fresh one (see `index.ts`'s targeted-extract branch).
   preexistingProjectId?: Id<'projects'>;
   attemptId?: string;
+  // Local mode only: the folder's path on this machine, recorded by the
+  // daemon. Set means the worker reads the folder directly.
+  folderLocalPath?: string;
 }
 
 // -- Outbound agent types (issue #208 proposal / #186 export) -----------------
@@ -815,6 +821,12 @@ export interface ClaimedExportRun {
   prNumber?: number;
   prUrl?: string;
   attemptId?: string;
+  // Local mode only: the folder's path on this machine, recorded by the
+  // daemon. Set means the worker reads the folder directly.
+  folderLocalPath?: string;
+  // Local mode folder handoffs only: where the proposed change is left for
+  // the daemon to check, confirm with the user and write.
+  folderApplyDir?: string;
 }
 
 // Import-from-Figma claimed row. Like the outbound agents, its processor uses
@@ -890,6 +902,9 @@ export interface ClaimedPreviewRun {
   repoSource: { kind: 'github' | 'folder'; repo?: string; ref?: string; label?: string };
   coveredComponents: Array<{ projectId: Id<'projects'>; componentName: string }>;
   attemptId?: string;
+  // Local mode only: the folder's path on this machine, recorded by the
+  // daemon. Set means the worker reads the folder directly.
+  folderLocalPath?: string;
 }
 
 // Component editing (issue #164): the inline half's claimed row.
@@ -914,6 +929,9 @@ export interface ClaimedComponentImportRun {
   projectId?: Id<'projects'>;
   componentSourcePath?: string;
   attemptId?: string;
+  // Local mode only: the folder's path on this machine, recorded by the
+  // daemon. Set means the worker reads the folder directly.
+  folderLocalPath?: string;
 }
 
 // Tagged union returned by `claimAny`. `kind` tells the poll loop which

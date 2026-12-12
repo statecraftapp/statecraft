@@ -46,6 +46,7 @@ import {
 import { runOutboundAgent, type AgentRunResult, type OutboundToolDef } from './agentLoop.js';
 import { makeGitWriteApi, type GitWriteApi } from './gitWriteApi.js';
 import { materializeFolderToTemp } from '../dsImport/materializeFolder.js';
+import { LocalFolderMissingError, copyFolderToTemp, resolveLocalFolder } from '../localFolder.js';
 
 const MODEL = 'claude-opus-5';
 
@@ -189,6 +190,11 @@ export interface OutboundProcessorDescriptor<Run> {
     /** Null when this worker has no FOLDER_RELAY_URL configured. */
     relayUrl: string | null;
     serviceToken: string;
+    /**
+     * Local mode: the folder's path on this machine (see `localFolder.ts`).
+     * When set, the tree is copied from disk and the relay is not used.
+     */
+    localPath?: string | null;
   } | null;
   // `primary` = the ref to clone (undefined → the repo default branch). If the
   // primary clone 404s on a missing ref/branch and `fallback` is set + distinct,
@@ -289,7 +295,26 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
     // App installation or the user's own token. Picks the write-error hint.
     let credentialScope: CredentialScope | undefined;
 
-    if (folderSource) {
+    if (folderSource?.localPath) {
+      // The folder is on this machine: copy its visible files into a temp
+      // tree for the agent to edit. The user's folder changes only through an
+      // approved write-back.
+      await updateRun({ status: 'cloning_repo', currentPhase: 'copying_folder' });
+      try {
+        const root = await resolveLocalFolder(folderSource.localPath);
+        const copy = await copyFolderToTemp({ root, runId, tmpPrefix: prefix });
+        cleanupRepo = copy.cleanup;
+        clonedRepoRoot = copy.repoRoot;
+        materializedHashes = copy.hashes;
+        cloned = { repoRoot: copy.repoRoot, cleanup: copy.cleanup };
+      } catch (err) {
+        await fail(
+          err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
+          err instanceof Error ? err.message : String(err),
+        );
+        return;
+      }
+    } else if (folderSource) {
       if (!folderSource.relayUrl) {
         await fail(
           'folder_relay_unconfigured',

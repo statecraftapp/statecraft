@@ -793,10 +793,13 @@ export async function processPrReviewRun(args: {
       log.error('pr-review repo cleanup failed', { runId: run._id, error: String(err) });
     }
     // The repo dir is gone; force-rm in case cleanup hooks left anything.
-    try {
-      await fs.rm(repoRoot, { recursive: true, force: true });
-    } catch {
-      // Best-effort.
+    // A kept checkout belongs to the next run, so leave it.
+    if (!cloned.kept) {
+      try {
+        await fs.rm(repoRoot, { recursive: true, force: true });
+      } catch {
+        // Best-effort.
+      }
     }
     // Delete the ephemeral PR-scoped DS row (no-op if this run didn't spawn
     // one). Best-effort: a failure here just means the safety-net cron in

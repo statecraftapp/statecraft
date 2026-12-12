@@ -196,6 +196,18 @@ export interface DsToolContext {
   // failure is a build blocker the finalize gate refuses to publish over.
   // `null` when the last render check loaded the bundle cleanly.
   lastRenderBundleError: { value: string | null };
+  // Local mode only: `repoRoot` is the user's own folder rather than a copy.
+  // `visible` says which relative paths the agent may list and read, the same
+  // set the daemon would serve (see `localFolder.ts`). `buildDir` is a
+  // Statecraft-owned directory outside the folder where try_build writes its
+  // manifest, scratch and bundle, so nothing lands in the user's folder.
+  localFolder?: { visible: (rel: string) => boolean; buildDir: string };
+}
+
+/** Whether the agent may see `rel`. Always true outside Local mode. */
+function isVisible(ctx: DsToolContext, rel: string): boolean {
+  if (!ctx.localFolder) return true;
+  return ctx.localFolder.visible(path.relative(ctx.repoRoot, path.resolve(ctx.repoRoot, rel)).split(path.sep).join('/'));
 }
 
 export const MAX_TRY_BUILD_ATTEMPTS = 5;
@@ -219,7 +231,7 @@ export function makeDsTools(ctx: DsToolContext) {
       pattern: z.string().describe('Glob pattern relative to repo root'),
     }),
     run: async ({ pattern }: { pattern: string }) => {
-      const matches = await walkAndGlob(ctx.repoRoot, pattern, true);
+      const matches = (await walkAndGlob(ctx.repoRoot, pattern, true)).filter((rel) => isVisible(ctx, rel));
       const truncated = matches.length > MAX_LIST_RESULTS;
       const head = matches.slice(0, MAX_LIST_RESULTS);
       // Paths are repo-authored, so wrap the list; keep the count line
@@ -242,6 +254,9 @@ export function makeDsTools(ctx: DsToolContext) {
     run: async ({ path: relPath, offset = 0 }: { path: string; offset?: number }) => {
       try {
         const abs = safeResolve(ctx.repoRoot, relPath);
+        if (!isVisible(ctx, relPath)) {
+          return `Access to ${relPath} was denied (it matches a protected/secret path and cannot be read).`;
+        }
         const stat = await fs.stat(abs);
         if (!stat.isFile()) return `Not a file: ${relPath}`;
         const buf = await fs.readFile(abs, 'utf8');
@@ -280,7 +295,7 @@ export function makeDsTools(ctx: DsToolContext) {
         return `Invalid regex: ${err instanceof Error ? err.message : String(err)}`;
       }
       const pat = globPat ?? '**/*.{ts,tsx,js,jsx,vue,mjs,cjs,html,json,css}';
-      const files = await walkAndGlob(ctx.repoRoot, pat);
+      const files = (await walkAndGlob(ctx.repoRoot, pat)).filter((rel) => isVisible(ctx, rel));
       const hits: string[] = [];
       for (const rel of files) {
         if (hits.length >= MAX_GREP_RESULTS) break;
@@ -321,6 +336,9 @@ export function makeDsTools(ctx: DsToolContext) {
     run: async ({ path: relPath = 'package.json' }: { path?: string }) => {
       try {
         const abs = safeResolve(ctx.repoRoot, relPath);
+        if (!isVisible(ctx, relPath)) {
+          return `Access to ${relPath} was denied (it matches a protected/secret path and cannot be read).`;
+        }
         const buf = await fs.readFile(abs, 'utf8');
         const pkg = JSON.parse(buf) as Record<string, unknown>;
         const subset = {
@@ -699,6 +717,7 @@ export function makeDsTools(ctx: DsToolContext) {
       try {
         outcome = await runDryBuild({
           repoRoot: ctx.repoRoot,
+          buildDir: ctx.localFolder?.buildDir,
           proposedConfig: ctx.proposedConfig,
           proposedComponents: ctx.proposedComponents,
           attemptId,

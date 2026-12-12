@@ -2,6 +2,7 @@
 // the worker dies loudly on config errors rather than silently mis-polling.
 
 import os from 'node:os';
+import path from 'node:path';
 
 function required(name: string): string {
   const v = process.env[name];
@@ -55,6 +56,27 @@ export interface WorkerConfig {
   // single run completes, giving the background-task harness a clean
   // termination signal instead of requiring a manual kill.
   exitAfterIdleMs: number;
+  // Local mode: the worker runs on the same machine as the user's folders.
+  // Set by the local launcher (`LOCAL_SINGLE_USER=1`), never on a team server.
+  // Folder runs that carry a recorded path read it directly instead of over
+  // the relay, and git uses the user's own credentials.
+  localSingleUser: boolean;
+}
+
+/** True when the launcher started this worker in Local mode. */
+export function isLocalSingleUser(): boolean {
+  return process.env.LOCAL_SINGLE_USER === '1';
+}
+
+/**
+ * The worker's own directory for things it keeps between runs: repository
+ * clones and design-system build output. Never inside a user's folder.
+ * `STATECRAFT_CACHE_DIR` when the launcher sets it, otherwise a folder in the
+ * system temp directory.
+ */
+export function workerCacheDir(): string {
+  const v = process.env.STATECRAFT_CACHE_DIR;
+  return v && v.trim() !== '' ? v.trim() : path.join(os.tmpdir(), 'statecraft-worker-cache');
 }
 
 export function loadConfig(): WorkerConfig {
@@ -69,6 +91,7 @@ export function loadConfig(): WorkerConfig {
     maxParallelRuns: optionalInt('MAX_PARALLEL_RUNS', 1),
     workerName: optional('WORKER_NAME', `journey-worker-${os.hostname()}`),
     exitAfterIdleMs: optionalNonNegativeInt('EXIT_AFTER_IDLE_MS', 0),
+    localSingleUser: isLocalSingleUser(),
     folderRelayUrl: (() => {
       const v = process.env.FOLDER_RELAY_URL;
       return v && v.trim() !== '' ? v.trim() : null;

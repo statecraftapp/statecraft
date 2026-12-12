@@ -23,6 +23,7 @@ import {
   FOLDER_NOT_SERVED_MESSAGE,
   folderServedRecently,
   mintFolderGrant,
+  recordLocalFolder,
 } from './lib/folderRelay';
 import { writeDesignSystemBody } from './lib/designSystemBodies';
 import { proposedConfigFields } from './dsImportConfig';
@@ -198,8 +199,9 @@ export const create = mutation({
 // endpoint exactly once. Shared logic in convex/lib/folderRelay.ts (parallels
 // journeyImports.authorizeFolderServe).
 export const authorizeFolderServe = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
+  // `localPath`: Local mode only. See `journeyImports.authorizeFolderServe`.
+  args: { runId: runIdArg, localPath: v.optional(v.string()) },
+  handler: async (ctx, { runId, localPath }) => {
     const row = await requireRunOfKind(ctx, runId, KIND);
     // Any workspace member could read the run, but only its owner may serve
     // files from their own machine for it — bind the serve grant to userId.
@@ -211,14 +213,22 @@ export const authorizeFolderServe = mutation({
     // table, `refineRun` and `publishToWorkspace`, and both accept a `failed`
     // run. Without it a folder run that fails once could never be refined or
     // published again.
-    const grant = await mintFolderGrant(row, 'design-system-import', {
-      allowFailed: true,
-    });
     const now = Date.now();
-    await patchRun(ctx, runId, KIND, {
-      folderRendezvous: { secretHash: grant.secretHash, expiresAt: grant.expiresAt },
-      updatedAt: now,
-    });
+    const grant =
+      localPath === undefined
+        ? await mintFolderGrant(row, 'design-system-import', { allowFailed: true })
+        : null;
+    if (grant) {
+      await patchRun(ctx, runId, KIND, {
+        folderRendezvous: { secretHash: grant.secretHash, expiresAt: grant.expiresAt },
+        updatedAt: now,
+      });
+    } else {
+      const fields = recordLocalFolder(row, 'design-system-import', localPath!, {
+        allowFailed: true,
+      });
+      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: now });
+    }
     // A publish or refinement that arrived before this serve started is
     // waiting for it. Dispatch it now, provided the run is still where the
     // request left it and the request has not expired.
@@ -231,6 +241,7 @@ export const authorizeFolderServe = mutation({
       if (pending.kind === 'publish') await dispatchPublish(ctx, runId);
       else await dispatchRefinement(ctx, runId);
     }
+    if (!grant) return { runId, direct: true as const };
     return {
       runId,
       secret: grant.secret,

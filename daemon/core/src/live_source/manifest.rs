@@ -976,6 +976,21 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// files surface as typed errors so the CLI can render actionable
 /// messages.
 pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
+    load_manifest_with_root(path, None)
+}
+
+/// As [`load_manifest`], but relative paths resolve against `root` when it is
+/// given, rather than against the manifest's own directory. This lets the
+/// manifest live outside the repository it describes, so a build can read a
+/// user's folder without writing a file into it.
+pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manifest, ManifestError> {
+    let root = match root {
+        Some(r) => Some(r.canonicalize().map_err(|e| ManifestError::Read {
+            path: r.to_path_buf(),
+            source: e,
+        })?),
+        None => None,
+    };
     let abs = path.canonicalize().map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ManifestError::NotFound(path.to_path_buf()),
         _ => ManifestError::Read {
@@ -1066,8 +1081,11 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     };
 
     // The manifest's parent directory is the resolution root for entry +
-    // frame paths. Absolute paths in the manifest stay absolute.
-    let manifest_dir = abs.parent().unwrap_or_else(|| Path::new("."));
+    // frame paths, unless the caller named a root. Absolute paths in the
+    // manifest stay absolute.
+    let manifest_dir = root
+        .as_deref()
+        .unwrap_or_else(|| abs.parent().unwrap_or_else(|| Path::new(".")));
 
     // `build.entry` is normally required to exist right now. The exception is a
     // manifest that also sets `install.workspaceBuildCommand` (issue #249):
@@ -5383,5 +5401,25 @@ mod tests {
         );
         let m = load_manifest(&path).unwrap();
         assert!(m.build.entry_abs.ends_with("packages/foo/src/index.tsx"));
+    }
+
+    #[test]
+    fn entry_path_resolves_against_a_given_root() {
+        // A manifest kept outside the repo resolves its paths against the
+        // repo it names, not its own folder.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/index.tsx"), "").unwrap();
+        let elsewhere = tmp.path().join("statecraft");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let path = write_manifest(
+            &elsewhere,
+            "build:\n  entry: ./src/index.tsx\n  framework: react\n",
+        );
+        assert!(load_manifest(&path).is_err(), "the manifest's own folder has no entry");
+        let m = load_manifest_with_root(&path, Some(&repo)).unwrap();
+        assert!(m.build.entry_abs.ends_with("repo/src/index.tsx"));
+        assert!(m.path.starts_with(elsewhere.canonicalize().unwrap()));
     }
 }

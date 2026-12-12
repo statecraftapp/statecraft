@@ -33,7 +33,7 @@ import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { drainPrompts } from './lib/outboundRun';
-import { mintFolderGrant } from './lib/folderRelay';
+import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { componentProjectMeta } from './lib/componentNaming';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
@@ -262,14 +262,20 @@ export const cancel = mutation({
  * into a writing one.
  */
 export const authorizeFolderServe = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
+  // `localPath`: Local mode only. See `journeyImports.authorizeFolderServe`.
+  args: { runId: runIdArg, localPath: v.optional(v.string()) },
+  handler: async (ctx, { runId, localPath }) => {
     const row = await requireRunOfKind(ctx, runId, KIND);
     // Any workspace member can read the run, but only its owner may serve files
     // from their own machine for it — bind the serve grant to userId.
     const member = await requireMembership(ctx, row.workspaceId, 'editor');
     if (row.userId !== member.userId) {
       throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'component-import' });
+    }
+    if (localPath !== undefined) {
+      const fields = recordLocalFolder(row, 'component-import', localPath);
+      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: Date.now() });
+      return { runId, direct: true as const };
     }
     const grant = await mintFolderGrant(row, 'component-import');
     await patchRun(ctx, runId, KIND, {

@@ -89,6 +89,7 @@ export async function runDsAgent(opts: {
   turnIndex: { next: number };
   proposedConfig: DsToolContext['proposedConfig'];
   proposedComponents: DsToolContext['proposedComponents'];
+  localFolder?: DsToolContext['localFolder'];
 }): Promise<DsAgentResult> {
   const anthropic = createAnthropic(opts.anthropicApiKey);
 
@@ -108,6 +109,7 @@ export async function runDsAgent(opts: {
     finalizeValidationAttempts: { current: 0 },
     lastRenderResults: { value: null },
     lastRenderBundleError: { value: null },
+    localFolder: opts.localFolder,
   };
   const tools = makeDsTools(toolCtx);
 

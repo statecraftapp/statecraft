@@ -14,6 +14,12 @@ import {
 import { runAgent } from './agentLoop.js';
 import { type FileSource, LocalFsSource } from './fileSource.js';
 import { RemoteSocketSource } from './remoteSource.js';
+import {
+  LocalFolderMissingError,
+  LocalFolderSource,
+  localFolderPathFor,
+  resolveLocalFolder,
+} from './localFolder.js';
 import { prereadChromeFiles, resolveAppRoots } from './chromePreread.js';
 import { buildExtractPrompt, buildRefinementPrompt, buildSurveyPrompt } from './prompts.js';
 import { parseDs, type ParsedDs } from './yamlScope.js';
@@ -504,7 +510,23 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   let repoRoot: string;
   let source: FileSource;
   let cleanupRepo: (() => Promise<void>) | null = null;
-  if (run.repoSource.kind === 'folder') {
+  // Local mode: the daemon recorded the folder's path, so read it directly.
+  const localFolder = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
+  if (localFolder) {
+    repoRoot = run.repoSource.label?.trim() || 'your local folder';
+    try {
+      source = await LocalFolderSource.open(await resolveLocalFolder(localFolder));
+    } catch (err) {
+      await fail(
+        client,
+        run._id,
+        turnIndex,
+        err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
+        err instanceof Error ? err.message : String(err),
+      );
+      return;
+    }
+  } else if (run.repoSource.kind === 'folder') {
     // Issue #223 — folder import. No clone, no server-side path. The user's
     // daemon streams a filtered manifest and answers reads over the relay; the
     // agent loop is otherwise identical. The socket is fenced to this claim's

@@ -174,6 +174,8 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
       ref: ref || undefined,
       credential: credentialFrom(credential),
       runId: `hosted-${attemptId}`,
+      // The clone is moved into the hosted directory below.
+      useCache: false,
     });
     await fs.mkdir(path.dirname(cloneDir), { recursive: true });
     await moveDir(cloned.repoRoot, cloneDir);

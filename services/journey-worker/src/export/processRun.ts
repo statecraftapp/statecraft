@@ -18,7 +18,8 @@ import { isStaleAttemptError, type ConvexClientWrapper, type ClaimedExportRun } 
 import { makeExportTools, type ExportToolContext, type StagedEntry } from './tools.js';
 import { buildExportSystemPrompt, buildExportUserMessage } from './prompts.js';
 import { runOutboundProcessor, type OutboundRunConvex } from '../outbound/runOutboundProcessor.js';
-import { applyToLocalFolder, collectChangedFiles } from './applyLocal.js';
+import { applyToLocalFolder, applyViaMailbox, collectChangedFiles, type LocalApplyResult } from './applyLocal.js';
+import { localFolderPathFor } from '../localFolder.js';
 import { dsSourceTreeFromEntry } from './writeGuard.js';
 import { buildProjectUrl, buildDesignSystemUrl } from '../outbound/appUrl.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
@@ -116,7 +117,7 @@ export async function processExportRun(
     // change into the user's own working tree instead of opening a PR.
     resolveFolderSource: (r) =>
       r.repoSource?.kind === 'folder'
-        ? { attemptId: r.attemptId, relayUrl: folderRelayUrl, serviceToken }
+        ? { attemptId: r.attemptId, relayUrl: folderRelayUrl, serviceToken, localPath: localFolderPathFor(r) }
         : null,
     // On a refinement, clone the accumulated work branch (issue #211) so the
     // agent edits real prior-turn state and `verify` runs against the same tree
@@ -308,23 +309,32 @@ export async function processExportRun(
           await fail('apply_not_configured', 'Internal error: the materialized tree is gone before the apply.');
           return;
         }
-        if (!folderRelayUrl || !r.attemptId) {
+        // Local mode: the daemon left a directory on this machine for the
+        // proposed change, so no relay and no size caps. It still checks the
+        // change and asks the user before writing.
+        const applyDir = localFolderPathFor(r) ? r.folderApplyDir : undefined;
+        if (!applyDir && (!folderRelayUrl || !r.attemptId)) {
           await fail('folder_relay_unconfigured', 'This worker is not configured for folder handoff.');
           return;
         }
         await updateRun({ status: 'generating', currentPhase: 'applying_locally' });
-        const { files, skippedNew } = await collectChangedFiles(repoRoot, folderHashes);
+        const { files, skippedNew } = await collectChangedFiles(repoRoot, folderHashes, {
+          maxFileBytes: applyDir ? null : undefined,
+        });
         if (skippedNew.length > 0) {
           log.warn('export: skipped oversized files in local apply', { runId, skippedNew });
         }
-        const applied = await applyToLocalFolder({
-          relayUrl: folderRelayUrl,
-          runId,
-          serviceToken,
-          attemptId: r.attemptId,
-          files,
-          summary: `Statecraft component changes (${files.length} file${files.length === 1 ? '' : 's'})`,
-        });
+        const summary = `Statecraft component changes (${files.length} file${files.length === 1 ? '' : 's'})`;
+        const applied: LocalApplyResult = applyDir
+          ? await applyViaMailbox({ applyDir, runId, files, summary })
+          : await applyToLocalFolder({
+              relayUrl: folderRelayUrl!,
+              runId,
+              serviceToken,
+              attemptId: r.attemptId!,
+              files,
+              summary,
+            });
         if (!applied.ok) {
           // The daemon's summary reason ("some paths are not writable") names
           // neither the path nor the rule it broke, and it has six candidate

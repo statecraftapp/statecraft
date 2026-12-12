@@ -8,7 +8,7 @@
 //   POST /local/folders               list the folders inside a folder (names only)
 //   POST /local/folder-check          may this folder be served? (canonical path)
 //   POST /local/folder-serve          serve a folder to one run's worker
-//   POST /local/folder-serve/resume   serve the same folder again for that run
+//   POST /local/folder-serve/resume   record the same folder again for that run, if known
 //   POST /local/folder-source/bind    record a design system's local folder
 //   POST /local/folder-source/resolve look up a design system's local folder
 //   POST /local/folder-source/serve   serve a bound folder to a component/preview run
@@ -586,11 +586,13 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
     },
     '/local/folder-serve/resume': async (body) => {
       const { runId, runKind } = validRun(body);
+      // The run already holds the folder's path, and the worker reads it from
+      // disk, so a restart loses nothing. If the folder has gone, the run
+      // fails with a message that names it.
       const known = remembered.get(runId);
-      if (!known || known.kind !== runKind || !fs.existsSync(known.folder)) {
-        throw new ApiError(409, 'Choose the folder again', 'NEEDS_REPICK');
+      if (known && known.kind === runKind && fs.existsSync(known.folder)) {
+        await startServe(runId, runKind, known.folder);
       }
-      await startServe(runId, runKind, known.folder);
       return { ok: true };
     },
     '/local/folder-source/bind': async (body) => {

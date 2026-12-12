@@ -15,6 +15,7 @@ import { v } from 'convex/values';
 import { mutation, type MutationCtx } from './_generated/server';
 import { resolveServiceToken, normalizeBearer } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
+import { waitingForLocalFolder } from './lib/folderRelay';
 import {
   WORKER_SCOPE,
   isCodingAgentRun,
@@ -132,6 +133,7 @@ async function claimNext(ctx: MutationCtx, spec: ClaimSpec<RunKind>) {
     // The user's coding agent carries out these runs; see `agentRuns.ts`.
     if (isCodingAgentRun(row)) continue;
     if (spec.accept && !spec.accept(row)) continue;
+    if (waitingForLocalFolder(row as Parameters<typeof waitingForLocalFolder>[0])) continue;
     const now = Date.now();
     const patch = { ...spec.patch(row, now), attemptId: newAttemptId(now), updatedAt: now };
     await patchRun(ctx, row._id, spec.kind, patch);

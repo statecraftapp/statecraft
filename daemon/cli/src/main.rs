@@ -364,6 +364,17 @@ EXAMPLES:
         /// republishes on every save.
         #[arg(long = "clear-pending-edits")]
         clear_pending_edits: bool,
+        /// The repository the manifest describes. Relative paths in the
+        /// manifest resolve against it, and the build runs from it. Defaults to
+        /// the manifest's own folder. Use it with a manifest kept outside the
+        /// repository, so the build writes no file into it.
+        #[arg(long = "repo-root")]
+        repo_root: Option<PathBuf>,
+        /// The build's scratch folder, used as given. Defaults to
+        /// `<repo>/.statecraft-ci-build/<slug>`. Install and build logs land in
+        /// it.
+        #[arg(long = "scratch-dir")]
+        scratch_dir: Option<PathBuf>,
     },
     /// Create, list, and revoke workspace-scoped API tokens used by CI
     /// runners for headless publishing.
@@ -2225,6 +2236,8 @@ async fn run(command: Cmd) -> Result<()> {
             emit_bundle,
             emit_css,
             clear_pending_edits,
+            repo_root,
+            scratch_dir,
         } => {
             cmd_publish(PublishCliArgs {
                 slug,
@@ -2240,6 +2253,8 @@ async fn run(command: Cmd) -> Result<()> {
                 emit_bundle,
                 emit_css,
                 clear_pending_edits,
+                repo_root,
+                scratch_dir,
             })
             .await
         }
@@ -2675,6 +2690,18 @@ async fn cmd_local_serve_folder(
     let client = client
         .with_token(tokens.token)
         .with_refresh_token(tokens.refresh_token);
+    // Local mode: the worker on this machine reads the folder directly, so the
+    // path goes on the run and nothing is served over the relay.
+    if statecraft_sync_core::folder_serve::record_local_folder_if_local(
+        &client, &run_id, &kind, &root,
+    )
+    .await
+    .context("Could not start serving the folder")?
+    {
+        println!("serving");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
     let grant = client
         .authorize_folder_serve(&run_id, &kind)
         .await
@@ -2767,10 +2794,20 @@ async fn cmd_local_apply_folder(
     let client = client
         .with_token(tokens.token)
         .with_refresh_token(tokens.refresh_token);
-    let grant = client
-        .authorize_folder_serve(&run_id, "componentApply")
+    let local = client
+        .local_single_user()
         .await
         .context("Could not start serving the folder")?;
+    let grant = if local {
+        None
+    } else {
+        Some(
+            client
+                .authorize_folder_serve(&run_id, "componentApply")
+                .await
+                .context("Could not start serving the folder")?,
+        )
+    };
 
     let staging = statecraft_sync_core::folder_apply::apply_state_dir("apply-staging", &run_id)?;
     let allowed_prefixes = statecraft_sync_core::folder_apply::derive_ds_source_tree(&root);
@@ -2810,6 +2847,31 @@ async fn cmd_local_apply_folder(
         plan: Vec::new(),
         confirmed: false,
         confirm,
+    };
+
+    let Some(grant) = grant else {
+        // Local mode: the worker writes its plan and the bodies to a mailbox
+        // on this machine, and the same vetting and confirmation run here.
+        let mailbox =
+            statecraft_sync_core::folder_apply::apply_state_dir("apply-mailbox", &run_id)?;
+        statecraft_sync_core::folder_serve::prepare_apply_mailbox(&mailbox)?;
+        let canonical = std::fs::canonicalize(&root)
+            .with_context(|| format!("resolving folder {}", root.display()))?;
+        client
+            .record_local_folder(&run_id, "componentApply", &canonical, Some(&mailbox))
+            .await
+            .context("Could not start serving the folder")?;
+        println!("serving");
+        let _ = std::io::stdout().flush();
+        return tokio::select! {
+            result = statecraft_sync_core::folder_serve::apply_via_mailbox(
+                &canonical, &run_id, &mailbox, session,
+            ) => result,
+            why = shutdown => {
+                eprintln!("→ stopped waiting for the change ({why})");
+                Ok(())
+            }
+        };
     };
 
     println!("serving");
@@ -8353,6 +8415,10 @@ struct PublishCliArgs {
     /// edits after a successful publish (issue #164, decision 11). Never set by
     /// the daemon's continuous publish.
     clear_pending_edits: bool,
+    /// `--repo-root`: the repository the manifest describes.
+    repo_root: Option<PathBuf>,
+    /// `--scratch-dir`: the build scratch folder.
+    scratch_dir: Option<PathBuf>,
 }
 
 /// CI-mode publish. Non-interactive by design — every config field comes
@@ -8392,7 +8458,8 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
     // real error through, rather than blaming a missing `--slug`.
     let mut manifest_unreadable = false;
     if resolved_slug.is_none() {
-        match statecraft_sync_core::live_source::manifest::load_manifest(&args.manifest) {
+        let root = args.repo_root.as_deref();
+        match statecraft_sync_core::live_source::manifest::load_manifest_with_root(&args.manifest, root) {
             Ok(m) => resolved_slug = m.slug,
             Err(_) => manifest_unreadable = true,
         }
@@ -8485,6 +8552,8 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
         // BuildOnly; run_ci_publish ignores them on other modes regardless.
         emit_bundle_js: args.emit_bundle.clone(),
         emit_bundle_css: args.emit_css.clone(),
+        repo_root: args.repo_root.clone(),
+        scratch_dir: args.scratch_dir.clone(),
     };
 
     let outcome = run_ci_publish(&client, &token, spec).await;
@@ -9285,6 +9354,20 @@ fn spawn_folder_serve(
     root: PathBuf,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        // Local mode: record the path on the run for the worker to read
+        // directly. A team server gets the relay serve as before.
+        match statecraft_sync_core::folder_serve::record_local_folder_if_local(
+            &client, &run_id, run_kind, &root,
+        )
+        .await
+        {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("→ folder serve ended: {err:#}");
+                return;
+            }
+        }
         if let Err(err) =
             statecraft_sync_core::folder_serve::serve_folder_run(&client, &run_id, run_kind, &root)
                 .await

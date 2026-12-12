@@ -28,6 +28,15 @@ import { buildAnalyzePrompt, buildRefinePrompt } from './prompts.js';
 import { renderGeneratedManifest } from './manifest.js';
 import { parseDesignSystemYaml } from './yamlValidator.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
+import {
+  LocalFolderMissingError,
+  listFolderFiles,
+  localBuildDir,
+  localFolderPathFor,
+  resolveLocalFolder,
+} from '../localFolder.js';
+import { workerCacheDir } from '../config.js';
+import type { DsToolContext } from './tools.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 
 export async function processDsRun(
@@ -114,7 +123,36 @@ export async function processDsRun(
   // used in prompts (the repo spec, or the folder's display label).
   let cloned: ClonedRepo;
   let repoLabel: string;
-  if (run.repoSource.kind === 'folder') {
+  // Local mode: the agent and try_build work on the user's folder in place.
+  let localFolder: DsToolContext['localFolder'];
+  const localPath = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
+  if (localPath) {
+    // The folder is on this machine. Read it in place through the same filter
+    // the daemon applies, and build it with its own node_modules. Build output
+    // goes to a Statecraft-owned directory, so nothing is written into the
+    // folder and there is nothing of the user's to clean up.
+    repoLabel = run.repoSource.label?.trim() || 'your local folder';
+    try {
+      const root = await resolveLocalFolder(localPath);
+      const visible = new Set((await listFolderFiles(root)).map((f) => f.path));
+      localFolder = {
+        visible: (rel) => visible.has(rel),
+        buildDir: await localBuildDir(workerCacheDir(), run._id),
+      };
+      cloned = { repoRoot: root, cleanup: async () => undefined };
+    } catch (err) {
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
+        err instanceof Error ? err.message : String(err),
+      );
+      return;
+    }
+    log.info('ds: reading local folder in place', { runId: run._id, repoRoot: cloned.repoRoot });
+  } else if (run.repoSource.kind === 'folder') {
     // Folder import: the user's daemon serves a filtered manifest over the
     // relay, and we download the whole tree into a temp dir so the bundler,
     // which needs a real tree, runs like a github clone. No GitHub and no
@@ -332,6 +370,7 @@ export async function processDsRun(
       turnIndex,
       proposedConfig,
       proposedComponents,
+      localFolder,
     });
 
     await client.appendDsTurn(serviceToken, run._id, {

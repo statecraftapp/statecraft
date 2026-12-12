@@ -186,6 +186,14 @@ export const folderRendezvousValidator = v.object({
   mode: v.optional(v.union(v.literal('read'), v.literal('apply'))),
 });
 
+// Local mode only. The canonical absolute path of the folder the user chose,
+// recorded by the daemon on this machine. The worker reads the folder
+// directly from this path instead of over the relay. Team servers never set
+// it. See `lib/folderRelay.ts:recordLocalFolder`.
+export const folderLocalFields = {
+  folderLocalPath: v.optional(v.string()),
+};
+
 // ── Component import (issue #164) ────────────────────────────────────────────
 // Read one design-system component's source out of its repo and re-express it
 // as variant frames. The project it mints is the component's pending edit. See
@@ -209,6 +217,7 @@ export const componentImportRunValidator = v.object({
   framework: v.union(v.literal('react'), v.literal('vue')),
   repoSource: runRepoSourceValidator,
   folderRendezvous: v.optional(folderRendezvousValidator),
+  ...folderLocalFields,
   projectId: v.optional(v.id('projects')),
   // Resolved by the worker once it has located the component in the tree. The
   // write scope of a later handoff is re-derived from the manifest, not from
@@ -240,6 +249,7 @@ export const previewBuildRunValidator = v.object({
   designSystemId: v.id('designSystems'),
   repoSource: runRepoSourceValidator,
   folderRendezvous: v.optional(folderRendezvousValidator),
+  ...folderLocalFields,
   // The `previewOfDesignSystemId` row the bundle publishes onto. Absent until
   // the first successful mint; reused in place across rebuilds.
   previewDesignSystemId: v.optional(v.id('designSystems')),
@@ -381,6 +391,11 @@ export const exportRunValidator = v.object({
   // Folder handoffs only. May carry `mode: 'apply'`, minted by
   // `componentEdits.authorizeFolderApply`.
   folderRendezvous: v.optional(folderRendezvousValidator),
+  ...folderLocalFields,
+  // Local mode folder handoffs only. A directory the daemon owns, outside the
+  // user's folder. The worker writes the proposed change there and the daemon
+  // checks it, asks the user, and writes it into the folder.
+  folderApplyDir: v.optional(v.string()),
   prNumber: v.optional(v.number()),
   prUrl: v.optional(v.string()),
   writtenFiles: v.optional(v.array(v.string())),
@@ -426,6 +441,7 @@ export const journeyImportRunValidator = v.object({
   // `POST /api/folder-relay/verify`. The plaintext is returned to the daemon
   // exactly once and never stored.
   folderRendezvous: v.optional(folderRendezvousValidator),
+  ...folderLocalFields,
   designSystemId: v.id('designSystems'),
   framework: v.union(v.literal('react'), v.literal('vue')),
   // Survey output (parent only). Each entry is a candidate journey the
@@ -515,6 +531,7 @@ export const dsImportRunValidator = v.object({
   // (user-JWT gated); verified by the relay via `POST /api/folder-relay/verify`.
   // The plaintext is returned to the daemon exactly once and never stored.
   folderRendezvous: v.optional(folderRendezvousValidator),
+  ...folderLocalFields,
   // A publish or refinement of a folder run that arrived before the folder
   // was being served. The worker is not dispatched until it is: the next
   // `authorizeFolderServe` performs the dispatch, and if none arrives within

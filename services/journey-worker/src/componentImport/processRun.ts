@@ -37,6 +37,12 @@ import {
 import { runAgent } from '../agentLoop.js';
 import { LocalFsSource, type FileSource } from '../fileSource.js';
 import { RemoteSocketSource } from '../remoteSource.js';
+import {
+  LocalFolderMissingError,
+  LocalFolderSource,
+  localFolderPathFor,
+  resolveLocalFolder,
+} from '../localFolder.js';
 import { shallowCloneRepo, RepoCloneError, cloneTargetFor, credentialFrom } from '../repoIngest/git.js';
 import { toRepoRef, type RepoCredential } from '../../../../convex/lib/repoCredential.js';
 import { ProjectMutator } from '../projectMutator.js';
@@ -312,6 +318,19 @@ async function resolveSource(
   turnIndex: { next: number },
   folderRelayUrl: string | null,
 ): Promise<{ source: FileSource; cleanup: () => Promise<void> } | null> {
+  // Local mode: read the recorded folder directly. See `localFolder.ts`.
+  const localFolder = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
+  if (localFolder) {
+    try {
+      const local = await LocalFolderSource.open(await resolveLocalFolder(localFolder));
+      return { source: local, cleanup: () => local.close() };
+    } catch (err) {
+      await fail(client, serviceToken, runId, turnIndex,
+        err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
+        err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
   if (run.repoSource.kind === 'folder') {
     // Issue #244. The files live on the user's machine; the agent stays here
     // and reads them over the run-scoped relay socket. No clone, no GitHub

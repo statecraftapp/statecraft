@@ -41,7 +41,7 @@ import { readDesignSystemBody, writeDesignSystemBody } from './lib/designSystemB
 
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { assertComponentPreviewable } from './componentImports';
-import { mintFolderGrant } from './lib/folderRelay';
+import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
@@ -165,12 +165,18 @@ export const cancel = mutation({
  * See the identical mutation on `componentImports`.
  */
 export const authorizeFolderServe = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
+  // `localPath`: Local mode only. See `journeyImports.authorizeFolderServe`.
+  args: { runId: runIdArg, localPath: v.optional(v.string()) },
+  handler: async (ctx, { runId, localPath }) => {
     const row = await requireRunOfKind(ctx, runId, KIND);
     const member = await requireMembership(ctx, row.workspaceId, 'editor');
     if (row.userId !== member.userId) {
       throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'preview-build' });
+    }
+    if (localPath !== undefined) {
+      const fields = recordLocalFolder(row, 'preview-build', localPath);
+      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: Date.now() });
+      return { runId, direct: true as const };
     }
     const grant = await mintFolderGrant(row, 'preview-build');
     await patchRun(ctx, runId, KIND, {

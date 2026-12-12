@@ -35,6 +35,7 @@ import { runOutboundProcessor, type OutboundRunConvex } from '../outbound/runOut
 import { buildPreviewFromVerifiedTree } from '../export/previewBuild.js';
 import { dsSourceTreeFromEntry } from '../export/writeGuard.js';
 import { readComponentSet } from '../outbound/readComponentSet.js';
+import { localFolderPathFor } from '../localFolder.js';
 import {
   buildPreviewSystemPrompt,
   buildPreviewUserMessage,
@@ -125,7 +126,7 @@ export async function processPreviewRun(
     getRepoRef: (r) => toRepoRef(r.repoSource),
     resolveFolderSource: (r) =>
       r.repoSource.kind === 'folder'
-        ? { attemptId: r.attemptId, relayUrl: folderRelayUrl, serviceToken }
+        ? { attemptId: r.attemptId, relayUrl: folderRelayUrl, serviceToken, localPath: localFolderPathFor(r) }
         : null,
     resolveCloneRefs: (r) => ({ primary: r.repoSource.ref }),
 

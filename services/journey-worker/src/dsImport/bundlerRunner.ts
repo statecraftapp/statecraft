@@ -205,6 +205,11 @@ export interface DryBuildOutcome {
 
 export async function runDryBuild(opts: {
   repoRoot: string;
+  // Local mode: `repoRoot` is the user's own folder, so every file this build
+  // writes (manifest, scratch, bundle) goes into this Statecraft-owned
+  // directory instead. The CLI reads the folder through `--repo-root` and
+  // reuses its existing `node_modules`.
+  buildDir?: string;
   proposedConfig: ProposedConfigPatch;
   // The agent's curated component list. Only `included: true` entries are
   // emitted into the minimal manifest's `scope:` block, which lets the daemon's
@@ -230,15 +235,17 @@ export async function runDryBuild(opts: {
   // YAML because (a) the build path does not need source: / providers: / etc
   // and (b) the shorter file is faster to debug if the build fails.
   const manifestRel = '_statecraft_import.yaml';
-  const manifestAbs = path.join(opts.repoRoot, manifestRel);
+  const outDir = opts.buildDir ?? opts.repoRoot;
+  if (opts.buildDir) await fs.mkdir(opts.buildDir, { recursive: true });
+  const manifestAbs = path.join(outDir, manifestRel);
   const manifest = renderMinimalManifest(opts.proposedConfig, opts.proposedComponents);
   await fs.writeFile(manifestAbs, manifest, 'utf8');
 
   // Where `--emit-bundle` drops the built bytes so we can headless-render
   // each component before they are cleaned up below. Lives in the repo root
   // alongside the manifest (ephemeral CI checkout, deleted in `finally`).
-  const bundleJsAbs = path.join(opts.repoRoot, '_statecraft_import_bundle.js');
-  const bundleCssAbs = path.join(opts.repoRoot, '_statecraft_import_bundle.css');
+  const bundleJsAbs = path.join(outDir, '_statecraft_import_bundle.js');
+  const bundleCssAbs = path.join(outDir, '_statecraft_import_bundle.css');
 
   try {
     // Refuse to build against a binary that would drop keys we just wrote. The
@@ -283,6 +290,7 @@ export async function runDryBuild(opts: {
 
 
     const args = buildCliArgs(manifestAbs, opts.proposedConfig, bundleJsAbs, bundleCssAbs);
+    if (opts.buildDir) args.push(...outOfFolderArgs(opts.repoRoot, opts.buildDir));
     log.info('ds: invoking statecraft publish --build-only', {
       attemptId: opts.attemptId,
       bin: BIN,
@@ -309,7 +317,9 @@ export async function runDryBuild(opts: {
       // We also read whatever the daemon managed to flush to its scratch logs,
       // which the SIGTERM grace window above gives it a chance to write.
       const stderrTail = tailLines(stripAnsi(result.stderr), 50);
-      const scratchLogs = await readScratchLogs(opts.repoRoot, opts.proposedConfig.installCwd);
+      const scratchLogs = opts.buildDir
+        ? await readScratchLogsIn([scratchDirIn(opts.buildDir)])
+        : await readScratchLogs(opts.repoRoot, opts.proposedConfig.installCwd);
       const evidence =
         (stderrTail ? `\n\n--- last 50 lines of subprocess stderr ---\n${stderrTail}` : '') +
         scratchLogs;
@@ -995,6 +1005,24 @@ async function readScratchLogs(repoRoot: string, installCwd?: string): Promise<s
   if (installCwd && installCwd !== '.' && installCwd !== '') {
     bases.push(path.join(repoRoot, installCwd, CI_SCRATCH_DIR));
   }
+  return readScratchLogsIn(bases);
+}
+
+/** The build scratch inside a Local mode build directory. */
+export function scratchDirIn(buildDir: string): string {
+  return path.join(buildDir, 'scratch');
+}
+
+/**
+ * CLI arguments that build the user's folder in place without writing into
+ * it: relative manifest paths resolve against the folder, and the scratch
+ * lives in the Statecraft-owned build directory.
+ */
+export function outOfFolderArgs(repoRoot: string, buildDir: string): string[] {
+  return ['--repo-root', repoRoot, '--scratch-dir', scratchDirIn(buildDir)];
+}
+
+async function readScratchLogsIn(bases: string[]): Promise<string> {
   const chunks: string[] = [];
   const seen = new Set<string>();
   for (const base of bases) {

@@ -24,6 +24,7 @@ import type { QueryCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';
 import { normalizeBearer, peekServiceToken, type ServiceTokenScope } from '../serviceTokens';
 import { throwAppError } from './appErrors';
+import { localSingleUserEnabled } from '../localUser';
 
 // Lifetime of a rendezvous secret. The whole import must complete within this
 // window (the issue explicitly licenses "requiring the machine to stay awake"),
@@ -51,10 +52,17 @@ export const FOLDER_NOT_SERVED_MESSAGE =
 // shares this field and the TTL is a constant. Always true for a run that does
 // not read a folder.
 export function folderServedRecently(
-  row: { repoSource?: { kind: string }; folderRendezvous?: { expiresAt: number } },
+  row: {
+    repoSource?: { kind: string };
+    folderRendezvous?: { expiresAt: number };
+    folderLocalPath?: string;
+  },
   now: number,
 ): boolean {
   if (row.repoSource?.kind !== 'folder') return true;
+  // Local mode: the worker reads the recorded path itself, so nothing needs
+  // to be serving it.
+  if (row.folderLocalPath) return true;
   const rz = row.folderRendezvous;
   if (!rz) return false;
   const mintedAt = rz.expiresAt - RENDEZVOUS_TTL_MS;
@@ -147,6 +155,68 @@ export async function mintFolderGrant(
     relayUrl,
     mode: opts.mode ?? 'read',
   };
+}
+
+// Local mode only: validate a folder path the daemon recorded for a run.
+//
+// In Local mode the worker runs on the same machine as the folder, so it reads
+// the folder directly instead of over the relay. The daemon sends the folder's
+// canonical absolute path, which the user chose through its picker, and this
+// returns the fields to patch onto the row. A team server refuses, because its
+// worker is on another machine and a path from someone's laptop means nothing
+// there. The same terminal-run rule as `mintFolderGrant` applies.
+export function recordLocalFolder(
+  row: { repoSource?: { kind: string }; status: string },
+  resource: string,
+  localPath: string,
+  opts: { allowFailed?: boolean } = {},
+): { folderLocalPath: string } {
+  if (!localSingleUserEnabled()) {
+    throwAppError('VALIDATION', { resource, hint: 'local-path-needs-local-mode' });
+  }
+  if (row.repoSource?.kind !== 'folder') {
+    throwAppError('VALIDATION', { resource, hint: 'not-a-folder-run' });
+  }
+  const terminal = opts.allowFailed ? row.status === 'done' : row.status === 'done' || row.status === 'failed';
+  if (terminal) {
+    throwAppError('VALIDATION', { resource, hint: 'run-already-finished' });
+  }
+  return { folderLocalPath: checkLocalPath(localPath, resource) };
+}
+
+// Local mode: a folder run is not given to the worker until the daemon has
+// recorded its path. The editor creates the run and then asks the daemon to
+// record the folder, so a worker polling in between would otherwise claim a
+// run it cannot read. A run that already has a relay grant (one served before
+// Local mode read folders directly) is claimable as before. Team servers are
+// unaffected.
+export function waitingForLocalFolder(
+  row: { repoSource?: { kind: string }; folderLocalPath?: string; folderRendezvous?: unknown },
+  local: boolean = localSingleUserEnabled(),
+): boolean {
+  return (
+    local &&
+    row.repoSource?.kind === 'folder' &&
+    !row.folderLocalPath &&
+    row.folderRendezvous === undefined
+  );
+}
+
+// An absolute path with no `.`/`..` segments and no NUL byte. The daemon sends
+// the canonical path, so anything else is a bug or a forged call.
+export function checkLocalPath(localPath: string, resource: string): string {
+  const p = localPath.trim();
+  const absolute = p.startsWith('/') || /^[A-Za-z]:[\\/]/.test(p);
+  const segments = p.split(/[\\/]/);
+  if (
+    !absolute ||
+    p.length > 4096 ||
+    p.includes('\0') ||
+    segments.some((s) => s === '.' || s === '..')
+  ) {
+    throwAppError('VALIDATION', { resource, hint: 'bad-local-path' });
+  }
+  return p;
 }
 
 // Verify one side of a rendezvous against a run row. Returns the same

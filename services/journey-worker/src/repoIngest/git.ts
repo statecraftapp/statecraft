@@ -22,10 +22,13 @@
 // needs on any host. If an anonymous clone 404s the repo is most likely private,
 // and `classifyCloneError` says so in terms of whichever host it is.
 //
-// Per-run isolation: each clone gets its own tmp dir under
-// `/tmp/journey-cache/<runId>/`. Caller owns `cleanup()`. Clones are not shared
-// across runs, because they are infrequent and per-run isolation avoids
-// branch/ref races between concurrent runs on the same repo.
+// Clones are kept between runs (`repoCache.ts`): one checkout per repository,
+// keyed by its normalised URL, under the worker's cache directory. Each run
+// takes the repository's lock, fetches the ref it needs into the existing
+// checkout, and releases the lock in `cleanup()`. Installed `node_modules`
+// survive between runs unless a lockfile changed. A run that finds the lock
+// held by another run clones into its own temp directory instead, and that
+// directory is deleted in `cleanup()`.
 
 import { promises as fs } from 'node:fs';
 import { lookup } from 'node:dns/promises';
@@ -42,6 +45,8 @@ import {
   type RepoRef,
 } from '../../../../convex/lib/repoCredential.js';
 import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
+import { isLocalSingleUser } from '../config.js';
+import { acquireRepoCheckout } from './repoCache.js';
 import {
   checkGitHostForSsrf,
   isBlockedHost,
@@ -63,6 +68,11 @@ export interface ClonedRepo {
    * agent will approximate one rather than say so.
    */
   submodules?: SubmoduleResult | null;
+  /**
+   * True when `repoRoot` is the repository's kept checkout. Then `cleanup()`
+   * releases it for the next run, and the caller must not delete or move it.
+   */
+  kept?: boolean;
   cleanup: () => Promise<void>;
 }
 
@@ -141,8 +151,13 @@ export async function shallowCloneRepo(args: {
   /** Omit / null for an anonymous clone of a public repo. */
   credential?: CloneCredential | null;
   runId: string;
+  /**
+   * False for a caller that takes the directory over (moves or keeps it), so
+   * it gets a clone of its own rather than the kept checkout.
+   */
+  useCache?: boolean;
 }): Promise<ClonedRepo> {
-  const { host, repoPath, ref, credential, runId } = args;
+  const { host, repoPath, ref, credential, runId, useCache = true } = args;
   const hadToken = !!credential?.accessToken;
 
   // Shape checks first. Git would error opaquely otherwise, and a path that
@@ -168,61 +183,38 @@ export async function shallowCloneRepo(args: {
     );
   }
 
+  const canonicalUrl = canonicalCloneUrl(host, repoPath);
+  const cloneUrl = buildCloneUrl({ host, repoPath, credential });
+  // With a credential in the URL, keep the user's credential helpers out of it
+  // (Local mode), so a helper never stores the token.
+  const tokenOpts = hadToken ? ['-c', 'credential.helper='] : [];
+
+  // The kept clone for this repository, when no other run holds it.
+  const cached = useCache ? await acquireRepoCheckout(host, repoPath).catch(() => null) : null;
+  if (cached) {
+    try {
+      await updateCachedCheckout(cached.dir, { cloneUrl, canonicalUrl, ref, tokenOpts });
+    } catch (err) {
+      await cached.release();
+      const e = err as { stderr?: string };
+      throw classifyCloneError(e.stderr ?? String(err), { host, ref, hadToken });
+    }
+    const submodules = await initSubmodules(cached.dir);
+    return { repoRoot: cached.dir, submodules, kept: true, cleanup: () => cached.release() };
+  }
+
   // Per-run dir. Using runId guarantees no collision with a concurrent run.
   const dir = join(tmpdir(), 'journey-cache', runId);
   await fs.rm(dir, { recursive: true, force: true });
   await fs.mkdir(dir, { recursive: true });
 
-  const canonicalUrl = canonicalCloneUrl(host, repoPath);
-  const cloneUrl = buildCloneUrl({ host, repoPath, credential });
-
-  // `git clone --branch X` accepts only a branch or tag name, not a commit SHA.
-  // PR-review passes the PR's headSha here so the clone reflects what the PR
-  // will look like post-merge, and that is a hex SHA. Detect it and use
-  // `init + fetch <sha> + checkout` instead, which works for any commit the host
-  // will serve (it honours `uploadpack.allowReachableSHA1InWant`, on by default
-  // for github.com and gitlab.com alike).
-  const refIsSha = !!ref && /^[0-9a-f]{7,40}$/i.test(ref);
-
   try {
-    if (refIsSha) {
-      await runGit(['init', '--quiet', dir], undefined);
-      await runGit(['-C', dir, 'remote', 'add', 'origin', cloneUrl], undefined);
-      await runGit(
-        ['-C', dir, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref!],
-        undefined,
-      );
-      await runGit(['-C', dir, 'checkout', '--quiet', 'FETCH_HEAD'], undefined);
-    } else {
-      const cloneArgs = [
-        'clone',
-        '--depth', '1',
-        '--filter=blob:none',
-        '--no-tags',
-        '--single-branch',
-      ];
-      if (ref) {
-        cloneArgs.push('--branch', ref);
-      }
-      cloneArgs.push(cloneUrl, dir);
-      await runGit(cloneArgs, undefined);
-    }
+    await freshClone(dir, { cloneUrl, canonicalUrl, ref, tokenOpts });
   } catch (err) {
     await fs.rm(dir, { recursive: true, force: true });
     const e = err as { code?: number; stderr?: string };
     const out = e.stderr ?? String(err);
     throw classifyCloneError(out, { host, ref, hadToken });
-  }
-
-  // Rewrite the remote URL so the token doesn't end up in `.git/config`.
-  // (`git clone` historically did persist the URL with credentials inline;
-  // newer versions strip them, but explicit is safer.)
-  try {
-    await runGit(['-C', dir, 'remote', 'set-url', 'origin', canonicalUrl], undefined);
-  } catch {
-    // Non-fatal. Worst case the next operation against origin needs credentials
-    // we do not supply, which is fine, because we only read the local working
-    // tree.
   }
 
   // A shallow clone leaves submodules empty, and for some repos that is where
@@ -245,6 +237,120 @@ export async function shallowCloneRepo(args: {
       await fs.rm(dir, { recursive: true, force: true });
     },
   };
+}
+
+interface CloneUrls {
+  cloneUrl: string;
+  canonicalUrl: string;
+  ref?: string;
+  tokenOpts: string[];
+}
+
+/** Clone into an empty `dir`, then point `origin` at the URL with no token. */
+async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts }: CloneUrls): Promise<void> {
+  // `git clone --branch X` accepts only a branch or tag name, not a commit SHA.
+  // PR-review passes the PR's headSha here so the clone reflects what the PR
+  // will look like post-merge, and that is a hex SHA. Detect it and use
+  // `init + fetch <sha> + checkout` instead, which works for any commit the host
+  // will serve (it honours `uploadpack.allowReachableSHA1InWant`, on by default
+  // for github.com and gitlab.com alike).
+  const refIsSha = !!ref && /^[0-9a-f]{7,40}$/i.test(ref);
+  if (refIsSha) {
+    await runGit(['init', '--quiet', dir], undefined);
+    await runGit(['-C', dir, 'remote', 'add', 'origin', cloneUrl], undefined);
+    await runGit(
+      ['-C', dir, ...tokenOpts, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref!],
+      undefined,
+    );
+    await runGit(['-C', dir, ...tokenOpts, 'checkout', '--quiet', 'FETCH_HEAD'], undefined);
+  } else {
+    const cloneArgs = [
+      ...tokenOpts,
+      'clone',
+      '--depth', '1',
+      '--filter=blob:none',
+      '--no-tags',
+      '--single-branch',
+    ];
+    if (ref) {
+      cloneArgs.push('--branch', ref);
+    }
+    cloneArgs.push(cloneUrl, dir);
+    await runGit(cloneArgs, undefined);
+  }
+
+  // Rewrite the remote URL so the token doesn't end up in `.git/config`.
+  // (`git clone` historically did persist the URL with credentials inline;
+  // newer versions strip them, but explicit is safer.)
+  try {
+    await runGit(['-C', dir, 'remote', 'set-url', 'origin', canonicalUrl], undefined);
+  } catch {
+    // Non-fatal. Worst case the next operation against origin needs credentials
+    // we do not supply, which is fine, because we only read the local working
+    // tree.
+  }
+}
+
+// Lockfiles whose change means the kept `node_modules` may be wrong.
+const LOCKFILE_PATHSPECS = [
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  'bun.lock',
+  'bun.lockb',
+].map((name) => `:(glob)**/${name}`);
+
+/** Every tracked lockfile with its blob id, as one comparable string. */
+async function lockfileIds(dir: string): Promise<string> {
+  return runGit(['-C', dir, 'ls-files', '-s', '--', ...LOCKFILE_PATHSPECS], undefined);
+}
+
+/**
+ * Bring a kept checkout to `ref`: fetch it, check it out, and remove anything
+ * a previous run left behind. `node_modules` directories stay unless a
+ * lockfile changed. Anything else that goes wrong in an existing checkout (a
+ * stale lock file from a crash, a corrupt object) starts again with a fresh
+ * clone.
+ *
+ * The token goes in a `-c` override for the fetch and checkout only, so it is
+ * never written to `.git/config`. The checkout needs it too: in a partial
+ * clone, git fetches the new tree's files from `origin` as it checks out.
+ * Exported for tests.
+ */
+export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promise<void> {
+  const { cloneUrl, ref, tokenOpts } = urls;
+  let existing = false;
+  try {
+    await fs.access(join(dir, '.git'));
+    existing = true;
+  } catch {
+    // No clone yet.
+  }
+  if (existing) {
+    try {
+      const withToken = ['-C', dir, '-c', `remote.origin.url=${cloneUrl}`, ...tokenOpts];
+      const before = await lockfileIds(dir);
+      await runGit(
+        [...withToken, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref ?? 'HEAD'],
+        undefined,
+      );
+      await runGit([...withToken, 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD'], undefined);
+      const keepDeps = (await lockfileIds(dir)) === before;
+      await runGit(['-C', dir, 'clean', '-ffdxq', ...(keepDeps ? ['-e', 'node_modules'] : [])], undefined);
+      return;
+    } catch (err) {
+      const stderr = (err as { stderr?: string }).stderr ?? '';
+      // The host refused or the ref is missing: a fresh clone would fail the
+      // same way, so report it as it is.
+      if (/not found|couldn't find remote ref|authentication|40[13]|forbidden|could not resolve host/i.test(stderr)) {
+        throw err;
+      }
+    }
+  }
+  await fs.rm(dir, { recursive: true, force: true });
+  await fs.mkdir(dir, { recursive: true });
+  await freshClone(dir, urls);
 }
 
 // A repo with hundreds of submodules would spend the run's whole clock in git.
@@ -432,20 +538,42 @@ export function classifyCloneError(
   return new RepoCloneError(`git clone failed: ${stderr.slice(0, 500)}`, 'unknown', stderr);
 }
 
+// Local mode only: what git needs to use the user's own credentials, their
+// SSH agent, git config and credential helpers. A team server never passes
+// these, because repository install scripts run there and must not see the
+// server's secrets (see `childEnv.ts`).
+const LOCAL_GIT_ENV = [
+  'SSH_AUTH_SOCK',
+  'GIT_SSH_COMMAND',
+  'GIT_CONFIG_GLOBAL',
+  'XDG_CONFIG_HOME',
+] as const;
+
+/** The environment git runs with. Exported for tests. */
+export function gitEnv(env: NodeJS.ProcessEnv = process.env, local = isLocalSingleUser()): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {
+    PATH: env.PATH,
+    HOME: env.HOME,
+    // Disable any interactive credential prompts; if our embedded token
+    // does not work, fail fast with an error instead of hanging on a
+    // helper.
+    GIT_TERMINAL_PROMPT: '0',
+  };
+  if (local) {
+    for (const k of LOCAL_GIT_ENV) {
+      if (env[k] !== undefined) out[k] = env[k];
+    }
+  }
+  return out;
+}
+
 function runGit(args: string[], cwd: string | undefined): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, {
       cwd,
-      // Do not leak the worker's outer env to git. Inherit only PATH, so it
-      // can find sub-tools.
-      env: {
-        PATH: process.env.PATH,
-        HOME: process.env.HOME,
-        // Disable any interactive credential prompts; if our embedded token
-        // does not work, fail fast with an error instead of hanging on a
-        // helper.
-        GIT_TERMINAL_PROMPT: '0',
-      },
+      // Do not leak the worker's outer env to git: PATH and HOME, plus the
+      // user's own git credentials in Local mode.
+      env: gitEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';

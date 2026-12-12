@@ -9134,6 +9134,11 @@ fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
     ) else {
         return;
     };
+    // A scratch outside the repo (`statecraft publish --scratch-dir`) has no
+    // repo-root predecessor. Only the two named scratch bases ever did.
+    if base != LIVE_SCRATCH_DIR && base != CI_SCRATCH_DIR {
+        return;
+    }
     let legacy = repo_root.join(base).join(slug);
     if legacy == scratch || !legacy.join(".toolchain-pkg-json.cache").is_file() {
         return;
@@ -14029,6 +14034,21 @@ mod tests {
         std::fs::write(legacy.join(".toolchain-pkg-json.cache"), "{}").unwrap();
         remove_orphaned_root_scratch(repo, &legacy);
         assert!(legacy.exists(), "the active scratch must not be removed");
+    }
+
+    #[test]
+    fn scratch_outside_the_repo_never_removes_anything_inside_it() {
+        // `statecraft publish --scratch-dir` puts the scratch in a folder
+        // Statecraft owns. A same-named folder in the user's repo is theirs.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("ds-build").join("scratch");
+        let lookalike = repo.join("ds-build").join("scratch");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&lookalike).unwrap();
+        std::fs::write(lookalike.join(".toolchain-pkg-json.cache"), "{}").unwrap();
+        remove_orphaned_root_scratch(&repo, &outside);
+        assert!(lookalike.exists(), "a folder in the user's repo must survive");
     }
 
     #[test]

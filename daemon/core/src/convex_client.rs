@@ -1145,22 +1145,44 @@ impl ConvexHttpClient {
         run_id: &str,
         run_kind: &str,
     ) -> Result<FolderServeGrant> {
-        let mutation = match run_kind {
-            "journey" => "journeyImports:authorizeFolderServe",
-            "designSystem" => "designSystemImports:authorizeFolderServe",
-            // Issue #244, component editing on folder-imported design systems.
-            "componentImport" => "componentImports:authorizeFolderServe",
-            // The only apply-mode grant (issue #244). Mints a write-capable
-            // rendezvous, and lives on componentEdits rather than any
-            // authorizeFolderServe so reuse can't turn a read socket into one.
-            "componentApply" => "componentEdits:authorizeFolderApply",
-            "designSystemPreview" => "designSystemPreviewRuns:authorizeFolderServe",
-            other => anyhow::bail!("unknown folder run kind: {other}"),
-        };
+        let mutation = folder_serve_mutation(run_kind)?;
         let v = self
             .mutation(mutation, json!({ "runId": run_id }))
             .await?;
         serde_json::from_value(v).context("parsing authorizeFolderServe result")
+    }
+
+    /// Whether this deployment runs in Local mode (`LOCAL_SINGLE_USER=1`). The
+    /// server says so through the public `signInOptions:get` query. A missing
+    /// field reads as `false`, so a team server is never sent a local path.
+    pub async fn local_single_user(&self) -> Result<bool> {
+        let v = self.query("signInOptions:get", json!({})).await?;
+        Ok(v.get("localSingleUser").and_then(|x| x.as_bool()).unwrap_or(false))
+    }
+
+    /// Local mode only: record the folder's canonical path on the run, so the
+    /// worker on this machine reads the folder directly instead of through the
+    /// relay. `apply_dir` is the write-back mailbox, sent for `componentApply`
+    /// only. Callers check [`Self::local_single_user`] first.
+    pub async fn record_local_folder(
+        &self,
+        run_id: &str,
+        run_kind: &str,
+        folder: &std::path::Path,
+        apply_dir: Option<&std::path::Path>,
+    ) -> Result<()> {
+        let mutation = folder_serve_mutation(run_kind)?;
+        let mut args = json!({
+            "runId": run_id,
+            "localPath": folder.to_string_lossy(),
+        });
+        if let Some(dir) = apply_dir {
+            args["localApplyDir"] = json!(dir.to_string_lossy());
+        }
+        self.mutation(mutation, args)
+            .await
+            .context("recording the local folder on the run")?;
+        Ok(())
     }
 
     /// Fetch a run's current state. Returns `None` when the row doesn't
@@ -1176,6 +1198,23 @@ impl ConvexHttpClient {
             .context("parsing journeyImports:getById")
             .map(Some)
     }
+}
+
+/// The mutation that authorizes a folder serve for `run_kind`. In Local mode
+/// the same mutation records the folder's path instead.
+fn folder_serve_mutation(run_kind: &str) -> Result<&'static str> {
+    Ok(match run_kind {
+        "journey" => "journeyImports:authorizeFolderServe",
+        "designSystem" => "designSystemImports:authorizeFolderServe",
+        // Issue #244, component editing on folder-imported design systems.
+        "componentImport" => "componentImports:authorizeFolderServe",
+        // The only apply-mode grant (issue #244). Mints a write-capable
+        // rendezvous, and lives on componentEdits rather than any
+        // authorizeFolderServe so reuse can't turn a read socket into one.
+        "componentApply" => "componentEdits:authorizeFolderApply",
+        "designSystemPreview" => "designSystemPreviewRuns:authorizeFolderServe",
+        other => anyhow::bail!("unknown folder run kind: {other}"),
+    })
 }
 
 /// Build a `repoSource` object for the journey/proposal create mutations.
