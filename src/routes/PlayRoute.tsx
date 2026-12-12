@@ -1,34 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from '@tanstack/react-router';
-import {
-  onPortMessage,
-  postOnPort,
-  type PlaySurfaceToCanvasMessage,
-  type PlaySurfaceToEditorMessage,
-} from '../bridge/surfaceBridge';
 import { useProject } from '../store/ProjectContext';
 import { useDesignSystem } from '../store/DesignSystemContext';
 import { AdapterStatusCard } from '../components/AdapterStatusCard';
 import { CanvasLoadingOverlay } from '../components/CanvasLoadingOverlay';
 import { CanvasSurfaceFrame } from '../components/frameHost/CanvasSurfaceFrame';
-import type { FrameStage } from '../components/frameHost/useFrameMountStatus';
+import {
+  INITIAL_PLAY_STATUS,
+  listenToPlaySurface,
+  sendPlayAdapter,
+  sendPlayRender,
+  type PlayFrameStatus,
+} from '../play/playSurfaceHost';
 import { RuntimeErrorCard } from '../components/RuntimeErrorCard';
 import { wrapMultiRootJsx } from '../utils/astUtils';
 import { Stack, Text } from '../ui';
-
-interface PlayFrameStatus {
-  frameReady: boolean;
-  stage: FrameStage;
-  fontsReady: boolean;
-  error: string | null;
-}
-
-const INITIAL_STATUS: PlayFrameStatus = {
-  frameReady: false,
-  stage: 'booting',
-  fontsReady: false,
-  error: null,
-};
 
 export function PlayRoute() {
   const { workspaceId, projectId, stateId } = useParams({
@@ -47,31 +33,25 @@ export function PlayRoute() {
   );
 
   const [port, setPort] = useState<MessagePort | null>(null);
-  const [status, setStatus] = useState<PlayFrameStatus>(INITIAL_STATUS);
+  const [status, setStatus] = useState<PlayFrameStatus>(INITIAL_PLAY_STATUS);
 
   const navContextRef = useRef({ workspaceId, projectId, navigate });
   navContextRef.current = { workspaceId, projectId, navigate };
 
   useEffect(() => {
     if (!port) {
-      setStatus(INITIAL_STATUS);
+      setStatus(INITIAL_PLAY_STATUS);
       return;
     }
-    return onPortMessage<PlaySurfaceToEditorMessage>(port, (msg) => {
-      if (msg.kind === 'play:status') {
-        setStatus({
-          frameReady: msg.frameReady,
-          stage: msg.stage,
-          fontsReady: msg.fontsReady,
-          error: msg.error,
-        });
-      } else if (msg.kind === 'play:navigate') {
+    return listenToPlaySurface(port, {
+      onStatus: setStatus,
+      onNavigate: (toStateId) => {
         const { workspaceId: wsId, projectId: projId, navigate: nav } = navContextRef.current;
         nav({
           to: '/w/$workspaceId/p/$projectId/play/$stateId',
-          params: { workspaceId: wsId, projectId: projId, stateId: msg.toStateId },
+          params: { workspaceId: wsId, projectId: projId, stateId: toStateId },
         });
-      }
+      },
     });
   }, [port]);
 
@@ -84,16 +64,12 @@ export function PlayRoute() {
 
   useEffect(() => {
     if (!port || !adapterReady) return;
-    postOnPort<PlaySurfaceToCanvasMessage>(port, {
-      kind: 'play:set-adapter',
-      adapter: activeAdapter,
-    });
+    sendPlayAdapter(port, activeAdapter);
   }, [port, adapterReady, activeAdapter]);
 
   useEffect(() => {
     if (!port || !hasContext || !adapterReady || !project || !state) return;
-    postOnPort<PlaySurfaceToCanvasMessage>(port, {
-      kind: 'play:render',
+    sendPlayRender(port, {
       stateId: state.id,
       codeToRender: playCode,
       framework,

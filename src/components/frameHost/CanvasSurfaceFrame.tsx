@@ -2,11 +2,10 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getCanvasOrigin } from '../../bridge/origins';
 import {
     SURFACE_INIT,
-    SURFACE_READY,
+    acceptSurfaceReady,
     buildCanvasSurfaceUrl,
     type CanvasSurfaceKind,
     type SurfaceInitMessage,
-    type SurfaceReadyMessage,
 } from '../../bridge/surfaceBridge';
 
 const GRACE_AFTER_LOAD_MS = 4000;
@@ -19,7 +18,7 @@ interface Props {
 
 /**
  * Cross-origin iframe wrapper mounted by editor preview surfaces (`PlayRoute`,
- * `PaletteTilePreview`, `paletteCaptureRig`). Loads `canvas.html?surface=…` on
+ * `InAppPlay`, `PaletteTilePreview`, `paletteCaptureRig`). Loads `canvas.html?surface=…` on
  * `canvas.<host>` and completes the origin-verified `MessageChannel` handshake,
  * so design-system bundles, `additionalModules` and state JSX never execute in
  * the editor's origin (issue #311).
@@ -54,11 +53,13 @@ export const CanvasSurfaceFrame: React.FC<Props> = ({ surface, ariaLabel, onPort
 
         const onMessage = (event: MessageEvent) => {
             if (disposed) return;
-            if (event.origin !== expectedOrigin) return;
-            if (event.source !== iframe.contentWindow) return;
-
-            const data = event.data as SurfaceReadyMessage | undefined;
-            if (!data || data.type !== SURFACE_READY || data.surface !== surface) return;
+            const data = acceptSurfaceReady(event, {
+                frameWindow: iframe.contentWindow,
+                canvasOrigin: expectedOrigin,
+                editorOrigin: window.location.origin,
+                surface,
+            });
+            if (!data) return;
             if (data.instanceId === lastInstanceId) return;
             lastInstanceId = data.instanceId;
 

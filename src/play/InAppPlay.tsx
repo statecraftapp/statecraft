@@ -1,22 +1,32 @@
 import { useEffect, useMemo, useState } from 'react';
-import { IframeStateFrame, type IframeReadyPayload } from '../canvas/IframeStateFrame';
+import { AdapterStatusCard } from '../components/AdapterStatusCard';
+import { CanvasSurfaceFrame } from '../components/frameHost/CanvasSurfaceFrame';
 import { RuntimeErrorCard } from '../components/RuntimeErrorCard';
-import { useFrameMountStatus } from '../components/frameHost/useFrameMountStatus';
+import { useDesignSystem } from '../store/DesignSystemContext';
 import type { Project } from '../types';
 import type { DesignSystemAdapter } from '../types/designSystem';
 import { wrapMultiRootJsx } from '../utils/astUtils';
-import { closestDeep, deepEventTarget } from '../utils/stampElementIds';
-import { resolveTransitionMarker } from '../utils/resolveTransitionMarker';
+import {
+  INITIAL_PLAY_STATUS,
+  listenToPlaySurface,
+  sendPlayAdapter,
+  sendPlayRender,
+  type PlayFrameStatus,
+} from './playSurfaceHost';
 import { Modal, Stack, Text } from '../ui';
 
 /**
  * Play inside the editor window, for Local mode.
  *
- * A team server opens Play on a separate address so a shared preview cannot
- * read the editor's sign-in (`PublicPlayRoute`). Local mode has one user and
- * nobody else can open its addresses, so Play stays in the app. It renders
- * the editor's own copy of the project with the editor's design system, so
- * during a design system preview it plays the preview version.
+ * A team server opens Play on a separate address (`PublicPlayRoute`). Local
+ * mode keeps Play in a modal, so it can show the editor's own copy of the
+ * project and, during a design system preview, the preview version.
+ *
+ * The frame runs on the canvas origin through `CanvasSurfaceFrame`, the same
+ * host the canvas and the palette use. Design-system code and state code come
+ * from the user's repository or a teammate, so they must never run on the
+ * editor's origin, where they would have the editor's sign-in and, in the tray
+ * app, its native commands (issue #311).
  */
 export function InAppPlay({
   project,
@@ -29,6 +39,7 @@ export function InAppPlay({
   adapter: DesignSystemAdapter;
   onClose: () => void;
 }) {
+  const { activeAdapterStatus, themeMode } = useDesignSystem();
   const [stateId, setStateId] = useState(startStateId);
   const state = project.states.find((s) => s.id === stateId);
   const framework = project.framework ?? 'react';
@@ -38,50 +49,56 @@ export function InAppPlay({
     () => (framework === 'vue' ? (state?.code ?? '') : wrapMultiRootJsx(state?.code ?? '')),
     [state?.code, framework],
   );
-  const [framePayload, setFramePayload] = useState<IframeReadyPayload | null>(null);
-  const { error: frameError } = useFrameMountStatus(framePayload);
 
-  // A click on an element with `data-transition` moves to the target state.
+  const [port, setPort] = useState<MessagePort | null>(null);
+  const [status, setStatus] = useState<PlayFrameStatus>(INITIAL_PLAY_STATUS);
+
   useEffect(() => {
-    if (!framePayload) return;
-    const doc = framePayload.innerDocument;
-    const onClick = (e: MouseEvent) => {
-      const target = deepEventTarget(e);
-      if (!target) return;
-      const marker = closestDeep(target, '[data-transition]')?.getAttribute('data-transition');
-      if (!marker) return;
-      const transition = resolveTransitionMarker(project.transitions, marker, stateId);
-      if (!transition) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setStateId(transition.toStateId);
-    };
-    doc.addEventListener('click', onClick, true);
-    return () => doc.removeEventListener('click', onClick, true);
-  }, [framePayload, project.transitions, stateId]);
+    if (!port) {
+      setStatus(INITIAL_PLAY_STATUS);
+      return;
+    }
+    return listenToPlaySurface(port, { onStatus: setStatus, onNavigate: setStateId });
+  }, [port]);
+
+  const adapterReady =
+    activeAdapterStatus.kind === 'ready' || activeAdapterStatus.kind === 'none';
+  const adapterBroken =
+    activeAdapterStatus.kind === 'error' || activeAdapterStatus.kind === 'missing';
+
+  useEffect(() => {
+    if (!port || !adapterReady) return;
+    sendPlayAdapter(port, adapter);
+  }, [port, adapterReady, adapter]);
+
+  useEffect(() => {
+    if (!port || !adapterReady || !state) return;
+    sendPlayRender(port, {
+      stateId: state.id,
+      codeToRender: code,
+      framework,
+      themeMode,
+      transitions: project.transitions,
+    });
+  }, [port, adapterReady, state, code, framework, themeMode, project.transitions]);
 
   const width = typeof state?.width === 'number' ? state.width : 1024;
   const height = Math.min(900, Math.round(width * (width < 500 ? 2 : 0.7)));
 
   return (
     <Modal title={state?.name || 'Play'} onClose={onClose} width={width} padding={0}>
-      {state ? (
+      {adapterBroken ? (
+        <Stack padding={5}>
+          <AdapterStatusCard status={activeAdapterStatus} />
+        </Stack>
+      ) : state ? (
         <Stack gap={0} width="100%" height={`min(${height}px, 75vh)`}>
-          {frameError ? (
+          {status.error ? (
             <Stack padding={3}>
-              <RuntimeErrorCard message={frameError} />
+              <RuntimeErrorCard message={status.error} />
             </Stack>
           ) : null}
-          <IframeStateFrame
-            codeToRender={code}
-            stateId={state.id}
-            adapter={adapter}
-            selectedElementIds={[]}
-            hoveredElementId={null}
-            onReady={setFramePayload}
-            scrollable
-            framework={framework}
-          />
+          <CanvasSurfaceFrame surface="play" ariaLabel="Prototype preview" onPort={setPort} />
         </Stack>
       ) : (
         <Stack padding={5}>

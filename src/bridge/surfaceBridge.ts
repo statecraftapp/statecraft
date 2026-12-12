@@ -124,6 +124,36 @@ export type CaptureSurfaceToEditorMessage =
     }
 
 // ---------------------------------------------------------------------------
+// Editor-side handshake check
+// ---------------------------------------------------------------------------
+
+/**
+ * Returns the `sc:surface-ready` message when `event` comes from the surface
+ * frame's own window on the canvas origin, and `null` otherwise.
+ *
+ * A message from the editor's own origin is never accepted, even when the
+ * canvas origin is set to the same value by mistake. Code on the editor's
+ * origin has the editor's sign-in, so it must not be treated as a frame.
+ */
+export function acceptSurfaceReady(
+  event: Pick<MessageEvent, 'origin' | 'source' | 'data'>,
+  expected: {
+    frameWindow: Window | null | undefined
+    canvasOrigin: string
+    editorOrigin: string
+    surface: CanvasSurfaceKind
+  },
+): SurfaceReadyMessage | null {
+  if (!expected.frameWindow || event.source !== expected.frameWindow) return null
+  if (event.origin !== expected.canvasOrigin) return null
+  if (event.origin === expected.editorOrigin) return null
+  const data = event.data as SurfaceReadyMessage | undefined
+  if (!data || data.type !== SURFACE_READY || data.surface !== expected.surface) return null
+  if (typeof data.instanceId !== 'string') return null
+  return data
+}
+
+// ---------------------------------------------------------------------------
 // Canvas-side handshake
 // ---------------------------------------------------------------------------
 

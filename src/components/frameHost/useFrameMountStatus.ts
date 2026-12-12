@@ -23,6 +23,47 @@ interface ScSurface {
     ready?: boolean;
 }
 
+/** What one frame message changes. `error: null` clears the shown error. */
+export interface FrameMessageUpdate {
+    stage?: FrameStage;
+    error?: string | null;
+}
+
+/**
+ * Read one message from a state frame. Returns `null` for anything that is not
+ * from `innerWindow` itself, so a message from another frame or from the page
+ * that hosts the frame cannot move the stage or set an error.
+ */
+export function readFrameMessage(
+    e: Pick<MessageEvent, 'source' | 'data'>,
+    innerWindow: Window,
+): FrameMessageUpdate | null {
+    if (e.source !== innerWindow) return null;
+    const msg = e.data;
+    if (!msg || typeof msg !== 'object') return null;
+    switch (msg.type) {
+        case 'sc:vue-ready':
+        case 'sc:react-ready':
+            return { stage: 'rendering' };
+        case 'sc:vue-mounted':
+        case 'sc:react-mounted':
+            return { stage: 'mounted', error: null };
+        case 'sc:vue-error':
+            return { error: typeof msg.message === 'string' ? msg.message : 'Vue runtime error' };
+        case 'sc:react-error':
+            // `severity: 'warning'` is a console warning the frame
+            // forwards for the developer; it is not a failed render.
+            if (msg.severity === 'warning') return null;
+            return { error: typeof msg.message === 'string' ? msg.message : 'React runtime error' };
+        case 'sc:react-render':
+            // Authoritative per-render verdict: a string is the current
+            // error, `null` clears whatever was showing.
+            return { error: typeof msg.error === 'string' ? msg.error : null };
+        default:
+            return null;
+    }
+}
+
 /**
  * Watch a state frame's boot → import → render → mount progression, and its
  * runtime errors, from the parent side.
@@ -78,36 +119,10 @@ export function useFrameMountStatus(
         if (innerContainer.firstElementChild) advance('mounted');
 
         const onMessage = (e: MessageEvent) => {
-            if (e.source !== innerWindow) return;
-            const msg = e.data;
-            if (!msg || typeof msg !== 'object') return;
-            switch (msg.type) {
-                case 'sc:vue-ready':
-                case 'sc:react-ready':
-                    advance('rendering');
-                    break;
-                case 'sc:vue-mounted':
-                case 'sc:react-mounted':
-                    advance('mounted');
-                    setError(null);
-                    break;
-                case 'sc:vue-error':
-                    setError(typeof msg.message === 'string' ? msg.message : 'Vue runtime error');
-                    break;
-                case 'sc:react-error':
-                    // `severity: 'warning'` is a console warning the frame
-                    // forwards for the developer; it is not a failed render.
-                    if (msg.severity === 'warning') break;
-                    setError(typeof msg.message === 'string' ? msg.message : 'React runtime error');
-                    break;
-                case 'sc:react-render':
-                    // Authoritative per-render verdict: a string is the current
-                    // error, `null` clears whatever was showing.
-                    setError(typeof msg.error === 'string' ? msg.error : null);
-                    break;
-                default:
-                    break;
-            }
+            const update = readFrameMessage(e, innerWindow);
+            if (!update) return;
+            if (update.stage) advance(update.stage);
+            if (update.error !== undefined) setError(update.error);
         };
         window.addEventListener('message', onMessage);
 

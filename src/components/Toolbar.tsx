@@ -65,7 +65,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
     const { themeMode, activeAdapter, isPreviewing } = useDesignSystem();
 
     // Local mode plays inside the app (`InAppPlay`), with the editor's own
-    // project and design system, so it works during a preview too.
+    // project and design system, so it works during a preview too. The frame
+    // still runs on the canvas origin, never the editor's.
     //
     // A team server opens Play on a separate address, so a shared preview
     // cannot read the editor's sign-in. Play URLs are keyed on the project's
