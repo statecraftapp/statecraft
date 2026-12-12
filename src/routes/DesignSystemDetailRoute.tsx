@@ -29,6 +29,10 @@ export function DesignSystemDetailRoute() {
   const { adapters, customErrors, customPending } = useDesignSystem();
   const customs = useQuery(api.designSystems.listSlimForWorkspace, { workspaceId: wsId });
   const row = customs?.find((c) => c._id === dsId);
+  // Only a team server updates design systems from their repos. In Local mode
+  // the folder on this computer is the source. Hidden until the server answers.
+  const serverOptions = useQuery(api.signInOptions.get, {});
+  const repoUpdates = serverOptions !== undefined && !serverOptions.localSingleUser;
   // Only the "Download statecraft.yaml" action needs body text here, and only
   // for this one row. Everything else on the page comes from the row or from
   // the already-resolved adapter.
@@ -158,7 +162,7 @@ export function DesignSystemDetailRoute() {
               {/* Connect is offered until there is a repository: with no source,
                   or with only a folder. A repository set in statecraft.yaml is
                   changed there. Built-ins live in Statecraft, not in a repo. */}
-              {row?.repoSource && row.repoSource.kind !== 'folder' && (
+              {repoUpdates && row?.repoSource && row.repoSource.kind !== 'folder' && (
                 <UpdateFromRepoButton designSystemId={row._id} repoUpdate={row.repoUpdate} />
               )}
               {row && (!row.repoSource || row.repoSource.kind === 'folder') && !row.builtinKey && (
@@ -182,7 +186,7 @@ export function DesignSystemDetailRoute() {
               repoSource={row.repoSource}
               fromManifest={row.repoSourceFromManifest}
             />
-            {row.repoUpdate && <RepoUpdateStatus repoUpdate={row.repoUpdate} />}
+            {repoUpdates && row.repoUpdate && <RepoUpdateStatus repoUpdate={row.repoUpdate} />}
           </Stack>
         )}
 

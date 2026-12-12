@@ -15,6 +15,11 @@ test('a design system with a clone is served, and one without is fetched', () =>
   assert.deepEqual(plan.connected, ['a', 'b']);
 });
 
+test('in Local mode the plan is empty, so nothing is cloned, served or queued', () => {
+  const plan = planHosting([row('a'), row('b')], new Set(['a']), false);
+  assert.deepEqual(plan, { serve: [], queue: [], connected: [] });
+});
+
 test('the manifest path defaults to statecraft.yaml', () => {
   assert.equal(planHosting([row('a')], new Set(['a'])).serve[0].manifestPath, 'statecraft.yaml');
 });

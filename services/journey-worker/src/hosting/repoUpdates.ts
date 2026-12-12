@@ -160,6 +160,7 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
   }
 
   const cloneDir = path.join(ROOT, designSystemId, attemptId);
+  let tempClone: string | undefined;
   let tokenId: Id<'workspaceApiTokens'> | undefined;
   try {
     log.info('hosting: update started', { designSystemId, slug });
@@ -177,6 +178,7 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
       // The clone is moved into the hosted directory below.
       useCache: false,
     });
+    tempClone = cloned.repoRoot;
     await fs.mkdir(path.dirname(cloneDir), { recursive: true });
     await moveDir(cloned.repoRoot, cloneDir);
     const commit = (await exec('git', ['rev-parse', '--short', 'HEAD'], { cwd: cloneDir })).stdout.trim();
@@ -230,7 +232,13 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log.errorWithCause('hosting: update failed', err, { designSystemId });
-    await fs.rm(cloneDir, { recursive: true, force: true }).catch(() => {});
+    // A dev server started from this clone cannot keep running once it is gone.
+    const running = hosted.get(designSystemId);
+    if (running && (running.cloneDir === cloneDir || running.cloneDir.startsWith(cloneDir + path.sep))) {
+      hosted.delete(designSystemId);
+      running.child.kill('SIGTERM');
+    }
+    await removeFailedClone(ROOT, designSystemId, cloneDir, tempClone);
     await finish({ ok: false, error: message, tokenIdToRevoke: tokenId }).catch(() => {});
   }
 }
@@ -370,6 +378,54 @@ export async function removeOtherClones(root: string, designSystemId: string, ke
     const full = path.join(dir, name);
     if (full !== keep && full !== readyMarker(keep)) await fs.rm(full, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+/**
+ * Delete what a failed update left: its clone in `root`, the clone's marker,
+ * the clone in the temp folder if it was not moved yet, and the design
+ * system's folder when nothing else is in it. Earlier clones stay.
+ */
+export async function removeFailedClone(
+  root: string,
+  designSystemId: string,
+  cloneDir: string,
+  tempClone?: string,
+): Promise<void> {
+  const rm = (p: string) => fs.rm(p, { recursive: true, force: true }).catch(() => {});
+  await rm(cloneDir);
+  await rm(readyMarker(cloneDir));
+  if (tempClone) await rm(tempClone);
+  // Fails when the folder still holds an earlier clone, which is what is wanted.
+  await fs.rmdir(path.join(root, designSystemId)).catch(() => {});
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const CONVEX_ID = /^[0-9a-z]{16,64}$/;
+
+/**
+ * Delete clones made by "Update from repo" in `root`. Used in Local mode,
+ * which never clones repos. Only folders this file writes are removed: a
+ * folder named like a design system ID that holds nothing but update folders
+ * (named by UUID) and their `.ready` markers. Anything else in `root` stays.
+ * Returns the folders it removed.
+ */
+export async function removeLeftoverClones(root: string = ROOT): Promise<string[]> {
+  const removed: string[] = [];
+  const entries = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !CONVEX_ID.test(entry.name)) continue;
+    const dir = path.join(root, entry.name);
+    const inside = await fs.readdir(dir, { withFileTypes: true }).catch(() => null);
+    if (!inside) continue;
+    const ours = inside.every((e) =>
+      e.isDirectory() ? UUID.test(e.name) : e.isFile() && e.name.endsWith('.ready') && UUID.test(e.name.slice(0, -'.ready'.length)),
+    );
+    if (!ours) continue;
+    await fs.rm(dir, { recursive: true, force: true });
+    removed.push(dir);
+  }
+  if (removed.length > 0) log.info('hosting: removed clones left from an earlier version', { count: removed.length });
+  return removed;
 }
 
 /** Rename, or copy when the clone is on another disk. */

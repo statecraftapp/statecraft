@@ -20,8 +20,12 @@ export interface HostingPlan {
  * previews and temporary copies are left out. A design system whose update is
  * queued, running or failed is not queued again: a failed one waits for
  * someone to press "Update from repo".
+ *
+ * With `enabled` false (Local mode) the plan is empty. Nothing is cloned or
+ * served, because the user's folder is the source.
  */
-export function planHosting(rows: Row[], cloned: Set<string>): HostingPlan {
+export function planHosting(rows: Row[], cloned: Set<string>, enabled = true): HostingPlan {
+  if (!enabled) return { serve: [], queue: [], connected: [] };
   const hosted = rows.filter(
     (row) => !row.builtinKey && !row.prReviewRunId && !row.previewOfDesignSystemId && !row.isEphemeral,
   );

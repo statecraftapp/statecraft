@@ -24,10 +24,13 @@ import { throwAppError } from './lib/appErrors';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import { DEV_SERVER_SHAPE, signedDevServerPath } from './lib/devServerAccess';
-import { queueRepoUpdate } from './lib/repoUpdate';
+import { queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 
 const SCOPE = 'journey:run';
+
+const LOCAL_MODE_REFUSAL =
+  'Local mode does not update design systems from a repository. Publish from the folder on this computer instead, for example with `statecraft publish`.';
 
 /** Ask the worker to update the design system from its repo. */
 export const requestRepoUpdate = mutation({
@@ -36,6 +39,13 @@ export const requestRepoUpdate = mutation({
     const row = await ctx.db.get(designSystemId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const member = await requireMembership(ctx, row.workspaceId, 'editor');
+    if (!repoUpdatesEnabled()) {
+      throwAppError('CONFLICT', {
+        resource: 'design-system',
+        hint: 'local-mode',
+        message: LOCAL_MODE_REFUSAL,
+      });
+    }
     if (!row.repoSource || row.repoSource.kind === 'folder') {
       throwAppError('CONFLICT', {
         resource: 'design-system',
@@ -228,6 +238,8 @@ export const startHosting = mutation({
  *
  * A design system whose last update failed and has no clone waits for someone
  * to fix the repo and update again. Its settings page shows the error.
+ *
+ * In Local mode the plan is empty and nothing is queued.
  */
 export const reconcileHosting = mutation({
   args: { serviceToken: v.string(), clones: v.array(v.string()) },
@@ -243,7 +255,7 @@ export const reconcileHosting = mutation({
         .withIndex('by_repo_source_kind', (q) => q.eq('repoSource.kind', 'git'))
         .collect()),
     ];
-    const plan = planHosting(rows, new Set(clones));
+    const plan = planHosting(rows, new Set(clones), repoUpdatesEnabled());
     for (const { designSystemId, requestedBy } of plan.queue) {
       await queueRepoUpdate(ctx, designSystemId, requestedBy);
     }

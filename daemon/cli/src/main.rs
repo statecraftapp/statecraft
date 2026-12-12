@@ -10788,9 +10788,18 @@ async fn cmd_design_system_serve(
     Ok(())
 }
 
+const LOCAL_MODE_UPDATE_REFUSAL: &str = "Local mode does not update design systems from a repository. \
+Publish from the folder on this computer instead, for example with `statecraft publish`.";
+
 async fn cmd_design_system_update(ds_ref: &str, wait: bool) -> Result<()> {
     let client = signed_in_client()?;
+    // Local mode never updates from a repository, so nothing would pick the
+    // request up. The server says which mode it runs in.
+    if client.local_single_user().await? {
+        anyhow::bail!("{LOCAL_MODE_UPDATE_REFUSAL}");
+    }
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
+    // A server that refuses explains why. The error carries its message.
     client
         .mutation("repoUpdates:requestRepoUpdate", serde_json::json!({ "designSystemId": ds.id }))
         .await?;

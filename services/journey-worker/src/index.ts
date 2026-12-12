@@ -5,7 +5,7 @@
 // Before the claim loop it calls `startSession`, which fails any run the
 // previous worker process left behind. See `.claude/docs/run-lifecycle.md`.
 
-import { loadConfig } from './config.js';
+import { loadConfig, runsHosting } from './config.js';
 import { log } from './log.js';
 import {
   makeConvexClient,
@@ -51,7 +51,7 @@ import { processPreviewRun } from './preview/processRun.js';
 import { startTrackedRun, type RunKind } from './runEnvelope.js';
 import { describeError } from './errors.js';
 import { recordFailure } from './failRun.js';
-import { runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
+import { removeLeftoverClones, runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
 import { subscribeToQueue, Wakeup } from './claimSignal.js';
 import { runDsHealthChecks } from './dsHealth.js';
 
@@ -142,17 +142,20 @@ async function main() {
   process.on('SIGTERM', () => onSignal('SIGTERM'));
   process.on('SIGINT', () => onSignal('SIGINT'));
 
-  // "Update from repo" and the dev servers it keeps. Not in a worker that
-  // exits when idle, since that would stop the dev servers with it.
-  const hosting =
-    config.exitAfterIdleMs > 0
-      ? Promise.resolve()
-      : runHosting({
-          raw: convex.raw,
-          serviceToken: config.serviceToken,
-          pollIntervalMs: config.pollIntervalMs,
-          isShuttingDown: () => shutdown,
-        });
+  // "Update from repo" and the dev servers it keeps. Only on a team server
+  // worker that runs until stopped. See `runsHosting`.
+  if (config.localSingleUser) {
+    // Local mode never clones repos. Delete clones an earlier version left.
+    await removeLeftoverClones().catch((err) => log.errorWithCause('hosting: could not remove old clones', err));
+  }
+  const hosting = !runsHosting(config)
+    ? Promise.resolve()
+    : runHosting({
+        raw: convex.raw,
+        serviceToken: config.serviceToken,
+        pollIntervalMs: config.pollIntervalMs,
+        isShuttingDown: () => shutdown,
+      });
 
   // The design-system health check. On a team server the worker runs it for
   // everyone. In Local mode the desktop daemon runs it.

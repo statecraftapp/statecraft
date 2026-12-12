@@ -75,6 +75,16 @@ export function isLocalSingleUser(): boolean {
 }
 
 /**
+ * Whether this worker runs "Update from repo" and keeps dev servers for
+ * connected repos. A worker that exits when idle does not, since that would
+ * stop the dev servers with it. Local mode does not either: the user's folder
+ * is the source, and the desktop daemon runs its dev server.
+ */
+export function runsHosting(config: Pick<WorkerConfig, 'exitAfterIdleMs' | 'localSingleUser'>): boolean {
+  return config.exitAfterIdleMs <= 0 && !config.localSingleUser;
+}
+
+/**
  * The worker's own directory for things it keeps between runs: repository
  * clones and design-system build output. Never inside a user's folder.
  * `STATECRAFT_CACHE_DIR` when the launcher sets it, otherwise a folder in the
