@@ -25,11 +25,12 @@ import type { FigmaTurnWriter } from './turns.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
 import { runTaskWithLocalAgent, type BridgeChannel } from '../localAgentBridge.js';
+import { ANTHROPIC_MODEL } from '../model.js';
 
 // Exported so `processRun.ts` records usage against the model that actually
 // ran — the two used to carry the string separately and drifted at the last
 // model launch.
-export const MODEL = 'claude-opus-5';
+export const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 32_000;
 const MAX_ITERATIONS = 24;
 

@@ -25,6 +25,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 
 use crate::auth;
+use crate::change_request_cli::ChangeRequestHost;
 use crate::locks::lock_recover;
 use crate::mcp_config;
 
@@ -95,6 +96,122 @@ pub struct LocalAgentTaskOptions {
     /// kinds [`is_worker_task`] covers.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub statecraft_run_id: Option<String>,
+    /// `HandoffCode` only: commit the change to a new branch in the chosen
+    /// folder, push it, and open a pull request or merge request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub change_request: Option<ChangeRequestOptions>,
+}
+
+/// A code handoff that ends in a pull request or merge request, made from the
+/// user's own checkout with their own git credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeRequestOptions {
+    /// The host the user chose in the handoff screen.
+    pub host: ChangeRequestHost,
+    /// The branch the request targets. `None` uses the repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    /// The new branch for the change. Statecraft names it when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Open the request with `gh` or `glab`. When false, the agent pushes the
+    /// branch and the user opens the request.
+    #[serde(default)]
+    pub open_request: bool,
+}
+
+/// Can this name be used as a git branch in the agent's commands? Letters,
+/// digits, `.`, `_`, `-` and `/`, not starting with `-` and with no `..`.
+fn is_safe_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with(['-', '/', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.ends_with(".lock")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))
+}
+
+/// Check the branch names of a change request, and name its new branch when
+/// the request did not.
+fn prepare_change_request(task: &mut LocalAgentTaskOptions, now_ms: u128) -> Result<()> {
+    let Some(cr) = task.change_request.as_mut() else {
+        return Ok(());
+    };
+    if task.kind != LocalAgentTaskKind::HandoffCode {
+        bail!("Only a code handoff can open a pull request or merge request.");
+    }
+    cr.base_branch = cr
+        .base_branch
+        .take()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty());
+    if let Some(base) = cr.base_branch.as_deref() {
+        if !is_safe_branch_name(base) {
+            bail!("`{base}` cannot be used as a base branch. Use letters, numbers, `.`, `_`, `-` and `/`.");
+        }
+    }
+    let branch = match cr.branch.take().map(|b| b.trim().to_string()).filter(|b| !b.is_empty()) {
+        Some(b) => b,
+        None => format!("statecraft/handoff-{}", radix36(now_ms)),
+    };
+    if !is_safe_branch_name(&branch) {
+        bail!("`{branch}` cannot be used as a branch name. Use letters, numbers, `.`, `_`, `-` and `/`.");
+    }
+    cr.branch = Some(branch);
+    Ok(())
+}
+
+fn radix36(mut n: u128) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".to_string();
+    }
+    let mut out = Vec::new();
+    while n > 0 {
+        out.push(DIGITS[(n % 36) as usize]);
+        n /= 36;
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The steps after the change is made and checked: commit to a new branch,
+/// push it, and open the request or leave that to the user.
+fn change_request_steps(cr: &ChangeRequestOptions) -> String {
+    let branch = cr.branch.as_deref().unwrap_or("statecraft/handoff");
+    let request = cr.host.request_name();
+    let commit_push = format!(
+        "5) create a new branch with `git switch -c {branch}`, commit only the files you changed for this design with a short message, and push it with `git push -u origin {branch}` using the existing git credentials (do not change any git configuration or credentials); "
+    );
+    let open = if cr.open_request {
+        let command = match (cr.host, cr.base_branch.as_deref()) {
+            (ChangeRequestHost::Github, Some(base)) => {
+                format!("gh pr create --head {branch} --base {base} --fill")
+            }
+            (ChangeRequestHost::Github, None) => format!("gh pr create --head {branch} --fill"),
+            (ChangeRequestHost::Gitlab, Some(base)) => format!(
+                "glab mr create --source-branch {branch} --target-branch {base} --fill --yes"
+            ),
+            (ChangeRequestHost::Gitlab, None) => {
+                format!("glab mr create --source-branch {branch} --fill --yes")
+            }
+        };
+        format!(
+            "6) open the {request} with `{command}`, then edit its description to summarise the change; \
+             7) summarize the modified files, the verification results, the branch, and the {request} link."
+        )
+    } else {
+        format!(
+            "6) do not open a {request}: the user opens it; \
+             7) summarize the modified files, the verification results, and the branch name."
+        )
+    };
+    format!("{commit_push}{open}")
 }
 
 /// Where a repository given by address is cloned for a coding-agent import:
@@ -587,13 +704,22 @@ fn build_task_prompt(
         }
         LocalAgentTaskKind::HandoffCode => {
             let args_hint = build_handoff_args_hint(task);
+            let steps = match task.change_request.as_ref() {
+                Some(cr) => format!(
+                    "4) run the repository's existing typecheck/build/test commands to verify the implementation compiles cleanly; \
+                     {}",
+                    change_request_steps(cr)
+                ),
+                None => "4) run the repository's existing typecheck/build/test commands to verify the implementation compiles cleanly (do not create git commits or push branches unless explicitly requested in the brief); \
+                         5) summarize the modified files and verification results."
+                    .to_string(),
+            };
             format!(
                 "Implement this Statecraft design in {target_clause} using the `statecraft` MCP server: \
                  1) call `read_handoff_context` with {{ {args_hint} }}; \
                  2) inspect {target_clause}'s existing architecture, routing, styling, and component conventions; \
                  3) implement the screens, states, transitions, and open review comments idiomatically in the working tree; \
-                 4) run the repository's existing typecheck/build/test commands to verify the implementation compiles cleanly (do not create git commits or push branches unless explicitly requested in the brief); \
-                 5) summarize the modified files and verification results."
+                 {steps}"
             )
         }
         LocalAgentTaskKind::ComponentEdits => {
@@ -789,13 +915,15 @@ fn external_detail_for(task_kind: LocalAgentTaskKind, app_label: &str) -> String
 /// Returns a handle for reading live snapshots or cancelling, plus a future that
 /// resolves when the subprocess (if any) finishes.
 pub fn start(
-    spec: StartAgentImportSpec,
+    mut spec: StartAgentImportSpec,
 ) -> Result<(
     RunningAgentHandle,
     std::pin::Pin<Box<dyn std::future::Future<Output = LocalAgentRunSnapshot> + Send>>,
 )> {
     let label = client_label_for(&spec.client_id)?;
     let task_kind = spec.task.kind;
+    prepare_change_request(&mut spec.task, now_ms() as u128)?;
+    let pushes = spec.task.change_request.is_some();
 
     if is_worker_task(task_kind)
         && spec.task.statecraft_run_id.as_deref().map(str::trim).unwrap_or("").is_empty()
@@ -995,6 +1123,7 @@ pub fn start(
         run_cli_subprocess(
             &client_id,
             task_kind,
+            pushes,
             is_scratch,
             cli_bin.as_deref().expect("CLI agents have a binary"),
             &statecraft_cmd,
@@ -1136,13 +1265,19 @@ fn configure_claude_args(
     cmd.args(["--", prompt]);
 }
 
+/// Codex arguments. `pushes` is set for a code handoff that ends in a pull
+/// request or merge request. That run commits into `.git`, pushes over the
+/// network and runs `gh` or `glab`, which Codex's `workspace-write` sandbox
+/// blocks. It gets the same access Claude Code's `Bash` tool has.
 fn configure_codex_args(
     cmd: &mut Command,
     task_kind: LocalAgentTaskKind,
+    pushes: bool,
     folder: &Path,
     prompt: &str,
 ) {
     let sandbox = match task_kind {
+        LocalAgentTaskKind::HandoffCode if pushes => "danger-full-access",
         LocalAgentTaskKind::DesignSystemImport
         | LocalAgentTaskKind::HandoffCode
         | LocalAgentTaskKind::ComponentEdits => "workspace-write",
@@ -1264,6 +1399,7 @@ fn open_external(
 async fn run_cli_subprocess(
     client_id: &str,
     task_kind: LocalAgentTaskKind,
+    pushes: bool,
     is_scratch: bool,
     cli_bin: &Path,
     statecraft_cmd: &str,
@@ -1297,7 +1433,7 @@ async fn run_cli_subprocess(
         .to_string();
         configure_claude_args(&mut cmd, task_kind, is_scratch, &inline_mcp, prompt);
     } else {
-        configure_codex_args(&mut cmd, task_kind, folder, prompt);
+        configure_codex_args(&mut cmd, task_kind, pushes, folder, prompt);
     }
 
     let mut child = match cmd.spawn() {
@@ -2815,5 +2951,111 @@ mod tests {
         let mut snap = blank_snapshot(LocalAgentTaskKind::Export);
         finalize_task_verdict(&mut snap, &StreamTracker::default(), LocalAgentTaskKind::Export);
         assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+    }
+
+    fn code_handoff(change_request: serde_json::Value) -> LocalAgentTaskOptions {
+        serde_json::from_value(json!({
+            "kind": "handoff_code",
+            "projectId": "p1",
+            "changeRequest": change_request,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_change_request_gets_a_new_branch_name_and_keeps_the_chosen_base() {
+        let mut task = code_handoff(json!({ "host": "github", "baseBranch": " develop ", "openRequest": true }));
+        prepare_change_request(&mut task, 36 * 36).unwrap();
+        let cr = task.change_request.as_ref().unwrap();
+        assert_eq!(cr.host, ChangeRequestHost::Github);
+        assert_eq!(cr.base_branch.as_deref(), Some("develop"));
+        assert_eq!(cr.branch.as_deref(), Some("statecraft/handoff-100"));
+
+        let mut task = code_handoff(json!({ "host": "gitlab", "baseBranch": "  " }));
+        prepare_change_request(&mut task, 1).unwrap();
+        let cr = task.change_request.as_ref().unwrap();
+        assert_eq!(cr.base_branch, None);
+        assert!(!cr.open_request);
+    }
+
+    #[test]
+    fn a_change_request_refuses_branch_names_that_could_change_the_command() {
+        for base in ["-f", "main; rm -rf /", "a..b", "main `x`", "refs/heads/../x", "x.lock"] {
+            let mut task = code_handoff(json!({ "host": "github", "baseBranch": base }));
+            assert!(prepare_change_request(&mut task, 1).is_err(), "{base}");
+        }
+        let mut task = code_handoff(json!({ "host": "github", "branch": "--force" }));
+        assert!(prepare_change_request(&mut task, 1).is_err());
+
+        let mut task: LocalAgentTaskOptions = serde_json::from_value(json!({
+            "kind": "handoff_plan",
+            "changeRequest": { "host": "github" },
+        }))
+        .unwrap();
+        assert!(prepare_change_request(&mut task, 1).is_err());
+    }
+
+    #[test]
+    fn a_pull_request_prompt_commits_pushes_and_opens_it_with_gh() {
+        let mut task = code_handoff(json!({ "host": "github", "baseBranch": "main", "openRequest": true }));
+        prepare_change_request(&mut task, 1).unwrap();
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("`git switch -c statecraft/handoff-1`"), "{prompt}");
+        assert!(prompt.contains("`git push -u origin statecraft/handoff-1`"), "{prompt}");
+        assert!(
+            prompt.contains("`gh pr create --head statecraft/handoff-1 --base main --fill`"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("do not create git commits"), "{prompt}");
+    }
+
+    #[test]
+    fn a_merge_request_prompt_opens_it_with_glab() {
+        let mut task = code_handoff(json!({ "host": "gitlab", "openRequest": true }));
+        prepare_change_request(&mut task, 1).unwrap();
+        let agent = PromptAgent { label: "Codex", folder_name: "acme" };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(
+            prompt.contains("`glab mr create --source-branch statecraft/handoff-1 --fill --yes`"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("merge request link"), "{prompt}");
+    }
+
+    #[test]
+    fn without_the_cli_the_agent_pushes_the_branch_only() {
+        let mut task = code_handoff(json!({ "host": "github", "openRequest": false }));
+        prepare_change_request(&mut task, 1).unwrap();
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("`git push -u origin statecraft/handoff-1`"), "{prompt}");
+        assert!(!prompt.contains("gh pr create"), "{prompt}");
+        assert!(prompt.contains("do not open a pull request"), "{prompt}");
+    }
+
+    #[test]
+    fn a_code_handoff_without_a_change_request_does_not_commit() {
+        let task = code_handoff(serde_json::Value::Null);
+        assert!(task.change_request.is_none());
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("do not create git commits or push branches"), "{prompt}");
+        assert!(!prompt.contains("git switch"), "{prompt}");
+    }
+
+    #[test]
+    fn codex_gets_full_access_only_for_a_code_handoff_that_pushes() {
+        let sandbox = |kind, pushes| {
+            let mut cmd = Command::new("codex");
+            configure_codex_args(&mut cmd, kind, pushes, Path::new("/nonexistent"), "go");
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let at = args.iter().position(|a| a == "--sandbox").unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(sandbox(LocalAgentTaskKind::HandoffCode, true), "danger-full-access");
+        assert_eq!(sandbox(LocalAgentTaskKind::HandoffCode, false), "workspace-write");
+        assert_eq!(sandbox(LocalAgentTaskKind::HandoffPlan, false), "read-only");
     }
 }

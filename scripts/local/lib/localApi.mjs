@@ -770,6 +770,14 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
       const out = await runShort(args);
       return JSON.parse(out);
     },
+    '/local/machine/change-request-cli': async (body) => {
+      const host = typeof body.host === 'string' ? body.host.trim() : '';
+      if (host !== 'github' && host !== 'gitlab') {
+        throw new ApiError(400, 'Expected host github or gitlab');
+      }
+      const out = await runShort(['local', 'change-request-cli', '--host', host]);
+      return JSON.parse(out);
+    },
     '/local/machine/agent-import/start': async (body) => {
       const client = typeof body.client === 'string' ? body.client.trim() : '';
       if (!/^(claude-code|codex|cursor|claude-desktop)$/.test(client)) {

@@ -791,6 +791,9 @@ async function main() {
         // The shared fallback key, if the operator set one. The worker strips
         // it from everything it spawns (services/journey-worker/src/childEnv.ts).
         ...(process.env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY } : {}),
+        // The model for agent runs, if the operator chose one
+        // (services/journey-worker/src/model.ts).
+        ...(process.env.ANTHROPIC_MODEL ? { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL } : {}),
       },
       logsDir: p.logs,
       restart: true,

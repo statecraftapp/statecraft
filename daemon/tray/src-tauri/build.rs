@@ -53,6 +53,7 @@ fn main() {
                 "uninstall_cli",
                 "mcp_install_status",
                 "install_mcp",
+                "change_request_cli_status",
                 "start_local_agent_import",
                 "get_local_agent_import",
                 "cancel_local_agent_import",

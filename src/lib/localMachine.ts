@@ -13,6 +13,8 @@ import { isDesktop } from './desktop'
 import * as desktop from './desktopBridge'
 import type { DaemonStatus } from './desktopBridge'
 import type {
+  ChangeRequestCliStatus,
+  ChangeRequestHost,
   CliInstallStatus,
   LiveDsRow,
   LiveInitResult,
@@ -32,6 +34,8 @@ import {
 } from './folderImport'
 
 export type {
+  ChangeRequestCliStatus,
+  ChangeRequestHost,
   DaemonStatus,
   LocalAgentActivity,
   LocalAgentPhase,
@@ -172,6 +176,14 @@ export function getMcpStatus(): Promise<McpSetupStatus> {
 export function installMcpClient(client?: string): Promise<McpSetupStatus> {
   if (isDesktop()) return desktop.installMcp(client)
   return localApiPost<McpSetupStatus>('machine/mcp-install', { client: client ?? null })
+}
+
+/** Whether `gh` (GitHub) or `glab` (GitLab) is installed and signed in on this computer. */
+export function getChangeRequestCliStatus(
+  host: ChangeRequestHost,
+): Promise<ChangeRequestCliStatus> {
+  if (isDesktop()) return desktop.changeRequestCliStatus(host)
+  return localApiPost<ChangeRequestCliStatus>('machine/change-request-cli', { host })
 }
 
 export { pickImportFolder }

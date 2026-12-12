@@ -148,6 +148,7 @@ fn main() {
             commands::uninstall_cli,
             commands::mcp_install_status,
             commands::install_mcp,
+            commands::change_request_cli_status,
             commands::start_local_agent_import,
             commands::get_local_agent_import,
             commands::cancel_local_agent_import,

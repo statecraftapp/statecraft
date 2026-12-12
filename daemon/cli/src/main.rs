@@ -744,6 +744,14 @@ enum LocalCmd {
         #[arg(long)]
         keep_sidecar: bool,
     },
+    /// Print, as JSON, whether `gh` (`--host github`) or `glab`
+    /// (`--host gitlab`) is installed and signed in, for
+    /// `/local/machine/change-request-cli`.
+    #[command(hide = true)]
+    ChangeRequestCli {
+        #[arg(long)]
+        host: String,
+    },
     /// Verify a filesystem path lies inside the configured sync folder or a
     /// registered local repository before `/local/open-path` reveals it.
     #[command(hide = true)]
@@ -2532,6 +2540,7 @@ async fn run(command: Cmd) -> Result<()> {
                 slug,
                 keep_sidecar,
             } => cmd_local_live_unregister(&workspace, &slug, keep_sidecar),
+            LocalCmd::ChangeRequestCli { host } => cmd_local_change_request_cli(&host).await,
             LocalCmd::CheckOpenPath { path } => cmd_local_check_open_path(&path),
             LocalCmd::RunAgent {
                 run_id,
@@ -3423,6 +3432,14 @@ fn cmd_local_live_unregister(workspace_id: &str, slug: &str, keep_sidecar: bool)
         "repoRoot": outcome.registry_entry.repo_root.display().to_string(),
     });
     println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+async fn cmd_local_change_request_cli(host: &str) -> Result<()> {
+    use statecraft_sync_core::change_request_cli::{check, ChangeRequestHost};
+    let host = ChangeRequestHost::parse(host)
+        .ok_or_else(|| anyhow::anyhow!("Expected --host github or --host gitlab"))?;
+    println!("{}", serde_json::to_string(&check(host).await)?);
     Ok(())
 }
 

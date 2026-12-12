@@ -30,8 +30,9 @@ import { applyConversationCacheBreakpoints } from '../cacheBreakpoints.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
 import { convexBridgeChannel, findLocalAgentHandoff, runTaskWithLocalAgent } from '../localAgentBridge.js';
+import { ANTHROPIC_MODEL } from '../model.js';
 
-const MODEL = 'claude-opus-5';
+const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 32_000;
 const MAX_ITERATIONS = 60;
 const MAX_LIST_RESULTS = 200;

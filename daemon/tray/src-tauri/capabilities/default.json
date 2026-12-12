@@ -49,6 +49,7 @@
     "allow-uninstall-cli",
     "allow-mcp-install-status",
     "allow-install-mcp",
+    "allow-change-request-cli-status",
     "allow-start-local-agent-import",
     "allow-get-local-agent-import",
     "allow-cancel-local-agent-import",

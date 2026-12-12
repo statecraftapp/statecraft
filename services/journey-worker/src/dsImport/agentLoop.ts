@@ -23,8 +23,9 @@ import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import type { GeneratedManifest } from './manifest.js';
 import type { ComponentRenderResult } from '../renderHarness.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
+import { ANTHROPIC_MODEL } from '../model.js';
 
-const MODEL = 'claude-opus-5';
+const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 64_000;
 const MAX_ITERATIONS = 100;
 

@@ -463,6 +463,12 @@ export function installMcp(client?: string): Promise<McpSetupStatus> {
   return tauriInvoke<McpSetupStatus>('install_mcp', { client: client ?? null })
 }
 
+export function changeRequestCliStatus(
+  host: import('./desktopTypes').ChangeRequestHost,
+): Promise<import('./desktopTypes').ChangeRequestCliStatus> {
+  return tauriInvoke('change_request_cli_status', { host })
+}
+
 export function startLocalAgentImport(args: {
   client: string
   folder?: string | null

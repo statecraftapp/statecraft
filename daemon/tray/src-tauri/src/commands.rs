@@ -1696,6 +1696,17 @@ pub fn install_mcp(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Whether `gh` (`host` "github") or `glab` (`host` "gitlab") is installed
+/// and signed in, for a handoff that opens a pull request or merge request.
+#[tauri::command]
+pub async fn change_request_cli_status(
+    host: String,
+) -> Result<statecraft_sync_core::change_request_cli::ChangeRequestCliStatus, String> {
+    use statecraft_sync_core::change_request_cli::{check, ChangeRequestHost};
+    let host = ChangeRequestHost::parse(&host).ok_or_else(|| format!("Unknown git host `{host}`"))?;
+    Ok(check(host).await)
+}
+
 #[tauri::command]
 pub async fn start_local_agent_import(
     app: AppHandle,

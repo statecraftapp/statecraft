@@ -167,6 +167,36 @@ export interface LocalAgentTaskOptions {
   repoBranch?: string
   /** The Statecraft run whose model part the agent carries out, for the worker kinds. */
   statecraftRunId?: string
+  /**
+   * `handoff_code` only: commit the change to a new branch in the chosen
+   * folder, push it with the user's own git credentials, and open a pull
+   * request (`gh`) or merge request (`glab`).
+   */
+  changeRequest?: ChangeRequestTask
+}
+
+/** The git hosts whose command-line tool can open a change request. */
+export type ChangeRequestHost = 'github' | 'gitlab'
+
+export interface ChangeRequestTask {
+  host: ChangeRequestHost
+  /** The branch the request targets. Absent uses the repository's default branch. */
+  baseBranch?: string
+  /** Open the request with `gh` or `glab`. When false, the agent pushes the branch only. */
+  openRequest: boolean
+}
+
+/** Whether `gh` or `glab` is installed and signed in on this computer. */
+export interface ChangeRequestCliStatus {
+  host: ChangeRequestHost
+  /** `gh` or `glab`. */
+  tool: string
+  installed: boolean
+  signedIn: boolean
+  /** The command that fixes the first problem, when there is one. */
+  fixCommand?: string | null
+  /** Where to read how to install the tool. */
+  installUrl: string
 }
 
 export type LocalAgentRunState =

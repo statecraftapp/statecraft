@@ -49,8 +49,9 @@ import type { BridgeChannel } from '../localAgentBridge.js';
 import { makeGitWriteApi, type GitWriteApi } from './gitWriteApi.js';
 import { materializeFolderToTemp } from '../dsImport/materializeFolder.js';
 import { LocalFolderMissingError, copyFolderToTemp, resolveLocalFolder } from '../localFolder.js';
+import { ANTHROPIC_MODEL } from '../model.js';
 
-const MODEL = 'claude-opus-5';
+const MODEL = ANTHROPIC_MODEL;
 
 // Was a locally-declared mirror of the Convex action's return union; issue #207
 // made it an alias of the shared contract so the two can't drift.

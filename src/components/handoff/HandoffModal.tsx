@@ -6,12 +6,16 @@ import type { Id } from '../../../convex/_generated/dataModel';
 import { useProject } from '../../store/ProjectContext';
 import { useErrorState } from '../../hooks/useErrorState';
 import { folderImportPlace } from '../../lib/folderImport';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import {
   canManageLocalMachine,
   cancelLocalAgentImport,
+  getChangeRequestCliStatus,
   getLocalAgentImport,
   pickImportFolder,
   startLocalAgentImport,
+  type ChangeRequestCliStatus,
+  type ChangeRequestHost,
   type LocalAgentRunSnapshot,
   type McpClientStatus,
 } from '../../lib/localMachine';
@@ -36,6 +40,7 @@ import { useHandoffRun } from './useHandoffRun';
 import { useFolderTarget } from './useFolderTarget';
 import {
   Button,
+  Callout,
   Checkbox,
   CopyField,
   Disclosure,
@@ -136,10 +141,27 @@ export const HandoffModal: React.FC<{
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
   const localMachine = canManageLocalMachine();
   const { ready: keyReady } = useAnthropicKeyReady();
+  // In Local mode, a pull request or merge request can come from the user's own
+  // checkout: the coding agent commits to a new branch, pushes with the user's
+  // git credentials, and opens the request with `gh` or `glab`. A team server
+  // keeps the worker, which pushes with a token stored in Statecraft.
+  const changeRequestHost: ChangeRequestHost | null =
+    !runtimeConfig().localMode
+      ? null
+      : kind === 'pull-request'
+        ? 'github'
+        : kind === 'merge-request'
+          ? 'gitlab'
+          : null;
+  const requestName = kind === 'merge-request' ? 'merge request' : 'pull request';
   const supportsCodingAgent =
-    localMachine && (kind === 'local-folder' || kind === 'markdown');
+    localMachine &&
+    (kind === 'local-folder' || kind === 'markdown' || changeRequestHost !== null);
+  // A pull request or merge request could always go to the worker, which uses
+  // the coding agent for its model work when there is no key. It stays on offer.
   const canUseWorker =
-    keyReady && (kind !== 'local-folder' || !!folderDesignSystemId);
+    (keyReady || changeRequestHost !== null) &&
+    (kind !== 'local-folder' || !!folderDesignSystemId);
   const [runnerMode, setRunnerMode] = React.useState<'agent' | 'worker'>('agent');
   const useCodingAgent =
     supportsCodingAgent && (runnerMode === 'agent' || !canUseWorker);
@@ -150,6 +172,33 @@ export const HandoffModal: React.FC<{
   const [copiedPlan, setCopiedPlan] = React.useState(false);
   const agentErr = useErrorState();
 
+  // Whether `gh` or `glab` can open the request. Without it, the agent pushes
+  // the branch and the user opens the request.
+  const [cliCheck, setCliCheck] = React.useState<
+    | { state: 'checking' }
+    | { state: 'done'; status: ChangeRequestCliStatus }
+    | { state: 'failed' }
+  >({ state: 'checking' });
+  const checksCli = useCodingAgent && changeRequestHost !== null;
+  const checkCli = React.useCallback(() => {
+    if (!changeRequestHost) return () => undefined;
+    let cancelled = false;
+    setCliCheck({ state: 'checking' });
+    getChangeRequestCliStatus(changeRequestHost)
+      .then((status) => {
+        if (!cancelled) setCliCheck({ state: 'done', status });
+      })
+      .catch(() => {
+        if (!cancelled) setCliCheck({ state: 'failed' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [changeRequestHost]);
+  React.useEffect(() => (checksCli ? checkCli() : undefined), [checksCli, checkCli]);
+  const cliReady =
+    cliCheck.state === 'done' && cliCheck.status.installed && cliCheck.status.signedIn;
+
   const selectedStateIds = React.useMemo(
     () => (scope.kind === 'states' ? scope.ids : undefined),
     [scope],
@@ -157,7 +206,7 @@ export const HandoffModal: React.FC<{
 
   const buildAgentTask = React.useCallback(
     () => ({
-      kind: (kind === 'local-folder' ? 'handoff_code' : 'handoff_plan') as
+      kind: (kind === 'local-folder' || changeRequestHost ? 'handoff_code' : 'handoff_plan') as
         | 'handoff_code'
         | 'handoff_plan',
       projectId: scope.kind === 'components' ? undefined : projectId,
@@ -165,8 +214,25 @@ export const HandoffModal: React.FC<{
         scope.kind === 'components' ? scope.designSystemId : scopedDesignSystemId,
       selectedStateIds,
       prompt: brief.trim() || undefined,
+      changeRequest: changeRequestHost
+        ? {
+            host: changeRequestHost,
+            baseBranch: ref.trim() || undefined,
+            openRequest: cliReady,
+          }
+        : undefined,
     }),
-    [brief, kind, projectId, scope, scopedDesignSystemId, selectedStateIds],
+    [
+      brief,
+      changeRequestHost,
+      cliReady,
+      kind,
+      projectId,
+      ref,
+      scope,
+      scopedDesignSystemId,
+      selectedStateIds,
+    ],
   );
 
   const startAgentHandoff = async (clientId: string, folder: string | null) => {
@@ -189,7 +255,7 @@ export const HandoffModal: React.FC<{
   };
 
   const handleLaunchCodingAgent = async (client: McpClientStatus) => {
-    const needsFolder = kind === 'local-folder' || groundInFolder;
+    const needsFolder = kind === 'local-folder' || changeRequestHost !== null || groundInFolder;
     if (!needsFolder) {
       await startAgentHandoff(client.id, null);
       return;
@@ -332,7 +398,9 @@ export const HandoffModal: React.FC<{
         useCodingAgent
           ? kind === 'local-folder'
             ? `Runs locally with your coding agent via Statecraft MCP on ${folderImportPlace()}. Nothing is committed automatically — review with git diff.`
-            : 'Runs locally with your coding agent via Statecraft MCP — no extra Anthropic API key required.'
+            : changeRequestHost
+              ? `Runs your coding agent on ${folderImportPlace()}. It commits to a new branch and pushes it with your own git credentials.`
+              : 'Runs locally with your coding agent via Statecraft MCP — no extra Anthropic API key required.'
           : kind === 'local-folder'
             ? `Writes into your working tree on ${folderImportPlace()}. Nothing is committed, and your existing files are backed up first.`
             : KIND_FOOTER_NOTE[kind]
@@ -376,7 +444,11 @@ export const HandoffModal: React.FC<{
             succeededStatusText={
               kind === 'markdown'
                 ? 'Markdown implementation plan ready below.'
-                : 'Working tree updated — inspect changes in your editor or git diff.'
+                : changeRequestHost
+                  ? cliReady
+                    ? `The agent's summary below has the branch and the ${requestName} link.`
+                    : `The agent's summary below has the branch. Open the ${requestName} from it.`
+                  : 'Working tree updated — inspect changes in your editor or git diff.'
             }
             succeededActions={
               kind === 'markdown' && agentRun.resultText ? (
@@ -409,6 +481,13 @@ export const HandoffModal: React.FC<{
                 rows={10}
                 value={agentRun.resultText}
               />
+            </Field>
+          ) : null}
+          {changeRequestHost &&
+          agentRun.state === 'succeeded' &&
+          agentRun.resultText ? (
+            <Field label="Agent summary">
+              <Textarea onPanel readOnly rows={8} value={agentRun.resultText} />
             </Field>
           ) : null}
         </Stack>
@@ -463,6 +542,33 @@ export const HandoffModal: React.FC<{
             />
           ) : null}
 
+          {changeRequestHost ? (
+            <>
+              <Field
+                label={
+                  <>
+                    Base branch <Text weight="regular">(optional)</Text>
+                  </>
+                }
+                hint={`The ${requestName} targets this branch. Leave it blank to use the default branch. The new branch starts from the commit checked out in the folder you choose.`}
+              >
+                <Input
+                  type="text"
+                  onPanel
+                  value={ref}
+                  onChange={(e) => setRef(e.target.value)}
+                  placeholder="main"
+                />
+              </Field>
+              <ChangeRequestCliNotice
+                check={cliCheck}
+                host={changeRequestHost}
+                requestName={requestName}
+                onCheckAgain={checkCli}
+              />
+            </>
+          ) : null}
+
           {agentErr.error ? (
             <ErrorBanner
               error={agentErr.error}
@@ -474,11 +580,13 @@ export const HandoffModal: React.FC<{
           <McpCodingAgentsCard
             onPickAndRun={(client) => void handleLaunchCodingAgent(client)}
             busyClientId={busyClientId}
-            disabled={!!conflict}
+            disabled={!!conflict || (changeRequestHost !== null && cliCheck.state === 'checking')}
             runActionLabel={
               kind === 'local-folder'
                 ? 'Choose folder & apply…'
-                : groundInFolder
+                : changeRequestHost
+                  ? 'Choose folder…'
+                  : groundInFolder
                   ? 'Choose folder & plan…'
                   : 'Generate plan'
             }
@@ -495,9 +603,12 @@ export const HandoffModal: React.FC<{
                 size="sm"
                 label="Ask your coding agent"
                 value={
-                  scope.kind === 'components'
-                    ? `${kind === 'local-folder' ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${scope.designSystemId}`
-                    : `${kind === 'local-folder' ? 'Implement' : 'Write an implementation plan for'} Statecraft project ${projectId}`
+                  (scope.kind === 'components'
+                    ? `${kind === 'local-folder' || changeRequestHost ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${scope.designSystemId}`
+                    : `${kind === 'local-folder' || changeRequestHost ? 'Implement' : 'Write an implementation plan for'} Statecraft project ${projectId}`) +
+                  (changeRequestHost
+                    ? `, then commit it to a new branch, push it and open a ${requestName}`
+                    : '')
                 }
               />
             </Stack>
@@ -656,3 +767,83 @@ export const HandoffModal: React.FC<{
     </OutboundModalShell>
   );
 };
+
+/**
+ * Whether `gh` or `glab` can open the request, and the command that fixes it
+ * when it cannot. Without the tool, the agent pushes the branch only.
+ */
+function ChangeRequestCliNotice({
+  check,
+  host,
+  requestName,
+  onCheckAgain,
+}: {
+  check:
+    | { state: 'checking' }
+    | { state: 'done'; status: ChangeRequestCliStatus }
+    | { state: 'failed' };
+  host: ChangeRequestHost;
+  requestName: string;
+  onCheckAgain: () => void;
+}) {
+  const tool = host === 'github' ? 'gh' : 'glab';
+  const toolName = host === 'github' ? 'The GitHub CLI (gh)' : 'The GitLab CLI (glab)';
+  const pushOnly = `Without it, the agent pushes the branch and you open the ${requestName} yourself.`;
+
+  if (check.state === 'checking') {
+    return <Text size="xs" tone="secondary">Checking {tool}…</Text>;
+  }
+  const status = check.state === 'done' ? check.status : null;
+  if (status?.installed && status.signedIn) {
+    return (
+      <Text size="xs" tone="secondary" lineHeight="normal">
+        The agent opens the {requestName} with {tool}.
+      </Text>
+    );
+  }
+
+  const checkAgain = (
+    <Button size="sm" variant="secondary" onClick={onCheckAgain}>
+      Check again
+    </Button>
+  );
+  if (!status) {
+    return (
+      <Callout
+        tone="warning"
+        size="sm"
+        title={`Statecraft could not check ${tool}`}
+        note={pushOnly}
+        actions={checkAgain}
+      />
+    );
+  }
+  return (
+    <Callout
+      tone="warning"
+      size="sm"
+      title={status.installed ? `${toolName} is not signed in` : `${toolName} is not installed`}
+      note={
+        <Stack gap={2}>
+          {status.fixCommand ? (
+            <>
+              <Text size="xs" lineHeight="normal">
+                Run this command, then select Check again.
+              </Text>
+              <CopyField size="sm" label="Command" value={status.fixCommand} />
+            </>
+          ) : (
+            <Text size="xs" lineHeight="normal">
+              <TextLink href={status.installUrl} target="_blank" rel="noreferrer">
+                Install {tool}
+              </TextLink>
+              , then select Check again.
+            </Text>
+          )}
+          <Text size="xs" lineHeight="normal">{pushOnly}</Text>
+        </Stack>
+      }
+      actions={checkAgain}
+    />
+  );
+}

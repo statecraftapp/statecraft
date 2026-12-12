@@ -28,8 +28,9 @@ import type { ProjectMutator } from './projectMutator.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';
 import { pollStatusSafely } from './pollStatusSafely.js';
 import { convexBridgeChannel, findLocalAgentHandoff, runTaskWithLocalAgent } from './localAgentBridge.js';
+import { ANTHROPIC_MODEL } from './model.js';
 
-const MODEL = 'claude-opus-5';
+const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 64_000;
 // Safety cap so a misbehaving model cannot run away. Production runs cap out
 // around 15–25 iterations for an extract and 10 for a survey; 200 is far over
