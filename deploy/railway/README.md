@@ -27,6 +27,12 @@ the same Railway project from `statecraftapp/statecraft`:
      STATECRAFT_CANVAS_URL=https://${{canvas.RAILWAY_PUBLIC_DOMAIN}}
      # Optional: let anyone at your company sign up without an invite
      # SIGN_UP_EMAILS=@yourcompany.com
+     # Optional: use your own GitLab or GitHub Enterprise Server
+     # GITLAB_URL=https://gitlab.yourcompany.com
+     # GITHUB_URL=https://github.yourcompany.com
+     # GITHUB_API_URL=https://github.yourcompany.com/api/v3
+     # Optional: stop imports from reaching private addresses
+     # STATECRAFT_BLOCK_PRIVATE_HOSTS=true
      ```
 
 2. **`canvas` service** (root directory `/deploy/canvas-proxy`, uses

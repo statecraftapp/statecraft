@@ -42,6 +42,7 @@
 // guessing `main` is wrong on every repo predating it.
 
 import { userinfoUserFor, type CredentialScheme } from './repoCredential';
+import { gitHostBaseUrl } from './ssrfGuard';
 
 export interface AdvertisedRef {
   /** Short name (`main`, `v1.2.0`) with the `refs/heads/` prefix stripped. */
@@ -286,7 +287,7 @@ export async function fetchRefAdvertisement(args: {
   let res: Response;
   try {
     res = await fetch(
-      `https://${args.host}/${args.repoPath}.git/info/refs?service=git-upload-pack`,
+      `${gitHostBaseUrl(args.host)}/${args.repoPath}.git/info/refs?service=git-upload-pack`,
       { headers },
     );
   } catch {
@@ -429,7 +430,7 @@ export async function fetchRefs(args: {
 
   let res: Response;
   try {
-    res = await fetch(`https://${args.host}/${args.repoPath}.git/git-upload-pack`, {
+    res = await fetch(`${gitHostBaseUrl(args.host)}/${args.repoPath}.git/git-upload-pack`, {
       method: 'POST',
       headers: {
         ...authHeaders(args.credential),

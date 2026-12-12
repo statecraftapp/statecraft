@@ -22,6 +22,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { workerCacheDir } from '../config.js';
+import { gitHostBaseUrl } from '../../../../convex/lib/ssrfGuard.js';
 
 export const REPO_CACHE_MAX_REPOS = 10;
 export const REPO_CACHE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -38,7 +39,7 @@ export function normaliseRepoUrl(host: string, repoPath: string): string {
     .replace(/^\/+|\/+$/g, '')
     .replace(/\.git$/i, '')
     .toLowerCase();
-  return `https://${host.trim().toLowerCase()}/${p}`;
+  return `${gitHostBaseUrl(host.trim().toLowerCase())}/${p}`;
 }
 
 /** Directory name for a repository: readable, and unique through a hash. */

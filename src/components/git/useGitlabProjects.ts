@@ -11,12 +11,8 @@ import type { RepoComboboxEntry } from '../github/RepoCombobox';
 // it, copying the load-and-filter effect would have left two places to fix the
 // next time a connection can go stale mid-session.
 //
-// **gitlab.com only, and the gate is here rather than at the call sites.**
-// `listGitlabProjects` addresses `https://gitlab.com/api/v4/projects` directly,
-// so a self-hosted GitLab connection sends a valid token to the wrong instance,
-// gets a 401, and returns an empty list — a dropdown reading "no projects" for
-// an account with plenty. Free text is the honest control there until the action
-// learns to use the connection's own host.
+// `listGitlabProjects` asks the connection's own host, so this works for
+// gitlab.com and for GitLab servers people host themselves.
 export function canListProjects(connection: {
   provider?: 'gitlab' | 'generic';
   host: string;
@@ -24,7 +20,6 @@ export function canListProjects(connection: {
   repoPath?: string;
 }): boolean {
   if (connection.provider !== 'gitlab') return false;
-  if (connection.host !== 'gitlab.com') return false;
   // A repo-scoped credential covers exactly one project and the field is locked
   // to it, so there is nothing to pick.
   if (connection.scopeKind === 'repo' && connection.repoPath) return false;

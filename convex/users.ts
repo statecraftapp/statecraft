@@ -15,6 +15,7 @@ import { throwAppError } from './lib/appErrors';
 import { serverOwnerId } from './lib/serverAdmin';
 import { localSingleUserEnabled } from './localUser';
 import { generateOAuthState } from './lib/oauthState';
+import { githubWebUrl } from './lib/providerUrls';
 import {
   listInstallationRepos as fetchInstallationReposFromGithub,
   type InstallationRepoEntry,
@@ -509,7 +510,7 @@ export const updateNotificationPreferences = mutation({
 // configured for this deployment (dev vs prod each have their own app).
 export const githubAppMeta = query({
   args: {},
-  returns: v.object({ slug: v.union(v.string(), v.null()) }),
+  returns: v.object({ slug: v.union(v.string(), v.null()), webUrl: v.string() }),
   handler: async () => {
     // Without the app ID, private key and webhook secret, an install is never
     // recorded and no token can be minted. Offering "Install GitHub App" then
@@ -520,7 +521,7 @@ export const githubAppMeta = query({
       !!process.env.GITHUB_APP_ID?.trim() &&
       !!process.env.GITHUB_APP_PRIVATE_KEY?.trim() &&
       !!process.env.GITHUB_APP_WEBHOOK_SECRET?.trim();
-    return { slug: complete ? slug : null };
+    return { slug: complete ? slug : null, webUrl: githubWebUrl() };
   },
 });
 
@@ -641,7 +642,7 @@ export const startGithubManageRepos = action({
       redirectTo,
       provider: 'github',
     });
-    const u = new URL('https://github.com/login/oauth/authorize');
+    const u = new URL(`${githubWebUrl()}/login/oauth/authorize`);
     u.searchParams.set('client_id', clientId);
     u.searchParams.set('redirect_uri', `${siteUrl}/api/github/oauth-callback`);
     u.searchParams.set('state', state);

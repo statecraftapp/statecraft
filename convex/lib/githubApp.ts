@@ -1,4 +1,5 @@
 import { throwAppError } from './appErrors';
+import { githubApiUrl } from './providerUrls';
 
 // GitHub App primitives: pure runtime helpers, no Convex DB access.
 //
@@ -332,7 +333,7 @@ export async function mintInstallationToken(
   }
   const hasBody = Object.keys(body).length > 0;
   const res = await fetch(
-    `https://api.github.com/app/installations/${installationId}/access_tokens`,
+    `${githubApiUrl()}/app/installations/${installationId}/access_tokens`,
     {
       method: 'POST',
       headers: {
@@ -388,7 +389,7 @@ export async function listInstallationRepos(token: string): Promise<Installation
   const perPage = 100;
   let page = 1;
   while (true) {
-    const url = `https://api.github.com/installation/repositories?per_page=${perPage}&page=${page}`;
+    const url = `${githubApiUrl()}/installation/repositories?per_page=${perPage}&page=${page}`;
     const res = await fetch(url, {
       headers: {
         Authorization: `Bearer ${token}`,

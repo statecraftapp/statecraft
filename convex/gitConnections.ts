@@ -22,7 +22,8 @@ import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import type { SecretBlob } from './lib/secretBox';
 import { encryptConnectionSecret } from './lib/gitConnectionSecrets';
-import { checkGitHostForSsrf, normalizeGitHost, privateHostsAllowed } from './lib/ssrfGuard';
+import { checkGitHostForSsrf, gitHostBaseUrl, gitHostOptions, normalizeGitHost } from './lib/ssrfGuard';
+import { githubApiUrl, githubHost, gitlabHost, gitlabUrl } from './lib/providerUrls';
 import { parseRepoPath } from './lib/repoPath';
 import { generateOAuthState } from './lib/oauthState';
 import {
@@ -50,7 +51,8 @@ export type GitProvider = 'gitlab' | 'generic';
 // -----------------------------------------------------------------------------
 
 function requireSafeHost(rawHost: string): string {
-  const check = checkGitHostForSsrf(rawHost, { allowPrivate: privateHostsAllowed(process.env) });
+  // A stored credential is a token, which an SSH address cannot carry.
+  const check = checkGitHostForSsrf(rawHost, { ...gitHostOptions(process.env), allowSsh: false });
   if (!check.ok) {
     throwAppError('VALIDATION', {
       resource: 'git-connection',
@@ -160,7 +162,7 @@ async function probeGitlabIdentity(
     { authorization: `Bearer ${token}` },
   ];
   for (const headers of attempts) {
-    const res = await tryFetch(`https://${host}/api/v4/user`, { headers });
+    const res = await tryFetch(`${gitHostBaseUrl(host)}/api/v4/user`, { headers });
     if (!res?.ok) continue;
     const json = (await res.json().catch(() => null)) as {
       id?: number;
@@ -201,7 +203,7 @@ async function introspectGitlabToken(
     { authorization: `Bearer ${token}` },
   ];
   for (const headers of attempts) {
-    const res = await tryFetch(`https://${host}/api/v4/personal_access_tokens/self`, {
+    const res = await tryFetch(`${gitHostBaseUrl(host)}/api/v4/personal_access_tokens/self`, {
       headers: { ...headers, accept: 'application/json' },
     });
     if (!res?.ok) continue;
@@ -216,7 +218,7 @@ async function introspectGitlabToken(
     // extra request, at connect only, and only when `/self` answered.
     let body: unknown = self;
     if (typeof self?.id === 'number') {
-      const byId = await tryFetch(`https://${host}/api/v4/personal_access_tokens/${self.id}`, {
+      const byId = await tryFetch(`${gitHostBaseUrl(host)}/api/v4/personal_access_tokens/${self.id}`, {
         headers: { ...headers, accept: 'application/json' },
       });
       if (byId?.ok) body = (await byId.json().catch(() => null)) ?? self;
@@ -600,9 +602,11 @@ export const _decryptForConnection = internalQuery({
 //           as a separate re-authorization.
 // `resolveRepoCredential` refuses a write against a 'read' connection, so the
 // narrower grant fails loudly at run start instead of as a mid-run 403.
+//
+// The GitLab is `GITLAB_URL` (`providerUrls.gitlabUrl`), gitlab.com by default,
+// so a team server can sign people in to a GitLab it hosts.
 // -----------------------------------------------------------------------------
 
-const GITLAB_HOST = 'gitlab.com';
 const GITLAB_READ_SCOPES = 'read_api read_repository';
 const GITLAB_WRITE_SCOPES = 'api';
 // Refresh this far before the real expiry, so a long-running clone can't have
@@ -619,7 +623,7 @@ function gitlabOAuthConfig(): { clientId: string; clientSecret: string; siteUrl:
       resource: 'git-connection',
       hint: 'gitlab-oauth-not-configured',
       message:
-        'GitLab sign-in isn\'t configured on this deployment. Connect gitlab.com with an access token instead.',
+        `GitLab sign-in isn't configured on this deployment. Connect ${gitlabHost()} with an access token instead.`,
     });
   }
   if (!siteUrl) {
@@ -629,12 +633,14 @@ function gitlabOAuthConfig(): { clientId: string; clientSecret: string; siteUrl:
 }
 
 // Which GitLab connect routes this server offers. `oauth` is false when no
-// GitLab OAuth app is configured; an access token always works.
+// GitLab OAuth app is configured; an access token always works. `host` is the
+// GitLab that sign-in covers, in the stored form, such as `gitlab.com`.
 export const getGitlabConnectOptions = query({
   args: {},
-  returns: v.object({ oauth: v.boolean() }),
+  returns: v.object({ oauth: v.boolean(), host: v.string() }),
   handler: async () => ({
     oauth: Boolean(process.env.GITLAB_OAUTH_CLIENT_ID && process.env.GITLAB_OAUTH_CLIENT_SECRET),
+    host: gitlabHost(),
   }),
 });
 
@@ -661,7 +667,7 @@ export const startGitlabConnect = action({
       redirectTo,
       provider: 'gitlab',
     });
-    const u = new URL(`https://${GITLAB_HOST}/oauth/authorize`);
+    const u = new URL(`${gitlabUrl()}/oauth/authorize`);
     u.searchParams.set('client_id', clientId);
     u.searchParams.set('redirect_uri', gitlabRedirectUri(siteUrl));
     u.searchParams.set('response_type', 'code');
@@ -691,7 +697,7 @@ async function resolveGrantedScopes(
   const declared = (fromTokenResponse ?? '').split(/\s+/).filter(Boolean);
   if (declared.length > 0) return declared;
   try {
-    const res = await fetch(`https://${GITLAB_HOST}/oauth/token/info`, {
+    const res = await fetch(`${gitlabUrl()}/oauth/token/info`, {
       headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
     });
     if (!res.ok) return [];
@@ -722,7 +728,7 @@ interface GitlabTokenResponse {
 export async function gitlabTokenRequest(
   body: Record<string, string>,
 ): Promise<GitlabTokenResponse> {
-  const res = await fetch(`https://${GITLAB_HOST}/oauth/token`, {
+  const res = await fetch(`${gitlabUrl()}/oauth/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify(body),
@@ -762,12 +768,12 @@ export const _upsertOAuthConnection = internalMutation({
     const existing = (
       await ctx.db
         .query('gitConnections')
-        .withIndex('by_user_host', (q) => q.eq('userId', args.userId).eq('host', GITLAB_HOST))
+        .withIndex('by_user_host', (q) => q.eq('userId', args.userId).eq('host', gitlabHost()))
         .collect()
     ).find((r) => r.scopeKind === 'host');
     const fields = {
       provider: 'gitlab' as const,
-      host: GITLAB_HOST,
+      host: gitlabHost(),
       label: args.label,
       authScheme: 'oauth2' as const,
       tokenUsername: undefined,
@@ -953,7 +959,7 @@ export const _completeGitlabConnect = internalAction({
     // tiers include `read_api`, which covers `/user`. A silent identity endpoint
     // here means the exchange returned something we cannot use rather than a
     // narrowly-scoped token.
-    const identity = await probeGitlabIdentity(GITLAB_HOST, accessToken);
+    const identity = await probeGitlabIdentity(gitlabHost(), accessToken);
     if (!identity) {
       throwAppError('EXTERNAL_SERVICE', {
         resource: 'git-connection',
@@ -989,7 +995,9 @@ export const _completeGitlabConnect = internalAction({
 });
 
 /**
- * Project autocomplete for a connected gitlab.com account.
+ * Project autocomplete for a connected GitLab account, on gitlab.com or a
+ * GitLab the user's organisation hosts. With no `connectionId` it uses the
+ * connection for `GITLAB_URL`.
  *
  * Feeds `src/components/github/RepoCombobox.tsx` unchanged. That component
  * takes no Convex queries and is already provider-neutral, so the only work was
@@ -1012,9 +1020,15 @@ export const listGitlabProjects = action({
     const { userId } = await ctx.runQuery(internal.users.requireAuthedUser, {});
     const connection: Doc<'gitConnections'> | null = await ctx.runQuery(
       internal.gitConnections._findForUser,
-      { userId, host: GITLAB_HOST, connectionId },
+      { userId, host: gitlabHost(), connectionId },
     );
     if (!connection || connection.provider !== 'gitlab') {
+      return { connected: false, projects: [] };
+    }
+    // The connection's own host, so a self-hosted GitLab lists its projects.
+    // Re-checked here because a host's DNS can change after it was saved.
+    const host = connection.host;
+    if (!checkGitHostForSsrf(host, { ...gitHostOptions(process.env), allowSsh: false }).ok) {
       return { connected: false, projects: [] };
     }
     const token = await resolveConnectionAccessToken(ctx, connection);
@@ -1022,13 +1036,13 @@ export const listGitlabProjects = action({
 
     const projects: Array<{ fullName: string; private: boolean; language: string | null }> = [];
     for (let page = 1; page <= GITLAB_PROJECT_PAGE_CAP; page++) {
-      const u = new URL(`https://${GITLAB_HOST}/api/v4/projects`);
+      const u = new URL(`${gitHostBaseUrl(host)}/api/v4/projects`);
       u.searchParams.set('membership', 'true');
       u.searchParams.set('simple', 'true');
       u.searchParams.set('order_by', 'last_activity_at');
       u.searchParams.set('per_page', '100');
       u.searchParams.set('page', String(page));
-      const res = await safeFetch(GITLAB_HOST, u.toString(), {
+      const res = await safeFetch(host, u.toString(), {
         headers: { authorization: `Bearer ${token}` },
       });
       if (!res.ok) break;
@@ -1072,9 +1086,6 @@ const GITLAB_PROJECT_PAGE_CAP = 5;
 // permission fails at the API with `forbidden_needs_write`.
 // -----------------------------------------------------------------------------
 
-const GITHUB_HOST = 'github.com';
-const GITHUB_API = 'https://api.github.com';
-
 function githubHeaders(token: string): Record<string, string> {
   return {
     authorization: `Bearer ${token}`,
@@ -1096,7 +1107,7 @@ export const addGithubTokenConnection = action({
       });
     }
     const { userId } = await ctx.runQuery(internal.users.requireAuthedUser, {});
-    const res = await safeFetch(GITHUB_HOST, `${GITHUB_API}/user`, { headers: githubHeaders(token) });
+    const res = await safeFetch(githubHost(), `${githubApiUrl()}/user`, { headers: githubHeaders(token) });
     if (res.status === 401 || res.status === 403) {
       throwAppError('VALIDATION', {
         resource: 'git-connection',
@@ -1152,12 +1163,12 @@ export const _upsertGithubToken = internalMutation({
     const existing = (
       await ctx.db
         .query('gitConnections')
-        .withIndex('by_user_host', (q) => q.eq('userId', args.userId).eq('host', GITHUB_HOST))
+        .withIndex('by_user_host', (q) => q.eq('userId', args.userId).eq('host', githubHost()))
         .collect()
     ).find((r) => r.provider === 'github');
     const fields = {
       provider: 'github' as const,
-      host: GITHUB_HOST,
+      host: githubHost(),
       label: args.label,
       // GitHub's documented form for a token over HTTPS: the login as the
       // username, the token as the password.
@@ -1239,11 +1250,11 @@ export const listGithubTokenRepos = action({
     if (!token) return [];
     const repos: Array<{ fullName: string; private: boolean; language: string | null }> = [];
     for (let page = 1; page <= GITHUB_REPO_PAGE_CAP; page++) {
-      const u = new URL(`${GITHUB_API}/user/repos`);
+      const u = new URL(`${githubApiUrl()}/user/repos`);
       u.searchParams.set('per_page', '100');
       u.searchParams.set('sort', 'pushed');
       u.searchParams.set('page', String(page));
-      const res = await safeFetch(GITHUB_HOST, u.toString(), { headers: githubHeaders(token) });
+      const res = await safeFetch(githubHost(), u.toString(), { headers: githubHeaders(token) });
       if (res.status === 401) {
         await ctx.runMutation(internal.gitConnections._markRequiresReconnect, { id: row._id });
         break;

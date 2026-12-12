@@ -21,6 +21,9 @@ import path from 'node:path';
 import {
   checkGitHostForSsrf,
   checkUrlForSsrf,
+  gitHostBaseUrl,
+  gitHostName,
+  gitHostOptions,
   isPrivateHost,
   normalizeGitHost,
   privateHostsAllowed,
@@ -90,10 +93,11 @@ blocked('IPv6 ULA', '[fd00::1]', 'private_host');
 blocked('IPv6 link-local', '[fe80::1]', 'private_host');
 blocked('IPv4-mapped loopback', '[::ffff:127.0.0.1]', 'private_host');
 blocked('IPv4-mapped RFC1918', '[::ffff:10.0.0.1]', 'private_host');
-// Port + scheme discipline, stricter than the Trace guard on purpose.
-blocked('non-443 port', 'gitlab.example.com:8080', 'blocked_port');
-blocked('http scheme smuggled in', 'http://gitlab.com', 'not_a_url');
+// Scheme and shape.
+blocked('ftp scheme', 'ftp://gitlab.com', 'bad_scheme');
+blocked('ssh without allowSsh', 'ssh://git@gitlab.com', 'bad_scheme');
 blocked('credentials smuggled in', 'user@gitlab.com', 'not_a_url');
+blocked('credentials smuggled into http', 'http://user@gitlab.com', 'not_a_url');
 blocked('path smuggled in', 'gitlab.com/foo', 'not_a_url');
 blocked('empty', '   ', 'no_host');
 
@@ -102,14 +106,35 @@ allowed('gitlab.com');
 allowed('git.acme.com');
 allowed('GitLab.com'); // case is normalized, not rejected
 allowed('gitlab.example.com:443'); // explicit default port is fine
+allowed('gitlab.example.com:8443'); // any port: self-hosted servers use them
+allowed('http://gitlab.example.com'); // http: a self-hosted server may have no TLS
+allowed('https://gitlab.example.com/'); // a typed scheme and trailing slash
 allowed('192.0.2.10'); // TEST-NET-1 is public address space, so not ours to block
+check(
+  'allows ssh with allowSsh',
+  checkGitHostForSsrf('ssh://git@github.com', { allowSsh: true }).ok,
+  true,
+);
 
 console.log('normalizeGitHost:');
-check('strips scheme', normalizeGitHost('https://GitLab.com'), 'gitlab.com');
+check('strips https', normalizeGitHost('https://GitLab.com'), 'gitlab.com');
 check('strips trailing slash', normalizeGitHost('gitlab.com/'), 'gitlab.com');
 check('strips trailing dot', normalizeGitHost('gitlab.com.'), 'gitlab.com');
 check('drops :443', normalizeGitHost('gitlab.com:443'), 'gitlab.com');
+check('keeps another port', normalizeGitHost('https://git.corp:8443'), 'git.corp:8443');
+check('keeps http', normalizeGitHost('HTTP://Localhost:3000/'), 'http://localhost:3000');
+check('drops http :80', normalizeGitHost('http://git.corp:80'), 'http://git.corp');
+check('keeps ssh and its user', normalizeGitHost('ssh://git@GitHub.com:22'), 'ssh://git@github.com');
+check('keeps an ssh port', normalizeGitHost('ssh://git@git.corp:2222'), 'ssh://git@git.corp:2222');
 check('rejects empty', normalizeGitHost('  '), null);
+
+console.log('stored git hosts:');
+check('base URL, plain host', gitHostBaseUrl('gitlab.com'), 'https://gitlab.com');
+check('base URL, port', gitHostBaseUrl('git.corp:8443'), 'https://git.corp:8443');
+check('base URL, http', gitHostBaseUrl('http://localhost:3000'), 'http://localhost:3000');
+check('base URL, ssh', gitHostBaseUrl('ssh://git@github.com'), 'ssh://git@github.com');
+check('hostname of http host', gitHostName('http://localhost:3000'), 'localhost');
+check('hostname of ssh host', gitHostName('ssh://git@git.corp:2222'), 'git.corp');
 
 console.log('isPrivateHost (shared by both guards, and by the worker on resolved IPs):');
 check('public IPv4', isPrivateHost('8.8.8.8'), false);
@@ -139,6 +164,27 @@ check('default still blocks localhost', checkUrlForSsrf('http://localhost:3000/'
 check('env: local mode allows', privateHostsAllowed({ LOCAL_SINGLE_USER: '1' }), true);
 check('env: operator opt-in allows', privateHostsAllowed({ STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' }), true);
 check('env: default blocks', privateHostsAllowed({}), false);
+check(
+  'env: block wins over opt-in',
+  privateHostsAllowed({ STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true', STATECRAFT_BLOCK_PRIVATE_HOSTS: 'true' }),
+  false,
+);
+
+console.log('gitHostOptions (git clones):');
+check('team server allows private git hosts', gitHostOptions({}), { allowPrivate: true, allowSsh: false });
+check('local mode also allows ssh', gitHostOptions({ LOCAL_SINGLE_USER: '1' }), { allowPrivate: true, allowSsh: true });
+check(
+  'operator block',
+  gitHostOptions({ STATECRAFT_BLOCK_PRIVATE_HOSTS: 'true' }),
+  { allowPrivate: false, allowSsh: false },
+);
+check('default git options allow a local Gitea', checkGitHostForSsrf('http://localhost:3000', gitHostOptions({})).ok, true);
+check('default git options block metadata', checkGitHostForSsrf('169.254.169.254', gitHostOptions({})).ok, false);
+check(
+  'blocked git options refuse a private IP',
+  checkGitHostForSsrf('10.0.0.5', gitHostOptions({ STATECRAFT_BLOCK_PRIVATE_HOSTS: 'true' })).ok,
+  false,
+);
 
 console.log('parseRepoPath — accepts nested groups, rejects traversal:');
 const nested = parseRepoPath('group/subgroup/project');
@@ -388,6 +434,29 @@ check(
     credential: { accessToken: 'glpat-x', scheme: 'oauth2' },
   }),
   `https://${userinfoUserFor('oauth2')}:glpat-x@gitlab.com/group/subgroup/project.git`,
+);
+check(
+  'buildCloneUrl keeps http and the port',
+  buildCloneUrl({
+    host: 'http://localhost:3000',
+    repoPath: 'acme/ui',
+    credential: { accessToken: 'tok', scheme: 'basic', username: 'dom' },
+  }),
+  'http://dom:tok@localhost:3000/acme/ui.git',
+);
+check(
+  'buildCloneUrl keeps an https port',
+  buildCloneUrl({ host: 'git.corp:8443', repoPath: 'acme/ui' }),
+  'https://git.corp:8443/acme/ui.git',
+);
+check(
+  'buildCloneUrl never puts a token in an ssh URL',
+  buildCloneUrl({
+    host: 'ssh://git@github.com',
+    repoPath: 'acme/ui',
+    credential: { accessToken: 'tok', scheme: 'x-access-token' },
+  }),
+  'ssh://git@github.com/acme/ui.git',
 );
 
 // -----------------------------------------------------------------------------

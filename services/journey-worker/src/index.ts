@@ -35,6 +35,7 @@ import {
   type ClonedRepo,
 } from './repoIngest/git.js';
 import { toRepoRef } from '../../../convex/lib/repoCredential.js';
+import { githubHost } from '../../../convex/lib/providerUrls.js';
 import { processDsRun } from './dsImport/processRun.js';
 import { processPublishRun } from './dsImport/processPublishRun.js';
 import { processPrReviewRun } from './prReview/processRun.js';
@@ -83,7 +84,7 @@ function describeImportSource(src: ClaimedRun['repoSource']): string {
   if (src.kind === 'github' && src.repo) {
     const slug = src.repo.trim().replace(/\.git$/, '');
     const ref = src.ref ? ` (${src.ref})` : '';
-    return `Imported from github.com/${slug}${ref} on ${when}.`;
+    return `Imported from ${githubHost()}/${slug}${ref} on ${when}.`;
   }
   return `Imported on ${when}.`;
 }

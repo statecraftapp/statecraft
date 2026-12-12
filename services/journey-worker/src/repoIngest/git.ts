@@ -1,5 +1,7 @@
-// Shallow-clone a repo from any HTTPS git host into a temp directory the agent
-// loop can read. Was `github.ts` until issue #207.
+// Shallow-clone a repo from any git host into a temp directory the agent loop
+// can read. Was `github.ts` until issue #207. Hosts use https or http on any
+// port. In Local mode they may also use SSH, which signs in with the user's
+// own SSH agent and git config (see `gitEnv`).
 //
 // This module contains no GitHub logic. It takes a host, a path and a
 // credential, and clones. Which host that is, and how the credential was
@@ -47,16 +49,20 @@ import {
 import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
 import { isLocalSingleUser } from '../config.js';
 import { acquireRepoCheckout } from './repoCache.js';
+import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import {
   checkGitHostForSsrf,
+  gitHostName,
+  gitHostOptions,
   isBlockedHost,
-  privateHostsAllowed,
+  isSshGitHost,
   type SsrfOptions,
 } from '../../../../convex/lib/ssrfGuard.js';
 
-// Local mode and opted-in team servers allow private hosts (see ssrfGuard.ts).
-// The launcher passes STATECRAFT_ALLOW_PRIVATE_HOSTS to the worker.
-const SSRF_OPTS: SsrfOptions = { allowPrivate: privateHostsAllowed(process.env) };
+// Private hosts are allowed unless the operator blocks them, and SSH hosts in
+// Local mode only (see ssrfGuard.ts). The launcher passes
+// STATECRAFT_BLOCK_PRIVATE_HOSTS and LOCAL_SINGLE_USER to the worker.
+const SSRF_OPTS: SsrfOptions = gitHostOptions(process.env);
 
 export interface ClonedRepo {
   repoRoot: string;
@@ -125,12 +131,14 @@ export class RepoCloneError extends Error {
  * Exported for `scripts/check-ssrf-dns.ts`. TEST_REGISTRY S1 is the one guard
  * with no automated coverage, and a copy of these nine lines in a test would
  * keep passing after this one broke.
+ *
+ * Takes a bare hostname or a stored git host such as `http://localhost:3000`.
  */
 export async function hostResolvesPrivate(
   host: string,
   opts: SsrfOptions = SSRF_OPTS,
 ): Promise<boolean> {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '');
+  const h = gitHostName(host).toLowerCase().replace(/^\[|\]$/g, '');
   if (isBlockedHost(h, opts)) return true; // literal private IP / known-internal name
   // A public literal IP needs no DNS lookup.
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) return false;
@@ -143,7 +151,7 @@ export async function hostResolvesPrivate(
 }
 
 export async function shallowCloneRepo(args: {
-  /** Canonical host, e.g. `github.com`, `gitlab.com`, `git.acme.com`. */
+  /** Stored host, e.g. `github.com`, `git.acme.com:8443`, `http://localhost:3000`. */
   host: string;
   /** Repo path. May contain slashes: a GitLab nested group is `a/b/c`. */
   repoPath: string;
@@ -176,7 +184,11 @@ export async function shallowCloneRepo(args: {
   // The DNS re-check, immediately before spawning git. Deliberately here rather
   // than at the top of the caller, since the window that matters is between the
   // check and the subprocess.
-  if (await hostResolvesPrivate(host)) {
+  //
+  // SSH hosts skip it. They exist only in Local mode, where private addresses
+  // are allowed, and the name may be an alias from the user's SSH config that
+  // DNS cannot resolve.
+  if (!isSshGitHost(host) && (await hostResolvesPrivate(host))) {
     throw new RepoCloneError(
       `Refusing to clone from ${host} — it resolves to a private or internal address.`,
       'blocked_host',
@@ -492,7 +504,7 @@ export function credentialFrom(result: RepoCredential | null | undefined): Clone
 // GitHub it names the page rather than the App, because a server with no App
 // configured offers only a personal access token there.
 function remedyFor(host: string): string {
-  return host === 'github.com'
+  return host === githubHost()
     ? 'connect GitHub under Account → Integrations → GitHub access'
     : `check your ${host} credential under Account → Integrations`;
 }

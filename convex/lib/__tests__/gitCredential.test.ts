@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { getFunctionName } from 'convex/server';
+import type { ActionCtx, QueryCtx } from '../../_generated/server';
+import type { Id } from '../../_generated/dataModel';
+import { findServerInstallationForOwner, resolveRepoCredential } from '../gitCredential';
+
+const ME = 'users:me' as Id<'users'>;
+const ADMIN = 'users:admin' as Id<'users'>;
+
+function install(userId: Id<'users'>, accountLogin: string, installationId: number, suspendedAt?: number) {
+  return { _id: `inst:${installationId}`, userId, accountLogin, installationId, suspendedAt };
+}
+
+/**
+ * A stand-in for a Convex action context. `queries` answers each internal
+ * query by name, and every `runAction` call is recorded.
+ */
+function fakeActionCtx(queries: Record<string, unknown>) {
+  const actions: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const ctx = {
+    runQuery: async (ref: unknown) => queries[getFunctionName(ref as never)] ?? null,
+    runAction: async (ref: unknown, args: Record<string, unknown>) => {
+      const name = getFunctionName(ref as never);
+      actions.push({ name, args });
+      if (name === 'githubApp:resolveInstallationRepoId') return 42;
+      if (name === 'githubApp:getInstallationToken') return { ok: true, token: 'ghs_shared' };
+      return assert.fail(`unexpected action ${name}`);
+    },
+    runMutation: async () => {
+      return assert.fail('unexpected mutation');
+    },
+  };
+  return { ctx: ctx as unknown as ActionCtx, actions };
+}
+
+const READ = { permissions: { contents: 'read', metadata: 'read' }, scopeToRepo: false };
+const REF = { kind: 'github' as const, repo: 'acme/ui' };
+
+test('with no credential of their own, a person uses the server installation, scoped to the one repository', async () => {
+  const { ctx, actions } = fakeActionCtx({
+    'journeyImports:_findServerInstallationForOwner': install(ADMIN, 'acme', 7),
+  });
+  const cred = await resolveRepoCredential(ctx, ME, REF, READ);
+  assert.equal(cred?.accessToken, 'ghs_shared');
+  assert.equal(cred?.scope, 'installation');
+  const mint = actions.find((a) => a.name === 'githubApp:getInstallationToken');
+  assert.deepEqual(mint?.args.repositoryIds, [42]);
+  assert.equal(mint?.args.installationId, 7);
+});
+
+test("a person's own installation goes first", async () => {
+  const { ctx, actions } = fakeActionCtx({
+    'journeyImports:_findInstallationForOwner': install(ME, 'acme', 3),
+    'journeyImports:_findServerInstallationForOwner': install(ADMIN, 'acme', 7),
+  });
+  const cred = await resolveRepoCredential(ctx, ME, REF, READ);
+  assert.equal(cred?.accessToken, 'ghs_shared');
+  const mint = actions.find((a) => a.name === 'githubApp:getInstallationToken');
+  assert.equal(mint?.args.installationId, 3);
+  // The import family mints install-wide for a person's own installation.
+  assert.equal(mint?.args.repositoryIds, undefined);
+});
+
+test('with no installation anywhere, there is no credential', async () => {
+  const { ctx } = fakeActionCtx({});
+  assert.equal(await resolveRepoCredential(ctx, ME, REF, READ), null);
+});
+
+/** A stand-in for a Convex query context over the users and installations tables. */
+function fakeQueryCtx(users: string[], installs: ReturnType<typeof install>[]) {
+  return {
+    db: {
+      get: async (id: string) => (users.includes(id) ? { _id: id } : null),
+      query: (table: string) => {
+        assert.equal(table, 'githubInstallations');
+        return { collect: async () => installs };
+      },
+    },
+  } as unknown as QueryCtx;
+}
+
+test('a server installation is found for any member, but not for the installer or a stranger', async () => {
+  const installs = [install(ADMIN, 'Acme', 7), install(ADMIN, 'other', 8)];
+  const ctx = fakeQueryCtx([ME, ADMIN], installs);
+  assert.equal((await findServerInstallationForOwner(ctx, ME, 'acme'))?.installationId, 7);
+  assert.equal(await findServerInstallationForOwner(ctx, ME, 'nobody'), null);
+  assert.equal(await findServerInstallationForOwner(ctx, ADMIN, 'acme'), null);
+  assert.equal(await findServerInstallationForOwner(ctx, 'users:gone' as Id<'users'>, 'acme'), null);
+});
+
+test('a suspended server installation is not used', async () => {
+  const ctx = fakeQueryCtx([ME, ADMIN], [install(ADMIN, 'acme', 7, Date.now())]);
+  assert.equal(await findServerInstallationForOwner(ctx, ME, 'acme'), null);
+});

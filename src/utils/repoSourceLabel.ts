@@ -9,6 +9,7 @@
 // disagree with what was actually cloned.
 
 import { hostOfRepoRef, pathOfRepoRef, type RepoRef } from '../../convex/lib/repoCredential';
+import { gitHostBaseUrl } from '../../convex/lib/ssrfGuard';
 
 export interface DisplayRepoSource {
   kind: 'github' | 'git' | 'folder' | 'local';
@@ -73,7 +74,7 @@ export function prContextLink(pr: PrContextLike): {
   if ((pr.provider ?? 'github') === 'gitlab') {
     const host = pr.host ?? 'gitlab.com';
     return {
-      url: `https://${host}/${pr.repo}/-/merge_requests/${pr.prNumber}`,
+      url: `${gitHostBaseUrl(host)}/${pr.repo}/-/merge_requests/${pr.prNumber}`,
       label: `MR !${pr.prNumber}`,
       title: `Opens ${pr.repo} merge request !${pr.prNumber} on ${host}`,
     };

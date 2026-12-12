@@ -22,7 +22,7 @@ import { throwAppError } from './appErrors';
 import { readDesignSystemBody } from './designSystemBodies';
 import { ensureAttemptId as ensureAttemptIdCore } from './attemptId';
 import { parseOwnerRepo } from './repoPath';
-import { assertGitRepoSource, findGithubTokenConnection } from './gitCredential';
+import { assertGitRepoSource, findGithubTokenConnection, findServerInstallationForOwner } from './gitCredential';
 
 // `owner/name`, GitHub's strict two-segment form. The implementation moved to
 // the dependency-free `lib/repoPath.ts` (issue #207) so the journey-worker can
@@ -121,6 +121,8 @@ export async function assertGithubInstall(
   if (match && match.suspendedAt == null) return;
   const token = await findGithubTokenConnection(ctx, userId);
   if (token && !token.requiresReconnect) return;
+  // An installation someone else on the server made serves them too.
+  if (await findServerInstallationForOwner(ctx, userId, repoOwner)) return;
 
   if (token?.requiresReconnect && !match) {
     throwAppError('PRECONDITION', {

@@ -37,6 +37,7 @@ import { detectDsSourceChange } from './dsDiffCheck.js';
 import { log } from '../log.js';
 import type { RepoCredential } from '../../../../convex/lib/repoCredential.js';
 import { parseOwnerRepo, parseRepoPath } from '../../../../convex/lib/repoPath.js';
+import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import {
   isStaleAttemptError,
   type ConvexClientWrapper,
@@ -178,7 +179,7 @@ export async function processPrReviewRun(args: {
   // the same coordinates, so a mismatch here would indicate a bug rather than
   // a configuration problem.
   const provider = run.provider ?? 'github';
-  const host = provider === 'gitlab' ? (run.host ?? 'gitlab.com') : 'github.com';
+  const host = provider === 'gitlab' ? (run.host ?? 'gitlab.com') : githubHost();
   const parsedPath = provider === 'gitlab' ? parseRepoPath(run.repo) : parseOwnerRepo(run.repo);
   const repoPath = parsedPath ? run.repo.trim() : null;
   if (!repoPath) {

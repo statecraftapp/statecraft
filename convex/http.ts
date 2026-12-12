@@ -617,6 +617,7 @@ http.route({
 // -----------------------------------------------------------------------------
 
 import { verifyWebhookSignature as verifyGithubWebhookSignature } from './lib/githubApp';
+import { githubWebUrl } from './lib/providerUrls';
 
 const GITHUB_USER_TOKEN_FRAGMENT = 'github_user_token';
 const GITHUB_USER_TOKEN_EXPIRES_FRAGMENT = 'github_user_token_expires_at';
@@ -714,7 +715,7 @@ http.route({
     if (!isAllowedEditorOrigin(consumed.redirectTo)) {
       return secured(new Response('redirect target not allowed', { status: 400 }));
     }
-    const tokenRes = await fetch('https://github.com/login/oauth/access_token', {
+    const tokenRes = await fetch(`${githubWebUrl()}/login/oauth/access_token`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',

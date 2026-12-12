@@ -509,7 +509,7 @@ function GithubAccessSection() {
   const hasApp = !!appMeta?.slug;
   // After install, GitHub loops the user back here (to the Integrations page).
   const installUrl = appMeta?.slug
-    ? `https://github.com/apps/${appMeta.slug}/installations/new?state=${encodeURIComponent('/account/integrations')}`
+    ? `${appMeta?.webUrl ?? 'https://github.com'}/apps/${appMeta.slug}/installations/new?state=${encodeURIComponent('/account/integrations')}`
     : null;
   return (
     <SettingsSection
@@ -526,8 +526,8 @@ function GithubAccessSection() {
             {installations.map((i) => {
               const manageUrl =
                 i.accountType === 'Organization'
-                  ? `https://github.com/organizations/${i.accountLogin}/settings/installations/${i.installationId}`
-                  : `https://github.com/settings/installations/${i.installationId}`;
+                  ? `${appMeta?.webUrl ?? 'https://github.com'}/organizations/${i.accountLogin}/settings/installations/${i.installationId}`
+                  : `${appMeta?.webUrl ?? 'https://github.com'}/settings/installations/${i.installationId}`;
               const modeLabel =
                 i.repositorySelection === 'all'
                   ? 'All repositories'

@@ -18,6 +18,7 @@
 // export/processRun.ts (each now ~a descriptor) and .claude/docs/{proposal,export}.md.
 
 import { noGithubCredentialMessage } from '../githubRemedy.js';
+import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import { promises as fs } from 'node:fs';
 import { log } from '../log.js';
 import { describeError } from '../errors.js';
@@ -364,7 +365,7 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
     if (!credentialResult) {
       await fail(
         'repo_not_connected',
-        target.host === 'github.com'
+        target.host === githubHost()
           ? noGithubCredentialMessage(await convex.githubAppConfigured())
           : `You have not connected ${target.host}. Add a credential under Account → Integrations. Then try again.`,
       );
@@ -384,7 +385,7 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
         reason === 'needs_write'
           ? missing?.length
             ? `Your ${target.host} token is missing ${describeGitlabPermissions(missing)}. Re-mint it with those permissions on this project, reconnect it under Account → Integrations, then retry.`
-            : target.host === 'github.com' && credentialResult.scope === 'connection'
+            : target.host === githubHost() && credentialResult.scope === 'connection'
               ? 'Your GitHub token can only read this repository. Replace it under Account → Integrations → GitHub access with a token that can write, then retry.'
               : desc.needsWriteMessage
           : reason === 'repo_not_in_install'

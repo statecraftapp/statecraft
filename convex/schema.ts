@@ -1253,7 +1253,8 @@ export default defineSchema({
     // `listConnections` leaves it out; see `lib/gitCredential.ts`.
     provider: v.union(v.literal('gitlab'), v.literal('generic'), v.literal('github')),
     // Canonical host, normalized by `lib/ssrfGuard.normalizeGitHost`:
-    // lowercased, no scheme, no port, no trailing dot. Always re-checked
+    // lowercased, no trailing dot, `host` or `host:port` for https and
+    // `http://host[:port]` for http. Always re-checked
     // against `checkGitHostForSsrf` at use time, not just at save time.
     host: v.string(),
     // Display name for the connection card (the GitLab username/instance name

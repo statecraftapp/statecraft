@@ -52,7 +52,7 @@ export function useGithubRepoAccess(repoSpec: string) {
     : appMeta?.slug
       ? {
           kind: 'install',
-          url: `https://github.com/apps/${appMeta.slug}/installations/new?state=${encodeURIComponent(
+          url: `${appMeta?.webUrl ?? 'https://github.com'}/apps/${appMeta.slug}/installations/new?state=${encodeURIComponent(
             window.location.pathname + window.location.search,
           )}`,
         }
@@ -102,8 +102,8 @@ export function useGithubRepoAccess(repoSpec: string) {
   const manageUrl =
     listFrom === 'install' && activeInstall
       ? activeInstall.accountType === 'Organization'
-        ? `https://github.com/organizations/${activeInstall.accountLogin}/settings/installations/${activeInstall.installationId}`
-        : `https://github.com/settings/installations/${activeInstall.installationId}`
+        ? `${appMeta?.webUrl ?? 'https://github.com'}/organizations/${activeInstall.accountLogin}/settings/installations/${activeInstall.installationId}`
+        : `${appMeta?.webUrl ?? 'https://github.com'}/settings/installations/${activeInstall.installationId}`
       : null;
 
   return {

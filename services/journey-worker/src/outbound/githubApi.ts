@@ -11,7 +11,10 @@
 // Contents + Pull requests: Write for exports. A write without it 403s and is
 // classified `forbidden_needs_write`, with a hint for that credential.
 
-const BASE = 'https://api.github.com';
+import { githubApiUrl } from '../../../../convex/lib/providerUrls.js';
+
+// `GITHUB_API_URL`, so GitHub Enterprise Server works.
+const BASE = githubApiUrl();
 
 export class GithubApiError extends Error {
   constructor(

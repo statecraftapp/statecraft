@@ -6,6 +6,7 @@ import { Button, Callout, Row, Stack, Text } from '../ui';
 import { OutboundModalShell } from './outbound/OutboundModalShell';
 import { ErrorBanner } from './ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
+import { gitHostBaseUrl } from '../../convex/lib/ssrfGuard';
 
 // "Update from repo" on a design system's settings page. The server fetches
 // the repo, publishes it and restarts its dev server. See
@@ -82,7 +83,7 @@ type RepoSource = Doc<'designSystems'>['repoSource'];
 /** The address people type for a stored repository. */
 function repoUrl(source: NonNullable<RepoSource>): string | null {
   if (source.kind === 'github' && source.repo) return `https://github.com/${source.repo}`;
-  if (source.kind === 'git' && source.host && source.repoPath) return `https://${source.host}/${source.repoPath}`;
+  if (source.kind === 'git' && source.host && source.repoPath) return `${gitHostBaseUrl(source.host)}/${source.repoPath}`;
   return null;
 }
 

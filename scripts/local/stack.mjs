@@ -84,10 +84,18 @@ const OPERATOR_ENV = [
   'GITHUB_APP_CLIENT_SECRET',
   'GITLAB_OAUTH_CLIENT_ID',
   'GITLAB_OAUTH_CLIENT_SECRET',
+  'GITLAB_URL',
+  'GITHUB_URL',
+  'GITHUB_API_URL',
   'FIGMA_CLIENT_ID',
   'FIGMA_CLIENT_SECRET',
   'STATECRAFT_ALLOW_PRIVATE_HOSTS',
+  'STATECRAFT_BLOCK_PRIVATE_HOSTS',
 ];
+
+// Operator settings the worker reads as well as the backend: where GitHub and
+// GitLab live, and the private-address block for git clones.
+const WORKER_OPERATOR_ENV = ['GITLAB_URL', 'GITHUB_URL', 'GITHUB_API_URL', 'STATECRAFT_BLOCK_PRIVATE_HOSTS'];
 
 // Generated once per install and kept in secrets.json. Added to an existing
 // file on upgrade rather than regenerated, since rotating an encryption key
@@ -658,9 +666,9 @@ async function main() {
   const operatorEnv = server
     ? Object.fromEntries(OPERATOR_ENV.map((k) => [k, process.env[k]?.trim() || null]))
     : {};
-  // Trace capture and git clones may reach private and loopback hosts on one
-  // machine, and on a team server only when the operator opts in. The backend
-  // also reads LOCAL_SINGLE_USER; the worker only sees this value.
+  // Trace capture may reach private and loopback hosts on one machine, and on
+  // a team server only when the operator opts in. Git clones may reach them
+  // unless the operator sets STATECRAFT_BLOCK_PRIVATE_HOSTS (see ssrfGuard.ts).
   const allowPrivateHosts = server
     ? process.env.STATECRAFT_ALLOW_PRIVATE_HOSTS?.trim() === 'true'
     : true;
@@ -754,6 +762,11 @@ async function main() {
         // Browsers reach dev servers through the front port's `/dev/` route.
         ...(server ? { STATECRAFT_DEV_SERVER_PROXY: '1' } : {}),
         ...(allowPrivateHosts ? { STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' } : {}),
+        ...(server
+          ? Object.fromEntries(
+              WORKER_OPERATOR_ENV.filter((k) => process.env[k]?.trim()).map((k) => [k, process.env[k].trim()]),
+            )
+          : {}),
         // On one machine the worker reads chosen folders from disk, keeps
         // clones in the data directory, and runs git with the user's own SSH
         // agent and git config. A team server passes none of these.

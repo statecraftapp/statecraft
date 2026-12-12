@@ -15,7 +15,7 @@ import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { parseOwnerRepo } from './lib/repoPath';
 import { gitRepoSourceFields } from './repoSourceFields';
-import { assertGitRepoSource, resolveRepoCredential, toRepoRef } from './lib/gitCredential';
+import { assertGitRepoSource, findServerInstallationForOwner, resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
   findAvailableProjectSlug,
@@ -684,6 +684,13 @@ export const _findInstallationForOwner = internalQuery({
       .collect();
     return rows.find((r) => r.accountLogin.toLowerCase() === owner) ?? null;
   },
+});
+
+/** An installation on the owner that another account on this server made. */
+export const _findServerInstallationForOwner = internalQuery({
+  args: { userId: v.id('users'), accountLogin: v.string() },
+  handler: async (ctx, { userId, accountLogin }) =>
+    findServerInstallationForOwner(ctx, userId, accountLogin),
 });
 
 // Worker-scoped: drain unconsumed queuedUserPrompts. Returns the prompts

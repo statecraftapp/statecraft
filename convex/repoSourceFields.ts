@@ -23,7 +23,8 @@
 import { v } from 'convex/values';
 
 export const gitRepoSourceFields = {
-  // Set only for kind: 'git'. Canonical host (lowercased, no scheme, no port).
+  // Set only for kind: 'git'. Canonical host: `host`, `host:port`,
+  // `http://host[:port]`, or in Local mode `ssh://user@host[:port]`.
   // `lib/ssrfGuard.normalizeGitHost` produces it, `checkGitHostForSsrf`
   // authorizes it, and the worker re-checks it with DNS before spawning `git`.
   host: v.optional(v.string()),

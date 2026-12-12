@@ -25,6 +25,7 @@
 // `.claude/docs/git-hosts.md`.
 
 import type { WriteEntry, PrRef, IssueRef } from './githubApi.js';
+import { gitHostBaseUrl } from '../../../../convex/lib/ssrfGuard.js';
 
 export class GitlabApiError extends Error {
   constructor(
@@ -248,7 +249,7 @@ export async function commitAndOpenMergeRequest(args: {
   accessToken: string;
 }): Promise<PrRef> {
   const { host, repoPath, baseBranch, workBranch, accessToken } = args;
-  const base = `https://${host}/api/v4/projects/${projectId(repoPath)}`;
+  const base = `${gitHostBaseUrl(host)}/api/v4/projects/${projectId(repoPath)}`;
 
   const exists = await branchExists(base, accessToken, workBranch);
   // Probe against whatever this commit will be BASED on, which is not always
@@ -309,7 +310,7 @@ export async function createGitlabIssue(args: {
   body: string;
   accessToken: string;
 }): Promise<IssueRef> {
-  const base = `https://${args.host}/api/v4/projects/${projectId(args.repoPath)}`;
+  const base = `${gitHostBaseUrl(args.host)}/api/v4/projects/${projectId(args.repoPath)}`;
   const res = (await glFetch('POST', `${base}/issues`, args.accessToken, {
     title: args.title,
     description: args.body,
@@ -325,7 +326,7 @@ export async function updateGitlabIssue(args: {
   body: string;
   accessToken: string;
 }): Promise<IssueRef> {
-  const base = `https://${args.host}/api/v4/projects/${projectId(args.repoPath)}`;
+  const base = `${gitHostBaseUrl(args.host)}/api/v4/projects/${projectId(args.repoPath)}`;
   const res = (await glFetch('PUT', `${base}/issues/${args.issueNumber}`, args.accessToken, {
     title: args.title,
     description: args.body,

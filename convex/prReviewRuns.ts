@@ -46,8 +46,8 @@ import {
 } from './workspaceApiTokens';
 import { throwAppError } from './lib/appErrors';
 import { githubOwnerOf, parseOwnerRepo, parseRepoPath } from './lib/repoPath';
-import { checkGitHostForSsrf, normalizeGitHost, privateHostsAllowed } from './lib/ssrfGuard';
-import { findGithubTokenConnection, resolveRepoCredential } from './lib/gitCredential';
+import { checkGitHostForSsrf, normalizeGitHost, gitHostOptions } from './lib/ssrfGuard';
+import { findGithubTokenConnection, findServerInstallationForOwner, resolveRepoCredential } from './lib/gitCredential';
 import { prReviewProviderKey } from './lib/prReviewKey';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
@@ -197,6 +197,10 @@ async function assertPrReviewRepoAccess(
     if (ghToken && !ghToken.requiresReconnect && (!matched || matched.suspendedAt != null)) {
       return trimmedRepo;
     }
+    // An installation someone else on the server made serves them too.
+    if ((!matched || matched.suspendedAt != null) && (await findServerInstallationForOwner(ctx, args.userId, repoOwner))) {
+      return trimmedRepo;
+    }
     if (!matched) {
       // A server with no GitHub App configured offers only a token.
       throw err(
@@ -225,8 +229,8 @@ async function assertPrReviewRepoAccess(
     );
   }
   const host = normalizeGitHost(args.host ?? 'gitlab.com');
-  if (!host || !checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) }).ok) {
-    throw err(ERROR_CODES.INVALID_REPO, `host is not a usable https git host (got: ${args.host})`);
+  if (!host || !checkGitHostForSsrf(host, { ...gitHostOptions(process.env), allowSsh: false }).ok) {
+    throw err(ERROR_CODES.INVALID_REPO, `host is not a usable git host (got: ${args.host})`);
   }
   const connections = await ctx.db
     .query('gitConnections')

@@ -658,15 +658,17 @@ function GithubAppSection({ status, editor }: { status: Status; editor: string }
         subtitle={
           app.missing.length === 0 && chooser.missing.length > 0
             ? 'Set GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET to let people choose repositories from Statecraft.'
-            : undefined
+            : status.set.GITHUB_URL || status.set.GITHUB_API_URL
+              ? `Uses GitHub at ${status.shown.githubUrl}, with its API at ${status.shown.githubApiUrl}.`
+              : undefined
         }
       >
         {app.missing.length === 0 && chooser.missing.length === 0 ? null : (
           <HowTo>
             <Step>
               Create a GitHub App at{' '}
-              <TextLink href="https://github.com/settings/apps/new" target="_blank" rel="noreferrer">
-                github.com/settings/apps/new
+              <TextLink href={`${status.shown.githubUrl}/settings/apps/new`} target="_blank" rel="noreferrer">
+                {status.shown.githubUrl.replace(/^https?:\/\//, '')}/settings/apps/new
               </TextLink>
               , or under your organisation&apos;s settings. Use these URLs:
             </Step>
@@ -678,6 +680,10 @@ function GithubAppSection({ status, editor }: { status: Status; editor: string }
               key. Then add these settings and restart the server:
             </Step>
             <SettingList status={status} names={[...GITHUB_APP_REQUIRED, 'GITHUB_APP_CLIENT_ID', 'GITHUB_APP_CLIENT_SECRET']} />
+            <Step>
+              For GitHub Enterprise Server, also set GITHUB_URL to its address and GITHUB_API_URL to its API address,
+              such as https://github.example.com/api/v3.
+            </Step>
           </HowTo>
         )}
       </IntegrationRow>
@@ -703,12 +709,18 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
             : 'Not needed for imports: people can import design systems and journeys with their own coding agent. Agent tasks that run on this server need a key. Each person can add their own in Account > Integrations, or set ANTHROPIC_API_KEY to share one.'
         }
       />
-      <IntegrationRow divider title="GitLab sign-in for repositories" badge={gitlab.badge}>
+      <IntegrationRow
+        divider
+        title="GitLab sign-in for repositories"
+        badge={gitlab.badge}
+        subtitle={status.set.GITLAB_URL ? `Signs people in to ${status.shown.gitlabUrl}.` : undefined}
+      >
         {gitlab.missing.length === 0 ? null : (
           <HowTo>
             <Step>
               Create an application in GitLab under User settings &gt; Applications with this redirect URI. Then set
-              its ID and secret, and restart the server.
+              its ID and secret, and restart the server. For a GitLab other than gitlab.com, also set GITLAB_URL to
+              its address.
             </Step>
             <CopyField size="sm" label="Redirect URI" value={`${editor}/api/gitlab/oauth-callback`} />
             <SettingList status={status} names={['GITLAB_OAUTH_CLIENT_ID', 'GITLAB_OAUTH_CLIENT_SECRET']} />
@@ -732,11 +744,21 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
       </IntegrationRow>
       <IntegrationRow
         title="Private network addresses"
-        badge={status.set.STATECRAFT_ALLOW_PRIVATE_HOSTS ? <Warn>Allowed</Warn> : <Off>Blocked</Off>}
+        badge={
+          status.set.STATECRAFT_BLOCK_PRIVATE_HOSTS ? (
+            <Off>Blocked</Off>
+          ) : status.set.STATECRAFT_ALLOW_PRIVATE_HOSTS ? (
+            <Warn>Allowed</Warn>
+          ) : (
+            <Warn>Repositories only</Warn>
+          )
+        }
         subtitle={
-          status.set.STATECRAFT_ALLOW_PRIVATE_HOSTS
-            ? 'Anyone with an account can make the server open addresses inside your network, such as a GitLab on 10.0.0.5.'
-            : 'Traces and repository imports cannot use addresses inside your network. Set STATECRAFT_ALLOW_PRIVATE_HOSTS=true to allow them.'
+          status.set.STATECRAFT_BLOCK_PRIVATE_HOSTS
+            ? 'Traces and repository imports cannot use addresses inside your network, because STATECRAFT_BLOCK_PRIVATE_HOSTS is set.'
+            : status.set.STATECRAFT_ALLOW_PRIVATE_HOSTS
+              ? 'Anyone with an account can make the server open addresses inside your network, such as a GitLab on 10.0.0.5.'
+              : 'Repository imports can use git servers inside your network, such as a GitLab on 10.0.0.5. Traces cannot. Set STATECRAFT_ALLOW_PRIVATE_HOSTS=true to allow traces too, or STATECRAFT_BLOCK_PRIVATE_HOSTS=true to block both.'
         }
       />
     </SettingsSection>

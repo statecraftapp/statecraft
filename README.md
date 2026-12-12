@@ -135,6 +135,18 @@ example `@yourcompany.com`). To connect the command line, run
 lists every setting, including email, sign-in with GitHub or Google, and the
 GitHub App.
 
+A team server can import from git servers inside your network, over https or
+http and on any port. Settings for your own git servers:
+
+- `GITLAB_URL`: the GitLab that GitLab sign-in uses, if it is not gitlab.com.
+- `GITHUB_URL` and `GITHUB_API_URL`: your GitHub Enterprise Server.
+- `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`: stop imports from reaching private
+  addresses.
+
+On a team server, a GitHub App installation serves everyone on the server, not
+only the person who installed it. Each token it gives is limited to one
+repository.
+
 #### Railway (one click, no custom domain)
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)

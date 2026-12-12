@@ -13,6 +13,7 @@ import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import { adminEmails, isServerAdmin, serverOwnerId } from './lib/serverAdmin';
 import { serverSetupReport } from './schema';
+import { githubApiUrl, githubWebUrl, gitlabUrl } from './lib/providerUrls';
 
 // Every setting the page reports on. Keep in step with OPERATOR_ENV in
 // scripts/local/stack.mjs.
@@ -36,9 +37,13 @@ const SETTINGS = [
   'GITHUB_APP_CLIENT_SECRET',
   'GITLAB_OAUTH_CLIENT_ID',
   'GITLAB_OAUTH_CLIENT_SECRET',
+  'GITLAB_URL',
+  'GITHUB_URL',
+  'GITHUB_API_URL',
   'FIGMA_CLIENT_ID',
   'FIGMA_CLIENT_SECRET',
   'STATECRAFT_ALLOW_PRIVATE_HOSTS',
+  'STATECRAFT_BLOCK_PRIVATE_HOSTS',
 ] as const;
 
 const env = (name: string) => process.env[name]?.trim() || undefined;
@@ -110,6 +115,9 @@ export const status = query({
         emailFrom: env('EMAIL_FROM') ?? env('MAILERSEND_FROM') ?? null,
         smtpHost: smtpHost() ?? null,
         githubAppSlug: env('GITHUB_APP_SLUG') ?? null,
+        githubUrl: githubWebUrl(),
+        githubApiUrl: githubApiUrl(),
+        gitlabUrl: gitlabUrl(),
       },
       adminBecause: (await serverOwnerId(ctx)) === userId ? ('owner' as const) : ('listed' as const),
       report: row?.report ?? null,

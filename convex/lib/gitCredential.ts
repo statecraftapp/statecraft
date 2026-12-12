@@ -41,7 +41,8 @@ import {
   type RepoRef,
 } from './repoCredential';
 import { parseOwnerRepo, parseRepoPath } from './repoPath';
-import { checkGitHostForSsrf, normalizeGitHost, privateHostsAllowed } from './ssrfGuard';
+import { checkGitHostForSsrf, normalizeGitHost, gitHostOptions } from './ssrfGuard';
+import { githubHost } from './providerUrls';
 import { decryptConnectionToken } from './gitConnectionSecrets';
 import { throwAppError } from './appErrors';
 
@@ -92,6 +93,11 @@ export async function resolveRepoCredential(
 // installation cannot serve this request (suspended, repo not selected,
 // permission not granted). When both fail, the App's reason wins, since that
 // is the path the user set up on purpose.
+//
+// When the person has no working credential of their own, an installation that
+// someone else on the server made for the repo's owner serves them. On a team
+// server the installer is often one admin, and everyone else signs in with a
+// password. That token is always scoped to the one repository.
 
 async function resolveGithubCredential(
   ctx: ActionCtx,
@@ -99,12 +105,14 @@ async function resolveGithubCredential(
   ref: RepoRef,
   opts: ResolveOptions,
 ): Promise<RepoCredential | null> {
-  const app = await resolveGithubAppCredential(ctx, userId, ref, opts);
+  const app = await resolveGithubAppCredential(ctx, userId, ref, opts, 'own');
   if (app && !app.requiresReconnect) return app;
   if (!ref.repo || !parseOwnerRepo(ref.repo)) return app;
   const pat = await resolveGithubTokenCredential(ctx, userId, opts);
   if (pat && !pat.requiresReconnect) return pat;
-  return app ?? pat;
+  const shared = await resolveGithubAppCredential(ctx, userId, ref, opts, 'server');
+  if (shared && !shared.requiresReconnect) return shared;
+  return app ?? pat ?? shared;
 }
 
 async function resolveGithubTokenCredential(
@@ -112,7 +120,7 @@ async function resolveGithubTokenCredential(
   userId: Id<'users'>,
   opts: ResolveOptions,
 ): Promise<RepoCredential | null> {
-  const host = 'github.com';
+  const host = githubHost();
   const connection: Doc<'gitConnections'> | null = await ctx.runQuery(
     internal.gitConnections._findGithubTokenForUser,
     { userId },
@@ -148,27 +156,57 @@ export async function findGithubTokenConnection(
 ): Promise<Doc<'gitConnections'> | null> {
   const rows = await ctx.db
     .query('gitConnections')
-    .withIndex('by_user_host', (q) => q.eq('userId', userId).eq('host', 'github.com'))
+    .withIndex('by_user_host', (q) => q.eq('userId', userId).eq('host', githubHost()))
     .collect();
   return rows.find((r) => r.provider === 'github') ?? null;
 }
 
+/**
+ * A working GitHub App installation on `accountLogin` that another account on
+ * this server made, for a person who has none of their own. Null when the
+ * person has no account here, or no such installation exists. Plain `ctx.db`
+ * so the create-time gates (mutations) can call it.
+ */
+export async function findServerInstallationForOwner(
+  ctx: QueryCtx,
+  userId: Id<'users'>,
+  accountLogin: string,
+): Promise<Doc<'githubInstallations'> | null> {
+  if (!(await ctx.db.get(userId))) return null;
+  const owner = accountLogin.toLowerCase();
+  // One row per installation per installer, so the table stays small.
+  const rows = await ctx.db.query('githubInstallations').collect();
+  return (
+    rows.find(
+      (r) => r.userId !== userId && r.suspendedAt == null && r.accountLogin.toLowerCase() === owner,
+    ) ?? null
+  );
+}
+
 // -- GitHub App ---------------------------------------------------------------
 
+/**
+ * `own`: an installation the person made. `server`: one someone else on the
+ * server made (see `findServerInstallationForOwner`), whose token is always
+ * scoped to the one repository, whatever `opts.scopeToRepo` says.
+ */
 async function resolveGithubAppCredential(
   ctx: ActionCtx,
   userId: Id<'users'>,
   ref: RepoRef,
   opts: ResolveOptions,
+  whose: 'own' | 'server',
 ): Promise<RepoCredential | null> {
-  const host = 'github.com';
+  const host = githubHost();
   const repoSpec = ref.repo ?? null;
   if (!repoSpec) return null;
   const parsed = parseOwnerRepo(repoSpec);
   if (!parsed) return null;
 
   const install: Doc<'githubInstallations'> | null = await ctx.runQuery(
-    internal.journeyImports._findInstallationForOwner,
+    whose === 'own'
+      ? internal.journeyImports._findInstallationForOwner
+      : internal.journeyImports._findServerInstallationForOwner,
     { userId, accountLogin: parsed.owner },
   );
   if (!install) return null;
@@ -177,7 +215,7 @@ async function resolveGithubAppCredential(
   }
 
   let repositoryIds: number[] | undefined;
-  if (opts.scopeToRepo) {
+  if (opts.scopeToRepo || whose === 'server') {
     const repoId: number | null = await ctx.runAction(internal.githubApp.resolveInstallationRepoId, {
       installationId: install.installationId,
       fullName: `${parsed.owner}/${parsed.repo}`,
@@ -229,7 +267,7 @@ async function resolveStoredCredential(
   // saved can be repointed at 10.x or the metadata IP afterwards. This catches
   // the literal and known-name cases; the worker catches the resolved-address
   // case immediately before it spawns `git`.
-  const guard = checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) });
+  const guard = checkGitHostForSsrf(host, gitHostOptions(process.env));
   if (!guard.ok) {
     return { accessToken: null, host, scope: 'connection', requiresReconnect: true, reason: 'reconnect' };
   }
@@ -434,12 +472,12 @@ export async function checkGitRepoSource(
   gitProvider: 'gitlab' | 'generic';
 }> {
   const host = source.host ? normalizeGitHost(source.host) : null;
-  const guard = host ? checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) }) : { ok: false as const, message: undefined };
+  const guard = host ? checkGitHostForSsrf(host, gitHostOptions(process.env)) : { ok: false as const, message: undefined };
   if (!host || !guard.ok) {
     return throwAppError('VALIDATION', {
       resource,
       hint: 'bad-git-host',
-      message: guard.message ?? 'Enter a valid https git host, e.g. gitlab.com.',
+      message: guard.message ?? 'Enter a valid git host, for example gitlab.com.',
     });
   }
   const parsed = source.repoPath ? parseRepoPath(source.repoPath) : null;

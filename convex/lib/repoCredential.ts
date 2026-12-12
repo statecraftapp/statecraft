@@ -16,6 +16,9 @@
 //   this is. Before #207 every clone site branched on `kind === 'github'`; now
 //   they branch on remote-vs-relay, and the provider is a detail of the token.
 
+import { githubHost } from './providerUrls';
+import { gitHostBaseUrl, parseGitHost } from './ssrfGuard';
+
 /** How a token is presented to git in the URL's userinfo slot. */
 export type CredentialScheme =
   // GitHub's documented placeholder username for a token-as-password.
@@ -87,9 +90,9 @@ export interface RepoRef {
   connectionId?: string | null;
 }
 
-/** github.com for the App path; the connection's host otherwise. */
+/** GitHub's host (`GITHUB_URL`) for the App path; the connection's host otherwise. */
 export function hostOfRepoRef(ref: RepoRef): string | null {
-  if (ref.kind === 'github') return 'github.com';
+  if (ref.kind === 'github') return githubHost();
   if (ref.kind === 'git') return ref.host ?? null;
   return null;
 }
@@ -119,7 +122,7 @@ export function userinfoUserFor(scheme: CredentialScheme, username?: string): st
 }
 
 /**
- * Build the HTTPS clone URL, embedding the credential in the userinfo slot.
+ * Build the clone URL, embedding the credential in the userinfo slot.
  *
  * This is the single place that decides userinfo format. Getting it wrong is a
  * 401 from a host with no hint as to which half was wrong, so it lives here and
@@ -132,24 +135,30 @@ export function userinfoUserFor(scheme: CredentialScheme, username?: string): st
  * The token is `encodeURIComponent`-escaped: GitLab PATs and OAuth tokens can
  * contain `-` and `_` safely, but a Bitbucket app password or a self-hosted
  * token may contain `@` or `:`, which would otherwise re-split the URL.
+ *
+ * The host is in its stored form (see `ssrfGuard.normalizeGitHost`), so it may
+ * name http, a port, or SSH. An SSH URL never carries a token: git signs in
+ * with the user's own SSH setup, which only Local mode has.
  */
 export function buildCloneUrl(args: {
   host: string;
   repoPath: string;
   credential?: { accessToken: string; scheme: CredentialScheme; username?: string } | null;
 }): string {
-  const canonical = `https://${args.host}/${args.repoPath}.git`;
+  const canonical = canonicalCloneUrl(args.host, args.repoPath);
   const cred = args.credential;
-  if (!cred?.accessToken) return canonical;
+  const parts = parseGitHost(args.host);
+  if (!cred?.accessToken || !parts || parts.transport === 'ssh') return canonical;
   const token = encodeURIComponent(cred.accessToken);
   const rawUser = userinfoUserFor(cred.scheme, cred.username);
   const user = cred.scheme === 'basic' ? encodeURIComponent(rawUser) : rawUser;
-  return `https://${user}:${token}@${args.host}/${args.repoPath}.git`;
+  const port = parts.port ? `:${parts.port}` : '';
+  return `${parts.transport}://${user}:${token}@${parts.hostname}${port}/${args.repoPath}.git`;
 }
 
 /** The same URL with no credential in it, which `origin` is reset to post-clone. */
 export function canonicalCloneUrl(host: string, repoPath: string): string {
-  return `https://${host}/${repoPath}.git`;
+  return `${gitHostBaseUrl(host)}/${repoPath}.git`;
 }
 
 /**

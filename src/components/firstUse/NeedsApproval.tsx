@@ -40,7 +40,7 @@ export function NeedsApproval({
         '',
         'Importing only reads. If we send work back from Statecraft later it opens a pull request on a new branch. It does not merge anything.',
         '',
-        `You pick the repositories when you approve it: github.com/apps/${appMeta.slug}/installations/new`,
+        `You pick the repositories when you approve it: ${appMeta.webUrl}/apps/${appMeta.slug}/installations/new`,
       ].join('\n')
     : [
         'I would like to use a fine-grained GitHub token with Statecraft so I can design against our real components.',

@@ -36,6 +36,8 @@ import { requireMembership } from './workspaces';
 import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import { repoSourceFromUrl } from './lib/repoUrl';
+import { githubWebUrl } from './lib/providerUrls';
+import { gitHostBaseUrl } from './lib/ssrfGuard';
 import {
   appendRunTurn,
   insertRun,
@@ -184,7 +186,7 @@ export const _startDsImport = internalMutation({
     try {
       repoSource = repoSourceFor(args);
     } catch {
-      return { ok: false, error: 'repoUrl must be a plain https address, for example https://github.com/acme/ui.' };
+      return { ok: false, error: 'repoUrl must be a full repository address, for example https://github.com/acme/ui.' };
     }
     const now = Date.now();
     const name = agentName(args.agentName);
@@ -250,7 +252,7 @@ export const _startJourneyImport = internalMutation({
     try {
       repoSource = repoSourceFor(args);
     } catch {
-      return { ok: false, error: 'repoUrl must be a plain https address, for example https://github.com/acme/app.' };
+      return { ok: false, error: 'repoUrl must be a full repository address, for example https://github.com/acme/app.' };
     }
     const journeyName = args.journeyName?.trim().slice(0, 120);
     const now = Date.now();
@@ -455,9 +457,9 @@ export const _resumeInfo = internalMutation({
     const ws = await ctx.db.get(run.workspaceId);
     const where =
       run.repoSource.kind === 'github'
-        ? `the repository https://github.com/${run.repoSource.repo}`
+        ? `the repository ${githubWebUrl()}/${run.repoSource.repo}`
         : run.repoSource.kind === 'git'
-          ? `the repository https://${run.repoSource.host}/${run.repoSource.repoPath}`
+          ? `the repository ${gitHostBaseUrl(run.repoSource.host ?? '')}/${run.repoSource.repoPath}`
           : `the folder ${run.repoSource.label ? `"${run.repoSource.label}"` : 'the user chose'}`;
     const lines = [`This is a ${run.kind === 'dsImport' ? 'design-system' : 'journey'} import of ${where}, in workspace "${ws?.slug ?? run.workspaceId}". It is ${run.status}.`];
     if (run.status === 'done' || run.status === 'failed') {

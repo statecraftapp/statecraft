@@ -16,24 +16,45 @@
 // resolve DNS, so a hostname that resolves to a private IP still passes here
 // and is caught worker-side where the resolved address is known.
 
-// Private and loopback addresses are blocked by default, because a shared
-// server must not let its users reach the server's own network. Two setups
-// lift that block, since the person using Statecraft owns the network:
+// Which private addresses a deployment may reach depends on the path.
 //
-// - Local mode (`LOCAL_SINGLE_USER=1`), where the user wants to trace their
-//   own `localhost:3000` or clone from a git server on their own network.
-// - A team server whose operator sets `STATECRAFT_ALLOW_PRIVATE_HOSTS=true`.
+// Git hosts: private and loopback addresses are allowed by default in both
+// modes, so a local Gitea or a company GitLab works. The worker already runs
+// an imported repository's install scripts, so blocking the clone itself
+// protects little. A team server's operator can set
+// `STATECRAFT_BLOCK_PRIVATE_HOSTS=true` to block them again.
 //
-// Cloud metadata and link-local addresses stay blocked either way: nobody
+// Trace capture: private addresses are allowed only in Local mode
+// (`LOCAL_SINGLE_USER=1`), or on a team server whose operator sets
+// `STATECRAFT_ALLOW_PRIVATE_HOSTS=true`. `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`
+// blocks them in every case.
+//
+// Cloud metadata and link-local addresses stay blocked on every path: nobody
 // needs to trace or clone from them, and they hand out cloud credentials.
 export interface SsrfOptions {
   allowPrivate?: boolean;
+  /** Accept `ssh://` git hosts. Local mode only, where git uses the user's own SSH setup. */
+  allowSsh?: boolean;
 }
 
-/** Whether this deployment lets users reach private hosts. Takes the env
- * rather than reading `process.env`, so this module stays dependency-free. */
-export function privateHostsAllowed(env: Record<string, string | undefined>): boolean {
+type Env = Record<string, string | undefined>;
+
+/** Whether the operator turned the private-address block back on. */
+export function privateHostsBlocked(env: Env): boolean {
+  return env.STATECRAFT_BLOCK_PRIVATE_HOSTS === 'true';
+}
+
+/** Whether Trace capture may reach private hosts. Takes the env rather than
+ * reading `process.env`, so this module stays dependency-free. */
+export function privateHostsAllowed(env: Env): boolean {
+  if (privateHostsBlocked(env)) return false;
   return env.LOCAL_SINGLE_USER === '1' || env.STATECRAFT_ALLOW_PRIVATE_HOSTS === 'true';
+}
+
+/** The options every git host check uses: private hosts unless the operator
+ * blocks them, and SSH addresses in Local mode only. */
+export function gitHostOptions(env: Env): SsrfOptions {
+  return { allowPrivate: !privateHostsBlocked(env), allowSsh: env.LOCAL_SINGLE_USER === '1' };
 }
 
 /** The host check both guards and the worker use: private hosts, unless the
@@ -103,54 +124,48 @@ export function checkUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck 
 }
 
 // Guard for a user-supplied git host (issue #207: self-hosted GitLab / Gitea /
-// any HTTPS git remote). Same threat as the Trace capture path above, different
-// input shape: here we hold a bare hostname (or `host:port`) that will be
-// interpolated into a clone URL and handed to a `git` subprocess on the Fly
-// network, where `169.254.169.254` and internal `.flycast` services are
-// reachable.
+// any git remote). Same threat as the Trace capture path above, different
+// input shape: here we hold a git host in any form `parseGitHost` reads, which
+// will become a clone URL handed to a `git` subprocess.
 //
-// Stricter than `checkUrlForSsrf` in two ways, both deliberate:
-//   - https only. A clone URL we build ourselves has no reason to be plaintext,
-//     and http would leak the credential we put in the userinfo.
-//   - port 443 only. Trace uses a denylist because it must reach ordinary public
-//     sites on odd ports. A git remote has no such need, so an allowlist of one
-//     is enough.
+// Any port is allowed, and so is http, because self-hosted git servers often
+// use both. SSH hosts are allowed only with `allowSsh` (Local mode).
 //
 // Like its sibling this is a string check and cannot resolve DNS. A hostname
 // whose A record points somewhere private still passes here and must be caught
 // worker-side, where the resolved address is known. See
 // `services/journey-worker/src/repoIngest/git.ts`.
 export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): SsrfCheck {
-  const trimmed = rawHost.trim();
+  const trimmed = rawHost.trim().replace(/\/+$/, '');
   if (!trimmed) {
     return { ok: false, reason: 'no_host', message: 'No host given.' };
   }
-  // Reject anything that smuggles in a scheme, credentials, a path, or a query
-  // before we ever try to parse it as a host.
-  if (/[/\\@?#\s]/.test(trimmed)) {
+  // Reject anything that smuggles in a path, a query or credentials before we
+  // try to parse it as a host. Only an SSH host may name a user.
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(trimmed)?.[1]?.toLowerCase();
+  const rest = scheme ? trimmed.slice(scheme.length + 3) : trimmed;
+  if (/[/\\?#\s]/.test(rest) || (scheme !== 'ssh' && rest.includes('@'))) {
     return {
       ok: false,
       reason: 'not_a_url',
-      message: 'Enter just the host — for example gitlab.com or git.acme.com.',
+      message: 'Enter just the host. For example gitlab.com, git.acme.com:8443 or http://localhost:3000.',
     };
   }
-  let url: URL;
-  try {
-    url = new URL(`https://${trimmed}`);
-  } catch {
-    return { ok: false, reason: 'not_a_url', message: `"${trimmed}" isn't a valid host.` };
+  if (scheme && scheme !== 'https' && scheme !== 'http' && scheme !== 'ssh') {
+    return { ok: false, reason: 'bad_scheme', message: `Git hosts must use https, http or ssh, not ${scheme}.` };
   }
-  const host = url.hostname.toLowerCase();
-  if (!host) {
-    return { ok: false, reason: 'no_host', message: `"${trimmed}" isn't a valid host.` };
+  const parts = parseGitHost(trimmed);
+  if (!parts) {
+    return { ok: false, reason: 'not_a_url', message: `"${trimmed}" is not a valid host.` };
   }
-  if (url.port && url.port !== '443') {
+  if (parts.transport === 'ssh' && !opts.allowSsh) {
     return {
       ok: false,
-      reason: 'blocked_port',
-      message: `Git hosts must be reachable on https (port 443); got port ${url.port}.`,
+      reason: 'bad_scheme',
+      message: 'This server cannot use SSH addresses. Use the https address of the repository.',
     };
   }
+  const host = parts.hostname;
   if (isBlockedHost(host, opts)) {
     return {
       ok: false,
@@ -163,21 +178,86 @@ export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): Ss
   return { ok: true };
 }
 
-// Normalize a user-typed git host to the canonical form we store and compare
-// on: lowercased, no scheme, no trailing dot, no `:443`. Returns null when the
-// input cannot be a host at all. Callers still have to run
-// `checkGitHostForSsrf`; this only canonicalizes, it does not authorize.
-export function normalizeGitHost(rawHost: string): string | null {
-  const stripped = rawHost.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+/** How git reaches a host. */
+export type GitTransport = 'https' | 'http' | 'ssh';
+
+export interface GitHostParts {
+  transport: GitTransport;
+  /** Lowercased, no trailing dot. IPv6 literals keep their brackets. */
+  hostname: string;
+  /** Empty for the transport's default port. */
+  port: string;
+  /** SSH only: the user to sign in as, such as `git`. Empty when none is given. */
+  user: string;
+}
+
+const DEFAULT_PORT: Record<GitTransport, string> = { https: '443', http: '80', ssh: '22' };
+
+/**
+ * Read a git host in any form a person might type or Statecraft might store:
+ * `gitlab.com`, `git.corp:8443`, `https://gitlab.com/`, `http://localhost:3000`
+ * or `ssh://git@github.com`. Returns null when it cannot be a host at all.
+ * Callers still have to run `checkGitHostForSsrf`. This does not authorize.
+ */
+export function parseGitHost(rawHost: string): GitHostParts | null {
+  const stripped = rawHost.trim().replace(/\/+$/, '');
   if (!stripped) return null;
+  const m = /^(https?|ssh):\/\//i.exec(stripped);
+  const transport = (m ? m[1].toLowerCase() : 'https') as GitTransport;
+  const rest = m ? stripped.slice(m[0].length) : stripped;
   let url: URL;
   try {
-    url = new URL(`https://${stripped}`);
+    url = new URL(`${transport}://${rest}`);
   } catch {
     return null;
   }
-  const host = url.hostname.toLowerCase().replace(/\.$/, '');
-  return host || null;
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  if (!hostname) return null;
+  const port = url.port && url.port !== DEFAULT_PORT[transport] ? url.port : '';
+  let user = '';
+  if (transport === 'ssh' && url.username) {
+    user = decodeURIComponent(url.username);
+    if (!/^[A-Za-z0-9._-]+$/.test(user)) return null;
+  }
+  return { transport, hostname, port, user };
+}
+
+// Normalize a git host to the canonical form we store and compare on:
+//
+// - https: `host` or `host:port`, with no scheme and no `:443`
+// - http: `http://host` or `http://host:port`
+// - ssh: `ssh://user@host` or `ssh://user@host:port`
+//
+// Lowercased, with no trailing dot or slash. A plain hostname, the only form
+// older rows hold, is already canonical. Returns null when the input cannot be
+// a host at all.
+export function normalizeGitHost(rawHost: string): string | null {
+  const p = parseGitHost(rawHost);
+  if (!p) return null;
+  return p.transport === 'https' ? `${p.hostname}${p.port ? `:${p.port}` : ''}` : gitHostBaseUrl(rawHost);
+}
+
+/** The bare hostname of a stored git host, for DNS and address checks. */
+export function gitHostName(host: string): string {
+  return parseGitHost(host)?.hostname ?? host;
+}
+
+/** True when git reaches this stored host over SSH. */
+export function isSshGitHost(host: string): boolean {
+  return parseGitHost(host)?.transport === 'ssh';
+}
+
+/**
+ * The URL a stored git host's repositories sit under, with no trailing slash.
+ * For example `https://gitlab.com`, `http://localhost:3000` or
+ * `ssh://git@github.com`.
+ */
+export function gitHostBaseUrl(host: string): string {
+  const p = parseGitHost(host);
+  if (!p) return `https://${host}`;
+  const port = p.port ? `:${p.port}` : '';
+  const user = p.user ? `${p.user}@` : '';
+  return `${p.transport}://${user}${p.hostname}${port}`;
 }
 
 // True when `host` is a loopback, private, link-local or metadata address,

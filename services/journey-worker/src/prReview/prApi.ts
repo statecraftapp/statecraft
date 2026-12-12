@@ -8,6 +8,8 @@
 // format; the agent's `read_diff` tool slices it by path.
 
 import { log } from '../log.js';
+import { githubApiUrl } from '../../../../convex/lib/providerUrls.js';
+import { gitHostBaseUrl } from '../../../../convex/lib/ssrfGuard.js';
 
 export interface PrMetadata {
   number: number;
@@ -57,7 +59,8 @@ export class PrApiError extends Error {
   }
 }
 
-const BASE = 'https://api.github.com';
+// `GITHUB_API_URL`, so GitHub Enterprise Server works.
+const BASE = githubApiUrl();
 
 // Hard cap on the PR diff blob the survey agent will consider. A vendored-
 // dependency bump or a generated-file refactor can easily push the unified
@@ -187,7 +190,7 @@ async function fetchGitlabMrMetadata(args: {
   prNumber: number;
   accessToken: string;
 }): Promise<PrMetadata> {
-  const url = `https://${args.host}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests/${args.prNumber}`;
+  const url = `${gitHostBaseUrl(args.host)}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests/${args.prNumber}`;
   const res = await glFetch(url, args.accessToken);
   const json = (await res.json()) as {
     iid: number;
@@ -227,7 +230,7 @@ async function fetchGitlabMrDiff(args: {
   prNumber: number;
   accessToken: string;
 }): Promise<string> {
-  const url = `https://${args.host}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests/${args.prNumber}/raw_diffs`;
+  const url = `${gitHostBaseUrl(args.host)}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests/${args.prNumber}/raw_diffs`;
   const res = await glFetch(url, args.accessToken);
   const declared = res.headers.get('content-length');
   if (declared !== null) {

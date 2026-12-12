@@ -28,14 +28,15 @@ import { Button, Callout, Card, Checkbox, Field, Input, Row, SettingsSection, St
 // rather than filled cards. See `./integrationRows`.
 
 // GitLab, promoted to its own section (parallel to "GitHub access"): sign in
-// with GitLab for gitlab.com, or paste a token for a self-hosted instance.
+// with GitLab for the server's GitLab (`GITLAB_URL`, gitlab.com by default), or
+// paste a token for any other instance.
 // Connected GitLab credentials are listed here however they were added.
 export function GitlabSection() {
   const connections = useQuery(api.gitConnections.listConnections, {});
   const gitlabConnections = connections?.filter((c) => c.provider === 'gitlab') ?? [];
   // Sign in with GitLab needs an OAuth app on this server. Without one, the
   // token form is the only way to connect.
-  const oauth = useQuery(api.gitConnections.getGitlabConnectOptions, {})?.oauth === true;
+  const options = useQuery(api.gitConnections.getGitlabConnectOptions, {});
 
   return (
     <SettingsSection title="GitLab" help="Repo access for imports, plans, and merge requests.">
@@ -43,7 +44,7 @@ export function GitlabSection() {
         {gitlabConnections.map((c) => (
           <ConnectedHostCard key={c.id} connection={c} divider />
         ))}
-        {oauth && <GitlabConnectRow divider />}
+        {options?.oauth === true && <GitlabConnectRow host={options.host} divider />}
         <AddHostForm provider="gitlab" />
       </div>
     </SettingsSection>
@@ -95,16 +96,17 @@ function ReadOnlyNote() {
   );
 }
 
-// gitlab.com only. Self-hosted GitLab, Gitea and Bitbucket have no OAuth app
-// registered with us, so they go through the token form below. That is why this
-// row names the host it covers rather than presenting itself as the way in.
-function GitlabConnectRow({ divider }: { divider?: boolean }) {
+// The server's GitLab only (`GITLAB_URL`). Other GitLab servers, Gitea and
+// Bitbucket have no OAuth app registered with us, so they go through the token
+// form below. That is why this row names the host it covers rather than
+// presenting itself as the way in.
+function GitlabConnectRow({ host, divider }: { host: string; divider?: boolean }) {
   const { connect, busy, error, clearError } = useGitlabConnect();
 
   return (
     <IntegrationRow
       divider={divider}
-      title="gitlab.com"
+      title={host}
       subtitle="Sign in with GitLab instead of pasting a token. Read access covers imports and implementation plans; opening merge requests needs a wider authorization, which we ask for separately."
       actions={
         <Button size="sm" onClick={() => void connect('read')} disabled={busy}>
@@ -144,13 +146,14 @@ function ConnectedHostCard({
     error: connectError,
     clearError: clearConnectError,
   } = useGitlabConnect();
-  // Sign in with GitLab only covers gitlab.com, and only when this server has a
-  // GitLab OAuth app. Any other GitLab connection is a token, which the user
-  // replaces by hand.
-  const gitlabOAuth =
-    useQuery(api.gitConnections.getGitlabConnectOptions, {})?.oauth === true;
+  // Sign in with GitLab only covers the server's GitLab, and only when this
+  // server has a GitLab OAuth app. Any other GitLab connection is a token,
+  // which the user replaces by hand.
+  const gitlabOptions = useQuery(api.gitConnections.getGitlabConnectOptions, {});
   const canUseOAuth =
-    connection.provider === 'gitlab' && gitlabOAuth && connection.host === 'gitlab.com';
+    connection.provider === 'gitlab' &&
+    gitlabOptions?.oauth === true &&
+    connection.host === gitlabOptions.host;
   const tokenHint =
     connection.provider !== 'gitlab' || canUseOAuth
       ? null

@@ -19,7 +19,7 @@ import { fetchRefs, type AdvertisedRef, type RefFetchError } from './lib/refAdve
 import { resolveRepoCredential } from './lib/gitCredential';
 import { hostOfRepoRef, pathOfRepoRef, type RepoRef } from './lib/repoCredential';
 import { parseRepoPath } from './lib/repoPath';
-import { checkGitHostForSsrf, privateHostsAllowed } from './lib/ssrfGuard';
+import { checkGitHostForSsrf, gitHostOptions, isSshGitHost } from './lib/ssrfGuard';
 
 export const listGitRefs = action({
   args: {
@@ -55,12 +55,15 @@ export const listGitRefs = action({
     // shell-hostile characters out of it.
     const parsed = parseRepoPath(rawPath);
     if (!parsed) return { ...empty, error: null };
+    // Only the worker can reach an SSH host, with the user's own SSH setup.
+    // The branch field stays free text.
+    if (isSshGitHost(host)) return { ...empty, error: null };
 
     // The SSRF re-guard, run here rather than leaned on. `resolveRepoCredential`
     // does check the git arm, but it returns null for "no credential", which is
     // also the public-repo case we go on to fetch anonymously, so a null tells
     // us nothing about whether the guard ran. Cheap, and fails closed.
-    if (!checkGitHostForSsrf(host, { allowPrivate: privateHostsAllowed(process.env) }).ok) return { ...empty, error: 'unreachable' };
+    if (!checkGitHostForSsrf(host, gitHostOptions(process.env)).ok) return { ...empty, error: 'unreachable' };
 
     // `contents: 'read'` + `scopeToRepo: false` is what the import family passes.
     // Match it: an install-wide read token preserves the existing "repo isn't in

@@ -1,5 +1,6 @@
 import { Field, Input, Stack } from '../../ui';
 import { isRepoUrl, type RepoUrlValue } from './repoUrl';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 
 /** The repository address and branch, as the person types them. */
 export function RepoUrlFields({
@@ -18,10 +19,16 @@ export function RepoUrlFields({
         label="Repository"
         labelStyle="sentence"
         hint="For example, https://github.com/acme/ui. GitHub, GitLab or any Git server this Statecraft server can reach."
-        error={invalid ? 'Enter the full address, starting with https://' : undefined}
+        error={
+          invalid
+            ? runtimeConfig().localMode
+              ? 'Enter the full address, starting with https://, or an SSH address such as git@github.com:acme/ui.git'
+              : 'Enter the full address, starting with https:// or http://'
+            : undefined
+        }
       >
         <Input
-          type="url"
+          type="text"
           inputMode="url"
           autoComplete="off"
           spellCheck={false}
