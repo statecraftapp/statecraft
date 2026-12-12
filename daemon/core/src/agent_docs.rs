@@ -1403,6 +1403,7 @@ fn friendly_source_label(raw: &str) -> &str {
     match raw {
         "daemon-watcher" => "local build",
         "cli-import" => "CLI import",
+        "server-health" => "server health check",
         "frontend" => "editor",
         other => other,
     }

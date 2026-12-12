@@ -1,24 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import * as Y from 'yjs'
 import { useConvex, useMutation, useQuery } from 'convex/react'
 import { api } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
 import type { Project } from '../types'
 import { ORIGIN_FROM_CANVAS, ORIGIN_REMOTE, ORIGIN_SEED, seedYDocFromProject } from './yjsSchema'
-import { SESSION_ID, DAEMON_SESSION_PREFIX } from './sessionId'
 import { subscribeCanvasPorts, type CanvasBridgePorts } from '../bridge/parentBridge'
 import { translateError } from '../utils/errorMessages'
 import { onPortMessage, postOnPort, type DocPortMessage } from '../bridge/protocol'
 import { chunk, YJS_BYTES_CHUNK_SIZE } from './chunk'
 
 const FLUSH_MS = 100
-// Cadence for pulling remote updates when the only other session is the
-// desktop daemon (no human peer). A reactive subscription would re-execute a
-// billed `listIdsForProject` on every append, including our own, which we
-// discard, so during active editing it cost a function call per flush. The
-// daemon's own pull loop already runs on a multi-second cadence, so polling
-// here at a few seconds is symmetric and imperceptible for disk→canvas sync.
-const DAEMON_PULL_POLL_MS = 3000
 
 function u8ToBuffer(u8: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(u8.byteLength)
@@ -90,13 +82,11 @@ interface Options {
 /**
  * Open and maintain a Y.Doc for a project, synced through Convex.
  *
- * Bandwidth posture:
- *  - Solo: imperative fetch at open, then write-only appends. No reactive
- *    subscription to the updates log.
- *  - Collab: when attendance reports another session, subscribe to
- *    `listIdsForProject` and apply incoming updates.
- *  - Periodic client-driven compaction (while solo) collapses the update
- *    log into a single snapshot row to bound subscription payloads.
+ * Sync:
+ *  - Open: imperative fetch of the whole log, in chunks.
+ *  - Live: subscribe to `listIdsForProject` from the `since` watermark and
+ *    apply incoming updates. Our own appends come back and are skipped.
+ *  - Compaction runs on the server (`convex/yjsCompaction.ts`).
  */
 export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | null {
   const convex = useConvex()
@@ -127,41 +117,12 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     console.error(`[collab] ${label}`, translated.code, err)
   }
 
-  // Attendance — tiny payload; already subscribed by usePresence so this
-  // `useQuery` is deduplicated by Convex and adds no wire bandwidth.
-  const attendance = useQuery(
-    api.attendance.forProject,
-    projectId ? { projectId } : 'skip',
-  )
-  // A human peer (excludes the daemon). Drives the reactive read-back
-  // subscription. Instant convergence is worth its per-append cost only when
-  // a real person is editing alongside us.
-  const hasHumanCollaborators = useMemo(() => {
-    if (!attendance) return false
-    return attendance.some(
-      (sid) => sid !== SESSION_ID && !sid.startsWith(DAEMON_SESSION_PREFIX),
-    )
-  }, [attendance])
-  // The desktop daemon is present. When it is the only other session we still
-  // must observe its writes (disk→canvas sync), but via a slow poll rather
-  // than a reactive subscription (see the daemon-pull effect below).
-  const hasDaemon = useMemo(() => {
-    if (!attendance) return false
-    return attendance.some((sid) => sid.startsWith(DAEMON_SESSION_PREFIX))
-  }, [attendance])
-
   // Max `_creationTime` we've applied. Fed back into the reactive
   // `listIdsForProject` query as `since`, so the server performs an
   // indexed range scan and idle re-runs read zero rows. Without this,
   // every reactive re-run reads every row's `bytes` blob for the project,
   // which was the source of the 100 MB/morning read-bandwidth spike.
   const [sinceTs, setSinceTs] = useState<number | undefined>(undefined)
-  // Mirror of `sinceTs` for the daemon-pull setInterval, whose closure would
-  // otherwise capture a stale value between renders.
-  const sinceTsRef = useRef<number | undefined>(undefined)
-  useEffect(() => {
-    sinceTsRef.current = sinceTs
-  }, [sinceTs])
 
   // --- Reset on project switch ---
   useEffect(() => {
@@ -382,14 +343,15 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     }
   }, [projectId, seedProject, convex, seedIfEmpty, seedFromBody])
 
-  // --- Collab subscription: reactive only while a human peer is active ---
-  // Daemon-only presence is handled by the slow poll below rather than this
-  // reactive subscription. A subscription re-executes a billed query on every
-  // append (ours included), which is wasteful when there's no human needing
-  // instant convergence.
+  // --- Live subscription to the update log ---
+  // Brings in every remote write: a person editing alongside, and the daemon
+  // writing a file edited in an editor or by a coding agent. It runs whenever
+  // the doc is open, because a parked daemon stops reporting presence until
+  // its next ping. The `since` watermark keeps each re-run an indexed range
+  // scan, and the bytes are fetched in chunks.
   const updateIdsLive = useQuery(
     api.yjsUpdates.listIdsForProject,
-    projectId && hasHumanCollaborators && ydoc
+    projectId && ydoc
       ? (sinceTs !== undefined
           ? { projectId, since: sinceTs }
           : { projectId })
@@ -402,6 +364,12 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     if (phaseRef.current !== 'ready') return
     const current = ydocRef.current
     if (!current) return
+
+    // This tab's own appends are already in the doc, so they count as applied
+    // without fetching their bytes.
+    for (const u of updateIdsLive) {
+      if (u.clientId === clientIdRef.current) appliedIdsRef.current.add(u._id)
+    }
 
     const idsToFetch = updateIdsLive
       .filter(
@@ -453,81 +421,6 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       cancelled = true
     }
   }, [projectId, updateIdsLive, convex])
-
-  // --- Daemon-only remote pull: slow poll instead of a reactive subscription ---
-  // When the only other session is the desktop daemon, we still need to apply
-  // its writes (a file edited in Cursor/Claude Code → the canvas), but the
-  // reactive `listIdsForProject` above is skipped (human-only) to avoid a
-  // per-append billed re-execution. Poll on a slow cadence here instead; the
-  // apply path mirrors the reactive effect. Self-contained (its own `cancelled`
-  // guard) so it doesn't disturb the human-collab path.
-  useEffect(() => {
-    if (!projectId || !ydoc) return
-    if (hasHumanCollaborators) return // reactive subscription covers this
-    if (!hasDaemon) return // truly solo, nothing remote to pull
-    let cancelled = false
-
-    const poll = async () => {
-      if (cancelled || phaseRef.current !== 'ready') return
-      const current = ydocRef.current
-      if (!current) return
-      let metas: { _id: Id<'yjsUpdates'>; _creationTime: number; clientId: string }[]
-      try {
-        metas = await convex.query(
-          api.yjsUpdates.listIdsForProject,
-          sinceTsRef.current !== undefined
-            ? { projectId, since: sinceTsRef.current }
-            : { projectId },
-        )
-      } catch (err) {
-        logCollabError('daemon-pull/listIds', err)
-        return
-      }
-      if (cancelled) return
-      const idsToFetch = metas
-        .filter(
-          (u) =>
-            !appliedIdsRef.current.has(u._id) && !fetchingIdsRef.current.has(u._id),
-        )
-        .map((u) => u._id)
-      if (idsToFetch.length === 0) {
-        // See the matching advance in the reactive path.
-        const ts = safeSinceFrom(metas, appliedIdsRef.current)
-        if (ts !== null && ts > (sinceTsRef.current ?? 0)) setSinceTs(ts)
-        return
-      }
-      for (const id of idsToFetch) fetchingIdsRef.current.add(id)
-      try {
-        const rows = await fetchBytesChunked(convex, idsToFetch)
-        if (cancelled) return
-        for (const row of rows) {
-          if (appliedIdsRef.current.has(row._id)) continue
-          appliedIdsRef.current.add(row._id)
-          if (row.clientId === clientIdRef.current) continue
-          try {
-            Y.applyUpdate(current, new Uint8Array(row.bytes), ORIGIN_REMOTE)
-          } catch (err) {
-            console.error('Failed to apply yjs update', row._id, err)
-          }
-        }
-        const ts = safeSinceFrom(metas, appliedIdsRef.current)
-        if (ts !== null && ts > (sinceTsRef.current ?? 0)) setSinceTs(ts)
-      } catch (err) {
-        console.error('Failed to fetch yjs bytes', err)
-      } finally {
-        // Every requested id, not just the returned ones. See the matching
-        // release in the reactive path above.
-        for (const id of idsToFetch) fetchingIdsRef.current.delete(id)
-      }
-    }
-
-    poll()
-    const intervalId = window.setInterval(poll, DAEMON_PULL_POLL_MS)
-    return () => {
-      cancelled = true
-      window.clearInterval(intervalId)
-    }
-  }, [projectId, ydoc, hasHumanCollaborators, hasDaemon, convex])
 
   // Compaction is server-side now (`convex/yjsCompaction.ts`, issue #266).
   //

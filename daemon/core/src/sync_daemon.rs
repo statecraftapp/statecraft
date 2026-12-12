@@ -41,9 +41,8 @@ use crate::workspace_watcher::WorkspaceFolderWatcher;
 /// user's accessible-project set. This is also the loop that detects project
 /// renames (a changed slug → move the on-disk folder), so the interval bounds
 /// how long a rename takes to roundtrip to the tray. `reconcile_projects` is a
-/// cheap project-list fetch, so an 8s poll keeps rename lag low without
-/// meaningfully loading Convex. Per-project Yjs polling is separate (~2s).
-const DISCOVERY_INTERVAL: Duration = Duration::from_secs(8);
+/// cheap project-list fetch. Per-project Yjs polling is separate (~2s).
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Backoff schedule for a project whose `SyncEngine::start` keeps failing,
 /// indexed by attempt count.
@@ -197,7 +196,7 @@ struct Inner {
     /// died once.
     watcher_restarts: u64,
     /// Last watcher health reported to `on_health_change`, so the hook fires
-    /// on a change rather than every 8s.
+    /// on a change rather than on every discovery tick.
     last_health: Option<WatcherStatus>,
     /// Bumped by every `set_folder` / `stop_all`. `reconcile_projects_inner`
     /// snapshots it alongside `folder` before its network round-trips and
@@ -209,7 +208,7 @@ struct Inner {
     folder_epoch: u64,
     /// When the sync folder last changed. Backstops [`same_folder`]: if any
     /// path-comparison bug ever slipped through, the discovery loop would
-    /// otherwise tear down and rebuild every engine every 8s forever. A floor
+    /// otherwise tear down and rebuild every engine on every discovery tick. A floor
     /// turns that from a wedged daemon into a slow one.
     last_folder_switch: Option<Instant>,
 }
@@ -721,7 +720,7 @@ impl SyncDaemon {
     /// The desktop app's menu isn't rebuilt on a timer, so without this a
     /// watcher that died between clicks would keep reading "Synced" until the
     /// user happened to trigger a rebuild. Gated on change so the common case
-    /// (healthy, every 8s) costs one struct comparison. The hook must not
+    /// (healthy, every discovery tick) costs one struct comparison. The hook must not
     /// block: it runs on the health loop.
     async fn report_health_change(&self) {
         let current = {
@@ -821,7 +820,7 @@ impl SyncDaemon {
     /// reconcile the project/workspace set, then force a `pull_and_apply`
     /// on every running workspace engine so DS list changes made via the
     /// CLI or web editor land without waiting on each engine's
-    /// individual back-off (which can stretch to 90s when idle).
+    /// individual back-off.
     ///
     /// Returns Ok if the project reconcile succeeded. Individual ws-engine
     /// pull failures are logged but don't fail the call, since one stuck
@@ -876,8 +875,8 @@ impl SyncDaemon {
                 // Pull before pushing. The loop above pulls only the *workspace*
                 // engines, so until now "Sync now" uploaded a project's whole
                 // local doc without ever refreshing it — and the project poll
-                // backs off to ~90s, or `PARK_POLL_MS` once parked, so that doc
-                // could be minutes stale. `push_full_state` refuses an
+                // backs off to `POLL_MAX_MS`, or `PARK_POLL_MS` once parked, so
+                // that doc could be stale. `push_full_state` refuses an
                 // unhydrated doc anyway; pulling first is what lets a project
                 // that simply hadn't caught up succeed instead of being refused.
                 if let Err(err) = eng.pull_now().await {
@@ -1780,7 +1779,7 @@ impl SyncDaemon {
     /// the lifetime of the process. Skips ticks when there is no auth or no
     /// folder, so idling is cheap.
     pub async fn run_discovery_loop(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(crate::sync_tuning::discovery_interval(DISCOVERY_INTERVAL));
+        let mut interval = tokio::time::interval(DISCOVERY_INTERVAL);
         // First tick fires immediately; skip so we don't race bootstrap's
         // initial reconcile.
         interval.tick().await;
@@ -2007,7 +2006,7 @@ mod tests {
     /// The case that would wedge the discovery loop: on macOS `/tmp` is a
     /// symlink to `/private/tmp`, so the CLI (which canonicalises before
     /// writing settings.json) and a hand-edit can spell one directory two
-    /// ways. Comparing them literally restarts every engine every 8s.
+    /// ways. Comparing them literally restarts every engine on every discovery tick.
     #[test]
     fn same_folder_resolves_symlinked_spellings() {
         let a = PathBuf::from("/tmp");

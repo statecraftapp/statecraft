@@ -753,8 +753,49 @@ export const update = mutation({
 });
 
 /**
+ * A validation status, as `updateStatus` and the server health check write it.
+ * `source` names the writer.
+ */
+export const designSystemStatusValidator = v.object({
+  ok: v.boolean(),
+  phase: v.union(
+    v.literal('yaml'),
+    v.literal('resolver'),
+    v.literal('peers'),
+    v.literal('none'),
+  ),
+  errors: v.array(
+    v.object({
+      path: v.string(),
+      message: v.string(),
+      hintTitle: v.optional(v.string()),
+      hintSuggestion: v.optional(v.string()),
+    }),
+  ),
+  // Non-fatal findings (issue #256). Optional and independent of `ok`: a
+  // row can be `ok: true` and still carry these, meaning the build worked
+  // but the manifest, or the bundle it produced, is likely not what the
+  // author meant. Absent on rows written by a binary that predates the
+  // field.
+  warnings: v.optional(
+    v.array(v.object({ code: v.string(), message: v.string() })),
+  ),
+  checkedAt: v.number(),
+  source: v.union(
+    v.literal('frontend'),
+    v.literal('cli-import'),
+    v.literal('daemon-watcher'),
+    v.literal('daemon-health'),
+    v.literal('server-health'),
+  ),
+  writerVersion: v.optional(v.string()),
+});
+
+/**
  * Publish DS validation status from one of four writers: the frontend resolver,
- * the CLI `import` flow, the tray watcher, or the periodic health check. Agents
+ * the CLI `import` flow, the tray watcher, or the daemon's periodic health
+ * check. On a team server the worker runs the health check instead, through
+ * `designSystemHealth.recordHealthStatus`. Agents
  * read the resulting field via `_design-systems/_status.md` to know whether a DS
  * they just wrote is usable in the canvas.
  *
@@ -775,39 +816,7 @@ export const update = mutation({
 export const updateStatus = mutation({
   args: {
     designSystemId: v.id('designSystems'),
-    status: v.object({
-      ok: v.boolean(),
-      phase: v.union(
-        v.literal('yaml'),
-        v.literal('resolver'),
-        v.literal('peers'),
-        v.literal('none'),
-      ),
-      errors: v.array(
-        v.object({
-          path: v.string(),
-          message: v.string(),
-          hintTitle: v.optional(v.string()),
-          hintSuggestion: v.optional(v.string()),
-        }),
-      ),
-      // Non-fatal findings (issue #256). Optional and independent of `ok`: a
-      // row can be `ok: true` and still carry these, meaning the build worked
-      // but the manifest, or the bundle it produced, is likely not what the
-      // author meant. Absent on rows written by a binary that predates the
-      // field.
-      warnings: v.optional(
-        v.array(v.object({ code: v.string(), message: v.string() })),
-      ),
-      checkedAt: v.number(),
-      source: v.union(
-        v.literal('frontend'),
-        v.literal('cli-import'),
-        v.literal('daemon-watcher'),
-        v.literal('daemon-health'),
-      ),
-      writerVersion: v.optional(v.string()),
-    }),
+    status: designSystemStatusValidator,
   },
   handler: async (ctx, { designSystemId, status }) => {
     const row = await ctx.db.get(designSystemId);
@@ -1423,7 +1432,7 @@ export const updateBundle = mutation({
 //   - `source.live: true` (shorthand)
 // Scoped to the `source:` block so a stray `live: true` elsewhere in the
 // YAML can't trick the check.
-function yamlIsLiveSource(yaml: string): boolean {
+export function yamlIsLiveSource(yaml: string): boolean {
   let inSource = false;
   for (const line of yaml.split('\n')) {
     // Top-level keys start at column 0 with a letter.

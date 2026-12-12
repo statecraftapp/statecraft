@@ -3575,9 +3575,6 @@ async fn cmd_sync(folder: Option<PathBuf>, opts: SyncOptions) -> Result<()> {
         },
     };
 
-    // Before any engine starts: a backend on this machine polls sooner.
-    statecraft_sync_core::sync_tuning::init(&stored.deployment_url);
-
     let live_changed = Arc::new(tokio::sync::Notify::new());
     let auth_gone = Arc::new(tokio::sync::Notify::new());
     {

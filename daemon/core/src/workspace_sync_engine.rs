@@ -37,16 +37,13 @@ use crate::serializer::atomic_write;
 use crate::validator::{self, Outcome, ValidateOptions, ValidatorSource};
 
 const POLL_MIN_MS: u64 = 2_000;
-// Design systems change far less often than yjsUpdates — a longer idle cap
-// keeps bandwidth low without hurting perceived responsiveness.
-const POLL_MAX_MS: u64 = 90_000;
+// Idle cap, matching `sync_engine::POLL_MAX_MS`.
+const POLL_MAX_MS: u64 = 10_000;
 const BACKOFF_AFTER_EMPTY: u32 = 3;
 const ECHO_WINDOW_MS: u64 = 800;
 // Mirrors `sync_engine::PRESENCE_PING_MS`. Workspace attendance rows go
 // stale at 60s on the server; pinging at 45s keeps the Design Systems page's
-// "Synced" indicator solid (well under the stale window) while roughly halving
-// this loop's call volume vs the old 20s. Nothing keys off the exact rate now
-// that the browser collab gate ignores daemon sessions.
+// "Synced" indicator solid, well under the stale window.
 const PRESENCE_PING_MS: u64 = 45_000;
 
 // How often the periodic health check re-validates every non-builtin DS.
@@ -402,7 +399,7 @@ impl WorkspaceSyncEngine {
                             Ok(false) => {
                                 empty_streak = empty_streak.saturating_add(1);
                                 if empty_streak >= BACKOFF_AFTER_EMPTY {
-                                    let next = (interval_ms.saturating_mul(2)).min(crate::sync_tuning::poll_max_ms(POLL_MAX_MS));
+                                    let next = (interval_ms.saturating_mul(2)).min(POLL_MAX_MS);
                                     if next != interval_ms {
                                         tracing::debug!(
                                             "[ws:{}] idle, backing off poll {}ms → {}ms",
@@ -430,14 +427,17 @@ impl WorkspaceSyncEngine {
         // its cadence (30 min) and work (spawning Node per DS) are
         // unrelated to the poll's purpose. Skips the first tick — initial
         // pull already populated status from Convex; we don't need to
-        // re-validate immediately on daemon start.
+        // re-validate immediately on daemon start. Runs only in Local mode.
+        // On a team server the server's worker runs it for every member.
         let health_engine = Arc::clone(&engine);
         let health_stop = Arc::clone(&stop_notify);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = sleep(HEALTH_INTERVAL) => {
-                        health_engine.run_periodic_health_check().await;
+                        if daemon_runs_health_check(&health_engine.client).await {
+                            health_engine.run_periodic_health_check().await;
+                        }
                     }
                     _ = health_stop.notified() => {
                         break;
@@ -1538,9 +1538,57 @@ fn detect_foreign_publish(
     }
 }
 
+/// Whether this daemon runs the periodic health check. The server reports its
+/// mode. In Local mode the daemon runs the check. On a team server the
+/// server's worker runs it, so members' daemons do not each run it and
+/// overwrite each other's results. A server that does not answer gets no
+/// check this time.
+async fn daemon_runs_health_check(client: &ConvexHttpClient) -> bool {
+    match client.local_single_user().await {
+        Ok(local) => local,
+        Err(err) => {
+            warn!("health check skipped: could not read the server's mode: {err:#}");
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that answers every request with `body`.
+    async fn fake_server(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let res = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = sock.write_all(res.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn health_check_runs_only_when_the_server_reports_local_mode() {
+        let local = fake_server(r#"{"status":"success","value":{"localSingleUser":true}}"#).await;
+        assert!(daemon_runs_health_check(&ConvexHttpClient::new(local)).await);
+
+        let team = fake_server(r#"{"status":"success","value":{"localSingleUser":false}}"#).await;
+        assert!(!daemon_runs_health_check(&ConvexHttpClient::new(team)).await);
+
+        let failing = fake_server(r#"{"status":"error","errorMessage":"down"}"#).await;
+        assert!(!daemon_runs_health_check(&ConvexHttpClient::new(failing)).await);
+    }
 
     fn fixed_now() -> f64 {
         1_777_000_000_000.0

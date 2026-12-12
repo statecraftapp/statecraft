@@ -5,7 +5,9 @@
     "services/journey-worker/tsconfig.json",
     "convex/_generated",
     "convex/lib",
+    "daemon/core/src/validator_embedded/validator.mjs",
     "scripts/stateValidatorCore.ts",
+    "scripts/validate-ds-loader.mjs",
     "src/adapters",
     "src/utils/tailwind"
   ]

@@ -55,6 +55,7 @@ import type * as componentEdits from "../componentEdits.js";
 import type * as componentImports from "../componentImports.js";
 import type * as crons from "../crons.js";
 import type * as designSystemGallery from "../designSystemGallery.js";
+import type * as designSystemHealth from "../designSystemHealth.js";
 import type * as designSystemImports from "../designSystemImports.js";
 import type * as designSystemPreviewRuns from "../designSystemPreviewRuns.js";
 import type * as designSystemShots from "../designSystemShots.js";
@@ -204,6 +205,7 @@ declare const fullApi: ApiFromModules<{
   componentImports: typeof componentImports;
   crons: typeof crons;
   designSystemGallery: typeof designSystemGallery;
+  designSystemHealth: typeof designSystemHealth;
   designSystemImports: typeof designSystemImports;
   designSystemPreviewRuns: typeof designSystemPreviewRuns;
   designSystemShots: typeof designSystemShots;

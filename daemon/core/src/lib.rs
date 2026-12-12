@@ -28,7 +28,6 @@ pub mod importer;
 pub mod jsx_sanitize;
 pub mod live_source;
 pub mod live_status;
-pub mod sync_tuning;
 pub mod locks;
 pub mod fd_limit;
 pub mod macos_env;

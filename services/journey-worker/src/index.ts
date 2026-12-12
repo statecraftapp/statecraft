@@ -1,5 +1,6 @@
 // Journey-worker entry point. Boots, validates the service token, then enters
-// a polling loop that claims queued journey-import runs and processes them.
+// a loop that claims queued runs and processes them. A Convex subscription to
+// the queue wakes the loop when a run is queued. See claimSignal.ts.
 //
 // Before the claim loop it calls `startSession`, which fails any run the
 // previous worker process left behind. See `.claude/docs/run-lifecycle.md`.
@@ -49,6 +50,8 @@ import { startTrackedRun, type RunKind } from './runEnvelope.js';
 import { describeError } from './errors.js';
 import { recordFailure } from './failRun.js';
 import { runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
+import { subscribeToQueue, Wakeup } from './claimSignal.js';
+import { runDsHealthChecks } from './dsHealth.js';
 
 // How long the claim has to keep failing before it is worth an alert.
 const CLAIM_ESCALATE_AFTER_MS = 5 * 60_000;
@@ -61,6 +64,7 @@ log.info('boot', {
   workerName: config.workerName,
   convexUrl: config.convexUrl,
   pollIntervalMs: config.pollIntervalMs,
+  claimFallbackMs: config.claimFallbackMs,
   maxParallelRuns: config.maxParallelRuns,
   exitAfterIdleMs: config.exitAfterIdleMs,
 });
@@ -148,6 +152,33 @@ async function main() {
           isShuttingDown: () => shutdown,
         });
 
+  // The design-system health check. On a team server the worker runs it for
+  // everyone. In Local mode the desktop daemon runs it.
+  const dsHealth =
+    config.exitAfterIdleMs > 0 || config.localSingleUser
+      ? Promise.resolve()
+      : runDsHealthChecks({
+          raw: convex.raw,
+          serviceToken: config.serviceToken,
+          isShuttingDown: () => shutdown,
+        });
+
+  // Wake the claim loop when the queue changes, a run finishes, or a shutdown
+  // signal arrives. `claimFallbackMs` bounds the wait if none of these fire.
+  const wakeup = new Wakeup();
+  const closeQueueSubscription = subscribeToQueue(
+    config.convexUrl,
+    config.serviceToken,
+    () => wakeup.wake(),
+  );
+  process.on('SIGTERM', () => wakeup.wake());
+  process.on('SIGINT', () => wakeup.wake());
+  // A worker that exits when idle checks the idle time at least this often.
+  const waitMs =
+    config.exitAfterIdleMs > 0
+      ? Math.min(config.claimFallbackMs, config.exitAfterIdleMs)
+      : config.claimFallbackMs;
+
   // Tracks the last time anything happened (a run was claimed, or a run
   // finished). Idle-exit checks `Date.now() - lastNonIdleAt` against
   // `exitAfterIdleMs`. Initialised to "now" so a freshly-booted worker
@@ -170,9 +201,10 @@ async function main() {
     }
 
     if (inFlight.size - waitingOnChildren.size >= config.maxParallelRuns) {
-      await sleep(config.pollIntervalMs);
+      await wakeup.wait(waitMs);
       continue;
     }
+    let claimedThisTick = false;
     try {
       // One claim across every queue. Priority order lives server-side in
       // `convex/workerClaims.ts`; `kind` tells us which processor to route to.
@@ -188,6 +220,7 @@ async function main() {
         claimFailureCount = 0;
         claimFailureEscalated = false;
       }
+      claimedThisTick = claimed !== null;
       if (claimed) {
         lastNonIdleAt = Date.now();
         const runId = claimed.run._id;
@@ -196,6 +229,7 @@ async function main() {
           inFlight.delete(runId);
           waitingOnChildren.delete(runId);
           lastNonIdleAt = Date.now();
+          wakeup.wake();
         };
         // Every kind goes through the same envelope: it catches anything the
         // processor throws outside its own error handling, enforces a time
@@ -252,6 +286,8 @@ async function main() {
                   // A run the envelope has already let go (timed out) stays out.
                   if (waiting && inFlight.has(runId)) waitingOnChildren.add(runId);
                   else waitingOnChildren.delete(runId);
+                  // Waiting on children frees a slot for them to be claimed.
+                  wakeup.wake();
                 },
               }),
             );
@@ -378,8 +414,15 @@ async function main() {
       });
       break;
     }
-    await sleep(config.pollIntervalMs);
+    // A claim that found a run tries again at once, while there is room.
+    // A failing claim retries on the short interval, since no queue change
+    // may come to wake it.
+    if (claimedThisTick) continue;
+    await wakeup.wait(
+      claimFailingSince !== null ? Math.min(config.pollIntervalMs, waitMs) : waitMs,
+    );
   }
+  await closeQueueSubscription().catch(() => {});
 
   const drainDeadline = Date.now() + 30_000;
   while (inFlight.size > 0 && Date.now() < drainDeadline) {
@@ -412,7 +455,7 @@ async function main() {
     );
   }
   stopAllDevServers();
-  await Promise.race([hosting, sleep(1000)]);
+  await Promise.race([Promise.all([hosting, dsHealth]), sleep(1000)]);
   log.info('exit');
   process.exit(0);
 }

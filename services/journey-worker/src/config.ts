@@ -41,7 +41,13 @@ export interface WorkerConfig {
   convexUrl: string;
   serviceToken: string;
   anthropicApiKey: string;
+  // How often "Update from repo" checks for requests, and how often a failing
+  // claim retries.
   pollIntervalMs: number;
+  // How often the claim loop tries a claim when nothing has woken it. The
+  // queue subscription and finished runs wake it sooner. This timer covers a
+  // dropped subscription.
+  claimFallbackMs: number;
   maxParallelRuns: number;
   workerName: string;
   // WSS endpoint of the always-on folder-import relay (issue #223). Folder
@@ -88,6 +94,7 @@ export function loadConfig(): WorkerConfig {
     // run with a readable message when neither exists.
     anthropicApiKey: optional('ANTHROPIC_API_KEY', ''),
     pollIntervalMs: optionalInt('POLL_INTERVAL_MS', 2000),
+    claimFallbackMs: optionalInt('CLAIM_FALLBACK_MS', 30_000),
     maxParallelRuns: optionalInt('MAX_PARALLEL_RUNS', 1),
     workerName: optional('WORKER_NAME', `journey-worker-${os.hostname()}`),
     exitAfterIdleMs: optionalNonNegativeInt('EXIT_AFTER_IDLE_MS', 0),

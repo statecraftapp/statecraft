@@ -422,6 +422,7 @@ export default defineSchema({
           v.literal('cli-import'),
           v.literal('daemon-watcher'),
           v.literal('daemon-health'),
+          v.literal('server-health'),
         ),
         writerVersion: v.optional(v.string()),
       }),

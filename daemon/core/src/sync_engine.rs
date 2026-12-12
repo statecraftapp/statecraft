@@ -1,7 +1,7 @@
 //! Per-project sync engine.
 //!
-//! Uses HTTP polling of `listIdsForProject` every `POLL_MS` ms (no WebSocket
-//! subscription for now — Phase-2 simplification). Local Y.Doc updates are
+//! Uses HTTP polling of `listIdsForProject`, backing off from `POLL_MIN_MS` to
+//! `POLL_MAX_MS` while idle. Local Y.Doc updates are
 //! batched and flushed to `yjsUpdates.append`.
 
 use std::collections::{HashMap, HashSet};
@@ -33,12 +33,10 @@ use crate::state_status::{
 use crate::yjs_schema::{get_states, get_transitions, ORIGIN_REMOTE, ORIGIN_SEED};
 
 const POLL_MIN_MS: u64 = 2_000;
-// Idle cap for the yjs poll. Raised from 30s → 90s: a quiet project only needs
-// to notice a *remote* edit eventually (local edits are picked up instantly by
-// the disk watcher + flush loop), so idle polls can be sparse. The backoff
-// snaps back to POLL_MIN_MS the moment a row is applied, so active editing is
-// unaffected.
-const POLL_MAX_MS: u64 = 90_000;
+// Idle cap for the yjs poll. A teammate's edit reaches this folder within this
+// time. Local edits are picked up at once by the disk watcher and flush loop.
+// The backoff snaps back to POLL_MIN_MS the moment a row is applied.
+const POLL_MAX_MS: u64 = 10_000;
 // After this many consecutive empty polls, double the interval (up to the cap).
 const BACKOFF_AFTER_EMPTY: u32 = 3;
 const FLUSH_MS: u64 = 150;
@@ -55,25 +53,16 @@ const VALIDATE_DEBOUNCE_MS: u64 = 500;
 // Runtime status poll cadence — the SyncEngine fetches `stateRenderStatus`
 // rows from Convex on this interval so canvas errors flow into _status.md.
 // Same backoff curve as the yjs poll loop: tighten when a row changes and
-// slow down when nothing's moving — idle polls then hit Convex's result
-// cache (presence freshness is refreshed separately on the attendance loop).
+// slow down when nothing is moving.
 const RUNTIME_POLL_MIN_MS: u64 = 3_000;
-// Idle cap raised 30s → 90s to match POLL_MAX_MS. Canvas errors on an
-// actively-edited project still surface fast (the poll resets to MIN whenever
-// a row changes); only a quiet project with no canvas open idles this slow.
-const RUNTIME_POLL_MAX_MS: u64 = 90_000;
+// Idle cap, matching POLL_MAX_MS. The poll resets to MIN whenever a row
+// changes.
+const RUNTIME_POLL_MAX_MS: u64 = 10_000;
 const RUNTIME_POLL_BACKOFF_AFTER_QUIET: u32 = 3;
 const ECHO_WINDOW_MS: u64 = 800;
 // attendance rows go stale at 60s on the server. We ping at 45s, comfortably
 // under that window so the workspace "Synced" indicator (daemonsForProject /
-// daemonsForWorkspace) stays lit, and no longer at the old 20s. The 20s
-// cadence existed so the browser's useProjectYDoc would see us as a
-// "collaborator" and stay subscribed to live yjsUpdates; that coupling is gone
-// now that the collab gate excludes daemon sessions (see
-// `convex/attendance.forProject`), so the browser no longer keys any behaviour
-// off our ping rate. 45s roughly halves the presence loop's function-call
-// volume: its two calls per tick, attendance:ping and freshnessForProject,
-// were the #2/#3 cost drivers. F5's park tier stops it entirely for idle
+// daemonsForWorkspace) stays lit. The park tier stops this loop for idle
 // projects.
 const PRESENCE_PING_MS: u64 = 45_000;
 // Max byte budget for a single `yjsUpdates:append`. Update bytes land inline
@@ -92,21 +81,17 @@ const MAX_APPEND_BYTES: usize = 512 * 1024;
 // toward the poll cap during a sustained outage. Mirrors POLL_MIN/MAX_MS.
 const FLUSH_RETRY_MIN_MS: u64 = 2_000;
 const FLUSH_RETRY_MAX_MS: u64 = 30_000;
-// F5 — park idle projects. The daemon runs a sync engine per accessible
-// project, 24/7; multiplied across a workspace of many projects, the per-loop
-// polling below was the bulk of the daemon's Convex function-call bill even
-// when nothing was being touched. After a project sees no doc activity (no
-// local edit ingested, no remote update pulled) for `PARK_AFTER_MS`, its loops
-// go dormant: presence + runtime-status polls pause entirely, and the yjs poll
-// drops to a slow wake-poll. Any doc change (local or remote) bumps
-// `last_activity` through the update observer and un-parks the engine. Files
-// stay mirrored on disk for every project; only the live Convex chatter stops
-// for ones nobody's working on.
+// Park idle projects. The daemon runs a sync engine for every accessible
+// project. After a project sees no doc activity (no local edit ingested, no
+// remote update pulled) for `PARK_AFTER_MS`, its loops go dormant. Presence
+// and runtime-status polls pause, and the yjs poll drops to a wake-poll. Any
+// doc change (local or remote) bumps `last_activity` through the update
+// observer and un-parks the engine. Files stay mirrored on disk for every
+// project.
 const PARK_AFTER_MS: u64 = 5 * 60_000;
-// Wake-poll cadence for a parked project's yjs loop — the one loop that must
-// keep running so a remote edit is eventually noticed (and un-parks the
-// engine). ~24 calls/hr while parked, vs the ~600/hr the full loop trio cost.
-const PARK_POLL_MS: u64 = 150_000;
+// Wake-poll cadence for a parked project's yjs loop. This loop keeps running
+// so a remote edit is noticed and un-parks the engine.
+const PARK_POLL_MS: u64 = 20_000;
 
 pub type WrittenPaths = Arc<Mutex<Vec<(Instant, PathBuf)>>>;
 
@@ -493,9 +478,8 @@ impl SyncEngine {
         // existing `stateRenderStatus` rows and waits for a *fresh* report, so
         // a report arriving 500ms later satisfies it either way.
 
-        // Presence ping so the browser's useProjectYDoc recognises us as a
-        // collaborator and subscribes to live yjsUpdates. Immediate first
-        // ping, then every PRESENCE_PING_MS.
+        // Presence ping so the "Synced" indicator shows this daemon.
+        // Immediate first ping, then every PRESENCE_PING_MS.
         if let Err(err) = client
             .attendance_ping(&project_id, &client_id)
             .await
@@ -592,7 +576,7 @@ impl SyncEngine {
                 // observer) and un-parks the engine, at which point the reset
                 // below drops back to POLL_MIN_MS.
                 let effective_interval = if poll_engine.is_parked() {
-                    crate::sync_tuning::park_poll_ms(PARK_POLL_MS)
+                    PARK_POLL_MS
                 } else {
                     interval_ms
                 };
@@ -608,7 +592,7 @@ impl SyncEngine {
                             Ok(false) => {
                                 empty_streak = empty_streak.saturating_add(1);
                                 if empty_streak >= BACKOFF_AFTER_EMPTY {
-                                    let next = (interval_ms.saturating_mul(2)).min(crate::sync_tuning::poll_max_ms(POLL_MAX_MS));
+                                    let next = (interval_ms.saturating_mul(2)).min(POLL_MAX_MS);
                                     if next != interval_ms {
                                         tracing::debug!(
                                             "[sync:{}] idle, backing off poll {}ms → {}ms",
@@ -758,7 +742,7 @@ impl SyncEngine {
                             quiet_streak = quiet_streak.saturating_add(1);
                             if quiet_streak >= RUNTIME_POLL_BACKOFF_AFTER_QUIET {
                                 interval_ms =
-                                    interval_ms.saturating_mul(2).min(crate::sync_tuning::poll_max_ms(RUNTIME_POLL_MAX_MS));
+                                    interval_ms.saturating_mul(2).min(RUNTIME_POLL_MAX_MS);
                             }
                         }
                     }
@@ -1176,7 +1160,7 @@ impl SyncEngine {
 
     /// Pull once, now, outside the poll loop's cadence.
     ///
-    /// The poll backs off to ~90s and a parked project stretches to
+    /// The poll backs off to `POLL_MAX_MS` and a parked project stretches to
     /// `PARK_POLL_MS`, so anything that wants to act on a project's *current*
     /// cloud state — the tray's "Sync now" before it considers a full-state
     /// push — has to ask rather than assume. Mirrors `WorkspaceSyncEngine::pull_now`.
