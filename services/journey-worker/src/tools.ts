@@ -162,7 +162,7 @@ export function makeTools(ctx: ToolContext) {
   const listFiles = betaZodTool({
     name: 'list_files',
     description:
-      "List files in the repo matching a glob pattern (e.g. 'app/**/*.tsx', 'src/pages/**', 'package.json'). Returns up to 200 results. Globs are relative to the repo root. Use this for discovery — start broad ('package.json'), then narrow.",
+      "List files in the repo matching a glob pattern (e.g. 'app/**/*.tsx', 'src/pages/**', 'package.json'). Returns up to 200 results. Globs are relative to the repo root. Use this for discovery — start broad ('package.json'), then narrow. When a listing says it was cut off, list a sub-folder (for example 'packages/ui/**/*.tsx') to see the rest.",
     inputSchema: z.object({
       pattern: z.string().describe('Glob pattern relative to repo root'),
     }),

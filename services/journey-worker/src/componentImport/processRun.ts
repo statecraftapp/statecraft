@@ -35,7 +35,7 @@ import {
   type ClaimedComponentImportRun,
 } from '../convexClient.js';
 import { runAgent } from '../agentLoop.js';
-import { LocalFsSource, type FileSource } from '../fileSource.js';
+import { LocalFsSource, manifestFolderIn, type FileSource } from '../fileSource.js';
 import { RemoteSocketSource } from '../remoteSource.js';
 import {
   FOLDER_PATH_NOT_RECORDED_MESSAGE,
@@ -130,8 +130,10 @@ export async function processComponentImportRun(
   let parsedDs: ParsedDs | null = null;
   let dsName = 'the design system';
   let dsTokens: Record<string, unknown> = {};
+  let manifestPath: string | null = null;
   try {
     const ds = await client.getDsForRun(serviceToken, runId);
+    manifestPath = ds.manifestPath ?? null;
     dsName = (ds as { name?: string }).name ?? dsName;
     parsedDs = ds.yaml.trim() ? parseDs(ds) : null;
     dsTokens = (parsedDs as unknown as { tokens?: Record<string, unknown> })?.tokens ?? {};
@@ -149,11 +151,16 @@ export async function processComponentImportRun(
   // -- Resolve the file source (github clone | folder relay) -------------------
   let source: FileSource;
   let cleanupSource: () => Promise<void> = async () => undefined;
+  // The folder the source is rooted at, relative to the repository root.
+  // Empty unless the source is a clone of a repository whose manifest sits
+  // in a sub-folder (`repo.path`).
+  let sourceFolder = '';
   try {
-    const resolved = await resolveSource(base, client, serviceToken, run, runId, turnIndex, folderRelayUrl);
+    const resolved = await resolveSource(base, client, serviceToken, run, runId, turnIndex, folderRelayUrl, manifestPath);
     if (!resolved) return; // resolveSource already failed the run
     source = resolved.source;
     cleanupSource = resolved.cleanup;
+    sourceFolder = resolved.folder;
   } catch (err) {
     await fail(client, serviceToken, runId, turnIndex, 'source_unavailable',
       `Could not reach the design system's source: ${String(err)}`);
@@ -173,12 +180,16 @@ export async function processComponentImportRun(
         `Couldn't find the source for "${run.componentName}" in ${
           run.repoSource.kind === 'folder'
             ? `the folder you selected${run.repoSource.label ? ` (${run.repoSource.label})` : ''}`
-            : `${run.repoSource.repo}`
+            : `${run.repoSource.repo}${sourceFolder ? ` (folder ${sourceFolder})` : ''}`
         }. It may be defined somewhere Statecraft can't see, or exported under a different name.`);
       return;
     }
+    // `located.path` is relative to the source. The run and the project
+    // record the path from the repository root, which the export agent and
+    // the pull request use.
+    const repoSourcePath = sourceFolder ? `${sourceFolder}/${located.path}` : located.path;
     log.info('component source located', {
-      runId: run._id, path: located.path, via: located.via, chars: located.source.length,
+      runId: run._id, path: repoSourcePath, via: located.via, chars: located.source.length,
     });
 
     // Persist before the agent runs. `baseSource` is the "before" the export
@@ -190,7 +201,7 @@ export async function processComponentImportRun(
     // which is journeyImports' shape, the same boundary cast trace makes for
     // `captureTitle`.
     await client.updateRun(serviceToken, runId, {
-      componentSourcePath: located.path,
+      componentSourcePath: repoSourcePath,
       baseSource: located.source,
       currentPhase: 'component_located',
     } as Parameters<ConvexClientWrapper['updateRun']>[2]);
@@ -199,7 +210,7 @@ export async function processComponentImportRun(
       role: 'system',
       kind: 'phase',
       content: JSON.stringify({
-        phase: 'component_located', path: located.path, via: located.via,
+        phase: 'component_located', path: repoSourcePath, via: located.via,
       }),
     });
 
@@ -220,7 +231,7 @@ export async function processComponentImportRun(
           componentProjectMeta({
             componentName: run.componentName,
             designSystemName: dsName,
-            sourcePath: located.path,
+            sourcePath: repoSourcePath,
             origin: 'agent',
           }),
         );
@@ -319,13 +330,14 @@ async function resolveSource(
   runId: Id<'runs'>,
   turnIndex: { next: number },
   folderRelayUrl: string | null,
-): Promise<{ source: FileSource; cleanup: () => Promise<void> } | null> {
+  manifestPath: string | null,
+): Promise<{ source: FileSource; cleanup: () => Promise<void>; folder: string } | null> {
   // Local mode: read the recorded folder directly. See `localFolder.ts`.
   const localFolder = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
   if (localFolder) {
     try {
       const local = await LocalFolderSource.open(await resolveLocalFolder(localFolder));
-      return { source: local, cleanup: () => local.close() };
+      return { source: local, cleanup: () => local.close(), folder: '' };
     } catch (err) {
       await fail(client, serviceToken, runId, turnIndex,
         err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
@@ -364,7 +376,7 @@ async function resolveSource(
         attemptId: run.attemptId,
         log,
       });
-      return { source: remote, cleanup: () => remote.close() };
+      return { source: remote, cleanup: () => remote.close(), folder: '' };
     } catch (err) {
       await fail(client, serviceToken, runId, turnIndex, 'folder_connect_failed',
         `Couldn't read the design system's folder from your machine: ${
@@ -404,7 +416,19 @@ async function resolveSource(
       credential: credentialFrom(credentialResult),
       runId: `component-${run._id}`,
     });
-    return { source: new LocalFsSource(cloned.repoRoot), cleanup: cloned.cleanup };
+    // A monorepo's design system lives in a sub-folder: the manifest's
+    // `repo.path`. Read from there, so the component search and the agent's
+    // listings start in the design system rather than the repository root.
+    let folder: { rel: string; abs: string };
+    try {
+      folder = await manifestFolderIn(cloned.repoRoot, manifestPath);
+    } catch (err) {
+      await cloned.cleanup().catch(() => undefined);
+      await fail(client, serviceToken, runId, turnIndex, 'repo_path_invalid',
+        err instanceof Error ? err.message : String(err));
+      return null;
+    }
+    return { source: new LocalFsSource(folder.abs), cleanup: cloned.cleanup, folder: folder.rel };
   } catch (err) {
     const message = err instanceof RepoCloneError ? err.message : `Clone failed: ${String(err)}`;
     await fail(client, serviceToken, runId, turnIndex, 'clone_failed', message);

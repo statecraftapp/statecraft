@@ -121,22 +121,25 @@ export async function locateComponentSource(
   const name = componentName.trim();
   if (!name || !/^[A-Za-z_$][\w$]*$/.test(name)) return null;
 
-  const all = (await source.listPaths('**/*.{tsx,jsx,ts,js,vue,mjs,cjs}')).filter(
-    (p) => !isNonSource(p),
-  );
+  const exts = `{${COMPONENT_EXTENSIONS.join(',')}}`;
+  const sourcesOnly = (paths: string[]) => paths.filter((p) => !isNonSource(p));
 
   const basename = (p: string) => p.split('/').pop() ?? p;
   const stem = (p: string) => basename(p).replace(/\.[^.]+$/, '');
 
   // -- 1. by filename --------------------------------------------------------
-  const byName = all.filter((p) => stem(p) === name);
+  // Listed by name, not filtered from a listing of every file: one listing
+  // stops at a fixed number of matches, and a large repository has more
+  // source files than that.
+  // `**/Button.tsx` also matches `IconButton.tsx`, so check the name again.
+  const byName = sourcesOnly(await source.listPaths(`**/${name}.${exts}`)).filter((p) => stem(p) === name);
   // Preference order is `Button/Button.tsx`, then `Button.tsx`, then
   // `Button/index.tsx`. A directory named after the component is the strongest
   // signal a library gives us, and index files are barrels more often than
   // implementations.
-  const dirMatch = all.filter(
-    (p) => BARREL_BASENAMES.has(stem(p)) && p.split('/').slice(-2, -1)[0] === name,
-  );
+  const dirMatch = sourcesOnly(
+    await source.listPaths(`**/${name}/{${[...BARREL_BASENAMES].join(',')}}.${exts}`),
+  ).filter((p) => p.split('/').slice(-2, -1)[0] === name);
   for (const cand of [...byName, ...dirMatch]) {
     const text = await source.readRaw(cand);
     if (!text) continue;
@@ -150,6 +153,7 @@ export async function locateComponentSource(
   // Bounded, because reading a whole monorepo is slow over the relay, where
   // every miss is a home-internet round-trip. Files whose name is at least a
   // prefix of the component come first, then the rest of the tree.
+  const all = sourcesOnly(await source.listPaths(`**/*.${exts}`));
   const rest = all.filter((p) => !byName.includes(p) && !dirMatch.includes(p));
   const likely = rest.filter((p) => stem(p).toLowerCase().includes(name.toLowerCase()));
   const ordered = [...likely, ...rest.filter((p) => !likely.includes(p))].slice(0, 400);

@@ -70,20 +70,33 @@ export interface FileSource {
   close(): Promise<void>;
 }
 
+/**
+ * The `list_files` result: a count, then up to `MAX_LIST_RESULTS` paths.
+ * `cutOff` means the listing stopped at `MAX_WALK_MATCHES`, so the folder
+ * holds more matches than the count says.
+ */
+export function formatFileList(matches: string[], cutOff = false): string {
+  const shown = matches.slice(0, MAX_LIST_RESULTS);
+  const count = cutOff
+    ? `Found more than ${matches.length} matches. The listing stopped at ${MAX_WALK_MATCHES}, so some files are missing from it. List a sub-folder to see the rest, for example "packages/ui/**/*.tsx".`
+    : `Found ${matches.length} match${matches.length === 1 ? '' : 'es'}.`;
+  const showing =
+    matches.length > MAX_LIST_RESULTS ? ` Showing the first ${MAX_LIST_RESULTS}. Use a narrower pattern to see the others.` : '';
+  // Paths are repo-authored, so wrap the list; keep the count line trusted.
+  return [
+    `${count}${showing}`,
+    wrapUntrusted('repo file paths', shown.join('\n'), { max: MAX_LIST_RESULTS * 400 }),
+  ].join('\n');
+}
+
 // The original in-process implementation, unchanged in behaviour. Everything
 // github/local flows through here so those paths stay identical.
 export class LocalFsSource implements FileSource {
   constructor(private readonly repoRoot: string) {}
 
   async listFiles(pattern: string): Promise<string> {
-    const matches = await walkAndGlob(this.repoRoot, pattern);
-    const truncated = matches.length > MAX_LIST_RESULTS;
-    const head = matches.slice(0, MAX_LIST_RESULTS);
-    // Paths are repo-authored, so wrap the list; keep the count line trusted.
-    return [
-      `Found ${matches.length} match${matches.length === 1 ? '' : 'es'}${truncated ? ` (showing first ${MAX_LIST_RESULTS})` : ''}:`,
-      wrapUntrusted('repo file paths', head.join('\n'), { max: MAX_LIST_RESULTS * 400 }),
-    ].join('\n');
+    const { paths: matches, truncated: cutOff } = await walkAndGlobBounded(this.repoRoot, pattern);
+    return formatFileList(matches, cutOff);
   }
 
   async readFile(relPath: string, offset = 0): Promise<string> {
@@ -183,15 +196,69 @@ export function safeResolve(repoRoot: string, rel: string): string {
   return resolved;
 }
 
+/**
+ * The most matches one listing collects. A listing that reaches it is cut
+ * off: list a sub-folder to see the rest. The walk starts at the folder the
+ * pattern names (`packages/ui/**` starts in `packages/ui`), so a sub-folder
+ * listing gets the whole limit to itself.
+ */
+export const MAX_WALK_MATCHES = MAX_LIST_RESULTS * 4;
+
 export async function walkAndGlob(root: string, pattern: string): Promise<string[]> {
-  const regex = globToRegex(pattern);
-  const out: string[] = [];
-  await walk(root, '', out, regex);
-  return out.sort();
+  return (await walkAndGlobBounded(root, pattern)).paths;
 }
 
-async function walk(root: string, rel: string, out: string[], regex: RegExp): Promise<void> {
-  if (out.length >= MAX_LIST_RESULTS * 4) return;
+/** Like `walkAndGlob`, and says whether the listing was cut off at `MAX_WALK_MATCHES`. */
+export async function walkAndGlobBounded(
+  root: string,
+  pattern: string,
+): Promise<{ paths: string[]; truncated: boolean }> {
+  const regex = globToRegex(pattern);
+  let start = '';
+  const prefix = literalDirPrefix(pattern);
+  if (prefix) {
+    try {
+      start = path.relative(root, safeResolve(root, prefix));
+      // The walk never follows a symlinked folder, so the start must not be
+      // one that leads out of the root either.
+      const [realRoot, realStart] = await Promise.all([fs.realpath(root), fs.realpath(path.join(root, start))]);
+      if (realStart !== realRoot && !realStart.startsWith(realRoot + path.sep)) {
+        return { paths: [], truncated: false };
+      }
+    } catch {
+      return { paths: [], truncated: false };
+    }
+  }
+  const out: string[] = [];
+  const state = { truncated: false };
+  await walk(root, start, out, regex, state);
+  return { paths: out.sort(), truncated: state.truncated };
+}
+
+/**
+ * The folder a glob names before its first wildcard: `packages/ui` for
+ * `packages/ui/src/**\/*.tsx`. Empty when the pattern starts with one.
+ */
+export function literalDirPrefix(pattern: string): string {
+  const segments = pattern.replace(/^\.\//, '').split('/');
+  segments.pop(); // the last segment names files, not a folder
+  const literal: string[] = [];
+  for (const seg of segments) {
+    if (/[*?{}[\]]/.test(seg)) break;
+    if (seg === '' || seg === '.') continue;
+    literal.push(seg);
+  }
+  return literal.join('/');
+}
+
+async function walk(
+  root: string,
+  rel: string,
+  out: string[],
+  regex: RegExp,
+  state: { truncated: boolean },
+): Promise<void> {
+  if (state.truncated) return;
   const abs = path.join(root, rel);
   let entries: import('node:fs').Dirent[];
   try {
@@ -200,12 +267,18 @@ async function walk(root: string, rel: string, out: string[], regex: RegExp): Pr
     return;
   }
   for (const entry of entries) {
+    if (state.truncated) return;
     const childRel = rel ? path.join(rel, entry.name) : entry.name;
     if (entry.isDirectory()) {
       if (IGNORE_DIRS.has(entry.name)) continue;
-      await walk(root, childRel, out, regex);
+      await walk(root, childRel, out, regex, state);
     } else if (entry.isFile()) {
-      if (regex.test(childRel)) out.push(childRel);
+      if (!regex.test(childRel)) continue;
+      if (out.length >= MAX_WALK_MATCHES) {
+        state.truncated = true;
+        return;
+      }
+      out.push(childRel);
     }
   }
 }
@@ -252,4 +325,42 @@ function globPartToRegex(p: string): string {
     }
   }
   return out;
+}
+
+/**
+ * The folder that holds a design system's manifest, inside a clone of its
+ * repository. This is the manifest's `repo.path`: Convex stores it as part of
+ * `manifestPath`, so `packages/ui/statecraft.yaml` gives `packages/ui`. A
+ * manifest at the root, or no manifest path, gives the clone itself.
+ *
+ * Throws when the folder is missing or lies outside the clone, for example
+ * through `..` or a symlink.
+ */
+export async function manifestFolderIn(
+  cloneRoot: string,
+  manifestPath: string | null | undefined,
+): Promise<{ rel: string; abs: string }> {
+  const dir = path.posix.dirname((manifestPath ?? '').trim().replace(/\\/g, '/'));
+  if (dir === '.' || dir === '' || dir === '/') return { rel: '', abs: cloneRoot };
+  const outside = new Error(`The manifest path "${manifestPath}" must be inside the repository.`);
+  if (path.posix.isAbsolute(dir)) throw outside;
+  let abs: string;
+  try {
+    abs = safeResolve(cloneRoot, dir);
+  } catch {
+    throw outside;
+  }
+  let real: string;
+  let realRoot: string;
+  try {
+    [realRoot, real] = await Promise.all([fs.realpath(cloneRoot), fs.realpath(abs)]);
+  } catch {
+    throw new Error(`The repository has no folder "${dir}", which the design system's manifest names.`);
+  }
+  if (real === realRoot) return { rel: '', abs: cloneRoot };
+  if (!real.startsWith(realRoot + path.sep)) throw outside;
+  if (!(await fs.stat(real)).isDirectory()) {
+    throw new Error(`"${dir}" in the repository is not a folder.`);
+  }
+  return { rel: path.relative(cloneRoot, abs).split(path.sep).join('/'), abs };
 }
