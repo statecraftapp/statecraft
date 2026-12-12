@@ -16,8 +16,10 @@ import { runAgent } from './agentLoop.js';
 import { type FileSource, LocalFsSource } from './fileSource.js';
 import { RemoteSocketSource } from './remoteSource.js';
 import {
+  FOLDER_PATH_NOT_RECORDED_MESSAGE,
   LocalFolderMissingError,
   LocalFolderSource,
+  folderPathNotRecorded,
   localFolderPathFor,
   resolveLocalFolder,
 } from './localFolder.js';
@@ -576,6 +578,11 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     // agent loop is otherwise identical. The socket is fenced to this claim's
     // attemptId so a stale worker can't keep reading a user's files.
     repoRoot = run.repoSource.label?.trim() || 'your local folder';
+    // Local mode reads folders directly, and this run has no recorded path.
+    if (folderPathNotRecorded(run)) {
+      await fail(client, run._id, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
+      return;
+    }
     if (!config.folderRelayUrl) {
       await fail(
         client,

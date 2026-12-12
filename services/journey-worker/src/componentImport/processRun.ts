@@ -38,8 +38,10 @@ import { runAgent } from '../agentLoop.js';
 import { LocalFsSource, type FileSource } from '../fileSource.js';
 import { RemoteSocketSource } from '../remoteSource.js';
 import {
+  FOLDER_PATH_NOT_RECORDED_MESSAGE,
   LocalFolderMissingError,
   LocalFolderSource,
+  folderPathNotRecorded,
   localFolderPathFor,
   resolveLocalFolder,
 } from '../localFolder.js';
@@ -336,6 +338,11 @@ async function resolveSource(
     // and reads them over the run-scoped relay socket. No clone, no GitHub
     // token, no install, and the daemon remains the enforcement point for
     // every path we ask for.
+    // Local mode reads folders directly, and this run has no recorded path.
+    if (folderPathNotRecorded(run)) {
+      await fail(client, serviceToken, runId, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
+      return null;
+    }
     if (!folderRelayUrl) {
       await fail(client, serviceToken, runId, turnIndex, 'folder_relay_unconfigured',
         'This worker is not configured for folder-served design systems (FOLDER_RELAY_URL is unset).');

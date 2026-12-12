@@ -34,11 +34,15 @@ import {
 } from '../repoIngest/git.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
-import { outOfFolderArgs } from './bundlerRunner.js';
+import { FOLDER_SETUP_NEEDED_TITLE, localFolderArgs } from './bundlerRunner.js';
 import {
+  FOLDER_PATH_NOT_RECORDED_MESSAGE,
   LocalFolderMissingError,
+  folderPathNotRecorded,
   localBuildDir,
   localFolderPathFor,
+  localScratchDir,
+  prepareLocalScratch,
   resolveLocalFolder,
 } from '../localFolder.js';
 import { workerCacheDir } from '../config.js';
@@ -92,8 +96,9 @@ export async function processPublishRun(
   // against a real tree exactly like the clone path.
   let cloneDir: string;
   let cleanupClone: () => Promise<void> = async () => undefined;
-  // Local mode: publish builds the user's folder in place, writing only into
-  // this Statecraft-owned directory. See `localFolder.ts`.
+  // Local mode: publish builds the user's folder in place. The manifests go
+  // into this Statecraft-owned directory and the scratch into the folder's
+  // git-ignored `.statecraft-live-build/`. See `localFolder.ts`.
   let buildDir: string | undefined;
   const localPath = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
   if (localPath) {
@@ -109,6 +114,11 @@ export async function processPublishRun(
     }
     log.info('ds-publish: building local folder in place', { runId: run._id, repoRoot: cloneDir });
   } else if (run.repoSource.kind === 'folder') {
+    // Local mode reads folders directly, and this run has no recorded path.
+    if (folderPathNotRecorded(run)) {
+      await failTerminal(FOLDER_PATH_NOT_RECORDED_MESSAGE, 'folder_path_not_recorded');
+      return;
+    }
     if (!folderRelayUrl) {
       await failTerminal(
         'This worker is not configured for folder import (FOLDER_RELAY_URL is unset).',
@@ -263,7 +273,12 @@ export async function processPublishRun(
       prepared.slug,
       run.proposedConfig ?? {},
     );
-    if (buildDir) args.push(...outOfFolderArgs(cloneDir, buildDir));
+    if (buildDir) {
+      const installCwd = run.proposedConfig?.installCwd;
+      const scratch = localScratchDir(cloneDir, typeof installCwd === 'string' ? installCwd : undefined);
+      await prepareLocalScratch(cloneDir, scratch);
+      args.push(...localFolderArgs(cloneDir, scratch));
+    }
     log.info('ds-publish: invoking statecraft publish (real)', {
       runId: run._id,
       bin: BIN,
@@ -322,6 +337,10 @@ export async function processPublishRun(
       detail?: string;
       suggestion?: string;
     };
+    if (buildDir && err.title === FOLDER_SETUP_NEEDED_TITLE && err.detail) {
+      await failTerminal(err.detail, 'folder_setup_needed');
+      return;
+    }
     const detail = [err.detail, err.suggestion].filter(Boolean).join('\n\n');
     await failTerminal(
       detail || `statecraft publish failed (status: ${status}).`,

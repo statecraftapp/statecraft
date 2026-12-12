@@ -27,6 +27,7 @@ import {
   type FreeIdentifierScan,
 } from './freeIdentifiers.js';
 import { componentInsertSnippet, renderCiBuildBlocks } from './manifest.js';
+import { localScratchDir, prepareLocalScratch } from '../localFolder.js';
 import type {
   BuildAttemptInput,
   ProposedComponent,
@@ -200,15 +201,20 @@ export interface DryBuildOutcome {
     // only throws when its code path runs. `undefined` when skipped (old CLI
     // with no emit), the same contract as renderResults.
     freeIdentifiers?: FreeIdentifierScan;
+    // Local mode only: the build needs a command run in the user's folder
+    // first. The message to show the user, which names the folder and the
+    // commands. The run stops rather than letting the agent retry.
+    folderSetupNeeded?: string;
   };
 }
 
 export async function runDryBuild(opts: {
   repoRoot: string;
-  // Local mode: `repoRoot` is the user's own folder, so every file this build
-  // writes (manifest, scratch, bundle) goes into this Statecraft-owned
-  // directory instead. The CLI reads the folder through `--repo-root` and
-  // reuses its existing `node_modules`.
+  // Local mode: `repoRoot` is the user's own folder. The manifest and the
+  // built bundle go into this Statecraft-owned directory, and the scratch goes
+  // into the folder's git-ignored `.statecraft-live-build/` (see
+  // `localScratchDir`). The CLI reads the folder through `--repo-root`, reuses
+  // its existing `node_modules` and installs nothing.
   buildDir?: string;
   proposedConfig: ProposedConfigPatch;
   // The agent's curated component list. Only `included: true` entries are
@@ -290,7 +296,13 @@ export async function runDryBuild(opts: {
 
 
     const args = buildCliArgs(manifestAbs, opts.proposedConfig, bundleJsAbs, bundleCssAbs);
-    if (opts.buildDir) args.push(...outOfFolderArgs(opts.repoRoot, opts.buildDir));
+    const localScratch = opts.buildDir
+      ? localScratchDir(opts.repoRoot, opts.proposedConfig.installCwd)
+      : undefined;
+    if (localScratch) {
+      await prepareLocalScratch(opts.repoRoot, localScratch);
+      args.push(...localFolderArgs(opts.repoRoot, localScratch));
+    }
     log.info('ds: invoking statecraft publish --build-only', {
       attemptId: opts.attemptId,
       bin: BIN,
@@ -317,8 +329,8 @@ export async function runDryBuild(opts: {
       // We also read whatever the daemon managed to flush to its scratch logs,
       // which the SIGTERM grace window above gives it a chance to write.
       const stderrTail = tailLines(stripAnsi(result.stderr), 50);
-      const scratchLogs = opts.buildDir
-        ? await readScratchLogsIn([scratchDirIn(opts.buildDir)])
+      const scratchLogs = localScratch
+        ? await readScratchLogsIn([localScratch])
         : await readScratchLogs(opts.repoRoot, opts.proposedConfig.installCwd);
       const evidence =
         (stderrTail ? `\n\n--- last 50 lines of subprocess stderr ---\n${stderrTail}` : '') +
@@ -532,6 +544,10 @@ export async function runDryBuild(opts: {
           : err.title?.startsWith('Build toolchain install')
             ? `${baseHint}\n\nAGENT ACTION: This is a Statecraft-side build-toolchain INSTALL failure — the bundler installing its OWN Vite toolchain, NOT a repo-config problem. Do NOT retry try_build and do NOT change proposed_config: no config change can fix it (the scratch toolchain install is hardcoded to npm; \`install.packageManager\` only affects the repo install), and re-running will fail identically and waste your remaining attempts. End your turn now with a plain-text summary stating that Statecraft's own build toolchain failed to install and that the user should report the build log.`
             : baseHint;
+    // Local mode: the folder needs a command run in it first. The run stops
+    // and shows the CLI's message, which names the folder and the commands.
+    const folderSetupNeeded =
+      opts.buildDir && err.title === FOLDER_SETUP_NEEDED_TITLE ? err.detail ?? baseHint : undefined;
     return {
       attempt: {
         attemptId: opts.attemptId,
@@ -547,6 +563,7 @@ export async function runDryBuild(opts: {
         phase: classifyPhase(err.title ?? ''),
         classifiedError: err.title ?? 'build_failed',
         hint,
+        folderSetupNeeded,
       },
     };
   } finally {
@@ -1008,18 +1025,20 @@ async function readScratchLogs(repoRoot: string, installCwd?: string): Promise<s
   return readScratchLogsIn(bases);
 }
 
-/** The build scratch inside a Local mode build directory. */
-export function scratchDirIn(buildDir: string): string {
-  return path.join(buildDir, 'scratch');
-}
+/**
+ * The CLI's error title for a build that needs a command run in the user's
+ * folder first, such as a package install. The same string as
+ * `FOLDER_SETUP_NEEDED_TITLE` in `daemon/core/src/importer/bundler.rs`.
+ */
+export const FOLDER_SETUP_NEEDED_TITLE = 'Folder needs setting up';
 
 /**
- * CLI arguments that build the user's folder in place without writing into
- * it: relative manifest paths resolve against the folder, and the scratch
- * lives in the Statecraft-owned build directory.
+ * CLI arguments that build the user's folder in place. Relative manifest paths
+ * resolve against the folder, the scratch is the one `localScratchDir` names,
+ * and the build runs no install, workspace build or codegen in the folder.
  */
-export function outOfFolderArgs(repoRoot: string, buildDir: string): string[] {
-  return ['--repo-root', repoRoot, '--scratch-dir', scratchDirIn(buildDir)];
+export function localFolderArgs(repoRoot: string, scratch: string): string[] {
+  return ['--repo-root', repoRoot, '--scratch-dir', scratch, '--leave-repo-unchanged'];
 }
 
 async function readScratchLogsIn(bases: string[]): Promise<string> {

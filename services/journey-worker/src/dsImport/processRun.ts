@@ -29,7 +29,9 @@ import { renderGeneratedManifest } from './manifest.js';
 import { parseDesignSystemYaml } from './yamlValidator.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
 import {
+  FOLDER_PATH_NOT_RECORDED_MESSAGE,
   LocalFolderMissingError,
+  folderPathNotRecorded,
   listFolderFiles,
   localBuildDir,
   localFolderPathFor,
@@ -128,9 +130,11 @@ export async function processDsRun(
   const localPath = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
   if (localPath) {
     // The folder is on this machine. Read it in place through the same filter
-    // the daemon applies, and build it with its own node_modules. Build output
-    // goes to a Statecraft-owned directory, so nothing is written into the
-    // folder and there is nothing of the user's to clean up.
+    // the daemon applies, and build it with its own node_modules. The build
+    // installs nothing: a folder with nothing installed stops the run with
+    // the command to run. Manifests and bundles go to a Statecraft-owned
+    // directory. The build scratch goes into the folder's git-ignored
+    // `.statecraft-live-build/`, where the daemon's own builds put theirs.
     repoLabel = run.repoSource.label?.trim() || 'your local folder';
     try {
       const root = await resolveLocalFolder(localPath);
@@ -158,6 +162,11 @@ export async function processDsRun(
     // which needs a real tree, runs like a github clone. No GitHub and no
     // server-side path. The socket is fenced to this claim's attemptId.
     repoLabel = run.repoSource.label?.trim() || 'your local folder';
+    // Local mode reads folders directly, and this run has no recorded path.
+    if (folderPathNotRecorded(run)) {
+      await fail(client, serviceToken, run._id, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
+      return;
+    }
     if (!folderRelayUrl) {
       await fail(
         client,
@@ -392,6 +401,14 @@ export async function processDsRun(
         status: 'idle',
         currentPhase: 'cancelled',
       });
+      return;
+    }
+
+    // Local mode: the folder needs a command run in it first, such as a
+    // package install. Statecraft does not change the folder on its own, so
+    // the run stops with the commands, and the user starts it again.
+    if (result.folderSetupNeeded) {
+      await fail(client, serviceToken, run._id, turnIndex, 'folder_setup_needed', result.folderSetupNeeded);
       return;
     }
 

@@ -2595,6 +2595,7 @@ impl Manifest {
             run_install_scripts: self.install.run_install_scripts,
             workspace_build_command: self.install.workspace_build_command.clone(),
             registry: self.install.registry.clone(),
+            leave_repo_unchanged: false,
         };
         ManifestBundleInputs {
             entry_abs: self.build.entry_abs.clone(),

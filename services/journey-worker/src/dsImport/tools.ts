@@ -200,8 +200,15 @@ export interface DsToolContext {
   // `visible` says which relative paths the agent may list and read, the same
   // set the daemon would serve (see `localFolder.ts`). `buildDir` is a
   // Statecraft-owned directory outside the folder where try_build writes its
-  // manifest, scratch and bundle, so nothing lands in the user's folder.
+  // manifest and bundle. The build scratch is in the folder's git-ignored
+  // `.statecraft-live-build/` (see `localScratchDir`).
   localFolder?: { visible: (rel: string) => boolean; buildDir: string };
+  // Local mode only: set when try_build found that the folder needs a command
+  // run in it first, such as a package install. Holds the message for the
+  // user, which names the folder and the commands. The agent loop stops and
+  // the run fails with it, because Statecraft does not change the folder on
+  // its own.
+  folderSetupNeeded: { value: string | null };
 }
 
 /** Whether the agent may see `rel`. Always true outside Local mode. */
@@ -749,6 +756,9 @@ export function makeDsTools(ctx: DsToolContext) {
       ctx.recentClassifiedErrors.values.push(
         outcome.attempt.ok ? '__ok__' : outcome.attempt.classifiedError ?? 'build_failed',
       );
+      if (outcome.payload.folderSetupNeeded) {
+        ctx.folderSetupNeeded.value = outcome.payload.folderSetupNeeded;
+      }
       await ctx.client.recordBuildAttempt(
         ctx.serviceToken,
         ctx.runId,

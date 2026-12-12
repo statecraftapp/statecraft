@@ -4,8 +4,10 @@
 // files from the user's daemon over the relay (`remoteSource.ts`). In Local
 // mode the worker runs on the user's own machine, and the daemon records the
 // folder's canonical path on the run (`folderLocalPath`). The worker then reads
-// that path itself. It never guesses or searches for a folder: no recorded
-// path means the relay path, exactly as before.
+// that path itself. It never guesses or searches for a folder. On a team
+// server, no recorded path means the relay. In Local mode the relay does not
+// run, so a folder run with no recorded path fails at once with
+// `FOLDER_PATH_NOT_RECORDED_MESSAGE`.
 //
 // The agent must see the same files either way, so the listing goes through
 // the daemon's rules (`folderFilter.ts`) plus git's own ignore rules:
@@ -56,6 +58,25 @@ export class LocalFolderMissingError extends Error {
     );
     this.name = 'LocalFolderMissingError';
   }
+}
+
+/**
+ * Local mode: the failure message for a folder run with no recorded path. A
+ * run created by an older version of Statecraft has only a relay grant, and
+ * the relay does not run in Local mode.
+ */
+export const FOLDER_PATH_NOT_RECORDED_MESSAGE =
+  'This run was started by an older version of Statecraft and cannot read your folder. Start it again.';
+
+/**
+ * Whether a folder run must fail with `FOLDER_PATH_NOT_RECORDED_MESSAGE`: in
+ * Local mode, with no recorded path. Team servers use the relay instead.
+ */
+export function folderPathNotRecorded(run: {
+  repoSource?: { kind: string };
+  folderLocalPath?: string;
+}): boolean {
+  return isLocalSingleUser() && run.repoSource?.kind === 'folder' && !run.folderLocalPath?.trim();
 }
 
 /**
@@ -379,10 +400,11 @@ export async function copyFolderToTemp(opts: {
 const BUILD_DIR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 /**
- * A Statecraft-owned directory for one design-system run's build output, kept
- * between the analysis and the publish of the same run so the build's own
- * toolchain install is reused. Never inside the user's folder. Directories for
- * runs untouched for 7 days are removed on the way in.
+ * A Statecraft-owned directory for one design-system run's manifest and built
+ * bundle, kept between the analysis and the publish of the same run. Never
+ * inside the user's folder. Directories for runs untouched for 7 days are
+ * removed on the way in. The build scratch is not here: see
+ * `localScratchDir`.
  */
 export async function localBuildDir(cacheDir: string, runId: string): Promise<string> {
   const base = path.join(cacheDir, 'ds-build');
@@ -401,4 +423,60 @@ export async function localBuildDir(cacheDir: string, runId: string): Promise<st
   // Touch it, so an active run's directory is never the oldest.
   await fs.utimes(dir, new Date(), new Date()).catch(() => undefined);
   return dir;
+}
+
+// ---- build scratch for a design system in a local folder -------------------
+
+/** The scratch base the daemon's own live build uses inside a repository. */
+export const LIVE_SCRATCH_DIR = '.statecraft-live-build';
+/** The scratch for design-system import runs, inside `LIVE_SCRATCH_DIR`. */
+const IMPORT_SCRATCH_NAME = '_ds-import';
+
+/**
+ * The build scratch for a design-system run in a local folder.
+ *
+ * It is inside the folder, at the same place as the daemon's live build
+ * (`scratch_dir_for` in `daemon/core/src/importer/bundler.rs`). A scratch
+ * outside the folder breaks the build: the generated entry and peer modules
+ * resolve packages from the scratch's own location, so a React build cannot
+ * find `scheduler` in the folder's `node_modules`. Like the daemon, the scratch
+ * sits under `installCwd` when that is a subdirectory of the folder.
+ */
+export function localScratchDir(root: string, installCwd?: string): string {
+  let anchor = root;
+  if (installCwd && installCwd.trim() && installCwd.trim() !== '.') {
+    const joined = path.resolve(root, installCwd.trim());
+    if (joined !== root && joined.startsWith(root + path.sep)) anchor = joined;
+  }
+  return path.join(anchor, LIVE_SCRATCH_DIR, IMPORT_SCRATCH_NAME);
+}
+
+/**
+ * Create the scratch and make sure git ignores it.
+ *
+ * The scratch base gets a `.gitignore` holding `*`, which is what the daemon
+ * writes there too. If git still does not ignore the scratch, its path is
+ * added to the repository's own `.git/info/exclude`. The repository's
+ * `.gitignore` is never changed.
+ */
+export async function prepareLocalScratch(root: string, scratch: string): Promise<void> {
+  const base = path.dirname(scratch);
+  await fs.mkdir(scratch, { recursive: true });
+  const seed = path.join(base, '.gitignore');
+  if (!(await fs.access(seed).then(() => true, () => false))) {
+    await fs.writeFile(seed, '*\n', 'utf8');
+  }
+  if (!(await insideGitWorkTree(root))) return;
+  const probe = path.join(scratch, 'bundle.js');
+  const checked = await runGit(root, ['check-ignore', '-q', '--no-index', probe]);
+  if (checked.code === 0) return;
+  const where = await runGit(root, ['rev-parse', '--git-path', 'info/exclude']);
+  if (where.code !== 0) return;
+  const exclude = path.resolve(root, where.stdout.toString().trim());
+  const rel = path.relative(root, base).split(path.sep).join('/');
+  const current = await fs.readFile(exclude, 'utf8').catch(() => '');
+  const line = `/${rel}/`;
+  if (current.split('\n').some((l) => l.trim() === line)) return;
+  await fs.mkdir(path.dirname(exclude), { recursive: true });
+  await fs.appendFile(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, 'utf8');
 }

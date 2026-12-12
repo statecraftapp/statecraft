@@ -151,6 +151,9 @@ pub struct CiPublishSpec {
     /// `--scratch-dir <dir>`: the build scratch directory, used as given. `None`
     /// means `<root>/.statecraft-ci-build/<slug>`.
     pub scratch_dir: Option<PathBuf>,
+    /// `--leave-repo-unchanged`: run no install, workspace build or codegen
+    /// in the repository. See `InstallOverrides::leave_repo_unchanged`.
+    pub leave_repo_unchanged: bool,
 }
 
 /// Non-fatal issue surfaced alongside a successful publish. Bundle is live
@@ -477,8 +480,9 @@ pub async fn run_ci_publish(
     // `.statecraft-live-build/` here.
     // Nested under `install.installCwd` when the app lives in a subdirectory,
     // matching the daemon exactly. See `scratch_dir_for`.
-    // `--scratch-dir` replaces all of this, so a build of a user's own folder
-    // writes its scratch somewhere Statecraft owns.
+    // `--scratch-dir` replaces all of this. Local mode passes a scratch inside
+    // the folder's `.statecraft-live-build/`, because a scratch outside the
+    // repo cannot resolve the repo's packages from its generated modules.
     let scratch = match spec.scratch_dir.clone() {
         Some(dir) => dir,
         None => crate::importer::bundler::scratch_dir_for(
@@ -496,6 +500,7 @@ pub async fn run_ci_publish(
     if spec.skip_install_override {
         inputs.install.skip_install = true;
     }
+    inputs.install.leave_repo_unchanged = spec.leave_repo_unchanged;
     // Stamped onto the row so row-only consumers (journey import) know the
     // canvas already supplies the library's global theme context — mirrors
     // the desktop daemon's `build_loop`.

@@ -48,7 +48,13 @@ import { runOutboundAgent, type AgentRunResult, type OutboundToolDef } from './a
 import type { BridgeChannel } from '../localAgentBridge.js';
 import { makeGitWriteApi, type GitWriteApi } from './gitWriteApi.js';
 import { materializeFolderToTemp } from '../dsImport/materializeFolder.js';
-import { LocalFolderMissingError, copyFolderToTemp, resolveLocalFolder } from '../localFolder.js';
+import {
+  FOLDER_PATH_NOT_RECORDED_MESSAGE,
+  LocalFolderMissingError,
+  copyFolderToTemp,
+  folderPathNotRecorded,
+  resolveLocalFolder,
+} from '../localFolder.js';
 import { ANTHROPIC_MODEL } from '../model.js';
 
 const MODEL = ANTHROPIC_MODEL;
@@ -332,6 +338,11 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
         return;
       }
     } else if (folderSource) {
+      // Local mode reads folders directly, and this run has no recorded path.
+      if (folderPathNotRecorded({ repoSource: { kind: 'folder' }, folderLocalPath: folderSource.localPath ?? undefined })) {
+        await fail('folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
+        return;
+      }
       if (!folderSource.relayUrl) {
         await fail(
           'folder_relay_unconfigured',

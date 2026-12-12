@@ -68,6 +68,9 @@ export interface DsAgentResult {
   // `tailwind_v3_missing_config`), or null if none failed. A structured
   // fallback for the failure reason when `finalText` is empty.
   lastClassifiedError: string | null;
+  // Local mode: the folder needs a command run in it before it can build. The
+  // message for the user, or null. See `DsToolContext.folderSetupNeeded`.
+  folderSetupNeeded: string | null;
 }
 
 interface ToolDef {
@@ -111,6 +114,7 @@ export async function runDsAgent(opts: {
     lastRenderResults: { value: null },
     lastRenderBundleError: { value: null },
     localFolder: opts.localFolder,
+    folderSetupNeeded: { value: null },
   };
   const tools = makeDsTools(toolCtx);
 
@@ -362,6 +366,13 @@ export async function runDsAgent(opts: {
       });
       break;
     }
+    // The folder needs a command run in it first, and only the user can do
+    // that. Another model round cannot help.
+    if (toolCtx.folderSetupNeeded.value) {
+      log.info('ds agent loop ended', { runId: opts.runId, iterations, reason: 'folder_setup_needed' });
+      stopReason = 'folder_setup_needed';
+      break;
+    }
 
     const userTurnContent: Array<
       | { type: 'tool_result'; tool_use_id: string; content: string }
@@ -440,5 +451,6 @@ export async function runDsAgent(opts: {
       [...toolCtx.recentClassifiedErrors.values]
         .reverse()
         .find((v) => v !== '__ok__') ?? null,
+    folderSetupNeeded: toolCtx.folderSetupNeeded.value,
   };
 }

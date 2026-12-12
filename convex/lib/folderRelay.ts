@@ -188,8 +188,9 @@ export function recordLocalFolder(
 // recorded its path. The editor creates the run and then asks the daemon to
 // record the folder, so a worker polling in between would otherwise claim a
 // run it cannot read. A run that already has a relay grant (one served before
-// Local mode read folders directly) is claimable as before. Team servers are
-// unaffected.
+// Local mode read folders directly) is claimable, and the worker fails it at
+// once and asks the user to start it again (`folderPathNotRecorded` in
+// `services/journey-worker/src/localFolder.ts`). Team servers are unaffected.
 export function waitingForLocalFolder(
   row: { repoSource?: { kind: string }; folderLocalPath?: string; folderRendezvous?: unknown },
   local: boolean = localSingleUserEnabled(),

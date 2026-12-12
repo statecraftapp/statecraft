@@ -616,6 +616,83 @@ pub struct InstallOverrides {
     /// Top-level `env:` from the manifest, set on every process the build
     /// starts (see [`crate::node_manager::register_manifest_env`]).
     pub env: std::collections::BTreeMap<String, String>,
+    /// Run no command that writes into the repository: no install, no
+    /// workspace build and no CSS-engine codegen. Set by `statecraft publish
+    /// --leave-repo-unchanged`, which Local mode uses to build the user's own
+    /// folder. A folder with no `node_modules` fails with
+    /// [`FOLDER_SETUP_NEEDED_TITLE`] and the commands to run. A folder that
+    /// has them builds with what is there.
+    pub leave_repo_unchanged: bool,
+}
+
+/// Error title for a build that needs a command run in the user's folder
+/// first. The DS-import worker matches on it, so keep it stable.
+pub const FOLDER_SETUP_NEEDED_TITLE: &str = "Folder needs setting up";
+
+/// The install command for `install_cwd`, taken only from what the manifest or
+/// the folder states: `install.installCommand`, `install.packageManager`, the
+/// `packageManager` field in package.json, `pnpm-workspace.yaml`, or a single
+/// kind of lockfile. `None` when none of those names one, or when lockfiles of
+/// more than one package manager are present.
+pub fn install_command_for(install_cwd: &Path, install: &InstallOverrides) -> Option<String> {
+    if let Some(cmd) = install.install_command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        return Some(cmd.to_string());
+    }
+    let pm = install
+        .package_manager
+        .or_else(|| read_package_manager_field(install_cwd))
+        .or_else(|| install_cwd.join("pnpm-workspace.yaml").exists().then_some(PackageManager::Pnpm))
+        .or_else(|| {
+            let mut found: Vec<PackageManager> =
+                collect_lockfile_signals(install_cwd).into_iter().map(|(pm, _)| pm).collect();
+            if ["package-lock.json", "npm-shrinkwrap.json"]
+                .iter()
+                .any(|f| install_cwd.join(f).exists())
+            {
+                found.push(PackageManager::Npm);
+            }
+            match found.as_slice() {
+                [only] => Some(*only),
+                _ => None,
+            }
+        })?;
+    Some(format!("{} install", pm.binary()))
+}
+
+/// Whether [`install_phase`] runs an install in `install_cwd` for these
+/// settings. Ignores `leave_repo_unchanged`, which never installs.
+pub fn install_will_run(install_cwd: &Path, install: &InstallOverrides) -> bool {
+    !install.skip_install
+        && (install.install_command.is_some()
+            || install.workspace_build_command.is_some()
+            || !has_node_modules(install_cwd))
+}
+
+/// The error for a folder with no `node_modules` in a build that must leave
+/// the folder unchanged. It names the folder and the commands to run there.
+fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides) -> ImportError {
+    let dir = install_cwd.display();
+    let detail = match install_command_for(install_cwd, install) {
+        Some(cmd) => {
+            let mut steps = vec![cmd];
+            if let Some(ws) = install.workspace_build_command.as_deref() {
+                steps.push(ws.to_string());
+            }
+            let list = steps.iter().map(|s| format!("  {s}")).collect::<Vec<_>>().join("\n");
+            let what = if steps.len() == 1 { "this command" } else { "these commands, in order" };
+            format!(
+                "The packages in {dir} are not installed, and Statecraft does not install them without asking. \
+                 Run {what} in {dir}, then try again:\n\n{list}"
+            )
+        }
+        None => format!(
+            "The packages in {dir} are not installed, and Statecraft does not install them without asking. \
+             Statecraft cannot tell which package manager this folder uses: statecraft.yaml, package.json \
+             and the lockfiles do not name exactly one. Install the packages with the package manager the \
+             project uses, then try again."
+        ),
+    };
+    ImportError { title: FOLDER_SETUP_NEEDED_TITLE.to_string(), detail, suggestion: None, log_path: None }
 }
 
 /// The toolchain for an explicit `install.packageManager`. With a version,
@@ -8570,7 +8647,7 @@ async fn build_legacy_bundle(
     // set `--skip-install` (they're managing node_modules themselves) or
     // when they passed a verbatim `--install-command` (which is its own
     // owner of install behaviour).
-    let install_warnings =
+    let mut install_warnings =
         install_phase(&spec, &install_cwd, &mut toolchain, run_install_scripts, registry).await?;
 
     // CSS-engine host peer check. Some engines (Macaron today) resolve packages
@@ -8620,12 +8697,25 @@ async fn build_legacy_bundle(
             } else {
                 format!("{} {}", codegen.binary, codegen.subcommand)
             };
-            tracing::info!(
-                "[bundler] running CSS-engine codegen in {} ({})",
-                install_cwd.display(),
-                cmd_str,
-            );
-            run_workspace_build_command(&install_cwd, &spec.scratch, &cmd_str, manifest_pm_pin(&spec.install), registry).await?;
+            if spec.install.leave_repo_unchanged {
+                // Codegen writes into the folder, so it is not run. The
+                // folder's own install usually runs it.
+                install_warnings.push(BuildWarning::new(
+                    "codegen_not_run",
+                    format!(
+                        "Statecraft did not run `{cmd_str}` in {}, so that the folder stays unchanged. \
+                         If the build cannot find the generated files, run `{cmd_str}` there, then try again.",
+                        install_cwd.display()
+                    ),
+                ));
+            } else {
+                tracing::info!(
+                    "[bundler] running CSS-engine codegen in {} ({})",
+                    install_cwd.display(),
+                    cmd_str,
+                );
+                run_workspace_build_command(&install_cwd, &spec.scratch, &cmd_str, manifest_pm_pin(&spec.install), registry).await?;
+            }
         }
     }
 
@@ -8980,6 +9070,29 @@ pub(super) async fn install_phase(
     // the user's version manager, or bail cleanly.
     let repo_bundler = spec.native.as_ref().is_some_and(|o| o.bundler.is_repo_bundler());
     preflight_node_pin(&install_cwd, &spec.scratch, repo_bundler, &mut install_warnings).await?;
+    // A build that must leave the repo unchanged installs nothing. It stops
+    // when there is nothing installed, and otherwise uses what is there.
+    if spec.install.leave_repo_unchanged && !spec.install.skip_install {
+        if !has_node_modules(install_cwd) {
+            return Err(folder_setup_error(install_cwd, &spec.install));
+        }
+        tracing::info!(
+            "[bundler] leaving {} unchanged — using its installed node_modules",
+            install_cwd.display()
+        );
+        if let Some(cmd) = spec.install.workspace_build_command.as_deref() {
+            install_warnings.push(BuildWarning::new(
+                "workspace_build_not_run",
+                format!(
+                    "Statecraft did not run `{cmd}` in {}, so that the folder stays unchanged. \
+                     If the build cannot find a file from another package in the workspace, run \
+                     `{cmd}` there, then try again.",
+                    install_cwd.display()
+                ),
+            ));
+        }
+        return Ok(install_warnings);
+    }
     // Snapshot the working tree around the whole install branch, so whatever
     // the install writes into the repo is named rather than silent (#294).
     // Outside the branches on purpose: a custom `installCommand` is the arm
@@ -9059,6 +9172,26 @@ pub(super) async fn workspace_build_phase(
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<(), ImportError> {
     if let Some(cmd) = spec.install.workspace_build_command.as_deref() {
+        // The command is not run, so its output is not checked either. An
+        // entry it should have made, and that is missing, stops the build
+        // with the command to run. `install_phase` warns about the rest.
+        if spec.install.leave_repo_unchanged {
+            if !spec.entry_abs.exists() && spec.entry_source.is_none() {
+                return Err(ImportError {
+                    title: FOLDER_SETUP_NEEDED_TITLE.to_string(),
+                    detail: format!(
+                        "The build entry {} does not exist. `{cmd}` makes it, and Statecraft does not \
+                         run that command in your folder without asking. Run this in {}, then try \
+                         again:\n\n  {cmd}",
+                        spec.entry_abs.display(),
+                        install_cwd.display(),
+                    ),
+                    suggestion: None,
+                    log_path: None,
+                });
+            }
+            return Ok(());
+        }
         tracing::info!(
             "[bundler] running workspace build command in {}",
             install_cwd.display()
@@ -15776,5 +15909,101 @@ npm error notarget No matching version found for @vue/compiler-core@3.5.38.
         assert!(!suggestion.contains("all plain semver pins"), "got {suggestion}");
         assert!(!suggestion.contains("No `statecraft.yaml`"), "got {suggestion}");
         assert!(suggestion.contains("build.extraPackages"), "got {suggestion}");
+    }
+}
+
+#[cfg(test)]
+mod leave_repo_unchanged_tests {
+    use super::*;
+
+    fn write(dir: &Path, rel: &str, body: &str) {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn install_command_comes_only_from_what_the_folder_states() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let none = InstallOverrides::default();
+        assert_eq!(install_command_for(dir, &none), None, "nothing names a package manager");
+
+        write(dir, "pnpm-lock.yaml", "");
+        assert_eq!(install_command_for(dir, &none).as_deref(), Some("pnpm install"));
+        write(dir, "yarn.lock", "");
+        assert_eq!(install_command_for(dir, &none), None, "two kinds of lockfile");
+
+        let pinned = InstallOverrides { package_manager: Some(PackageManager::Yarn), ..Default::default() };
+        assert_eq!(install_command_for(dir, &pinned).as_deref(), Some("yarn install"));
+        let custom = InstallOverrides { install_command: Some("make deps".into()), ..pinned };
+        assert_eq!(install_command_for(dir, &custom).as_deref(), Some("make deps"));
+
+        let npm = tempfile::tempdir().unwrap();
+        write(npm.path(), "package-lock.json", "{}");
+        assert_eq!(install_command_for(npm.path(), &none).as_deref(), Some("npm install"));
+        write(npm.path(), "package.json", r#"{"packageManager":"bun@1.2.0"}"#);
+        assert_eq!(install_command_for(npm.path(), &none).as_deref(), Some("bun install"));
+    }
+
+    #[test]
+    fn install_runs_only_when_nothing_is_installed_or_a_command_asks_for_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let plain = InstallOverrides::default();
+        assert!(install_will_run(dir, &plain));
+        write(dir, "node_modules/react/package.json", "{}");
+        assert!(!install_will_run(dir, &plain));
+        let ws = InstallOverrides { workspace_build_command: Some("pnpm -r build".into()), ..Default::default() };
+        assert!(install_will_run(dir, &ws));
+        let skip = InstallOverrides { skip_install: true, ..ws };
+        assert!(!install_will_run(dir, &skip));
+    }
+
+    #[test]
+    fn the_setup_error_names_the_folder_and_every_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "pnpm-lock.yaml", "");
+        let install = InstallOverrides {
+            workspace_build_command: Some("pnpm -r build".into()),
+            ..Default::default()
+        };
+        let err = folder_setup_error(tmp.path(), &install);
+        assert_eq!(err.title, FOLDER_SETUP_NEEDED_TITLE);
+        assert!(err.detail.contains(&tmp.path().display().to_string()), "{}", err.detail);
+        assert!(err.detail.contains("  pnpm install\n  pnpm -r build"), "{}", err.detail);
+
+        let unknown = tempfile::tempdir().unwrap();
+        let err = folder_setup_error(unknown.path(), &InstallOverrides::default());
+        assert!(err.detail.contains("cannot tell which package manager"), "{}", err.detail);
+    }
+
+    #[tokio::test]
+    async fn install_phase_stops_instead_of_installing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, "package-lock.json", "{}");
+        write(repo, "src/index.ts", "export const A = 1;\n");
+        write(repo, "statecraft.yaml", "build:\n  entry: src/index.ts\n  framework: react\n");
+        let manifest =
+            crate::live_source::manifest::load_manifest(&repo.join("statecraft.yaml")).unwrap();
+        let mut inputs = manifest.bundle_inputs();
+        inputs.install.leave_repo_unchanged = true;
+        let spec = inputs.live_spec(repo, repo.join("scratch"), Vec::new(), false);
+        let mut toolchain = ToolchainInfo {
+            node_version: "v20.0.0".into(),
+            package_manager: PackageManager::Npm,
+            corepack: false,
+            pinned_version: None,
+        };
+        let err = install_phase(&spec, repo, &mut toolchain, false, None).await.unwrap_err();
+        assert_eq!(err.title, FOLDER_SETUP_NEEDED_TITLE);
+        assert!(err.detail.contains("npm install"), "{}", err.detail);
+        assert!(!repo.join("node_modules").exists(), "nothing was installed");
+
+        // With packages present, it uses them and installs nothing.
+        write(repo, "node_modules/react/package.json", "{}");
+        install_phase(&spec, repo, &mut toolchain, false, None).await.unwrap();
+        assert!(!repo.join("node_modules/.package-lock.json").exists());
     }
 }

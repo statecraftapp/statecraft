@@ -19,7 +19,8 @@ use statecraft_sync_core::convex_client::{
 };
 use statecraft_sync_core::folder_sources::{self, FolderSourceEntry};
 use statecraft_sync_core::importer::bundler::{
-    build_live_bundle, scan_manifest_aware_warnings, scratch_dir_for, LiveBundleSpec,
+    build_live_bundle, install_command_for, install_will_run, resolve_install_cwd,
+    scan_manifest_aware_warnings, scratch_dir_for, InstallOverrides, LiveBundleSpec,
     LIVE_SCRATCH_DIR,
 };
 use statecraft_sync_core::importer::uploader::check_bundle_asset_count;
@@ -626,6 +627,9 @@ fn resolve_manifest_path(raw: &str) -> Result<PathBuf> {
 
 struct CheckedBundle {
     manifest: Manifest,
+    /// Set when the check ran a package install in the repository. See
+    /// `install_note`.
+    install_note: Option<String>,
     manifest_dir: PathBuf,
     scratch: PathBuf,
     slug: String,
@@ -780,6 +784,7 @@ async fn check_manifest_and_build(
         .as_deref()
         .and_then(statecraft_sync_core::importer::css_engines::lookup);
     let run_install_scripts = inputs.install.run_install_scripts;
+    let install_note = install_note(&manifest_dir, &inputs.install);
 
     let artifacts = match build_live_bundle(
         LiveBundleSpec {
@@ -825,13 +830,17 @@ async fn check_manifest_and_build(
     {
         Ok(a) => a,
         Err(import_err) => {
-            let summary = format_import_error(&import_err);
+            let mut summary = format_import_error(&import_err);
+            if let Some(note) = install_note.as_deref() {
+                summary.push_str(&format!("\n\n{note}"));
+            }
             return Err(CheckFailure::Failed {
                 summary,
                 structured: json!({
                     "ok": false,
                     "stage": "vite_build",
                     "slug": slug,
+                    "packageInstall": install_note,
                     "error": {
                         "title": import_err.title,
                         "detail": import_err.detail,
@@ -934,6 +943,7 @@ async fn check_manifest_and_build(
 
     Ok(CheckedBundle {
         manifest,
+        install_note,
         manifest_dir,
         scratch,
         slug,
@@ -952,6 +962,27 @@ async fn check_manifest_and_build(
         component_count,
         render_summary,
         duration_ms: started.elapsed().as_millis(),
+    })
+}
+
+/// What the check's build does to the repository's packages, for its result.
+/// This tool runs for a coding agent the user is directing, so it may install,
+/// but the result says so and names the folder. `None` when the build does
+/// not install.
+fn install_note(repo_root: &Path, install: &InstallOverrides) -> Option<String> {
+    let install_cwd = resolve_install_cwd(repo_root, install.install_cwd.as_deref()).ok()?;
+    if !install_will_run(&install_cwd, install) {
+        return None;
+    }
+    Some(match install_command_for(&install_cwd, install) {
+        Some(cmd) => format!(
+            "This check installed packages in {} with `{cmd}`.",
+            install_cwd.display()
+        ),
+        None => format!(
+            "This check installed packages in {}. Nothing in the folder names exactly one package manager, so the build chose one from its defaults.",
+            install_cwd.display()
+        ),
     })
 }
 
@@ -1162,6 +1193,10 @@ fn format_check_report(checked: &CheckedBundle, strict_render: bool) -> (bool, S
         lines.push(format!("- Render check unavailable: {reason}"));
     }
 
+    if let Some(note) = checked.install_note.as_deref() {
+        lines.push(format!("- {note}"));
+    }
+
     if !checked.warnings.is_empty() {
         lines.push(format!("- Warnings ({}):", checked.warnings.len()));
         for w in &checked.warnings {
@@ -1189,6 +1224,7 @@ fn format_check_report(checked: &CheckedBundle, strict_render: bool) -> (bool, S
         "componentCount": checked.component_count,
         "bundleExports": checked.bundle_exports,
         "warnings": checked.warnings,
+        "packageInstall": checked.install_note,
         "renderCheck": checked.render_summary.to_json(),
         "durationMs": checked.duration_ms,
     });
@@ -1713,6 +1749,7 @@ async fn run_publish_tool(
         "componentCount": checked.component_count,
         "scopeCount": checked.manifest.scope.len(),
         "warnings": checked.warnings,
+        "packageInstall": checked.install_note,
         "renderCheck": checked.render_summary.to_json(),
         "clearedPendingComponents": cleared_pending,
         "editorUrl": editor_url,

@@ -376,6 +376,12 @@ EXAMPLES:
         /// it.
         #[arg(long = "scratch-dir")]
         scratch_dir: Option<PathBuf>,
+        /// Run no command that writes into the repository: no package install,
+        /// no workspace build and no CSS-engine codegen. A repository with no
+        /// `node_modules` fails with the commands to run in it. Statecraft's
+        /// Local mode uses this to build a folder the user chose.
+        #[arg(long = "leave-repo-unchanged")]
+        leave_repo_unchanged: bool,
     },
     /// Create, list, and revoke workspace-scoped API tokens used by CI
     /// runners for headless publishing.
@@ -2293,6 +2299,7 @@ async fn run(command: Cmd) -> Result<()> {
             clear_pending_edits,
             repo_root,
             scratch_dir,
+            leave_repo_unchanged,
         } => {
             cmd_publish(PublishCliArgs {
                 slug,
@@ -2310,6 +2317,7 @@ async fn run(command: Cmd) -> Result<()> {
                 clear_pending_edits,
                 repo_root,
                 scratch_dir,
+                leave_repo_unchanged,
             })
             .await
         }
@@ -8508,6 +8516,8 @@ struct PublishCliArgs {
     repo_root: Option<PathBuf>,
     /// `--scratch-dir`: the build scratch folder.
     scratch_dir: Option<PathBuf>,
+    /// `--leave-repo-unchanged`: run no command that writes into the repository.
+    leave_repo_unchanged: bool,
 }
 
 /// CI-mode publish. Non-interactive by design — every config field comes
@@ -8643,6 +8653,7 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
         emit_bundle_css: args.emit_css.clone(),
         repo_root: args.repo_root.clone(),
         scratch_dir: args.scratch_dir.clone(),
+        leave_repo_unchanged: args.leave_repo_unchanged,
     };
 
     let outcome = run_ci_publish(&client, &token, spec).await;

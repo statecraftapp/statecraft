@@ -16,10 +16,14 @@ import {
   LocalFolderMissingError,
   LocalFolderSource,
   copyFolderToTemp,
+  folderPathNotRecorded,
   listFolderFiles,
   localFolderPathFor,
+  localScratchDir,
+  prepareLocalScratch,
   resolveLocalFolder,
 } from '../localFolder';
+import { localFolderArgs } from '../dsImport/bundlerRunner';
 
 // Temporary folders made by these tests. They are removed when the file's tests end.
 const tempDirs: string[] = [];
@@ -117,4 +121,56 @@ test('only Local mode reads the folder from disk', () => {
     if (prev === undefined) delete process.env.LOCAL_SINGLE_USER;
     else process.env.LOCAL_SINGLE_USER = prev;
   }
+});
+
+test('in Local mode a folder run with no recorded path cannot run', () => {
+  const prev = process.env.LOCAL_SINGLE_USER;
+  try {
+    process.env.LOCAL_SINGLE_USER = '1';
+    assert.equal(folderPathNotRecorded({ repoSource: { kind: 'folder' } }), true);
+    assert.equal(folderPathNotRecorded({ repoSource: { kind: 'folder' }, folderLocalPath: ' ' }), true);
+    assert.equal(folderPathNotRecorded({ repoSource: { kind: 'folder' }, folderLocalPath: '/Users/a/repo' }), false);
+    assert.equal(folderPathNotRecorded({ repoSource: { kind: 'github' } }), false);
+    // A team server uses the relay for the same run.
+    delete process.env.LOCAL_SINGLE_USER;
+    assert.equal(folderPathNotRecorded({ repoSource: { kind: 'folder' } }), false);
+  } finally {
+    if (prev === undefined) delete process.env.LOCAL_SINGLE_USER;
+    else process.env.LOCAL_SINGLE_USER = prev;
+  }
+});
+
+test('the build scratch sits in the folder, under installCwd when it is inside', () => {
+  const root = '/Users/a/repo';
+  assert.equal(localScratchDir(root), '/Users/a/repo/.statecraft-live-build/_ds-import');
+  assert.equal(localScratchDir(root, 'apps/web'), '/Users/a/repo/apps/web/.statecraft-live-build/_ds-import');
+  assert.equal(localScratchDir(root, '../..'), '/Users/a/repo/.statecraft-live-build/_ds-import');
+  assert.equal(localScratchDir(root, '.'), '/Users/a/repo/.statecraft-live-build/_ds-import');
+  assert.deepEqual(localFolderArgs(root, '/s'), [
+    '--repo-root',
+    root,
+    '--scratch-dir',
+    '/s',
+    '--leave-repo-unchanged',
+  ]);
+});
+
+test('the build scratch is ignored by git without changing .gitignore', async () => {
+  const root = makeRepo();
+  const scratch = localScratchDir(root);
+  await prepareLocalScratch(root, scratch);
+  assert.equal(readFileSync(path.join(root, '.statecraft-live-build/.gitignore'), 'utf8'), '*\n');
+  assert.equal(readFileSync(path.join(root, '.gitignore'), 'utf8'), 'ignored.txt\n');
+  const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: root }).toString();
+  assert.doesNotMatch(status, /statecraft-live-build/);
+  const exclude = path.join(root, '.git/info/exclude');
+  assert.doesNotMatch(readFileSync(exclude, 'utf8'), /statecraft-live-build/);
+
+  // A scratch base whose own ignore file does not cover it goes in the exclude file.
+  writeFileSync(path.join(root, '.statecraft-live-build/.gitignore'), '');
+  await prepareLocalScratch(root, scratch);
+  await prepareLocalScratch(root, scratch);
+  const lines = readFileSync(exclude, 'utf8').split('\n').filter((l) => l === '/.statecraft-live-build/');
+  assert.equal(lines.length, 1);
+  assert.equal(readFileSync(path.join(root, '.gitignore'), 'utf8'), 'ignored.txt\n');
 });
