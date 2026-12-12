@@ -16,6 +16,7 @@ import {
   type HandoffKind,
   type HandoffScope,
 } from './destinations';
+import { useCodingAgentRoute } from '../runs/useCodingAgentRoute';
 
 /**
  * Turn a filled-in handoff modal into a running agent.
@@ -47,6 +48,7 @@ export function useHandoffRun({
   const createExport = useMutation(api.exportRuns.create);
   const createProposalForDs = useMutation(api.proposalRuns.createForDesignSystem);
   const createExportForDs = useMutation(api.exportRuns.createForDesignSystem);
+  const agentRoute = useCodingAgentRoute();
   const navigate = useNavigate();
   const [submitting, setSubmitting] = useState(false);
   const { error, handleError, clearError } = useErrorState();
@@ -90,6 +92,7 @@ export function useHandoffRun({
               : undefined,
             allowDependencyChanges: coords.allowDependencyChanges || undefined,
             brief: coords.brief?.trim() || undefined,
+            codingAgent: agentRoute.codingAgentName,
           });
           // Same serve-then-go ordering as the single-component path: a handoff
           // to this Mac ends by writing into the user's own working tree, so the
@@ -122,6 +125,7 @@ export function useHandoffRun({
           // run tables depending on the destination, so counting it needs a
           // name that spans both. Otherwise every question about the loop's
           // conversion is a union of two goals.
+          if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'export');
           navigate({ to: '/w/$workspaceId/export/$runId', params: { workspaceId, runId } });
           return;
         }
@@ -130,6 +134,7 @@ export function useHandoffRun({
           designSystemId: scope.designSystemId as Id<'designSystems'>,
           repoSource: proposalRepoSource(coords),
           brief: coords.brief?.trim() || undefined,
+          codingAgent: agentRoute.codingAgentName,
           destination:
             kind === 'linear'
               ? { kind: 'linear', teamId: coords.teamId! }
@@ -137,6 +142,7 @@ export function useHandoffRun({
                 ? { kind: 'notion', parentId: coords.parentId! }
                 : { kind },
         });
+        if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'proposal');
         navigate({ to: '/w/$workspaceId/proposal/$runId', params: { workspaceId, runId } });
         return;
       }
@@ -168,6 +174,7 @@ export function useHandoffRun({
           verifyCommands: coords.verifyCommand?.trim() ? [coords.verifyCommand.trim()] : undefined,
           allowDependencyChanges: coords.allowDependencyChanges || undefined,
           brief: coords.brief?.trim() || undefined,
+          codingAgent: agentRoute.codingAgentName,
         });
         // Issue #244: a handoff to this Mac ends by writing into the user's own
         // working tree, so the daemon has to be at the relay before the worker
@@ -199,6 +206,7 @@ export function useHandoffRun({
             // retry, which is a better place to recover than here.
           }
         }
+        if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'export');
         navigate({ to: '/w/$workspaceId/export/$runId', params: { workspaceId, runId } });
         return;
       }
@@ -212,6 +220,7 @@ export function useHandoffRun({
           scope.kind === 'states' ? { kind: 'state', stateId: scope.ids[0] } : { kind: 'project' },
         repoSource: proposalRepoSource(coords),
         brief: coords.brief?.trim() || undefined,
+        codingAgent: agentRoute.codingAgentName,
         destination:
           kind === 'linear'
             ? { kind: 'linear', teamId: coords.teamId! }
@@ -219,6 +228,7 @@ export function useHandoffRun({
               ? { kind: 'notion', parentId: coords.parentId! }
               : { kind },
       });
+      if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'proposal');
       navigate({ to: '/w/$workspaceId/proposal/$runId', params: { workspaceId, runId } });
     } catch (err) {
       handleError(err, 'Failed to start the handoff');

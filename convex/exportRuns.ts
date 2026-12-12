@@ -18,6 +18,7 @@
 // + proposalRuns.ts (issue #208).
 
 import { v } from 'convex/values';
+import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
@@ -136,6 +137,9 @@ export const create = mutation({
     // Optional creation-time context ("Context for the agent" in the Handoff
     // modal / --message on the CLI). Same 4k cap as refinement text.
     brief: v.optional(v.string()),
+    // The name of the user's coding agent, when it writes the code in place
+    // of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
@@ -217,6 +221,14 @@ export const create = mutation({
     // branch/PR rather than opening a second.
     const workBranch = `statecraft/export-${project.slug}-${String(runId).slice(-8)}`;
     await patchRun(ctx, runId, KIND, { workBranch });
+    if (args.codingAgent) {
+      await openLocalAgentHandoff(ctx, {
+        runId,
+        userId: member.userId,
+        workspaceId: args.workspaceId,
+        agentName: args.codingAgent,
+      });
+    }
     return { runId };
   },
 });
@@ -256,6 +268,9 @@ export const createForDesignSystem = mutation({
     verifyCommands: v.optional(v.array(v.string())),
     allowDependencyChanges: v.optional(v.boolean()),
     brief: v.optional(v.string()),
+    // The name of the user's coding agent, when it writes the code in place
+    // of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
@@ -328,6 +343,14 @@ export const createForDesignSystem = mutation({
     // Named for the design system, since there is no project slug here.
     const workBranch = `statecraft/export-${ds!.slug}-${String(runId).slice(-8)}`;
     await patchRun(ctx, runId, KIND, { workBranch });
+    if (args.codingAgent) {
+      await openLocalAgentHandoff(ctx, {
+        runId,
+        userId: member.userId,
+        workspaceId: args.workspaceId,
+        agentName: args.codingAgent,
+      });
+    }
     return { runId };
   },
 });

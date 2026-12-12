@@ -45,6 +45,7 @@ import {
   type YjsHydrationSource,
 } from './readProject.js';
 import { runOutboundAgent, type AgentRunResult, type OutboundToolDef } from './agentLoop.js';
+import type { BridgeChannel } from '../localAgentBridge.js';
 import { makeGitWriteApi, type GitWriteApi } from './gitWriteApi.js';
 import { materializeFolderToTemp } from '../dsImport/materializeFolder.js';
 import { LocalFolderMissingError, copyFolderToTemp, resolveLocalFolder } from '../localFolder.js';
@@ -89,6 +90,11 @@ export interface OutboundRunConvex {
   getStatus(): Promise<{ status: string } | null>;
   drainQueued(): Promise<string[]>;
   getKeyOverride(): Promise<string | null>;
+  /**
+   * The channel to the user's coding agent when it carries out this run's
+   * model part, or null to use an Anthropic key. See `localAgentBridge.ts`.
+   */
+  localAgent?(): Promise<BridgeChannel | null>;
 }
 
 // Outcome object the family's tools mutate and its `finalize` reads. Kept loose
@@ -487,9 +493,12 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
 
     let result: AgentRunResult;
     try {
+      const localAgent = (await convex.localAgent?.()) ?? null;
       result = await runOutboundAgent({
         anthropicApiKey: apiKey,
         model: MODEL,
+        localAgent,
+        taskTitle: prefix === 'export' ? 'Write the code' : 'Write the plan',
         systemPrompt: desc.buildSystemPrompt(run),
         userMessage: desc.buildUserMessage({ isRefinement, refinementText, run }),
         tools,

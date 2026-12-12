@@ -23,6 +23,7 @@ import { localFolderPathFor } from '../localFolder.js';
 import { dsSourceTreeFromEntry } from './writeGuard.js';
 import { buildProjectUrl, buildDesignSystemUrl } from '../outbound/appUrl.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
+import { convexBridgeChannel, findLocalAgentHandoff } from '../localAgentBridge.js';
 
 /**
  * Does this run end without opening a pull request?
@@ -97,6 +98,8 @@ export async function processExportRun(
       return drained.map((p) => p.text);
     },
     getKeyOverride: () => client.getKeyOverrideForRun(serviceToken, runId),
+    localAgent: async () =>
+      (await findLocalAgentHandoff(client, serviceToken, runId)) ? convexBridgeChannel(client, serviceToken, runId) : null,
   };
 
   await runOutboundProcessor(anthropicApiKey, workerName, run, {

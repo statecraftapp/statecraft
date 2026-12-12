@@ -29,8 +29,11 @@ import {
   fetchPrDiff,
   fetchPrMetadata,
   parseDiffFiles,
+  type PrMetadata,
   assessDiffCoverage,
 } from './prApi.js';
+import { readLocalChange } from './localChange.js';
+import { localFolderPathFor } from '../localFolder.js';
 import { runPrSurvey } from './surveyAgent.js';
 import { buildSurveyPrompt, buildSurveyUserMessage } from './prompts.js';
 import { detectDsSourceChange } from './dsDiffCheck.js';
@@ -148,104 +151,132 @@ export async function processPrReviewRun(args: {
     });
   }
 
-  // -- Resolve the repo credential ---------------------------------------------
-  let accessToken: string;
-  let credentialResult: RepoCredential | null = null;
-  try {
-    const result = await client.getRepoCredentialForPrReviewRun(serviceToken, run._id);
-    credentialResult = result;
-    if (!result) {
-      await fail(client, serviceToken, run._id, attemptId, turnIndex, 'repo_not_connected',
-        run.provider !== 'gitlab'
-          ? `The user who made this token has no credential for this repository. ${noGithubCredentialMessage(await githubAppConfigured(client))}`
-          : `The user who made this token has no credential for ${run.host ?? 'gitlab.com'}. Add one under Account → Integrations. Then try again.`);
+  let prMetadata: PrMetadata;
+  let diffText: string;
+  let cloned: ClonedRepo;
+  if (run.localCheckout) {
+    // `statecraft pr-review`: the change is a checkout on this machine. Read
+    // it in place. Nothing is fetched from the host and nothing is cloned.
+    const folder = localFolderPathFor({ folderLocalPath: run.localCheckout.path });
+    if (!folder) {
+      await fail(client, serviceToken, run._id, attemptId, turnIndex, 'local_checkout_unavailable',
+        'This review reads a folder on the computer that started it, so it runs only in Local mode.');
       return;
     }
-    if (result.requiresReconnect) {
-      await fail(client, serviceToken, run._id, attemptId, turnIndex, 'repo_scope_insufficient',
-        "The credential for this repository can't be used — a suspended GitHub App installation, a repo no longer in its selected set, or a connection that needs reconnecting. Fix it under Account → Integrations and retry.");
+    try {
+      const local = await readLocalChange({
+        folder,
+        baseSha: run.baseSha,
+        baseRef: run.localCheckout.baseRef,
+        headSha: run.headSha,
+        prNumber: run.prNumber,
+      });
+      prMetadata = local.prMetadata;
+      diffText = local.diffText;
+      // The user's own checkout: kept, so the clean-up below leaves it alone.
+      cloned = { repoRoot: local.repoRoot, kept: true, cleanup: async () => {} };
+    } catch (err) {
+      await fail(client, serviceToken, run._id, attemptId, turnIndex, 'local_checkout_unreadable',
+        err instanceof Error ? err.message : String(err));
       return;
     }
-    accessToken = result.accessToken;
-  } catch (err) {
-    await fail(client, serviceToken, run._id, attemptId, turnIndex, 'repo_credential_fetch_failed',
-      `Failed to resolve the repository credential: ${String(err)}`);
-    return;
-  }
+  } else {
+    // -- Resolve the repo credential ---------------------------------------------
+    let accessToken: string;
+    let credentialResult: RepoCredential | null = null;
+    try {
+      const result = await client.getRepoCredentialForPrReviewRun(serviceToken, run._id);
+      credentialResult = result;
+      if (!result) {
+        await fail(client, serviceToken, run._id, attemptId, turnIndex, 'repo_not_connected',
+          run.provider !== 'gitlab'
+            ? `The user who made this token has no credential for this repository. ${noGithubCredentialMessage(await githubAppConfigured(client))}`
+            : `The user who made this token has no credential for ${run.host ?? 'gitlab.com'}. Add one under Account → Integrations. Then try again.`);
+        return;
+      }
+      if (result.requiresReconnect) {
+        await fail(client, serviceToken, run._id, attemptId, turnIndex, 'repo_scope_insufficient',
+          "The credential for this repository can't be used — a suspended GitHub App installation, a repo no longer in its selected set, or a connection that needs reconnecting. Fix it under Account → Integrations and retry.");
+        return;
+      }
+      accessToken = result.accessToken;
+    } catch (err) {
+      await fail(client, serviceToken, run._id, attemptId, turnIndex, 'repo_credential_fetch_failed',
+        `Failed to resolve the repository credential: ${String(err)}`);
+      return;
+    }
 
-  // -- Resolve where this change lives -----------------------------------------
-  // Issue #207 Phase 3. `provider` absent means github, so every existing run
-  // takes the identical path. The credential above already resolved against
-  // the same coordinates, so a mismatch here would indicate a bug rather than
-  // a configuration problem.
-  const provider = run.provider ?? 'github';
-  const host = provider === 'gitlab' ? (run.host ?? 'gitlab.com') : githubHost();
-  const parsedPath = provider === 'gitlab' ? parseRepoPath(run.repo) : parseOwnerRepo(run.repo);
-  const repoPath = parsedPath ? run.repo.trim() : null;
-  if (!repoPath) {
-    await fail(client, serviceToken, run._id, attemptId, turnIndex, 'invalid_repo',
-      provider === 'gitlab'
-        ? `repo must be a project path like group/project (got: ${run.repo}).`
-        : `repo must be in "owner/name" form (got: ${run.repo}).`);
-    return;
-  }
-  const prSource = { provider, host, repoPath, prNumber: run.prNumber, accessToken } as const;
+    // -- Resolve where this change lives -----------------------------------------
+    // Issue #207 Phase 3. `provider` absent means github, so every existing run
+    // takes the identical path. The credential above already resolved against
+    // the same coordinates, so a mismatch here would indicate a bug rather than
+    // a configuration problem.
+    const provider = run.provider ?? 'github';
+    const host = provider === 'gitlab' ? (run.host ?? 'gitlab.com') : githubHost();
+    const parsedPath = provider === 'gitlab' ? parseRepoPath(run.repo) : parseOwnerRepo(run.repo);
+    const repoPath = parsedPath ? run.repo.trim() : null;
+    if (!repoPath) {
+      await fail(client, serviceToken, run._id, attemptId, turnIndex, 'invalid_repo',
+        provider === 'gitlab'
+          ? `repo must be a project path like group/project (got: ${run.repo}).`
+          : `repo must be in "owner/name" form (got: ${run.repo}).`);
+      return;
+    }
+    const prSource = { provider, host, repoPath, prNumber: run.prNumber, accessToken } as const;
 
-  // -- Fetch PR metadata + diff -----------------------------------------------
-  let prMetadata;
-  let diffText;
-  try {
+    // -- Fetch PR metadata + diff -----------------------------------------------
+    try {
+      await client.updatePrReviewRun(serviceToken, run._id, attemptId, {
+        currentPhase: 'fetching_pr_data',
+      });
+      await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'phase',
+        content: JSON.stringify({ phase: 'fetching_pr_data' }),
+      });
+      [prMetadata, diffText] = await Promise.all([
+        fetchPrMetadata(prSource),
+        fetchPrDiff(prSource),
+      ]);
+    } catch (err) {
+      const kind = err instanceof PrApiError ? `pr_api_${err.status}` : 'pr_api_unknown';
+      await fail(client, serviceToken, run._id, attemptId, turnIndex, kind,
+        err instanceof Error ? err.message : String(err));
+      return;
+    }
+
+    // -- Clone repo at headSha ---------------------------------------------------
     await client.updatePrReviewRun(serviceToken, run._id, attemptId, {
-      currentPhase: 'fetching_pr_data',
+      currentPhase: 'cloning_repo',
     });
     await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
-      content: JSON.stringify({ phase: 'fetching_pr_data' }),
+      content: JSON.stringify({
+        phase: 'cloning_repo',
+        repo: run.repo,
+        ref: run.headSha,
+      }),
     });
-    [prMetadata, diffText] = await Promise.all([
-      fetchPrMetadata(prSource),
-      fetchPrDiff(prSource),
-    ]);
-  } catch (err) {
-    const kind = err instanceof PrApiError ? `pr_api_${err.status}` : 'pr_api_unknown';
-    await fail(client, serviceToken, run._id, attemptId, turnIndex, kind,
-      err instanceof Error ? err.message : String(err));
-    return;
-  }
 
-  // -- Clone repo at headSha ---------------------------------------------------
-  await client.updatePrReviewRun(serviceToken, run._id, attemptId, {
-    currentPhase: 'cloning_repo',
-  });
-  await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
-    turnIndex: turnIndex.next++,
-    role: 'system',
-    kind: 'phase',
-    content: JSON.stringify({
-      phase: 'cloning_repo',
-      repo: run.repo,
-      ref: run.headSha,
-    }),
-  });
-
-  let cloned: ClonedRepo;
-  try {
-    cloned = await shallowCloneRepo({
-      host,
-      repoPath,
-      ref: run.headSha,
-      credential: credentialFrom(credentialResult),
-      // Per-run cache dir; PR-review uses a `pr-` prefix to avoid colliding
-      // with a journey-import clone of the same repo on the same machine.
-      runId: `pr-${run._id}`,
-    });
-  } catch (err) {
-    const kind = err instanceof RepoCloneError ? `repo_clone_${err.kind}` : 'repo_clone_unknown';
-    await fail(client, serviceToken, run._id, attemptId, turnIndex, kind,
-      err instanceof Error ? err.message : String(err));
-    return;
+    try {
+      cloned = await shallowCloneRepo({
+        host,
+        repoPath,
+        ref: run.headSha,
+        credential: credentialFrom(credentialResult),
+        // Per-run cache dir; PR-review uses a `pr-` prefix to avoid colliding
+        // with a journey-import clone of the same repo on the same machine.
+        runId: `pr-${run._id}`,
+      });
+    } catch (err) {
+      const kind = err instanceof RepoCloneError ? `repo_clone_${err.kind}` : 'repo_clone_unknown';
+      await fail(client, serviceToken, run._id, attemptId, turnIndex, kind,
+        err instanceof Error ? err.message : String(err));
+      return;
+    }
   }
   const repoRoot = cloned.repoRoot;
 
@@ -423,6 +454,12 @@ export async function processPrReviewRun(args: {
         runId: run._id,
         dsRowOverrideId: designSystemIdForChildren,
       });
+    } else if (run.localCheckout) {
+      // A design-system build clones the change from its host, which a local
+      // checkout may not be on yet. The renders use the published design
+      // system. To render new components, publish them first.
+      designSystemIdForChildren = undefined;
+      log.info('pr-review skipping ds diff check (local checkout)', { runId: run._id });
     } else {
     // If the PR touched design-system source, the DS bundle has to be
     // rebuilt from the PR's checkout into an ephemeral row before the render

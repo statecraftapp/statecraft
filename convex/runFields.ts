@@ -714,8 +714,14 @@ export const prReviewRunValidator = v.object({
   ...runSharedFields,
   // `userId` (shared) is the user whose credentials the worker uses for
   // clones and PR API fetches. Derived from the API token's `createdBy` at
-  // create time; the GitHub Action does not pass it.
-  createdByTokenId: v.id('workspaceApiTokens'),
+  // create time; the GitHub Action does not pass it. Absent on a review
+  // started by `statecraft pr-review`, which is signed in as the user.
+  createdByTokenId: v.optional(v.id('workspaceApiTokens')),
+  // Set on a review of a checkout on this machine (`statecraft pr-review`,
+  // Local mode only). The worker reads the change from this folder instead of
+  // the host: the diff is the working tree against `baseSha`, and the render
+  // runs read the same folder. `baseRef` is the ref the user gave, for display.
+  localCheckout: v.optional(v.object({ path: v.string(), baseRef: v.string() })),
   // The repo, as its host addresses it: `owner/name` on GitHub, a possibly
   // nested path on GitLab. Indexed alongside workspaceId + provider +
   // prNumber for upsert.

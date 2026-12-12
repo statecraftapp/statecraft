@@ -1003,6 +1003,62 @@ export default defineSchema({
     lastConnectedAt: v.number(),
   }).index('by_user', ['userId']),
 
+  // A worker run whose model part the user's own coding agent carries out,
+  // in place of an Anthropic key. The worker still does everything else. It
+  // publishes each model task here, the agent reads it through `statecraft
+  // mcp` and calls the task's tools, and the worker runs those calls. One row
+  // per run, made with the run. See `convex/localAgentTasks.ts`.
+  localAgentHandoffs: defineTable({
+    runId: v.id('runs'),
+    userId: v.id('users'),
+    workspaceId: v.id('workspaces'),
+    // The agent's name, for example "Claude Code".
+    agentName: v.string(),
+    // When the agent last called a Statecraft tool for this run.
+    lastSeenAt: v.optional(v.number()),
+    // Set when the desktop app reports that the agent session ended, with
+    // the reason. The worker fails an open task with it. Cleared when an
+    // agent attaches again.
+    agentError: v.optional(v.string()),
+    createdAt: v.number(),
+  }).index('by_run', ['runId']),
+
+  // One model task within a handed-off run: the worker's system prompt, first
+  // message and tool list. A run can have several, for example one per Figma
+  // frame, or one per journey a PR review renders.
+  localAgentTasks: defineTable({
+    handoffId: v.id('localAgentHandoffs'),
+    // The run whose worker published this task. A PR review's render runs
+    // publish on their parent's handoff, so this can differ from the
+    // handoff's run.
+    runId: v.id('runs'),
+    status: v.union(v.literal('open'), v.literal('finished'), v.literal('cancelled')),
+    title: v.string(),
+    instructions: v.string(),
+    message: v.string(),
+    // JSON: `[{ name, description, inputSchema }]`.
+    tools: v.string(),
+    imageUrl: v.optional(v.string()),
+    summary: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('by_handoff_status', ['handoffId', 'status'])
+    .index('by_run', ['runId']),
+
+  // A tool call the coding agent made for a task. The worker runs it and
+  // writes the result back.
+  localAgentToolCalls: defineTable({
+    taskId: v.id('localAgentTasks'),
+    name: v.string(),
+    // JSON of the tool's input.
+    input: v.string(),
+    status: v.union(v.literal('pending'), v.literal('done')),
+    result: v.optional(v.string()),
+    isError: v.optional(v.boolean()),
+    createdAt: v.number(),
+  }).index('by_task_status', ['taskId', 'status']),
+
   // System-level tokens for the journey-worker (and any future background
   // service) to authenticate to Convex. Mirrors `workspaceApiTokens` in
   // shape (hash-stored, scopes array, lifecycle fields) but is global, not

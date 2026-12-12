@@ -6,6 +6,7 @@ import type { Id } from '../../../convex/_generated/dataModel';
 import { useDesignSystem } from '../../store/DesignSystemContext';
 import { useErrorState } from '../../hooks/useErrorState';
 import { ErrorBanner } from '../ErrorBanner';
+import { useCodingAgentRoute } from '../runs/useCodingAgentRoute';
 import { Button, Card, Divider, Field, Input, PageHeader, Row, Select, Stack, Text } from '../../ui';
 
 interface Props {
@@ -25,6 +26,7 @@ export function ImportFromFigmaForm({ workspaceId, onCancel }: Props) {
   const { adapters } = useDesignSystem();
   const connection = useQuery(api.figma.getFigmaConnection, {});
   const create = useMutation(api.figmaImports.create);
+  const agentRoute = useCodingAgentRoute();
   const navigate = useNavigate();
 
   const [designSystemId, setDesignSystemId] = useState<string>('');
@@ -67,6 +69,7 @@ export function ImportFromFigmaForm({ workspaceId, onCancel }: Props) {
         designSystemId: designSystemId as Id<'designSystems'>,
         framework,
         figmaUrl: figmaUrl.trim(),
+        codingAgent: agentRoute.codingAgentName,
       });
       navigate({ to: '/w/$workspaceId/figma-import/$runId', params: { workspaceId, runId } });
     } catch (err) {

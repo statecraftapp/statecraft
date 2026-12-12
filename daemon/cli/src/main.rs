@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod mcp_local;
+mod pr_review;
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -396,6 +397,52 @@ EXAMPLES:
     Journey {
         #[command(subcommand)]
         command: JourneyCmd,
+    },
+    /// Review the change in this checkout against a base branch, the way the
+    /// CI pull request review does. Statecraft lists the user journeys the
+    /// change affects and renders each one from this folder. Prints the
+    /// result in the same words as the comment CI posts.
+    ///
+    /// Local mode only. On a team server, pull request reviews start from CI.
+    /// When Statecraft has no Anthropic key, your coding agent (Claude Code
+    /// or Codex) carries out the review.
+    PrReview {
+        /// Branch or commit the change is compared with, for example `main`.
+        #[arg(long)]
+        base: String,
+        /// Folder in the checkout. Defaults to the current folder.
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// The manifest to read `slug:` and `repo:` from. Defaults to
+        /// `statecraft.yaml` at the root of the checkout.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+        /// Repository as `owner/name`. Defaults to the `repo:` block in
+        /// statecraft.yaml.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Design system slug. Defaults to `slug:` in statecraft.yaml.
+        #[arg(long = "design-system")]
+        design_system: Option<String>,
+        /// Workspace slug or id.
+        #[arg(long, alias = "ws")]
+        workspace: Option<String>,
+        /// Pull request number, if there is one.
+        #[arg(long)]
+        pr: Option<u32>,
+        /// Extra guidance for the survey, for example "only the checkout journeys".
+        #[arg(long)]
+        scope: Option<String>,
+        /// Coding agent to use when Statecraft has no Anthropic key:
+        /// `claude-code` or `codex`. Defaults to the first one installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Seconds to wait for the review. `0` waits until it ends.
+        #[arg(long, default_value_t = 1800)]
+        timeout: u64,
+        /// Print one JSON record instead of Markdown.
+        #[arg(long)]
+        json: bool,
     },
     /// Publish a Statecraft project as an implementation plan — a GitHub
     /// **issue** (issue #208). An agent reads the project out of its Y.Doc,
@@ -2334,6 +2381,34 @@ async fn run(command: Cmd) -> Result<()> {
                 timeout,
             } => cmd_journey_status(&run_id, wait, json, timeout).await,
         },
+        Cmd::PrReview {
+            base,
+            path,
+            manifest,
+            repo,
+            design_system,
+            workspace,
+            pr,
+            scope,
+            agent,
+            timeout,
+            json,
+        } => {
+            pr_review::cmd_pr_review(pr_review::PrReviewArgs {
+                base,
+                path,
+                manifest,
+                repo,
+                design_system,
+                workspace,
+                pr,
+                scope,
+                agent,
+                timeout,
+                json,
+            })
+            .await
+        }
         Cmd::Propose {
             project,
             workspace,

@@ -24,6 +24,7 @@
 //                                     └─ cancel_requested → idle | failed
 
 import { v } from 'convex/values';
+import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { Id } from './_generated/dataModel';
@@ -93,6 +94,9 @@ export const create = mutation({
       // Append a frame to an already-open project (DS + framework inherited).
       v.object({ kind: v.literal('existing-project'), projectId: v.id('projects') }),
     ),
+    // The name of the user's coding agent, when it builds the frame in place
+    // of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
@@ -222,6 +226,14 @@ export const create = mutation({
       createdAt: now,
       updatedAt: now,
     });
+    if (args.codingAgent) {
+      await openLocalAgentHandoff(ctx, {
+        runId,
+        userId: member.userId,
+        workspaceId: args.workspaceId,
+        agentName: args.codingAgent,
+      });
+    }
 
     if (deferDispatch) {
       const screenshotUploadUrl = await ctx.storage.generateUploadUrl();

@@ -36,6 +36,7 @@ import {
   whichFigmaPhaseFailed,
 } from '../components/figmaImport/figmaPhases';
 import { useFigmaAccess } from '../components/figmaImport/useFigmaAccess';
+import { useCodingAgentRoute } from '../components/runs/useCodingAgentRoute';
 
 type FigmaRun = RunOf<'figmaImport'>;
 
@@ -291,6 +292,8 @@ function RunDetail({
 // re-queues the run for the build phase.
 function FigmaFramePicker({ run }: { run: FigmaRun }) {
   const markPicked = useMutation(api.figmaImports.markFramesPicked);
+  const agentRoute = useCodingAgentRoute();
+  const handoff = useQuery(api.localAgentTasks.forRun, { runId: run._id });
   const [picked, setPicked] = useState<Set<string>>(() => new Set(run.frames.map((f) => f.nodeId)));
   const [submitting, setSubmitting] = useState(false);
   const { error, handleError, clearError } = useErrorState();
@@ -312,7 +315,9 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
     clearError();
     setSubmitting(true);
     try {
+      if (handoff) await agentRoute.attach(run._id);
       await markPicked({ runId: run._id, frameNodeIds: [...picked] });
+      if (handoff) await agentRoute.startAgent(run._id, 'figma_import');
       // No navigation needed — the reactive getById query re-renders this route
       // into the building phase as soon as the status flips.
     } catch (err) {

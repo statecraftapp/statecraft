@@ -35,6 +35,7 @@ import {
   serveFolderForDesignSystem,
 } from '../../lib/folderImport'
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady'
+import { useCodingAgentRoute } from '../runs/useCodingAgentRoute'
 import type { RepoSourceKind } from '../../types'
 
 export type FolderReadiness =
@@ -56,11 +57,12 @@ export function useComponentEditing(args: {
   const createRun = useMutation(api.componentImports.create)
   const openFromCatalog = useMutation(api.componentEdits.openFromCatalog)
   const { ready: keyReady } = useAnthropicKeyReady()
+  const agentRoute = useCodingAgentRoute()
   const navigate = useNavigate()
   const [busyComponent, setBusyComponent] = useState<string | null>(null)
 
   const isFolder = repoSourceKind === 'folder'
-  const usesCatalogEdit = !keyReady || !repoSourceKind
+  const usesCatalogEdit = (!keyReady && agentRoute.route !== 'codingAgent') || !repoSourceKind
 
   /**
    * Resolve this machine's binding for a folder-served design system, offering
@@ -106,7 +108,7 @@ export function useComponentEditing(args: {
 
         if (isFolder && !(await ensureFolderBound())) return null
 
-        const result = await createRun({ workspaceId, designSystemId, componentName })
+        const result = await createRun({ workspaceId, designSystemId, componentName, codingAgent: agentRoute.codingAgentName })
 
         // Someone is already editing this component — open their project rather
         // than minting a second one. Costs nothing, which is why the cost
@@ -120,6 +122,7 @@ export function useComponentEditing(args: {
         }
 
         if (!result.runId) return null
+        if (agentRoute.codingAgentName) await agentRoute.startAgent(result.runId, 'component_import')
 
         // Fired here rather than on every press: the `alreadyEditing` branch
         // above spends nothing and mints nothing, so counting it would make the
@@ -163,6 +166,7 @@ export function useComponentEditing(args: {
     },
     [
       createRun,
+      agentRoute,
       designSystemId,
       ensureFolderBound,
       isFolder,

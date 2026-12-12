@@ -17,6 +17,7 @@ import { stateAuthoringRules } from './lib/stateAuthoring';
 import { auth } from './auth';
 import { WAIT_FOR_USER_MS, WAIT_POLL_MS } from './agentRuns';
 import { throwAppError } from './lib/appErrors';
+import { formatAgentTask } from './lib/localAgentTask';
 
 const PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 const LIST_LIMIT = 50;
@@ -580,6 +581,68 @@ const TOOLS = [
     annotations: DELETES,
     ...WRITE,
   },
+  {
+    name: 'read_run_task',
+    title: 'Read the next task of a run',
+    description:
+      'For a Statecraft run that the user asked you to carry out, given by runId. Waits up to 20 seconds for the next task. Returns "task" with its instructions and tools, "waiting" (call it again), or "stop" (stop).',
+    inputSchema: {
+      type: 'object',
+      properties: { runId: { type: 'string', description: 'The run id the user gave you.' } },
+      required: ['runId'],
+    },
+    annotations: READ_ONLY,
+    ...READ,
+  },
+  {
+    name: 'call_run_tool',
+    title: 'Call one of a task\'s tools',
+    description:
+      'Runs one of the tools a task from read_run_task lists, and returns its result. When the tool is still running after 20 seconds, returns a callId: then call wait_run_tool with it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The run id.' },
+        taskId: { type: 'string', description: 'The task id, from read_run_task.' },
+        name: { type: 'string', description: 'The tool name, from the task.' },
+        input: { type: 'object', description: "The tool's input, matching its input schema." },
+      },
+      required: ['runId', 'taskId', 'name', 'input'],
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
+  {
+    name: 'wait_run_tool',
+    title: 'Wait for a tool call',
+    description: 'Waits up to 20 seconds more for a call_run_tool call that was still running, and returns its result.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The run id.' },
+        callId: { type: 'string', description: 'The callId call_run_tool returned.' },
+      },
+      required: ['runId', 'callId'],
+    },
+    annotations: READ_ONLY,
+    ...READ,
+  },
+  {
+    name: 'finish_run_task',
+    title: 'Finish a task',
+    description: 'Ends a task from read_run_task once you have done what it asks. Then call read_run_task again.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        runId: { type: 'string', description: 'The run id.' },
+        taskId: { type: 'string', description: 'The task id.' },
+        summary: { type: 'string', description: 'One line for the user: what you did.' },
+      },
+      required: ['runId', 'taskId', 'summary'],
+    },
+    annotations: WRITES,
+    ...WRITE,
+  },
 ] as const;
 
 function text(t: string) {
@@ -681,6 +744,37 @@ async function callTool(
 
   if (name === 'wait_for_user') {
     return await waitForUser(ctx, access, str(args.runId));
+  }
+
+  if (name === 'read_run_task') {
+    return await readRunTask(ctx, access, str(args.runId));
+  }
+
+  if (name === 'call_run_tool') {
+    const r = await ctx.runMutation(internal.localAgentTasks._agentCall, {
+      userId: access.userId,
+      runId: str(args.runId),
+      taskId: str(args.taskId),
+      name: str(args.name),
+      input: args.input && typeof args.input === 'object' ? args.input : {},
+    });
+    if (!r.ok) return toolError(r.error);
+    return await waitRunTool(ctx, access, r.callId);
+  }
+
+  if (name === 'wait_run_tool') {
+    return await waitRunTool(ctx, access, str(args.callId));
+  }
+
+  if (name === 'finish_run_task') {
+    const r = await ctx.runMutation(internal.localAgentTasks._agentFinish, {
+      userId: access.userId,
+      runId: str(args.runId),
+      taskId: str(args.taskId),
+      summary: str(args.summary),
+    });
+    if (!r.ok) return toolError(r.error);
+    return { content: text('Task finished. Call read_run_task for the next one.') };
   }
 
   if (name === 'read_handoff_context') {
@@ -988,6 +1082,66 @@ async function waitForUser(ctx: ActionCtx, access: Access, runId: string) {
   }
 }
 
+/** How often a run-task tool looks for the worker's answer while it waits. */
+const RUN_TOOL_POLL_MS = 500;
+/** The largest picture `read_run_task` passes on with a task. */
+const MAX_TASK_IMAGE_BYTES = 4_000_000;
+
+// Waits for the next task of a run whose model part the agent carries out,
+// up to WAIT_FOR_USER_MS. See `localAgentTasks.ts`.
+async function readRunTask(ctx: ActionCtx, access: Access, runId: string) {
+  const deadline = Date.now() + WAIT_FOR_USER_MS;
+  for (;;) {
+    const view = await ctx.runMutation(internal.localAgentTasks._agentTask, { userId: access.userId, runId });
+    if ('ok' in view) return toolError(view.error);
+    if (view.state !== 'waiting' || Date.now() + WAIT_POLL_MS > deadline) {
+      if (view.state !== 'task') return { content: text(view.message), structuredContent: view };
+      const content: Array<Record<string, unknown>> = text(formatAgentTask(view));
+      const image = view.imageUrl ? await fetchTaskImage(view.imageUrl) : null;
+      if (image) content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+      return { content, structuredContent: view };
+    }
+    await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
+  }
+}
+
+// A task's picture, for an agent that cannot fetch it itself. Null when it
+// cannot be read: the task text still gives its address.
+async function fetchTaskImage(url: string): Promise<{ data: string; mimeType: string } | null> {
+  if (!/^https:\/\//i.test(url)) return null;
+  try {
+    const res = await fetch(url);
+    const mimeType = res.headers.get('content-type')?.split(';')[0]?.trim() ?? '';
+    if (!res.ok || !mimeType.startsWith('image/')) return null;
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > MAX_TASK_IMAGE_BYTES) return null;
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return { data: btoa(binary), mimeType };
+  } catch {
+    return null;
+  }
+}
+
+// Waits for the worker to run a tool call, up to WAIT_FOR_USER_MS.
+async function waitRunTool(ctx: ActionCtx, access: Access, callId: string) {
+  const deadline = Date.now() + WAIT_FOR_USER_MS;
+  for (;;) {
+    const r = await ctx.runQuery(internal.localAgentTasks._agentCallResult, { userId: access.userId, callId });
+    if (!r.ok) return toolError(r.error);
+    if (r.done) return { content: text(r.result), isError: r.isError };
+    if (Date.now() + RUN_TOOL_POLL_MS > deadline) {
+      return {
+        content: text(`The tool is still running. Call wait_run_tool with callId "${callId}".`),
+        structuredContent: { pending: true, callId },
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, RUN_TOOL_POLL_MS));
+  }
+}
+
 // ------------------------------------------------------------ protocol
 
 type Rpc = { jsonrpc: '2.0'; id?: number | string | null; method?: string; params?: Record<string, unknown> };
@@ -1016,7 +1170,7 @@ async function handle(ctx: ActionCtx, access: Access, msg: Rpc) {
           "Statecraft holds design projects: multi-screen journeys (states joined by transitions) built from the user's real design system.",
           'To change a project: list_projects, then read_design_system (the rules and the component catalog), then read_project, then commit_state and commit_transition. Use only components from the catalog.',
           'When commit_state returns errors, fix them and call it again. The editor shows every change live; give the user the editor_link if they want to watch. Call get_render_errors after changes.',
-          'For a new project: list_workspaces, then create_project with a workspace and one of its design systems. To import an existing flow from a repository into Statecraft, call journey_import_guide first. To import a repository\'s components as a design system, call start_design_system_import first and follow what it says. To continue an import, call resume_import with its runId. For handoff (implementation plans or production code), call read_handoff_context. To port visual component edits back into repository files, call list_pending_component_edits, update the component files, run check_local_design_system, and publish_local_design_system with clearPendingEdits: true. When a workspace has no design system yet and a component repository is checked out locally, prefer importing those components with start_design_system_import; use list_libraries and install_library only when no local repository is available.',
+          'For a new project: list_workspaces, then create_project with a workspace and one of its design systems. To import an existing flow from a repository into Statecraft, call journey_import_guide first. To import a repository\'s components as a design system, call start_design_system_import first and follow what it says. To continue an import, call resume_import with its runId. For handoff (implementation plans or production code), call read_handoff_context. To port visual component edits back into repository files, call list_pending_component_edits, update the component files, run check_local_design_system, and publish_local_design_system with clearPendingEdits: true. When a workspace has no design system yet and a component repository is checked out locally, prefer importing those components with start_design_system_import; use list_libraries and install_library only when no local repository is available. When the user asks you to carry out a Statecraft run by its runId, call read_run_task with it and follow what it says.',
         ].join(' '),
       });
     }

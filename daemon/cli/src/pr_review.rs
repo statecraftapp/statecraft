@@ -1,0 +1,359 @@
+//! `statecraft pr-review`: review the change in a local checkout against a
+//! base ref, in Local mode.
+//!
+//! The run is the same `prReview` run CI starts through `/api/pr-reviews/run`.
+//! The worker reads the diff and renders the affected journeys from this
+//! folder instead of cloning the repository. When Statecraft has no Anthropic
+//! key, the user's coding agent carries out the survey through the run's
+//! task tools, the same route the editor uses.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+
+use statecraft_sync_core::convex_client::ConvexHttpClient;
+use statecraft_sync_core::local_agent_run::{
+    self, LocalAgentRunState, LocalAgentTaskKind, LocalAgentTaskOptions, StartAgentImportSpec,
+};
+
+/// How often the run's status is read.
+const POLL_EVERY: Duration = Duration::from_secs(3);
+
+pub struct PrReviewArgs {
+    pub base: String,
+    pub path: Option<PathBuf>,
+    pub manifest: Option<PathBuf>,
+    pub repo: Option<String>,
+    pub design_system: Option<String>,
+    pub workspace: Option<String>,
+    pub pr: Option<u32>,
+    pub scope: Option<String>,
+    pub agent: Option<String>,
+    pub timeout: u64,
+    pub json: bool,
+}
+
+pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
+    let start_dir = match &args.path {
+        Some(p) => p.clone(),
+        None => std::env::current_dir().context("reading the current folder")?,
+    };
+    let checkout = PathBuf::from(git(&start_dir, &["rev-parse", "--show-toplevel"])?);
+    let manifest_path = match &args.manifest {
+        Some(m) => m.clone(),
+        None => checkout.join("statecraft.yaml"),
+    };
+    let manifest = if manifest_path.exists() {
+        Some(
+            statecraft_sync_core::live_source::manifest::load_manifest(&manifest_path)
+                .with_context(|| format!("reading {}", manifest_path.display()))?,
+        )
+    } else {
+        None
+    };
+
+    let design_system = match args.design_system.clone().or_else(|| manifest.as_ref().and_then(|m| m.slug.clone())) {
+        Some(s) => s,
+        None => bail!(
+            "No design system. Add `slug:` to {} or pass --design-system <slug>.",
+            manifest_path.display()
+        ),
+    };
+    let repo = match args.repo.clone() {
+        Some(r) => r,
+        None => match manifest.as_ref().and_then(|m| m.repo.as_ref()) {
+            Some(r) => repo_path_from_url(&r.url).with_context(|| {
+                format!("`repo.url` in {} has no owner/name path", manifest_path.display())
+            })?,
+            None => bail!(
+                "No repository. Add a `repo:` block to {} or pass --repo <owner/name>.",
+                manifest_path.display()
+            ),
+        },
+    };
+
+    let head_sha = git(&checkout, &["rev-parse", "HEAD"])?;
+    let base_commit = format!("{}^{{commit}}", args.base);
+    git(&checkout, &["rev-parse", "--verify", &base_commit])
+        .with_context(|| format!("`{}` is not a branch or commit in this checkout", args.base))?;
+    // The pull request's change is everything since the branch left the base.
+    let base_sha = git(&checkout, &["merge-base", &args.base, "HEAD"])?;
+
+    let client = crate::signed_in_client()?;
+    let (workspace_id, _) = crate::resolve_workspace_with_slug(&client, args.workspace.as_deref()).await?;
+
+    let key = client.query("agentKeys:getAnthropicKeyInfo", json!({})).await?;
+    let has_key = key.get("hasKey").and_then(Value::as_bool).unwrap_or(false)
+        || key.get("platformKeyConfigured").and_then(Value::as_bool).unwrap_or(false);
+    let agent = if has_key { None } else { Some(pick_agent(args.agent.as_deref())?) };
+
+    let mut create = json!({
+        "workspaceId": workspace_id,
+        "repo": repo,
+        "baseRef": args.base,
+        "baseSha": base_sha,
+        "headSha": head_sha,
+        "checkoutPath": checkout.display().to_string(),
+        "designSystemSlug": design_system,
+    });
+    if let Some(n) = args.pr {
+        create["prNumber"] = json!(n);
+    }
+    if let Some(s) = &args.scope {
+        create["scope"] = json!(s);
+    }
+    if let Some((_, label)) = &agent {
+        create["codingAgent"] = json!(label);
+    }
+    let created = client.mutation("prReviewRuns:createLocal", create).await?;
+    let run_id = created
+        .get("runId")
+        .and_then(Value::as_str)
+        .context("the server did not return a run")?
+        .to_string();
+    if !args.json {
+        eprintln!("→ run id: {run_id}");
+    }
+
+    if let Some((client_id, label)) = agent {
+        if !args.json {
+            eprintln!("→ {label} carries out the review, because Statecraft has no Anthropic key");
+        }
+        start_agent(&client, &run_id, client_id).await?;
+    }
+
+    let deadline = (args.timeout > 0).then(|| Instant::now() + Duration::from_secs(args.timeout));
+    let mut last_phase = String::new();
+    let (status, row) = loop {
+        let row = client.query("prReviewRuns:localStatus", json!({ "runId": run_id })).await?;
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+        let phase = row.get("currentPhase").and_then(Value::as_str).unwrap_or("").to_string();
+        if !args.json && !phase.is_empty() && phase != last_phase {
+            eprintln!("[{status}] phase: {phase}");
+            last_phase = phase;
+        }
+        if matches!(status.as_str(), "done" | "failed" | "cancel_requested") {
+            break (status, row);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            break ("timeout".to_string(), row);
+        }
+        tokio::time::sleep(POLL_EVERY).await;
+    };
+
+    let site = statecraft_sync_core::deployment::site_url();
+    let workspace = row.get("workspaceId").and_then(Value::as_str).unwrap_or(&workspace_id);
+    let links = preview_links(&row, site.trim_end_matches('/'), workspace);
+    if args.json {
+        println!(
+            "{}",
+            json!({
+                "runId": run_id,
+                "status": status,
+                "previewLinks": links.iter().map(|(name, url)| json!({ "journeyName": name, "url": url })).collect::<Vec<_>>(),
+                "lastError": row.get("lastError"),
+            })
+        );
+    } else {
+        println!(
+            "{}",
+            review_summary(
+                &status,
+                &links,
+                row.get("lastError").and_then(Value::as_str),
+                row.get("dsBuildStatus").and_then(Value::as_str) == Some("failed"),
+                args.timeout,
+            )
+        );
+    }
+    if status != "done" {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Run a git command in `dir` and return its trimmed output.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The coding agent to use: the one named by `--agent`, or the first one
+/// Statecraft can run on this computer. Returns its id and name.
+fn pick_agent(wanted: Option<&str>) -> Result<(String, String)> {
+    let status = statecraft_sync_core::mcp_config::status(None)?;
+    let runnable: Vec<_> = status.clients.into_iter().filter(|c| c.can_run_in_app).collect();
+    let picked = match wanted {
+        Some(id) => runnable.into_iter().find(|c| c.id == id),
+        None => runnable.into_iter().next(),
+    };
+    match picked {
+        Some(c) => Ok((c.id, c.label)),
+        None if wanted.is_some() => bail!(
+            "Statecraft cannot run `{}` on this computer. Install it, or leave out --agent.",
+            wanted.unwrap_or_default()
+        ),
+        None => bail!(
+            "Statecraft has no Anthropic key, and this computer has no coding agent that Statecraft \
+             can run. Add a key under Account, or install Claude Code or Codex."
+        ),
+    }
+}
+
+/// Start the coding agent on the run. When it stops, the run is told, so the
+/// worker fails it with the agent's reason rather than waiting.
+async fn start_agent(client: &ConvexHttpClient, run_id: &str, client_id: String) -> Result<()> {
+    let task = LocalAgentTaskOptions {
+        kind: LocalAgentTaskKind::PrReview,
+        statecraft_run_id: Some(run_id.to_string()),
+        ..LocalAgentTaskOptions::default()
+    };
+    let (_handle, fut) = local_agent_run::start(StartAgentImportSpec {
+        run_id: None,
+        client_id,
+        folder: None,
+        workspace_ref: None,
+        task,
+        statecraft_bin: None,
+        on_update: None,
+    })?;
+    let client = client.clone();
+    let run_id = run_id.to_string();
+    tokio::spawn(async move {
+        let snap = fut.await;
+        let error = match snap.state {
+            LocalAgentRunState::Succeeded | LocalAgentRunState::LaunchedExternal => None,
+            _ => Some(snap.error.unwrap_or(snap.headline)),
+        };
+        let mut args = json!({ "runId": run_id });
+        if let Some(e) = error {
+            args["error"] = json!(e);
+        }
+        let _ = client.mutation("localAgentTasks:reportAgentStopped", args).await;
+    });
+    Ok(())
+}
+
+/// `owner/name` from a repository address such as `https://github.com/acme/ui.git`.
+fn repo_path_from_url(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("https://")?;
+    let (_, path) = rest.split_once('/')?;
+    let path = path.trim_end_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    path.contains('/').then(|| path.to_string())
+}
+
+/// Each affected journey's name and editor address.
+fn preview_links(row: &Value, site: &str, workspace_id: &str) -> Vec<(String, String)> {
+    row.get("previewLinks")
+        .and_then(Value::as_array)
+        .map(|links| {
+            links
+                .iter()
+                .filter_map(|l| {
+                    let name = l.get("journeyName")?.as_str()?;
+                    let project = l.get("projectId")?.as_str()?;
+                    Some((name.to_string(), format!("{site}/w/{workspace_id}/p/{project}")))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The result in Markdown, with the same wording as the comment CI posts on
+/// the pull request.
+fn review_summary(
+    status: &str,
+    links: &[(String, String)],
+    last_error: Option<&str>,
+    ds_build_failed: bool,
+    timeout_secs: u64,
+) -> String {
+    let mut body = String::new();
+    match status {
+        "done" if links.is_empty() => body.push_str(
+            "**Statecraft preview** · this PR doesn't appear to touch any user journeys the survey agent recognised.\n",
+        ),
+        "done" => {
+            let n = links.len();
+            body.push_str(&format!(
+                "**Statecraft preview** · {n} journey{} affected by this PR:\n\n",
+                if n == 1 { "" } else { "s" }
+            ));
+            for (name, url) in links {
+                body.push_str(&format!("- [{name}]({url})\n"));
+            }
+        }
+        "failed" => {
+            if ds_build_failed {
+                body.push_str("**Statecraft preview · design system build failed.**\n\n");
+            } else {
+                body.push_str("**Statecraft preview failed.**\n\n");
+            }
+            if let Some(e) = last_error.filter(|e| !e.is_empty()) {
+                body.push_str(&format!("```\n{e}\n```\n"));
+            }
+        }
+        "cancel_requested" => body.push_str("**Statecraft preview cancelled.**\n"),
+        "timeout" => body.push_str(&format!(
+            "**Statecraft preview still running** after {timeout_secs}s. The agent may still complete; check the workspace's PR Reviews surface for the latest status.\n"
+        )),
+        other => body.push_str(&format!("**Statecraft preview** ended with unexpected status: `{other}`.\n")),
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repo_path_comes_from_the_manifest_address() {
+        assert_eq!(repo_path_from_url("https://github.com/acme/ui").as_deref(), Some("acme/ui"));
+        assert_eq!(repo_path_from_url("https://github.com/acme/ui.git/").as_deref(), Some("acme/ui"));
+        assert_eq!(
+            repo_path_from_url("https://gitlab.com/group/sub/project").as_deref(),
+            Some("group/sub/project")
+        );
+        assert_eq!(repo_path_from_url("https://github.com/acme"), None);
+        assert_eq!(repo_path_from_url("git@github.com:acme/ui.git"), None);
+    }
+
+    #[test]
+    fn preview_links_point_at_the_editor() {
+        let row = json!({ "previewLinks": [{ "journeyName": "Checkout", "projectId": "p1" }] });
+        assert_eq!(
+            preview_links(&row, "https://editor.test", "w1"),
+            vec![("Checkout".to_string(), "https://editor.test/w/w1/p/p1".to_string())]
+        );
+    }
+
+    #[test]
+    fn summary_lists_the_affected_journeys() {
+        let links = vec![("Checkout".to_string(), "https://e/w/1/p/2".to_string())];
+        let body = review_summary("done", &links, None, false, 600);
+        assert!(body.contains("1 journey affected by this PR"));
+        assert!(body.contains("- [Checkout](https://e/w/1/p/2)"));
+    }
+
+    #[test]
+    fn summary_shows_the_error_when_the_review_fails() {
+        let body = review_summary("failed", &[], Some("boom"), true, 600);
+        assert!(body.contains("design system build failed"));
+        assert!(body.contains("```\nboom\n```"));
+    }
+}

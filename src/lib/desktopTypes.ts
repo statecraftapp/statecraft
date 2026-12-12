@@ -144,6 +144,13 @@ export type LocalAgentTaskKind =
   | 'handoff_code'
   | 'component_edits'
   | 'editor_chat'
+  // Worker runs whose model part the agent carries out (`convex/localAgentTasks.ts`).
+  | 'component_import'
+  | 'trace'
+  | 'figma_import'
+  | 'proposal'
+  | 'export'
+  | 'pr_review'
 
 export interface LocalAgentTaskOptions {
   kind?: LocalAgentTaskKind
@@ -158,6 +165,8 @@ export interface LocalAgentTaskOptions {
   repoUrl?: string
   /** Branch of `repoUrl`. Absent uses the repository's default branch. */
   repoBranch?: string
+  /** The Statecraft run whose model part the agent carries out, for the worker kinds. */
+  statecraftRunId?: string
 }
 
 export type LocalAgentRunState =

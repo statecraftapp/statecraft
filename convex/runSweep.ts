@@ -24,6 +24,7 @@ import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { CANCEL_REQUESTED, isWorkerHeld } from './lib/runs';
 import { cancelRunRow } from './runFailure';
+import { deleteLocalAgentHandoff } from './localAgentTasks';
 
 // Documents deleted per call, and runs read per page.
 const RUN_SWEEP_BUDGET = 500;
@@ -94,6 +95,7 @@ async function sweep(ctx: MutationCtx, scope: Scope, { cursor, heldSeen, pass }:
     for (const turn of turns) await ctx.db.delete(turn._id);
     budget -= turns.length;
     if (budget > 0) {
+      await deleteLocalAgentHandoff(ctx, run._id);
       await ctx.db.delete(run._id);
       budget -= 1;
     }

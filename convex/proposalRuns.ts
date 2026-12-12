@@ -17,6 +17,7 @@
 // mandatory-install gate). See .claude/docs/proposal.md.
 
 import { v } from 'convex/values';
+import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
@@ -108,8 +109,11 @@ export const create = mutation({
     // Optional creation-time context ("Context for the agent" in the Handoff
     // modal / --message on the CLI). Same 4k cap as refinement text.
     brief: v.optional(v.string()),
+    // The name of the user's coding agent, when it writes the plan in place
+    // of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
-  handler: async (ctx, { workspaceId, sourceProjectId, exportUnit, repoSource, destination, brief: rawBrief }) => {
+  handler: async (ctx, { workspaceId, sourceProjectId, exportUnit, repoSource, destination, brief: rawBrief, codingAgent }) => {
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
     const project = await ctx.db.get(sourceProjectId);
@@ -150,6 +154,9 @@ export const create = mutation({
       createdAt: now,
       updatedAt: now,
     });
+    if (codingAgent) {
+      await openLocalAgentHandoff(ctx, { runId, userId: member.userId, workspaceId, agentName: codingAgent });
+    }
     return { runId };
   },
 });
@@ -176,8 +183,11 @@ export const createForDesignSystem = mutation({
     repoSource: REPO_SOURCE_VALIDATOR,
     destination: v.optional(DESTINATION_VALIDATOR),
     brief: v.optional(v.string()),
+    // The name of the user's coding agent, when it writes the plan in place
+    // of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
-  handler: async (ctx, { workspaceId, designSystemId, repoSource, destination, brief: rawBrief }) => {
+  handler: async (ctx, { workspaceId, designSystemId, repoSource, destination, brief: rawBrief, codingAgent }) => {
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
     const ds = await ctx.db.get(designSystemId);
@@ -223,6 +233,9 @@ export const createForDesignSystem = mutation({
       createdAt: now,
       updatedAt: now,
     });
+    if (codingAgent) {
+      await openLocalAgentHandoff(ctx, { runId, userId: member.userId, workspaceId, agentName: codingAgent });
+    }
     return { runId };
   },
 });

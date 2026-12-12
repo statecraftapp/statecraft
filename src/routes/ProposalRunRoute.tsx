@@ -5,6 +5,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { RunOf } from '../../convex/lib/runs';
 import { AppShell } from '../components/AppShell';
+import { useFollowUpWithAgent } from '../components/runs/useCodingAgentRoute';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
 import { Button, Page, Row, Stack, Text, TextLink, type RunFact } from '../ui';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
@@ -56,6 +57,7 @@ export function ProposalRunRoute() {
   const turns = useQuery(api.proposalRuns.listTurns, { runId: rId });
   const cancel = useMutation(api.proposalRuns.cancel);
   const refine = useMutation(api.proposalRuns.submitRefinement);
+  const followUp = useFollowUpWithAgent(rId, 'proposal');
 
   const crumbLabel = run?.planTitle ?? (run ? repoSourceLabel(run.repoSource) : undefined) ?? 'Proposal';
   const breadcrumb = [
@@ -72,7 +74,7 @@ export function ProposalRunRoute() {
           ) : run === null ? (
             <NotFound workspaceId={wsId} />
           ) : (
-            <Detail run={run} turns={turns ?? []} onCancel={() => cancel({ runId: rId })} onRefine={(text) => refine({ runId: rId, text })} />
+            <Detail run={run} turns={turns ?? []} onCancel={() => cancel({ runId: rId })} onRefine={(text) => followUp(() => refine({ runId: rId, text }))} />
           )}
         </Page>
       </Stack>

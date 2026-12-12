@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { chooseAgentRoute, decideAgentTask, formatAgentTask, parseTaskTools } from '../localAgentTask';
+
+test('a key on the server or the user keeps the run on the server', () => {
+  assert.equal(chooseAgentRoute({ hasKey: true, localMachine: true, codingAgent: 'claude-code' }).kind, 'server');
+});
+
+test('with no key, a coding agent on this computer carries out the model part', () => {
+  const route = chooseAgentRoute({ hasKey: false, localMachine: true, codingAgent: 'claude-code' });
+  assert.deepEqual(route, { kind: 'codingAgent', agent: 'claude-code' });
+});
+
+test('with no key and no coding agent here, the run needs a key', () => {
+  assert.equal(chooseAgentRoute({ hasKey: false, localMachine: true, codingAgent: null }).kind, 'needsKey');
+  assert.equal(chooseAgentRoute({ hasKey: false, localMachine: false, codingAgent: 'claude-code' }).kind, 'needsKey');
+});
+
+const task = {
+  _id: 't1',
+  title: 'Build the states',
+  instructions: 'You build states.',
+  message: 'Build the sign-in page.',
+  tools: JSON.stringify([{ name: 'commit_state', description: 'Saves a state.', inputSchema: { type: 'object' } }]),
+};
+
+test('an open task is handed to the agent with its tools', () => {
+  const view = decideAgentTask({ status: 'building' }, task);
+  assert.equal(view.state, 'task');
+  assert.equal(view.state === 'task' ? view.tools[0].name : null, 'commit_state');
+});
+
+test('the agent waits while the worker is still preparing', () => {
+  assert.equal(decideAgentTask({ status: 'queued' }, null).state, 'waiting');
+  assert.equal(decideAgentTask({ status: 'capturing' }, null).state, 'waiting');
+  assert.equal(decideAgentTask({ status: 'rendering' }, null).state, 'waiting');
+});
+
+test('the agent stops when the run is idle, waiting for the user, ended or cancelled', () => {
+  for (const status of ['idle', 'awaiting_pick', 'done', 'failed', 'cancel_requested']) {
+    assert.equal(decideAgentTask({ status }, null).state, 'stop', status);
+  }
+  assert.equal(decideAgentTask(null, null).state, 'stop');
+});
+
+test('a cancelled or ended run stops the agent even with a task open', () => {
+  assert.equal(decideAgentTask({ status: 'cancel_requested' }, task).state, 'stop');
+  assert.equal(decideAgentTask({ status: 'failed' }, task).state, 'stop');
+});
+
+test('a task the worker has published while the run is idle is still handed over', () => {
+  assert.equal(decideAgentTask({ status: 'idle' }, task).state, 'task');
+});
+
+test('a malformed tool list reads as no tools', () => {
+  assert.deepEqual(parseTaskTools('not json'), []);
+  assert.deepEqual(parseTaskTools('{"name":"x"}'), []);
+});
+
+test('the task text names the task, the worker prompt and every tool', () => {
+  const view = decideAgentTask({ status: 'building' }, task);
+  assert.equal(view.state, 'task');
+  if (view.state !== 'task') return;
+  const text = formatAgentTask(view);
+  assert.match(text, /Task t1: Build the states/);
+  assert.match(text, /You build states\./);
+  assert.match(text, /### commit_state/);
+});

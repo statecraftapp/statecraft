@@ -27,6 +27,7 @@ import type { ParsedDs } from './yamlScope.js';
 import type { ProjectMutator } from './projectMutator.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';
 import { pollStatusSafely } from './pollStatusSafely.js';
+import { convexBridgeChannel, findLocalAgentHandoff, runTaskWithLocalAgent } from './localAgentBridge.js';
 
 const MODEL = 'claude-opus-5';
 const MAX_TOKENS = 64_000;
@@ -108,8 +109,6 @@ export async function runAgent(opts: {
    */
   userImages?: Array<{ mediaType: string; dataBase64: string }>;
 }): Promise<AgentRunResult> {
-  const anthropic = createAnthropic(opts.anthropicApiKey);
-
   const toolCtx: ToolContext = {
     client: opts.client,
     serviceToken: opts.serviceToken,
@@ -145,6 +144,42 @@ export async function runAgent(opts: {
   const toolsByName = new Map<string, ToolDef>(
     toolDefs.map((t) => [t.name, t]),
   );
+
+  // The user's coding agent carries out this part when the run was handed to
+  // it. Same prompt, same tools. See localAgentBridge.ts.
+  if (await findLocalAgentHandoff(opts.client, opts.serviceToken, opts.runId)) {
+    const done = await runTaskWithLocalAgent({
+      channel: convexBridgeChannel(opts.client, opts.serviceToken, opts.runId),
+      title: opts.mode === 'survey' ? 'Find the journeys in the code' : 'Build the states',
+      systemPrompt: opts.systemPrompt,
+      userMessage: opts.userMessage,
+      tools: toolDefs,
+      isCancelled: async () =>
+        (await pollStatusSafely('journey:local-agent', opts.runId, () =>
+          opts.client.getRunStatus(opts.serviceToken, opts.runId),
+        ))?.status === 'cancel_requested',
+      appendTurn: async (role, content) => {
+        await opts.client.appendTurn(opts.serviceToken, opts.runId, {
+          turnIndex: opts.turnIndex.next++,
+          role,
+          kind: 'message',
+          content,
+        });
+      },
+      drainQueued: async () =>
+        (await opts.client.drainQueuedPrompts(opts.serviceToken, opts.runId)).drained.map((p) => p.text),
+      logLabel: String(opts.runId),
+    });
+    return {
+      iterations: done.iterations,
+      stopReason: done.cancelled ? 'cancelled' : 'end_turn',
+      model: MODEL,
+      usage: emptyUsage(),
+      cancelled: done.cancelled,
+    };
+  }
+
+  const anthropic = createAnthropic(opts.anthropicApiKey);
 
   // What we send to the Anthropic API: name, description and input_schema
   // only. The `.run` function is local to this loop.

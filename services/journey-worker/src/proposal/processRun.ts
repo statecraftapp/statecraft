@@ -24,6 +24,7 @@ import { log } from '../log.js';
 import { readProjectFromYjs } from '../outbound/readProject.js';
 import { readComponentSet, type ComponentBrief } from '../outbound/readComponentSet.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
+import { convexBridgeChannel, findLocalAgentHandoff } from '../localAgentBridge.js';
 
 export async function processProposalRun(
   client: ConvexClientWrapper,
@@ -75,6 +76,8 @@ export async function processProposalRun(
       return drained.map((p) => p.text);
     },
     getKeyOverride: () => client.getKeyOverrideForRun(serviceToken, runId),
+    localAgent: async () =>
+      (await findLocalAgentHandoff(client, serviceToken, runId)) ? convexBridgeChannel(client, serviceToken, runId) : null,
   };
 
   await runOutboundProcessor(anthropicApiKey, workerName, run, {

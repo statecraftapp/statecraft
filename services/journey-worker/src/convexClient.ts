@@ -507,6 +507,8 @@ export interface ClaimedPrReviewRun {
   // via `dsDiffCheck` after claim and spawns `spawnDsBuildChild` if needed.
   buildMode?: 'worker' | 'runner';
   dsRowOverrideId?: Id<'designSystems'>;
+  // Set on a review of a checkout on this machine (`statecraft pr-review`).
+  localCheckout?: { path: string; baseRef: string };
 }
 
 export interface PrReviewRunPatch {

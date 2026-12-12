@@ -24,6 +24,7 @@ import { applyConversationCacheBreakpoints } from '../cacheBreakpoints.js';
 import type { FigmaTurnWriter } from './turns.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
+import { runTaskWithLocalAgent, type BridgeChannel } from '../localAgentBridge.js';
 
 // Exported so `processRun.ts` records usage against the model that actually
 // ran — the two used to carry the string separately and drifted at the last
@@ -57,7 +58,13 @@ function formatErr(e: ValidateError): { class: string; line: number; column: num
 }
 
 export async function runFigmaFrameAgent(opts: {
-  anthropic: Anthropic;
+  // Null when the user's coding agent builds the frame (`localAgent`).
+  anthropic: Anthropic | null;
+  /**
+   * Set when the user's coding agent carries out this part in place of an
+   * Anthropic key. It gets the same prompt and tools. See localAgentBridge.ts.
+   */
+  localAgent?: BridgeChannel | null;
   systemPrompt: string;
   frame: NormalizedNode;
   imageUrl: string | null;
@@ -160,6 +167,31 @@ export async function runFigmaFrameAgent(opts: {
   };
 
   const tools = [commitState, readFigmaNode];
+
+  if (opts.localAgent || !opts.anthropic) {
+    if (!opts.localAgent) throw new Error('No model is available to build this frame.');
+    const done = await runTaskWithLocalAgent({
+      channel: opts.localAgent,
+      title: `Build the frame "${opts.target.name}"`,
+      systemPrompt: opts.systemPrompt,
+      userMessage: buildFigmaFrameMessage(opts.frame, !!opts.imageUrl),
+      imageUrl: opts.imageUrl ?? undefined,
+      tools,
+      isCancelled: async () =>
+        (
+          await pollStatusSafely('figma:local-agent', opts.runId, () =>
+            opts.client.raw.query(opts.client.api.figmaImports.getRunStatus, {
+              serviceToken: opts.serviceToken,
+              runId: opts.runId,
+            }),
+          )
+        )?.status === 'cancel_requested',
+      appendTurn: (role, content) => opts.turns.message(role, content),
+      logLabel: String(opts.runId),
+    });
+    return { committed, cancelled: done.cancelled, usage: emptyUsage() };
+  }
+  const anthropic = opts.anthropic;
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
   // Cache markers on the last tool + the system prompt, plus rolling markers on
   // the conversation itself (see cacheBreakpoints.ts). 5m is enough: both tools
@@ -236,7 +268,7 @@ export async function runFigmaFrameAgent(opts: {
     applyConversationCacheBreakpoints(messages, CACHE_TTL);
     const turnUsage = emptyUsage();
 
-    const stream = (await opts.anthropic.beta.messages.create({
+    const stream = (await anthropic.beta.messages.create({
       model: MODEL,
       max_tokens: MAX_TOKENS,
       thinking: { type: 'adaptive', display: 'summarized' },

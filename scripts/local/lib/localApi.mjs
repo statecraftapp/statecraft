@@ -49,6 +49,10 @@ const RUN_ID = /^[a-z0-9]{16,64}$/;
 const LIVE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/;
 const MANIFEST_FILE_RE = /\.ya?ml$/i;
 const STATECRAFT_YAML_RE = /^statecraft\.ya?ml$/i;
+// Worker runs whose model part the coding agent carries out. They need no
+// folder: the worker runs every tool. See `is_worker_task` in
+// daemon/core/src/local_agent_run.rs.
+const WORKER_TASK_KINDS = new Set(['component_import', 'trace', 'figma_import', 'proposal', 'export', 'pr_review']);
 const DEV_ROOT_CANDIDATES = ['Code', 'code', 'Projects', 'projects', 'Developer', 'src', 'repos', 'workspace', 'github'];
 
 class ApiError extends Error {
@@ -782,7 +786,7 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
         if (!/^https:\/\/\S+\/\S+$/.test(task.repoUrl.trim())) {
           throw new ApiError(400, 'Give the repository’s full https address');
         }
-      } else if (taskKind !== 'editor_chat' && taskKind !== 'handoff_plan') {
+      } else if (taskKind !== 'editor_chat' && taskKind !== 'handoff_plan' && !WORKER_TASK_KINDS.has(taskKind)) {
         throw new ApiError(400, 'Choose a repository folder first');
       }
       const runId = `agent${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}${Math.random().toString(36).slice(2, 10)}`;

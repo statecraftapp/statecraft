@@ -15,6 +15,7 @@ import { wrapUntrusted } from '../untrusted.js';
 import { applyConversationCacheBreakpoints } from '../cacheBreakpoints.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
+import { runTaskWithLocalAgent, type BridgeChannel } from '../localAgentBridge.js';
 
 const MAX_TOKENS = 64_000;
 const MAX_ITERATIONS = 200;
@@ -63,7 +64,36 @@ export async function runOutboundAgent(opts: {
   tools: OutboundToolDef[];
   callbacks: OutboundAgentCallbacks;
   logLabel: string;
+  /**
+   * Set when the user's coding agent carries out this part in place of an
+   * Anthropic key. It gets the same prompt and tools. See localAgentBridge.ts.
+   */
+  localAgent?: BridgeChannel | null;
+  taskTitle?: string;
 }): Promise<AgentRunResult> {
+  if (opts.localAgent) {
+    const done = await runTaskWithLocalAgent({
+      channel: opts.localAgent,
+      title: opts.taskTitle ?? 'Carry out the run',
+      systemPrompt: opts.systemPrompt,
+      userMessage: opts.userMessage,
+      tools: opts.tools,
+      isCancelled: async () =>
+        (await pollStatusSafely('outbound:local-agent', opts.logLabel, () => opts.callbacks.getStatus()))
+          ?.status === 'cancel_requested',
+      appendTurn: (role, content) => opts.callbacks.appendTurn({ role, kind: 'message', content }),
+      drainQueued: opts.callbacks.drainQueued,
+      logLabel: opts.logLabel,
+    });
+    return {
+      iterations: done.iterations,
+      stopReason: done.cancelled ? 'cancelled' : 'end_turn',
+      model: opts.model,
+      usage: emptyUsage(),
+      cancelled: done.cancelled,
+    };
+  }
+
   const anthropic = createAnthropic(opts.anthropicApiKey);
   const toolsByName = new Map<string, OutboundToolDef>(opts.tools.map((t) => [t.name, t]));
 

@@ -5,6 +5,7 @@ import { Link, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { AppShell } from '../components/AppShell';
+import { useFollowUpWithAgent } from '../components/runs/useCodingAgentRoute';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { Button, Callout, Card, CodeBlock, Disclosure, ErrorBlock, Eyebrow, Page, Row, RunHeader, Stack, Text, TextLink, Textarea } from '../ui';
 import { useErrorState } from '../hooks/useErrorState';
@@ -332,6 +333,7 @@ function TurnRow({ turn }: { turn: Turn }) {
 
 function RefinementInput({ runId }: { runId: Id<'runs'> }) {
   const submit = useMutation(api.traceRuns.submitRefinement);
+  const followUp = useFollowUpWithAgent(runId, 'trace');
   const [text, setText] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const { error, handleError, clearError } = useErrorState();
@@ -343,7 +345,7 @@ function RefinementInput({ runId }: { runId: Id<'runs'> }) {
     setSubmitting(true);
     clearError();
     try {
-      await submit({ runId, text: trimmed });
+      await followUp(() => submit({ runId, text: trimmed }));
       setText('');
     } catch (err) {
       handleError(err, 'Failed to submit refinement');

@@ -22,6 +22,8 @@
 // cancel_requested is permitted from any non-terminal state.
 
 import { v } from 'convex/values';
+import { openLocalAgentHandoff } from './localAgentTasks';
+import { localSingleUserEnabled } from './localUser';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import {
@@ -383,8 +385,50 @@ export const _createFromHttp = internalMutation({
       }
     }
 
+    return await upsertPrReviewRun(ctx, {
+      workspaceId: token.workspaceId,
+      userId: token.createdBy,
+      tokenId: token._id,
+      repo: trimmedRepo,
+      provider: args.provider,
+      host: args.host,
+      prNumber: args.prNumber,
+      baseSha: args.baseSha,
+      headSha: args.headSha,
+      scope: args.scope,
+      designSystem,
+      buildMode,
+      ephemeralDsRow,
+    });
+  },
+});
+
+/**
+ * Create the review's run, or requeue the one this change already has. Shared
+ * by the CI route (`_createFromHttp`) and `statecraft pr-review`
+ * (`createLocal`), so a review looks the same in the app either way.
+ */
+async function upsertPrReviewRun(
+  ctx: MutationCtx,
+  p: {
+    workspaceId: Id<'workspaces'>;
+    userId: Id<'users'>;
+    tokenId?: Id<'workspaceApiTokens'>;
+    repo: string;
+    provider?: 'github' | 'gitlab';
+    host?: string;
+    prNumber: number;
+    baseSha: string;
+    headSha: string;
+    scope?: string;
+    designSystem: Doc<'designSystems'>;
+    buildMode: 'worker' | 'runner';
+    ephemeralDsRow: Doc<'designSystems'> | null;
+    localCheckout?: { path: string; baseRef: string };
+  },
+): Promise<{ runId: Id<'runs'>; reused: boolean }> {
     const now = Date.now();
-    const framework = designSystem.framework ?? 'react';
+    const framework = p.designSystem.framework ?? 'react';
 
     // Upsert lookup. The same (workspace, provider, repo, pr) tuple is hit on
     // every push to the change.
@@ -401,10 +445,10 @@ export const _createFromHttp = internalMutation({
       .query('runs')
       .withIndex('by_workspace_provider_repo_pr', (q) =>
         q
-          .eq('workspaceId', token.workspaceId)
-          .eq('provider', prReviewProviderKey(args.provider))
-          .eq('repo', trimmedRepo)
-          .eq('prNumber', args.prNumber),
+          .eq('workspaceId', p.workspaceId)
+          .eq('provider', prReviewProviderKey(p.provider))
+          .eq('repo', p.repo)
+          .eq('prNumber', p.prNumber),
       )
       .unique();
     const existing = existingRow?.kind === KIND ? existingRow : null;
@@ -422,26 +466,27 @@ export const _createFromHttp = internalMutation({
       // skips its own build branch entirely. Worker mode keeps the existing
       // (undefined → worker decides post-survey) behaviour.
       const runnerBuildPatch =
-        buildMode === 'runner' && ephemeralDsRow
+        p.buildMode === 'runner' && p.ephemeralDsRow
           ? {
               buildMode: 'runner' as const,
               dsBuildStatus: 'done' as const,
-              dsRowOverrideId: ephemeralDsRow._id,
+              dsRowOverrideId: p.ephemeralDsRow._id,
               dsBuildChildId: undefined,
             }
           : { buildMode: 'worker' as const };
       await patchRun(ctx, existing._id, KIND, {
         status: 'queued',
         currentPhase: 'requeued',
-        headSha: args.headSha,
-        baseSha: args.baseSha,
-        scope: args.scope,
-        designSystemId: designSystem._id,
+        headSha: p.headSha,
+        baseSha: p.baseSha,
+        scope: p.scope,
+        designSystemId: p.designSystem._id,
         framework,
         previousJourneys,
         surveyedJourneys: [],
         previewLinks: [],
         queuedUserPrompts: [],
+        localCheckout: p.localCheckout,
         lastError: undefined,
         attemptId: next,
         updatedAt: now,
@@ -449,8 +494,8 @@ export const _createFromHttp = internalMutation({
       });
       // Claim the ephemeral DS for this run (link parent → ds row, clear
       // pending marker so the cron sweep doesn't delete it).
-      if (buildMode === 'runner' && ephemeralDsRow) {
-        await ctx.db.patch(ephemeralDsRow._id, {
+      if (p.buildMode === 'runner' && p.ephemeralDsRow) {
+        await ctx.db.patch(p.ephemeralDsRow._id, {
           prReviewRunId: existing._id,
           pendingPrReview: undefined,
         });
@@ -459,28 +504,28 @@ export const _createFromHttp = internalMutation({
     }
 
     const runnerBuildFields =
-      buildMode === 'runner' && ephemeralDsRow
+      p.buildMode === 'runner' && p.ephemeralDsRow
         ? {
             buildMode: 'runner' as const,
             dsBuildStatus: 'done' as const,
-            dsRowOverrideId: ephemeralDsRow._id,
+            dsRowOverrideId: p.ephemeralDsRow._id,
           }
         : { buildMode: 'worker' as const };
     const runId = await insertRun<typeof KIND>(ctx, {
       kind: KIND,
-      workspaceId: token.workspaceId,
-      userId: token.createdBy,
-      createdByTokenId: token._id,
-      repo: trimmedRepo,
+      workspaceId: p.workspaceId,
+      userId: p.userId,
+      createdByTokenId: p.tokenId,
+      repo: p.repo,
       // Must go through the same key the lookup above uses, or a row written
       // here stops matching itself on the next push.
-      provider: prReviewProviderKey(args.provider),
-      host: args.host,
-      prNumber: args.prNumber,
-      baseSha: args.baseSha,
-      headSha: args.headSha,
-      scope: args.scope,
-      designSystemId: designSystem._id,
+      provider: prReviewProviderKey(p.provider),
+      host: p.host,
+      prNumber: p.prNumber,
+      baseSha: p.baseSha,
+      headSha: p.headSha,
+      scope: p.scope,
+      designSystemId: p.designSystem._id,
       framework,
       status: 'queued',
       currentPhase: 'created',
@@ -490,17 +535,133 @@ export const _createFromHttp = internalMutation({
       queuedUserPrompts: [],
       attemptId: newAttemptId(now),
       createdAt: now,
+      localCheckout: p.localCheckout,
       updatedAt: now,
       ...runnerBuildFields,
     });
     // Claim the ephemeral DS for this new run.
-    if (buildMode === 'runner' && ephemeralDsRow) {
-      await ctx.db.patch(ephemeralDsRow._id, {
+    if (p.buildMode === 'runner' && p.ephemeralDsRow) {
+      await ctx.db.patch(p.ephemeralDsRow._id, {
         prReviewRunId: runId,
         pendingPrReview: undefined,
       });
     }
     return { runId, reused: false as const };
+}
+
+/**
+ * Start a review of a checkout on this machine: `statecraft pr-review`.
+ *
+ * Local mode only, because the worker reads the checkout's folder itself. The
+ * run is the same `prReview` row the CI route makes, keyed the same way, so
+ * the app shows it the same. `prNumber` is the change's number when it has
+ * one, or 0 for local changes with no pull request.
+ *
+ * `codingAgent` hands the survey and the renders to the user's coding agent
+ * in place of an Anthropic key. See `localAgentTasks.ts`.
+ */
+export const createLocal = mutation({
+  args: {
+    workspaceId: v.id('workspaces'),
+    repo: v.string(),
+    prNumber: v.optional(v.number()),
+    baseRef: v.string(),
+    baseSha: v.string(),
+    headSha: v.string(),
+    checkoutPath: v.string(),
+    designSystemSlug: v.string(),
+    scope: v.optional(v.string()),
+    codingAgent: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const member = await requireMembership(ctx, args.workspaceId, 'editor');
+    if (!localSingleUserEnabled()) {
+      throwAppError('PRECONDITION', {
+        resource: 'pr-review',
+        hint: 'local-mode-only',
+        message: 'statecraft pr-review works in Local mode. On a team server, PR reviews start from CI.',
+      });
+    }
+    const repo = args.repo.trim();
+    if (!parseRepoPath(repo)) {
+      throwAppError('VALIDATION', {
+        resource: 'pr-review',
+        hint: 'repo',
+        message: `The repository must be a path like owner/name (got: ${repo}).`,
+      });
+    }
+    const prNumber = args.prNumber ?? 0;
+    if (!Number.isInteger(prNumber) || prNumber < 0) {
+      throwAppError('VALIDATION', { resource: 'pr-review', hint: 'pr-number', message: 'The pull request number must be a whole number.' });
+    }
+    for (const sha of [args.baseSha, args.headSha]) {
+      if (!/^[0-9a-f]{7,40}$/i.test(sha)) {
+        throwAppError('VALIDATION', { resource: 'pr-review', hint: 'sha', message: `"${sha}" is not a git commit.` });
+      }
+    }
+    const checkoutPath = args.checkoutPath.trim();
+    if (!checkoutPath.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(checkoutPath)) {
+      throwAppError('VALIDATION', { resource: 'pr-review', hint: 'path', message: 'The checkout path must be absolute.' });
+    }
+    if (args.scope !== undefined && args.scope.length > MAX_SCOPE_LEN) {
+      throwAppError('VALIDATION', { resource: 'pr-review', hint: 'scope-too-long' });
+    }
+    const slug = args.designSystemSlug.trim();
+    const designSystem = await ctx.db
+      .query('designSystems')
+      .withIndex('by_workspace_slug', (q) => q.eq('workspaceId', args.workspaceId).eq('slug', slug))
+      .unique();
+    if (!designSystem) {
+      throwAppError('NOT_FOUND', {
+        resource: 'design-system',
+        message: `No design system with slug "${slug}" in this workspace.`,
+      });
+    }
+    const result = await upsertPrReviewRun(ctx, {
+      workspaceId: args.workspaceId,
+      userId: member.userId,
+      repo,
+      prNumber,
+      baseSha: args.baseSha,
+      headSha: args.headSha,
+      scope: args.scope,
+      designSystem,
+      buildMode: 'worker',
+      ephemeralDsRow: null,
+      localCheckout: { path: checkoutPath, baseRef: args.baseRef.trim() },
+    });
+    if (args.codingAgent) {
+      await openLocalAgentHandoff(ctx, {
+        runId: result.runId,
+        userId: member.userId,
+        workspaceId: args.workspaceId,
+        agentName: args.codingAgent,
+      });
+    }
+    return result;
+  },
+});
+
+/**
+ * The review's status for `statecraft pr-review`, signed in as the user. The
+ * same fields the CI route's poll returns (`pollStatusByToken`).
+ */
+export const localStatus = query({
+  args: { runId: runIdArg },
+  handler: async (ctx, { runId }) => {
+    const row = await getRunOfKind(ctx, runId, KIND);
+    if (!row) return null;
+    await requireMembership(ctx, row.workspaceId, 'viewer');
+    return {
+      status: row.status,
+      currentPhase: row.currentPhase ?? null,
+      previewLinks: row.previewLinks,
+      lastError: row.lastError ?? null,
+      surveyedJourneyCount: row.surveyedJourneys.length,
+      updatedAt: row.updatedAt,
+      workspaceId: row.workspaceId,
+      dsBuildStatus: row.dsBuildStatus ?? null,
+    };
   },
 });
 
@@ -1334,10 +1495,19 @@ export const spawnJourneyImportChild = mutation({
       // ref independently, since it doesn't share the PR-review worker's
       // clone (different process lifetime), which is why the provider has
       // to travel with it rather than being re-derived.
-      repoSource: {
-        ...prReviewChildRepoSource(run),
-        ref: run.headSha,
-      },
+      // A review of a checkout on this machine renders from that folder, as
+      // the review read it.
+      ...(run.localCheckout
+        ? {
+            repoSource: { kind: 'folder' as const, label: run.repo },
+            folderLocalPath: run.localCheckout.path,
+          }
+        : {
+            repoSource: {
+              ...prReviewChildRepoSource(run),
+              ref: run.headSha,
+            },
+          }),
       designSystemId: childDesignSystemId,
       framework: run.framework,
       journeys: [],

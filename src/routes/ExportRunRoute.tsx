@@ -5,6 +5,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { RunOf } from '../../convex/lib/runs';
 import { AppShell } from '../components/AppShell';
+import { useFollowUpWithAgent } from '../components/runs/useCodingAgentRoute';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
 import { Button, Card, List, ListItem, Page, Row, Stack, Text, TextLink, type RunFact } from '../ui';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
@@ -122,6 +123,7 @@ export function ExportRunRoute() {
   const turns = useQuery(api.exportRuns.listTurns, { runId: rId });
   const cancel = useMutation(api.exportRuns.cancel);
   const refine = useMutation(api.exportRuns.submitRefinement);
+  const followUp = useFollowUpWithAgent(rId, 'export');
 
   // What this run opens, shown where the user looks to know where they are.
   // "PR · …" was hardcoded, so it was wrong in two cases: a folder-served run,
@@ -152,7 +154,7 @@ export function ExportRunRoute() {
           ) : run === null ? (
             <NotFound workspaceId={wsId} />
           ) : (
-            <Detail run={run} turns={turns ?? []} onCancel={() => cancel({ runId: rId })} onRefine={(text) => refine({ runId: rId, text })} />
+            <Detail run={run} turns={turns ?? []} onCancel={() => cancel({ runId: rId })} onRefine={(text) => followUp(() => refine({ runId: rId, text }))} />
           )}
         </Page>
       </Stack>

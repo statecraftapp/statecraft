@@ -12,6 +12,7 @@
 // `wrapUntrusted`.
 
 import { createAnthropic } from '../anthropicClient.js';
+import { convexBridgeChannel, findLocalAgentHandoff } from '../localAgentBridge.js';
 import type { ConvexClientWrapper, ClaimedFigmaRun } from '../convexClient.js';
 import { log } from '../log.js';
 import { parseDs } from '../yamlScope.js';
@@ -284,7 +285,12 @@ async function buildPhase(
   const minY = Math.min(...build.map((f) => f.box.y));
 
   const mutator = new FigmaProjectMutator(client, serviceToken, run._id, projectId);
-  const anthropic = createAnthropic(anthropicKey);
+  // The user's coding agent builds the frames when the run was handed to it.
+  // The Figma fetches and canvas writes stay here. See localAgentBridge.ts.
+  const localAgent = (await findLocalAgentHandoff(client, serviceToken, run._id))
+    ? convexBridgeChannel(client, serviceToken, run._id)
+    : null;
+  const anthropic = localAgent ? null : createAnthropic(anthropicKey);
   const systemPrompt = buildFigmaSystemPrompt({
     // File, plus the page/section when the URL was scoped to one: the model
     // should be told what it's actually looking at.
@@ -356,6 +362,7 @@ async function buildPhase(
       const normalized = normalizeNode(raw);
       const result = await runFigmaFrameAgent({
         anthropic,
+        localAgent,
         systemPrompt,
         frame: normalized,
         imageUrl: images[frame.nodeId] ?? null,

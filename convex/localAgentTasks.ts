@@ -1,0 +1,395 @@
+// Worker runs whose model part the user's own coding agent carries out.
+//
+// Component import, trace, Figma import, proposal, export and the PR-review
+// survey call a model with a set of tools. Without an Anthropic key, the user
+// can have their coding agent (Claude Code, Codex) do that part instead:
+//
+// 1. The run's `create` mutation is given `codingAgent` and calls
+//    `openLocalAgentHandoff`, in the same transaction as the run.
+// 2. The worker claims the run as usual and does everything that is not the
+//    model: cloning, page capture, Figma fetches, render checks, git writes.
+//    Where it would call the model, it publishes a task instead
+//    (`workerPublishTask`): its own system prompt, first message and tools.
+// 3. The user's agent, started by the desktop app, reads the task through
+//    `statecraft mcp` (`read_run_task`), and calls the task's tools
+//    (`call_run_tool`). The worker runs each call (`workerPoll`,
+//    `workerCompleteCall`) through the same code and mutations it uses with
+//    a key, so results land exactly as they would.
+// 4. The agent ends the task with `finish_run_task`. The worker carries on.
+//
+// The MCP tools are in `mcp.ts`. The worker side is
+// `services/journey-worker/src/localAgentBridge.ts`.
+
+import { v } from 'convex/values';
+import { internalMutation, internalQuery, mutation, query } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { requireMembership } from './workspaces';
+import { auth } from './auth';
+import { normalizeBearer, peekServiceToken, resolveServiceToken } from './serviceTokens';
+import { throwAppError } from './lib/appErrors';
+import { decideAgentTask, parseTaskTools, type AgentTaskView } from './lib/localAgentTask';
+
+const MAX_AGENT_NAME = 60;
+const MAX_SUMMARY = 2_000;
+const MAX_INPUT_CHARS = 400_000;
+const MAX_RESULT_CHARS = 400_000;
+const MAX_ERROR_CHARS = 4_000;
+
+type Fail = { ok: false; error: string };
+
+/**
+ * Hand the model part of a new run to the user's coding agent. Called by a
+ * run's `create` mutation, so the worker never sees the run without it.
+ */
+export async function openLocalAgentHandoff(
+  ctx: MutationCtx,
+  args: { runId: Id<'runs'>; userId: Id<'users'>; workspaceId: Id<'workspaces'>; agentName: string },
+): Promise<void> {
+  const name = args.agentName.trim().slice(0, MAX_AGENT_NAME) || 'Coding agent';
+  const existing = await ctx.db
+    .query('localAgentHandoffs')
+    .withIndex('by_run', (q) => q.eq('runId', args.runId))
+    .unique();
+  if (existing) {
+    await ctx.db.patch(existing._id, { agentName: name, agentError: undefined });
+    return;
+  }
+  await ctx.db.insert('localAgentHandoffs', {
+    runId: args.runId,
+    userId: args.userId,
+    workspaceId: args.workspaceId,
+    agentName: name,
+    createdAt: Date.now(),
+  });
+}
+
+/** Delete a run's handoff, its tasks and their calls. */
+export async function deleteLocalAgentHandoff(ctx: MutationCtx, runId: Id<'runs'>): Promise<void> {
+  const handoff = await handoffForRun(ctx, runId);
+  if (!handoff) return;
+  for (const status of ['open', 'finished', 'cancelled'] as const) {
+    const tasks = await ctx.db
+      .query('localAgentTasks')
+      .withIndex('by_handoff_status', (q) => q.eq('handoffId', handoff._id).eq('status', status))
+      .collect();
+    for (const task of tasks) {
+      for (const callStatus of ['pending', 'done'] as const) {
+        const calls = await ctx.db
+          .query('localAgentToolCalls')
+          .withIndex('by_task_status', (q) => q.eq('taskId', task._id).eq('status', callStatus))
+          .collect();
+        for (const call of calls) await ctx.db.delete(call._id);
+      }
+      await ctx.db.delete(task._id);
+    }
+  }
+  await ctx.db.delete(handoff._id);
+}
+
+async function handoffForRun(ctx: QueryCtx, runId: Id<'runs'>) {
+  return await ctx.db
+    .query('localAgentHandoffs')
+    .withIndex('by_run', (q) => q.eq('runId', runId))
+    .unique();
+}
+
+/**
+ * The handoff a run's tasks go to. A PR review's render runs use their
+ * parent's, so one agent session carries out the survey and every render.
+ */
+async function handoffServing(ctx: QueryCtx, runId: Id<'runs'>) {
+  const own = await handoffForRun(ctx, runId);
+  if (own) return own;
+  const run = await ctx.db.get(runId);
+  if (run?.kind === 'journeyImport' && run.prReviewParentId) {
+    return await handoffForRun(ctx, run.prReviewParentId);
+  }
+  return null;
+}
+
+async function oldestOpenTask(ctx: QueryCtx, handoffId: Id<'localAgentHandoffs'>) {
+  return await ctx.db
+    .query('localAgentTasks')
+    .withIndex('by_handoff_status', (q) => q.eq('handoffId', handoffId).eq('status', 'open'))
+    .order('asc')
+    .first();
+}
+
+// ------------------------------------------------------------ worker side
+
+async function requireWorker(ctx: MutationCtx, serviceToken: string) {
+  const resolved = await resolveServiceToken(ctx, normalizeBearer(serviceToken));
+  if (!resolved || resolved.scopes.length === 0) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
+}
+
+async function peekWorker(ctx: QueryCtx, serviceToken: string) {
+  const row = await peekServiceToken(ctx, normalizeBearer(serviceToken));
+  if (!row) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
+}
+
+/** Is the model part of this run carried out by the user's coding agent? */
+export const workerHandoff = query({
+  args: { serviceToken: v.string(), runId: v.id('runs') },
+  handler: async (ctx, { serviceToken, runId }) => {
+    await peekWorker(ctx, serviceToken);
+    const handoff = await handoffServing(ctx, runId);
+    return handoff ? { handoffId: handoff._id, agentName: handoff.agentName } : null;
+  },
+});
+
+/** Publish one model task. Ends any task this run left open. */
+export const workerPublishTask = mutation({
+  args: {
+    serviceToken: v.string(),
+    runId: v.id('runs'),
+    title: v.string(),
+    instructions: v.string(),
+    message: v.string(),
+    tools: v.string(),
+    imageUrl: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    await requireWorker(ctx, args.serviceToken);
+    const handoff = await handoffServing(ctx, args.runId);
+    if (!handoff) throwAppError('NOT_FOUND', { resource: 'run', message: 'This run is not handed to a coding agent.' });
+    const stale = await ctx.db
+      .query('localAgentTasks')
+      .withIndex('by_run', (q) => q.eq('runId', args.runId))
+      .collect();
+    const now = Date.now();
+    for (const t of stale) {
+      if (t.status === 'open') await ctx.db.patch(t._id, { status: 'cancelled', updatedAt: now });
+    }
+    return await ctx.db.insert('localAgentTasks', {
+      handoffId: handoff._id,
+      runId: args.runId,
+      status: 'open',
+      title: args.title.slice(0, 200),
+      instructions: args.instructions,
+      message: args.message,
+      tools: args.tools,
+      imageUrl: args.imageUrl,
+      createdAt: now,
+      updatedAt: now,
+    });
+  },
+});
+
+/** The task's state and the calls waiting for the worker to run them. */
+export const workerPoll = query({
+  args: { serviceToken: v.string(), taskId: v.id('localAgentTasks') },
+  handler: async (ctx, { serviceToken, taskId }) => {
+    await peekWorker(ctx, serviceToken);
+    const task = await ctx.db.get(taskId);
+    if (!task) return null;
+    const handoff = await ctx.db.get(task.handoffId);
+    const calls = await ctx.db
+      .query('localAgentToolCalls')
+      .withIndex('by_task_status', (q) => q.eq('taskId', taskId).eq('status', 'pending'))
+      .order('asc')
+      .take(20);
+    return {
+      status: task.status,
+      summary: task.summary ?? null,
+      createdAt: task.createdAt,
+      lastSeenAt: handoff?.lastSeenAt ?? null,
+      agentName: handoff?.agentName ?? 'Coding agent',
+      agentError: handoff?.agentError ?? null,
+      calls: calls.map((c) => ({ callId: c._id, name: c.name, input: c.input })),
+    };
+  },
+});
+
+export const workerCompleteCall = mutation({
+  args: {
+    serviceToken: v.string(),
+    callId: v.id('localAgentToolCalls'),
+    result: v.string(),
+    isError: v.boolean(),
+  },
+  handler: async (ctx, { serviceToken, callId, result, isError }) => {
+    await requireWorker(ctx, serviceToken);
+    const call = await ctx.db.get(callId);
+    if (!call || call.status === 'done') return;
+    await ctx.db.patch(callId, {
+      status: 'done',
+      result: result.slice(0, MAX_RESULT_CHARS),
+      isError,
+    });
+  },
+});
+
+export const workerEndTask = mutation({
+  args: {
+    serviceToken: v.string(),
+    taskId: v.id('localAgentTasks'),
+    status: v.union(v.literal('finished'), v.literal('cancelled')),
+  },
+  handler: async (ctx, { serviceToken, taskId, status }) => {
+    await requireWorker(ctx, serviceToken);
+    const task = await ctx.db.get(taskId);
+    if (!task || task.status !== 'open') return;
+    await ctx.db.patch(taskId, { status, updatedAt: Date.now() });
+  },
+});
+
+// ------------------------------------------------- agent side (MCP tools)
+
+async function ownHandoff(
+  ctx: QueryCtx,
+  userId: Id<'users'>,
+  runId: string,
+): Promise<{ ok: true; handoff: Doc<'localAgentHandoffs'> } | Fail> {
+  const id = ctx.db.normalizeId('runs', runId);
+  const handoff = id ? await handoffForRun(ctx, id) : null;
+  if (!handoff) return { ok: false, error: 'No run with that runId is waiting for a coding agent.' };
+  if (handoff.userId !== userId) return { ok: false, error: 'That run belongs to someone else.' };
+  return { ok: true, handoff };
+}
+
+/** What the agent should do now. Records that it is still there. */
+export const _agentTask = internalMutation({
+  args: { userId: v.id('users'), runId: v.string() },
+  handler: async (ctx, { userId, runId }): Promise<AgentTaskView<Id<'localAgentTasks'>> | Fail> => {
+    const own = await ownHandoff(ctx, userId, runId);
+    if (!own.ok) return own;
+    await ctx.db.patch(own.handoff._id, { lastSeenAt: Date.now(), agentError: undefined });
+    const run = await ctx.db.get(own.handoff.runId);
+    const task = await oldestOpenTask(ctx, own.handoff._id);
+    return decideAgentTask(run, task);
+  },
+});
+
+export const _agentCall = internalMutation({
+  args: {
+    userId: v.id('users'),
+    runId: v.string(),
+    taskId: v.string(),
+    name: v.string(),
+    input: v.any(),
+  },
+  handler: async (ctx, args): Promise<{ ok: true; callId: Id<'localAgentToolCalls'> } | Fail> => {
+    const own = await ownHandoff(ctx, args.userId, args.runId);
+    if (!own.ok) return own;
+    await ctx.db.patch(own.handoff._id, { lastSeenAt: Date.now() });
+    const taskId = ctx.db.normalizeId('localAgentTasks', args.taskId);
+    const task = taskId ? await ctx.db.get(taskId) : null;
+    if (!task || task.handoffId !== own.handoff._id) {
+      return { ok: false, error: 'No task with that taskId on this run. Call read_run_task.' };
+    }
+    if (task.status !== 'open') {
+      return { ok: false, error: 'That task has ended. Call read_run_task for the next one.' };
+    }
+    const names = parseTaskTools(task.tools).map((t) => t.name);
+    if (!names.includes(args.name)) {
+      return { ok: false, error: `This task has no tool "${args.name}". Its tools are: ${names.join(', ')}.` };
+    }
+    const input = JSON.stringify(args.input ?? {});
+    if (input.length > MAX_INPUT_CHARS) {
+      return { ok: false, error: `The input is too large (${input.length} characters, at most ${MAX_INPUT_CHARS}).` };
+    }
+    const callId = await ctx.db.insert('localAgentToolCalls', {
+      taskId: task._id,
+      name: args.name,
+      input,
+      status: 'pending',
+      createdAt: Date.now(),
+    });
+    return { ok: true, callId };
+  },
+});
+
+export const _agentCallResult = internalQuery({
+  args: { userId: v.id('users'), callId: v.string() },
+  handler: async (ctx, { userId, callId }) => {
+    const id = ctx.db.normalizeId('localAgentToolCalls', callId);
+    const call = id ? await ctx.db.get(id) : null;
+    if (!call) return { ok: false as const, error: 'No tool call with that callId.' };
+    const task = await ctx.db.get(call.taskId);
+    const handoff = task ? await ctx.db.get(task.handoffId) : null;
+    if (!task || !handoff || handoff.userId !== userId) {
+      return { ok: false as const, error: 'No tool call with that callId.' };
+    }
+    if (call.status === 'pending') {
+      if (task.status !== 'open') {
+        return { ok: false as const, error: 'The task ended before this call ran. Call read_run_task.' };
+      }
+      return { ok: true as const, done: false as const };
+    }
+    return { ok: true as const, done: true as const, result: call.result ?? '', isError: call.isError ?? false };
+  },
+});
+
+export const _agentFinish = internalMutation({
+  args: { userId: v.id('users'), runId: v.string(), taskId: v.string(), summary: v.string() },
+  handler: async (ctx, args): Promise<{ ok: true } | Fail> => {
+    const own = await ownHandoff(ctx, args.userId, args.runId);
+    if (!own.ok) return own;
+    const now = Date.now();
+    await ctx.db.patch(own.handoff._id, { lastSeenAt: now });
+    const taskId = ctx.db.normalizeId('localAgentTasks', args.taskId);
+    const task = taskId ? await ctx.db.get(taskId) : null;
+    if (!task || task.handoffId !== own.handoff._id) {
+      return { ok: false, error: 'No task with that taskId on this run.' };
+    }
+    if (task.status === 'open') {
+      await ctx.db.patch(task._id, {
+        status: 'finished',
+        summary: args.summary.trim().slice(0, MAX_SUMMARY),
+        updatedAt: now,
+      });
+    }
+    return { ok: true };
+  },
+});
+
+// -------------------------------------------------------- browser (public)
+
+/** Who carries out the model part of this run, if a coding agent does. */
+export const forRun = query({
+  args: { runId: v.id('runs') },
+  handler: async (ctx, { runId }) => {
+    const handoff = await handoffForRun(ctx, runId);
+    if (!handoff) return null;
+    try {
+      await requireMembership(ctx, handoff.workspaceId, 'viewer');
+    } catch {
+      return null;
+    }
+    return { name: handoff.agentName, lastSeenAt: handoff.lastSeenAt ?? null };
+  },
+});
+
+/**
+ * The desktop app starts the user's coding agent on this run. Clears what an
+ * earlier agent session reported when it ended.
+ */
+export const attachAgent = mutation({
+  args: { runId: v.id('runs') },
+  handler: async (ctx, { runId }) => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
+    const handoff = await handoffForRun(ctx, runId);
+    if (!handoff || handoff.userId !== userId) return;
+    await ctx.db.patch(handoff._id, { agentError: undefined, lastSeenAt: Date.now() });
+  },
+});
+
+/**
+ * The desktop app reports that the coding agent session ended. The worker
+ * fails any open task with `error`, instead of waiting for an agent that is
+ * no longer there.
+ */
+export const reportAgentStopped = mutation({
+  args: { runId: v.id('runs'), error: v.optional(v.string()) },
+  handler: async (ctx, { runId, error }) => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
+    const handoff = await handoffForRun(ctx, runId);
+    if (!handoff || handoff.userId !== userId) return;
+    const message =
+      error?.trim().slice(0, MAX_ERROR_CHARS) || 'The coding agent stopped before it finished the task.';
+    await ctx.db.patch(handoff._id, { agentError: message });
+  },
+});

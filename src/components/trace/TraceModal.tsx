@@ -11,6 +11,7 @@ import { ErrorBanner } from '../ErrorBanner';
 import { OutboundModalShell } from '../outbound/OutboundModalShell';
 import { Button, Field, FieldLabel, Input, Row, Select, Stack, Text, Textarea } from '../../ui';
 import { isSelectableDesignSystem } from '../../adapters/designSystemVisibility';
+import { useCodingAgentRoute } from '../runs/useCodingAgentRoute';
 
 // Trace (issue #225): capture any live web page and rebuild it as a frame in
 // the user's design system — not a clone of the source's look. Opened from the
@@ -31,6 +32,7 @@ export function TraceModal({
   onClose: () => void;
 }) {
   const create = useMutation(api.traceRuns.create);
+  const agentRoute = useCodingAgentRoute();
   const navigate = useNavigate();
   const { adapters } = useDesignSystem();
 
@@ -86,7 +88,9 @@ export function TraceModal({
           destination === 'existing' && project
             ? { kind: 'existing-project', projectId: project.id as Id<'projects'> }
             : { kind: 'new-project', designSystemId: effectiveDsId as Id<'designSystems'> },
+        codingAgent: agentRoute.codingAgentName,
       });
+      if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'trace');
       navigate({ to: '/w/$workspaceId/trace/$runId', params: { workspaceId, runId } });
     } catch (err) {
       handleError(err, 'Failed to start trace');

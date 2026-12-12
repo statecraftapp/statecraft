@@ -40,6 +40,30 @@ pub enum LocalAgentTaskKind {
     HandoffCode,
     ComponentEdits,
     EditorChat,
+    // Worker runs whose model part the agent carries out in place of an
+    // Anthropic key. The worker does the rest. See [`is_worker_task`].
+    ComponentImport,
+    Trace,
+    FigmaImport,
+    Proposal,
+    Export,
+    PrReview,
+}
+
+/// A worker run whose model part the agent carries out: it reads each task
+/// with `read_run_task`, calls the task's tools with `call_run_tool`, and
+/// ends it with `finish_run_task` (`convex/localAgentTasks.ts`). It needs no
+/// folder and no file tools: the worker runs every tool.
+pub fn is_worker_task(kind: LocalAgentTaskKind) -> bool {
+    matches!(
+        kind,
+        LocalAgentTaskKind::ComponentImport
+            | LocalAgentTaskKind::Trace
+            | LocalAgentTaskKind::FigmaImport
+            | LocalAgentTaskKind::Proposal
+            | LocalAgentTaskKind::Export
+            | LocalAgentTaskKind::PrReview
+    )
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -67,6 +91,10 @@ pub struct LocalAgentTaskOptions {
     /// Branch of `repo_url`. `None` uses the repository's default branch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_branch: Option<String>,
+    /// The Statecraft run whose model part the agent carries out, for the
+    /// kinds [`is_worker_task`] covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statecraft_run_id: Option<String>,
 }
 
 /// Where a repository given by address is cloned for a coding-agent import:
@@ -620,7 +648,40 @@ fn build_task_prompt(
                  Reply concisely in Markdown.\n\nRequest:\n{user_request}"
             )
         }
+        LocalAgentTaskKind::ComponentImport
+        | LocalAgentTaskKind::Trace
+        | LocalAgentTaskKind::FigmaImport
+        | LocalAgentTaskKind::Proposal
+        | LocalAgentTaskKind::Export
+        | LocalAgentTaskKind::PrReview => worker_task_prompt(task),
     }
+}
+
+/// What a worker run is, in the prompt.
+fn worker_task_label(kind: LocalAgentTaskKind) -> &'static str {
+    match kind {
+        LocalAgentTaskKind::ComponentImport => "component import",
+        LocalAgentTaskKind::Trace => "trace",
+        LocalAgentTaskKind::FigmaImport => "Figma import",
+        LocalAgentTaskKind::Proposal => "implementation plan",
+        LocalAgentTaskKind::Export => "code export",
+        LocalAgentTaskKind::PrReview => "pull request review",
+        _ => "run",
+    }
+}
+
+/// The prompt for a worker run: read each task Statecraft publishes, do it
+/// with the task's tools, and finish it. See [`is_worker_task`].
+fn worker_task_prompt(task: &LocalAgentTaskOptions) -> String {
+    let run = json_quote(task.statecraft_run_id.as_deref().map(str::trim).unwrap_or(""));
+    let label = worker_task_label(task.kind);
+    format!(
+        "Carry out the model part of the Statecraft {label} run {run} using the `statecraft` MCP server. Statecraft does the rest of the run. \
+         1) Call `read_run_task` with {{ \"runId\": {run} }}. Call it again each time it says \"waiting\". \
+         2) When it returns a task, follow the task's instructions. Call the task's tools only through `call_run_tool`, with the runId, the taskId, the tool name and its input. When a call is still running, call `wait_run_tool` with its callId. \
+         3) When the task is done, call `finish_run_task` with the runId, the taskId and a one-line summary. Then go back to step 1. \
+         4) Stop when `read_run_task` says \"stop\". Do not read or change files on this computer."
+    )
 }
 
 fn percent_encode_query(s: &str) -> String {
@@ -696,6 +757,7 @@ fn initial_detail_for(task_kind: LocalAgentTaskKind, repo_name: &str, is_scratch
         LocalAgentTaskKind::HandoffCode => format!("Reading design and implementing in {repo_name}"),
         LocalAgentTaskKind::ComponentEdits => format!("Reading pending component edits for {repo_name}"),
         LocalAgentTaskKind::EditorChat => "Reading project states on canvas".to_string(),
+        kind => format!("Waiting for Statecraft to prepare the {}", worker_task_label(kind)),
     }
 }
 
@@ -719,6 +781,7 @@ fn external_detail_for(task_kind: LocalAgentTaskKind, app_label: &str) -> String
         LocalAgentTaskKind::EditorChat => format!(
             "Press Enter in {app_label} to run the request against the open project."
         ),
+        kind => format!("Press Enter in {app_label} to carry out the {}.", worker_task_label(kind)),
     }
 }
 
@@ -734,6 +797,11 @@ pub fn start(
     let label = client_label_for(&spec.client_id)?;
     let task_kind = spec.task.kind;
 
+    if is_worker_task(task_kind)
+        && spec.task.statecraft_run_id.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        bail!("This task needs the Statecraft run it belongs to.");
+    }
     let fetch = repo_to_fetch(spec.folder.as_deref(), &spec.task);
     let (folder, is_scratch) = match spec.folder.as_deref() {
         Some(raw) if !raw.as_os_str().is_empty() => (validate_import_folder(raw)?, false),
@@ -742,7 +810,7 @@ pub fn start(
         _ if matches!(
             task_kind,
             LocalAgentTaskKind::EditorChat | LocalAgentTaskKind::HandoffPlan
-        ) =>
+        ) || is_worker_task(task_kind) =>
         {
             (ensure_agent_scratch_dir()?, true)
         }
@@ -752,6 +820,7 @@ pub fn start(
     let repo_name = if is_scratch {
         match task_kind {
             LocalAgentTaskKind::EditorChat => "Canvas chat".to_string(),
+            kind if is_worker_task(kind) => "Statecraft run".to_string(),
             _ => "Statecraft project".to_string(),
         }
     } else {
@@ -1045,6 +1114,23 @@ fn configure_claude_args(
                 "mcp__statecraft__get_render_errors",
             ]);
         }
+        // Every tool runs in the worker, so the agent gets no file tools.
+        LocalAgentTaskKind::ComponentImport
+        | LocalAgentTaskKind::Trace
+        | LocalAgentTaskKind::FigmaImport
+        | LocalAgentTaskKind::Proposal
+        | LocalAgentTaskKind::Export
+        | LocalAgentTaskKind::PrReview => {
+            cmd.args([
+                "--tools",
+                "",
+                "--allowedTools",
+                "mcp__statecraft__read_run_task",
+                "mcp__statecraft__call_run_tool",
+                "mcp__statecraft__wait_run_tool",
+                "mcp__statecraft__finish_run_task",
+            ]);
+        }
     }
 
     cmd.args(["--", prompt]);
@@ -1062,7 +1148,13 @@ fn configure_codex_args(
         | LocalAgentTaskKind::ComponentEdits => "workspace-write",
         LocalAgentTaskKind::JourneyImport
         | LocalAgentTaskKind::HandoffPlan
-        | LocalAgentTaskKind::EditorChat => "read-only",
+        | LocalAgentTaskKind::EditorChat
+        | LocalAgentTaskKind::ComponentImport
+        | LocalAgentTaskKind::Trace
+        | LocalAgentTaskKind::FigmaImport
+        | LocalAgentTaskKind::Proposal
+        | LocalAgentTaskKind::Export
+        | LocalAgentTaskKind::PrReview => "read-only",
     };
     cmd.args(["exec", "--json", "--sandbox", sandbox]);
     if !folder.join(".git").exists() {
@@ -1453,6 +1545,19 @@ fn finalize_task_verdict(
                 snap.headline = "No response from coding agent.".to_string();
                 snap.error = Some("The coding agent returned an empty reply.".to_string());
             }
+        }
+        // The run's own page shows what was built. The agent's part is done
+        // once it stops cleanly: Statecraft told it there is no more work.
+        LocalAgentTaskKind::ComponentImport
+        | LocalAgentTaskKind::Trace
+        | LocalAgentTaskKind::FigmaImport
+        | LocalAgentTaskKind::Proposal
+        | LocalAgentTaskKind::Export
+        | LocalAgentTaskKind::PrReview => {
+            snap.state = LocalAgentRunState::Succeeded;
+            snap.phase = LocalAgentPhase::Publish;
+            snap.headline = "Finished its part of the run.".to_string();
+            snap.detail = None;
         }
     }
 }
@@ -2674,5 +2779,41 @@ mod tests {
         assert!(prompt.contains("`start_journey_import`"), "{prompt}");
         assert!(prompt.contains(r#"journeyName "Checkout""#), "{prompt}");
         assert!(prompt.contains("`finish_import`"), "{prompt}");
+    }
+
+    #[test]
+    fn worker_kinds_read_from_the_desktop_app_and_need_no_folder() {
+        let task: LocalAgentTaskOptions =
+            serde_json::from_str(r#"{"kind":"pr_review","statecraftRunId":"k57run"}"#).unwrap();
+        assert_eq!(task.kind, LocalAgentTaskKind::PrReview);
+        assert_eq!(task.statecraft_run_id.as_deref(), Some("k57run"));
+        for kind in ["component_import", "trace", "figma_import", "proposal", "export", "pr_review"] {
+            let task: LocalAgentTaskOptions = serde_json::from_value(json!({ "kind": kind })).unwrap();
+            assert!(is_worker_task(task.kind), "{kind}");
+        }
+        assert!(!is_worker_task(LocalAgentTaskKind::EditorChat));
+    }
+
+    #[test]
+    fn worker_prompt_names_the_run_and_the_task_tools() {
+        let task = LocalAgentTaskOptions {
+            kind: LocalAgentTaskKind::Trace,
+            statecraft_run_id: Some("k57\"run".into()),
+            ..Default::default()
+        };
+        let agent = PromptAgent { label: "Claude Code", folder_name: "Statecraft run" };
+        let prompt = build_task_prompt(None, &task, None, true, &agent);
+        assert!(prompt.contains("trace run"), "{prompt}");
+        assert!(prompt.contains(r#"{ "runId": "k57\"run" }"#), "{prompt}");
+        for tool in ["`read_run_task`", "`call_run_tool`", "`wait_run_tool`", "`finish_run_task`"] {
+            assert!(prompt.contains(tool), "{tool}: {prompt}");
+        }
+    }
+
+    #[test]
+    fn a_worker_task_succeeds_when_the_agent_stops_cleanly() {
+        let mut snap = blank_snapshot(LocalAgentTaskKind::Export);
+        finalize_task_verdict(&mut snap, &StreamTracker::default(), LocalAgentTaskKind::Export);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
     }
 }

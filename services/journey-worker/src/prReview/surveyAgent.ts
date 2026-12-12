@@ -29,6 +29,7 @@ import { isSafeKeyFile } from '../untrusted.js';
 import { applyConversationCacheBreakpoints } from '../cacheBreakpoints.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
+import { convexBridgeChannel, findLocalAgentHandoff, runTaskWithLocalAgent } from '../localAgentBridge.js';
 
 const MODEL = 'claude-opus-5';
 const MAX_TOKENS = 32_000;
@@ -90,7 +91,6 @@ export async function runPrSurvey(opts: {
   attemptId: string;
   turnIndex: { next: number };
 }): Promise<PrSurveyResult> {
-  const anthropic = createAnthropic(opts.anthropicApiKey);
   const parsedDiff = parseDiffFiles(opts.diffText);
   const journeys: AffectedJourney[] = [];
   const usedSlugs = new Set<string>();
@@ -106,6 +106,46 @@ export async function runPrSurvey(opts: {
     },
     turnIndex: opts.turnIndex,
   });
+
+  // The user's coding agent carries out the survey when the run was handed to
+  // it. Same prompt, same tools. See localAgentBridge.ts.
+  if (await findLocalAgentHandoff(opts.client, opts.serviceToken, opts.runId)) {
+    let superseded = false;
+    const done = await runTaskWithLocalAgent({
+      channel: convexBridgeChannel(opts.client, opts.serviceToken, opts.runId),
+      title: 'Find the journeys this change affects',
+      systemPrompt: opts.systemPrompt,
+      userMessage: opts.userMessage,
+      tools: tools.map((t) => ({ ...t, jsonSchema: t.inputSchema })),
+      isCancelled: async () => {
+        const s = await pollStatusSafely('prReview:local-agent', opts.runId, () =>
+          opts.client.getPrReviewRunStatus(opts.serviceToken, opts.runId),
+        );
+        superseded = !!s && s.attemptId !== null && s.attemptId !== opts.attemptId;
+        return s?.status === 'cancel_requested' || superseded;
+      },
+      appendTurn: async (role, content) => {
+        await opts.client.appendPrReviewTurn(opts.serviceToken, opts.runId, opts.attemptId, {
+          turnIndex: opts.turnIndex.next++,
+          role,
+          kind: 'message',
+          content,
+        });
+      },
+      logLabel: String(opts.runId),
+    });
+    return {
+      iterations: done.iterations,
+      stopReason: superseded ? 'superseded' : done.cancelled ? 'cancelled' : 'end_turn',
+      cancelled: done.cancelled && !superseded,
+      superseded,
+      journeys,
+      model: MODEL,
+      usage: emptyUsage(),
+    };
+  }
+
+  const anthropic = createAnthropic(opts.anthropicApiKey);
 
   // Cache markers on the last tool + the system prompt, plus rolling markers on
   // the conversation itself (see cacheBreakpoints.ts). 5m is enough here: the

@@ -22,6 +22,7 @@
 // (preview + PR) lives in `designSystemPreviewRuns.ts` and `exportRuns.ts`.
 
 import { v } from 'convex/values';
+import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
@@ -186,8 +187,11 @@ export const create = mutation({
     workspaceId: v.id('workspaces'),
     designSystemId: v.id('designSystems'),
     componentName: v.string(),
+    // The name of the user's coding agent, when it carries out the model
+    // part in place of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
-  handler: async (ctx, { workspaceId, designSystemId, componentName }) => {
+  handler: async (ctx, { workspaceId, designSystemId, componentName , codingAgent }) => {
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
     const name = componentName.trim();
@@ -235,6 +239,9 @@ export const create = mutation({
       createdAt: now,
       updatedAt: now,
     });
+    if (codingAgent) {
+      await openLocalAgentHandoff(ctx, { runId, userId: member.userId, workspaceId, agentName: codingAgent });
+    }
     return { alreadyEditing: false as const, projectId: null, runId };
   },
 });

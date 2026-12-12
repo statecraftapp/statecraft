@@ -1735,7 +1735,7 @@ pub async fn start_local_agent_import(
         None if matches!(
             task_opts.kind,
             LocalAgentTaskKind::EditorChat | LocalAgentTaskKind::HandoffPlan
-        ) =>
+        ) || statecraft_sync_core::local_agent_run::is_worker_task(task_opts.kind) =>
         {
             None
         }

@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
@@ -91,6 +92,9 @@ export const create = mutation({
     framework: v.union(v.literal('react'), v.literal('vue')),
     // The pasted Figma file URL (or bare key). Parsed server-side.
     figmaUrl: v.string(),
+    // The name of the user's coding agent, when it builds the frames in
+    // place of an Anthropic key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     await assertFigmaAccess(ctx);
@@ -147,6 +151,14 @@ export const create = mutation({
       createdAt: now,
       updatedAt: now,
     });
+    if (args.codingAgent) {
+      await openLocalAgentHandoff(ctx, {
+        runId,
+        userId: member.userId,
+        workspaceId: args.workspaceId,
+        agentName: args.codingAgent,
+      });
+    }
     return { runId };
   },
 });
