@@ -1,11 +1,22 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { ownScratchUrl } from '../serve';
 
-const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'sc-root-')));
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const root = realpathSync(tempDir('sc-root-'));
 const scratch = path.join(root, '.statecraft-live-build', 'live');
 mkdirSync(scratch, { recursive: true });
 

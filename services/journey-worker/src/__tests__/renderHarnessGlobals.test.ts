@@ -1,13 +1,24 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { renderDsComponents } from '../renderHarness';
+
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 test('a flag the bundle sets on globalThis and reads by bare name loads', async () => {
   // vue-i18n's feature flags work this way: set on `globalThis` when unset, then read bare.
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-harness-globals-'));
+  const dir = tempDir('sc-harness-globals-');
   const bundle = path.join(dir, 'bundle.js');
   writeFileSync(
     bundle,
@@ -25,7 +36,7 @@ test('a flag the bundle sets on globalThis and reads by bare name loads', async 
 });
 
 test('a name the bundle never set still fails with the original error', async () => {
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-harness-globals-'));
+  const dir = tempDir('sc-harness-globals-');
   const bundle = path.join(dir, 'bundle.js');
   writeFileSync(
     bundle,
@@ -43,7 +54,7 @@ test('a name the bundle never set still fails with the original error', async ()
 
 test("a module's own binding with a browser global's name loads", async () => {
   // Vue's runtime declares `const Text`, and jsdom has a global `Text`.
-  const dir = mkdtempSync(path.join(tmpdir(), 'sc-harness-globals-'));
+  const dir = tempDir('sc-harness-globals-');
   writeFileSync(path.join(dir, 'chunk.js'), 'export const Text = Symbol.for("v-txt");\nexport const Node = 1;\n');
   const bundle = path.join(dir, 'bundle.js');
   writeFileSync(

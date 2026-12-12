@@ -1,12 +1,23 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { addFrameSources, checkClassScanner, insertAfterLeadingImports } from '../frameSources';
 import { DriverError } from '../types';
 
-const dir = mkdtempSync(path.join(tmpdir(), 'sc-frame-sources-'));
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const dir = tempDir('sc-frame-sources-');
 const style = path.join(dir, 'globals.css');
 writeFileSync(style, '');
 const other = path.join(dir, 'other.css');
@@ -23,7 +34,7 @@ test('tailwind4 adds @source to build.styles files only', () => {
 
 test('tailwind4 4.1 or later leaves Statecraft\'s output folder out of its scan', () => {
   const tailwind = (version: string) => {
-    const root = mkdtempSync(path.join(tmpdir(), 'sc-tw-'));
+    const root = tempDir('sc-tw-');
     mkdirSync(path.join(root, 'node_modules', 'tailwindcss'), { recursive: true });
     mkdirSync(path.join(root, 'scratch'));
     writeFileSync(path.join(root, 'node_modules', 'tailwindcss', 'package.json'), JSON.stringify({ version }));

@@ -1,13 +1,24 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { after } from 'node:test';
 import { ownRuntimeWarning, planPeers } from '../peers';
+
+// Temporary folders made by these tests. They are removed when the file's tests end.
+const tempDirs: string[] = [];
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(path.join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
 
 /** A repo folder with `vue` installed at the version given. */
 function repoWithVue(version: string): string {
-  const root = mkdtempSync(path.join(tmpdir(), 'sc-peers-'));
+  const root = tempDir('sc-peers-');
   writeFileSync(path.join(root, 'package.json'), '{"name":"app"}');
   const dir = path.join(root, 'node_modules', 'vue');
   mkdirSync(dir, { recursive: true });

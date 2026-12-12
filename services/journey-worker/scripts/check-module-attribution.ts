@@ -37,7 +37,7 @@
  * Part of `npm run check`.
  */
 
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import babel from '@babel/standalone';
@@ -63,6 +63,7 @@ function emit(path: string, source: string, originalFilename: string): void {
 }
 
 const root = mkdtempSync(join(tmpdir(), 'sc-module-attribution-'));
+process.on('exit', () => rmSync(root, { recursive: true, force: true }));
 
 // 1. Entry throws in its own module body: v3-admin-vite's `useDevice.ts:4`.
 const entryDir = join(root, 'entry');

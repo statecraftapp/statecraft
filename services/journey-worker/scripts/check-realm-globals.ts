@@ -24,7 +24,7 @@
  * find the root `node_modules` and fail.
  */
 
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { JSDOM } from 'jsdom';
@@ -216,6 +216,7 @@ for (const n of ['fetch', 'WebSocket']) {
 // Vite-built libraries emit it routinely; @nuxt/ui has 8 occurrences.
 {
   const dir = mkdtempSync(join(tmpdir(), 'sc-importmeta-'));
+  process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
   writeFileSync(
     join(dir, 'bundle.js'),
     [
