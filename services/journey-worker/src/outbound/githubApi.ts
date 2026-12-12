@@ -172,6 +172,9 @@ export interface WriteEntry {
   path: string;
   // Present for create/update; absent means "delete this path".
   content?: string;
+  // 'base64' when `content` is already base64, as for a copied image.
+  // Absent means UTF-8 text.
+  encoding?: 'base64';
   deleted?: boolean;
 }
 
@@ -250,7 +253,7 @@ export async function commitAndOpenPr(args: {
       continue;
     }
     const blob = (await ghFetch('POST', `${repoBase}/git/blobs`, accessToken, {
-      content: Buffer.from(f.content ?? '', 'utf8').toString('base64'),
+      content: f.encoding === 'base64' ? f.content ?? '' : Buffer.from(f.content ?? '', 'utf8').toString('base64'),
       encoding: 'base64',
     })) as { sha: string };
     treeEntries.push({ path: f.path, mode: '100644', type: 'blob', sha: blob.sha });

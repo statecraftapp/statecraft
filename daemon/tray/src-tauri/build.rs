@@ -1,6 +1,6 @@
 // Register an app ACL manifest listing every `#[tauri::command]` we expose.
 //
-// Issue #221: once the main window loads the hosted editor as remote content,
+// Issue #221: once the main window loads the editor as remote content,
 // Tauri's IPC authority runs the ACL check on every invoke from that origin
 // (`!is_local` always gates). App commands are only reachable from a remote
 // origin if a capability grants an app-namespace permission for them, and

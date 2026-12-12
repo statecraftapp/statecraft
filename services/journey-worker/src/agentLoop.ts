@@ -40,7 +40,7 @@ const MAX_ITERATIONS = 200;
 export interface AgentRunResult {
   iterations: number;
   stopReason: string | null;
-  // The model that produced this usage, used for credit cost estimation.
+  // The model that produced this usage, used for cost estimation.
   model: string;
   usage: {
     input_tokens: number;

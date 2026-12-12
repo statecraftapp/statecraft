@@ -322,6 +322,8 @@ const INHERITED_ENV = [
   'COREPACK_HOME', 'COREPACK_DEFAULT_TO_LATEST', 'FNM_DIR', 'NVM_DIR', 'VOLTA_HOME',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
+  // Where the Docker image keeps Chromium when built with WITH_CHROMIUM=1.
+  'PLAYWRIGHT_BROWSERS_PATH',
   // Set by a parent that already enriched PATH, so `statecraft sync` skips
   // the login-shell probe on every restart.
   'STATECRAFT_PATH_ENRICHED',

@@ -3,14 +3,14 @@
 // and, since issue #244, component import and preview build, which extend
 // component editing (#164) to folder-imported design systems.
 //
-// The daemon on the user's machine serves the chosen folder's files to the Fly
-// worker over a run-scoped relay socket. Two independent sides connect to the
+// The daemon on the user's machine serves the chosen folder's files to the
+// agent worker over a run-scoped relay socket. Two independent sides connect to the
 // always-on relay and it bridges them by `runId`:
 //
 //   - the serve side (the user's daemon) authenticates with a short-lived
 //     rendezvous secret minted per run (user-JWT gated, run-ownership checked);
-//   - the worker side (the Fly machine) authenticates with its `journey:run`
-//     service token + the run's current `attemptId`.
+//   - the worker side authenticates with its `journey:run` service token + the
+//     run's current `attemptId`.
 //
 // The relay calls `_verifyFolderRelay` (via `POST /api/folder-relay/verify`) for
 // each side and only bridges a serve+worker pair that name the same run and each

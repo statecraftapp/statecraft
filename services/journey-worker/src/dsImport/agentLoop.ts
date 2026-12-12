@@ -32,7 +32,7 @@ const MAX_ITERATIONS = 100;
 export interface DsAgentResult {
   iterations: number;
   stopReason: string | null;
-  // The model that produced this usage, used for credit cost estimation.
+  // The model that produced this usage, used for cost estimation.
   model: string;
   usage: {
     input_tokens: number;

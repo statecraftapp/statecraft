@@ -75,6 +75,15 @@ RUN useradd --system --uid 1500 --user-group --create-home --home-dir /home/stat
 COPY --from=cli /statecraft /usr/local/bin/statecraft
 COPY --from=bundle /root/.statecraft/local/bin /opt/statecraft/backend
 COPY --from=bundle /bundle /app
+# Optional: Chromium for Trace's "trace from a web address". Off by default to
+# keep the image small. Build with `--build-arg WITH_CHROMIUM=1` to include it.
+# Without it, Trace says Chromium is missing, and pasting HTML still works.
+ARG WITH_CHROMIUM=0
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN if [ "$WITH_CHROMIUM" = "1" ]; then \
+      node /app/node_modules/playwright/cli.js install --with-deps chromium \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
 ENV STATECRAFT_BIN=/usr/local/bin/statecraft \
     STATECRAFT_BACKEND_BIN_DIR=/opt/statecraft/backend \
     STATECRAFT_WORKER_UID=1500 \

@@ -4,9 +4,7 @@
 // *cumulative for the same message* — the SDK's `MessageDeltaUsage` documents
 // every field as "the cumulative number of ... tokens". The loops used to add
 // both events into a running total, which counts each turn's input and cache
-// figures twice over. Those totals flow into `convex/billing/agentCredits.ts`,
-// so the inflation lands on the user's credit balance as well as our own
-// dashboards.
+// figures twice over, and every usage figure recorded for a run was too high.
 //
 // So: accumulate per turn by *assignment*, then fold one turn total into the
 // run total once the stream closes. Assignment is also correct if the API

@@ -11,8 +11,8 @@
 //    any non-terminal ─► cancel_requested ─► idle | failed           │
 //    idle ─► done  (user closes; terminal)              ◄────────────┘
 //
-// PR-only: no code path ever updates the base branch. Server-only (Fly worker),
-// reuses the `journey:run` service-token scope. The write capability lives in
+// PR-only: no code path ever updates the base branch. Run by the agent worker,
+// which reuses the `journey:run` service-token scope. The write capability lives in
 // the GitHub App's granted permissions (Contents + Pull requests: Write) rather
 // than in the token. Copy-from-precedent of journeyImports.ts + prReviewRuns.ts
 // + proposalRuns.ts (issue #208).
@@ -61,6 +61,8 @@ import {
   VANISHED_RUN_STATUS,
 } from './lib/runs';
 import { queuedUserPromptValidator } from './runFields';
+import { storedImagesForWorkspace } from './projectImages';
+import { normaliseAssetsFolder } from './lib/handoffImages';
 
 // This module is the facade for `runs` rows with `kind: 'export'`. Function
 // names are unchanged; every run id is checked to be this kind.
@@ -134,6 +136,9 @@ export const create = mutation({
     verifyCommands: v.optional(v.array(v.string())),
     allowDependencyChanges: v.optional(v.boolean()),
     allowedPathPrefixes: v.optional(v.array(v.string())),
+    // The repository folder the design's images are copied into. See
+    // `lib/handoffImages.ts`.
+    assetsFolder: v.optional(v.string()),
     // Optional creation-time context ("Context for the agent" in the Handoff
     // modal / --message on the CLI). Same 4k cap as refinement text.
     brief: v.optional(v.string()),
@@ -160,6 +165,18 @@ export const create = mutation({
     const brief = args.brief?.trim() || undefined;
     if (brief && brief.length > 4_000) {
       throwAppError('VALIDATION', { resource: 'export', hint: 'brief-too-long' });
+    }
+
+    let assetsFolder: string | undefined;
+    if (args.assetsFolder !== undefined && args.assetsFolder.trim()) {
+      assetsFolder = normaliseAssetsFolder(args.assetsFolder) ?? undefined;
+      if (!assetsFolder) {
+        throwAppError('VALIDATION', {
+          resource: 'export',
+          hint: 'bad-assets-folder',
+          message: 'Enter a folder inside the repository for images, for example public/images.',
+        });
+      }
     }
 
     const { designSystemId, framework } = await resolveProjectDesign(ctx, project);
@@ -212,6 +229,7 @@ export const create = mutation({
       baseBranch,
       verifyCommands: args.verifyCommands,
       allowDependencyChanges: args.allowDependencyChanges,
+      assetsFolder,
       brief,
       queuedUserPrompts: [],
       createdAt: now,
@@ -582,6 +600,18 @@ export const getDsForRun = query({
     await requireJourneyRunPeek(ctx, serviceToken);
     const run = await requireRunOfKind(ctx, runId, KIND);
     return loadDsProjectionForRun(ctx, run.designSystemId);
+  },
+});
+
+// The stored images among `storageIds` that belong to the run's workspace, with
+// the address to download each from. The worker copies them into the repository
+// (`services/journey-worker/src/export/handoffImages.ts`).
+export const getImagesForRun = query({
+  args: { serviceToken: v.string(), runId: runIdArg, storageIds: v.array(v.string()) },
+  handler: async (ctx, { serviceToken, runId, storageIds }) => {
+    await requireJourneyRunPeek(ctx, serviceToken);
+    const run = await requireRunOfKind(ctx, runId, KIND);
+    return storedImagesForWorkspace(ctx, run.workspaceId, storageIds);
   },
 });
 

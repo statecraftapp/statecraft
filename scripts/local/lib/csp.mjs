@@ -3,10 +3,9 @@
 // Two policies per page. The enforced one is small: who may frame the page,
 // no plugins, no <base> hijack. The full allow-list goes out as
 // Content-Security-Policy-Report-Only (minus frame-ancestors, which browsers
-// ignore there), because the hosted product only ever
-// ran it in report-only mode, and state frames are srcdoc iframes that inherit
-// the page's policy, so an untested enforced allow-list would blank design
-// systems that load from somewhere it forgot.
+// ignore there). State frames are srcdoc iframes that inherit the page's
+// policy, so an enforced allow-list that missed a source would blank design
+// systems that load from it.
 
 function wsOrigin(httpOrigin) {
   return httpOrigin.replace(/^http/, 'ws');

@@ -13057,6 +13057,9 @@ const AssetZ = object({
   ),
   url: string$1().url()
 });
+const HandoffZ = object({
+  assetsFolder: string$1().min(1).optional()
+}).optional();
 const BuildZ = object({
   entry: string$1().min(1).describe(
     "Bundle entry path, relative to the manifest file. The CI publisher resolves this against the directory containing statecraft.yaml."
@@ -13244,6 +13247,7 @@ const DesignSystemYamlZ = object({
   fonts: array(FontZ).default([]),
   /** Passthrough URLs exposed as `assets.<name>` in snippet scope. */
   assets: array(AssetZ).default([]),
+  handoff: HandoffZ,
   globalCss: string$1().default(""),
   /** Typed shortcut for shadcn-style CSS variable themes. See ShadcnThemeZ. */
   shadcnTheme: ShadcnThemeZ,

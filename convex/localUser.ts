@@ -5,8 +5,8 @@
 // Two gates, both required:
 //
 // - `LOCAL_SINGLE_USER=1` on the deployment. The launcher sets it on the local
-//   backend it starts. No hosted deployment sets it, so the provider refuses
-//   there.
+//   backend it starts. A team server does not set it, so the provider
+//   refuses there.
 // - `LOCAL_SIGNIN_SECRET`, which the caller must present. The backend listens
 //   on 127.0.0.1, and every web page open in the user's browser can reach
 //   127.0.0.1. Without a secret, any site could mint a session for the local

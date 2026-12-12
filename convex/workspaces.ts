@@ -659,8 +659,8 @@ export const remove = mutation({
 // Both loops route through the real per-row deleters rather than listing tables
 // again. A hand-rolled copy of the project table list drifted here once,
 // dropping `yjsUpdates` and `presence` but not `attendance`, `projectSnapshots`
-// or `projectImages`, which leaked two sets of storage blobs against the
-// workspace's quota with nothing left to reference them. The design-system loop
+// or `projectImages`, which leaked two sets of storage blobs with nothing left
+// to reference them. The design-system loop
 // had the same shape and leaked `designSystemBodies` once the bodies moved to a
 // side table. `deleteAccount` shares this path, so the leak applied to account
 // deletion too.

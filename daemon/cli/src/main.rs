@@ -9543,8 +9543,8 @@ async fn cmd_ds_import_start(
 
     // Start serving immediately. The relay holds a serve socket for ~120s
     // waiting for the worker to join, and the worker can be dispatched the
-    // moment the row lands — so this races the ephemeral Fly machine and needs
-    // to be first. (Same ordering the editor uses.)
+    // moment the row lands — so this races the worker and needs to be
+    // first. (Same ordering the editor uses.)
     let serve = match &folder_root {
         Some((root, _)) => Some(spawn_folder_serve(
             client.clone(),

@@ -10,7 +10,7 @@
 //    any non-terminal ─► cancel_requested ─► idle | failed
 //    idle ─► done  (user closes; terminal)
 //
-// Server-only (Fly worker). Reuses the existing `journey:run` service-token
+// Run by the agent worker. Reuses the existing `journey:run` service-token
 // scope; the read/write split lives in the GitHub App's granted permissions
 // (Issues: Write), not the token. Modeled on `journeyImports.ts` (run
 // mutations + Y.Doc reads) and `prReviewRuns.ts` (attemptId fencing +

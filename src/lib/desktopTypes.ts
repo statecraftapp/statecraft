@@ -173,6 +173,11 @@ export interface LocalAgentTaskOptions {
    * request (`gh`) or merge request (`glab`).
    */
   changeRequest?: ChangeRequestTask
+  /**
+   * `handoff_code` only: the repository folder the design's images are copied
+   * into. Absent means `handoff.assetsFolder` in statecraft.yaml.
+   */
+  assetsFolder?: string
 }
 
 /** The git hosts whose command-line tool can open a change request. */

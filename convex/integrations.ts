@@ -6,7 +6,7 @@
 // lib/secretBox, under INTEGRATION_ENC_SECRET — falls back to AGENT_KEY_ENC_
 // SECRET until a dedicated one is set). Only `provider`/`label`/`last4` ever
 // reach the browser; the plaintext travels to the worker exclusively over the
-// service-token channel (getIntegrationTokenForRun), mirroring billing/agentKeys.
+// service-token channel (getIntegrationTokenForRun), mirroring agentKeys.
 //
 // User-scoped (like githubInstallations + userAnthropicKeys): a proposal run
 // resolves its owner's credential. Phase 3 adds the per-provider PublishTarget
@@ -370,7 +370,7 @@ export const resolveNotionPage = action({
 // Worker handoff. After claiming a run the worker fetches the run-owner's
 // decrypted integration token for a given provider (Phase 3 adapters call this).
 // The plaintext travels only over the service-token channel. Mirrors
-// billing/agentKeys.getKeyOverrideForRun. Only proposal runs consume it today.
+// agentKeys.getKeyOverrideForRun. Only proposal runs use it.
 // -----------------------------------------------------------------------------
 
 export const _resolveIntegrationBlobForRun = internalQuery({

@@ -30,8 +30,8 @@ crons.interval(
 // A project that stops being edited just under that sample would otherwise sit
 // over target indefinitely, so sweep periodically as well.
 //
-// Half-hourly is often enough. An over-target log costs money and latency but
-// stays correct, so nothing breaks while it waits.
+// Half-hourly is often enough. An over-target log costs storage and load time
+// but stays correct, so nothing breaks while it waits.
 crons.interval(
   'yjs log compaction sweep',
   { minutes: 30 },

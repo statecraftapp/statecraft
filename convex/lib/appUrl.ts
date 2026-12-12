@@ -1,7 +1,7 @@
 import { throwAppError } from './appErrors';
 
-// Editor SPA origin for building user-facing links (post-checkout redirects,
-// billing deep-links in agent error messages, etc.).
+// Editor SPA origin for building user-facing links, such as the project and
+// run links in MCP tool replies.
 //
 // APP_URL has to be the editor origin (for example
 // https://editor.statecraft.example.com), since these paths exist only in the

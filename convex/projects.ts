@@ -651,10 +651,9 @@ export async function deleteProjectCascade(
   }
 
   // Dropped-in images (issue #164, a pre-existing leak, not this feature's bug).
-  // Deleting a project left both the rows and their storage blobs behind, still
-  // counting against the workspace's storage quota with nothing referencing
-  // them. Harmless at ordinary project churn; a Revert / re-Edit cycle on a
-  // 25-component system makes it routine.
+  // Deleting a project left both the rows and their storage blobs behind, with
+  // nothing referencing them. Harmless at ordinary project churn; a Revert /
+  // re-Edit cycle on a 25-component system makes it routine.
   const images = await ctx.db
     .query('projectImages')
     .withIndex('by_project', (q) => q.eq('projectId', projectId))

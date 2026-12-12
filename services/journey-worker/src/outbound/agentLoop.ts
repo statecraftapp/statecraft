@@ -99,8 +99,8 @@ export async function runOutboundAgent(opts: {
 
   // Ephemeral cache on the last tool + the system prompt, plus rolling markers
   // on the conversation itself (see cacheBreakpoints.ts). 1h rather than 5m
-  // because the export agent's `verify` runs an install + typecheck on an
-  // ephemeral Fly machine and routinely blocks past five minutes — a 5m TTL
+  // because the export agent's `verify` runs an install + typecheck and
+  // routinely blocks past five minutes — a 5m TTL
   // would expire mid-verify and cold-start exactly the post-verify turns where
   // the history is largest. The 2× write multiplier amortizes by turn 2.
   const CACHE_TTL = '1h' as const;

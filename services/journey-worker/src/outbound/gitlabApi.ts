@@ -219,7 +219,7 @@ async function resolveActions(
     actions.push({
       action: exists ? 'update' : 'create',
       file_path: f.path,
-      content: Buffer.from(f.content ?? '', 'utf8').toString('base64'),
+      content: f.encoding === 'base64' ? f.content ?? '' : Buffer.from(f.content ?? '', 'utf8').toString('base64'),
       encoding: 'base64',
     });
   }

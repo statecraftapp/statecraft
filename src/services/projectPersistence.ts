@@ -57,7 +57,7 @@ export async function duplicateProjectFile(
   // duplicate captures its content instead of coming out empty. Idempotent and
   // server-side; the client never reads the body. Duplication runs inside the
   // active workspace where the actor is already an editor, so the mutation's
-  // editor+writable gate is satisfied; a permission/billing edge just degrades
+  // editor gate is satisfied; a permission edge just degrades
   // to today's (empty-duplicate) behavior rather than blocking the duplicate.
   try {
     await client.mutation(api.projects.seedYjsFromBodyIfEmpty, {

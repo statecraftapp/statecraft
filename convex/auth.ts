@@ -96,8 +96,8 @@ const DesktopTicket = ConvexCredentials({
   },
 });
 
-// Local-install sign-in. See `convex/localUser.ts` for both gates; on a hosted
-// deployment `LOCAL_SINGLE_USER` is unset and this refuses.
+// Local-install sign-in. See `convex/localUser.ts` for both gates; on a team
+// server `LOCAL_SINGLE_USER` is unset and this refuses.
 const LocalUser = ConvexCredentials({
   id: 'local-user',
   authorize: async (credentials, ctx) => {

@@ -2,8 +2,8 @@
 //!
 //! The window loads the local stack's editor as remote content. We keep the WKWebView
 //! pinned to the editor (and its cross-origin canvas iframe) and send every
-//! other top-level/frame navigation (Google OAuth, github.com, Stripe/billing,
-//! marketing/docs) to the system browser instead of letting it hijack the
+//! other top-level/frame navigation (Google OAuth, github.com, docs) to the
+//! system browser instead of letting it hijack the
 //! editor webview.
 //!
 //! Mechanism: a plugin `on_navigation` handler composes onto every webview the
@@ -49,8 +49,8 @@ const OS_HANDLED_SCHEMES: [&str; 2] = ["mailto", "tel"];
 /// exception: they're non-http(s) but belong to the OS, so they go out to the
 /// opener.
 ///
-/// If a future editor feature embeds a third-party http(s) iframe (Stripe
-/// Elements, an embedded video, Calendly), it would be diverted to the system
+/// If a future editor feature embeds a third-party http(s) iframe (an
+/// embedded video, Calendly), it would be diverted to the system
 /// browser. Extend this allow-list for that origin when adding one.
 fn is_internal(url: &Url) -> bool {
     is_internal_with(url, &deployment_origins())

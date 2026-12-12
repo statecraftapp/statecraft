@@ -1,8 +1,11 @@
 import { v } from 'convex/values';
-import { mutation } from './_generated/server';
+import { internalQuery, mutation, query, type QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { auth } from './auth';
-import { requireMembership } from './workspaces';
+import { hasMembership, requireMembership } from './workspaces';
+import { readDesignSystemBody } from './lib/designSystemBodies';
+import { parseDs } from './lib/dsScope';
+import type { StoredImage } from './lib/handoffImages';
 import { throwAppError, isAppErrorData, type AppErrorData } from './lib/appErrors';
 import { limitImageUpload } from './rateLimits';
 
@@ -123,5 +126,100 @@ export const record = mutation({
         error: isAppErrorData(data) ? data : { code: 'INTERNAL', message: 'Could not save image.' },
       };
     }
+  },
+});
+
+// -- Handoff (see `lib/handoffImages.ts`) ------------------------------------
+
+/** Most images one handoff copies. */
+const MAX_HANDOFF_IMAGES = 200;
+
+/**
+ * The stored images among `storageIds` that belong to `workspaceId`, with the
+ * address Statecraft serves each from. An id from another workspace, or one
+ * with no row, is left out.
+ */
+export async function storedImagesForWorkspace(
+  ctx: QueryCtx,
+  workspaceId: Id<'workspaces'>,
+  storageIds: string[],
+): Promise<StoredImage[]> {
+  const out: StoredImage[] = [];
+  for (const raw of [...new Set(storageIds)].slice(0, MAX_HANDOFF_IMAGES)) {
+    const storageId = ctx.db.system.normalizeId('_storage', raw);
+    if (!storageId) continue;
+    const row = await ctx.db
+      .query('projectImages')
+      .withIndex('by_storage', (q) => q.eq('storageId', storageId))
+      .filter((q) => q.eq(q.field('workspaceId'), workspaceId))
+      .first();
+    if (!row) continue;
+    const url = await ctx.storage.getUrl(storageId);
+    if (!url) continue;
+    out.push({ storageId: raw, fileName: row.fileName, mime: row.mime, url });
+  }
+  return out;
+}
+
+export const _storedImages = internalQuery({
+  args: { workspaceId: v.id('workspaces'), storageIds: v.array(v.string()) },
+  handler: async (ctx, { workspaceId, storageIds }) => storedImagesForWorkspace(ctx, workspaceId, storageIds),
+});
+
+/**
+ * For the handoff step: does this project have images, and does its design
+ * system's statecraft.yaml say which folder they go into? When it has images
+ * and no folder is set, the handoff step asks for one.
+ */
+export const handoffAssets = query({
+  args: { projectId: v.string() },
+  handler: async (
+    ctx,
+    { projectId },
+  ): Promise<{ hasImages: boolean; configuredFolder: string | null } | null> => {
+    const id = ctx.db.normalizeId('projects', projectId);
+    if (!id) return null;
+    const project = await ctx.db.get(id);
+    if (!project || !(await hasMembership(ctx, project.workspaceId))) return null;
+    const image = await ctx.db
+      .query('projectImages')
+      .withIndex('by_project', (q) => q.eq('projectId', id))
+      .first();
+    let configuredFolder: string | null = null;
+    const dsId = project.designSystemId ? ctx.db.normalizeId('designSystems', project.designSystemId) : null;
+    const ds = dsId ? await ctx.db.get(dsId) : null;
+    if (ds && ds.workspaceId === project.workspaceId) {
+      const body = await readDesignSystemBody(ctx, ds);
+      configuredFolder =
+        parseDs({ yaml: body.yaml, framework: ds.framework ?? 'react', bundleExports: [] }).handoffAssetsFolder ??
+        null;
+    }
+    return { hasImages: image !== null, configuredFolder };
+  },
+});
+
+/**
+ * For `statecraft mcp`'s `save_handoff_images` tool: where to download each
+ * image from. Only images in a workspace the signed-in user belongs to are
+ * returned.
+ */
+export const handoffImageUrls = query({
+  args: { storageIds: v.array(v.string()) },
+  handler: async (ctx, { storageIds }): Promise<Array<{ storageId: string; url: string }>> => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
+    const out: Array<{ storageId: string; url: string }> = [];
+    for (const raw of [...new Set(storageIds)].slice(0, MAX_HANDOFF_IMAGES)) {
+      const storageId = ctx.db.system.normalizeId('_storage', raw);
+      if (!storageId) continue;
+      const row = await ctx.db
+        .query('projectImages')
+        .withIndex('by_storage', (q) => q.eq('storageId', storageId))
+        .first();
+      if (!row || !(await hasMembership(ctx, row.workspaceId))) continue;
+      const url = await ctx.storage.getUrl(storageId);
+      if (url) out.push({ storageId: raw, url });
+    }
+    return out;
   },
 });

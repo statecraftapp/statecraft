@@ -46,6 +46,7 @@ pub fn is_local_tool(name: &str) -> bool {
             | "check_local_design_system"
             | "publish_local_design_system"
             | "list_local_design_systems"
+            | "save_handoff_images"
     )
 }
 
@@ -134,6 +135,33 @@ pub fn local_tool_definitions() -> Vec<Value> {
                         "description": "Optional workspace ID filter."
                     }
                 }
+            }
+        }),
+        json!({
+            "name": "save_handoff_images",
+            "title": "Copy handoff images into the repository",
+            "description": "Copy a design's images from Statecraft into the repository during a code handoff. Pass the `images` list from `read_handoff_context` unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repoRoot": {
+                        "type": "string",
+                        "description": "Absolute path of the repository."
+                    },
+                    "images": {
+                        "type": "array",
+                        "description": "The `images` list from `read_handoff_context`.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "storageId": { "type": "string" },
+                                "path": { "type": "string", "description": "Repository-relative path for the copy." }
+                            },
+                            "required": ["storageId", "path"]
+                        }
+                    }
+                },
+                "required": ["repoRoot", "images"]
             }
         }),
     ]
@@ -308,8 +336,196 @@ where
                 structured,
             )
         }
+        "save_handoff_images" => {
+            let request = match parse_image_request(args) {
+                Ok(r) => r,
+                Err(err) => return tool_err(format!("{err:#}"), None),
+            };
+            let client = match resolve_client.await {
+                Ok(c) => c,
+                Err(err) => return tool_err(format!("{err:#}"), None),
+            };
+            let (copied, failed) = save_handoff_images(&client, &request).await;
+            let mut summary = format!(
+                "Copied {} of {} image(s) into the repository.",
+                copied.len(),
+                request.images.len()
+            );
+            for (path, why) in &failed {
+                summary.push_str(&format!("\n{path}: {why}"));
+            }
+            let structured = json!({
+                "copied": copied,
+                "failed": failed
+                    .iter()
+                    .map(|(p, w)| json!({ "path": p, "error": w }))
+                    .collect::<Vec<_>>(),
+            });
+            if failed.is_empty() {
+                tool_ok(summary, Some(structured))
+            } else {
+                tool_err(summary, Some(structured))
+            }
+        }
         other => tool_err(format!("Unknown local tool `{other}`."), None),
     }
+}
+
+// -- Handoff images ----------------------------------------------------------
+//
+// An image on the canvas is stored by Statecraft, and in Local mode its address
+// stops working when Statecraft stops. A code handoff copies each image into the
+// repository. `read_handoff_context` decides each copy's path
+// (`convex/lib/handoffImages.ts`). This tool downloads the files and writes them.
+
+/// Most images one call copies.
+const MAX_HANDOFF_IMAGES: usize = 200;
+/// The largest image Statecraft accepts is 10 MB (`convex/projectImages.ts`).
+const MAX_HANDOFF_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// Extensions a copy may have. Matches `IMAGE_EXTENSIONS` in `handoffImages.ts`.
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "gif", "webp", "avif"];
+
+struct ImageRequest {
+    root: PathBuf,
+    /// Storage id and repository-relative path of each copy.
+    images: Vec<(String, String)>,
+}
+
+fn parse_image_request(args: &Value) -> Result<ImageRequest> {
+    let raw_root = args
+        .get("repoRoot")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("Pass `repoRoot`, the repository's absolute path.")?;
+    let root_path = Path::new(raw_root);
+    if !root_path.is_absolute() {
+        bail!("`repoRoot` must be an absolute path.");
+    }
+    let root = root_path
+        .canonicalize()
+        .with_context(|| format!("`{raw_root}` is not a folder on this computer."))?;
+    if !root.is_dir() || root.parent().is_none() {
+        bail!("`{raw_root}` is not a repository folder.");
+    }
+    let list = args
+        .get("images")
+        .and_then(Value::as_array)
+        .context("Pass `images`, the list from read_handoff_context.")?;
+    if list.len() > MAX_HANDOFF_IMAGES {
+        bail!("Copy at most {MAX_HANDOFF_IMAGES} images at a time.");
+    }
+    let mut images = Vec::new();
+    for item in list {
+        let id = item.get("storageId").and_then(Value::as_str).unwrap_or("").trim();
+        let rel = item.get("path").and_then(Value::as_str).unwrap_or("").trim();
+        if id.is_empty() {
+            bail!("Each image needs a `storageId`.");
+        }
+        check_image_path(rel)?;
+        images.push((id.to_string(), rel.to_string()));
+    }
+    Ok(ImageRequest { root, images })
+}
+
+/// Is this a safe repository-relative path for a copied image? Plain folder
+/// names, no `..`, nothing inside `.git`, and an image extension.
+fn check_image_path(rel: &str) -> Result<()> {
+    if rel.is_empty()
+        || rel.len() > 300
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+    {
+        bail!("`{rel}` is not a repository-relative path.");
+    }
+    let bad_part = |p: &&str| {
+        p.is_empty() || *p == "." || *p == ".." || p.eq_ignore_ascii_case(".git") || p.starts_with('~')
+    };
+    if rel.split('/').any(|p| bad_part(&p)) {
+        bail!("`{rel}` is not a plain path inside the repository.");
+    }
+    let ext = rel
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        bail!("`{rel}` is not an image path. Use the paths read_handoff_context returned.");
+    }
+    Ok(())
+}
+
+/// Write `bytes` to `rel` under `root`. Refuses a folder or file that is a
+/// symbolic link leading out of the repository.
+fn write_image(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+    check_image_path(rel)?;
+    let target = root.join(rel);
+    let parent = target.parent().context("the path has no folder")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let real_parent = parent.canonicalize()?;
+    if !real_parent.starts_with(root) {
+        bail!("the folder leads outside the repository");
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("the path has no file name")?;
+    let dest = real_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            bail!("a link or folder already has this name");
+        }
+    }
+    let tmp = real_parent.join(format!(".{file_name}.statecraft-tmp"));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        anyhow::anyhow!("writing {rel}: {e}")
+    })
+}
+
+async fn save_handoff_images(
+    client: &ConvexHttpClient,
+    request: &ImageRequest,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut copied = Vec::new();
+    let mut failed = Vec::new();
+    let ids: Vec<&str> = request.images.iter().map(|(id, _)| id.as_str()).collect();
+    let urls = match client
+        .query("projectImages:handoffImageUrls", json!({ "storageIds": ids }))
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            let why = format!("Statecraft did not return the images: {err:#}");
+            let failed = request.images.iter().map(|(_, p)| (p.clone(), why.clone())).collect();
+            return (copied, failed);
+        }
+    };
+    let url_for = |id: &str| -> Option<String> {
+        urls.as_array()?.iter().find_map(|row| {
+            if row.get("storageId").and_then(Value::as_str) == Some(id) {
+                row.get("url").and_then(Value::as_str).map(str::to_string)
+            } else {
+                None
+            }
+        })
+    };
+    for (id, rel) in &request.images {
+        let Some(url) = url_for(id) else {
+            failed.push((rel.clone(), "Statecraft no longer stores this image.".to_string()));
+            continue;
+        };
+        let outcome = match client.download(&url, MAX_HANDOFF_IMAGE_BYTES).await {
+            Ok(bytes) => write_image(&request.root, rel, &bytes),
+            Err(err) => Err(err),
+        };
+        match outcome {
+            Ok(()) => copied.push(rel.clone()),
+            Err(err) => failed.push((rel.clone(), format!("{err:#}"))),
+        }
+    }
+    (copied, failed)
 }
 
 fn tool_ok(text: String, structured: Option<Value>) -> Value {
@@ -1704,6 +1920,7 @@ components:
 - **`components[].props[].group`** (optional): One of `layout | typography | appearance | content | state`.
 - **Monorepos**: If `statecraft.yaml` sits in a subpackage (`packages/ui/statecraft.yaml`) whose `node_modules` is hoisted to the workspace root, set `install: { installCwd: ../.. }`. Existing `node_modules` directories are reused automatically without running `npm/pnpm/yarn install`.
 - **Vue repositories**: Set `build.framework: vue`. Component `snippet` values use template markup (`<MyButton variant="primary">Save</MyButton>`). For Vue plugins like Vuetify or PrimeVue, use `build.frameInstallSource: |` exporting `export default (app) => { app.use(...); }`.
+- **`handoff.assetsFolder`** (optional): the repository folder a code handoff copies canvas images into, for example `handoff: { assetsFolder: public/images }`. Without it, the handoff step asks for a folder.
 
 ## Building with the repo's own Vite (`build.bundler: vite`)
 
@@ -1869,6 +2086,63 @@ components:
   - label: Divider
     tagName: Divider
 "#;
+
+    #[test]
+    fn handoff_image_paths_stay_inside_the_repository() {
+        assert!(check_image_path("public/images/logo-1234abcd.png").is_ok());
+        assert!(check_image_path("assets/a.JPG").is_ok());
+        for bad in [
+            "",
+            "/abs/a.png",
+            "../a.png",
+            "a/../b.png",
+            "a//b.png",
+            "./a.png",
+            ".git/a.png",
+            "a\\b.png",
+            "C:/a.png",
+            "~/a.png",
+            "public/script.js",
+            "public/noext",
+        ] {
+            assert!(check_image_path(bad).is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn handoff_images_are_written_under_the_root_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        write_image(&root, "public/images/a-1.png", b"png").unwrap();
+        assert_eq!(std::fs::read(root.join("public/images/a-1.png")).unwrap(), b"png");
+        // A second copy of the same image replaces the first.
+        write_image(&root, "public/images/a-1.png", b"new").unwrap();
+        assert_eq!(std::fs::read(root.join("public/images/a-1.png")).unwrap(), b"new");
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("linked")).unwrap();
+            assert!(write_image(&root, "linked/b.png", b"x").is_err());
+            assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn handoff_image_requests_need_an_absolute_repository_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok = parse_image_request(&json!({
+            "repoRoot": tmp.path().to_str().unwrap(),
+            "images": [{ "storageId": "kg2", "path": "public/images/a.png" }],
+        }))
+        .unwrap();
+        assert_eq!(ok.images.len(), 1);
+        assert!(parse_image_request(&json!({ "repoRoot": "relative", "images": [] })).is_err());
+        assert!(parse_image_request(&json!({
+            "repoRoot": tmp.path().to_str().unwrap(),
+            "images": [{ "storageId": "kg2", "path": "../a.png" }],
+        }))
+        .is_err());
+    }
 
     fn summary(ran: bool, fatal: Option<&str>, failed: &[&str]) -> RenderSummary {
         RenderSummary {

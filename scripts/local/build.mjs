@@ -46,8 +46,8 @@ function copyDir(from, to) {
   fs.cpSync(from, to, { recursive: true, dereference: false });
 }
 
-// The hosted build reads deployment URLs, analytics and error-tracking keys
-// from `.env.local` / Vercel. None of them belong in a bundle anyone can
+// A developer checkout may have deployment URLs, analytics and error-tracking
+// keys in `.env.local`. None of them belong in a bundle anyone can
 // download, and a local install reads its URLs at runtime instead. Process env
 // beats Vite's .env files, so blanking every VITE_ key they name is enough.
 function blankViteEnv() {
@@ -122,7 +122,7 @@ async function buildFunctions() {
     const adminKey = issueAdminKey('statecraft-build', secret);
     fs.mkdirSync(path.join(out, 'functions'), { recursive: true });
     const target = path.join(out, 'functions', 'push');
-    // CONVEX_DEPLOYMENT from .env.local would point the CLI at the hosted dev
+    // CONVEX_DEPLOYMENT from .env.local would point the CLI at a developer's own
     // deployment. --url/--admin-key must be the only target it sees.
     // Set to empty rather than deleted: the CLI loads .env.local itself, and
     // dotenv only fills keys that are absent.
@@ -175,9 +175,10 @@ function buildWorker() {
     }
   }
   // Optional deps are kept: they carry the platform binaries (esbuild's, for
-  // one). Playwright's browser is not
-  // installed, so Trace's URL capture is unavailable locally; pasted HTML
-  // still works through jsdom. PATH drops every node_modules/.bin, because
+  // one). Playwright's own browser is not installed. In Local mode Trace's URL
+  // capture uses the Google Chrome installed on the Mac, and the Docker image
+  // installs Chromium only when built with WITH_CHROMIUM=1. Pasted HTML works
+  // through jsdom either way. PATH drops every node_modules/.bin, because
   // `npm run` puts the repo's own (different) esbuild first and esbuild's
   // install script validates whichever binary it finds.
   const cleanPath = (process.env.PATH ?? '')

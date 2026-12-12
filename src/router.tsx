@@ -288,8 +288,8 @@ const componentImportRoute = createRoute({
 });
 
 // The preview build's run page (issue #164). It gets one for the same reason
-// every other agent run does: it costs credits, takes minutes, and can fail in
-// ways only a transcript explains.
+// every other agent run does: it uses model tokens, takes minutes, and can fail
+// in ways only a transcript explains.
 const previewBuildRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'preview-build/$runId',

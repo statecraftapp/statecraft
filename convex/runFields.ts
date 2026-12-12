@@ -381,6 +381,10 @@ export const exportRunValidator = v.object({
   verifyCommands: v.optional(v.array(v.string())),
   // Lets the agent touch lockfiles and package.json.
   allowDependencyChanges: v.optional(v.boolean()),
+  // The repository folder the design's images are copied into, as the user
+  // chose it in the handoff step. Absent means statecraft.yaml's
+  // `handoff.assetsFolder`, then `DEFAULT_ASSETS_FOLDER`.
+  assetsFolder: v.optional(v.string()),
   brief: v.optional(v.string()),
   // Repo-relative locations this run may write to (issue #164, risk 7). Absent
   // means unscoped. Server-resolved, never agent-settable.

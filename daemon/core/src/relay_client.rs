@@ -1,7 +1,7 @@
 //! Outbound WebSocket client for the folder-import relay (issue #223).
 //!
-//! The daemon has no inbound reachability (it dials out), and the ephemeral
-//! Fly worker has no fixed address, so both meet at the always-on relay
+//! The daemon has no inbound reachability (it dials out), and the worker
+//! may run somewhere else, so both meet at the always-on relay
 //! (`services/relay`). This is the daemon's side: dial the relay over WSS,
 //! authenticate as the serve side with the run's rendezvous secret, wait to be
 //! paired with the worker, then exchange JSON frames.

@@ -40,7 +40,7 @@ pub async fn get_status(state: State<'_, Arc<AppState>>) -> Result<StatusSnapsho
     Ok(state.snapshot().await)
 }
 
-/// Probe the hosted editor's reachability and, if it's up, return its URL for
+/// Probe the editor's reachability and, if it's up, return its URL for
 /// the splash bundle to navigate to. Invoked by the local splash on first paint
 /// (issue #221): the window starts on the bundled splash, calls this, and
 /// either navigates itself to the returned URL (the splash bundle unloads) or

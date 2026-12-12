@@ -284,8 +284,7 @@ export default defineSchema({
     // Byte sizes of the two bundle blobs, captured at finalize-time from
     // `ctx.storage.getMetadata`. Recorded for reporting a
     // workspace's total without re-reading every blob's metadata. Optional
-    // because rows that predate the storage-quota work won't have them —
-    // missing values are treated as 0 in the sum.
+    // because older rows do not have them. Missing values count as 0 in a sum.
     bundleBytes: v.optional(v.number()),
     bundleCssBytes: v.optional(v.number()),
     // Multi-asset (code-split / Web Worker) bundles. A design system whose
@@ -298,8 +297,8 @@ export default defineSchema({
     // import.meta.url))` + the worker's lazy `import()`s resolve. Absent on
     // single-file design systems (the overwhelming majority) — those keep
     // reading `bundleStorageId`. Even when present, `bundleStorageId` is still
-    // set to the entry (bundle.js) blob so legacy readers + the storage quota
-    // keep working unchanged.
+    // set to the entry (bundle.js) blob so legacy readers keep working
+    // unchanged.
     bundleAssets: v.optional(
       v.array(
         v.object({
@@ -718,13 +717,13 @@ export default defineSchema({
     .index('by_storage', ['dataStorageId']),
 
   // Images dropped or pasted onto the canvas (issue #198). The blob lives in
-  // Convex `_storage`; this row is the durable record + the byte-size source
-  // for the workspace storage quota. The `<img>` source baked into a state's
-    // JSX/`<template>` carries the stable `getUrl` serving URL (not base64, that
-  // would bloat the 16 MB-capped Y.Doc and the daemon's on-disk `states/`
-  // files) plus a `data-sc-image-id` = `storageId` so a future mark-and-sweep
-  // GC can match references back to these rows. `by_storage` supports that GC
-  // and dedupe.
+  // Convex `_storage`; this row is the durable record and its byte size. The
+  // `<img>` source baked into a state's JSX/`<template>` carries the stable
+  // `getUrl` serving URL (not base64, that would bloat the 16 MB-capped Y.Doc
+  // and the daemon's on-disk `states/` files) plus a `data-sc-image-id` =
+  // `storageId`. A code handoff uses that id to copy the image into the
+  // repository (`lib/handoffImages.ts`), and a future mark-and-sweep GC can use
+  // it to match references back to these rows. `by_storage` supports both.
   projectImages: defineTable({
     projectId: v.id('projects'),
     workspaceId: v.id('workspaces'),
@@ -777,7 +776,7 @@ export default defineSchema({
     .index('by_ds_ns', ['designSystemId', 'ns'])
     // Sweeping superseded namespaces, and the delete cascade.
     .index('by_ds', ['designSystemId'])
-    // Feeds the workspace quota sum, like every other blob-bearing table.
+    // The workspace delete cascade, like every other blob-bearing table.
     .index('by_workspace', ['workspaceId'])
     .index('by_storage', ['storageId']),
 
@@ -1067,9 +1066,8 @@ export default defineSchema({
   // stamped `userId`. Plaintext format: `sct_<32 random bytes base64url>`,
   // shown once at mint, never persisted.
   //
-  // Mint flow in v1 is direct insertion via `convex run serviceTokens:mint`
-  // by a Statecraft admin (no UI). The handful of tokens that exist live in
-  // Fly.io secrets — there's no expected user-facing rotation surface yet.
+  // The local stack mints the worker's token with `serviceTokens:mint` when it
+  // starts (`scripts/local/stack.mjs`). There is no UI for tokens.
   serviceTokens: defineTable({
     name: v.string(),
     tokenHash: v.string(),

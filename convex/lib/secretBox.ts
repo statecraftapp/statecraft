@@ -5,9 +5,9 @@
 // Encrypt and decrypt must run inside Convex actions: the IV comes from
 // non-deterministic randomness, which queries and mutations cannot produce.
 //
-// Extracted from billing/agentKeys.ts (issue #208 destination-broadening, Phase
-// 2) so the BYO-key path and the new integration-credentials path share one
-// audited crypto implementation instead of copy-pasting it.
+// Shared by the user's own Anthropic key (`agentKeys.ts`) and integration
+// credentials (`integrations.ts`), so both use one audited crypto
+// implementation.
 
 function b64encode(bytes: Uint8Array): string {
   let s = '';

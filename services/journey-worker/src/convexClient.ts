@@ -817,6 +817,9 @@ export interface ClaimedExportRun {
   workBranch?: string;
   verifyCommands?: string[];
   allowDependencyChanges?: boolean;
+  // The repository folder the design's images are copied into, as chosen in
+  // the handoff step. See `export/handoffImages.ts`.
+  assetsFolder?: string;
   // Creation-time user context from the Handoff modal / CLI --message. This is
   // user text, so wrap it untrusted before it enters a prompt.
   brief?: string;

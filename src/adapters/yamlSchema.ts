@@ -562,6 +562,15 @@ const AssetZ = z.object({
   url: z.string().url(),
 });
 
+// Settings for a code handoff. `assetsFolder` is the repository folder that
+// images on the canvas are copied into when a handoff writes code, for example
+// `public/images`. Without it, the handoff step asks for one.
+const HandoffZ = z
+  .object({
+    assetsFolder: z.string().min(1).optional(),
+  })
+  .optional();
+
 // Build configuration for repo-authored manifests, consumed by the desktop
 // daemon and by `statecraft publish`. Identifies what the bundle is: entry,
 // framework, optional frame wrapper. As of issue #49 the "how to build"
@@ -840,6 +849,7 @@ export const DesignSystemYamlZ = z.object({
   fonts: z.array(FontZ).default([]),
   /** Passthrough URLs exposed as `assets.<name>` in snippet scope. */
   assets: z.array(AssetZ).default([]),
+  handoff: HandoffZ,
   globalCss: z.string().default(''),
   /** Typed shortcut for shadcn-style CSS variable themes. See ShadcnThemeZ. */
   shadcnTheme: ShadcnThemeZ,

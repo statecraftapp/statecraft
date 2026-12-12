@@ -216,7 +216,7 @@ fn main() {
 
                 // At first paint the window shows the local splash bundle
                 // (frontendDist). Its JS calls the `load_editor` command, which
-                // probes the hosted editor's reachability and navigates the
+                // probes the editor's reachability and navigates the
                 // window there once it's up, or leaves the offline shell
                 // showing with a Retry when it isn't (see commands::load_editor
                 // + daemon/tray/src/SplashOffline.tsx). Showing the window now

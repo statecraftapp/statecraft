@@ -245,7 +245,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             // already exists) so a legacy empty-log project shows its real
             // content rather than a blank canvas, without the client ever
             // reading the body. Wrap in a local try/catch: it throws for
-            // read-only viewers and billing-locked workspaces, and letting that
+            // read-only viewers, and letting that
             // bubble to the outer catch would re-introduce the idle-forever
             // regression.
             let healed = false
@@ -271,9 +271,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
                 return
               }
             }
-            // The heal threw (viewer / billing-locked), so fall through to a
+            // The heal threw (a viewer), so fall through to a
             // local empty-doc fallback and still reach `ready`. Because
-            // `seedFromBody` and `seedIfEmpty` share the same editor+writable
+            // `seedFromBody` and `seedIfEmpty` share the same editor
             // auth, an editor who could seed already healed above and never
             // reaches here. This path therefore never persists an empty
             // snapshot over a legacy body, which would strand it from

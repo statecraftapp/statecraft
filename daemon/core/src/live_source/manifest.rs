@@ -629,6 +629,7 @@ const SERVER_OWNED_KEYS: &[&str] = &[
     "fallbackProps",
     "fonts",
     "globalCss",
+    "handoff",
     "previewBackground",
     "providers",
     "shadcnTheme",

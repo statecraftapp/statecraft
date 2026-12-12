@@ -9,6 +9,7 @@ import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
 import { pickImportFolder, startFolderImportServe } from '../../lib/folderImport';
 import { canManageLocalMachine } from '../../lib/localMachine';
+import { runtimeConfig } from '../../lib/runtimeConfig';
 import { FirstUseShell } from './FirstUseShell';
 import { Button, Card, Row, Stack, Text } from '../../ui';
 import { FolderPath } from '../../ui/FirstUse/FirstUse';
@@ -26,7 +27,8 @@ function pathBasename(p: string): string {
  * browser on one machine. A team server's editor gets `FolderFromTheTerminal` instead.
  *
  * The privacy paragraph is the product's own copy from the import form,
- * transcribed rather than rewritten.
+ * transcribed rather than rewritten. Local mode leaves it out: everything runs
+ * on this computer, so nothing is sent anywhere and the paragraph does not apply.
  */
 export function ConnectAFolder({
   workspaceId,
@@ -100,14 +102,16 @@ export function ConnectAFolder({
             {folderPath ? <FolderPath>{folderPath}</FolderPath> : null}
           </Row>
 
-          <Card tone="outline" padding={4} paddingX={4.5}>
-            <Text as="p" size="sm" tone="strong" lineHeight="relaxed">
-              The folder path stays on this computer. Only the folder name is saved
-              with the import. Statecraft does not read secrets (.env, keys, .git/) or
-              gitignored files. It reads files when the import needs them, so keep
-              Statecraft running until the import finishes.
-            </Text>
-          </Card>
+          {runtimeConfig().localMode ? null : (
+            <Card tone="outline" padding={4} paddingX={4.5}>
+              <Text as="p" size="sm" tone="strong" lineHeight="relaxed">
+                The folder path stays on this computer. Only the folder name is saved
+                with the import. Statecraft does not read secrets (.env, keys, .git/) or
+                gitignored files. It reads files when the import needs them, so keep
+                Statecraft running until the import finishes.
+              </Text>
+            </Card>
+          )}
         </Stack>
 
         <InlineAnthropicKeyGate

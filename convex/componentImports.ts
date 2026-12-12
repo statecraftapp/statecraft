@@ -83,8 +83,7 @@ const MAX_SOURCE_PATH_CHARS = 1_000;
  *
  * Also the read behind the entry point's Edit-vs-Open branch: a row that already
  * has a project says **Open**, which doubles as the signal that a colleague is
- * in there, and means the cost confirmation only ever appears when credits are
- * actually about to be spent.
+ * in there.
  */
 export async function findComponentProject(
   ctx: QueryCtx,
@@ -219,9 +218,6 @@ export const create = mutation({
     if (existing) {
       return { alreadyEditing: true as const, projectId: existing._id, runId: null };
     }
-
-    // Credits are checked after the already-editing branch so opening someone
-    // else's in-progress edit never trips the paywall: it spends nothing.
 
     const now = Date.now();
     const runId = await insertRun<typeof KIND>(ctx, {
@@ -761,16 +757,12 @@ async function requireComponentScope(ctx: any, serviceToken: string) {
  *
  * `statecraft component edit` is mechanical: it locates the component's source
  * in a checkout the user already has and lays down the folder, leaving the
- * inlining to whatever coding agent is already in their terminal. So this spends
- * no credits, creates no run, and deliberately does not call
- * `assertUserHasCredits`, which gives a free-tier user with a grant of 0 a real
- * path here.
+ * inlining to whatever coding agent is already in their terminal. So this
+ * creates no run.
  *
- * Inlining is free locally because a local agent does the thinking, and costs
- * credits in the app because Statecraft's agent does, but the two mint paths
- * must not differ on the object they produce, hence `componentProjectMeta`
- * and the same `source: 'component-import'` and `componentContext` shape as
- * `mintProjectForRun`.
+ * The two mint paths must not differ on the object they produce, hence
+ * `componentProjectMeta` and the same `source: 'component-import'` and
+ * `componentContext` shape as `mintProjectForRun`.
  *
  * `componentSourcePath` is required rather than optional. It seeds the
  * `writeGuard` scope (risk 7): a component project without one either fails to

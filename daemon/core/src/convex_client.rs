@@ -569,6 +569,28 @@ impl ConvexHttpClient {
         self.call("api/action", path, args).await
     }
 
+    /// Download a file Statecraft stores, such as an image, from the address
+    /// a query returned. Refuses a body larger than `max_bytes`.
+    pub async fn download(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let mut res = self
+            .http
+            .get(url)
+            .send()
+            .await
+            .with_context(|| format!("downloading {url}"))?;
+        if !res.status().is_success() {
+            bail!("downloading {url}: HTTP {}", res.status());
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = res.chunk().await.with_context(|| format!("downloading {url}"))? {
+            if out.len() + chunk.len() > max_bytes {
+                bail!("downloading {url}: the file is larger than {max_bytes} bytes");
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     /* ----- typed wrappers for the five calls we need ----- */
 
     pub async fn sign_in_password(
@@ -1832,7 +1854,7 @@ impl ConvexHttpClient {
         // `Some`, the server records the per-asset storage ids + the entry
         // path + a content hash so the `/api/ds-assets/` route can serve the
         // whole tree under one base. `bundle_storage_id` above is still set to
-        // the entry's storage id so legacy readers/quota keep working.
+        // the entry's storage id so legacy readers keep working.
         bundle_assets: Option<&[BundleAssetUpload]>,
         bundle_entry_path: Option<&str>,
         bundle_content_hash: Option<&str>,
@@ -2381,8 +2403,8 @@ impl ConvexHttpClient {
         serde_json::from_value(v).context("parsing componentEdits:listForDesignSystem")
     }
 
-    /// Mint a component project with no agent run and no credit spend — the
-    /// CLI half of decision 5. Returns the existing project instead when one
+    /// Mint a component project with no agent run — the CLI half of
+    /// decision 5. Returns the existing project instead when one
     /// is already open, so the verb is idempotent.
     pub async fn create_local_component_edit(
         &self,

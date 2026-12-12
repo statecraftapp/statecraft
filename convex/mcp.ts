@@ -540,6 +540,11 @@ const TOOLS = [
           description: 'Optional subset of state ids to scope a project handoff to specific screens.',
         },
         brief: { type: 'string', description: 'Optional extra implementation brief or user focus.' },
+        assetsFolder: {
+          type: 'string',
+          description:
+            "Repository folder to copy the design's images into, for example `public/images`. Overrides `handoff.assetsFolder` in statecraft.yaml.",
+        },
       },
     },
     annotations: READ_ONLY,
@@ -787,6 +792,7 @@ async function callTool(
       designSystemId: typeof args.designSystemId === 'string' ? args.designSystemId : undefined,
       selectedStateIds,
       brief: typeof args.brief === 'string' ? args.brief : undefined,
+      assetsFolder: typeof args.assetsFolder === 'string' ? args.assetsFolder : undefined,
     });
     if (!r.ok) return toolError(r.error);
     return { content: text(r.markdown), structuredContent: r.structured };

@@ -26,15 +26,13 @@ function newPlaintextToken(): string {
   return TOKEN_PREFIX + base64UrlEncode(bytes);
 }
 
-// Internal mutation invoked by a Statecraft admin via the Convex CLI:
-//   npx convex run serviceTokens:mint '{"name":"journey-worker-prod","scope":"journey:run"}'
-// The plaintext is returned exactly once in the response payload, so capture it
-// from the CLI output and copy to the worker's deployment secret immediately.
+// Internal mutation that mints a service token. The local stack calls it when
+// it starts and hands the token to the worker (`scripts/local/stack.mjs`). The
+// plaintext is returned exactly once in the response payload.
 //
 // `scopes` is an array so a single worker process can carry both `journey:run`
 // (for journey-import + DS-import runs) and `prreview:run` (for PR-review
-// runs) without operators having to provision two tokens. The CLI accepts a
-// comma-separated string for convenience.
+// runs) with one token.
 export const mint = internalMutation({
   args: {
     name: v.string(),

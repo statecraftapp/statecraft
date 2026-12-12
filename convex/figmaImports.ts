@@ -229,7 +229,7 @@ export const markFramesPicked = mutation({
 
 // The imported project's name, composed from what the survey learned about the
 // Figma file. Deliberately deterministic: the survey phase runs no LLM, and an
-// extra model call to restate strings we already hold would cost credits for
+// extra model call to restate strings we already hold would cost tokens for
 // nothing.
 //
 //   whole-file URL     → "Twenty UI"
@@ -591,7 +591,7 @@ export const _devGetStatus = internalQuery({
 });
 
 // Dev helper: pick frames without user auth (for smoke tests). Mirrors
-// markFramesPicked's mint + re-queue but skips membership/credits.
+// markFramesPicked's mint + re-queue but skips the membership check.
 export const _devPickFrames = internalMutation({
   args: { runId: runIdArg, frameNodeIds: v.array(v.string()) },
   handler: async (ctx, { runId, frameNodeIds }) => {

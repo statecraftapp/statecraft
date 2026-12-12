@@ -18,6 +18,7 @@
 // just wants the flat names (the original v1 behavior).
 
 import { parse as yamlParse } from 'yaml';
+import { normaliseAssetsFolder } from './handoffImages';
 
 export interface DsComponentProp {
   name: string;
@@ -100,6 +101,12 @@ export interface ParsedDs {
    * row predates the column.
    */
   manifestPath: string | null;
+  /**
+   * `handoff.assetsFolder` from the YAML: the repository folder a code handoff
+   * copies the design's images into. Absent when the YAML does not set it or
+   * sets something that is not a folder inside the repository.
+   */
+  handoffAssetsFolder?: string;
 }
 
 interface RawDsYaml {
@@ -110,6 +117,7 @@ interface RawDsYaml {
   components?: unknown;
   tokens?: unknown;
   tailwind?: unknown;
+  handoff?: unknown;
 }
 
 interface RawAdditionalModule {
@@ -256,6 +264,12 @@ export function parseDs(
     !!tw && typeof tw === 'object' && tw.render?.enabled === true;
   const stylingMode: 'tailwind' | 'inline' = tailwindInFrame ? 'tailwind' : 'inline';
 
+  const handoff = raw.handoff as { assetsFolder?: unknown } | undefined;
+  const handoffAssetsFolder =
+    handoff && typeof handoff === 'object'
+      ? normaliseAssetsFolder(asString(handoff.assetsFolder)) ?? undefined
+      : undefined;
+
   return {
     docs: asString(raw.docs),
     scope,
@@ -270,6 +284,7 @@ export function parseDs(
     bundleJsUrl: ds.bundleJsUrl ?? null,
     bundleCssUrl: ds.bundleCssUrl ?? null,
     manifestPath: ds.manifestPath ?? null,
+    ...(handoffAssetsFolder ? { handoffAssetsFolder } : {}),
   };
 }
 

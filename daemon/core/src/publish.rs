@@ -27,8 +27,8 @@
 //!      `scope:` to surface a warning (or fail with `--strict-scope`)
 //!      when the bundle exports names not in scope.
 //!   5. SHA-256 the JS bytes. If it matches the row's `publishedJsHash`,
-//!      return [`PublishOutcome::NoChange`] without uploading, which saves
-//!      a `bundleGrantPerMinute` token on no-op reruns.
+//!      return [`PublishOutcome::NoChange`] without uploading, so a
+//!      rerun with no change uploads nothing.
 //!   6. Token-authed upload + manifest publish via
 //!      [`ConvexHttpClient::generate_bundle_upload_urls_via_token`] +
 //!      [`ConvexHttpClient::publish_live_manifest_via_token`]. The single

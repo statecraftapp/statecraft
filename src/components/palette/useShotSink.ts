@@ -54,8 +54,8 @@ export function useShotSink(
 
     // Sweep superseded namespaces once per (design system, namespace). A
     // republish or a theme switch strands a whole catalog of PNGs that nothing
-    // will ever read again but that still count against the workspace's storage
-    // quota. Bounded server-side, so loop while it reports more.
+    // will ever read again but that still take up storage. Bounded
+    // server-side, so loop while it reports more.
     const sweptRef = useRef<string | null>(null);
     const rowsLoaded = rows !== undefined;
     useEffect(() => {
@@ -72,7 +72,7 @@ export function useShotSink(
                     });
                     if (!r.more) return;
                 } catch {
-                    return; // Best effort; a failed sweep costs quota, not correctness.
+                    return; // Best effort; a failed sweep costs storage, not correctness.
                 }
             }
         })();

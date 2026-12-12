@@ -7,6 +7,7 @@ import { useProject } from '../../store/ProjectContext';
 import { useErrorState } from '../../hooks/useErrorState';
 import { folderImportPlace } from '../../lib/folderImport';
 import { runtimeConfig } from '../../lib/runtimeConfig';
+import { DEFAULT_ASSETS_FOLDER, normaliseAssetsFolder } from '../../../convex/lib/handoffImages';
 import {
   canManageLocalMachine,
   cancelLocalAgentImport,
@@ -136,6 +137,20 @@ export const HandoffModal: React.FC<{
   const [allowDeps, setAllowDeps] = React.useState(false);
   const [showOptions, setShowOptions] = React.useState(false);
 
+  // Images on the canvas are copied into the repository when the handoff writes
+  // code. The folder comes from statecraft.yaml (`handoff.assetsFolder`) and,
+  // when that does not set one, from this field.
+  const handoffAssets = useQuery(
+    api.projectImages.handoffAssets,
+    writesCode && projectId && scope.kind !== 'components' && !projectId.startsWith('p-pending-')
+      ? { projectId }
+      : 'skip',
+  );
+  const asksAssetsFolder = !!handoffAssets?.hasImages && !handoffAssets.configuredFolder;
+  const [assetsFolder, setAssetsFolder] = React.useState(DEFAULT_ASSETS_FOLDER);
+  const chosenAssetsFolder = asksAssetsFolder ? normaliseAssetsFolder(assetsFolder) : null;
+  const assetsFolderInvalid = asksAssetsFolder && chosenAssetsFolder === null;
+
   const workspaces = useQuery(api.workspaces.list);
   const workspaceRef =
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
@@ -221,9 +236,12 @@ export const HandoffModal: React.FC<{
             openRequest: cliReady,
           }
         : undefined,
+      assetsFolder:
+        kind === 'local-folder' || changeRequestHost ? chosenAssetsFolder ?? undefined : undefined,
     }),
     [
       brief,
+      chosenAssetsFolder,
       changeRequestHost,
       cliReady,
       kind,
@@ -363,6 +381,7 @@ export const HandoffModal: React.FC<{
     ((isLocalWrite && !!folderDesignSystemId) || (repoValid && ghReady)) &&
     coordsReady &&
     !conflict &&
+    !(assetsFolderInvalid && !isLocalWrite) &&
     !submitting;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -379,6 +398,7 @@ export const HandoffModal: React.FC<{
         parentId: kind === 'notion' ? parentId : undefined,
         verifyCommand: writesCode ? verifyCommand : undefined,
         allowDependencyChanges: writesCode ? allowDeps : undefined,
+        assetsFolder: writesCode && !isLocalWrite ? chosenAssetsFolder ?? undefined : undefined,
       },
       scope,
     );
@@ -534,6 +554,14 @@ export const HandoffModal: React.FC<{
             />
           </Field>
 
+          {asksAssetsFolder ? (
+            <AssetsFolderField
+              value={assetsFolder}
+              onChange={setAssetsFolder}
+              invalid={assetsFolderInvalid}
+            />
+          ) : null}
+
           {kind === 'markdown' ? (
             <Checkbox
               checked={groundInFolder}
@@ -580,7 +608,11 @@ export const HandoffModal: React.FC<{
           <McpCodingAgentsCard
             onPickAndRun={(client) => void handleLaunchCodingAgent(client)}
             busyClientId={busyClientId}
-            disabled={!!conflict || (changeRequestHost !== null && cliCheck.state === 'checking')}
+            disabled={
+              !!conflict ||
+              (writesCode && assetsFolderInvalid) ||
+              (changeRequestHost !== null && cliCheck.state === 'checking')
+            }
             runActionLabel={
               kind === 'local-folder'
                 ? 'Choose folder & apply…'
@@ -740,6 +772,14 @@ export const HandoffModal: React.FC<{
           </>
         )}
 
+        {writesCode && !isLocalWrite && asksAssetsFolder ? (
+          <AssetsFolderField
+            value={assetsFolder}
+            onChange={setAssetsFolder}
+            invalid={assetsFolderInvalid}
+          />
+        ) : null}
+
         {writesCode && (
           <Disclosure summary="Options" open={showOptions} onOpenChange={setShowOptions}>
             <Stack gap={3}>
@@ -767,6 +807,43 @@ export const HandoffModal: React.FC<{
     </OutboundModalShell>
   );
 };
+
+/** The repository folder the design's images are copied into. */
+function AssetsFolderField({
+  value,
+  onChange,
+  invalid,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  invalid: boolean;
+}) {
+  return (
+    <Field
+      label="Folder for images"
+      hint={
+        <>
+          Statecraft copies this design&rsquo;s images into this folder in your repository. To
+          set the folder for every handoff, add <code>handoff.assetsFolder</code> to{' '}
+          <code>statecraft.yaml</code>.
+        </>
+      }
+      error={
+        invalid
+          ? `Enter a folder inside the repository, for example ${DEFAULT_ASSETS_FOLDER}`
+          : undefined
+      }
+    >
+      <Input
+        type="text"
+        onPanel
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={DEFAULT_ASSETS_FOLDER}
+      />
+    </Field>
+  );
+}
 
 /**
  * Whether `gh` or `glab` can open the request, and the command that fixes it

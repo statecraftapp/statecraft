@@ -1,7 +1,7 @@
 // Statecraft folder-import relay (issue #223).
 //
-// The daemon on the user's machine dials OUT and the ephemeral Fly worker has
-// no fixed address, so neither can connect to the other directly. This tiny
+// The daemon on the user's machine dials OUT and the worker may run somewhere
+// else, so neither can connect to the other directly. This tiny
 // always-on service is the meeting point: both sides dial it, name the same
 // `runId` in a `hello` frame, and — once each authenticates — it bridges their
 // two sockets and forwards frames verbatim. File bytes flow worker⇄daemon
@@ -12,7 +12,7 @@
 // secrets and trusts neither side blindly:
 //   - the SERVE side (daemon) proves it owns the run's serve grant with a
 //     short-lived rendezvous secret minted by `authorizeFolderServe`;
-//   - the WORKER side (Fly) proves it with its `journey:run` service token +
+//   - the WORKER side proves it with its `journey:run` service token +
 //     the run's current `attemptId` (fencing a stale worker out).
 // Both must name the SAME runId and each verify, so one user's worker can
 // never be paired to another user's daemon socket.
@@ -31,7 +31,7 @@ import http from 'node:http';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 
 const PORT = Number(process.env.PORT ?? 8787);
-// Unset on Fly (all interfaces). A local install sets 127.0.0.1 so the relay
+// Unset on a team server (all interfaces). A local install sets 127.0.0.1 so the relay
 // is not reachable from the network the laptop is on.
 const HOST = process.env.HOST || undefined;
 // Convex HTTP Actions origin (the `.site` domain), e.g.
@@ -39,8 +39,8 @@ const HOST = process.env.HOST || undefined;
 const CONVEX_SITE_URL = (process.env.CONVEX_SITE_URL ?? '').replace(/\/+$/, '');
 // How long a first-arriving side waits for its peer before we give up and
 // close it. The daemon usually connects a beat before the worker (it kicks the
-// serve loop right after creating the run), but an ephemeral Fly machine can
-// take a little while to boot and claim.
+// serve loop right after creating the run), but the worker can take a little
+// while to claim the run.
 const PAIR_TIMEOUT_MS = Number(process.env.PAIR_TIMEOUT_MS ?? 120_000);
 
 // Shared secret proving a `verify` request came from THIS relay, not an
@@ -54,7 +54,8 @@ const VERIFY_SECRET = process.env.FOLDER_RELAY_VERIFY_SECRET ?? '';
 // Control-frame ceiling. `hello` frames are tiny; file bytes flow only AFTER a
 // pair is authenticated, and the only paired peer is the user's own daemon,
 // which self-caps reads at 2 MB — so a 100 MB (ws default) pre-auth frame has
-// no legitimate use and would let an anonymous socket OOM this 256 MB box.
+// no legitimate use and would let an anonymous socket run the relay out of
+// memory.
 const MAX_FRAME_BYTES = Number(process.env.RELAY_MAX_FRAME_BYTES ?? 8 * 1024 * 1024);
 // DoS bounds: every accepted socket triggers one Convex verify, so cap the
 // blast radius. These are generous vs. real usage (one daemon + one worker per
@@ -115,8 +116,8 @@ const waiting = new Map<string, Waiting>();
 const log = (msg: string, meta?: Record<string, unknown>) =>
   console.log(`[relay] ${msg}${meta ? ' ' + JSON.stringify(meta) : ''}`);
 
-// A bare HTTP server so we can answer health checks (Fly needs a listener) and
-// upgrade WS on the same port.
+// A bare HTTP server so it can answer health checks and upgrade WS on the same
+// port.
 const server = http.createServer((req, res) => {
   if (req.url === '/healthz' || req.url === '/') {
     res.writeHead(200, { 'content-type': 'text/plain' });
@@ -130,7 +131,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ server, maxPayload: MAX_FRAME_BYTES });
 
 wss.on('connection', (ws, req) => {
-  // Behind Fly's proxy the real client is in x-forwarded-for; fall back to the
+  // Behind a proxy the real client is in x-forwarded-for; fall back to the
   // socket peer for a direct connection.
   const xff = req.headers['x-forwarded-for'];
   const ip =

@@ -17,6 +17,7 @@ import { runVerify } from './verifyRunner.js';
 import type { PrRef, WriteEntry } from '../outbound/githubApi.js';
 import type { GitWriteApi } from '../outbound/gitWriteApi.js';
 import { buildStatecraftBanner, prependStatecraftBanner } from '../outbound/appUrl.js';
+import { copiedImagesNote } from '../../../../convex/lib/handoffImages.js';
 import { log } from '../log.js';
 
 const MAX_VERIFY_ATTEMPTS = 5;
@@ -69,6 +70,13 @@ export interface ExportToolContext {
   setStatus: (status: string, phase: string) => Promise<void>;
   outcome: { pr?: PrRef; fatalError?: string };
   recordPr: (pr: PrRef, files: string[]) => Promise<void>;
+  /**
+   * The design's images, copied into the repository before the agent started
+   * (`handoffImages.ts`). `open_pr` commits them with the agent's files. They
+   * skip the write gate, which allows source files only, because their paths
+   * come from the run and Statecraft rather than from the agent.
+   */
+  images?: { folder: string; files: Array<{ path: string; bytes: Buffer }> };
 }
 
 export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
@@ -91,6 +99,12 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
           framework: ctx.parsedDs?.framework ?? 'react',
           states: ctx.design.states.map((s) => ({ id: s.id, name: s.name, source: s.code })),
           transitions: ctx.design.transitions.map((t) => ({ from: t.fromStateId, to: t.toStateId, label: t.label })),
+          images: ctx.images?.files.length
+            ? {
+                files: ctx.images.files.map((f) => f.path),
+                note: `${copiedImagesNote(ctx.images.folder)} The files are already in the repository and are committed with your changes.`,
+              }
+            : undefined,
           designSystem: ctx.parsedDs
             ? {
                 scope: ctx.parsedDs.scope,
@@ -282,6 +296,10 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
         }
         if ('deleted' in entry) files.push({ path: rel, deleted: true });
         else files.push({ path: rel, content: entry.content });
+      }
+      for (const image of ctx.images?.files ?? []) {
+        if (ctx.staged.has(image.path)) continue;
+        files.push({ path: image.path, content: image.bytes.toString('base64'), encoding: 'base64' });
       }
       await ctx.setStatus('opening_pr', 'opening_pr');
       // Prepend the deterministic prototype-link banner to the PR *description*

@@ -430,7 +430,7 @@ http.route({
 // are the auth; there is no bearer for the relay itself, which merely proxies
 // what each side handed it. Body:
 //   { runId, role: 'serve',  secret }                     — the user's daemon
-//   { runId, role: 'worker', serviceToken, attemptId }    — the Fly worker
+//   { runId, role: 'worker', serviceToken, attemptId }    — the agent worker
 // Returns 200 { ok:true, workspaceId } when the side checks out, 200
 // { ok:false, reason } otherwise (the relay treats non-ok as "reject", so a
 // 4xx/5xx is reserved for malformed requests).
@@ -822,7 +822,7 @@ http.route({
 // persists the token, encrypted, server-side. The GitHub route hands its
 // token back to the browser in a URL fragment and stores nothing, because that
 // token is only for the manage-repos modal the user is standing in front of. A
-// GitLab token has to outlive the request, since the Fly worker spends it hours
+// GitLab token has to outlive the request, since the agent worker uses it hours
 // later, so it goes to `gitConnections` and the redirect carries nothing.
 //
 //   GET /api/gitlab/oauth-callback?code=…&state=…

@@ -3,7 +3,7 @@
 // The Statecraft editor is the same web bundle whether it loads in a browser
 // or inside the macOS desktop shell. When it runs inside the Tauri webview,
 // Tauri injects `window.__TAURI_INTERNALS__` on every page, including remote
-// content like the hosted editor at its real origin. We detect the desktop
+// content like the editor at its real origin. We detect the desktop
 // host off that global. All native IPC goes through the typed bridge in
 // `desktopBridge.ts` (which dynamic-imports `@tauri-apps/api`), so web callers
 // stay tree-shaken out behind `isDesktop()`.

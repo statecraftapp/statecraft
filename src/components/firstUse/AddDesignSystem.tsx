@@ -42,12 +42,14 @@ import { ChoiceRow } from '../../ui/FirstUse/FirstUse';
 /**
  * First-use entry screen (`/w/$workspaceId/start`).
  *
- * It asks for the repository's address first. On a local machine
- * (`Statecraft.app` or `statecraft local`), "Import" clones the repository to
- * `~/.statecraft/repos/` and runs the user's installed coding agent (`Claude
- * Code` or `Codex`) on it in-app, with its own sign-in. The agent writes the
- * address into `statecraft.yaml`, so the team server fetches the repository
- * and runs its dev server. A folder on this computer is the fallback.
+ * In Local mode it asks for a folder on this computer first, and a repository
+ * address is the alternative. Elsewhere it asks for the repository's address
+ * first, and a folder is the fallback. On a local machine (`Statecraft.app` or
+ * `statecraft local`), "Import" clones the repository to `~/.statecraft/repos/`
+ * and runs the user's installed coding agent (`Claude Code` or `Codex`) on it
+ * in-app, with its own sign-in. The agent writes the address into
+ * `statecraft.yaml`, so a team server can fetch the repository and run its dev
+ * server.
  *
  * The run lives in the desktop app or launcher, not in Convex, so its ID is
  * kept in localStorage. After a reload this screen finds the run again rather
@@ -67,7 +69,8 @@ export function AddDesignSystem({
   onPickLibrary: () => void;
 }) {
   const localMachine = canManageLocalMachine();
-  const isLocalFirstUse = localMachine || runtimeConfig().localMode;
+  const localMode = runtimeConfig().localMode;
+  const isLocalFirstUse = localMachine || localMode;
   const { rows } = useImportSources();
   const workspaces = useQuery(api.workspaces.list);
 
@@ -117,6 +120,7 @@ export function AddDesignSystem({
   const workspaceRef =
     workspaces?.find((w) => w._id === workspaceId)?.slug ?? workspaceId;
   const repoOneLiner = buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1, repoArg);
+  const folderOneLiner = buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1);
 
   const runWithRepo = async (clientId: string, target: NonNullable<typeof repoArg>) => {
     clearError();
@@ -193,10 +197,60 @@ export function AddDesignSystem({
   return (
     <FirstUseShell
       heading="Import your components"
-      lede="Statecraft reads a React or Vue repository and brings in its real components. Your team can then design with them, see new styles straight away, and send changes back as pull requests."
+      lede={
+        localMode
+          ? 'Statecraft reads a React or Vue codebase on this computer and brings in its real components, so you can design with them.'
+          : 'Statecraft reads a React or Vue repository and brings in its real components. Your team can then design with them, see new styles straight away, and send changes back as pull requests.'
+      }
     >
       <Stack gap={7}>
-        {localMachine ? (
+        {localMachine && localMode ? (
+          // Local mode: the code is usually a folder on this computer, so the
+          // folder comes first. A repository address is the alternative.
+          <>
+            <Stack gap={4}>
+              <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                Choose the folder with your components. A coding agent on this computer reads it:
+                Claude Code, Codex or Cursor, with its own sign-in. It takes about 10 minutes.
+              </Text>
+
+              {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
+
+              <McpCodingAgentsCard
+                onPickAndRun={(client) => void handlePickAndRun(client)}
+                busyClientId={busyClientId}
+              />
+              <Disclosure summary="Already working in an open terminal or another MCP client?">
+                <Stack gap={2} paddingTop={2}>
+                  <Text size="xs" tone="secondary">
+                    Run <code>statecraft mcp install</code> once. Then ask your agent:
+                  </Text>
+                  <CopyField size="sm" label="Ask your coding agent" value={folderOneLiner} />
+                </Stack>
+              </Disclosure>
+            </Stack>
+
+            <Disclosure summary="Import from a repository address instead">
+              <Stack gap={3} paddingTop={2}>
+                <RepoUrlFields value={repo} onChange={setRepo} />
+                <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                  Statecraft copies the repository to this computer, then the coding agent reads it.
+                </Text>
+                <McpCodingAgentsCard
+                  runActionLabel="Import"
+                  onPickAndRun={(client) => {
+                    if (!repoArg) {
+                      handleError(new Error('Enter the repository’s address first.'), 'Could not start coding agent');
+                      return;
+                    }
+                    void runWithRepo(client.id, repoArg);
+                  }}
+                  busyClientId={busyClientId}
+                />
+              </Stack>
+            </Disclosure>
+          </>
+        ) : localMachine ? (
           <>
             <Stack gap={4}>
               <RepoUrlFields value={repo} onChange={setRepo} />

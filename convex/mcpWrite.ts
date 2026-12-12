@@ -35,6 +35,14 @@ import { readYjsBytesForProject, readYjsIdsForProject } from './lib/yjsRunReads'
 import { appendYjsRow } from './lib/yjsLog';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { parseDs } from './lib/dsScope';
+import {
+  DEFAULT_ASSETS_FOLDER,
+  copiedImagesNote,
+  findImageRefsInAll,
+  normaliseAssetsFolder,
+  planImageCopies,
+  rewriteImageSrcs,
+} from './lib/handoffImages';
 import { renderDsReferenceBlock } from './lib/dsReference';
 import { applyTextDiff } from './lib/textDiff';
 import {
@@ -656,6 +664,7 @@ export const readHandoffContext = internalAction({
     designSystemId: v.optional(v.string()),
     selectedStateIds: v.optional(v.array(v.string())),
     brief: v.optional(v.string()),
+    assetsFolder: v.optional(v.string()),
   },
   handler: async (ctx, args): Promise<ReadHandoffContextResult> => {
     const projectId = args.projectId?.trim() || '';
@@ -760,6 +769,52 @@ export const readHandoffContext = internalAction({
         })
       : null;
 
+    // Images on the canvas point at Statecraft's storage. The agent copies each
+    // into the repository with `save_handoff_images`, and the code it reads
+    // already points at the copies. See `lib/handoffImages.ts`.
+    const imageRefs = findImageRefsInAll(targetStates.map((s) => s.code));
+    let imagesSection: string | null = null;
+    let images: Array<{ storageId: string; path: string }> = [];
+    if (imageRefs.length > 0) {
+      const chosen = args.assetsFolder?.trim() ? normaliseAssetsFolder(args.assetsFolder) : undefined;
+      if (chosen === null) {
+        return {
+          ok: false,
+          error: `\`${args.assetsFolder}\` is not a folder inside the repository. Pass assetsFolder as a repository-relative folder, for example \`${DEFAULT_ASSETS_FOLDER}\`.`,
+        };
+      }
+      const folder = chosen ?? parsedDs?.handoffAssetsFolder ?? null;
+      if (!folder) {
+        imagesSection =
+          `\n## Images\nThis design has ${imageRefs.length} image(s) stored in Statecraft. Their current addresses stop working when Statecraft stops, so do not write them into the repository. ` +
+          `When you write code into a repository, first ask the user which repository folder to copy the images into (suggest \`${DEFAULT_ASSETS_FOLDER}\`), then call read_handoff_context again with that folder as assetsFolder.`;
+      } else {
+        const stored = await ctx.runQuery(internal.projectImages._storedImages, {
+          workspaceId: pc.workspaceId,
+          storageIds: imageRefs.map((r) => r.storageId),
+        });
+        const plan = planImageCopies(imageRefs, stored, folder);
+        for (const st of targetStates) st.code = rewriteImageSrcs(st.code, plan.srcById);
+        images = plan.copies.map((c) => ({ storageId: c.storageId, path: c.path }));
+        const parts = [`\n## Images`];
+        if (images.length > 0) {
+          parts.push(
+            `When you write code into a repository, first call \`save_handoff_images\` with \`repoRoot\` set to the repository's absolute path and \`images\` set to this list. It copies each image into the repository.`,
+            '```json',
+            JSON.stringify(images),
+            '```',
+            copiedImagesNote(folder),
+          );
+        }
+        if (plan.missing.length > 0) {
+          parts.push(
+            `${plan.missing.length} image(s) are no longer stored in Statecraft (data-sc-image-id ${plan.missing.map((m) => `\`${m}\``).join(', ')}). Leave them out and say so in your summary.`,
+          );
+        }
+        imagesSection = parts.join('\n');
+      }
+    }
+
     const codeFence = pc.framework === 'vue' ? 'vue' : 'tsx';
     const lines: string[] = [
       `# Handoff Specification: ${pc.name}`,
@@ -794,6 +849,7 @@ export const readHandoffContext = internalAction({
           .join('\n')}`,
       );
     }
+    if (imagesSection) lines.push(imagesSection);
     if (stickyNotes.length > 0) {
       lines.push(
         `\n## Canvas Notes\n${stickyNotes.map((n) => `- ${n.author ? `**${n.author}**: ` : ''}${n.text}`).join('\n')}`,
@@ -825,6 +881,7 @@ export const readHandoffContext = internalAction({
         openComments,
         stickyNotes,
         pendingComponentEditsCount: pendingEdits.length,
+        images,
       },
     };
   },

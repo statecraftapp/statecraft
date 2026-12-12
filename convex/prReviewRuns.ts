@@ -107,7 +107,6 @@ export const ERROR_CODES = {
   STALE_ATTEMPT: 'stale_attempt',
   RUN_NOT_FOUND: 'run_not_found',
   RUN_NOT_IN_WORKSPACE: 'run_not_in_workspace',
-  CREDIT_LIMIT: 'credit_limit',
 } as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[keyof typeof ERROR_CODES];
@@ -1526,9 +1525,9 @@ export const spawnJourneyImportChild = mutation({
       createdAt: now,
       updatedAt: now,
     });
-    // Spawn a Fly machine for this child immediately. This is the path that
-    // historically deadlocked under MAX_PARALLEL_RUNS=1, because the parent
-    // worker holds the only slot while these children are unclaimable.
+    // The child is queued for the worker. A parent waiting on its children
+    // does not count against MAX_PARALLEL_RUNS, so the worker can claim the
+    // child even with one slot (`services/journey-worker/src/index.ts`).
     return { childRunId };
   },
 });
@@ -1609,10 +1608,8 @@ export const spawnDsBuildChild = mutation({
       updatedAt: now,
     });
 
-    // Spawn a single-shot Fly machine to drive this DS build. Same pattern
-    // as `spawnJourneyImportChild`: the standing worker would also claim it
-    // eventually, but the parent worker is mid-poll right now so we want
-    // capacity ASAP.
+    // The worker claims this DS build like any other queued run. Same pattern
+    // as `spawnJourneyImportChild`.
 
     return { childRunId };
   },

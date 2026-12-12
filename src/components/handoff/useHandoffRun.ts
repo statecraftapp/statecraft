@@ -173,6 +173,7 @@ export function useHandoffRun({
           baseBranch: coords.ref?.trim() || 'main',
           verifyCommands: coords.verifyCommand?.trim() ? [coords.verifyCommand.trim()] : undefined,
           allowDependencyChanges: coords.allowDependencyChanges || undefined,
+          assetsFolder: coords.assetsFolder,
           brief: coords.brief?.trim() || undefined,
           codingAgent: agentRoute.codingAgentName,
         });

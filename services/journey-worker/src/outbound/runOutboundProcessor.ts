@@ -215,6 +215,15 @@ export interface OutboundProcessorDescriptor<Run> {
   // claim is a fresh agent loop, so anything not restated is forgotten.
   buildUserMessage: (args: { isRefinement: boolean; refinementText: string | undefined; run: Run }) => string;
   buildTools: (ctx: OutboundToolBuildContext<Run>) => { tools: OutboundToolDef[]; outcome: OutboundOutcome };
+  // Optional step after the clone, design read and DS load, before buildTools.
+  // It may write into the clone and returns the design the agent reads. Export
+  // uses it to copy the design's images into the repository.
+  prepareDesign?: (args: {
+    run: Run;
+    repoRoot: string;
+    design: ProjectReadout;
+    parsedDs: ParsedDs | null;
+  }) => Promise<ProjectReadout>;
   finalize: (ctx: OutboundFinalizeContext<Run>) => Promise<void>;
   // Optional pre-agent step to resolve extra credentials/config the tools need
   // (e.g. a third-party integration token for a native publish destination).
@@ -476,6 +485,10 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
         return;
       }
       extras = resolved.extras;
+    }
+
+    if (desc.prepareDesign) {
+      design = await desc.prepareDesign({ run, repoRoot: cloned.repoRoot, design, parsedDs });
     }
 
     // Run the agent.

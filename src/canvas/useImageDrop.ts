@@ -41,7 +41,7 @@ import { showHint } from '../utils/transientHintStore';
 // upload gap — a frame may unmount/re-register meanwhile. `canvasTarget` is
 // always a viable fallback point: if the target frame is gone by the time the
 // upload returns, we spawn a fresh frame there instead of silently dropping the
-// (already-recorded, quota-consuming) image.
+// (already-recorded, already-stored) image.
 interface PendingDrop {
     frameId: string | null;
     target: CommitTarget | null;

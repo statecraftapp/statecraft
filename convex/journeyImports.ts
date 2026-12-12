@@ -178,13 +178,13 @@ export const create = mutation({
 // Folder-import rendezvous (issue #223)
 //
 // The daemon on the user's machine serves the chosen folder's files to the
-// Fly worker over a run-scoped relay socket. Two independent sides connect to
+// agent worker over a run-scoped relay socket. Two independent sides connect to
 // the always-on relay, which bridges them by `runId`:
 //
 //   - the serve side (the user's daemon) authenticates with a short-lived
 //     rendezvous secret minted here (user-JWT gated, run-ownership checked);
-//   - the worker side (the Fly machine) authenticates with its `journey:run`
-//     service token plus the run's current `attemptId`.
+//   - the worker side authenticates with its `journey:run` service token plus
+//     the run's current `attemptId`.
 //
 // The relay does not trust either side blindly. It calls `_verifyFolderRelay`
 // (via `POST /api/folder-relay/verify`) for each side and only bridges a
@@ -1022,8 +1022,8 @@ export const appendYjsUpdate = mutation({
 // until the editor's debounced checkpoint catches up. The worker calls this
 // once in its terminal `finally` block (see ProjectMutator.flushBody), passing
 // the full body JSON — since issue #196 (Phase 4) the body is no longer
-// persisted; we only derive the counts from it. The `body` arg is retained so
-// the worker (a separately-deployed Fly service) needs no change.
+// persisted; we only derive the counts from it. The `body` arg is kept so the
+// worker's call stays the same.
 export const flushProjectBody = mutation({
   args: {
     serviceToken: v.string(),

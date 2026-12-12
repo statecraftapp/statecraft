@@ -79,6 +79,9 @@ export interface HandoffCoords {
   parentId?: string;
   verifyCommand?: string;
   allowDependencyChanges?: boolean;
+  /** The repository folder the design's images are copied into. Absent means
+   *  statecraft.yaml's `handoff.assetsFolder`. */
+  assetsFolder?: string;
 }
 
 /**

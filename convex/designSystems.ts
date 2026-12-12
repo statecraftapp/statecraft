@@ -1242,19 +1242,13 @@ export const lookupBundleAsset = internalQuery({
  * Produce two presigned upload URLs, one for the JS bundle, one for the
  * optional CSS. The client (the live-source daemon / CLI publish) PUTs the
  * blobs directly to Convex Storage, then hands the returned `_storage` ids
- * to `updateBundle` / `publishLiveBundle`. Gated on editor membership +
- * writable workspace so a viewer can't burn storage by generating unlimited
- * URLs.
+ * to `updateBundle` / `publishLiveBundle`. Gated on editor membership so a
+ * viewer cannot fill storage by generating unlimited URLs.
  */
 export const generateBundleUploadUrls = mutation({
   args: { workspaceId: v.id('workspaces') },
   handler: async (ctx, { workspaceId }) => {
     await requireMembership(ctx, workspaceId, 'editor');
-    // Up-front quota check: refuse to mint URLs when the workspace is
-    // already at the cap, so the daemon/CLI doesn't burn bandwidth on a
-    // PUT that will be rejected at `updateBundle` / `publishLiveBundle`
-    // anyway. `additionalBytes: 0` because we don't know the new blob's
-    // size yet; the real check runs again at finalize-time with the size.
     const js = await ctx.storage.generateUploadUrl();
     const css = await ctx.storage.generateUploadUrl();
     return { js, css };
@@ -1265,8 +1259,8 @@ export const generateBundleUploadUrls = mutation({
  * Mint `count` presigned upload URLs for a multi-asset (code-split / Web
  * Worker) bundle, one per emitted file. Sibling of `generateBundleUploadUrls`
  * for the code-split path; returns a plain `string[]` the daemon zips with its
- * dist/ tree. Same membership / writable / quota gates; `count` is bounded so a
- * pathological build can't mint thousands of URLs.
+ * dist/ tree. Same membership gate; `count` is bounded so a pathological build
+ * cannot mint thousands of URLs.
  */
 export const generateBundleAssetUploadUrls = mutation({
   args: { workspaceId: v.id('workspaces'), count: v.number() },
@@ -1603,9 +1597,9 @@ export const publishLocalBundle = mutation({
  * a Convex Auth session; they present a `workspaceApiTokens` bearer token,
  * which resolves to the token creator's userId. The presigned URLs and
  * downstream `publishLocalBundleViaToken` mutation use that resolved userId
- * for membership / billing / rate-limit checks, so a leaked token can only
- * publish to design systems in its own workspace and can't outlive the
- * token creator's subscription.
+ * for membership checks, so a leaked token can only publish to design systems
+ * in its own workspace and stops working when its creator leaves the
+ * workspace.
  */
 export const generateBundleUploadUrlsViaToken = mutation({
   args: { token: v.string() },
@@ -1653,8 +1647,8 @@ export const generateBundleAssetUploadUrlsViaToken = mutation({
 
 /**
  * Token-authed sibling of `publishLocalBundle`. Same body and same guarantees
- * (membership, writable workspace, builtin / non-local rejection, blob size
- * caps, storage quota, patch-before-delete), but the caller authenticates via
+ * (membership, builtin / non-local rejection, blob size caps,
+ * patch-before-delete), but the caller authenticates via
  * a `workspaceApiTokens` bearer token rather than a Convex Auth session.
  * Stamps `publisherKind: 'ci'` + `publisherTokenId` on the published bundle
  * so the desktop daemon's `_status.md` can render "Bundle rotated by CI at
@@ -1982,8 +1976,8 @@ export const publishLiveBundle = mutation({
       bundleStorageId,
       bundleCssStorageId,
       // For a multi-asset bundle `bundleBytes` carries the non-CSS total (entry
-      // + worker + chunks) and `bundleCssBytes` the CSS, so the storage quota
-      // sums to the true on-disk size. `bundleAssets`/`bundleEntryPath`/
+      // + worker + chunks) and `bundleCssBytes` the CSS, so the two sum to the
+      // true on-disk size. `bundleAssets`/`bundleEntryPath`/
       // `bundleContentHash` are set for multi-asset and cleared (undefined) for
       // single-file so a DS that drops its worker reverts to one-file cleanly.
       bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsMeta.size,
@@ -2155,7 +2149,7 @@ export const pushLiveManifest = mutation({
 /**
  * `publishLocalBundleViaToken` under its post-rename name. Behaviour is
  * identical: same args, same token resolution, same workspace match, same
- * builtin / non-live / quota / blob-cap / patch-before-delete guards, same
+ * builtin / non-live / blob-cap / patch-before-delete guards, same
  * `publisherKind: 'ci'` + `publisherTokenId` stamp.
  *
  * Why both names exist: see the rename plan. `publishLocalBundleViaToken`
@@ -2534,7 +2528,7 @@ export const publishLiveManifestViaToken = mutation({
     await ctx.db.patch(designSystemId, {
       bundleStorageId,
       bundleCssStorageId,
-      // Multi-asset: `bundleBytes` is the non-CSS total so the quota sums to
+      // Multi-asset: `bundleBytes` is the non-CSS total so the two sum to the
       // true on-disk size; the manifest fields are set for multi-asset and
       // cleared (undefined) for single-file.
       bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsMeta.size,

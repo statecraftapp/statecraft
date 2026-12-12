@@ -22,6 +22,7 @@ import {
 import { AvatarStack } from '../collab/AvatarStack';
 import { SyncIndicator } from '../collab/SyncIndicator';
 import { ProjectJsonModal } from './ProjectJsonModal';
+import { InAppPlay } from '../play/InAppPlay';
 import { ErrorBanner } from './ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -63,17 +64,26 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
     const { workspaceId } = useParams({ strict: false }) as { workspaceId?: string };
     const { themeMode, activeAdapter, isPreviewing } = useDesignSystem();
 
-    // Play URLs are keyed on the project's opaque `shareSlug` (see
-    // `convex/play.ts` + schema comment), not the row id. The button stays
-    // disabled on legacy rows that haven't been backfilled yet.
-    // Play is disabled while previewing (issue #164, decision 6). Public Play is
-    // a separate origin that resolves the design system server-side, so it would
-    // silently serve the LIVE version behind the same button — the preview is a
-    // working surface, Play is for sharing finished work. Greyed out with a
-    // reason so the state is legible rather than mysterious.
-    const canPlay = !!(workspaceId && activeProjectId && activeStateId && activeProject?.shareSlug && activeProject?.states.find(s => s.id === activeStateId)) && !isPreviewing;
+    // Local mode plays inside the app (`InAppPlay`), with the editor's own
+    // project and design system, so it works during a preview too.
+    //
+    // A team server opens Play on a separate address, so a shared preview
+    // cannot read the editor's sign-in. Play URLs are keyed on the project's
+    // opaque `shareSlug` (see `convex/play.ts` + schema comment), not the row
+    // id, and the button stays disabled on rows without one. Play is disabled
+    // while previewing (issue #164, decision 6): the separate address resolves
+    // the design system on the server, so it would show the live version
+    // behind the same button. The button says why it is disabled.
+    const localMode = runtimeConfig().localMode;
+    const [inAppPlayStateId, setInAppPlayStateId] = useState<string | null>(null);
+    const hasActiveState = !!(activeProjectId && activeStateId && activeProject?.states.find(s => s.id === activeStateId));
+    const canPlay = hasActiveState && (localMode || (!!workspaceId && !!activeProject?.shareSlug && !isPreviewing));
     const handlePlay = () => {
         if (!canPlay) return;
+        if (localMode) {
+            setInAppPlayStateId(activeStateId);
+            return;
+        }
         const state = activeProject?.states.find(s => s.id === activeStateId);
         const rawWidth = state?.width;
         const width = typeof rawWidth === 'number' ? rawWidth : 1024;
@@ -184,8 +194,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
 
     // The editor link, not a public one (Play is the public one), so it opens
     // only for workspace members. Built from parts so a snapshot sub-path or
-    // query string doesn't ride along. The desktop shell loads the hosted
-    // editor at its real origin, so `origin` is right there too.
+    // query string doesn't ride along. The desktop shell loads the editor at
+    // its real address, so `origin` is right there too.
     const [linkCopied, setLinkCopied] = useState(false);
     // Local mode serves the editor on a loopback address nobody else can open,
     // so there is no link worth copying.
@@ -446,7 +456,7 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
                         label="Play"
                         onClick={handlePlay}
                         disabled={!canPlay}
-                        title={canPlay ? 'Play current state in a new window' : isPreviewing ? 'Not available while viewing a preview. Switch back to Live to play.' : 'Select a state to play'}
+                        title={canPlay ? (localMode ? 'Play current state' : 'Play current state in a new window') : isPreviewing && !localMode ? 'Not available while viewing a preview. Switch back to Live to play.' : 'Select a state to play'}
                     />
 
                     {canCopyLink && (
@@ -478,6 +488,15 @@ export const Toolbar: React.FC<ToolbarProps> = ({ zoomPercent, onResetZoom, onZo
                     )}
                 </Row>
             </Row>
+
+            {inAppPlayStateId && activeProject && (
+                <InAppPlay
+                    project={activeProject}
+                    startStateId={inAppPlayStateId}
+                    adapter={activeAdapter}
+                    onClose={() => setInAppPlayStateId(null)}
+                />
+            )}
 
             {jsonModalOpen && activeProject && (
                 <ProjectJsonModal

@@ -100,6 +100,11 @@ pub struct LocalAgentTaskOptions {
     /// folder, push it, and open a pull request or merge request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub change_request: Option<ChangeRequestOptions>,
+    /// `HandoffCode` only: the repository folder the design's images are
+    /// copied into, as the user chose it in the handoff step. Absent means
+    /// `handoff.assetsFolder` in statecraft.yaml.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assets_folder: Option<String>,
 }
 
 /// A code handoff that ends in a pull request or merge request, made from the
@@ -571,6 +576,12 @@ fn build_handoff_args_hint(task: &LocalAgentTaskOptions) -> String {
         let clean = clamp_line(brief, 400);
         parts.push(format!("`brief`: `{}`", serde_json::to_string(&clean).unwrap_or_default()));
     }
+    if task.kind == LocalAgentTaskKind::HandoffCode {
+        if let Some(folder) = task.assets_folder.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clean = clamp_line(folder, 200);
+            parts.push(format!("`assetsFolder`: `{}`", json_quote(&clean)));
+        }
+    }
     parts.join(", ")
 }
 
@@ -718,7 +729,7 @@ fn build_task_prompt(
                 "Implement this Statecraft design in {target_clause} using the `statecraft` MCP server: \
                  1) call `read_handoff_context` with {{ {args_hint} }}; \
                  2) inspect {target_clause}'s existing architecture, routing, styling, and component conventions; \
-                 3) implement the screens, states, transitions, and open review comments idiomatically in the working tree; \
+                 3) copy the design's images with `save_handoff_images` when the specification lists any, then implement the screens, states, transitions, and open review comments idiomatically in the working tree; \
                  {steps}"
             )
         }
@@ -2993,6 +3004,25 @@ mod tests {
         }))
         .unwrap();
         assert!(prepare_change_request(&mut task, 1).is_err());
+    }
+
+    #[test]
+    fn a_code_handoff_passes_the_chosen_assets_folder() {
+        let mut task: LocalAgentTaskOptions = serde_json::from_value(json!({
+            "kind": "handoff_code",
+            "projectId": "p1",
+            "assetsFolder": "public/img",
+        }))
+        .unwrap();
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme" };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains(r#"`assetsFolder`: `"public/img"`"#), "{prompt}");
+        assert!(prompt.contains("`save_handoff_images`"), "{prompt}");
+
+        // A plan writes no code, so it copies no images.
+        task.kind = LocalAgentTaskKind::HandoffPlan;
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(!prompt.contains("assetsFolder"), "{prompt}");
     }
 
     #[test]

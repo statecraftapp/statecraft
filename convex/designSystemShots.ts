@@ -164,8 +164,8 @@ export const record = mutation({
  *
  * A namespace is superseded the moment the bundle is republished, a token is
  * edited, or the viewer switches theme — so without this, one design system
- * accumulates a full catalog of dead PNGs per generation, all of them counting
- * against the workspace's storage quota.
+ * accumulates a full catalog of dead PNGs per generation, all of them taking
+ * up storage.
  *
  * Bounded per call and re-callable: returns how many rows it deleted, and the
  * client calls again while that comes back full. A blob has to be deleted one

@@ -31,6 +31,7 @@ import {
 // The launcher passes STATECRAFT_ALLOW_PRIVATE_HOSTS to the worker.
 const SSRF_OPTS = { allowPrivate: privateHostsAllowed(process.env) };
 import { log } from "../log.js";
+import { isLocalSingleUser } from "../config.js";
 
 // Resolve a host to every A/AAAA address and report whether any is private.
 // This is the real DNS-rebinding / private-A-record defense: a hostname string
@@ -292,6 +293,33 @@ function serializeStaticDom(doc: Document): string {
 
 // -- URL (headless Chromium via Playwright) -----------------------------------
 
+/**
+ * How to launch the browser for a URL capture. Local mode uses the Google
+ * Chrome installed on the Mac, so the desktop app ships no browser. A team
+ * server uses Playwright's own Chromium, which the Docker image installs only
+ * when built with `WITH_CHROMIUM=1`.
+ */
+export function browserLaunchOptions(localMode: boolean): { headless: true; channel?: "chrome" } {
+  return localMode ? { headless: true, channel: "chrome" } : { headless: true };
+}
+
+/** What to tell the user when there is no browser to capture with. */
+export function noBrowserMessage(localMode: boolean): string {
+  return localMode
+    ? "Tracing a web address needs Google Chrome on this Mac. Install Chrome, then try again. " +
+        "Pasting the page HTML works without it."
+    : "Tracing a web address needs Chromium, which this server does not have. " +
+        "Ask your server admin to rebuild the image with WITH_CHROMIUM=1. " +
+        "Pasting the page HTML works without it.";
+}
+
+/** Did the launch fail because the browser is not installed? */
+export function isMissingBrowserError(message: string): boolean {
+  return /executable doesn't exist|distribution '[^']*' is not found|looks like playwright .* was just installed|please run the following command to download new browsers/i.test(
+    message,
+  );
+}
+
 async function captureUrl(rawUrl: string): Promise<CaptureResult> {
   const pre = checkUrlForSsrf(rawUrl, SSRF_OPTS);
   if (!pre.ok) throw new CaptureError(pre.message ?? "URL rejected.", "ssrf");
@@ -313,20 +341,23 @@ async function captureUrl(rawUrl: string): Promise<CaptureResult> {
   const spec = "playwright";
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let pw: any;
+  const localMode = isLocalSingleUser();
   try {
     pw = await import(/* @vite-ignore */ spec);
   } catch {
-    throw new CaptureError(
-      "Headless capture is unavailable on this worker (Playwright/Chromium not installed). " +
-        "Paste the page HTML instead, or run the URL capture on a worker image with Chromium.",
-      "no_chromium",
-    );
+    throw new CaptureError(noBrowserMessage(localMode), "no_chromium");
   }
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let browser: any = null;
   try {
-    browser = await pw.chromium.launch({ headless: true });
+    try {
+      browser = await pw.chromium.launch(browserLaunchOptions(localMode));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isMissingBrowserError(msg)) throw new CaptureError(noBrowserMessage(localMode), "no_chromium");
+      throw err;
+    }
     const context = await browser.newContext({
       viewport: VIEWPORT,
       // A normal desktop UA so sites don't serve a bot/blank shell.

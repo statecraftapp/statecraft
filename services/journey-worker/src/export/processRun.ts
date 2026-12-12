@@ -24,6 +24,8 @@ import { dsSourceTreeFromEntry } from './writeGuard.js';
 import { buildProjectUrl, buildDesignSystemUrl } from '../outbound/appUrl.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { convexBridgeChannel, findLocalAgentHandoff } from '../localAgentBridge.js';
+import { DEFAULT_ASSETS_FOLDER } from '../../../../convex/lib/handoffImages.js';
+import { copyHandoffImages, type CopiedImage } from './handoffImages.js';
 
 /**
  * Does this run end without opening a pull request?
@@ -62,6 +64,8 @@ export async function processExportRun(
   // the prompt needs to name each component and where it lives.
   let briefs: ComponentBrief[] = [];
   let dsName: string | undefined;
+  // Set by `prepareDesign` when the design has images to commit.
+  let images: { folder: string; files: CopiedImage[] } | undefined;
 
   const convex: OutboundRunConvex = {
     getExistingTurns: () => client.raw.query(api.exportRuns.getTurnsForRun, { serviceToken, runId }),
@@ -186,6 +190,25 @@ export async function processExportRun(
       }
       return design;
     },
+    // Copy the design's images into the clone and point the design at the
+    // copies. A folder run is skipped: its apply step writes only files the
+    // folder already has, so it cannot add an image.
+    prepareDesign: async ({ run: r, repoRoot, design, parsedDs }) => {
+      if (hasNoPr(r)) return design;
+      const folder = r.assetsFolder ?? parsedDs?.handoffAssetsFolder ?? DEFAULT_ASSETS_FOLDER;
+      const result = await copyHandoffImages({
+        design,
+        repoRoot,
+        folder,
+        getStoredImages: (storageIds) =>
+          client.raw.query(api.exportRuns.getImagesForRun, { serviceToken, runId, storageIds }),
+      });
+      if (result.missing.length > 0 || result.failed.length > 0) {
+        log.warn('export: some images were not copied', { runId, missing: result.missing, failed: result.failed });
+      }
+      if (result.copied.length > 0) images = { folder, files: result.copied };
+      return result.design;
+    },
     buildSystemPrompt: (r) =>
       buildExportSystemPrompt({
         framework: r.framework,
@@ -262,6 +285,7 @@ export async function processExportRun(
         recordPr: async (pr, files) => {
           await updateRun({ prNumber: pr.number, prUrl: pr.url, writtenFiles: files });
         },
+        images,
       };
       // Stop-after-verify (issue #164): withhold `open_pr` entirely rather than
       // letting the agent call it and ignoring the result. The verify-before-PR
