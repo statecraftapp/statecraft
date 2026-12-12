@@ -3515,7 +3515,7 @@ async fn cmd_local_run_agent(
         }
     });
 
-    let (_handle, fut) = start(StartAgentImportSpec {
+    let (handle, mut fut) = start(StartAgentImportSpec {
         run_id,
         client_id: client,
         folder,
@@ -3523,10 +3523,43 @@ async fn cmd_local_run_agent(
         task,
         statecraft_bin: None,
         on_update: Some(emit),
+        // The agent shares this command's process group. The editor starts
+        // this command in a new group and stops the whole group on cancel.
+        own_process_group: false,
     })?;
 
-    let _final_snap = fut.await;
-    Ok(())
+    // SIGTERM or SIGINT cancels the run: the agent is stopped, then this
+    // command exits. Without this, stopping the command left the agent running.
+    let code = tokio::select! {
+        _ = &mut fut => return Ok(()),
+        code = stop_signal() => code,
+    };
+    handle.cancel();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut fut).await;
+    std::process::exit(code);
+}
+
+/// Wait for SIGTERM or SIGINT (Ctrl+C on Windows). Returns the exit code for
+/// a process stopped by that signal.
+async fn stop_signal() -> i32 {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+            (Ok(mut term), Ok(mut int)) => tokio::select! {
+                _ = term.recv() => 128 + 15,
+                _ = int.recv() => 128 + 2,
+            },
+            _ => std::future::pending().await,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => 130,
+            Err(_) => std::future::pending().await,
+        }
+    }
 }
 
 /// The sync folder for this run. An explicit folder is created if needed,

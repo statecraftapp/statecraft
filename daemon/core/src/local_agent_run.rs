@@ -505,6 +505,37 @@ pub struct StartAgentImportSpec {
     pub task: LocalAgentTaskOptions,
     pub statecraft_bin: Option<PathBuf>,
     pub on_update: Option<Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+    /// Start the coding agent in a process group of its own, and stop the
+    /// whole group on cancel, so programs the agent started stop with it. The
+    /// desktop app sets this, since the agent runs inside the app's process.
+    /// `statecraft local run-agent` leaves it off: whoever starts that command
+    /// gives it a new group, and the agent shares it.
+    pub own_process_group: bool,
+}
+
+/// How long a cancelled agent's group has to exit after SIGTERM before it gets
+/// SIGKILL.
+const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stop a cancelled agent. With its own process group, send SIGTERM to the
+/// group, wait up to `AGENT_STOP_GRACE` for the agent to exit, then send
+/// SIGKILL to whatever is left in the group. Otherwise kill the agent itself.
+async fn stop_agent(child: &mut tokio::process::Child, own_process_group: bool) {
+    #[cfg(unix)]
+    if own_process_group {
+        if let Some(pid) = child.id() {
+            use nix::sys::signal::{killpg, Signal};
+            use nix::unistd::Pid;
+            let group = Pid::from_raw(pid as i32);
+            let _ = killpg(group, Signal::SIGTERM);
+            let _ = tokio::time::timeout(AGENT_STOP_GRACE, child.wait()).await;
+            let _ = killpg(group, Signal::SIGKILL);
+            let _ = child.wait().await;
+            return;
+        }
+    }
+    let _ = own_process_group;
+    let _ = child.kill().await;
 }
 
 fn now_ms() -> f64 {
@@ -1044,6 +1075,7 @@ pub fn start(
 
     let external = matches!(spec.client_id.as_str(), "cursor" | "claude-desktop");
     let on_update = spec.on_update;
+    let own_process_group = spec.own_process_group;
     let workspace_ref = spec.workspace_ref;
     let task = spec.task;
     let client_id = spec.client_id;
@@ -1170,6 +1202,7 @@ pub fn start(
             snap_for_task,
             cancel_rx,
             on_update,
+            own_process_group,
         )
         .await;
         match (after_agent, task.change_request.as_ref()) {
@@ -1450,6 +1483,7 @@ async fn run_cli_subprocess(
     snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
     mut cancel_rx: watch::Receiver<bool>,
     on_update: Option<Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+    own_process_group: bool,
 ) -> LocalAgentRunSnapshot {
     let mut cmd = Command::new(cli_bin);
     cmd.current_dir(folder)
@@ -1461,6 +1495,10 @@ async fn run_cli_subprocess(
         // itself ran inside Claude Code works cleanly.
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT");
+    #[cfg(unix)]
+    if own_process_group {
+        cmd.process_group(0);
+    }
 
     if client_id == "claude-code" {
         let inline_mcp = json!({
@@ -1521,7 +1559,7 @@ async fn run_cli_subprocess(
         tokio::select! {
             changed = cancel_rx.changed() => {
                 if changed.is_ok() && *cancel_rx.borrow() {
-                    let _ = child.kill().await;
+                    stop_agent(&mut child, own_process_group).await;
                     let mut snap = lock_recover(&snapshot);
                     snap.state = LocalAgentRunState::Cancelled;
                     snap.headline = "Cancelled.".to_string();
@@ -2769,6 +2807,43 @@ fn apply_codex_stream_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent in its own process group stops with the programs it started,
+    /// even when they ignore SIGTERM.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_agent_stops_the_whole_process_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("child.pid");
+        let script = format!(
+            "trap '' TERM; sh -c \"trap '' TERM; while :; do sleep 1; done\" & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(&script).process_group(0).kill_on_drop(true);
+        let mut child = cmd.spawn().unwrap();
+        let agent = child.id().unwrap() as i32;
+        let mut grandchild = None;
+        for _ in 0..50 {
+            if let Some(pid) = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
+                grandchild = Some(pid);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let grandchild = grandchild.expect("the agent started a child");
+        stop_agent(&mut child, true).await;
+        let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        assert!(!alive(agent), "the agent is still running");
+        // The orphaned child is reaped by init, which can take a moment.
+        for _ in 0..50 {
+            if !alive(grandchild) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!alive(grandchild), "the agent's child is still running");
+    }
 
     #[tokio::test]
     async fn fetch_repo_clones_then_switches_branch_and_logs_progress() {

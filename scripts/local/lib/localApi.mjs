@@ -38,6 +38,7 @@ import { timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { stopProcessGroup } from './processGroup.mjs';
 
 const MAX_BODY_BYTES = 16 * 1024;
 const MAX_ENTRIES = 2000;
@@ -403,8 +404,18 @@ function rustError(stderr) {
  * @param {object} opts.env             base environment for the serve process
  * @param {string} opts.logsDir
  * @param {(msg: string) => void} opts.log
+ * @param {number} [opts.agentStopGraceMs]  how long a cancelled agent has to exit before SIGKILL
  */
-export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env, logsDir, log }) {
+export function createLocalApi({
+  editorOrigin,
+  signInSecret,
+  convexUrl,
+  bin,
+  env,
+  logsDir,
+  log,
+  agentStopGraceMs = 5000,
+}) {
   // runId → the serve process for it. One at a time per run: a new grant
   // replaces the old one, so the old process could only fail to pair.
   const serving = new Map();
@@ -416,14 +427,23 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
   // runId → { runId, label, files, stdin } for an apply-mode serve waiting on
   // the user's explicit confirmation in the browser.
   const pendingApplies = new Map();
-  // runId → { snapshot, child } for an in-app local coding-agent import run.
+  // runId → { snapshot, child, stopping } for an in-app local coding-agent
+  // import run. `stopping` is set once a cancel or shutdown starts stopping it.
   const agentRuns = new Map();
 
-  const runBin = (args, extraEnv = {}, stdio = ['ignore', 'pipe', 'pipe']) =>
+  const runBin = (args, extraEnv = {}, stdio = ['ignore', 'pipe', 'pipe'], options = {}) =>
     spawn(bin, args, {
       env: { ...env, ...extraEnv },
       stdio,
+      ...options,
     });
+
+  // Stop an agent run's process group: `run-agent`, the coding agent and
+  // anything the agent started. Resolves once they have all exited.
+  const stopAgentRun = (record) => {
+    record.stopping ??= stopProcessGroup(record.proc, { graceMs: agentStopGraceMs });
+    return record.stopping;
+  };
 
   const runShort = (args, extraEnv = {}) =>
     new Promise((resolve, reject) => {
@@ -810,8 +830,12 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
       }
       return await new Promise((resolve, reject) => {
         const logFd = fs.openSync(path.join(logsDir, 'agent-import.log'), 'a');
-        const child = runBin(args);
-        const record = { snapshot: null, child };
+        // A new process group, which the coding agent and its children join,
+        // so Cancel can stop all of them (`stopAgentRun`).
+        const child = runBin(args, {}, ['ignore', 'pipe', 'pipe'], { detached: true });
+        // `child` is cleared when `run-agent` exits. `proc` is kept, since the
+        // agent it started may still be running in the group.
+        const record = { snapshot: null, child, proc: child, stopping: null };
         agentRuns.set(runId, record);
 
         let settled = false;
@@ -824,7 +848,7 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
           fn();
         };
         const timer = setTimeout(() => {
-          child.kill('SIGTERM');
+          void stopAgentRun(record);
           settle(() => reject(new ApiError(504, 'Coding agent did not start in time')));
         }, 15000);
 
@@ -837,6 +861,9 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
             if (line.startsWith('snapshot ')) {
               try {
                 const snap = JSON.parse(line.slice('snapshot '.length));
+                // While stopping, the cancel route sets the final state once
+                // the group has exited.
+                if (record.stopping && settled) continue;
                 record.snapshot = snap;
                 settle(() => resolve(snap));
               } catch {
@@ -860,15 +887,14 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
             settle(() =>
               reject(new ApiError(400, rustError(stderr) || `Agent exited (${signal ?? code})`)),
             );
-          } else if (
-            record.snapshot &&
-            record.snapshot.state === 'running'
-          ) {
+          } else if (!record.stopping && record.snapshot && record.snapshot.state === 'running') {
+            // `run-agent` exits with 143 when it stops on SIGTERM.
+            const stopped = signal === 'SIGTERM' || code === 143;
             record.snapshot = {
               ...record.snapshot,
-              state: signal === 'SIGTERM' ? 'cancelled' : 'failed',
-              headline: signal === 'SIGTERM' ? 'Cancelled.' : 'Agent exited unexpectedly.',
-              error: signal === 'SIGTERM' ? undefined : rustError(stderr),
+              state: stopped ? 'cancelled' : 'failed',
+              headline: stopped ? 'Cancelled.' : 'Agent exited unexpectedly.',
+              error: stopped ? undefined : rustError(stderr),
               updatedAtMs: Date.now(),
             };
           }
@@ -883,9 +909,9 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
       const runId = validId(body.runId, 'run');
       const record = agentRuns.get(runId);
       if (!record) return { run: null };
-      if (record.child) {
-        record.child.kill('SIGTERM');
-        record.child = null;
+      // The run reads as cancelled only once its whole process group is gone.
+      if (record.child || record.stopping || record.snapshot?.state === 'running') {
+        await stopAgentRun(record);
       }
       if (
         record.snapshot &&
@@ -942,8 +968,11 @@ export function createLocalApi({ editorOrigin, signInSecret, convexUrl, bin, env
     pendingApplies.clear();
     for (const child of serving.values()) child.kill('SIGTERM');
     serving.clear();
-    for (const rec of agentRuns.values()) rec.child?.kill('SIGTERM');
+    // Agent runs are in process groups of their own, so stopping the stack
+    // does not reach them. Stop each group and wait for it.
+    const running = [...agentRuns.values()].filter((rec) => rec.child || rec.stopping);
     agentRuns.clear();
+    await Promise.all(running.map(stopAgentRun));
   };
 
   return { handler, close };

@@ -1771,6 +1771,8 @@ pub async fn start_local_agent_import(
         task: task_opts,
         statecraft_bin: cli_source,
         on_update: None,
+        // Cancel stops the agent and everything it started.
+        own_process_group: true,
     })
     .map_err(|e| format!("{e:#}"))?;
 
