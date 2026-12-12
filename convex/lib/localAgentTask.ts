@@ -78,12 +78,24 @@ export type AgentTaskView<TaskId extends string = string> =
       title: string;
       instructions: string;
       message: string;
-      tools: AgentTaskTool[];
+      /**
+       * The tools as the worker stored them: JSON text of `AgentTaskTool[]`.
+       * It stays text because a JSON Schema has fields such as `$schema`,
+       * `$ref` and `$defs`, and Convex rejects any value with a field name
+       * that starts with `$`. `agentTaskReply` parses it once the task has
+       * left Convex.
+       */
+      toolsJson: string;
       imageUrl?: string;
     }
   | { state: 'waiting'; message: string }
   | { state: 'stop'; message: string };
 
+/**
+ * Every stop message ends with "Stop.". The desktop app reads that to tell
+ * an agent that ended cleanly from one that left its task open
+ * (`run_task_said_stop` in `daemon/core/src/local_agent_run.rs`).
+ */
 export function decideAgentTask<TaskId extends string>(
   run: { status: string } | null,
   openTask: {
@@ -109,7 +121,7 @@ export function decideAgentTask<TaskId extends string>(
       title: openTask.title,
       instructions: openTask.instructions,
       message: openTask.message,
-      tools: parseTaskTools(openTask.tools),
+      toolsJson: openTask.tools,
       imageUrl: openTask.imageUrl,
     };
   }
@@ -139,8 +151,11 @@ export function parseTaskTools(raw: string): AgentTaskTool[] {
  * The task as the agent reads it: the worker's own system prompt and first
  * message, then the tools it may call through `call_run_tool`.
  */
-export function formatAgentTask(task: Extract<AgentTaskView, { state: 'task' }>): string {
-  const tools = task.tools
+export function formatAgentTask(
+  task: Omit<Extract<AgentTaskView, { state: 'task' }>, 'toolsJson'>,
+  toolList: AgentTaskTool[],
+): string {
+  const tools = toolList
     .map((t) => `### ${t.name}\n${t.description}\nInput schema: ${JSON.stringify(t.inputSchema)}`)
     .join('\n\n');
   return [
@@ -153,4 +168,21 @@ export function formatAgentTask(task: Extract<AgentTaskView, { state: 'task' }>)
   ]
     .filter(Boolean)
     .join('\n\n');
+}
+
+/**
+ * The `read_run_task` reply for a task. The tool schemas appear only inside
+ * the text, never as object fields. The reply leaves Convex as an action's
+ * return value, and Convex rejects a field such as `$schema` or `$ref`.
+ */
+export function agentTaskReply(task: Extract<AgentTaskView, { state: 'task' }>): {
+  content: Array<Record<string, unknown>>;
+  structuredContent: { state: 'task'; taskId: string; title: string; tools: string[] };
+} {
+  const { toolsJson, ...rest } = task;
+  const tools = parseTaskTools(toolsJson);
+  return {
+    content: [{ type: 'text', text: formatAgentTask(rest, tools) }],
+    structuredContent: { state: 'task', taskId: task.taskId, title: task.title, tools: tools.map((t) => t.name) },
+  };
 }

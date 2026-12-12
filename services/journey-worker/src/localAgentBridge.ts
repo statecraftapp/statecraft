@@ -23,8 +23,9 @@ import { wrapUntrusted } from './untrusted.js';
 export const AGENT_SILENCE_LIMIT_MS = 10 * 60_000;
 /**
  * How long a new task may wait for an agent to read it. An agent that is
- * running reads it within seconds, so a longer wait means none was started,
- * for example because the desktop app is closed.
+ * running reads it within seconds, so a longer wait means none was started.
+ * The worker cannot tell what should have started one: the desktop app and
+ * `statecraft pr-review` both can, and neither tells Convex it is running.
  */
 export const AGENT_PICKUP_LIMIT_MS = 60_000;
 const POLL_MS = 1_000;
@@ -212,7 +213,7 @@ export async function runTaskWithLocalAgent(opts: {
     if (!pickedUp && now() - state.createdAt > pickupLimit) {
       await opts.channel.endTask(taskId, 'cancelled').catch(() => undefined);
       throw new LocalAgentStoppedError(
-        `${state.agentName} did not start work on this run within 1 minute. Open the Statecraft desktop app on the computer that started the run, then try again.`,
+        `${state.agentName} did not start work on this run within 1 minute. Start the run again on the computer where ${state.agentName} is installed.`,
       );
     }
     const seen = Math.max(lastActivity, state.createdAt, state.lastSeenAt ?? 0);

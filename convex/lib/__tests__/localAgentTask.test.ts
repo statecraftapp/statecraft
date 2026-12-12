@@ -4,7 +4,7 @@ import {
   agentStartProblem,
   chooseAgentRoute,
   decideAgentTask,
-  formatAgentTask,
+  agentTaskReply,
   parseTaskTools,
   pickRunAgent,
 } from '../localAgentTask';
@@ -34,7 +34,7 @@ const task = {
 test('an open task is handed to the agent with its tools', () => {
   const view = decideAgentTask({ status: 'building' }, task);
   assert.equal(view.state, 'task');
-  assert.equal(view.state === 'task' ? view.tools[0].name : null, 'commit_state');
+  assert.equal(view.state === 'task' ? parseTaskTools(view.toolsJson)[0].name : null, 'commit_state');
 });
 
 test('the agent waits while the worker is still preparing', () => {
@@ -68,7 +68,7 @@ test('the task text names the task, the worker prompt and every tool', () => {
   const view = decideAgentTask({ status: 'building' }, task);
   assert.equal(view.state, 'task');
   if (view.state !== 'task') return;
-  const text = formatAgentTask(view);
+  const text = String(agentTaskReply(view).content[0].text);
   assert.match(text, /Task t1: Build the states/);
   assert.match(text, /You build states\./);
   assert.match(text, /### commit_state/);

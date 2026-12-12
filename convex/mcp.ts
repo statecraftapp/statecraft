@@ -17,7 +17,7 @@ import { stateAuthoringRules } from './lib/stateAuthoring';
 import { auth } from './auth';
 import { WAIT_FOR_USER_MS, WAIT_POLL_MS } from './agentRuns';
 import { throwAppError } from './lib/appErrors';
-import { formatAgentTask } from './lib/localAgentTask';
+import { agentTaskReply } from './lib/localAgentTask';
 
 const PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 const LIST_LIMIT = 50;
@@ -1102,10 +1102,12 @@ async function readRunTask(ctx: ActionCtx, access: Access, runId: string) {
     if ('ok' in view) return toolError(view.error);
     if (view.state !== 'waiting' || Date.now() + WAIT_POLL_MS > deadline) {
       if (view.state !== 'task') return { content: text(view.message), structuredContent: view };
-      const content: Array<Record<string, unknown>> = text(formatAgentTask(view));
+      // The tools arrive as JSON text and are parsed only here, into the
+      // text the agent reads. See `agentTaskReply`.
+      const reply = agentTaskReply(view);
       const image = view.imageUrl ? await fetchTaskImage(view.imageUrl) : null;
-      if (image) content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
-      return { content, structuredContent: view };
+      if (image) reply.content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
+      return reply;
     }
     await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
   }

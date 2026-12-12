@@ -1906,17 +1906,28 @@ fn finalize_task_verdict(
             }
         }
         // The run's own page shows what was built. The agent's part is done
-        // once it stops cleanly: Statecraft told it there is no more work.
+        // only when `read_run_task` last told it to stop. An agent that ends
+        // any other way leaves its task open, so the run fails with the
+        // agent's last message. The app passes that on to Statecraft
+        // (`reportAgentStopped`), and the worker fails the run at once.
         LocalAgentTaskKind::ComponentImport
         | LocalAgentTaskKind::Trace
         | LocalAgentTaskKind::FigmaImport
         | LocalAgentTaskKind::Proposal
         | LocalAgentTaskKind::Export
         | LocalAgentTaskKind::PrReview => {
-            snap.state = LocalAgentRunState::Succeeded;
-            snap.phase = LocalAgentPhase::Publish;
-            snap.headline = "Finished its part of the run.".to_string();
-            snap.detail = None;
+            if tracker.run_task_stopped {
+                snap.state = LocalAgentRunState::Succeeded;
+                snap.phase = LocalAgentPhase::Publish;
+                snap.headline = "Finished its part of the run.".to_string();
+                snap.detail = None;
+            } else {
+                snap.state = LocalAgentRunState::Failed;
+                snap.headline = "The coding agent ended before its task was done.".to_string();
+                snap.error = Some(tracker.last_agent_text.clone().unwrap_or_else(|| {
+                    "The coding agent ended without finishing its task.".to_string()
+                }));
+            }
         }
     }
 }
@@ -1929,6 +1940,9 @@ struct StreamTracker {
     publish_succeeded: bool,
     /// A `finish_import` call without `failed: true` returned without an error.
     finish_succeeded: bool,
+    /// The last `read_run_task` result told the agent to stop: Statecraft has
+    /// no more work for it on the run.
+    run_task_stopped: bool,
     /// Tool calls waiting for their result: id to (tool name, `failed` argument).
     pending_calls: HashMap<String, (String, bool)>,
     saw_create_project_call: bool,
@@ -2488,7 +2502,21 @@ fn apply_tool_result(
         "finish_import" if !is_error && !input_failed => {
             tracker.finish_succeeded = true;
         }
+        "read_run_task" => {
+            tracker.run_task_stopped = !is_error && run_task_said_stop(structured, text);
+        }
         _ => {}
+    }
+}
+
+/// Did a `read_run_task` result tell the agent to stop? Reads the structured
+/// result when the agent's stream carries it (`state: "stop"`), else the
+/// text. Every stop message ends with "Stop." (`decideAgentTask` in
+/// `convex/lib/localAgentTask.ts`).
+fn run_task_said_stop(structured: Option<&Value>, text: &str) -> bool {
+    match structured.and_then(|sc| sc.get("state")).and_then(Value::as_str) {
+        Some(state) => state == "stop",
+        None => text.trim_end().ends_with("Stop."),
     }
 }
 
@@ -3169,11 +3197,61 @@ mod tests {
         }
     }
 
+    /// A Claude Code stream: `read_run_task` returns `result`, then the
+    /// agent writes `last` and exits.
+    fn worker_run_stream(result: &str, is_error: bool, last: &str) -> (LocalAgentRunSnapshot, StreamTracker) {
+        let mut snap = blank_snapshot(LocalAgentTaskKind::ComponentImport);
+        let mut tracker = StreamTracker::default();
+        let root = Path::new("/tmp/acme");
+        let lines = [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__statecraft__read_run_task","input":{"runId":"r1"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":is_error,"content":[{"type":"text","text":result}]}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":last}]}}),
+        ];
+        for line in lines {
+            apply_claude_stream_line(&mut snap, &mut tracker, root, &line.to_string());
+        }
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::ComponentImport);
+        (snap, tracker)
+    }
+
     #[test]
-    fn a_worker_task_succeeds_when_the_agent_stops_cleanly() {
+    fn a_worker_task_succeeds_when_read_run_task_said_stop() {
+        let (snap, _) = worker_run_stream("The run has ended. Stop.", false, "Done.");
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+    }
+
+    #[test]
+    fn a_worker_task_fails_with_the_agent_message_when_its_task_is_still_open() {
+        let (snap, _) = worker_run_stream(
+            "Field name $schema starts with a '$', which is reserved.",
+            true,
+            "Statecraft could not hand over the task, so the agent stopped.",
+        );
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+        assert_eq!(snap.error.as_deref(), Some("Statecraft could not hand over the task, so the agent stopped."));
+
+        let (snap, _) = worker_run_stream("# Task t1: Import components\n\n## Tools", false, "Giving up.");
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+
+        let (snap, _) =
+            worker_run_stream("Statecraft is still preparing the next task. Call read_run_task again.", false, "Bye.");
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    #[test]
+    fn a_worker_task_with_no_read_run_task_fails() {
         let mut snap = blank_snapshot(LocalAgentTaskKind::Export);
         finalize_task_verdict(&mut snap, &StreamTracker::default(), LocalAgentTaskKind::Export);
-        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    #[test]
+    fn read_run_task_stop_is_read_from_the_structured_result_first() {
+        assert!(run_task_said_stop(Some(&json!({"state":"stop","message":"x"})), ""));
+        assert!(!run_task_said_stop(Some(&json!({"state":"task"})), "Stop."));
+        assert!(run_task_said_stop(None, "The user cancelled the run. Stop.\n"));
+        assert!(!run_task_said_stop(None, "Call read_run_task again."));
     }
 
     fn code_handoff(change_request: serde_json::Value) -> LocalAgentTaskOptions {

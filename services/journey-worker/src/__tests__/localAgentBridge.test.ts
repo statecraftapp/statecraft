@@ -7,6 +7,8 @@ import {
   type BridgePoll,
   type BridgeTool,
 } from '../localAgentBridge.js';
+import { convexToJson, type Value } from 'convex/values';
+import { agentTaskReply, decideAgentTask } from '../../../../convex/lib/localAgentTask.js';
 
 /** A channel that plays back a list of polls and records what the worker sent. */
 function fakeChannel(polls: Array<Partial<BridgePoll> | null>) {
@@ -178,4 +180,38 @@ test('an agent that has read the task gets the full silence limit', async () => 
     /stopped responding/,
   );
   assert.ok(clock > 1_000 + 10 * 60_000);
+});
+
+test('tool schemas with $schema, $ref and $defs reach the agent through read_run_task', async () => {
+  const schema = {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    type: 'object',
+    properties: { node: { $ref: '#/$defs/node' } },
+    required: ['node'],
+    $defs: { node: { type: 'object', properties: { children: { type: 'array', items: { $ref: '#/$defs/node' } } } } },
+  };
+  const { channel, published } = fakeChannel([{ status: 'finished', summary: 'Done.' }]);
+  await runTaskWithLocalAgent({ ...base, channel, tools: [{ ...echo, name: 'commit_tree', jsonSchema: schema }] });
+  assert.equal(typeof published[0].tools, 'string');
+
+  // `_agentTask` returns this view from a Convex mutation, and the `rpc`
+  // action returns the reply. Convex rejects both if a field name starts
+  // with `$`. `convexToJson` applies the same check.
+  const view = decideAgentTask({ status: 'building' }, {
+    _id: 'task-1',
+    title: published[0].title,
+    instructions: 'You build states.',
+    message: 'Build the sign-in page.',
+    tools: published[0].tools,
+  });
+  assert.equal(view.state, 'task');
+  if (view.state !== 'task') return;
+  assert.doesNotThrow(() => convexToJson(view));
+
+  const reply = agentTaskReply(view);
+  assert.doesNotThrow(() => convexToJson(reply as unknown as Value));
+  assert.deepEqual(reply.structuredContent.tools, ['commit_tree']);
+  const text = String(reply.content[0].text);
+  assert.match(text, /### commit_tree/);
+  assert.ok(text.includes(`Input schema: ${JSON.stringify(schema)}`));
 });
