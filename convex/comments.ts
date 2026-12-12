@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { action, internalQuery } from './_generated/server';
 import { internal } from './_generated/api';
 import { auth } from './auth';
-import { limitCommentNotify } from './rateLimits';
+import { commentNotifyAllowed } from './rateLimits';
 import type { Id } from './_generated/dataModel';
 
 function truncate(text: string, max = 140): string {
@@ -33,7 +33,9 @@ export const notifyComment = action({
   handler: async (ctx, args) => {
     const authorUserId = await auth.getUserId(ctx);
     if (!authorUserId) return;
-    await limitCommentNotify(ctx, authorUserId);
+    // The comment is already saved in the yjs doc. Over the limit, skip the
+    // email and in-app notifications without an error.
+    if (!(await commentNotifyAllowed(ctx, authorUserId))) return;
 
     const recipients = await ctx.runQuery(internal.comments._resolveRecipients, {
       projectId: args.projectId,

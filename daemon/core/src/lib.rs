@@ -13,6 +13,7 @@ pub mod agent_docs;
 pub mod auth;
 pub mod auth_lock;
 pub mod build_info;
+pub mod bundle_upload;
 pub mod convex_client;
 pub mod daemon_status;
 pub mod bundle_load_check;

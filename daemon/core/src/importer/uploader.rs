@@ -1,54 +1,78 @@
 //! Bundle size caps shared by the upload pipelines.
 //!
-//! The one-shot `import-snapshot` upload-and-create flow was removed; what
-//! remains is the pre-flight size check the `kind: live` build loop and CI
-//! publish run before PUTting a bundle, so the daemon refuses early with a
-//! useful error instead of pushing multiple megabytes for the server to
-//! reject. The caps mirror the server-side limits in `convex/designSystems.ts`.
+//! The daemon checks a bundle against these caps before it uploads, so a
+//! refusal arrives early with the sizes in it, instead of after the server
+//! rejects the upload.
+//!
+//! The byte caps belong to the server. A team server's operator sets them
+//! (`convex/lib/operatorLimits.ts`), and Local mode has none. The daemon reads
+//! them with the `designSystems:bundleLimits` query, as [`BundleLimits`]. When
+//! the server does not say, the daemon makes no byte check of its own and
+//! leaves the decision to the server.
+//!
+//! The file-count cap is fixed in every mode, so it lives here as a constant.
+
+use serde::Deserialize;
 
 use super::ImportError;
 
-/// Hard cap on the JS bundle size. Mirrors `BUNDLE_JS_MAX_BYTES` in
-/// `convex/designSystems.ts:30` — that's the source-of-truth, enforced
-/// server-side by `publishLocalBundle` / `updateBundle` before adopting an
-/// uploaded blob. Matching it here
-/// lets the daemon refuse early with a useful error instead of pushing
-/// the bundle through the network for the server to reject (round-2
-/// excalidraw-app's failure mode, where `publish failed: PUT bundle.js`
-/// surfaced no size info). Raised from 20→30 MB in 2026-05 to fit
-/// genuinely large single-component DSes (Excalidraw, ~27 MB).
-pub const BUNDLE_JS_MAX_BYTES: usize = 30 * 1024 * 1024;
-/// Hard cap on the CSS bundle size. Mirrors `BUNDLE_CSS_MAX_BYTES` in
-/// `convex/designSystems.ts:31`. Raised from 4→16 MB in 2026-05 once
-/// Affine's import landed (its theme inlines ~22 variable fonts as
-/// base64 data URLs via `@font-face url(...)`, totalling ~7 MB of CSS,
-/// all of it theming content the canvas needs). Build-time CSS-in-JS
-/// engines (vanilla-extract et al.) also expand the realistic CSS
-/// footprint beyond the Tailwind-utility-class baseline the original 4
-/// MB cap was sized for.
-pub const BUNDLE_CSS_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MB: f64 = 1024.0 * 1024.0;
 
-/// Pre-upload size check. Returns an `ImportError` when either blob
-/// exceeds its cap; emits a `tracing::warn!` when usage crosses 80% of
-/// the cap so a follow-up failure has context already in the daemon
-/// log. Public because the `kind: live` build loop and CI publish use it
-/// as a pre-flight — both upload pipelines share the same caps.
-pub fn check_bundle_size(js_len: usize, css_len: usize) -> Result<(), ImportError> {
-    let js_mb = js_len as f64 / (1024.0 * 1024.0);
-    let css_mb = css_len as f64 / (1024.0 * 1024.0);
-    let js_cap_mb = BUNDLE_JS_MAX_BYTES as f64 / (1024.0 * 1024.0);
-    let css_cap_mb = BUNDLE_CSS_MAX_BYTES as f64 / (1024.0 * 1024.0);
+/// The caps the server applies to a bundle upload. `None` is no cap.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BundleLimits {
+    /// Largest single-file JS bundle (`STATECRAFT_BUNDLE_JS_MAX_MB`).
+    #[serde(default)]
+    pub js_max_bytes: Option<u64>,
+    /// Largest CSS bundle (`STATECRAFT_BUNDLE_CSS_MAX_MB`).
+    #[serde(default)]
+    pub css_max_bytes: Option<u64>,
+    /// Largest code-split bundle, all files together
+    /// (`STATECRAFT_BUNDLE_TOTAL_MAX_MB`).
+    #[serde(default)]
+    pub total_max_bytes: Option<u64>,
+    /// The server runs in Local mode, on this machine. Upload errors then
+    /// leave out advice about the network.
+    #[serde(default)]
+    pub local_mode: bool,
+}
 
-    if js_len > BUNDLE_JS_MAX_BYTES || css_len > BUNDLE_CSS_MAX_BYTES {
+fn over(len: usize, cap: Option<u64>) -> Option<u64> {
+    cap.filter(|&c| len as u64 > c)
+}
+
+fn near(len: usize, cap: Option<u64>) -> Option<u64> {
+    cap.filter(|&c| (len as u64) * 5 > c * 4)
+}
+
+/// Pre-upload size check for a single-file bundle. Returns an `ImportError`
+/// when either blob exceeds the server's cap, and logs a warning when usage
+/// passes 80% of a cap. Makes no check for a cap the server did not give.
+pub fn check_bundle_size(
+    js_len: usize,
+    css_len: usize,
+    limits: &BundleLimits,
+) -> Result<(), ImportError> {
+    let js_mb = js_len as f64 / MB;
+    let css_mb = css_len as f64 / MB;
+    let js_over = over(js_len, limits.js_max_bytes);
+    let css_over = over(css_len, limits.css_max_bytes);
+
+    if js_over.is_some() || css_over.is_some() {
         let mut detail = String::new();
-        if js_len > BUNDLE_JS_MAX_BYTES {
+        if let Some(cap) = js_over {
             detail.push_str(&format!(
-                "JS bundle is {js_mb:.1} MB; the per-bundle cap is {js_cap_mb:.0} MB.\n",
+                "JS bundle is {js_mb:.1} MB. This server's cap is {:.0} MB \
+                 (STATECRAFT_BUNDLE_JS_MAX_MB).\n",
+                cap as f64 / MB,
             ));
         }
-        if css_len > BUNDLE_CSS_MAX_BYTES {
+        if let Some(cap) = css_over {
             detail.push_str(&format!(
-                "CSS bundle is {css_mb:.1} MB; the per-bundle cap is {css_cap_mb:.0} MB.\n",
+                "CSS bundle is {css_mb:.1} MB. This server's cap is {:.0} MB \
+                 (STATECRAFT_BUNDLE_CSS_MAX_MB).\n",
+                cap as f64 / MB,
             ));
         }
         return Err(ImportError {
@@ -67,43 +91,33 @@ pub fn check_bundle_size(js_len: usize, css_len: usize) -> Result<(), ImportErro
         });
     }
 
-    // Soft warning at 80% of cap.
-    if js_len * 5 > BUNDLE_JS_MAX_BYTES * 4 {
+    if let Some(cap) = near(js_len, limits.js_max_bytes) {
         tracing::warn!(
             "[uploader] JS bundle is {:.1} MB (>{:.0}% of {:.0} MB cap); next size bump may exceed the limit",
             js_mb,
-            (js_len as f64 / BUNDLE_JS_MAX_BYTES as f64) * 100.0,
-            js_cap_mb,
+            (js_len as f64 / cap as f64) * 100.0,
+            cap as f64 / MB,
         );
     }
-    if css_len * 5 > BUNDLE_CSS_MAX_BYTES * 4 {
+    if let Some(cap) = near(css_len, limits.css_max_bytes) {
         tracing::warn!(
             "[uploader] CSS bundle is {:.1} MB (>{:.0}% of {:.0} MB cap); next size bump may exceed the limit",
             css_mb,
-            (css_len as f64 / BUNDLE_CSS_MAX_BYTES as f64) * 100.0,
-            css_cap_mb,
+            (css_len as f64 / cap as f64) * 100.0,
+            cap as f64 / MB,
         );
     }
     Ok(())
 }
 
-/// Hard cap on the *total* bytes of a multi-asset (code-split / Web Worker)
-/// bundle — the sum across the entry, the worker chunk, and every split
-/// chunk. Mirrors `BUNDLE_TOTAL_MAX_BYTES` in `convex/designSystems.ts`.
-/// Sized above the single-file JS cap because a code-split design system
-/// (e.g. a Shiki code block that ships dozens of language grammars) spreads
-/// its weight across many chunks the single-blob cap never sees.
-pub const BUNDLE_TOTAL_MAX_BYTES: usize = 40 * 1024 * 1024;
-
 /// Hard cap on the *number* of emitted assets. Mirrors
-/// `BUNDLE_MAX_ASSET_COUNT` in `convex/designSystems.ts` — a sanity bound so a
-/// pathological build can't mint thousands of upload URLs and storage blobs.
+/// `BUNDLE_MAX_ASSET_COUNT` in `convex/lib/operatorLimits.ts`, a sanity bound
+/// so a pathological build can't mint thousands of upload URLs and storage
+/// blobs.
 ///
-/// The daemon had no pre-flight for this one, unlike both size caps, so
-/// exceeding it surfaced as an opaque `generateBundleAssetUploadUrls` mutation
-/// error, raised after the full walk of `dist/` and before any PUT.
-/// TeyvatGuide's 8,735 files (issue #259) would have landed there had the size
-/// cap not caught them first.
+/// Without this pre-flight, exceeding it surfaces as an opaque
+/// `generateBundleAssetUploadUrls` mutation error, raised after the full walk
+/// of `dist/` and before any PUT.
 ///
 /// 2,000 keeps the asset list on the design-system row, at about 140 bytes per
 /// file, well under Convex's 1 MB document limit.
@@ -111,10 +125,8 @@ pub const BUNDLE_MAX_ASSET_COUNT: usize = 2_000;
 
 /// The advice attached to both multi-asset refusals.
 ///
-/// It names two causes, because they want different answers. Earlier wording
-/// covered only externals and syntax-highlighter grammars, which is advice
-/// about the code graph; TeyvatGuide's 106.4 MB (issue #259) was emitted
-/// assets, so neither suggestion could resolve the failure it was attached to.
+/// It names two causes, because they want different answers: advice about the
+/// code graph, and advice about files the build emitted.
 const TOTAL_SIZE_SUGGESTION: &str = "Look at `<scratch>/dist/` and see which half is big. \
      If it's code, mark heavy deps external so the canvas resolver fetches them at render time \
      instead of bundling them (add them to `additionalModules:` / pass `--external <pkg>`); for \
@@ -126,28 +138,29 @@ const TOTAL_SIZE_SUGGESTION: &str = "Look at `<scratch>/dist/` and see which hal
      fewer components through `build.entrySource`.";
 
 /// Pre-upload size check for the multi-asset path: refuses early when the
-/// summed asset bytes exceed [`BUNDLE_TOTAL_MAX_BYTES`], so the daemon doesn't
-/// PUT dozens of chunks only for the server to reject the publish.
-pub fn check_bundle_total_size(total_len: usize) -> Result<(), ImportError> {
-    let total_mb = total_len as f64 / (1024.0 * 1024.0);
-    let cap_mb = BUNDLE_TOTAL_MAX_BYTES as f64 / (1024.0 * 1024.0);
-    if total_len > BUNDLE_TOTAL_MAX_BYTES {
+/// summed asset bytes exceed the server's total cap, so the daemon doesn't PUT
+/// dozens of chunks only for the server to reject the publish. Makes no check
+/// when the server gave no total cap.
+pub fn check_bundle_total_size(total_len: usize, limits: &BundleLimits) -> Result<(), ImportError> {
+    let total_mb = total_len as f64 / MB;
+    if let Some(cap) = over(total_len, limits.total_max_bytes) {
         return Err(ImportError {
             title: "Bundle too large".to_string(),
             detail: format!(
-                "The code-split bundle totals {total_mb:.1} MB across all chunks; the cap is \
-                 {cap_mb:.0} MB.\n",
+                "The code-split bundle totals {total_mb:.1} MB across all chunks. This server's \
+                 cap is {:.0} MB (STATECRAFT_BUNDLE_TOTAL_MAX_MB).\n",
+                cap as f64 / MB,
             ),
             suggestion: Some(TOTAL_SIZE_SUGGESTION.to_string()),
             log_path: None,
         });
     }
-    if total_len * 5 > BUNDLE_TOTAL_MAX_BYTES * 4 {
+    if let Some(cap) = near(total_len, limits.total_max_bytes) {
         tracing::warn!(
             "[uploader] multi-asset bundle is {:.1} MB (>{:.0}% of {:.0} MB cap); next size bump may exceed the limit",
             total_mb,
-            (total_len as f64 / BUNDLE_TOTAL_MAX_BYTES as f64) * 100.0,
-            cap_mb,
+            (total_len as f64 / cap as f64) * 100.0,
+            cap as f64 / MB,
         );
     }
     Ok(())
@@ -178,3 +191,70 @@ const ASSET_COUNT_SUGGESTION: &str = "Look in `<scratch>/dist/assets/` to see wh
 Each lazy `import()` in the code the entry reaches makes a file of its own, such as one for every icon in \
 `lucide-react/dynamic`, or one for every page when a component imports the app's routes. Export fewer components \
 through `build.entrySource` in statecraft.yaml, leaving out those that load such a set.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn team_defaults() -> BundleLimits {
+        BundleLimits {
+            js_max_bytes: Some(30 * MIB as u64),
+            css_max_bytes: Some(16 * MIB as u64),
+            total_max_bytes: Some(40 * MIB as u64),
+            local_mode: false,
+        }
+    }
+
+    #[test]
+    fn no_caps_means_no_byte_check() {
+        let none = BundleLimits::default();
+        assert!(check_bundle_size(106 * MIB, 50 * MIB, &none).is_ok());
+        assert!(check_bundle_total_size(106 * MIB, &none).is_ok());
+    }
+
+    #[test]
+    fn server_caps_are_enforced() {
+        let limits = team_defaults();
+        assert!(check_bundle_size(30 * MIB, 16 * MIB, &limits).is_ok());
+        let err = check_bundle_size(31 * MIB, 0, &limits).unwrap_err();
+        assert!(err.detail.contains("This server's cap is 30 MB"), "{}", err.detail);
+        let err = check_bundle_size(0, 17 * MIB, &limits).unwrap_err();
+        assert!(err.detail.contains("cap is 16 MB"), "{}", err.detail);
+        let err = check_bundle_total_size(106 * MIB, &limits).unwrap_err();
+        assert!(err.detail.contains("cap is 40 MB"), "{}", err.detail);
+    }
+
+    #[test]
+    fn asset_count_cap_is_fixed() {
+        assert!(check_bundle_asset_count(2_000).is_ok());
+        assert!(check_bundle_asset_count(2_001).is_err());
+    }
+
+    #[test]
+    fn limits_parse_from_the_server_reply() {
+        let local: BundleLimits = serde_json::from_value(serde_json::json!({
+            "jsMaxBytes": null,
+            "cssMaxBytes": null,
+            "totalMaxBytes": null,
+            "maxAssetCount": 2000,
+            "localMode": true,
+        }))
+        .unwrap();
+        assert_eq!(local, BundleLimits { local_mode: true, ..BundleLimits::default() });
+
+        let team: BundleLimits = serde_json::from_value(serde_json::json!({
+            "jsMaxBytes": 31457280,
+            "cssMaxBytes": 16777216,
+            "totalMaxBytes": 41943040,
+            "localMode": false,
+        }))
+        .unwrap();
+        assert_eq!(team, team_defaults());
+
+        // An older server that does not send a field reads as no cap.
+        let empty: BundleLimits = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, BundleLimits::default());
+    }
+}

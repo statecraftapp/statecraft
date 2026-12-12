@@ -13,17 +13,16 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use statecraft_sync_core::bundle_upload::{upload_and_publish, BundleUpload, UploadAuth};
 use statecraft_sync_core::convex_client::{
-    BuildStateUpdate, BundleAssetUpload, ConvexHttpClient, DesignSystemStatus, WorkspaceSummary,
+    BuildStateUpdate, ConvexHttpClient, DesignSystemStatus, WorkspaceSummary,
 };
 use statecraft_sync_core::folder_sources::{self, FolderSourceEntry};
 use statecraft_sync_core::importer::bundler::{
     build_live_bundle, scan_manifest_aware_warnings, scratch_dir_for, LiveBundleSpec,
     LIVE_SCRATCH_DIR,
 };
-use statecraft_sync_core::importer::uploader::{
-    check_bundle_asset_count, check_bundle_size, check_bundle_total_size,
-};
+use statecraft_sync_core::importer::uploader::check_bundle_asset_count;
 use statecraft_sync_core::importer::{BuildWarning, ImportError};
 use statecraft_sync_core::live_source::build_loop::{max_mtime_under, write_build_marker};
 use statecraft_sync_core::live_source::init::{init_live, InitLiveArgs, ManifestSource};
@@ -682,14 +681,13 @@ async fn check_manifest_and_build(
     let total_asset_bytes = artifacts.total_bytes();
     let content_hash = artifacts.content_hash();
 
+    // The byte caps belong to the server, and the check makes no server
+    // call, so only the fixed file-count cap applies here. Publishing checks
+    // the byte caps (`bundle_upload`).
     let size_check = if is_multi_asset {
-        check_bundle_total_size(total_asset_bytes)
-            .and_then(|()| check_bundle_asset_count(artifacts.assets.len()))
+        check_bundle_asset_count(artifacts.assets.len())
     } else {
-        check_bundle_size(
-            artifacts.js_bytes.len(),
-            artifacts.css_bytes.as_deref().map_or(0, <[u8]>::len),
-        )
+        Ok(())
     };
     if let Err(import_err) = size_check {
         let summary = format_import_error(&import_err);
@@ -1335,80 +1333,60 @@ async fn run_publish_tool(
     let js_size = checked.js_bytes.len();
     let css_size = checked.css_bytes.as_ref().map(Vec::len);
 
-    let (js_storage_id, css_storage_id, bundle_assets, content_hash): (
-        String,
-        Option<String>,
-        Option<Vec<BundleAssetUpload>>,
-        Option<String>,
-    ) = if checked.is_multi_asset {
-        let uploaded = client
-            .upload_bundle_assets(&workspace.id, checked.assets.clone())
-            .await
-            .context("uploading code-split bundle assets")?;
-        let Some(entry_asset) = uploaded.iter().find(|a| a.path == "bundle.js") else {
-            let ids: Vec<String> = uploaded.iter().map(|a| a.storage_id.clone()).collect();
-            let _ = client.delete_storage_ids(&workspace.id, &ids).await;
-            bail!("Code-split build emitted no `bundle.js` entry asset.");
-        };
-        let entry_id = entry_asset.storage_id.clone();
-        let css_id = uploaded
-            .iter()
-            .find(|a| a.path == "bundle.css")
-            .map(|a| a.storage_id.clone());
-        (
-            entry_id,
-            css_id,
-            Some(uploaded),
-            Some(checked.content_hash.clone()),
-        )
-    } else {
-        let urls = client
-            .generate_bundle_upload_urls(&workspace.id)
-            .await
-            .context("requesting bundle upload URLs")?;
-        let js_id = client
-            .put_to_upload_url(&urls.js, "application/javascript", checked.js_bytes.clone())
-            .await
-            .context("uploading bundle.js")?;
-        let css_id = match checked.css_bytes.clone() {
-            Some(css) => match client.put_to_upload_url(&urls.css, "text/css", css).await {
-                Ok(id) => Some(id),
-                Err(err) => {
-                    let _ = client.delete_storage_ids(&workspace.id, &[js_id]).await;
-                    return Err(err).context("uploading bundle.css");
-                }
-            },
-            None => None,
-        };
-        (js_id, css_id, None, None)
+    let bundle = BundleUpload {
+        js_bytes: checked.js_bytes.clone(),
+        css_bytes: checked.css_bytes.clone(),
+        split: checked
+            .is_multi_asset
+            .then(|| (checked.assets.clone(), checked.content_hash.clone())),
     };
-
-    if let Err(err) = client
-        .publish_live_bundle(
-            &ds_id,
-            &js_storage_id,
-            css_storage_id.as_deref(),
-            &checked.js_hash,
-            checked.css_hash.as_deref(),
-            &checked.bundle_exports,
-            Some(checked.row_yaml.as_str()),
-            Some(checked.manifest.yaml.as_str()),
-            checked.has_frame,
-            bundle_assets.as_deref(),
-            bundle_assets.as_ref().map(|_| "bundle.js"),
-            content_hash.as_deref(),
-        )
-        .await
-    {
-        let mut cleanup = vec![js_storage_id];
-        if let Some(c) = css_storage_id {
-            cleanup.push(c);
-        }
-        if let Some(assets) = bundle_assets.as_ref() {
-            cleanup = assets.iter().map(|a| a.storage_id.clone()).collect();
-        }
-        let _ = client.delete_storage_ids(&workspace.id, &cleanup).await;
-        return Err(err).context("publishing live bundle to workspace");
+    let checked_ref = &checked;
+    let ds_id_ref = ds_id.as_str();
+    let published = upload_and_publish(
+        client,
+        UploadAuth::Session {
+            workspace_id: &workspace.id,
+        },
+        bundle,
+        None,
+        move |uploaded| async move {
+            client
+                .publish_live_bundle(
+                    ds_id_ref,
+                    &uploaded.js_storage_id,
+                    uploaded.css_storage_id.as_deref(),
+                    &checked_ref.js_hash,
+                    checked_ref.css_hash.as_deref(),
+                    &checked_ref.bundle_exports,
+                    Some(checked_ref.row_yaml.as_str()),
+                    Some(checked_ref.manifest.yaml.as_str()),
+                    checked_ref.has_frame,
+                    uploaded.assets.as_deref(),
+                    uploaded.entry_path(),
+                    uploaded.content_hash.as_deref(),
+                )
+                .await
+                .map_err(|e| e.context("publishing live bundle to workspace"))
+        },
+    )
+    .await;
+    if let Err(failure) = published {
+        let Some(source) = failure.source else {
+            // The bundle is over the server's caps, or has no entry file.
+            return Ok((
+                false,
+                format_import_error(&failure.error),
+                json!({
+                    "ok": false,
+                    "stage": "bundle_size",
+                    "slug": checked.slug,
+                    "jsBytes": js_size,
+                    "cssBytes": css_size,
+                    "error": failure.error.detail,
+                }),
+            ));
+        };
+        return Err(source).context(failure.error.title);
     }
 
     // The manifest's `repo:` block becomes the design system's repository, so

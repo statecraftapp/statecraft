@@ -67,14 +67,21 @@ function buildImageSnippet(opts: {
 
 // Human message for an image-upload AppErrorData. Reuses the shared
 // `translateError` mapper, overriding the image-specific validation hints and
-// the upload rate limit (`convex/rateLimits.ts`) with tighter copy.
+// the upload rate limit (`convex/rateLimits.ts`) with tighter copy. Only a
+// team server has the rate limit, and the error carries its size as `limit`.
 function messageForImageError(data: AppErrorData): string {
   if (data.hint === 'too-large') return 'Image is too large (max 10 MB).'
   if (data.hint === 'unsupported-type') return 'Unsupported image type.'
   if (data.code === 'RATE_LIMIT') {
-    return data.hint === 'imageUploadPerDay'
-      ? 'You have added 300 images today. Try again tomorrow.'
-      : 'You have added 60 images in the last hour. Try again later.'
+    const limit = typeof data.limit === 'number' ? data.limit : null
+    if (data.hint === 'imageUploadPerDay') {
+      return limit === null
+        ? 'You have added the most images this server allows in a day. Try again tomorrow.'
+        : `You have added ${limit} images today, the most this server allows. Try again tomorrow.`
+    }
+    return limit === null
+      ? 'You have added the most images this server allows in an hour. Try again later.'
+      : `You have added ${limit} images in the last hour, the most this server allows. Try again later.`
   }
   return translateError(new ConvexError(data)).message
 }

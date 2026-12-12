@@ -33,8 +33,9 @@ use tracing::{debug, info, warn};
 
 use super::manifest::load_manifest;
 use super::{registry, scope_detect, sidecar};
+use crate::bundle_upload::{BundleUpload, UploadAuth};
 use crate::convex_client::{
-    BuildStateUpdate, BundleAssetUpload, DesignSystemStatus, DesignSystemStatusError,
+    BuildStateUpdate, DesignSystemStatus, DesignSystemStatusError,
     PublishedBundle,
 };
 use crate::importer::bundler::{build_live_bundle, LIVE_SCRATCH_DIR};
@@ -422,29 +423,6 @@ pub async fn run_live_build(
     let js_size = artifacts.js_bytes.len();
     let css_size = artifacts.css_bytes.as_ref().map(|b| b.len());
 
-    // Size cap pre-check. Convex's `publishLocalBundle` mutation will
-    // reject blobs over the cap server-side (see
-    // `convex/designSystems.ts:30-31`), but the rejection arrives only
-    // after the upload completes and surfaces as a generic
-    // "publishLocalBundle" error in `_status.md`. Refusing here gives
-    // the user a clear "your bundle is X MB; cap is 20 MB; mark deps
-    // external" message before any network traffic.
-    if let Err(import_err) = crate::importer::uploader::check_bundle_size(
-        artifacts.js_bytes.len(),
-        artifacts.css_bytes.as_deref().map(|b| b.len()).unwrap_or(0),
-    ) {
-        engine.clear_build_phase(slug);
-        publish_build_status(
-            engine,
-            slug,
-            &known.id,
-            BuildStatusUpdate::Failed(&import_err),
-            &warnings,
-        )
-        .await;
-        return Err(BuildError::Build(Box::new(import_err)));
-    }
-
     let js_matches = Some(&js_hash) == prev_js_hash.as_ref();
     let css_matches = css_hash == prev_css_hash;
     if js_matches && css_matches {
@@ -499,10 +477,6 @@ pub async fn run_live_build(
         return Ok(BuildOutcome::NoChange { js_hash });
     }
 
-    // Upload + publish. Ordering matters: presigned URLs first, then PUT
-    // each blob, then call the mutation with the storage ids. If the JS
-    // PUT succeeds but the CSS PUT fails we deliberately drop the JS via
-    // the existing `delete_storage_ids` cleanup so we don't leak storage.
     engine.mark_build_phase(slug, "publish");
     if let Err(e) = engine
         .client()
@@ -523,258 +497,75 @@ pub async fn run_live_build(
     // renderer reads it back via the `published_bundle.css_bytes` hint.
     let css_bytes_count: Option<f64> = artifacts.css_bytes.as_ref().map(|b| b.len() as f64);
 
-    // Upload the build output. Single-file design systems take the historical
-    // one-JS-blob (+ optional CSS) path. A design system that code-split,
-    // because its components lazy-import or spawn a Web Worker (e.g. a
-    // Shiki/Monaco code block), uploads its whole dist/ tree so the
-    // `/api/ds-assets/` route can serve it under one base. Either way
-    // `js_storage_id` points at the entry blob so legacy readers + the
-    // storage quota keep working.
-    let (js_storage_id, css_storage_id, bundle_assets, content_hash): (
-        String,
-        Option<String>,
-        Option<Vec<BundleAssetUpload>>,
-        Option<String>,
-    ) = if artifacts.is_multi_asset() {
-        if let Err(import_err) =
-            crate::importer::uploader::check_bundle_total_size(artifacts.total_bytes()).and_then(
-                |()| crate::importer::uploader::check_bundle_asset_count(artifacts.assets.len()),
-            )
-        {
+    // Upload the build output and publish it (`crate::bundle_upload`). A
+    // single-file design system uploads one JS blob and an optional CSS blob.
+    // A code-split one uploads its whole dist/ tree so the `/api/ds-assets/`
+    // route can serve it under one base.
+    let client = engine.client();
+    let (ds_id, js_hash_ref, css_hash_ref, exports_ref) =
+        (known.id.as_str(), js_hash.as_str(), css_hash.as_deref(), bundle_exports.as_slice());
+    let (row_yaml_ref, manifest_yaml_ref) = (row_yaml.as_str(), manifest.yaml.as_str());
+    let upload = crate::bundle_upload::upload_and_publish(
+        client,
+        UploadAuth::Session {
+            workspace_id: &engine.workspace_id,
+        },
+        BundleUpload::from_artifacts(artifacts),
+        Some("The next save will retry."),
+        move |uploaded| async move {
+            client
+                .publish_live_bundle(
+                    ds_id,
+                    &uploaded.js_storage_id,
+                    uploaded.css_storage_id.as_deref(),
+                    js_hash_ref,
+                    css_hash_ref,
+                    exports_ref,
+                    // Mirror the stripped manifest onto the row in the same
+                    // publish (issue #49 follow-up) so a byte-changing edit
+                    // that also touched `scope:`/`components:` lands both at
+                    // once.
+                    Some(row_yaml_ref),
+                    // Full unstripped manifest for the in-app YAML view.
+                    Some(manifest_yaml_ref),
+                    has_frame,
+                    // Multi-asset manifest (None for the single-file path).
+                    uploaded.assets.as_deref(),
+                    uploaded.entry_path(),
+                    uploaded.content_hash.as_deref(),
+                )
+                .await
+                .context("publishLiveBundle")
+        },
+    )
+    .await;
+    match upload {
+        Ok(uploaded) => {
+            if let Some(assets) = &uploaded.assets {
+                info!(
+                    "[ws:{}] multi-asset upload: slug={slug} assets={}",
+                    engine.workspace_id,
+                    assets.len()
+                );
+            }
+        }
+        Err(failure) => {
             engine.clear_build_phase(slug);
-            publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Failed(&import_err), &warnings)
-                .await;
-            return Err(BuildError::Build(Box::new(import_err)));
-        }
-        let content_hash = artifacts.content_hash();
-        let assets = artifacts.assets;
-        let asset_count = assets.len();
-        let uploaded = match engine
-            .client()
-            .upload_bundle_assets(&engine.workspace_id, assets)
-            .await
-        {
-            Ok(u) => u,
-            Err(e) => {
-                engine.clear_build_phase(slug);
-                let import_err = ImportError {
-                    title: "Bundle upload failed".to_string(),
-                    detail: format!("multi-asset upload failed: {e:#}"),
-                    suggestion: Some(
-                        "Check your network connection. The next save will retry.".to_string(),
-                    ),
-                    log_path: None,
-                };
-                publish_build_status(
-                    engine,
-                    slug,
-                    &known.id,
-                    BuildStatusUpdate::Failed(&import_err),
-                    &warnings,
-                )
-                .await;
-                return Err(BuildError::Publish(e.context("upload_bundle_assets")));
-            }
-        };
-        info!(
-            "[ws:{}] multi-asset upload: slug={slug} assets={asset_count}",
-            engine.workspace_id
-        );
-        // bundle.js is always emitted; fail loudly rather than publish a row
-        // whose entry pointer is missing.
-        let entry_id = match uploaded.iter().find(|a| a.path == "bundle.js") {
-            Some(a) => a.storage_id.clone(),
-            None => {
-                let ids: Vec<String> = uploaded.iter().map(|a| a.storage_id.clone()).collect();
-                let _ = engine
-                    .client()
-                    .delete_storage_ids(&engine.workspace_id, &ids)
-                    .await;
-                engine.clear_build_phase(slug);
-                let import_err = ImportError {
-                    title: "Bundle entry missing".to_string(),
-                    detail: "The code-split build produced no bundle.js entry.".to_string(),
-                    suggestion: None,
-                    log_path: None,
-                };
-                publish_build_status(
-                    engine,
-                    slug,
-                    &known.id,
-                    BuildStatusUpdate::Failed(&import_err),
-                    &warnings,
-                )
-                .await;
-                return Err(BuildError::Build(Box::new(import_err)));
-            }
-        };
-        let css_id = uploaded
-            .iter()
-            .find(|a| a.path == "bundle.css")
-            .map(|a| a.storage_id.clone());
-        (entry_id, css_id, Some(uploaded), Some(content_hash))
-    } else {
-        let urls = match engine
-            .client()
-            .generate_bundle_upload_urls(&engine.workspace_id)
-            .await
-        {
-            Ok(u) => u,
-            Err(e) => {
-                engine.clear_build_phase(slug);
-                // Without a status write, `lastBuild.status` would stay
-                // 'building' indefinitely and `live status --wait` would
-                // hang. Surface the network step as a build error so the
-                // wait loop, _status.md, and the editor banner all see it.
-                let import_err = ImportError {
-                    title: "Bundle upload setup failed".to_string(),
-                    detail: format!("generateBundleUploadUrls returned an error: {e:#}"),
-                    suggestion: Some(
-                        "Check your network connection. The next save will retry.".to_string(),
-                    ),
-                    log_path: None,
-                };
-                publish_build_status(
-                    engine,
-                    slug,
-                    &known.id,
-                    BuildStatusUpdate::Failed(&import_err),
-                    &warnings,
-                )
-                .await;
-                return Err(BuildError::Publish(e.context("generateBundleUploadUrls")));
-            }
-        };
-
-        let js_storage_id = match engine
-            .client()
-            .put_to_upload_url(&urls.js, "application/javascript", artifacts.js_bytes)
-            .await
-        {
-            Ok(id) => id,
-            Err(e) => {
-                engine.clear_build_phase(slug);
-                let import_err = ImportError {
-                    title: "Bundle upload failed".to_string(),
-                    detail: format!("PUT bundle.js failed: {e:#}"),
-                    suggestion: Some(
-                        "Check your network connection. The next save will retry.".to_string(),
-                    ),
-                    log_path: None,
-                };
-                publish_build_status(
-                    engine,
-                    slug,
-                    &known.id,
-                    BuildStatusUpdate::Failed(&import_err),
-                    &warnings,
-                )
-                .await;
-                return Err(BuildError::Publish(e.context("PUT bundle.js")));
-            }
-        };
-
-        let css_storage_id = match artifacts.css_bytes {
-            Some(bytes) => {
-                match engine
-                    .client()
-                    .put_to_upload_url(&urls.css, "text/css", bytes)
-                    .await
-                {
-                    Ok(id) => Some(id),
-                    Err(err) => {
-                        let _ = engine
-                            .client()
-                            .delete_storage_ids(&engine.workspace_id, &[js_storage_id.clone()])
-                            .await;
-                        engine.clear_build_phase(slug);
-                        let import_err = ImportError {
-                            title: "Bundle upload failed".to_string(),
-                            detail: format!("PUT bundle.css failed: {err:#}"),
-                            suggestion: Some(
-                                "Check your network connection. The next save will retry."
-                                    .to_string(),
-                            ),
-                            log_path: None,
-                        };
-                        publish_build_status(
-                            engine,
-                            slug,
-                            &known.id,
-                            BuildStatusUpdate::Failed(&import_err),
-                            &warnings,
-                        )
-                        .await;
-                        return Err(BuildError::Publish(err.context("PUT bundle.css")));
-                    }
-                }
-            }
-            None => None,
-        };
-        (js_storage_id, css_storage_id, None, None)
-    };
-
-    if let Err(err) = engine
-        .client()
-        .publish_live_bundle(
-            &known.id,
-            &js_storage_id,
-            css_storage_id.as_deref(),
-            &js_hash,
-            css_hash.as_deref(),
-            &bundle_exports,
-            // Mirror the stripped manifest onto the row in the same publish
-            // (issue #49 follow-up) so a byte-changing edit that also touched
-            // `scope:`/`components:` lands both at once.
-            Some(row_yaml.as_str()),
-            // Full unstripped manifest for the in-app YAML view.
-            Some(manifest.yaml.as_str()),
-            has_frame,
-            // Multi-asset manifest (None for the single-file path). The entry
-            // path is always bundle.js when a manifest is present.
-            bundle_assets.as_deref(),
-            bundle_assets.as_ref().map(|_| "bundle.js"),
-            content_hash.as_deref(),
-        )
-        .await
-    {
-        // Server-side rejection (size cap, kind: live check, etc.). Drop
-        // the orphaned upload blobs so we don't leak storage on every
-        // bad save.
-        let mut to_delete = vec![js_storage_id.clone()];
-        if let Some(css) = css_storage_id.as_ref() {
-            to_delete.push(css.clone());
-        }
-        // Multi-asset: the asset manifest already contains the entry + css
-        // ids, so replace the list with every uploaded blob.
-        if let Some(assets) = bundle_assets.as_ref() {
-            to_delete = assets.iter().map(|a| a.storage_id.clone()).collect();
-        }
-        let _ = engine
-            .client()
-            .delete_storage_ids(&engine.workspace_id, &to_delete)
+            publish_build_status(
+                engine,
+                slug,
+                &known.id,
+                BuildStatusUpdate::Failed(&failure.error),
+                &warnings,
+            )
             .await;
-        engine.clear_build_phase(slug);
-        let import_err = ImportError {
-            title: "Bundle publish rejected".to_string(),
-            detail: format!("publishLiveBundle returned an error: {err:#}"),
-            suggestion: Some(
-                "Check the design system isn't oversized or marked read-only. \
-                 The next save will retry."
-                    .to_string(),
-            ),
-            log_path: None,
-        };
-        publish_build_status(
-            engine,
-            slug,
-            &known.id,
-            BuildStatusUpdate::Failed(&import_err),
-            &warnings,
-        )
-        .await;
-        return Err(BuildError::Publish(err.context("publishLocalBundle")));
+            return Err(match failure.source {
+                Some(e) => BuildError::Publish(e),
+                None => BuildError::Build(Box::new(failure.error)),
+            });
+        }
     }
+
     engine.clear_build_phase(slug);
     save_repo(engine, &known.id, &manifest).await;
 

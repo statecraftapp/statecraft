@@ -14,14 +14,18 @@
 import { internalMutation, type MutationCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
+import { bundleByteLimits, largestBundleBlobBytes, overCap } from './lib/operatorLimits';
 
 // Give slow or multi-asset bundle uploads plenty of headroom to finish before
 // considering an unreferenced blob abandoned.
 const GRACE_MS = 30 * 60 * 1000;
 
-// Largest single blob any mutation accepts (`BUNDLE_JS_MAX_BYTES` in
-// `designSystems.ts`). Anything larger cannot have passed validation.
-const MAX_SINGLE_BLOB_BYTES = 30 * 1024 * 1024;
+// Largest single blob a bundle upload can store, from the same operator
+// settings `designSystems.ts` checks. Anything larger cannot have passed
+// validation. `null` (Local mode) means there is no size to rule a blob out.
+function maxSingleBlobBytes(): number | null {
+  return largestBundleBlobBytes(bundleByteLimits());
+}
 
 const SWEEP_BATCH = 64;
 
@@ -92,6 +96,7 @@ export const sweepUnrecorded = internalMutation({
     if (candidates.length === 0) return { scanned: 0, deleted: 0 };
 
     const bulkRefs = await collectBulkReferences(ctx);
+    const maxBlob = maxSingleBlobBytes();
     let nextAfter = afterCreationTime;
     let nextSeen: Array<Id<'_storage'>> = [...(cursor?.seenAtBoundary ?? [])];
     let deleted = 0;
@@ -102,7 +107,7 @@ export const sweepUnrecorded = internalMutation({
         nextSeen = [];
       }
       const keep =
-        blob.size <= MAX_SINGLE_BLOB_BYTES && (await isReferenced(ctx, blob._id, bulkRefs));
+        !overCap(blob.size, maxBlob) && (await isReferenced(ctx, blob._id, bulkRefs));
       if (keep) {
         nextSeen.push(blob._id);
       } else {

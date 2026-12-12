@@ -47,9 +47,7 @@ use sha2::{Digest, Sha256};
 
 use crate::convex_client::ConvexHttpClient;
 use crate::importer::bundler::build_live_bundle;
-use crate::importer::uploader::{
-    check_bundle_asset_count, check_bundle_size, check_bundle_total_size,
-};
+use crate::bundle_upload::{upload_and_publish, BundleUpload, UploadAuth};
 use crate::importer::ImportError;
 use crate::live_source::manifest::{load_manifest_with_root, ManifestError};
 use crate::live_source::scope_detect;
@@ -645,14 +643,14 @@ pub async fn run_ci_publish(
         });
     }
 
-    check_bundle_size(js_size, css_size.unwrap_or(0))
-        .map_err(|e| CiPublishError::Build(Box::new(e)))?;
-
     // BuildOnly terminates here: the build is verified and no Convex writes
     // happen. The caller (typically the DS-import worker's bundlerRunner)
     // parses the structured stdout to populate the agent's `try_build`
     // outcome.
     if matches!(spec.mode, PublishMode::BuildOnly) {
+        // No byte-size check here: the caps belong to the server, and this
+        // mode makes no Convex calls. A real publish checks them in
+        // `bundle_upload`.
         // Optionally persist the built bytes for the worker's headless
         // render harness. `artifacts.js_bytes` is still owned here; the
         // upload step below (Real mode only) moves it. A write failure is a
@@ -788,96 +786,47 @@ pub async fn run_ci_publish(
     // of its build block.
     let upload_yaml = upload_yaml_source;
 
-    // Upload + publish. Single-file design systems push one JS blob (+ optional
-    // CSS). A design system that code-split, because its components lazy-import
-    // or spawn a Web Worker (e.g. a Shiki/Monaco code block), uploads its whole
-    // dist/ tree so the `/api/ds-assets/` route can serve it under one base;
-    // the entry blob is still recorded as `bundleStorageId` for legacy readers.
-    if artifacts.is_multi_asset() {
-        check_bundle_total_size(artifacts.total_bytes())
-            .map_err(|e| CiPublishError::Build(Box::new(e)))?;
-        check_bundle_asset_count(artifacts.assets.len())
-            .map_err(|e| CiPublishError::Build(Box::new(e)))?;
-        let content_hash = artifacts.content_hash();
-        let assets = artifacts.assets;
-        let uploaded = client
-            .upload_bundle_assets_via_token(token, assets)
-            .await
-            .map_err(|e| CiPublishError::Publish(e.context("uploadBundleAssetsViaToken")))?;
-        let entry_id = uploaded
-            .iter()
-            .find(|a| a.path == "bundle.js")
-            .map(|a| a.storage_id.clone())
-            .ok_or_else(|| {
-                CiPublishError::Publish(anyhow::anyhow!(
-                    "code-split build produced no bundle.js entry"
-                ))
-            })?;
-        let css_id = uploaded
-            .iter()
-            .find(|a| a.path == "bundle.css")
-            .map(|a| a.storage_id.clone());
-        client
-            .publish_live_manifest_via_token(
-                token,
-                &resolved.design_system_id,
-                &upload_yaml,
-                Some(&manifest.yaml),
-                &bundle_exports,
-                &entry_id,
-                css_id.as_deref(),
-                &js_hash,
-                css_hash.as_deref(),
-                has_frame,
-                Some(&uploaded),
-                Some("bundle.js"),
-                Some(&content_hash),
-            )
-            .await
-            .map_err(|e| CiPublishError::Publish(e.context("publishLiveManifestViaToken")))?;
-    } else {
-        let urls = client
-            .generate_bundle_upload_urls_via_token(token)
-            .await
-            .map_err(|e| CiPublishError::Publish(e.context("generateBundleUploadUrlsViaToken")))?;
-
-        let js_storage_id = client
-            .put_to_upload_url(&urls.js, "application/javascript", artifacts.js_bytes)
-            .await
-            .map_err(|e| CiPublishError::Publish(e.context("PUT bundle.js")))?;
-
-        let css_storage_id = match artifacts.css_bytes {
-            Some(bytes) => Some(
-                client
-                    .put_to_upload_url(&urls.css, "text/css", bytes)
-                    .await
-                    // No client-side cleanup on CSS failure here: the orphaned JS
-                    // blob leaks until Convex's storage GC or the workspace-quota
-                    // check catches it.
-                    .map_err(|e| CiPublishError::Publish(e.context("PUT bundle.css")))?,
-            ),
-            None => None,
-        };
-
-        client
-            .publish_live_manifest_via_token(
-                token,
-                &resolved.design_system_id,
-                &upload_yaml,
-                Some(&manifest.yaml),
-                &bundle_exports,
-                &js_storage_id,
-                css_storage_id.as_deref(),
-                &js_hash,
-                css_hash.as_deref(),
-                has_frame,
-                None,
-                None,
-                None,
-            )
-            .await
-            .map_err(|e| CiPublishError::Publish(e.context("publishLiveManifestViaToken")))?;
-    }
+    // Upload + publish (`crate::bundle_upload`). Single-file design systems
+    // push one JS blob (+ optional CSS). A design system that code-split,
+    // because its components lazy-import or spawn a Web Worker (e.g. a
+    // Shiki/Monaco code block), uploads its whole dist/ tree so the
+    // `/api/ds-assets/` route can serve it under one base; the entry blob is
+    // still recorded as `bundleStorageId` for legacy readers.
+    let ds_id = resolved.design_system_id.as_str();
+    let (manifest_yaml, exports_ref) = (manifest.yaml.as_str(), bundle_exports.as_slice());
+    let (js_hash_ref, css_hash_ref, upload_yaml_ref) =
+        (js_hash.as_str(), css_hash.as_deref(), upload_yaml.as_str());
+    upload_and_publish(
+        client,
+        UploadAuth::Token(token),
+        BundleUpload::from_artifacts(artifacts),
+        None,
+        move |uploaded| async move {
+            client
+                .publish_live_manifest_via_token(
+                    token,
+                    ds_id,
+                    upload_yaml_ref,
+                    Some(manifest_yaml),
+                    exports_ref,
+                    &uploaded.js_storage_id,
+                    uploaded.css_storage_id.as_deref(),
+                    js_hash_ref,
+                    css_hash_ref,
+                    has_frame,
+                    uploaded.assets.as_deref(),
+                    uploaded.entry_path(),
+                    uploaded.content_hash.as_deref(),
+                )
+                .await
+                .map_err(|e| e.context("publishLiveManifestViaToken"))
+        },
+    )
+    .await
+    .map_err(|failure| match failure.source {
+        Some(e) => CiPublishError::Publish(e),
+        None => CiPublishError::Build(Box::new(failure.error)),
+    })?;
 
     save_repo(client, token, &resolved.design_system_id, &manifest).await?;
     Ok(PublishOutcome::Published {

@@ -14,6 +14,7 @@ import { throwAppError } from './lib/appErrors';
 import { adminEmails, isServerAdmin, serverOwnerId } from './lib/serverAdmin';
 import { serverSetupReport } from './schema';
 import { githubApiUrl, githubWebUrl, gitlabUrl } from './lib/providerUrls';
+import { bundleByteLimits, commentNotifyLimits, imageUploadLimits } from './lib/operatorLimits';
 
 // Every setting the page reports on. Keep in step with OPERATOR_ENV in
 // scripts/local/stack.mjs.
@@ -44,6 +45,13 @@ const SETTINGS = [
   'FIGMA_CLIENT_SECRET',
   'STATECRAFT_ALLOW_PRIVATE_HOSTS',
   'STATECRAFT_BLOCK_PRIVATE_HOSTS',
+  'STATECRAFT_IMAGE_UPLOADS_PER_HOUR',
+  'STATECRAFT_IMAGE_UPLOADS_PER_DAY',
+  'STATECRAFT_COMMENT_NOTIFICATIONS_PER_HOUR',
+  'STATECRAFT_COMMENT_NOTIFICATIONS_PER_DAY',
+  'STATECRAFT_BUNDLE_JS_MAX_MB',
+  'STATECRAFT_BUNDLE_CSS_MAX_MB',
+  'STATECRAFT_BUNDLE_TOTAL_MAX_MB',
 ] as const;
 
 const env = (name: string) => process.env[name]?.trim() || undefined;
@@ -118,6 +126,10 @@ export const status = query({
         githubUrl: githubWebUrl(),
         githubApiUrl: githubApiUrl(),
         gitlabUrl: gitlabUrl(),
+        // The limits in force, with defaults filled in. See lib/operatorLimits.ts.
+        imageUploads: imageUploadLimits(),
+        commentNotifications: commentNotifyLimits(),
+        bundleCaps: bundleByteLimits(),
       },
       adminBecause: (await serverOwnerId(ctx)) === userId ? ('owner' as const) : ('listed' as const),
       report: row?.report ?? null,

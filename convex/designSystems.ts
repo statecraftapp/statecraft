@@ -38,6 +38,13 @@ import { auth } from './auth';
 import { DEV_SERVER_SHAPE, orderDevServers } from './lib/devServerAccess';
 import { queueRepoUpdate } from './lib/repoUpdate';
 import { repoSourceFromUrl } from './lib/repoUrl';
+import {
+  BUNDLE_MAX_ASSET_COUNT,
+  bundleByteLimits,
+  capMb,
+  isLocalMode,
+  overCap,
+} from './lib/operatorLimits';
 
 // Inverse of `slugify` for the cosmetic "display name" we stamp on a
 // CI-bootstrapped row when the manifest omits a top-level `name:`. Engineers
@@ -52,37 +59,29 @@ function humaniseSlug(slug: string): string {
   return out || slug;
 }
 
-// Bundle blob caps. JS is larger to accommodate tree-shaken shadcn forks with
-// lots of primitives; CSS is smaller because Tailwind-extracted utility sets
-// for a component catalog rarely exceed a couple hundred KB.
-// 30 MB admits design systems that inline large deps (shiki language grammars
-// for magicui's code-tabs, recharts for tremor/dashboards, react-aria for
-// Radix-heavy kits) and very large single-component systems (Excalidraw is
-// ~27 MB after externalising react). Each bundle loads once per iframe and the
-// perf cost scales with size, so 30 MB is an upper bound rather than a target.
-// Raised from 20 MB in 2026-05.
+// Bundle blob caps come from `bundleByteLimits()`. A team server's operator
+// sets them, with defaults of 30 MB of JS, 16 MB of CSS and 40 MB for all the
+// files of a code-split bundle together. Local mode has no byte caps. The
+// daemon reads the same caps through `bundleLimits` below before it uploads.
 //
-// The CSS cap was raised from 4 MB to 16 MB in 2026-05 once Affine's import
-// landed: its theme inlines ~22 variable fonts as base64 data URLs (~7 MB),
-// which is legitimate theming content. Build-time CSS-in-JS engines
-// (vanilla-extract and similar) also expand the realistic CSS footprint beyond
-// the Tailwind-utility-only baseline the 4 MB cap was sized for. Kept below the
-// JS cap because CSS does not tree-shake the same way: once it is in the
-// bundle, every iframe pays the parse cost.
-const BUNDLE_JS_MAX_BYTES = 30 * 1024 * 1024;
-const BUNDLE_CSS_MAX_BYTES = 16 * 1024 * 1024;
-// Cap on the total bytes of a multi-asset (code-split / Web Worker) bundle:
-// the sum across the entry, the worker chunk, and every split chunk. Sized
-// above the single-file JS cap because a code-split design system (e.g. a Shiki
-// code block shipping dozens of language grammars) spreads its weight across
-// many chunks the single-blob cap never sees. Mirrors `BUNDLE_TOTAL_MAX_BYTES`
-// in the daemon's `importer/uploader.rs` (the daemon pre-checks before upload).
-const BUNDLE_TOTAL_MAX_BYTES = 40 * 1024 * 1024;
-// Hard cap on the number of emitted assets per bundle, so a pathological build
-// can't mint thousands of upload URLs / storage blobs.
-// Mirrors `BUNDLE_MAX_ASSET_COUNT` in daemon/core/src/importer/uploader.rs. The
-// asset list is stored on the design-system row, about 140 bytes per file.
-const BUNDLE_MAX_ASSET_COUNT = 2000;
+// The file-count cap, `BUNDLE_MAX_ASSET_COUNT`, is fixed in every mode. It
+// stops a build minting thousands of upload URLs and storage blobs, and keeps
+// the asset list (about 140 bytes per file) under Convex's 1 MB document limit.
+
+/**
+ * The bundle caps this server applies, so the daemon can refuse an oversized
+ * bundle before it uploads it. Public and unauthenticated: CI publishes with a
+ * workspace token, and the caps are not secret. A `null` byte cap is no cap.
+ * `localMode` tells the daemon to leave network advice out of its errors.
+ */
+export const bundleLimits = query({
+  args: {},
+  handler: async () => ({
+    ...bundleByteLimits(),
+    maxAssetCount: BUNDLE_MAX_ASSET_COUNT,
+    localMode: isLocalMode(),
+  }),
+});
 
 // Optional multi-asset publish args, shared by `publishLiveBundle` (desktop)
 // and `publishLiveManifestViaToken` (CI). Absent on single-file publishes,
@@ -159,14 +158,13 @@ async function validateMultiAssetUpload(
       size: meta.size,
     });
   }
-  if (totalBytes > BUNDLE_TOTAL_MAX_BYTES) {
+  const totalCap = bundleByteLimits().totalMaxBytes;
+  if (overCap(totalBytes, totalCap)) {
     await cleanup();
     throwAppError('VALIDATION', {
       resource: 'bundle-upload',
       hint: 'total-too-large',
-      message: `Bundle too large — exceeds ${
-        BUNDLE_TOTAL_MAX_BYTES / 1024 / 1024
-      } MB total limit`,
+      message: `Bundle too large — exceeds ${capMb(totalCap)} MB total limit`,
     });
   }
   const entry = assets.find((a) => a.path === bundleEntryPath);
@@ -1331,7 +1329,7 @@ export const updateBundle = mutation({
     }
 
     const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || jsMeta.size > BUNDLE_JS_MAX_BYTES) {
+    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
       await cleanupNew();
       if (!jsMeta) {
         throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
@@ -1339,13 +1337,13 @@ export const updateBundle = mutation({
       throwAppError('VALIDATION', {
         resource: 'bundle-upload',
         hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${BUNDLE_JS_MAX_BYTES / 1024 / 1024} MB limit`,
+        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
       });
     }
     let cssBytes: number | undefined;
     if (bundleCssStorageId) {
       const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || cssMeta.size > BUNDLE_CSS_MAX_BYTES) {
+      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
         await cleanupNew();
         if (!cssMeta) {
           throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
@@ -1353,7 +1351,7 @@ export const updateBundle = mutation({
         throwAppError('VALIDATION', {
           resource: 'bundle-css-upload',
           hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${BUNDLE_CSS_MAX_BYTES / 1024 / 1024} MB limit`,
+          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
         });
       }
       cssBytes = cssMeta.size;
@@ -1522,7 +1520,7 @@ export const publishLocalBundle = mutation({
     }
 
     const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || jsMeta.size > BUNDLE_JS_MAX_BYTES) {
+    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
       await cleanupNew();
       if (!jsMeta) {
         throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
@@ -1530,13 +1528,13 @@ export const publishLocalBundle = mutation({
       throwAppError('VALIDATION', {
         resource: 'bundle-upload',
         hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${BUNDLE_JS_MAX_BYTES / 1024 / 1024} MB limit`,
+        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
       });
     }
     let cssBytes: number | undefined;
     if (bundleCssStorageId) {
       const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || cssMeta.size > BUNDLE_CSS_MAX_BYTES) {
+      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
         await cleanupNew();
         if (!cssMeta) {
           throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
@@ -1544,7 +1542,7 @@ export const publishLocalBundle = mutation({
         throwAppError('VALIDATION', {
           resource: 'bundle-css-upload',
           hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${BUNDLE_CSS_MAX_BYTES / 1024 / 1024} MB limit`,
+          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
         });
       }
       cssBytes = cssMeta.size;
@@ -1745,7 +1743,7 @@ export const publishLocalBundleViaToken = mutation({
     }
 
     const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || jsMeta.size > BUNDLE_JS_MAX_BYTES) {
+    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
       await cleanupNew();
       if (!jsMeta) {
         throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
@@ -1753,13 +1751,13 @@ export const publishLocalBundleViaToken = mutation({
       throwAppError('VALIDATION', {
         resource: 'bundle-upload',
         hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${BUNDLE_JS_MAX_BYTES / 1024 / 1024} MB limit`,
+        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
       });
     }
     let cssBytes: number | undefined;
     if (bundleCssStorageId) {
       const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || cssMeta.size > BUNDLE_CSS_MAX_BYTES) {
+      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
         await cleanupNew();
         if (!cssMeta) {
           throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
@@ -1767,7 +1765,7 @@ export const publishLocalBundleViaToken = mutation({
         throwAppError('VALIDATION', {
           resource: 'bundle-css-upload',
           hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${BUNDLE_CSS_MAX_BYTES / 1024 / 1024} MB limit`,
+          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
         });
       }
       cssBytes = cssMeta.size;
@@ -1929,7 +1927,7 @@ export const publishLiveBundle = mutation({
     }
 
     const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || jsMeta.size > BUNDLE_JS_MAX_BYTES) {
+    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
       await cleanupNew();
       if (!jsMeta) {
         throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
@@ -1937,13 +1935,13 @@ export const publishLiveBundle = mutation({
       throwAppError('VALIDATION', {
         resource: 'bundle-upload',
         hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${BUNDLE_JS_MAX_BYTES / 1024 / 1024} MB limit`,
+        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
       });
     }
     let cssBytes: number | undefined;
     if (bundleCssStorageId) {
       const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || cssMeta.size > BUNDLE_CSS_MAX_BYTES) {
+      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
         await cleanupNew();
         if (!cssMeta) {
           throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
@@ -1951,7 +1949,7 @@ export const publishLiveBundle = mutation({
         throwAppError('VALIDATION', {
           resource: 'bundle-css-upload',
           hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${BUNDLE_CSS_MAX_BYTES / 1024 / 1024} MB limit`,
+          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
         });
       }
       cssBytes = cssMeta.size;
@@ -2251,7 +2249,7 @@ export const publishLiveBundleViaToken = mutation({
     }
 
     const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || jsMeta.size > BUNDLE_JS_MAX_BYTES) {
+    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
       await cleanupNew();
       if (!jsMeta) {
         throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
@@ -2259,13 +2257,13 @@ export const publishLiveBundleViaToken = mutation({
       throwAppError('VALIDATION', {
         resource: 'bundle-upload',
         hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${BUNDLE_JS_MAX_BYTES / 1024 / 1024} MB limit`,
+        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
       });
     }
     let cssBytes: number | undefined;
     if (bundleCssStorageId) {
       const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || cssMeta.size > BUNDLE_CSS_MAX_BYTES) {
+      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
         await cleanupNew();
         if (!cssMeta) {
           throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
@@ -2273,7 +2271,7 @@ export const publishLiveBundleViaToken = mutation({
         throwAppError('VALIDATION', {
           resource: 'bundle-css-upload',
           hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${BUNDLE_CSS_MAX_BYTES / 1024 / 1024} MB limit`,
+          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
         });
       }
       cssBytes = cssMeta.size;
@@ -2483,7 +2481,7 @@ export const publishLiveManifestViaToken = mutation({
     }
 
     const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || jsMeta.size > BUNDLE_JS_MAX_BYTES) {
+    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
       await cleanupNew();
       if (!jsMeta) {
         throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
@@ -2491,13 +2489,13 @@ export const publishLiveManifestViaToken = mutation({
       throwAppError('VALIDATION', {
         resource: 'bundle-upload',
         hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${BUNDLE_JS_MAX_BYTES / 1024 / 1024} MB limit`,
+        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
       });
     }
     let cssBytes: number | undefined;
     if (bundleCssStorageId) {
       const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || cssMeta.size > BUNDLE_CSS_MAX_BYTES) {
+      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
         await cleanupNew();
         if (!cssMeta) {
           throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
@@ -2505,7 +2503,7 @@ export const publishLiveManifestViaToken = mutation({
         throwAppError('VALIDATION', {
           resource: 'bundle-css-upload',
           hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${BUNDLE_CSS_MAX_BYTES / 1024 / 1024} MB limit`,
+          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
         });
       }
       cssBytes = cssMeta.size;

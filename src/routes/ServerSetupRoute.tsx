@@ -743,6 +743,7 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
         )}
       </IntegrationRow>
       <IntegrationRow
+        divider
         title="Private network addresses"
         badge={
           status.set.STATECRAFT_BLOCK_PRIVATE_HOSTS ? (
@@ -761,6 +762,48 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
               : 'Repository imports can use git servers inside your network, such as a GitLab on 10.0.0.5. Traces cannot. Set STATECRAFT_ALLOW_PRIVATE_HOSTS=true to allow traces too, or STATECRAFT_BLOCK_PRIVATE_HOSTS=true to block both.'
         }
       />
+      <IntegrationRow title="Limits" subtitle={<LimitsSummary status={status} />}>
+        <HowTo summary="How to change them">
+          <Step>Set any of these to a whole number, and restart the server.</Step>
+          <SettingList status={status} names={LIMIT_SETTINGS} />
+        </HowTo>
+      </IntegrationRow>
     </SettingsSection>
+  );
+}
+
+const LIMIT_SETTINGS: SettingName[] = [
+  'STATECRAFT_IMAGE_UPLOADS_PER_HOUR',
+  'STATECRAFT_IMAGE_UPLOADS_PER_DAY',
+  'STATECRAFT_COMMENT_NOTIFICATIONS_PER_HOUR',
+  'STATECRAFT_COMMENT_NOTIFICATIONS_PER_DAY',
+  'STATECRAFT_BUNDLE_JS_MAX_MB',
+  'STATECRAFT_BUNDLE_CSS_MAX_MB',
+  'STATECRAFT_BUNDLE_TOTAL_MAX_MB',
+];
+
+const mb = (bytes: number | null) => (bytes === null ? 'no limit' : `${Math.round(bytes / (1024 * 1024))} MB`);
+
+// The limits in force on this server, defaults included.
+function LimitsSummary({ status }: { status: Status }) {
+  const { imageUploads, commentNotifications, bundleCaps } = status.shown;
+  return (
+    <Stack gap={1}>
+      {imageUploads ? (
+        <span>
+          Each person can add {imageUploads.perHour} images an hour and {imageUploads.perDay} a day.
+        </span>
+      ) : null}
+      {commentNotifications ? (
+        <span>
+          Comments send notifications up to {commentNotifications.perHour} times an hour and{' '}
+          {commentNotifications.perDay} times a day for each person. Comments over the limit are saved without notifications.
+        </span>
+      ) : null}
+      <span>
+        A design system bundle can have {mb(bundleCaps.jsMaxBytes)} of JavaScript, {mb(bundleCaps.cssMaxBytes)} of
+        CSS, and {mb(bundleCaps.totalMaxBytes)} across all its files.
+      </span>
+    </Stack>
   );
 }

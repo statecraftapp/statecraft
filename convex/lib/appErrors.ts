@@ -25,6 +25,8 @@ export type AppErrorData = {
   resource?: string;
   hint?: string;
   action?: AppErrorAction;
+  /** For `RATE_LIMIT`: how many the limit allows in its period. */
+  limit?: number;
 };
 
 export function appError(

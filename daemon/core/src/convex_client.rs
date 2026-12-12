@@ -1630,6 +1630,13 @@ impl ConvexHttpClient {
         serde_json::from_value(v).context("parsing generateBundleUploadUrls response")
     }
 
+    /// The bundle caps this server applies, from the public
+    /// `designSystems:bundleLimits` query. A `None` cap is no cap.
+    pub async fn bundle_limits(&self) -> Result<crate::importer::uploader::BundleLimits> {
+        let v = self.query("designSystems:bundleLimits", json!({})).await?;
+        serde_json::from_value(v).context("parsing bundleLimits response")
+    }
+
     /// Upload raw bytes to a presigned URL returned by
     /// `generate_bundle_upload_urls`. The returned `storageId` goes into the
     /// subsequent `createWithBundle` call.

@@ -143,6 +143,19 @@ http and on any port. Settings for your own git servers:
 - `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`: stop imports from reaching private
   addresses.
 
+A team server limits what each person can use. Settings for the limits:
+
+- `STATECRAFT_IMAGE_UPLOADS_PER_HOUR` and `STATECRAFT_IMAGE_UPLOADS_PER_DAY`:
+  images each person can add to the canvas. The defaults are 60 and 300.
+- `STATECRAFT_COMMENT_NOTIFICATIONS_PER_HOUR` and
+  `STATECRAFT_COMMENT_NOTIFICATIONS_PER_DAY`: comments that send
+  notifications. The defaults are 60 and 300.
+- `STATECRAFT_BUNDLE_JS_MAX_MB`, `STATECRAFT_BUNDLE_CSS_MAX_MB` and
+  `STATECRAFT_BUNDLE_TOTAL_MAX_MB`: the largest design system bundle. The
+  defaults are 30, 16 and 40.
+
+The desktop app on its own has none of these limits.
+
 On a team server, a GitHub App installation serves everyone on the server, not
 only the person who installed it. Each token it gives is limited to one
 repository.

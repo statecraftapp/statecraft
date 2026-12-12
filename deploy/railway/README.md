@@ -33,6 +33,10 @@ the same Railway project from `statecraftapp/statecraft`:
      # GITHUB_API_URL=https://github.yourcompany.com/api/v3
      # Optional: stop imports from reaching private addresses
      # STATECRAFT_BLOCK_PRIVATE_HOSTS=true
+     # Optional: allow larger design system bundles (in MB). .env.example
+     # lists the other limits.
+     # STATECRAFT_BUNDLE_JS_MAX_MB=30
+     # STATECRAFT_BUNDLE_TOTAL_MAX_MB=40
      ```
 
 2. **`canvas` service** (root directory `/deploy/canvas-proxy`, uses
