@@ -335,10 +335,11 @@ pub struct ManifestInstall {
     /// Top-level `env:`. Set on every process the build starts: install,
     /// workspace build, bundler and dev server.
     pub env: std::collections::BTreeMap<String, String>,
-    /// Top-level `node:`. The version manager and exact Node version to build
-    /// with when the running Node does not satisfy the repo. Statecraft only
-    /// uses a version that is already installed.
-    pub node: Option<crate::node_manager::NodeSetting>,
+    /// Top-level `node:`. The Node version to build with, and optionally the
+    /// version manager that runs it when the running Node is a different
+    /// version. Statecraft only uses a version that is already installed.
+    /// With no manager, the running Node must be this version.
+    pub node: Option<crate::node_manager::NodeBlock>,
     pub skip_install: bool,
     pub run_install_scripts: bool,
     /// Shell command run after install, before `vite build` (monorepos).
@@ -433,9 +434,9 @@ pub enum ManifestError {
     BadEnvName { path: PathBuf, got: String },
     #[error("manifest at {path}: `node.manager` must be nvm, fnm or volta. Got `{got}`.")]
     BadNodeManager { path: PathBuf, got: String },
-    #[error("manifest at {path}: `node.version` must be an exact version such as `22.12.0`. Got `{got}`.")]
+    #[error("manifest at {path}: `node.version` must be a version such as `22.12.0`. With `node.manager` set it must have all 3 parts. Got `{got}`.")]
     BadNodeVersion { path: PathBuf, got: String },
-    #[error("manifest at {path}: `node:` needs both `manager` and `version`, for example `node: {{ manager: fnm, version: 22.12.0 }}`.")]
+    #[error("manifest at {path}: `node:` needs `version`, for example `node: {{ version: 22.12.0 }}` or `node: {{ manager: fnm, version: 22.12.0 }}`.")]
     IncompleteNode { path: PathBuf },
     #[error("manifest at {path}: `build.classScanner` must be `tailwind4`, `tailwind3`, `unocss`, `panda` or `none`. Got `{got}`.")]
     BadClassScanner { path: PathBuf, got: String },
@@ -1950,25 +1951,35 @@ fn native_build_options(
     }))
 }
 
-/// Parse + validate the manifest's `node:` block. Both keys are required, the
-/// manager must be one of the three supported, and the version must be exact.
-fn parse_node(abs: &Path, raw: NodeRaw) -> Result<crate::node_manager::NodeSetting, ManifestError> {
+/// Parse + validate the manifest's `node:` block. `version` is required.
+/// `manager` is optional and must be one of the three supported. With a
+/// manager the version must be exact (`22.12.0`), since the manager runs it.
+/// Without one the version is only checked against the running Node, so
+/// `22` or `22.12` is accepted too.
+fn parse_node(abs: &Path, raw: NodeRaw) -> Result<crate::node_manager::NodeBlock, ManifestError> {
     let manager_raw = raw.manager.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let version_raw = raw.version.and_then(|v| match v {
         serde_yaml::Value::String(s) => Some(s.trim().to_string()),
         serde_yaml::Value::Number(n) => Some(n.to_string()),
         _ => None,
     });
-    let (Some(manager_raw), Some(version)) = (manager_raw, version_raw.filter(|s| !s.is_empty())) else {
+    let Some(version) = version_raw.filter(|s| !s.is_empty()) else {
         return Err(ManifestError::IncompleteNode { path: abs.to_path_buf() });
     };
-    let manager = crate::node_manager::VersionManager::parse(&manager_raw).ok_or_else(|| {
-        ManifestError::BadNodeManager { path: abs.to_path_buf(), got: manager_raw.clone() }
-    })?;
-    if !crate::node_manager::is_full_version(&version) {
+    let manager = match manager_raw {
+        Some(m) => Some(crate::node_manager::VersionManager::parse(&m).ok_or_else(|| {
+            ManifestError::BadNodeManager { path: abs.to_path_buf(), got: m.clone() }
+        })?),
+        None => None,
+    };
+    let valid = match manager {
+        Some(_) => crate::node_manager::is_full_version(&version),
+        None => crate::node_manager::is_exact_version(&version) && !version.starts_with('v'),
+    };
+    if !valid {
         return Err(ManifestError::BadNodeVersion { path: abs.to_path_buf(), got: version });
     }
-    Ok(crate::node_manager::NodeSetting { manager, version })
+    Ok(crate::node_manager::NodeBlock { manager, version })
 }
 
 /// Parse + validate the manifest's `install:` block. Mirrors the
@@ -4223,13 +4234,13 @@ mod tests {
 
     #[test]
     fn parses_and_validates_node_block() {
-        use crate::node_manager::{NodeSetting, VersionManager};
+        use crate::node_manager::{NodeBlock, VersionManager};
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.tsx"), "").unwrap();
         let base = "build:\n  entry: ./entry.tsx\n  framework: react\n";
         let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: fnm\n  version: 22.12.0\n"));
         let m = load_manifest(&path).unwrap();
-        let want = NodeSetting { manager: VersionManager::Fnm, version: "22.12.0".into() };
+        let want = NodeBlock { manager: Some(VersionManager::Fnm), version: "22.12.0".into() };
         assert_eq!(m.install.node.as_ref(), Some(&want));
         assert_eq!(m.bundle_inputs().install.node, Some(want));
 
@@ -4249,6 +4260,24 @@ mod tests {
 
         let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: volta\n"));
         assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::IncompleteNode { .. }));
+
+        // No manager: build with the Node on PATH and check its version.
+        for (written, want) in [("22.12.0", "22.12.0"), ("22", "22"), ("\"22.12\"", "22.12")] {
+            let path = write_manifest(tmp.path(), &format!("{base}node:\n  version: {written}\n"));
+            let m = load_manifest(&path).unwrap();
+            assert_eq!(
+                m.install.node,
+                Some(NodeBlock { manager: None, version: want.into() }),
+                "{written}"
+            );
+        }
+        for bad in ["\">=22\"", "v22.12.0", "lts"] {
+            let path = write_manifest(tmp.path(), &format!("{base}node:\n  version: {bad}\n"));
+            assert!(
+                matches!(load_manifest(&path).unwrap_err(), ManifestError::BadNodeVersion { .. }),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

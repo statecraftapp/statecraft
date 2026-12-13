@@ -128,8 +128,8 @@ pub fn allowed_commands_in(manifest: &Manifest, repo_root: &Path) -> Vec<SetupCo
     if let Some(cmd) = install(&install_cwd, &inputs.install) {
         out.push(cmd);
     }
-    if let Some(setting) = inputs.install.node.as_ref() {
-        out.push(node(&install_cwd, setting));
+    if let Some(setting) = inputs.install.node.as_ref().and_then(|n| n.managed()) {
+        out.push(node(&install_cwd, &setting));
     }
     if let Some((pm, _, _)) = declared_package_manager(&install_cwd, &inputs.install) {
         if pm != PackageManager::Npm {
@@ -262,7 +262,7 @@ pub fn prepare_import_run(
 fn command_for(cmd: &SetupCommand, manifest: &Manifest) -> Command {
     let mut c = match cmd.source {
         SetupCommandSource::NodeVersionManager => {
-            let nvm = manifest.install.node.as_ref().is_some_and(|n| n.manager == VersionManager::Nvm);
+            let nvm = manifest.install.node.as_ref().is_some_and(|n| n.manager == Some(VersionManager::Nvm));
             if nvm {
                 // nvm is a shell function, so it needs nvm.sh loaded first.
                 let script = format!(

@@ -2935,6 +2935,9 @@ function handlePipeResult(left, next, ctx) {
   }
   return next._zod.run({ value: left.value, issues: left.issues }, ctx);
 }
+const $ZodPreprocess = /* @__PURE__ */ $constructor("$ZodPreprocess", (inst, def) => {
+  $ZodPipe.init(inst, def);
+});
 const $ZodReadonly = /* @__PURE__ */ $constructor("$ZodReadonly", (inst, def) => {
   $ZodType.init(inst, def);
   defineLazyInternal(inst, "propValues", (zod) => zod.def.innerType._zod.propValues);
@@ -5934,6 +5937,10 @@ function pipe(in_, out) {
     // ...util.normalizeParams(params),
   });
 }
+const ZodPreprocess = /* @__PURE__ */ $constructor("ZodPreprocess", (inst, def) => {
+  ZodPipe.init(inst, def);
+  $ZodPreprocess.init(inst, def);
+});
 const ZodReadonly = /* @__PURE__ */ $constructor("ZodReadonly", (inst, def) => {
   $ZodReadonly.init(inst, def);
   ZodType.init(inst, def);
@@ -5956,6 +5963,13 @@ function refine(fn, _params = {}) {
 }
 function superRefine(fn, params) {
   return /* @__PURE__ */ _superRefine(fn, params);
+}
+function preprocess(fn, schema2) {
+  return new ZodPreprocess({
+    type: "pipe",
+    in: transform(fn),
+    out: schema2
+  });
 }
 const ZodIssueCode = {
   custom: "custom"
@@ -13213,12 +13227,26 @@ const DesignSystemYamlZ = object({
   // a config that throws without `DATABASE_URL`. The file is committed, so
   // use placeholder values, not secrets.
   env: record(string$1().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), string$1()).optional(),
-  // The version manager and exact Node version to build with when the running
-  // Node does not satisfy the repo. Statecraft uses the version only when the
-  // manager already has it installed.
+  // The Node version to build with when the running Node does not satisfy
+  // the repo. With `manager`, that manager runs the exact version, and only
+  // when it already has it installed. Without `manager`, the build uses the
+  // Node on PATH and checks that it is this version (`22`, `22.12` or
+  // `22.12.0`). Statecraft never installs Node.
   node: object({
-    manager: _enum(["nvm", "fnm", "volta"]),
-    version: string$1().regex(/^\d+\.\d+\.\d+$/)
+    manager: _enum(["nvm", "fnm", "volta"]).optional(),
+    // YAML reads `version: 22` as a number.
+    version: preprocess(
+      (v) => typeof v === "number" ? String(v) : v,
+      string$1().regex(/^\d+(\.\d+){0,2}$/)
+    )
+  }).superRefine((node2, ctx) => {
+    if (node2.manager && !/^\d+\.\d+\.\d+$/.test(node2.version)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["version"],
+        message: "With `node.manager` set, `node.version` must have all 3 parts, such as 22.12.0."
+      });
+    }
   }).optional(),
   defines: array(object({ key: string$1(), value: string$1() })).optional(),
   cssEngine: string$1().optional(),

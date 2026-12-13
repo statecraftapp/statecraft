@@ -181,7 +181,7 @@ pub fn plan_with_base(
     }
     // Part of the key too, so changing `node:` restarts the server.
     if let Some(node) = &spec.install.node {
-        input["node"] = serde_json::json!({ "manager": node.manager.name(), "version": node.version });
+        input["node"] = serde_json::json!({ "manager": node.manager.map(|m| m.name()), "version": node.version });
     }
     // Read by `start`, and part of the key, so changing it restarts the server.
     if let Some(mb) = opts.dev_server_memory_mb {

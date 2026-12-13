@@ -617,7 +617,7 @@ pub struct InstallOverrides {
     /// Top-level `node:` from the manifest: the version manager and exact
     /// Node version to build with (see
     /// [`crate::node_manager::register_manifest_node`]).
-    pub node: Option<crate::node_manager::NodeSetting>,
+    pub node: Option<crate::node_manager::NodeBlock>,
     /// Run no command that writes into the repository: no install, no
     /// workspace build and no CSS-engine codegen. Set for every live build by
     /// the sync daemon (see `Manifest::live_build_inputs`) and by `statecraft
@@ -4972,14 +4972,42 @@ pub(crate) fn node_problem_error(
                  The requirement comes from `{}`.",
                 declared.version, declared.source,
             ),
-            suggestion: Some(
-                "Add a `node:` block to statecraft.yaml naming your version manager and the exact \
-                 version, for example `node: { manager: fnm, version: 22.12.0 }`."
-                    .to_string(),
+            suggestion: Some(node_not_set_suggestion(running)),
+            log_path: None,
+        },
+        NodeProblem::RunningDiffers { version, running } => ImportError {
+            command: None,
+            title: format!("Node {version} is not the Node on PATH"),
+            detail: format!(
+                "statecraft.yaml `node.version` asks for Node {version}. The `node` on PATH is \
+                 Node {running}. With no `node.manager`, Statecraft builds with the Node on PATH \
+                 and does not switch or install Node."
             ),
+            suggestion: Some(format!(
+                "Make Node {version} the `node` on PATH, or change `node.version` in \
+                 statecraft.yaml. To have a version manager run Node {version}, add \
+                 `manager: nvm`, `fnm` or `volta` to the `node:` block."
+            )),
             log_path: None,
         },
     }
+}
+
+/// How to add the `node:` block. When the running Node is known, the first
+/// option names it, so a user with no version manager can build with it.
+fn node_not_set_suggestion(running: &str) -> String {
+    let use_running = if running == "unknown" {
+        "To build with the Node on PATH, add `node: { version: <its version> }` to statecraft.yaml."
+            .to_string()
+    } else {
+        format!(
+            "To build with the Node on PATH, add `node: {{ version: {running} }}` to statecraft.yaml."
+        )
+    };
+    format!(
+        "{use_running} To have a version manager run the version the repo asks for, name it too, \
+         for example `node: {{ manager: fnm, version: 22.12.0 }}`. The manager can be nvm, fnm or volta."
+    )
 }
 
 #[cfg(test)]
@@ -5021,7 +5049,25 @@ mod node_problem_error_tests {
             "This repo needs Node >=22. Statecraft is running Node 20.11.1. \
              The requirement comes from `package.json engines.node`."
         );
-        assert!(err.suggestion.unwrap().contains("`node: { manager: fnm, version: 22.12.0 }`"));
+        let suggestion = err.suggestion.unwrap();
+        assert!(suggestion.contains("`node: { manager: fnm, version: 22.12.0 }`"), "{suggestion}");
+        // A user with no version manager is told how to build with the Node they have.
+        assert!(
+            suggestion.starts_with("To build with the Node on PATH, add `node: { version: 20.11.1 }`"),
+            "{suggestion}"
+        );
+    }
+
+    #[test]
+    fn node_block_without_manager_names_both_versions() {
+        let err = node_problem_error(
+            &NodeProblem::RunningDiffers { version: "22.12.0".into(), running: "20.11.1".into() },
+            Path::new("/repo"),
+        );
+        assert!(err.command.is_none(), "nothing is installed or switched");
+        assert_eq!(err.title, "Node 22.12.0 is not the Node on PATH");
+        assert!(err.detail.contains("Node 20.11.1"), "{}", err.detail);
+        assert!(err.suggestion.unwrap().contains("change `node.version`"));
     }
 }
 

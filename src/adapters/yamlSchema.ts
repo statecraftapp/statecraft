@@ -810,13 +810,28 @@ export const DesignSystemYamlZ = z.object({
   // a config that throws without `DATABASE_URL`. The file is committed, so
   // use placeholder values, not secrets.
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
-  // The version manager and exact Node version to build with when the running
-  // Node does not satisfy the repo. Statecraft uses the version only when the
-  // manager already has it installed.
+  // The Node version to build with when the running Node does not satisfy
+  // the repo. With `manager`, that manager runs the exact version, and only
+  // when it already has it installed. Without `manager`, the build uses the
+  // Node on PATH and checks that it is this version (`22`, `22.12` or
+  // `22.12.0`). Statecraft never installs Node.
   node: z
     .object({
-      manager: z.enum(['nvm', 'fnm', 'volta']),
-      version: z.string().regex(/^\d+\.\d+\.\d+$/),
+      manager: z.enum(['nvm', 'fnm', 'volta']).optional(),
+      // YAML reads `version: 22` as a number.
+      version: z.preprocess(
+        (v) => (typeof v === 'number' ? String(v) : v),
+        z.string().regex(/^\d+(\.\d+){0,2}$/),
+      ),
+    })
+    .superRefine((node, ctx) => {
+      if (node.manager && !/^\d+\.\d+\.\d+$/.test(node.version)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['version'],
+          message: 'With `node.manager` set, `node.version` must have all 3 parts, such as 22.12.0.',
+        });
+      }
     })
     .optional(),
   defines: z

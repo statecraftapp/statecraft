@@ -3,8 +3,8 @@
 //! The daemon's bundler spawns `npm` / `pnpm` / `yarn` / `vite` and
 //! user-supplied install commands. A repo can declare the Node it needs in
 //! `.nvmrc`, `.node-version`, `package.json` `volta.node` or `engines.node`.
-//! `statecraft.yaml` can name a version manager and an exact version in its
-//! `node:` block.
+//! `statecraft.yaml` can give a Node version in its `node:` block, and
+//! optionally a version manager to run it with.
 //!
 //! Statecraft never installs Node and never searches for a version manager.
 //!
@@ -12,7 +12,8 @@
 //!      `statecraft.yaml` wins when it is set.
 //!   2. [`choose_node`] decides. The running Node is used when it satisfies
 //!      the declaration. Otherwise the `node:` block's manager runs the exact
-//!      version, but only when that version is already installed. A range is
+//!      version, but only when that version is already installed. A `node:`
+//!      block with no manager only checks the running Node. A range is
 //!      checked against the running Node and is never used to pick a version.
 //!   3. [`build_command`] / [`build_sh_command`] wrap each spawn with the
 //!      manager named in `node:` when the running Node is not that version.
@@ -81,13 +82,39 @@ pub struct NodeSetting {
     pub version: String,
 }
 
+/// The `node:` block of `statecraft.yaml` as written. `manager` is optional:
+/// `node: { version: 22.12.0 }` means "build with the Node on PATH, and check
+/// that it is this version". Statecraft never switches or downloads Node for
+/// a block with no manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeBlock {
+    pub manager: Option<VersionManager>,
+    pub version: String,
+}
+
+impl NodeBlock {
+    /// The manager and version to run through, when the block names a manager.
+    pub fn managed(&self) -> Option<NodeSetting> {
+        self.manager.map(|manager| NodeSetting { manager, version: self.version.clone() })
+    }
+}
+
+impl From<NodeSetting> for NodeBlock {
+    fn from(s: NodeSetting) -> Self {
+        NodeBlock { manager: Some(s.manager), version: s.version }
+    }
+}
+
+/// Where `declared_node` says a version from the `node:` block came from.
+pub const NODE_BLOCK_SOURCE: &str = "statecraft.yaml `node.version`";
+
 /// The `node:` block for each install folder, registered once per build in
 /// the same way as the manifest's `env:`.
-static MANIFEST_NODE: OnceLock<Mutex<HashMap<PathBuf, NodeSetting>>> = OnceLock::new();
+static MANIFEST_NODE: OnceLock<Mutex<HashMap<PathBuf, NodeBlock>>> = OnceLock::new();
 
 /// Record the manifest's `node:` block for commands run from `install_cwd`.
 /// `None` clears it.
-pub fn register_manifest_node(install_cwd: &Path, node: Option<&NodeSetting>) {
+pub fn register_manifest_node(install_cwd: &Path, node: Option<&NodeBlock>) {
     let mut map = MANIFEST_NODE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     match node {
         Some(n) => {
@@ -100,10 +127,16 @@ pub fn register_manifest_node(install_cwd: &Path, node: Option<&NodeSetting>) {
 }
 
 /// The `node:` block registered for `install_cwd`, if any.
-pub fn manifest_node(install_cwd: &Path) -> Option<NodeSetting> {
+pub fn manifest_node_block(install_cwd: &Path) -> Option<NodeBlock> {
     let lock = MANIFEST_NODE.get()?;
     let map = lock.lock().unwrap_or_else(|e| e.into_inner());
     map.get(&env_key(install_cwd)).cloned()
+}
+
+/// The version manager and version registered for `install_cwd`, when its
+/// `node:` block names a manager.
+pub fn manifest_node(install_cwd: &Path) -> Option<NodeSetting> {
+    manifest_node_block(install_cwd)?.managed()
 }
 
 fn nvm_script_exists() -> bool {
@@ -562,7 +595,7 @@ impl DeclaredNode {
 }
 
 /// `22`, `22.12` or `22.12.0`, with an optional `v`. Anything else is a range.
-fn is_exact_version(s: &str) -> bool {
+pub fn is_exact_version(s: &str) -> bool {
     let bare = s.trim().trim_start_matches('v');
     !bare.is_empty()
         && bare.split('.').count() <= 3
@@ -588,11 +621,8 @@ pub fn repo_node_requirement(install_cwd: &Path) -> Option<DeclaredNode> {
 /// The Node the build for `install_cwd` needs. `node.version` from
 /// `statecraft.yaml` wins over the repo's files when it is set.
 pub fn declared_node(install_cwd: &Path) -> Option<DeclaredNode> {
-    if let Some(setting) = manifest_node(install_cwd) {
-        return Some(DeclaredNode {
-            version: setting.version,
-            source: "statecraft.yaml `node.version`".to_string(),
-        });
+    if let Some(block) = manifest_node_block(install_cwd) {
+        return Some(DeclaredNode { version: block.version, source: NODE_BLOCK_SOURCE.to_string() });
     }
     repo_node_requirement(install_cwd)
 }
@@ -615,17 +645,20 @@ pub enum NodeProblem {
     ManagerUnavailable { setting: NodeSetting, reason: String },
     /// The running Node does not satisfy the repo and `node:` is not set.
     Mismatch { declared: DeclaredNode, running: String },
+    /// `node:` gives a version and no manager, and the Node on PATH is a
+    /// different version.
+    RunningDiffers { version: String, running: String },
 }
 
 /// Decide which Node to build with.
 ///
 /// `installed` asks the manager whether a version is present. It is only
-/// called when the running Node does not satisfy `declared` and `node:` is
-/// set. Nothing here installs Node.
+/// called when the running Node does not satisfy `declared` and `node:`
+/// names a manager. Nothing here installs Node.
 pub fn choose_node(
     declared: Option<&DeclaredNode>,
     running: Option<&str>,
-    setting: Option<&NodeSetting>,
+    block: Option<&NodeBlock>,
     installed: impl FnOnce(&NodeSetting) -> Result<bool, String>,
 ) -> Result<NodeChoice, NodeProblem> {
     let Some(declared) = declared else {
@@ -634,26 +667,27 @@ pub fn choose_node(
     if running.is_some_and(|r| declared.satisfied_by(r)) {
         return Ok(NodeChoice::Running);
     }
-    match setting {
-        Some(s) => match installed(s) {
-            Ok(true) => Ok(NodeChoice::Manager(s.clone())),
-            Ok(false) => Err(NodeProblem::NotInstalled(s.clone())),
-            Err(reason) => Err(NodeProblem::ManagerUnavailable { setting: s.clone(), reason }),
+    let running = running.unwrap_or("unknown").to_string();
+    let Some(block) = block else {
+        return Err(NodeProblem::Mismatch { declared: declared.clone(), running });
+    };
+    match block.managed() {
+        Some(s) => match installed(&s) {
+            Ok(true) => Ok(NodeChoice::Manager(s)),
+            Ok(false) => Err(NodeProblem::NotInstalled(s)),
+            Err(reason) => Err(NodeProblem::ManagerUnavailable { setting: s, reason }),
         },
-        None => Err(NodeProblem::Mismatch {
-            declared: declared.clone(),
-            running: running.unwrap_or("unknown").to_string(),
-        }),
+        None => Err(NodeProblem::RunningDiffers { version: block.version.clone(), running }),
     }
 }
 
 /// [`choose_node`] for `install_cwd`, with the registered `node:` block, the
 /// running Node and the real manager probe.
 pub fn choose_node_for(install_cwd: &Path) -> Result<NodeChoice, NodeProblem> {
-    let setting = manifest_node(install_cwd);
+    let block = manifest_node_block(install_cwd);
     let declared = declared_node(install_cwd);
     let running = current_node_version(install_cwd);
-    choose_node(declared.as_ref(), running.as_deref(), setting.as_ref(), version_installed)
+    choose_node(declared.as_ref(), running.as_deref(), block.as_ref(), version_installed)
 }
 
 /// Whether `corepack` runs under the Node [`build_command`] selects for
@@ -1169,7 +1203,7 @@ mod tests {
         // A range is checked against the running Node, even with `node:` set.
         let range = declared(">=20", "package.json engines.node");
         assert_eq!(
-            choose_node(Some(&range), Some("26.15.0"), Some(&fnm_22()), never_probed),
+            choose_node(Some(&range), Some("26.15.0"), Some(&fnm_22().into()), never_probed),
             Ok(NodeChoice::Running)
         );
         // Nothing declared.
@@ -1179,7 +1213,7 @@ mod tests {
     #[test]
     fn node_block_with_installed_version_uses_the_manager() {
         let d = declared("22.12.0", "statecraft.yaml `node.version`");
-        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22()), |s| {
+        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22().into()), |s| {
             assert_eq!(s, &fnm_22());
             Ok(true)
         });
@@ -1189,7 +1223,7 @@ mod tests {
     #[test]
     fn node_block_with_missing_version_stops_and_names_the_install_command() {
         let d = declared("22.12.0", "statecraft.yaml `node.version`");
-        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22()), |_| Ok(false));
+        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22().into()), |_| Ok(false));
         assert_eq!(got, Err(NodeProblem::NotInstalled(fnm_22())));
         assert_eq!(VersionManager::Fnm.install_command("22.12.0"), "fnm install 22.12.0");
         assert_eq!(VersionManager::Nvm.install_command("22.12.0"), "nvm install 22.12.0");
@@ -1199,7 +1233,7 @@ mod tests {
     #[test]
     fn node_block_with_unrunnable_manager_stops() {
         let d = declared("22.12.0", "statecraft.yaml `node.version`");
-        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22()), |_| {
+        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22().into()), |_| {
             Err("`fnm list` could not start".to_string())
         });
         assert!(matches!(got, Err(NodeProblem::ManagerUnavailable { .. })), "{got:?}");
@@ -1213,6 +1247,42 @@ mod tests {
             got,
             Err(NodeProblem::Mismatch { declared: d, running: "26.15.0".to_string() })
         );
+    }
+
+    #[test]
+    fn node_block_without_manager_checks_the_running_node() {
+        let block = NodeBlock { manager: None, version: "22.12.0".to_string() };
+        let d = declared("22.12.0", NODE_BLOCK_SOURCE);
+        assert_eq!(
+            choose_node(Some(&d), Some("22.12.0"), Some(&block), never_probed),
+            Ok(NodeChoice::Running)
+        );
+        // A different running Node stops the build. No manager is asked.
+        assert_eq!(
+            choose_node(Some(&d), Some("20.11.1"), Some(&block), never_probed),
+            Err(NodeProblem::RunningDiffers {
+                version: "22.12.0".to_string(),
+                running: "20.11.1".to_string(),
+            })
+        );
+        // A major version accepts any release of it.
+        let major = NodeBlock { manager: None, version: "22".to_string() };
+        assert_eq!(
+            choose_node(Some(&declared("22", NODE_BLOCK_SOURCE)), Some("22.14.0"), Some(&major), never_probed),
+            Ok(NodeChoice::Running)
+        );
+    }
+
+    #[test]
+    fn registered_node_block_without_manager_wins_and_wraps_nothing() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join(".nvmrc"), "20").unwrap();
+        let block = NodeBlock { manager: None, version: "16.0.0".to_string() };
+        register_manifest_node(tmp.path(), Some(&block));
+        assert_eq!(declared_node(tmp.path()), Some(declared("16.0.0", NODE_BLOCK_SOURCE)));
+        assert_eq!(manifest_node(tmp.path()), None);
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+        register_manifest_node(tmp.path(), None);
     }
 
     /// An unsatisfied `engines.node` range is reported as the range. No major
@@ -1251,7 +1321,7 @@ mod tests {
         std::fs::write(tmp.path().join(".nvmrc"), "20").unwrap();
         // A version no running Node will match, so the wrap always applies.
         let setting = NodeSetting { manager: VersionManager::Fnm, version: "16.0.0".to_string() };
-        register_manifest_node(tmp.path(), Some(&setting));
+        register_manifest_node(tmp.path(), Some(&setting.into()));
         assert_eq!(
             declared_node(tmp.path()),
             Some(declared("16.0.0", "statecraft.yaml `node.version`"))
