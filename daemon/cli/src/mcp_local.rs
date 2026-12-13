@@ -974,16 +974,10 @@ fn install_note(repo_root: &Path, install: &InstallOverrides) -> Option<String> 
     if !install_will_run(&install_cwd, install) {
         return None;
     }
-    Some(match install_command_for(&install_cwd, install) {
-        Some(cmd) => format!(
-            "This check installed packages in {} with `{cmd}`.",
-            install_cwd.display()
-        ),
-        None => format!(
-            "This check installed packages in {}. Nothing in the folder names exactly one package manager, so the build chose one from its defaults.",
-            install_cwd.display()
-        ),
-    })
+    // With no declared package manager the build stops before installing,
+    // so there is nothing to note.
+    let cmd = install_command_for(&install_cwd, install)?;
+    Some(format!("This check installed packages in {} with `{cmd}`.", install_cwd.display()))
 }
 
 fn format_import_error(err: &ImportError) -> String {
@@ -1833,6 +1827,7 @@ Follow these steps to bring a checked-out React or Vue repository's real compone
 
 2. **Write `statecraft.yaml` at the repository root** (or package root):
    - Always set `source: { live: true }`.
+   - Set `install.packageManager` to the package manager the repo uses: `npm`, `pnpm`, `yarn` or `bun`. Statecraft does not guess it from lockfiles, and a build that installs packages stops without it. You may leave it out when `packageManager` in package.json already names one. If package.json does not name one, ask the user which to use.
    - Add a `repo:` block with the repository's https `url`, the `branch` if one was given, and `path`: the folder of this `statecraft.yaml` within the repository (leave it out at the root). Statecraft needs it to update the design system from the repository and to open pull requests.
      - If the import request gives the address, copy it exactly.
      - If it does not and the folder is a git checkout, ask the user for the address. Do not work it out from `git remote` or any other file.

@@ -527,8 +527,8 @@ pub struct ToolchainInfo {
     pub corepack: bool,
     /// Exact package-manager version to run, as `corepack <pm>@<version>`.
     /// `None` leaves the choice where it has always been — corepack's Last
-    /// Known Good file, or the system binary. See
-    /// [`lockfile_pinned_pm_version`] for when this is set and why.
+    /// Known Good file, or the system binary. Set only from a version in
+    /// `install.packageManager`.
     pub pinned_version: Option<String>,
 }
 
@@ -558,8 +558,7 @@ impl PackageManager {
     }
 
     /// Parse a sidecar string (`"npm"` / `"pnpm"` / `"yarn"` / `"bun"`)
-    /// case-insensitively. Returns `None` for anything else so callers can
-    /// fall back to lockfile detection.
+    /// case-insensitively. Returns `None` for anything else.
     pub fn from_str_opt(s: &str) -> Option<Self> {
         match s.trim().to_lowercase().as_str() {
             "npm" => Some(PackageManager::Npm),
@@ -574,8 +573,8 @@ impl PackageManager {
 /// Daemon-side install configuration captured at `init-live` time and
 /// mirrored from the sidecar's four install fields. Pure data: the
 /// build loop builds one of these per fire and hands it to
-/// [`build_live_bundle`] (which honours it inside `install_deps` /
-/// the lockfile heuristic / the install short-circuit).
+/// [`build_live_bundle`] (which honours it inside `install_deps` and
+/// the install short-circuit).
 ///
 /// Mirrors [`crate::live_source::init::InstallConfig`] so the same
 /// values flow daemon-wide without re-validating.
@@ -589,8 +588,9 @@ pub struct InstallOverrides {
     /// fields (we shell out to `sh -c "<this>"` from `install_cwd` and
     /// trust the user knows what they're doing).
     pub install_command: Option<String>,
-    /// Force a specific package manager regardless of which lockfile is
-    /// present. `None` → daemon's lockfile heuristic.
+    /// `install.packageManager`. `None` means the `packageManager` field in
+    /// package.json decides, and a build that installs fails when that is
+    /// missing too. See [`declared_package_manager`].
     pub package_manager: Option<PackageManager>,
     /// Skip the install step entirely (the user manages `node_modules`
     /// themselves; daemon proceeds straight to `vite build`).
@@ -629,34 +629,84 @@ pub struct InstallOverrides {
 /// first. The DS-import worker matches on it, so keep it stable.
 pub const FOLDER_SETUP_NEEDED_TITLE: &str = "Folder needs setting up";
 
-/// The install command for `install_cwd`, taken only from what the manifest or
-/// the folder states: `install.installCommand`, `install.packageManager`, the
-/// `packageManager` field in package.json, `pnpm-workspace.yaml`, or a single
-/// kind of lockfile. `None` when none of those names one, or when lockfiles of
-/// more than one package manager are present.
+/// Error title for a build whose package manager is not declared.
+pub const PACKAGE_MANAGER_MISSING_TITLE: &str = "Package manager not set";
+
+/// What to add so Statecraft knows the package manager. Shown in every error
+/// about a missing package manager.
+pub const PACKAGE_MANAGER_MISSING_FIX: &str = "Add `install.packageManager: pnpm` (or npm, yarn, bun) to statecraft.yaml, \
+     or set `packageManager` in package.json.";
+
+/// The error for a build that must install packages in `install_cwd` when
+/// nothing declares the package manager. Statecraft does not read lockfiles
+/// to choose one, and it does not fall back to npm.
+pub fn package_manager_missing_error(install_cwd: &Path) -> ImportError {
+    ImportError {
+        title: PACKAGE_MANAGER_MISSING_TITLE.to_string(),
+        detail: format!(
+            "Statecraft does not know which package manager {} uses. It does not guess from lockfiles.",
+            install_cwd.display()
+        ),
+        suggestion: Some(PACKAGE_MANAGER_MISSING_FIX.to_string()),
+        log_path: None,
+    }
+}
+
+/// The package manager the repo declares, in this order:
+///
+/// 1. `install.packageManager` in statecraft.yaml.
+/// 2. The `packageManager` field in `<install_cwd>/package.json`.
+///
+/// Returns the manager, the version given in statecraft.yaml if any, and
+/// whether the choice came from package.json. `None` when neither is set.
+/// Lockfiles are never read.
+pub fn declared_package_manager(
+    install_cwd: &Path,
+    install: &InstallOverrides,
+) -> Option<(PackageManager, Option<String>, bool)> {
+    if let Some(pm) = install.package_manager {
+        return Some((pm, install.package_manager_version.clone(), false));
+    }
+    read_package_manager_field(install_cwd).map(|pm| (pm, None, true))
+}
+
+/// The install command for `install_cwd`, taken only from what the repo
+/// declares: `install.installCommand`, `install.packageManager`, or the
+/// `packageManager` field in package.json. `None` when none of those is set.
+///
+/// pnpm and Yarn declared in package.json run through Corepack, so the command
+/// shown is `corepack <pm> install`. A bare `yarn` may not be on PATH. That is
+/// also why Yarn with `yarnPath` in `.yarnrc.yml` gets `corepack yarn install`.
 pub fn install_command_for(install_cwd: &Path, install: &InstallOverrides) -> Option<String> {
     if let Some(cmd) = install.install_command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
         return Some(cmd.to_string());
     }
-    let pm = install
-        .package_manager
-        .or_else(|| read_package_manager_field(install_cwd))
-        .or_else(|| install_cwd.join("pnpm-workspace.yaml").exists().then_some(PackageManager::Pnpm))
-        .or_else(|| {
-            let mut found: Vec<PackageManager> =
-                collect_lockfile_signals(install_cwd).into_iter().map(|(pm, _)| pm).collect();
-            if ["package-lock.json", "npm-shrinkwrap.json"]
-                .iter()
-                .any(|f| install_cwd.join(f).exists())
-            {
-                found.push(PackageManager::Npm);
+    let (pm, version, from_package_json) = declared_package_manager(install_cwd, install)?;
+    let corepack_pm = matches!(pm, PackageManager::Pnpm | PackageManager::Yarn);
+    Some(match version {
+        Some(v) if corepack_pm => format!("corepack {}@{v} install", pm.binary()),
+        _ if corepack_pm && from_package_json => format!("corepack {} install", pm.binary()),
+        _ if pm == PackageManager::Yarn && yarn_path_declared(install_cwd) => "corepack yarn install".to_string(),
+        _ => format!("{} install", pm.binary()),
+    })
+}
+
+/// Whether a `.yarnrc.yml` in `install_cwd`, or a folder above it, sets
+/// `yarnPath`. Yarn reads that file from the folder it runs in and every
+/// folder above, so this looks in the same places. The search stops at the
+/// first folder with a `.git`, which is the top of the repository.
+fn yarn_path_declared(install_cwd: &Path) -> bool {
+    for dir in install_cwd.ancestors() {
+        if let Ok(text) = fs::read_to_string(dir.join(".yarnrc.yml")) {
+            if text.lines().any(|l| l.trim_start().starts_with("yarnPath:")) {
+                return true;
             }
-            match found.as_slice() {
-                [only] => Some(*only),
-                _ => None,
-            }
-        })?;
-    Some(format!("{} install", pm.binary()))
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+    }
+    false
 }
 
 /// Whether [`install_phase`] runs an install in `install_cwd` for these
@@ -687,14 +737,12 @@ fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides) -> ImportE
         }
         None => format!(
             "The packages in {dir} are not installed, and Statecraft does not install them without asking. \
-             Statecraft cannot tell which package manager this folder uses: statecraft.yaml, package.json \
-             and the lockfiles do not name exactly one. Install the packages with the package manager the \
-             project uses, then try again."
+             Statecraft does not know which package manager {dir} uses. {PACKAGE_MANAGER_MISSING_FIX} \
+             Then install the packages in {dir} and try again."
         ),
     };
     ImportError { title: FOLDER_SETUP_NEEDED_TITLE.to_string(), detail, suggestion: None, log_path: None }
 }
-
 /// The toolchain for an explicit `install.packageManager`. With a version,
 /// pnpm and Yarn run as `corepack <pm>@<version>`. Bun has no Corepack
 /// support, so the installed `bun` must report that version.
@@ -704,8 +752,8 @@ pub(super) fn explicit_toolchain(
 ) -> Result<ToolchainInfo, ImportError> {
     let node_version = probe_node_version()?;
     let Some(version) = version else {
-        // An explicit `install.packageManager` means "run this binary", so it
-        // opts out of the lockfile-derived version pin too.
+        // An explicit `install.packageManager` with no version means "run
+        // this binary".
         return Ok(ToolchainInfo { node_version, package_manager: pm, corepack: false, pinned_version: None });
     };
     if pm == PackageManager::Bun {
@@ -870,203 +918,37 @@ pub fn registry_support_warnings(
     out
 }
 
-/// Probe the user's environment for a usable Node + package manager.
-/// The package manager choice follows lockfile presence at `install_cwd`:
-/// `pnpm-lock.yaml` → pnpm, `yarn.lock` → yarn, `bun.lockb` → bun,
-/// default npm. Synchronous because `node --version` is a cheap one-off.
+/// The toolchain for the package manager the repo declares. See
+/// [`declared_package_manager`] for where it comes from. Fails with
+/// [`package_manager_missing_error`] when nothing declares one.
 ///
-/// `install_cwd` is the directory install will actually run from (the
-/// sidecar's `installCwd` resolved against repo root, or repo root itself
-/// when no override is set). The lockfile heuristic checks *that* dir, not
-/// repo root, so a monorepo subpackage user pointing install at the
-/// workspace root picks up the workspace's lockfile.
-///
-/// When more than one distinct package manager has a lockfile present
-/// (e.g. mid-migration repo with both `pnpm-lock.yaml` and `yarn.lock`),
-/// returns a structured ambiguity error, because the daemon refuses to
-/// silently pick. Callers with a sidecar override should skip this function and
-/// build a `ToolchainInfo` themselves using [`probe_node_version`].
-pub fn detect_toolchain(install_cwd: &Path) -> Result<ToolchainInfo, ImportError> {
-    let node_version = probe_node_version()?;
-
-    // The Corepack-managed `packageManager` field in package.json beats
-    // the lockfile heuristic when (a) it's present and (b) Corepack is
-    // actually invokable. Without (b) we fall through to the lockfile
-    // path so the daemon stays predictable on machines where Corepack
-    // isn't installed (Node bundles it from 16.9 onwards but nvm-managed
-    // installs don't always link the binary into PATH).
-    let (pm, corepack) = match (
-        read_package_manager_field(install_cwd),
-        corepack_available(),
-    ) {
-        (Some(field_pm), true) => (field_pm, true),
-        _ => (resolve_pm_from_lockfiles(install_cwd)?, false),
-    };
-
-    // A name without a version is only half a choice, and corepack made the
-    // other half from machine-local state. See `lockfile_pinned_pm_version`.
-    let pinned_version = match (corepack, read_package_manager_field(install_cwd)) {
-        // The `packageManager` field already names an exact version and
-        // corepack reads it directly. Nothing to add.
-        (true, Some(_)) => None,
-        _ => lockfile_pinned_pm_version(install_cwd, pm),
-    };
-
-    Ok(ToolchainInfo {
-        node_version,
-        package_manager: pm,
-        // Pinning a version is only possible through corepack, so asking for
-        // one turns it on.
-        corepack: corepack || pinned_version.is_some(),
-        pinned_version,
-    })
-}
-
-/// Yarn 1.x pinned by a v1 `yarn.lock`, when nothing else names a version.
-///
-/// Issue #294. We choose a package manager by *name* — lockfile,
-/// `packageManager` field, `install.packageManager` — and hand the *version*
-/// to corepack, whose resolution order starts with a machine-local Last Known
-/// Good file. On `frappe/frappe-ui` and `artsy/palette`, both yarn classic with
-/// a v1 lockfile and no `packageManager` field, that resolved this machine's
-/// LKG **Berry 3.8.3**. That is not a different binary running the same
-/// install: it is a different dependency graph, and Berry makes itself at home
-/// in the tree — it reordered `package.json`'s `bin:` keys, chmod'd a script to
-/// 755, and wrote `.yarnrc.yml` and `.yarn/cache/` into a repo we promise not to
-/// touch, on every build. On `palette` it then refused `--pure-lockfile` and
-/// the install failed outright. `corepack <pm>@<exact>` is the one form that
-/// outranks both the LKG and an absent `packageManager` field.
-///
-/// **Yarn only, and that is deliberate.** npm's `lockfileVersion` and pnpm's
-/// `lockfileVersion:` carry the same information, and the same reasoning would
-/// pin those too — but there is no measured case of either going wrong, and a
-/// version pin nobody asked for is a way to break a build that works today.
-/// The general net for whatever this does not cover is
-/// `repo_modified_by_install`, which reports any file the install wrote.
-///
-/// **A `.yarnrc.yml` beats the lockfile format.** Issue #179 A2 recorded a repo
-/// shipping a v1-format lockfile whose installed yarn is Berry, which is why
-/// `yarn_major_version` asks the binary rather than reading a marker. That
-/// question (which flags does the yarn we are running accept?) is downstream of
-/// this one (which yarn should run?), and the two compose — but only if this
-/// one refuses to guess when Berry has left its own evidence. A `.yarnrc.yml`
-/// is that evidence, in either the install cwd or the repo root above it.
-fn lockfile_pinned_pm_version(install_cwd: &Path, pm: PackageManager) -> Option<String> {
-    if pm != PackageManager::Yarn || !corepack_available() {
-        return None;
-    }
-    let berry_config = [install_cwd, install_cwd.parent().unwrap_or(install_cwd)]
-        .iter()
-        .any(|d| d.join(".yarnrc.yml").exists());
-    if berry_config {
-        return None;
-    }
-    let lock = std::fs::read_to_string(install_cwd.join("yarn.lock")).ok()?;
-    // Yarn 1 writes this banner; Berry writes a `__metadata:` block instead.
-    if !lock
-        .lines()
-        .take(8)
-        .any(|l| l.trim() == "# yarn lockfile v1")
-    {
-        return None;
-    }
-    Some(YARN_CLASSIC_PIN.to_string())
-}
-
-/// The yarn-classic version to run against a v1 lockfile. Yarn 1 is frozen —
-/// 1.22.22 is its final release — so this is a constant rather than a range:
-/// a range resolves to whatever the registry currently calls latest, which is
-/// the machine-local variance this pin exists to remove.
-const YARN_CLASSIC_PIN: &str = "1.22.22";
-
-/// Package-manager choice to persist into a *generated* manifest, plus a
-/// short human-readable reason the CLI surfaces in its stderr note.
-pub struct ManifestPmResolution {
-    /// The package manager to write as `install.packageManager`, or `None`
-    /// when the signals are genuinely ambiguous (multiple distinct
-    /// lockfiles and no `packageManager` field to disambiguate). On `None`
-    /// the caller leaves the field unset so the daemon's build-time
-    /// ambiguity error (`classify_ambiguous_lockfiles`) does the explaining.
-    pub package_manager: Option<&'static str>,
-    /// Why this choice was made, e.g. `"pnpm-lock.yaml"`,
-    /// `"package.json packageManager field"`, or
-    /// `"no lockfile found — defaulting to npm"`.
-    pub reason: String,
-}
-
-/// Resolve the package manager to bake into a manifest at *generation* time
-/// (used by `statecraft import` when it can't interactively prompt). Mirrors
-/// [`detect_toolchain`]'s precedence (package.json `packageManager` field →
-/// `pnpm-workspace.yaml` pin → single lockfile → npm) but without probing
-/// Node or checking Corepack availability: the `packageManager` field
-/// declares the repo's intended manager regardless of whether Corepack is
-/// linked on this machine, and the written value is always overridable with
-/// `--package-manager` / a manual manifest edit.
-///
-/// Never errors. Returns `package_manager: None` only for the genuinely
-/// ambiguous multiple-distinct-lockfile case (no field present), so the
-/// caller can leave the field unset and defer to the build-time ambiguity
-/// error rather than silently pick. Probes only `install_cwd`, with no
-/// upward monorepo walk, matching build-time behaviour and the "ask, don't
-/// detect" principle.
-pub fn package_manager_for_manifest(install_cwd: &Path) -> ManifestPmResolution {
-    // 1. An explicit `packageManager` field declares intent, so honour it
-    //    first (build-time prefers it too, gated on Corepack; at generate
-    //    time we trust the declaration since the value is overridable).
-    if let Some(pm) = read_package_manager_field(install_cwd) {
-        return ManifestPmResolution {
-            package_manager: Some(pm.as_str()),
-            reason: "package.json packageManager field".to_string(),
-        };
-    }
-
-    // 2. `pnpm-workspace.yaml` is a strong pnpm pin: a subpackage under a
-    //    pnpm workspace root legitimately has no lockfile of its own.
-    if install_cwd.join("pnpm-workspace.yaml").exists() {
-        return ManifestPmResolution {
-            package_manager: Some(PackageManager::Pnpm.as_str()),
-            reason: "pnpm-workspace.yaml".to_string(),
-        };
-    }
-
-    // 3 / 4. Lockfiles at the install cwd, deduped by package manager.
-    let signals = collect_lockfile_signals(install_cwd);
-    let mut distinct: Vec<(PackageManager, &'static str)> = Vec::new();
-    for (pm, marker) in &signals {
-        if !distinct.iter().any(|(p, _)| p == pm) {
-            distinct.push((*pm, *marker));
+/// `install.packageManager` runs that binary, or `corepack <pm>@<version>`
+/// when it gives a version (see [`explicit_toolchain`]). The `packageManager`
+/// field in package.json runs through Corepack when Corepack is on PATH, so
+/// the pinned version runs. Without Corepack it runs the system binary.
+pub fn resolve_toolchain(install_cwd: &Path, install: &InstallOverrides) -> Result<ToolchainInfo, ImportError> {
+    match declared_package_manager(install_cwd, install) {
+        Some((pm, version, false)) => explicit_toolchain(pm, version.as_deref()),
+        Some((pm, _, true)) => {
+            let node_version = probe_node_version()?;
+            tracing::info!(
+                "[bundler] package manager `{}` from the packageManager field in {}",
+                pm.binary(),
+                install_cwd.join("package.json").display(),
+            );
+            Ok(ToolchainInfo {
+                node_version,
+                package_manager: pm,
+                corepack: corepack_available(),
+                pinned_version: None,
+            })
         }
-    }
-    match distinct.as_slice() {
-        [(pm, marker)] => ManifestPmResolution {
-            package_manager: Some(pm.as_str()),
-            reason: (*marker).to_string(),
-        },
-        // 5. No signal at all, so npm, written explicitly so the generated
-        //    manifest is self-documenting and the user can see/edit it.
-        [] => ManifestPmResolution {
-            package_manager: Some(PackageManager::Npm.as_str()),
-            reason: "no lockfile found — defaulting to npm".to_string(),
-        },
-        // Multiple distinct lockfiles and no field to break the tie: leave
-        // it unset and let the build-time ambiguity error remediate.
-        multi => ManifestPmResolution {
-            package_manager: None,
-            reason: format!(
-                "multiple lockfiles: {}",
-                multi
-                    .iter()
-                    .map(|(_, m)| *m)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        },
+        None => Err(package_manager_missing_error(install_cwd)),
     }
 }
 
-/// `node --version` probe, extracted so callers that already have a
-/// sidecar package-manager override can build a `ToolchainInfo` without
-/// invoking the ambiguity-strict lockfile scan in `detect_toolchain`.
+/// `node --version` probe. Every build runs it first, so a missing Node is
+/// reported before anything else.
 pub fn probe_node_version() -> Result<String, ImportError> {
     match std::process::Command::new("node").arg("--version").output() {
         Ok(out) if out.status.success() => {
@@ -1103,133 +985,13 @@ pub fn probe_node_version() -> Result<String, ImportError> {
     }
 }
 
-/// Collect every lockfile / workspace-manifest signal at `install_cwd` and
-/// derive the package manager. `pnpm-workspace.yaml` is treated as a
-/// strong pnpm pin even when other lockfiles coexist (a monorepo
-/// subpackage legitimately has no lockfile of its own, while still
-/// living under a pnpm workspace root, per the round-2 typebot fix). When no
-/// pnpm-workspace.yaml is present and lockfiles from more than one
-/// package manager appear, returns an ambiguity error pointing the user
-/// at `--package-manager`.
-fn resolve_pm_from_lockfiles(install_cwd: &Path) -> Result<PackageManager, ImportError> {
-    // Strong pin: pnpm-workspace.yaml is pnpm-exclusive and dominates the
-    // ambiguity check below.
-    if install_cwd.join("pnpm-workspace.yaml").exists() {
-        tracing::info!(
-            "[bundler] picked package manager `pnpm` from `pnpm-workspace.yaml` at {}",
-            install_cwd.display(),
-        );
-        return Ok(PackageManager::Pnpm);
-    }
-
-    let signals = collect_lockfile_signals(install_cwd);
-
-    let distinct: Vec<(PackageManager, &'static str)> = {
-        let mut seen: Vec<(PackageManager, &'static str)> = Vec::new();
-        for (pm, marker) in &signals {
-            if !seen.iter().any(|(p, _)| *p == *pm) {
-                seen.push((*pm, *marker));
-            }
-        }
-        seen
-    };
-
-    match distinct.as_slice() {
-        [] => {
-            tracing::info!(
-                "[bundler] no lockfile present at {} — defaulting to npm",
-                install_cwd.display(),
-            );
-            Ok(PackageManager::Npm)
-        }
-        [(pm, marker)] => {
-            tracing::info!(
-                "[bundler] picked package manager `{}` from `{}` at {}",
-                pm.binary(),
-                marker,
-                install_cwd.display(),
-            );
-            Ok(*pm)
-        }
-        _ => Err(classify_ambiguous_lockfiles(install_cwd, &signals)),
-    }
-}
-
-/// Inventory of lockfile markers found at `install_cwd`, preserving the
-/// scan order so the first-found per package manager is the one we'd
-/// quote back to the user. Bun's `bun.lockb` and `bun.lock` both map to
-/// the same package manager, so we count them once (first hit wins).
-fn collect_lockfile_signals(install_cwd: &Path) -> Vec<(PackageManager, &'static str)> {
-    let candidates: &[(PackageManager, &str)] = &[
-        (PackageManager::Pnpm, "pnpm-lock.yaml"),
-        (PackageManager::Yarn, "yarn.lock"),
-        // `bun.lock` (text) replaced `bun.lockb` (binary) in bun 1.2;
-        // some older repos still ship both.
-        (PackageManager::Bun, "bun.lockb"),
-        (PackageManager::Bun, "bun.lock"),
-    ];
-    let mut hits: Vec<(PackageManager, &'static str)> = Vec::new();
-    for (pm, file) in candidates {
-        if install_cwd.join(file).exists() && !hits.iter().any(|(p, _)| p == pm) {
-            // Re-borrow the file literal as &'static str; the slice
-            // entries are static, so this is sound.
-            let marker: &'static str = match *file {
-                "pnpm-lock.yaml" => "pnpm-lock.yaml",
-                "yarn.lock" => "yarn.lock",
-                "bun.lockb" => "bun.lockb",
-                "bun.lock" => "bun.lock",
-                _ => unreachable!(),
-            };
-            hits.push((*pm, marker));
-        }
-    }
-    hits
-}
-
-/// Produce a structured remediation error for the "multiple lockfiles,
-/// no override" case. Mirrors `classify_install_error`'s shape so the
-/// tray surfaces it as a clickable row hint.
-fn classify_ambiguous_lockfiles(
-    install_cwd: &Path,
-    signals: &[(PackageManager, &'static str)],
-) -> ImportError {
-    let lockfile_list = signals
-        .iter()
-        .map(|(_, marker)| *marker)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let pm_options = signals
-        .iter()
-        .map(|(pm, _)| pm.binary())
-        .collect::<Vec<_>>()
-        .join("|");
-    ImportError {
-        title: "Multiple lockfiles — can't safely pick a package manager".to_string(),
-        detail: format!(
-            "{} contains lockfiles from more than one package manager: {}.\n\n\
-             Statecraft refuses to silently pick — past detection here has \
-             ping-ponged across runs depending on which lockfile happened to \
-             win the priority order. Pin the package manager into the sidecar \
-             so every build uses the same one.",
-            install_cwd.display(),
-            lockfile_list,
-        ),
-        suggestion: Some(format!(
-            "Set `install.packageManager: <{pm_options}>` in your `statecraft.yaml` \
-             and save to pin the choice. (If the repo is actually mid-migration, \
-             delete the stale lockfile.)"
-        )),
-        log_path: None,
-    }
-}
-
 /// Read the `packageManager` field from `<install_cwd>/package.json` and
 /// map it to a `PackageManager` enum. Returns `None` when the file is
 /// missing, unparseable, the field is absent, or the package-manager
-/// name isn't one we recognise. The version part is intentionally
-/// ignored here: Corepack reads it directly from the same package.json
-/// when invoked from `install_cwd`, so we don't need to plumb it.
-fn read_package_manager_field(install_cwd: &Path) -> Option<PackageManager> {
+/// name is not npm, pnpm, yarn or bun. The version part is ignored here:
+/// Corepack reads it directly from the same package.json when run from
+/// `install_cwd`.
+pub(crate) fn read_package_manager_field(install_cwd: &Path) -> Option<PackageManager> {
     let pkg_json_path = install_cwd.join("package.json");
     let content = fs::read_to_string(&pkg_json_path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&content).ok()?;
@@ -1245,8 +1007,8 @@ fn read_package_manager_field(install_cwd: &Path) -> Option<PackageManager> {
 /// rather than just checking PATH so the result reflects what would
 /// actually run when the install fires (caches the answer in the
 /// returned `ToolchainInfo`). Failures (binary missing, non-zero exit,
-/// IO error) all fall through to "no Corepack", leaving the
-/// lockfile-detection path as the daemon's safe default.
+/// IO error) all fall through to "no Corepack", and the system binary
+/// runs instead.
 fn corepack_available() -> bool {
     std::process::Command::new("corepack")
         .arg("--version")
@@ -7594,7 +7356,6 @@ async fn run_vite_build(
     repo_root: &Path,
     install_cwd: &Path,
     scratch: &Path,
-    _toolchain: &ToolchainInfo,
     // Needed only so a missing-export report can name an inline shim by the
     // alias the author wrote (`#imports`) rather than by our scratch filename.
     aliases: &[BundleAlias],
@@ -8116,8 +7877,8 @@ pub struct LiveBundleSpec<'a> {
     pub vue_version: Option<String>,
     /// User-supplied install configuration captured at `import` time and
     /// persisted in the sidecar. Default (all `None` / `false`) = today's
-    /// behaviour: install runs at repo root with the lockfile-detected
-    /// package manager. See [`InstallOverrides`] for the override semantics.
+    /// behaviour: install runs at repo root with the package manager named
+    /// in package.json. See [`InstallOverrides`] for the override semantics.
     pub install: InstallOverrides,
     /// Repo-relative path(s) to SCSS files whose contents are prepended,
     /// in order, to every `<style lang="scss">` block during bundling
@@ -8401,22 +8162,9 @@ async fn build_legacy_bundle(
         resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref())?;
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
 
-    // Toolchain probe runs against the install cwd so the lockfile
-    // heuristic finds the right lockfile (e.g. monorepo root). The user
-    // can override via `installPackageManager` in the sidecar — and
-    // when they do, we also clear the Corepack flag so the daemon runs
-    // the system binary they explicitly named (the `--package-manager`
-    // flag means "use this exact pm", not "use whatever Corepack
-    // resolves"). The override path also skips `detect_toolchain`'s
-    // ambiguity check entirely: the user already told us which pm to
-    // use, so multi-lockfile coexistence isn't an error for them.
-    // `mut` because `preflight_package_manager` (run just before the
-    // install spawn) may flip `corepack` on when the bare binary is
-    // missing and we provision Corepack to run the install instead.
-    let mut toolchain = match spec.install.package_manager {
-        Some(pm) => explicit_toolchain(pm, spec.install.package_manager_version.as_deref())?,
-        None => detect_toolchain(&install_cwd)?,
-    };
+    // Node first, so a missing Node is the first thing reported. The package
+    // manager is resolved by `install_phase`, and only when it installs.
+    probe_node_version()?;
 
     ensure_local_scratch_dir(&spec.scratch).map_err(|e| {
         ImportError::plain(
@@ -8635,9 +8383,9 @@ async fn build_legacy_bundle(
     //      monorepo's `pnpm dev` script and just wants Statecraft to
     //      bundle the result.)
     //   2. `install_command` set → shell out to it verbatim from the
-    //      install cwd. Suppresses the lockfile-detected PM completely.
-    //   3. Default → run the lockfile-detected (or PM-overridden) install,
-    //      same as before, but at `install_cwd` rather than `repo_root`.
+    //      install cwd. Suppresses the declared PM completely.
+    //   3. Default → run the declared package manager's install at
+    //      `install_cwd`. See `declared_package_manager`.
     // When `--workspace-build-cmd` is set, the user is opting into a
     // monorepo flow whose subpackage state we can't trust by inspecting
     // workspace-root `node_modules` alone (round-3 supabase/langfuse/
@@ -8648,7 +8396,7 @@ async fn build_legacy_bundle(
     // when they passed a verbatim `--install-command` (which is its own
     // owner of install behaviour).
     let mut install_warnings =
-        install_phase(&spec, &install_cwd, &mut toolchain, run_install_scripts, registry).await?;
+        install_phase(&spec, &install_cwd, run_install_scripts, registry).await?;
 
     // CSS-engine host peer check. Some engines (Macaron today) resolve packages
     // relative to the demo root at build time rather than the scratch, so the
@@ -8723,7 +8471,6 @@ async fn build_legacy_bundle(
         spec.repo_root,
         &install_cwd,
         &spec.scratch,
-        &toolchain,
         &spec.aliases,
         &spec.extra_packages.keys().cloned().collect(),
         spec.sourcemap,
@@ -9052,7 +8799,6 @@ async fn build_legacy_bundle(
 pub(super) async fn install_phase(
     spec: &LiveBundleSpec<'_>,
     install_cwd: &Path,
-    toolchain: &mut ToolchainInfo,
     run_install_scripts: bool,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<Vec<BuildWarning>, ImportError> {
@@ -9126,11 +8872,14 @@ pub(super) async fn install_phase(
         )
         .await?;
     } else if force_install_for_workspace_build || !has_node_modules(&install_cwd) {
-        // Make sure the resolved package manager can run before we spawn
-        // it — provisioning Corepack on demand when the bare binary is
-        // missing (e.g. a yarn repo on a machine with no yarn and a Node
-        // that no longer bundles Corepack). May flip `toolchain.corepack`.
-        preflight_package_manager(toolchain, install_cwd).await;
+        // The package manager comes from statecraft.yaml or package.json.
+        // Nothing declares one: stop and say where to declare it.
+        let mut toolchain = resolve_toolchain(install_cwd, &spec.install)?;
+        // Make sure the package manager can run before it is spawned,
+        // provisioning Corepack on demand when the bare binary is missing
+        // (for example a yarn repo on a machine with no yarn and a Node that
+        // no longer bundles Corepack). May flip `toolchain.corepack`.
+        preflight_package_manager(&mut toolchain, install_cwd).await;
         tracing::info!(
             "[bundler] running {} install in {} (run_install_scripts={}; force_for_workspace_build={})",
             toolchain.package_manager.binary(),
@@ -11878,7 +11627,7 @@ mod tests {
         // answer would be `None`, not `Some(1)`.
         let tmp = tempfile::tempdir().unwrap();
         assert_eq!(
-            yarn_major_version(tmp.path(), true, Some(YARN_CLASSIC_PIN)).await,
+            yarn_major_version(tmp.path(), true, Some("1.22.22")).await,
             Some(1),
         );
         assert_eq!(
@@ -12353,66 +12102,6 @@ mod tests {
     }
 
     #[test]
-    fn package_manager_for_manifest_defaults_to_npm_without_signals() {
-        let dir = tempfile::tempdir().unwrap();
-        let res = package_manager_for_manifest(dir.path());
-        assert_eq!(res.package_manager, Some("npm"));
-        assert!(res.reason.contains("defaulting to npm"));
-    }
-
-    #[test]
-    fn package_manager_for_manifest_picks_single_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
-        assert_eq!(
-            package_manager_for_manifest(dir.path()).package_manager,
-            Some("pnpm"),
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("yarn.lock"), "").unwrap();
-        assert_eq!(
-            package_manager_for_manifest(dir.path()).package_manager,
-            Some("yarn"),
-        );
-    }
-
-    #[test]
-    fn package_manager_for_manifest_treats_pnpm_workspace_as_pnpm() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("pnpm-workspace.yaml"), "packages:\n  - '*'\n").unwrap();
-        let res = package_manager_for_manifest(dir.path());
-        assert_eq!(res.package_manager, Some("pnpm"));
-        assert_eq!(res.reason, "pnpm-workspace.yaml");
-    }
-
-    #[test]
-    fn package_manager_for_manifest_field_beats_stray_lockfile() {
-        let dir = tempfile::tempdir().unwrap();
-        // Lockfile says pnpm, but the declared field says yarn: the field wins.
-        fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
-        fs::write(
-            dir.path().join("package.json"),
-            r#"{"packageManager":"yarn@4.14.1"}"#,
-        )
-        .unwrap();
-        let res = package_manager_for_manifest(dir.path());
-        assert_eq!(res.package_manager, Some("yarn"));
-        assert_eq!(res.reason, "package.json packageManager field");
-    }
-
-    #[test]
-    fn package_manager_for_manifest_leaves_ambiguous_unset() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("pnpm-lock.yaml"), "").unwrap();
-        fs::write(dir.path().join("yarn.lock"), "").unwrap();
-        let res = package_manager_for_manifest(dir.path());
-        assert_eq!(res.package_manager, None);
-        assert!(res.reason.contains("pnpm-lock.yaml"));
-        assert!(res.reason.contains("yarn.lock"));
-    }
-
-    #[test]
     fn classify_install_error_recognises_engine_mismatch() {
         let err = classify_install_error(
             "pnpm",
@@ -12478,54 +12167,6 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("corepack enable"),
         );
-    }
-
-    #[test]
-    fn resolve_pm_pins_pnpm_when_workspace_yaml_present() {
-        // Round-2 typebot regression: bun.lock + pnpm-workspace.yaml.
-        // pnpm-workspace.yaml must dominate, no ambiguity error.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("pnpm-workspace.yaml"), "packages:\n  - 'apps/*'\n").unwrap();
-        std::fs::write(tmp.path().join("bun.lock"), "").unwrap();
-        let pm = resolve_pm_from_lockfiles(tmp.path()).expect("pnpm-workspace pins pnpm");
-        assert!(matches!(pm, PackageManager::Pnpm));
-    }
-
-    #[test]
-    fn resolve_pm_errors_on_multiple_distinct_lockfiles() {
-        // Mid-migration repo: pnpm-lock.yaml + yarn.lock, no
-        // pnpm-workspace.yaml to disambiguate.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("pnpm-lock.yaml"), "").unwrap();
-        std::fs::write(tmp.path().join("yarn.lock"), "").unwrap();
-        let err = resolve_pm_from_lockfiles(tmp.path())
-            .expect_err("multiple distinct lockfiles must error");
-        assert!(err.title.to_ascii_lowercase().contains("multiple lockfiles"));
-        assert!(err.detail.contains("pnpm-lock.yaml"));
-        assert!(err.detail.contains("yarn.lock"));
-        let suggestion = err.suggestion.as_deref().unwrap_or_default();
-        assert!(suggestion.contains("install.packageManager"));
-        assert!(suggestion.contains("pnpm") && suggestion.contains("yarn"));
-    }
-
-    #[test]
-    fn resolve_pm_collapses_bun_lock_variants() {
-        // bun.lockb (binary, legacy) and bun.lock (text, bun 1.2+) often
-        // coexist in older repos that migrated mid-stream. Both map to
-        // the same package manager, so the ambiguity check collapses them.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("bun.lockb"), "").unwrap();
-        std::fs::write(tmp.path().join("bun.lock"), "").unwrap();
-        let pm = resolve_pm_from_lockfiles(tmp.path())
-            .expect("bun.lockb + bun.lock is one PM, not ambiguous");
-        assert!(matches!(pm, PackageManager::Bun));
-    }
-
-    #[test]
-    fn resolve_pm_defaults_to_npm_when_no_lockfile() {
-        let tmp = tempfile::tempdir().unwrap();
-        let pm = resolve_pm_from_lockfiles(tmp.path()).expect("empty install_cwd → npm");
-        assert!(matches!(pm, PackageManager::Npm));
     }
 
     #[test]
@@ -13750,66 +13391,6 @@ mod tests {
             TailwindMode::None,
         );
         assert!(none.contains("@import '../src/tokens.css';"), "{none}");
-    }
-
-    // ---- issue #294: corepack chose a major the lockfile contradicted ------
-
-    #[test]
-    fn a_v1_yarn_lock_pins_yarn_classic() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("yarn.lock"),
-            "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n\
-             # yarn lockfile v1\n\n\"@scope/pkg@^1.0.0\":\n  version \"1.0.1\"\n",
-        )
-        .unwrap();
-        // `frappe/frappe-ui` and `artsy/palette`, both verbatim: a v1 banner,
-        // no `packageManager` field, no `.yarnrc.yml`. Corepack's last-known-good
-        // resolved Berry 3.8.3 against this and rewrote both trees.
-        let pinned = lockfile_pinned_pm_version(tmp.path(), PackageManager::Yarn);
-        // Only assertable where corepack exists; without it there is nothing to
-        // pin through and `None` is the correct answer.
-        if corepack_available() {
-            assert_eq!(pinned.as_deref(), Some("1.22.22"));
-        } else {
-            assert_eq!(pinned, None);
-        }
-    }
-
-    #[test]
-    fn a_yarnrc_yml_beats_the_lockfile_format() {
-        // Issue #179 A2: a repo can ship a v1-format lockfile and still be a
-        // Berry repo. `.yarnrc.yml` is Berry's own evidence and outranks the
-        // banner, so this must not pin — pinning yarn 1 here would break a
-        // build that works.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
-        std::fs::write(tmp.path().join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
-        assert_eq!(lockfile_pinned_pm_version(tmp.path(), PackageManager::Yarn), None);
-    }
-
-    #[test]
-    fn a_berry_lockfile_is_not_pinned() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            tmp.path().join("yarn.lock"),
-            "# This file is generated by running \"yarn install\"\n\n__metadata:\n  version: 8\n",
-        )
-        .unwrap();
-        assert_eq!(lockfile_pinned_pm_version(tmp.path(), PackageManager::Yarn), None);
-    }
-
-    #[test]
-    fn only_yarn_is_pinned_from_a_lockfile() {
-        // npm and pnpm carry the same information in `lockfileVersion`, and the
-        // same reasoning would pin them — but there is no measured case of
-        // either going wrong, and an unasked-for version pin is a way to break
-        // a build that works. `repo_modified_by_install` is the net for them.
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
-        for pm in [PackageManager::Npm, PackageManager::Pnpm, PackageManager::Bun] {
-            assert_eq!(lockfile_pinned_pm_version(tmp.path(), pm), None, "{pm:?}");
-        }
     }
 
     fn git_init(dir: &Path) -> bool {
@@ -15923,27 +15504,89 @@ mod leave_repo_unchanged_tests {
     }
 
     #[test]
-    fn install_command_comes_only_from_what_the_folder_states() {
+    fn install_command_comes_only_from_what_the_repo_declares() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let none = InstallOverrides::default();
         assert_eq!(install_command_for(dir, &none), None, "nothing names a package manager");
 
+        // Lockfiles are never read to choose.
         write(dir, "pnpm-lock.yaml", "");
-        assert_eq!(install_command_for(dir, &none).as_deref(), Some("pnpm install"));
-        write(dir, "yarn.lock", "");
-        assert_eq!(install_command_for(dir, &none), None, "two kinds of lockfile");
+        write(dir, "package-lock.json", "{}");
+        assert_eq!(install_command_for(dir, &none), None, "a lockfile is not a declaration");
 
         let pinned = InstallOverrides { package_manager: Some(PackageManager::Yarn), ..Default::default() };
         assert_eq!(install_command_for(dir, &pinned).as_deref(), Some("yarn install"));
+        let versioned = InstallOverrides {
+            package_manager: Some(PackageManager::Pnpm),
+            package_manager_version: Some("10.4.1".into()),
+            ..Default::default()
+        };
+        assert_eq!(install_command_for(dir, &versioned).as_deref(), Some("corepack pnpm@10.4.1 install"));
         let custom = InstallOverrides { install_command: Some("make deps".into()), ..pinned };
         assert_eq!(install_command_for(dir, &custom).as_deref(), Some("make deps"));
 
-        let npm = tempfile::tempdir().unwrap();
-        write(npm.path(), "package-lock.json", "{}");
-        assert_eq!(install_command_for(npm.path(), &none).as_deref(), Some("npm install"));
-        write(npm.path(), "package.json", r#"{"packageManager":"bun@1.2.0"}"#);
-        assert_eq!(install_command_for(npm.path(), &none).as_deref(), Some("bun install"));
+        let field = tempfile::tempdir().unwrap();
+        write(field.path(), "package.json", r#"{"packageManager":"bun@1.2.0"}"#);
+        assert_eq!(install_command_for(field.path(), &none).as_deref(), Some("bun install"));
+        write(field.path(), "package.json", r#"{"packageManager":"yarn@4.5.0"}"#);
+        assert_eq!(install_command_for(field.path(), &none).as_deref(), Some("corepack yarn install"));
+        write(field.path(), "package.json", r#"{"packageManager":"npm@10.9.0"}"#);
+        assert_eq!(install_command_for(field.path(), &none).as_deref(), Some("npm install"));
+    }
+
+    #[test]
+    fn yarn_with_yarn_path_is_never_shown_as_a_bare_yarn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, ".git/HEAD", "ref: refs/heads/main\n");
+        write(repo, ".yarnrc.yml", "nodeLinker: node-modules\nyarnPath: .yarn/releases/yarn-4.5.0.cjs\n");
+        write(repo, "packages/app/package.json", r#"{"name":"app"}"#);
+        let yarn = InstallOverrides { package_manager: Some(PackageManager::Yarn), ..Default::default() };
+        assert_eq!(install_command_for(repo, &yarn).as_deref(), Some("corepack yarn install"));
+        // Yarn reads `.yarnrc.yml` from folders above, so a subpackage gets the same.
+        assert_eq!(
+            install_command_for(&repo.join("packages/app"), &yarn).as_deref(),
+            Some("corepack yarn install")
+        );
+        // A declared install command wins.
+        let custom = InstallOverrides { install_command: Some("node .yarn/releases/yarn-4.5.0.cjs".into()), ..yarn };
+        assert_eq!(install_command_for(repo, &custom).as_deref(), Some("node .yarn/releases/yarn-4.5.0.cjs"));
+    }
+
+    #[test]
+    fn the_package_manager_comes_from_statecraft_yaml_then_package_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "package.json", r#"{"packageManager":"yarn@4.5.0+sha512.abc"}"#);
+        let none = InstallOverrides::default();
+        assert_eq!(declared_package_manager(dir, &none), Some((PackageManager::Yarn, None, true)));
+
+        let yaml = InstallOverrides {
+            package_manager: Some(PackageManager::Pnpm),
+            package_manager_version: Some("10.4.1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            declared_package_manager(dir, &yaml),
+            Some((PackageManager::Pnpm, Some("10.4.1".into()), false)),
+            "statecraft.yaml beats package.json"
+        );
+    }
+
+    #[test]
+    fn no_declared_package_manager_is_a_clear_failure_even_with_a_lockfile() {
+        for lockfile in ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "package-lock.json"] {
+            let tmp = tempfile::tempdir().unwrap();
+            write(tmp.path(), lockfile, "");
+            write(tmp.path(), "package.json", r#"{"name":"x"}"#);
+            let err = resolve_toolchain(tmp.path(), &InstallOverrides::default()).unwrap_err();
+            assert_eq!(err.title, PACKAGE_MANAGER_MISSING_TITLE, "{lockfile}");
+            assert!(err.detail.contains(&tmp.path().display().to_string()), "{}", err.detail);
+            assert_eq!(err.suggestion.as_deref(), Some(PACKAGE_MANAGER_MISSING_FIX));
+            assert!(PACKAGE_MANAGER_MISSING_FIX.contains("install.packageManager: pnpm"));
+            assert!(PACKAGE_MANAGER_MISSING_FIX.contains("`packageManager` in package.json"));
+        }
     }
 
     #[test]
@@ -15963,8 +15606,8 @@ mod leave_repo_unchanged_tests {
     #[test]
     fn the_setup_error_names_the_folder_and_every_command() {
         let tmp = tempfile::tempdir().unwrap();
-        write(tmp.path(), "pnpm-lock.yaml", "");
         let install = InstallOverrides {
+            package_manager: Some(PackageManager::Pnpm),
             workspace_build_command: Some("pnpm -r build".into()),
             ..Default::default()
         };
@@ -15973,16 +15616,21 @@ mod leave_repo_unchanged_tests {
         assert!(err.detail.contains(&tmp.path().display().to_string()), "{}", err.detail);
         assert!(err.detail.contains("  pnpm install\n  pnpm -r build"), "{}", err.detail);
 
+        // A lockfile alone names nothing.
         let unknown = tempfile::tempdir().unwrap();
+        write(unknown.path(), "yarn.lock", "");
         let err = folder_setup_error(unknown.path(), &InstallOverrides::default());
-        assert!(err.detail.contains("cannot tell which package manager"), "{}", err.detail);
+        assert!(err.detail.contains("does not know which package manager"), "{}", err.detail);
+        assert!(err.detail.contains(PACKAGE_MANAGER_MISSING_FIX), "{}", err.detail);
+        assert!(err.detail.contains(&unknown.path().display().to_string()), "{}", err.detail);
+        assert!(!err.detail.contains("yarn install"), "{}", err.detail);
     }
 
     #[tokio::test]
     async fn install_phase_stops_instead_of_installing() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();
-        write(repo, "package-lock.json", "{}");
+        write(repo, "package.json", r#"{"name":"x","packageManager":"npm@10.9.0"}"#);
         write(repo, "src/index.ts", "export const A = 1;\n");
         write(repo, "statecraft.yaml", "build:\n  entry: src/index.ts\n  framework: react\n");
         let manifest =
@@ -15990,20 +15638,31 @@ mod leave_repo_unchanged_tests {
         let mut inputs = manifest.bundle_inputs();
         inputs.install.leave_repo_unchanged = true;
         let spec = inputs.live_spec(repo, repo.join("scratch"), Vec::new(), false);
-        let mut toolchain = ToolchainInfo {
-            node_version: "v20.0.0".into(),
-            package_manager: PackageManager::Npm,
-            corepack: false,
-            pinned_version: None,
-        };
-        let err = install_phase(&spec, repo, &mut toolchain, false, None).await.unwrap_err();
+        let err = install_phase(&spec, repo, false, None).await.unwrap_err();
         assert_eq!(err.title, FOLDER_SETUP_NEEDED_TITLE);
         assert!(err.detail.contains("npm install"), "{}", err.detail);
         assert!(!repo.join("node_modules").exists(), "nothing was installed");
 
         // With packages present, it uses them and installs nothing.
         write(repo, "node_modules/react/package.json", "{}");
-        install_phase(&spec, repo, &mut toolchain, false, None).await.unwrap();
+        install_phase(&spec, repo, false, None).await.unwrap();
         assert!(!repo.join("node_modules/.package-lock.json").exists());
+    }
+
+    #[tokio::test]
+    async fn install_phase_refuses_to_guess_the_package_manager() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, "package.json", r#"{"name":"x"}"#);
+        write(repo, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        write(repo, "src/index.ts", "export const A = 1;\n");
+        write(repo, "statecraft.yaml", "build:\n  entry: src/index.ts\n  framework: react\n");
+        let manifest =
+            crate::live_source::manifest::load_manifest(&repo.join("statecraft.yaml")).unwrap();
+        let inputs = manifest.bundle_inputs();
+        let spec = inputs.live_spec(repo, repo.join("scratch"), Vec::new(), false);
+        let err = install_phase(&spec, repo, false, None).await.unwrap_err();
+        assert_eq!(err.title, PACKAGE_MANAGER_MISSING_TITLE);
+        assert!(!repo.join("node_modules").exists(), "nothing was installed");
     }
 }

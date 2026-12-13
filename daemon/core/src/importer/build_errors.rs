@@ -949,14 +949,13 @@ fn unresolved_import_error(
     // `package-lock.json` beside the existing `pnpm-lock.yaml` (and rewrites a
     // `yarn.lock` it finds) — the same lockfile damage `LockfileGuard` exists
     // to undo on our own installs. Reported from a real pnpm monorepo import.
-    let install_hint = match workspace {
-        Some(ws) => format!(
+    let install_hint = match workspace.and_then(|ws| ws.package_manager.map(|pm| (ws, pm))) {
+        Some((ws, pm)) => format!(
             "install it where it is imported ({})",
-            add_command_example(ws.package_manager, package_name_of(spec), importer, ws),
+            add_command_example(pm, package_name_of(spec), importer, ws),
         ),
-        // No workspace, so no member to name — and no package manager was
-        // detected here either. Don't say "npm": guessing wrong is the whole
-        // defect this replaces.
+        // No workspace, or a workspace that does not declare its package
+        // manager. Do not say "npm": guessing wrong is the defect this avoids.
         None => format!(
             "install `{}` with the repo's own package manager",
             package_name_of(spec),
@@ -1085,7 +1084,10 @@ fn workspace_subpath_error(
         .strip_prefix(&workspace.root)
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| member.dir.display().to_string());
-    let build_example = build_command_example(workspace.package_manager, name);
+    let build_example = match workspace.package_manager {
+        Some(pm) => format!("example for this repo: `{}`", build_command_example(pm, name)),
+        None => format!("use the command the repo uses to build `{name}`"),
+    };
     let detail = if spec == name {
         format!(
             "The bundler couldn't resolve `{spec}`. That's a workspace package in this \
@@ -1107,7 +1109,7 @@ fn workspace_subpath_error(
         suggestion: Some(format!(
             "Two options (edit your `statecraft.yaml` and save):\n\
              1. Build the sibling first by setting `install.workspaceBuildCommand` — \
-             example for this repo: `{build_example}`.\n\
+             {build_example}.\n\
              2. Alias `{name}` to its source by adding to the `aliases:` block: \
              `- name: {name}` / `  path: {dir_display}/src` (skips the build, but only \
              works if the sibling's source is consumable as-is)."
@@ -1642,7 +1644,7 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         );
         WorkspaceRoot {
             root,
-            package_manager: PackageManager::Pnpm,
+            package_manager: Some(PackageManager::Pnpm),
             members,
         }
     }

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::bundler::{
-    build_repo_write_warning, collect_bundle_assets, detect_toolchain, ensure_local_scratch_dir, install_phase,
+    build_repo_write_warning, collect_bundle_assets, ensure_local_scratch_dir, install_phase, probe_node_version,
     resolve_install_cwd, scan_css_warnings, scan_external_default_imports, workspace_build_phase,
     BundleArtifacts, BundleAsset, LiveBundleSpec, RepoWriteProbe,
 };
@@ -349,10 +349,7 @@ pub async fn build(
 ) -> Result<BundleArtifacts, ImportError> {
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref())?;
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
-    let mut toolchain = match spec.install.package_manager {
-        Some(pm) => super::bundler::explicit_toolchain(pm, spec.install.package_manager_version.as_deref())?,
-        None => detect_toolchain(&install_cwd)?,
-    };
+    probe_node_version()?;
     ensure_local_scratch_dir(&spec.scratch).map_err(|e| {
         ImportError::plain(
             "Could not create the build folder",
@@ -361,7 +358,7 @@ pub async fn build(
     })?;
 
     let mut warnings: Vec<BuildWarning> =
-        install_phase(spec, &install_cwd, &mut toolchain, run_install_scripts, registry).await?;
+        install_phase(spec, &install_cwd, run_install_scripts, registry).await?;
     workspace_build_phase(spec, &install_cwd, registry).await?;
 
     let driver = crate::embedded_node::ensure_embedded_bundle("build-driver", BUILD_DRIVER_BUNDLE)

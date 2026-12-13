@@ -675,8 +675,9 @@ async function runRenderCheck(
 // install / scope / cssEngine / pandaConfig / tailwind / styleCache fields, so
 // a stripped manifest works for dry-run / build-only. The top-level `install:`
 // block (parse_install in manifest.rs) carries the agent's installCommand /
-// packageManager / installCwd overrides into the repo install; omitting it
-// makes the daemon fall back to lockfile detection.
+// packageManager / installCwd overrides into the repo install. Without it the
+// daemon uses the `packageManager` field in package.json, and fails when that
+// is missing too.
 function renderMinimalManifest(
   config: ProposedConfigPatch,
   components: ProposedComponent[],

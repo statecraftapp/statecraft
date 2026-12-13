@@ -6123,44 +6123,25 @@ fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<InstallConf
                  will be ignored at build time."
             );
         }
-        // When the user didn't pin a package manager (and one is actually
-        // relevant — no verbatim install command, not skipping install),
-        // bake an explicit `install.packageManager` into the generated
-        // manifest. We can't prompt here, so we mirror the daemon's
-        // build-time detection (lockfile / packageManager field). This keeps
-        // the manifest self-documenting and stops the out-of-the-box build
-        // from silently defaulting to npm for pnpm/yarn repos (issue #168).
-        // Still overridable with --package-manager / a manifest edit.
-        let package_manager = if let Some(pm) = inputs.package_manager.as_deref() {
-            Some(pm.to_string())
-        } else if inputs.install_command.is_some() || inputs.skip_install {
-            None
-        } else {
+        // The package manager comes from --package-manager or the
+        // `packageManager` field in package.json. Nothing else is read, and
+        // there is no default. When neither names one, say what to add: a
+        // build that installs fails until one is set.
+        let package_manager = inputs.package_manager.clone();
+        if package_manager.is_none() && inputs.install_command.is_none() && !inputs.skip_install {
             let probe = match inputs.install_cwd.as_deref() {
                 Some(rel) => inputs.repo_root.join(rel),
                 None => inputs.repo_root.to_path_buf(),
             };
-            let res =
-                statecraft_sync_core::importer::bundler::package_manager_for_manifest(&probe);
-            match res.package_manager {
-                Some(pm) => {
-                    eprintln!(
-                        "  Using package manager '{pm}' ({}); wrote install.packageManager \
-                         (override with --package-manager).",
-                        res.reason,
-                    );
-                    Some(pm.to_string())
-                }
-                None => {
-                    eprintln!(
-                        "  ⚠  Ambiguous package manager ({}) — left install.packageManager \
-                         unset; set --package-manager or edit the manifest before building.",
-                        res.reason,
-                    );
-                    None
-                }
+            if package_json_package_manager(&probe).is_none() {
+                eprintln!(
+                    "  Statecraft does not know which package manager {} uses. {} \
+                     You can also pass --package-manager.",
+                    probe.display(),
+                    statecraft_sync_core::importer::bundler::PACKAGE_MANAGER_MISSING_FIX,
+                );
             }
-        };
+        }
         return Ok(InstallConfig {
             install_cwd: inputs.install_cwd,
             install_command: inputs.install_command,
@@ -6201,7 +6182,7 @@ fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<InstallConf
 
     // 2. Optional verbatim install command (advanced).
     let install_command_str: String = Input::with_theme(&ColorfulTheme::default())
-        .with_prompt("Custom install command (advanced; blank uses detected package manager)")
+        .with_prompt("Custom install command (advanced; leave blank to choose a package manager next)")
         .default(String::new())
         .allow_empty(true)
         .interact_text()
@@ -6212,52 +6193,23 @@ fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<InstallConf
     };
 
     // 3. Package manager — only relevant when install_command isn't set.
-    //    We surface the lockfile signals explicitly: when a single PM
-    //    is represented (or `pnpm-workspace.yaml` strong-pins pnpm) we
-    //    use that as the prompt default; when multiple PMs are present
-    //    we show the conflict in the prompt label and leave the input
-    //    blank, forcing a deliberate pick. Whatever the user picks is
-    //    persisted to the sidecar — even when it matches the detected
-    //    default — so subsequent builds never re-run `detect_toolchain`
-    //    for the PM and a new lockfile landing later can't shift the
-    //    daemon to a different package manager.
+    //    The default is the `packageManager` field in package.json, when
+    //    there is one. Otherwise there is no default and the user must pick.
+    //    Lockfiles are not read. Whatever the user picks is written to the
+    //    manifest, so every build uses the same package manager.
     let package_manager = if install_command.is_some() {
         None
     } else {
-        let scan = scan_lockfiles(inputs.repo_root, install_cwd.as_deref());
-        let (prompt_label, default): (String, Option<String>) = match scan.distinct.as_slice() {
-            [] => (
-                "Package manager (no lockfile found; defaulting to npm)".to_string(),
-                Some("npm".to_string()),
+        let probe = match install_cwd.as_deref() {
+            Some(rel) => inputs.repo_root.join(rel),
+            None => inputs.repo_root.to_path_buf(),
+        };
+        let (prompt_label, default): (String, Option<String>) = match package_json_package_manager(&probe) {
+            Some(pm) => (
+                format!("Package manager (package.json names {pm})"),
+                Some(pm.to_string()),
             ),
-            [(pm, marker)] if scan.pnpm_workspace_pin => (
-                format!("Package manager ({marker} → {pm})"),
-                Some((*pm).to_string()),
-            ),
-            [(pm, marker)] => (
-                format!("Package manager ({marker} → {pm})"),
-                Some((*pm).to_string()),
-            ),
-            multi => {
-                let markers = multi
-                    .iter()
-                    .map(|(_, m)| *m)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let pms = multi
-                    .iter()
-                    .map(|(pm, _)| *pm)
-                    .collect::<Vec<_>>()
-                    .join("|");
-                eprintln!(
-                    "  ⚠  Multiple lockfiles present ({markers}). Statecraft won't \
-                     silently pick — enter one of {pms} explicitly."
-                );
-                (
-                    format!("Package manager (no default; pick {pms})"),
-                    None,
-                )
-            }
+            None => ("Package manager (npm, pnpm, yarn or bun)".to_string(), None),
         };
         let theme = ColorfulTheme::default();
         let mut prompt = Input::<String>::with_theme(&theme).with_prompt(prompt_label);
@@ -6326,67 +6278,12 @@ fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<InstallConf
     })
 }
 
-/// Cheap repeat of the bundler's lockfile heuristic, surfaced only as a
-/// prompt default the user explicitly confirms. Not authoritative — the
-/// daemon will re-detect at build time. We deliberately don't walk
-/// upward looking for monorepo markers (per the "ask, don't detect"
-/// principle); if the user wants pnpm because the workspace root has the
-/// lockfile, they type `pnpm` themselves.
-/// Inventory the lockfile signals the user would actually see at the
-/// `install_cwd`, in scan order. Used by the on-TTY package-manager
-/// prompt to (a) suggest a single default when one signal dominates and
-/// (b) surface the conflict explicitly when more than one PM is
-/// represented — the prompt then has no default and the user must pick.
-/// `pnpm-workspace.yaml` is a strong pnpm pin (same logic as the
-/// bundler's `detect_toolchain`) and short-circuits the ambiguity case.
-struct LockfileScan {
-    /// Distinct PMs found, in scan order. Empty → npm default.
-    distinct: Vec<(&'static str, &'static str)>,
-    /// True when `pnpm-workspace.yaml` was present — pins pnpm even with
-    /// other lockfiles around (round-2 typebot regression).
-    pnpm_workspace_pin: bool,
-}
-
-fn scan_lockfiles(repo_root: &Path, install_cwd: Option<&str>) -> LockfileScan {
-    let probe_dir = match install_cwd {
-        Some(rel) => repo_root.join(rel),
-        None => repo_root.to_path_buf(),
-    };
-    if probe_dir.join("pnpm-workspace.yaml").exists() {
-        return LockfileScan {
-            distinct: vec![("pnpm", "pnpm-workspace.yaml")],
-            pnpm_workspace_pin: true,
-        };
-    }
-    let candidates: &[(&str, &str)] = &[
-        ("pnpm", "pnpm-lock.yaml"),
-        ("yarn", "yarn.lock"),
-        ("bun", "bun.lockb"),
-        ("bun", "bun.lock"),
-    ];
-    let mut distinct: Vec<(&'static str, &'static str)> = Vec::new();
-    for (pm, file) in candidates {
-        if probe_dir.join(file).exists() && !distinct.iter().any(|(p, _)| p == pm) {
-            let pm_static: &'static str = match *pm {
-                "pnpm" => "pnpm",
-                "yarn" => "yarn",
-                "bun" => "bun",
-                _ => unreachable!(),
-            };
-            let marker_static: &'static str = match *file {
-                "pnpm-lock.yaml" => "pnpm-lock.yaml",
-                "yarn.lock" => "yarn.lock",
-                "bun.lockb" => "bun.lockb",
-                "bun.lock" => "bun.lock",
-                _ => unreachable!(),
-            };
-            distinct.push((pm_static, marker_static));
-        }
-    }
-    LockfileScan {
-        distinct,
-        pnpm_workspace_pin: false,
-    }
+/// The package manager named by the `packageManager` field in
+/// `<dir>/package.json`, such as `yarn` for `yarn@4.5.0`. `None` when the
+/// field is missing. Lockfiles are not read.
+fn package_json_package_manager(dir: &Path) -> Option<&'static str> {
+    use statecraft_sync_core::importer::bundler::{declared_package_manager, InstallOverrides};
+    declared_package_manager(dir, &InstallOverrides::default()).map(|(pm, _, _)| pm.as_str())
 }
 
 /// Flags for `statecraft live register` (and its hidden `import` alias).
@@ -6504,17 +6401,16 @@ struct LiveRegisterArgs {
     #[arg(long)]
     install_cwd: Option<String>,
     /// Verbatim install command the daemon shells out to in place of
-    /// the lockfile-detected package manager (e.g. `pnpm install
+    /// the package manager's own install (e.g. `pnpm install
     /// --filter directus-app...`). Suppresses `--package-manager` and
     /// `--skip-install`. Use sparingly — most monorepos work with
     /// `--install-cwd` alone.
     #[arg(long)]
     install_command: Option<String>,
-    /// Force a specific package manager regardless of which lockfile
-    /// is present. The daemon's default heuristic (pnpm-lock → pnpm,
-    /// yarn.lock → yarn, bun.lockb → bun, else npm) is fine for most
-    /// repos; override only when you hit cases like a missing
-    /// lockfile or a polyglot monorepo.
+    /// The package manager that installs the repo's packages. Written to
+    /// `install.packageManager`. Without it, the build uses the
+    /// `packageManager` field in package.json. Statecraft does not read
+    /// lockfiles to choose one, so a repo with neither must set this.
     #[arg(long, value_parser = ["npm", "pnpm", "yarn", "bun"])]
     package_manager: Option<String>,
     /// Skip the daemon's install step entirely. Use when you manage

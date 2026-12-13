@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
+import test, { after } from 'node:test';
+
+import {
+  PACKAGE_MANAGER_MISSING_FIX,
+  installArgsFor,
+  isTemporaryCopy,
+  packageManagerCommand,
+  resolveDeclaredPackageManager,
+  runVerify,
+} from '../export/verifyRunner';
+
+const tempDirs: string[] = [];
+function repo(files: Record<string, string>): string {
+  const dir = mkdtempSync(path.join(tmpdir(), 'verify-pm-'));
+  tempDirs.push(dir);
+  for (const [rel, body] of Object.entries(files)) {
+    mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    writeFileSync(path.join(dir, rel), body);
+  }
+  return dir;
+}
+after(() => {
+  for (const d of tempDirs) rmSync(d, { recursive: true, force: true });
+});
+
+test('statecraft.yaml install.packageManager comes first', async () => {
+  const dir = repo({
+    'statecraft.yaml': 'install:\n  packageManager: pnpm@10.4.1\n',
+    'package.json': '{"packageManager":"yarn@4.5.0"}',
+  });
+  const res = await resolveDeclaredPackageManager(dir);
+  assert.ok(res.ok);
+  assert.equal(res.declared.pm, 'pnpm');
+  assert.equal(res.declared.version, '10.4.1');
+});
+
+test('the packageManager field in package.json is used when statecraft.yaml names none', async () => {
+  const dir = repo({
+    'statecraft.yaml': 'build:\n  entry: src/index.ts\n',
+    'package.json': '{"packageManager":"yarn@4.5.0+sha512.abc"}',
+  });
+  const res = await resolveDeclaredPackageManager(dir);
+  assert.ok(res.ok);
+  assert.equal(res.declared.pm, 'yarn');
+  assert.equal(res.declared.version, '4.5.0');
+  assert.deepEqual(packageManagerCommand({ ...res.declared, pm: 'yarn' }), { bin: 'corepack', prefix: ['yarn@4.5.0'] });
+});
+
+test('install.installCommand is used as written', async () => {
+  const dir = repo({ 'statecraft.yaml': 'install:\n  installCommand: corepack yarn install --immutable\n' });
+  const res = await resolveDeclaredPackageManager(dir);
+  assert.ok(res.ok);
+  assert.equal(res.declared.installCommand, 'corepack yarn install --immutable');
+  assert.equal(res.declared.pm, 'yarn');
+});
+
+test('with nothing declared, verify fails and names the folder', async () => {
+  const dir = repo({ 'package.json': '{"name":"x"}' });
+  const res = await resolveDeclaredPackageManager(dir);
+  assert.ok(!res.ok);
+  assert.ok(res.message.includes(dir), res.message);
+  assert.ok(res.message.includes(PACKAGE_MANAGER_MISSING_FIX), res.message);
+});
+
+test('a lockfile with no declared package manager is still a failure', async () => {
+  for (const lockfile of ['pnpm-lock.yaml', 'yarn.lock', 'package-lock.json', 'bun.lock']) {
+    const dir = repo({ 'package.json': '{"name":"x"}', [lockfile]: '' });
+    const res = await resolveDeclaredPackageManager(dir);
+    assert.ok(!res.ok, lockfile);
+    const verify = await runVerify({ repoRoot: dir, allowDependencyChanges: false });
+    assert.equal(verify.ok, false);
+    assert.equal(verify.classifiedError, 'package_manager_not_set', lockfile);
+  }
+});
+
+test('Yarn 2 and later skip builds with --mode=skip-build, not --ignore-scripts', () => {
+  assert.deepEqual(installArgsFor('yarn', 4), ['install', '--mode=skip-build']);
+  assert.deepEqual(installArgsFor('yarn', 2), ['install', '--mode=skip-build']);
+  assert.deepEqual(installArgsFor('yarn', 1), ['install', '--ignore-scripts']);
+  assert.deepEqual(installArgsFor('pnpm', undefined), ['install', '--ignore-scripts']);
+  assert.deepEqual(installArgsFor('npm', undefined), ['install', '--no-audit', '--no-fund', '--ignore-scripts']);
+});
+
+test('verify never installs outside a temporary copy', async () => {
+  assert.equal(await isTemporaryCopy(homedir()), false);
+  assert.equal(await isTemporaryCopy(tmpdir()), false);
+  assert.equal(await isTemporaryCopy(repo({})), true);
+  const res = await runVerify({ repoRoot: homedir(), allowDependencyChanges: false });
+  assert.equal(res.ok, false);
+  assert.equal(res.classifiedError, 'not_a_copy');
+});

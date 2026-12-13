@@ -1,12 +1,16 @@
 // Verify the agent's generated code against the repo's own toolchain (issue
-// #186). Runs the repo's package manager to install deps (with --ignore-scripts
-// by default, since install lifecycle scripts are arbitrary code), then typecheck → lint → (opt)
-// build, returning the first failure classified. `spawnAndCollect` /
+// #186). Runs the package manager the repo declares to install deps, without
+// lifecycle scripts by default since they are arbitrary code, then typecheck,
+// lint and optionally build, returning the first failure classified. It runs
+// only in a temporary clone or copy, never in the user's own folder. `spawnAndCollect` /
 // `stripAnsi` / `tailLines` are copied from dsImport/bundlerRunner.ts.
 
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+
+import { parse as parseYaml } from 'yaml';
 
 import { buildChildEnv } from '../childEnv.js';
 import { log } from '../log.js';
@@ -133,39 +137,172 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
-// Lockfile sniff only. Deliberately does not read package.json#packageManager:
-// that field is corepack's business, and honouring it here would mean resolving
-// and downloading a version, which install does anyway. So the version behind
-// the returned name is chosen elsewhere (corepack's LKG, pinned in the
-// Dockerfile) and is invisible from here, hence `logResolvedPackageManager`
-// below.
-async function detectPackageManager(repoRoot: string): Promise<'pnpm' | 'yarn' | 'npm'> {
-  if (await exists(path.join(repoRoot, 'pnpm-lock.yaml'))) return 'pnpm';
-  if (await exists(path.join(repoRoot, 'yarn.lock'))) return 'yarn';
-  return 'npm';
+export type PackageManagerName = 'npm' | 'pnpm' | 'yarn' | 'bun';
+
+const PACKAGE_MANAGERS: readonly PackageManagerName[] = ['npm', 'pnpm', 'yarn', 'bun'];
+
+/** What to add so Statecraft knows the package manager. Matches the daemon's wording. */
+export const PACKAGE_MANAGER_MISSING_FIX =
+  'Add `install.packageManager: pnpm` (or npm, yarn, bun) to statecraft.yaml, or set `packageManager` in package.json.';
+
+/**
+ * The package manager the repository declares. It comes from, in order:
+ *
+ * 1. `install.installCommand` or `install.packageManager` in statecraft.yaml.
+ * 2. The `packageManager` field in package.json, for example `yarn@4.5.0`.
+ *
+ * Lockfiles are never read, and there is no default.
+ */
+export interface DeclaredPackageManager {
+  /** Absent only when `install.installCommand` is set and does not start with a package manager. */
+  pm?: PackageManagerName;
+  /** The version declared with the package manager, such as `4.5.0`. */
+  version?: string;
+  /** `install.installCommand`, run as written. */
+  installCommand?: string;
+  /** Where the install runs: the repository root joined with `install.installCwd`. */
+  installCwd: string;
 }
 
-// Record which package-manager build is about to run, before it runs. The name
-// (`pnpm`) is chosen by the lockfile; the version behind it is chosen by
-// corepack, and until this existed nothing anywhere wrote it down, so when a
-// bad pnpm release crashed inside its own code, the only trace of which version
-// had run was a path buried in a stack frame. Best-effort: a failure to probe
-// must never block the install that follows.
-async function logResolvedPackageManager(pm: string, cwd: string): Promise<void> {
+export type PackageManagerResolution =
+  | { ok: true; declared: DeclaredPackageManager }
+  | { ok: false; message: string };
+
+function parsePmSpec(raw: unknown): { pm: PackageManagerName; version?: string } | undefined {
+  if (typeof raw !== 'string') return undefined;
+  // Corepack accepts a `+sha512.…` integrity suffix after the version.
+  const spec = raw.trim().split('+')[0] ?? '';
+  const at = spec.indexOf('@');
+  const name = (at === -1 ? spec : spec.slice(0, at)).trim().toLowerCase();
+  const version = at === -1 ? undefined : spec.slice(at + 1).trim() || undefined;
+  return (PACKAGE_MANAGERS as readonly string[]).includes(name)
+    ? { pm: name as PackageManagerName, version }
+    : undefined;
+}
+
+async function readManifestInstall(repoRoot: string): Promise<Record<string, unknown>> {
+  for (const name of ['statecraft.yaml', 'statecraft.yml']) {
+    let text: string;
+    try {
+      text = await fs.readFile(path.join(repoRoot, name), 'utf8');
+    } catch {
+      continue;
+    }
+    try {
+      const doc = parseYaml(text) as { install?: unknown } | null;
+      const install = doc?.install;
+      return install && typeof install === 'object' ? (install as Record<string, unknown>) : {};
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+/** Read the declared package manager for `repoRoot`. Fails with a message that names the folder. */
+export async function resolveDeclaredPackageManager(repoRoot: string): Promise<PackageManagerResolution> {
+  const install = await readManifestInstall(repoRoot);
+  const cwdRel = typeof install.installCwd === 'string' && install.installCwd.trim() ? install.installCwd.trim() : '.';
+  const installCwd = path.resolve(repoRoot, cwdRel);
+  const installCommand =
+    typeof install.installCommand === 'string' && install.installCommand.trim()
+      ? install.installCommand.trim()
+      : undefined;
+
+  const fromYaml = parsePmSpec(install.packageManager);
+  if (fromYaml) return { ok: true, declared: { ...fromYaml, installCommand, installCwd } };
+
+  let fromPackageJson: ReturnType<typeof parsePmSpec>;
   try {
-    const [version, which] = await Promise.all([
-      spawnAndCollect(pm, ['--version'], cwd, 30_000),
-      spawnAndCollect('sh', ['-c', `command -v ${pm}`], cwd, 30_000),
-    ]);
-    const v = version.kind === 'ok' ? version.stdout.trim().split('\n').pop() ?? '?' : '?';
-    const bin = which.kind === 'ok' ? which.stdout.trim() : '?';
-    // A corepack shim resolves its version from a Last Known Good file rather
-    // than from the binary on disk, so the distinction changes where you look
-    // when the version is wrong.
-    const via = bin.includes('corepack') ? ' (corepack shim)' : '';
-    log.info(`[verify] package manager: ${pm} ${v} at ${bin}${via}`);
+    const pkg = JSON.parse(await fs.readFile(path.join(installCwd, 'package.json'), 'utf8')) as {
+      packageManager?: unknown;
+    };
+    fromPackageJson = parsePmSpec(pkg.packageManager);
   } catch {
-    log.info(`[verify] package manager: ${pm} (version probe failed)`);
+    fromPackageJson = undefined;
+  }
+  if (fromPackageJson) return { ok: true, declared: { ...fromPackageJson, installCommand, installCwd } };
+
+  if (installCommand) {
+    // The command names the package manager the scripts run with, for
+    // example `yarn install --immutable` or `corepack pnpm install`.
+    const words = installCommand.split(/\s+/);
+    const first = words[0] === 'corepack' ? words[1] : words[0];
+    return { ok: true, declared: { ...parsePmSpec(first), installCommand, installCwd } };
+  }
+
+  return {
+    ok: false,
+    message: `Statecraft does not know which package manager ${installCwd} uses. It does not guess from lockfiles. ${PACKAGE_MANAGER_MISSING_FIX}`,
+  };
+}
+
+/**
+ * How to run the declared package manager. pnpm and Yarn run through
+ * Corepack, so a version pinned in package.json or statecraft.yaml is the one
+ * that runs, and a repo that runs Yarn through `yarnPath` works with no
+ * global `yarn`. npm ships with Node. Bun has no Corepack support.
+ */
+export function packageManagerCommand(declared: DeclaredPackageManager & { pm: PackageManagerName }): {
+  bin: string;
+  prefix: string[];
+} {
+  if (declared.pm === 'pnpm' || declared.pm === 'yarn') {
+    return { bin: 'corepack', prefix: [declared.version ? `${declared.pm}@${declared.version}` : declared.pm] };
+  }
+  return { bin: declared.pm, prefix: [] };
+}
+
+/**
+ * The arguments that install packages without running their lifecycle
+ * scripts, which are arbitrary code. Yarn 2 and later reject
+ * `--ignore-scripts` and use `--mode=skip-build` for the same thing.
+ */
+export function installArgsFor(pm: PackageManagerName, yarnMajor: number | undefined): string[] {
+  switch (pm) {
+    case 'npm':
+      return ['install', '--no-audit', '--no-fund', '--ignore-scripts'];
+    case 'yarn':
+      return yarnMajor !== undefined && yarnMajor >= 2 ? ['install', '--mode=skip-build'] : ['install', '--ignore-scripts'];
+    default:
+      return ['install', '--ignore-scripts'];
+  }
+}
+
+function majorOf(version: string | undefined): number | undefined {
+  const major = Number.parseInt(version?.trim().split('.')[0] ?? '', 10);
+  return Number.isFinite(major) ? major : undefined;
+}
+
+/**
+ * Whether `dir` is inside the system temp folder, where every clone and
+ * folder copy this worker makes lives. Verify installs packages only there,
+ * so it never writes into the user's own folder.
+ */
+export async function isTemporaryCopy(dir: string): Promise<boolean> {
+  try {
+    const [real, tmp] = await Promise.all([fs.realpath(dir), fs.realpath(os.tmpdir())]);
+    const rel = path.relative(tmp, real);
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+// Record which package-manager build is about to run, before it runs. The
+// version can come from corepack's Last Known Good file rather than the repo,
+// so when a bad release crashed inside its own code the only trace of which
+// version had run was a path in a stack frame. Best-effort: a failure to probe
+// must never block the install that follows.
+async function probePackageManagerVersion(bin: string, prefix: string[], cwd: string): Promise<string | undefined> {
+  try {
+    const res = await spawnAndCollect(bin, [...prefix, '--version'], cwd, 30_000);
+    const v = res.kind === 'ok' && res.exitCode === 0 ? res.stdout.trim().split('\n').pop() : undefined;
+    log.info(`[verify] package manager: ${[bin, ...prefix].join(' ')} ${v ?? '(version unknown)'}`);
+    return v;
+  } catch {
+    log.info(`[verify] package manager: ${[bin, ...prefix].join(' ')} (version probe failed)`);
+    return undefined;
   }
 }
 
@@ -192,31 +329,58 @@ export async function runVerify(args: {
   signal?: AbortSignal;
 }): Promise<VerifyResult> {
   const { repoRoot, overrideCommands, signal } = args;
-  const pm = await detectPackageManager(repoRoot);
-  await logResolvedPackageManager(pm, repoRoot);
 
-  // 1. Install — needed because the shallow clone has no node_modules. Skip the
-  //    project's own lifecycle scripts by default (arbitrary code execution).
-  const installArgs =
-    pm === 'npm'
-      ? ['install', '--no-audit', '--no-fund', '--ignore-scripts']
-      : pm === 'pnpm'
-        ? ['install', '--ignore-scripts']
-        : ['install', '--ignore-scripts'];
-  const install = await spawnAndCollect(pm, installArgs, repoRoot, INSTALL_TIMEOUT_MS, signal);
+  // Verify installs packages, so it runs only in a clone or folder copy.
+  if (!(await isTemporaryCopy(repoRoot))) {
+    return {
+      ok: false,
+      phase: 'install',
+      classifiedError: 'not_a_copy',
+      hint: `Verify installs packages only in a temporary copy of the repository. ${repoRoot} is not one, so nothing was installed.`,
+    };
+  }
+
+  const resolved = await resolveDeclaredPackageManager(repoRoot);
+  if (!resolved.ok) {
+    return { ok: false, phase: 'install', classifiedError: 'package_manager_not_set', hint: resolved.message };
+  }
+  const { declared } = resolved;
+  const pm = declared.pm;
+  const runner = pm ? packageManagerCommand({ ...declared, pm }) : undefined;
+
+  // 1. Install. Needed because the clone has no node_modules. A declared
+  //    `install.installCommand` runs as written. Otherwise the package
+  //    manager installs without the project's lifecycle scripts, which are
+  //    arbitrary code.
+  let installBin: string;
+  let installArgs: string[];
+  let installLabel: string;
+  if (declared.installCommand) {
+    ({ bin: installBin, args: installArgs } = shellArgv(declared.installCommand));
+    installLabel = declared.installCommand;
+  } else {
+    // `resolveDeclaredPackageManager` sets `pm` whenever there is no install command.
+    const { bin, prefix } = runner!;
+    const probed = await probePackageManagerVersion(bin, prefix, declared.installCwd);
+    const yarnMajor = pm === 'yarn' ? majorOf(declared.version) ?? majorOf(probed) : undefined;
+    installBin = bin;
+    installArgs = [...prefix, ...installArgsFor(pm!, yarnMajor)];
+    installLabel = [bin, ...installArgs].join(' ');
+  }
+  const install = await spawnAndCollect(installBin, installArgs, declared.installCwd, INSTALL_TIMEOUT_MS, signal);
   if (install.kind === 'cancelled') return { ok: false, phase: 'install', classifiedError: 'cancelled' };
   if (install.kind === 'timeout') {
     return { ok: false, phase: 'install', classifiedError: 'install_timeout', hint: 'Dependency install exceeded the time budget.' };
   }
   if (install.kind === 'spawn_failed') {
-    return { ok: false, phase: 'install', classifiedError: 'pm_missing', hint: `Could not run ${pm}: ${install.message}` };
+    return { ok: false, phase: 'install', classifiedError: 'pm_missing', hint: `Could not run \`${installLabel}\`: ${install.message}` };
   }
   if (install.exitCode !== 0) {
     return {
       ok: false,
       phase: 'install',
       classifiedError: 'install_failed',
-      hint: `${pm} install exited ${install.exitCode}. The repo may pin a package manager or Node version this environment lacks.`,
+      hint: `\`${installLabel}\` exited ${install.exitCode}. The repo may pin a package manager or Node version this environment lacks.`,
       stderrTail: tailLines(install.stderr || install.stdout, 40),
     };
   }
@@ -230,17 +394,16 @@ export async function runVerify(args: {
     }
   } else {
     const scripts = await readScripts(repoRoot);
-    const runner = pm; // `<pm> run <script>`
     // typecheck: prefer a `typecheck` script, else tsc --noEmit if TS is present.
-    if (scripts.typecheck) {
-      commands.push({ phase: 'typecheck', bin: runner, args: ['run', 'typecheck'], label: `${pm} run typecheck` });
+    if (scripts.typecheck && runner) {
+      commands.push({ phase: 'typecheck', bin: runner.bin, args: [...runner.prefix, 'run', 'typecheck'], label: `${pm} run typecheck` });
     } else if (await exists(path.join(repoRoot, 'tsconfig.json'))) {
       const { bin, args: a } = shellArgv('npx --no-install tsc --noEmit');
       commands.push({ phase: 'typecheck', bin, args: a, label: 'tsc --noEmit' });
     }
     // lint second.
-    if (scripts.lint) {
-      commands.push({ phase: 'lint', bin: runner, args: ['run', 'lint'], label: `${pm} run lint` });
+    if (scripts.lint && runner) {
+      commands.push({ phase: 'lint', bin: runner.bin, args: [...runner.prefix, 'run', 'lint'], label: `${pm} run lint` });
     }
     // Full build is intentionally not run by default (slow, side-effectful);
     // it's only reached via an explicit verify-command override.

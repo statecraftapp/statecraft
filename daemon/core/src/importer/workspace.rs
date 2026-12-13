@@ -40,7 +40,9 @@ use super::bundler::PackageManager;
 #[derive(Debug, Clone)]
 pub struct WorkspaceRoot {
     pub root: PathBuf,
-    pub package_manager: PackageManager,
+    /// From the `packageManager` field in the root package.json. `None` when
+    /// the root does not declare one. Lockfiles are not read.
+    pub package_manager: Option<PackageManager>,
     pub members: BTreeMap<String, WorkspaceMember>,
 }
 
@@ -60,9 +62,8 @@ pub struct WorkspaceMember {
 ///   - `package.json` with a `workspaces` field — yarn / npm
 ///
 /// Returns `None` if no workspace config is found before the filesystem
-/// root. `PackageManager` is derived from lockfile presence at the found
-/// root; unknown lockfiles fall back to npm (same rule as
-/// `bundler::detect_toolchain`).
+/// root. The package manager comes only from the `packageManager` field in
+/// the root package.json.
 pub fn find_workspace_root(scan_path: &Path) -> Option<WorkspaceRoot> {
     for dir in scan_path.ancestors() {
         // pnpm's workspace file is the clearest signal, so prefer it when
@@ -80,7 +81,7 @@ pub fn find_workspace_root(scan_path: &Path) -> Option<WorkspaceRoot> {
         };
 
         let Some(globs) = globs else { continue };
-        let pm = detect_package_manager(dir);
+        let pm = super::bundler::read_package_manager_field(dir);
         let members = expand_workspace_members(dir, &globs);
         return Some(WorkspaceRoot {
             root: dir.to_path_buf(),
@@ -134,18 +135,6 @@ fn parse_package_json_workspaces(path: &Path) -> anyhow::Result<Option<Vec<Strin
         ));
     }
     Ok(None)
-}
-
-fn detect_package_manager(root: &Path) -> PackageManager {
-    if root.join("pnpm-lock.yaml").is_file() {
-        PackageManager::Pnpm
-    } else if root.join("yarn.lock").is_file() {
-        PackageManager::Yarn
-    } else if root.join("bun.lockb").is_file() {
-        PackageManager::Bun
-    } else {
-        PackageManager::Npm
-    }
 }
 
 /// Expand workspace globs against the filesystem and materialise each

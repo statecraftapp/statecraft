@@ -314,7 +314,7 @@ pub struct ManifestBuild {
 /// publish` CLI flags used to supply, now unified into the manifest so the
 /// desktop daemon and CI publish read identical install config (issue #49). All
 /// fields default to absent, meaning install at the manifest dir with the
-/// lockfile-detected package manager.
+/// package manager named in package.json's `packageManager` field.
 ///
 /// The rule that `installCommand` suppresses `packageManager` and `skipInstall`
 /// is applied at parse time, so the daemon and publish see the same effective
@@ -326,7 +326,8 @@ pub struct ManifestInstall {
     pub install_cwd: Option<String>,
     /// Verbatim install command — when set, suppresses the other fields.
     pub install_command: Option<String>,
-    /// `npm` / `pnpm` / `yarn` / `bun`. `None` → lockfile heuristic.
+    /// `npm` / `pnpm` / `yarn` / `bun`. `None` → the `packageManager` field in
+    /// package.json. Lockfiles are never read.
     pub package_manager: Option<String>,
     /// The version after `@` in `install.packageManager`, such as `12.3.4`
     /// in `pnpm@12.3.4`. pnpm and Yarn run through Corepack at this version.
