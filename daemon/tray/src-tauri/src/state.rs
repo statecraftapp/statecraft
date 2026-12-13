@@ -248,15 +248,23 @@ mod import_request_tests {
     }
 
     #[test]
+    fn keeps_http_and_ssh_repositories_in_local_mode() {
+        // The desktop app runs in Local mode, where core's git address rules
+        // accept http and SSH as well as https.
+        for repo in ["http://github.com/acme/ui", "ssh://git@github.com/acme/ui.git"] {
+            let q = format!("repo={}", urlencode(repo));
+            assert_eq!(parse(&q).repo.as_deref(), Some(repo), "{repo}");
+        }
+    }
+
+    #[test]
     fn drops_unsafe_repositories() {
         for repo in [
-            "http://github.com/acme/ui",
             "https://github.com/acme",
             "https://github.com/acme/../../etc",
             "https://user@github.com/acme/ui",
             "https://github.com/acme/ui?x=1",
             "file:///etc/passwd",
-            "ssh://github.com/acme/ui",
         ] {
             let q = format!("repo={}", urlencode(repo));
             assert_eq!(parse(&q).repo, None, "{repo}");
