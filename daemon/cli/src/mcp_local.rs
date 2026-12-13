@@ -19,8 +19,7 @@ use statecraft_sync_core::convex_client::{
 };
 use statecraft_sync_core::folder_sources::{self, FolderSourceEntry};
 use statecraft_sync_core::importer::bundler::{
-    build_live_bundle, install_command_for, install_will_run, resolve_install_cwd,
-    scan_manifest_aware_warnings, scratch_dir_for, InstallOverrides, LiveBundleSpec,
+    build_live_bundle, scan_manifest_aware_warnings, scratch_dir_for, LiveBundleSpec,
     LIVE_SCRATCH_DIR,
 };
 use statecraft_sync_core::importer::uploader::check_bundle_asset_count;
@@ -29,6 +28,7 @@ use statecraft_sync_core::live_source::build_loop::{max_mtime_under, write_build
 use statecraft_sync_core::live_source::init::{init_live, InitLiveArgs, ManifestSource};
 use statecraft_sync_core::live_source::manifest::{
     load_manifest, rewrite_import_seed_preamble, strip_ci_only_blocks, Manifest,
+    ManifestBundleInputs,
 };
 use statecraft_sync_core::live_source::{
     registry, row_schema_check, scope_detect, yaml_is_live_source,
@@ -65,7 +65,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         json!({
             "name": "check_local_design_system",
             "title": "Check local design system",
-            "description": "Validate a local `statecraft.yaml` against the canvas schema, build the Vite bundle (reusing existing `node_modules`), verify `scope:` exports, and headlessly render every component snippet to catch missing providers or broken props before publishing.",
+            "description": "Validate a local `statecraft.yaml` against the canvas schema, build the Vite bundle (reusing existing `node_modules`), verify `scope:` exports, and headlessly render every component snippet to catch missing providers or broken props before publishing. The check leaves the repository unchanged: it installs no packages and runs no workspace build. When packages are missing it stops with `Folder needs setting up` and the `command` for the user to run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -75,7 +75,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
                     },
                     "slug": {
                         "type": "string",
-                        "description": "Optional 3-32 char lowercase kebab-case slug override (defaults to `slug:` in `statecraft.yaml` or the repository folder name)."
+                        "description": "Optional 3-32 char lowercase kebab-case slug override (defaults to `slug:` in `statecraft.yaml`, which is required when this is left out)."
                     },
                     "runId": {
                         "type": "string",
@@ -98,7 +98,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
                     },
                     "slug": {
                         "type": "string",
-                        "description": "3-32 char lowercase kebab-case design-system slug (defaults to `slug:` in `statecraft.yaml`)."
+                        "description": "3-32 char lowercase kebab-case design-system slug (defaults to `slug:` in `statecraft.yaml`, which is required when this is left out)."
                     },
                     "workspaceId": {
                         "type": "string",
@@ -564,32 +564,53 @@ fn now_epoch_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
-fn sanitize_slug_fallback(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    let mut slug = if trimmed.len() < 3 {
-        format!("{trimmed}-ui").trim_matches('-').to_string()
-    } else {
-        trimmed
-    };
-    if slug.len() < 3 {
-        slug = "app-ui".to_string();
-    }
-    if slug.len() > 32 {
-        slug.truncate(32);
-        slug = slug.trim_end_matches('-').to_string();
-    }
-    slug
+/// The slug for a check or publish: the `slug` argument, else `slug:` in
+/// statecraft.yaml. Never derived from the folder name, which often differs
+/// from the design system's name (`client` for `librechat-client`).
+fn resolve_slug(slug_override: Option<&str>, manifest_slug: Option<&str>) -> Option<String> {
+    slug_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| manifest_slug.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
+}
+
+/// What to tell the agent when neither the argument nor the manifest names a
+/// slug.
+fn slug_missing_message(manifest_abs: &Path) -> String {
+    format!(
+        "`{}` has no `slug:`. Add `slug:` to statecraft.yaml with the design system's name in \
+         lower-case kebab case, such as `slug: acme-ui`, or pass `slug`. Ask the user for the name \
+         if the repository does not make it clear.",
+        manifest_abs.display()
+    )
+}
+
+/// The bundle inputs for a check or publish. The build reads the user's own
+/// folder, so like a live build it leaves the folder unchanged: no install,
+/// no workspace build and no CSS-engine codegen. A folder with no
+/// `node_modules` stops with the "Folder needs setting up" error and its
+/// offered `command`.
+fn check_bundle_inputs(manifest: &Manifest) -> ManifestBundleInputs {
+    manifest.live_build_inputs()
+}
+
+/// The structured result for a build that failed. Carries the command the
+/// error offers, such as the folder's install command, so the agent can give
+/// it to the user.
+fn build_failure_structured(slug: &str, err: &ImportError) -> Value {
+    json!({
+        "ok": false,
+        "stage": "vite_build",
+        "slug": slug,
+        "error": {
+            "title": err.title,
+            "detail": err.detail,
+            "suggestion": err.suggestion,
+            "logPath": err.log_path.as_ref().map(|p| p.display().to_string()),
+        },
+        "command": err.command,
+    })
 }
 
 fn resolve_manifest_path(raw: &str) -> Result<PathBuf> {
@@ -627,9 +648,6 @@ fn resolve_manifest_path(raw: &str) -> Result<PathBuf> {
 
 struct CheckedBundle {
     manifest: Manifest,
-    /// Set when the check ran a package install in the repository. See
-    /// `install_note`.
-    install_note: Option<String>,
     manifest_dir: PathBuf,
     scratch: PathBuf,
     slug: String,
@@ -730,16 +748,15 @@ async fn check_manifest_and_build(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let fallback_dir_name = manifest_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("design-system");
-    let slug = slug_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| manifest.slug.clone())
-        .unwrap_or_else(|| sanitize_slug_fallback(fallback_dir_name));
+    let Some(slug) = resolve_slug(slug_override, manifest.slug.as_deref()) else {
+        return Err(CheckFailure::Failed {
+            summary: slug_missing_message(manifest_abs),
+            structured: json!({
+                "ok": false,
+                "stage": "slug_missing",
+            }),
+        });
+    };
 
     let row_yaml = rewrite_import_seed_preamble(&strip_ci_only_blocks(&manifest.yaml));
     let mut warnings: Vec<BuildWarning> = manifest.warnings.clone();
@@ -777,14 +794,13 @@ async fn check_manifest_and_build(
         &slug,
         LIVE_SCRATCH_DIR,
     );
-    let inputs = manifest.bundle_inputs();
+    let inputs = check_bundle_inputs(&manifest);
     let has_frame = inputs.frame_abs.is_some() || inputs.frame_source.is_some();
     let css_engine = inputs
         .css_engine_id
         .as_deref()
         .and_then(statecraft_sync_core::importer::css_engines::lookup);
     let run_install_scripts = inputs.install.run_install_scripts;
-    let install_note = install_note(&manifest_dir, &inputs.install);
 
     let artifacts = match build_live_bundle(
         LiveBundleSpec {
@@ -830,24 +846,9 @@ async fn check_manifest_and_build(
     {
         Ok(a) => a,
         Err(import_err) => {
-            let mut summary = format_import_error(&import_err);
-            if let Some(note) = install_note.as_deref() {
-                summary.push_str(&format!("\n\n{note}"));
-            }
             return Err(CheckFailure::Failed {
-                summary,
-                structured: json!({
-                    "ok": false,
-                    "stage": "vite_build",
-                    "slug": slug,
-                    "packageInstall": install_note,
-                    "error": {
-                        "title": import_err.title,
-                        "detail": import_err.detail,
-                        "suggestion": import_err.suggestion,
-                        "logPath": import_err.log_path.as_ref().map(|p| p.display().to_string()),
-                    }
-                }),
+                summary: format_import_error(&import_err),
+                structured: build_failure_structured(&slug, &import_err),
             });
         }
     };
@@ -943,7 +944,6 @@ async fn check_manifest_and_build(
 
     Ok(CheckedBundle {
         manifest,
-        install_note,
         manifest_dir,
         scratch,
         slug,
@@ -965,21 +965,6 @@ async fn check_manifest_and_build(
     })
 }
 
-/// What the check's build does to the repository's packages, for its result.
-/// This tool runs for a coding agent the user is directing, so it may install,
-/// but the result says so and names the folder. `None` when the build does
-/// not install.
-fn install_note(repo_root: &Path, install: &InstallOverrides) -> Option<String> {
-    let install_cwd = resolve_install_cwd(repo_root, install.install_cwd.as_deref()).ok()?;
-    if !install_will_run(&install_cwd, install) {
-        return None;
-    }
-    // With no declared package manager the build stops before installing,
-    // so there is nothing to note.
-    let cmd = install_command_for(&install_cwd, install)?;
-    Some(format!("This check installed packages in {} with `{cmd}`.", install_cwd.display()))
-}
-
 fn format_import_error(err: &ImportError) -> String {
     let mut out = format!("{}\n{}", err.title, err.detail);
     if let Some(s) = err.suggestion.as_deref() {
@@ -988,6 +973,14 @@ fn format_import_error(err: &ImportError) -> String {
     }
     if let Some(log_path) = err.log_path.as_ref() {
         out.push_str(&format!("\nFull build log: {}", log_path.display()));
+    }
+    if let Some(cmd) = err.command.as_ref() {
+        out.push_str(&format!(
+            "\n\nThe check leaves the folder unchanged. Ask the user before running `{}` in {}. \
+             Check again once it has run.",
+            cmd.command,
+            cmd.cwd.display(),
+        ));
     }
     out
 }
@@ -1187,10 +1180,6 @@ fn format_check_report(checked: &CheckedBundle, strict_render: bool) -> (bool, S
         lines.push(format!("- Render check unavailable: {reason}"));
     }
 
-    if let Some(note) = checked.install_note.as_deref() {
-        lines.push(format!("- {note}"));
-    }
-
     if !checked.warnings.is_empty() {
         lines.push(format!("- Warnings ({}):", checked.warnings.len()));
         for w in &checked.warnings {
@@ -1218,7 +1207,6 @@ fn format_check_report(checked: &CheckedBundle, strict_render: bool) -> (bool, S
         "componentCount": checked.component_count,
         "bundleExports": checked.bundle_exports,
         "warnings": checked.warnings,
-        "packageInstall": checked.install_note,
         "renderCheck": checked.render_summary.to_json(),
         "durationMs": checked.duration_ms,
     });
@@ -1743,7 +1731,6 @@ async fn run_publish_tool(
         "componentCount": checked.component_count,
         "scopeCount": checked.manifest.scope.len(),
         "warnings": checked.warnings,
-        "packageInstall": checked.install_note,
         "renderCheck": checked.render_summary.to_json(),
         "clearedPendingComponents": cleared_pending,
         "editorUrl": editor_url,
@@ -1939,7 +1926,7 @@ components:
 
 ## Critical Schema Rules (enforced by `check_local_design_system`)
 
-- **`slug`**: 3-32 characters, lowercase ASCII letters, digits, and hyphens (`^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$`).
+- **`slug`**: required. The design system's name, 3-32 characters. Statecraft does not take it from the folder name, so ask the user when the repository does not make the name clear. Lowercase ASCII letters, digits, and hyphens (`^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$`).
 - **`components[]` required keys**: `label`, `tagName`, `category`, `snippet`.
 - **`components[].props[].type`**: MUST be one of `string | number | boolean | expression | color | token | icon`. (`enum` is NOT a valid type; use `type: string` with `options: [{ label, value }]`).
 - **`components[].props[].defaultValue`**: Use `defaultValue:` (never `default:`), holding a `string`, `number`, or `boolean`.
@@ -2228,6 +2215,99 @@ components:
         assert_eq!(record.slug.as_deref(), Some("acme-ui"));
         assert_eq!(record.error.as_deref(), Some("Scope mismatch"));
         assert!(record.statecraft_yaml.is_none());
+    }
+
+    #[test]
+    fn the_slug_never_comes_from_the_folder_name() {
+        assert_eq!(resolve_slug(Some(" acme-ui "), Some("other")).as_deref(), Some("acme-ui"));
+        assert_eq!(resolve_slug(None, Some("librechat-client")).as_deref(), Some("librechat-client"));
+        assert_eq!(resolve_slug(Some("  "), Some("vben-shadcn-ui")).as_deref(), Some("vben-shadcn-ui"));
+        assert_eq!(resolve_slug(None, None), None);
+        assert_eq!(resolve_slug(Some(""), Some(" ")), None);
+    }
+
+    fn write(dir: &Path, rel: &str, body: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    #[test]
+    fn the_check_build_leaves_the_folder_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "src/index.ts", "export const A = 1;\n");
+        write(
+            tmp.path(),
+            "statecraft.yaml",
+            "slug: acme-ui\nsource:\n  live: true\nbuild:\n  entry: src/index.ts\n  framework: react\n",
+        );
+        let manifest = load_manifest(&tmp.path().join("statecraft.yaml")).unwrap();
+        assert!(check_bundle_inputs(&manifest).install.leave_repo_unchanged);
+    }
+
+    #[test]
+    fn a_build_failure_carries_its_offered_command() {
+        use statecraft_sync_core::setup_command::{SetupCommand, SetupCommandSource};
+        let err = ImportError {
+            title: "Folder needs setting up".into(),
+            detail: "The packages in /r are not installed.".into(),
+            suggestion: None,
+            log_path: None,
+            command: Some(SetupCommand {
+                command: "pnpm install".into(),
+                cwd: PathBuf::from("/r"),
+                reason: "The packages in this folder are not installed.".into(),
+                source: SetupCommandSource::PackageManager,
+            }),
+        };
+        let v = build_failure_structured("acme-ui", &err);
+        assert_eq!(v["stage"], "vite_build");
+        assert_eq!(v["error"]["title"], "Folder needs setting up");
+        assert_eq!(v["command"]["command"], "pnpm install");
+        assert_eq!(v["command"]["cwd"], "/r");
+        assert_eq!(v["command"]["source"], "packageManager");
+        let text = format_import_error(&err);
+        assert!(text.contains("Ask the user before running `pnpm install` in /r"), "{text}");
+
+        let plain = ImportError { command: None, ..err };
+        assert!(build_failure_structured("acme-ui", &plain)["command"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_with_no_slug_stops_the_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("client");
+        write(&repo, "src/index.ts", "export const A = 1;\n");
+        write(&repo, "statecraft.yaml", "source:\n  live: true\nbuild:\n  entry: src/index.ts\n  framework: react\n");
+        let Err(CheckFailure::Failed { summary, structured }) =
+            check_manifest_and_build(&repo.join("statecraft.yaml"), None).await
+        else {
+            panic!("the check went on with no slug");
+        };
+        assert_eq!(structured["stage"], "slug_missing");
+        assert!(summary.contains("Add `slug:` to statecraft.yaml"), "{summary}");
+        assert!(!summary.contains("`client`"), "{summary}");
+    }
+
+    #[tokio::test]
+    async fn a_check_with_no_packages_installs_nothing_and_offers_the_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, "package.json", r#"{"name":"x","packageManager":"npm@10.9.0"}"#);
+        write(repo, "src/index.ts", "export const A = 1;\n");
+        write(
+            repo,
+            "statecraft.yaml",
+            "name: Acme\nslug: acme-ui\nsource:\n  live: true\nbuild:\n  entry: src/index.ts\n  framework: react\n",
+        );
+        let Err(CheckFailure::Failed { structured, .. }) =
+            check_manifest_and_build(&repo.join("statecraft.yaml"), None).await
+        else {
+            panic!("the check built with no packages");
+        };
+        assert_eq!(structured["error"]["title"], "Folder needs setting up", "{structured}");
+        assert_eq!(structured["command"]["command"], "npm install", "{structured}");
+        assert!(!repo.join("node_modules").exists(), "nothing was installed");
     }
 
     #[test]
