@@ -120,7 +120,25 @@ interface PreparedTsdown {
   warnings: DriverWarning[];
 }
 
-async function prepareTsdown(input: DriverInput, user: any, frameFolders: string[] = []): Promise<PreparedTsdown> {
+/**
+ * A warning naming the `hooks` from the tsdown config, which Statecraft does
+ * not run. Hooks are for the published package. They can need files that the
+ * `copy` step makes, and Statecraft leaves that step out too.
+ */
+export function hooksWarning(hooks: unknown): DriverWarning | null {
+  if (!hooks) return null;
+  const names = typeof hooks === 'object' ? Object.keys(hooks) : [];
+  if (typeof hooks !== 'function' && names.length === 0) return null;
+  const which = names.length > 0 ? names.map((n) => `\`${n}\``).join(', ') : 'the `hooks` function';
+  return {
+    code: 'tsdown_hooks_not_run',
+    message:
+      `Statecraft did not run these hooks from your tsdown config: ${which}. ` +
+      'Hooks are for the published package. They can need files from the `copy` step, which Statecraft also leaves out.',
+  };
+}
+
+export async function prepareTsdown(input: DriverInput, user: any, frameFolders: string[] = []): Promise<PreparedTsdown> {
   const warnings: DriverWarning[] = [];
   const written = writeEntry(input, frameStyleWrappers(input.styles, frameFolders, input.scratch, input.classScanner, 'tsdown'));
   const live = frameFolders.length > 0;
@@ -170,8 +188,11 @@ async function prepareTsdown(input: DriverInput, user: any, frameFolders: string
     external: _external,
     noExternal: _noExternal,
     format: _format,
+    hooks,
     ...rest
   } = user;
+  const hooksLeftOut = hooksWarning(hooks);
+  if (hooksLeftOut) warn(hooksLeftOut);
   const options: Record<string, any> = {
     ...rest,
     config: false,
@@ -191,6 +212,7 @@ async function prepareTsdown(input: DriverInput, user: any, frameFolders: string
     exe: false,
     devtools: false,
     copy: undefined,
+    hooks: undefined,
     onSuccess: undefined,
     watch: false,
     clean: true,

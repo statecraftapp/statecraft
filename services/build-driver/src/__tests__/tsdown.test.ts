@@ -1,6 +1,48 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
-import { flattenPlugins, tsdownFailure } from '../adapters/tsdown';
+import { flattenPlugins, hooksWarning, prepareTsdown, tsdownFailure } from '../adapters/tsdown';
+import { takeWarnings } from '../failure';
+import type { DriverInput } from '../types';
+
+test('a tsdown build leaves out the config hooks with the copy step, and names them', async () => {
+  // LibreChat: a `build:done` hook set the time on `dist/tokens.css`, which `copy` makes.
+  const dir = mkdtempSync(path.join(tmpdir(), 'sc-tsdown-hooks-'));
+  try {
+    const input = {
+      repoRoot: dir,
+      configRoot: dir,
+      scratch: path.join(dir, 'scratch'),
+      framework: 'react',
+      bundler: 'tsdown',
+      entry: { source: 'export const a = 1;', language: 'ts' },
+      styles: [],
+      externals: [],
+      fallbackExternals: [],
+      defines: [],
+      pluginExclude: [],
+    } as DriverInput;
+    takeWarnings();
+    const user = { copy: [{ from: 'src/tokens.css', to: 'dist' }], hooks: { 'build:done': () => {} } };
+    const prepared = await prepareTsdown(input, user);
+    assert.equal(prepared.options.hooks, undefined);
+    assert.equal(prepared.options.copy, undefined);
+    // The folder has no React, so the driver also warns about that.
+    const hooks = takeWarnings().filter((w) => w.code === 'tsdown_hooks_not_run');
+    assert.equal(hooks.length, 1);
+    assert.match(hooks[0].message, /`build:done`/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the hooks warning names a hooks function, and says nothing with no hooks', () => {
+  assert.match(hooksWarning(() => {})?.message ?? '', /the `hooks` function/);
+  assert.equal(hooksWarning(undefined), null);
+  assert.equal(hooksWarning({}), null);
+});
 
 test('flattens nested plugin lists, promises and empty values', async () => {
   const a = { name: 'a' };

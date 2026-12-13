@@ -4014,6 +4014,16 @@ async function flattenPlugins(option) {
   if (Array.isArray(value)) return (await Promise.all(value.map(flattenPlugins))).flat();
   return [value];
 }
+function hooksWarning(hooks) {
+  if (!hooks) return null;
+  const names = typeof hooks === "object" ? Object.keys(hooks) : [];
+  if (typeof hooks !== "function" && names.length === 0) return null;
+  const which = names.length > 0 ? names.map((n) => `\`${n}\``).join(", ") : "the `hooks` function";
+  return {
+    code: "tsdown_hooks_not_run",
+    message: `Statecraft did not run these hooks from your tsdown config: ${which}. Hooks are for the published package. They can need files from the \`copy\` step, which Statecraft also leaves out.`
+  };
+}
 async function prepareTsdown(input, user, frameFolders = []) {
   const warnings = [];
   const written = writeEntry(input, frameStyleWrappers(input.styles, frameFolders, input.scratch, input.classScanner, "tsdown"));
@@ -4056,8 +4066,11 @@ async function prepareTsdown(input, user, frameFolders = []) {
     external: _external,
     noExternal: _noExternal,
     format: _format,
+    hooks,
     ...rest
   } = user;
+  const hooksLeftOut = hooksWarning(hooks);
+  if (hooksLeftOut) warn(hooksLeftOut);
   const options = {
     ...rest,
     config: false,
@@ -4077,6 +4090,7 @@ async function prepareTsdown(input, user, frameFolders = []) {
     exe: false,
     devtools: false,
     copy: void 0,
+    hooks: void 0,
     onSuccess: void 0,
     watch: false,
     clean: true,
