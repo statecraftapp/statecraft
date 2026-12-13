@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { RUN_LOST_MESSAGE, afterPoll, runButtonState } from '../setupCommandButton'
+import { RUN_LOST_MESSAGE, afterPoll, runButtonState, setupCommandPanelKey } from '../setupCommandButton'
 
 const run = (state: 'running' | 'succeeded' | 'failed') => ({ runId: 'r1', state, output: [] })
 
@@ -29,6 +29,17 @@ test('a run lost to a restart stops waiting and offers the command again', () =>
   // The panel clears its run, so the button is ready, and says the run was lost.
   assert.equal(runButtonState(null, false), 'ready')
   assert.match(RUN_LOST_MESSAGE, /restarted before the command finished/)
+})
+
+test('a second command for the same design system gets a new panel', () => {
+  // After `nvm install 20` succeeds, the rebuild can fail again and offer
+  // `pnpm install`. A new key mounts a new panel, with no run and a Run button.
+  const first = setupCommandPanelKey({ command: 'nvm install 20', cwd: '/Users/sam/acme-ui' })
+  const second = setupCommandPanelKey({ command: 'pnpm install', cwd: '/Users/sam/acme-ui' })
+  const otherFolder = setupCommandPanelKey({ command: 'pnpm install', cwd: '/Users/sam/acme-ui/packages/ui' })
+  assert.notEqual(first, second)
+  assert.notEqual(second, otherFolder)
+  assert.equal(second, setupCommandPanelKey({ command: 'pnpm install', cwd: '/Users/sam/acme-ui' }))
 })
 
 test('a poll follows a run until it ends', () => {

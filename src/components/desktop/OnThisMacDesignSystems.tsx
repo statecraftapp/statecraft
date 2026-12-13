@@ -37,6 +37,7 @@ import {
 } from '../DesignSystemRowMenu'
 import { DsPaletteChip } from '../DesignSystemListRow'
 import { SetupCommandPanel } from './SetupCommandPanel'
+import { setupCommandPanelKey } from './setupCommandButton'
 import { initialSlug } from './manifestSlug'
 import {
   Badge, Button, Card, Field, IconTile, Input, ListRow, Row, Stack, StatusDot, Text,
@@ -567,6 +568,7 @@ function OnThisMacRow({
 
           {status.variant === 'failed' && row.status?.errors?.[0]?.command ? (
             <SetupCommandPanel
+              key={setupCommandPanelKey(row.status.errors[0].command)}
               command={row.status.errors[0].command}
               target={{ workspaceId: row.workspaceId, slug: row.slug }}
               onFinished={onRefresh}

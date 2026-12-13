@@ -1,6 +1,6 @@
 // What the setup command panel's Run button shows.
 
-import type { SetupCommandRun } from '../../lib/desktopTypes'
+import type { SetupCommand, SetupCommandRun } from '../../lib/desktopTypes'
 
 /**
  * - `ready`: the command has not run, or it failed and can run again.
@@ -32,6 +32,15 @@ export type PollOutcome =
 export function afterPoll(next: SetupCommandRun | null): PollOutcome {
   if (!next) return { kind: 'lost' }
   return next.state === 'running' ? { kind: 'running', run: next } : { kind: 'finished', run: next }
+}
+
+/**
+ * The React key for a setup command panel. A new command or folder mounts a
+ * new panel, so a run of the last command does not hide the Run button for
+ * the next one, such as `pnpm install` after `nvm install 20`.
+ */
+export function setupCommandPanelKey(command: Pick<SetupCommand, 'command' | 'cwd'>): string {
+  return `${command.command}\n${command.cwd}`
 }
 
 /** Shown when a run was lost to a restart. */

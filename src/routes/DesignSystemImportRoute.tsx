@@ -52,6 +52,7 @@ import {
 import { phasesForDsRun } from '../components/imports/dsImportPhases';
 import { importSetupCommand } from '../components/imports/importSetupCommand';
 import { SetupCommandPanel } from '../components/desktop/SetupCommandPanel';
+import { setupCommandPanelKey } from '../components/desktop/setupCommandButton';
 import { firstLine, type RunStatus } from '../components/imports/runStatus';
 import { repoSourceLabel } from '../utils/repoSourceLabel';
 
@@ -217,7 +218,11 @@ function RunDetail({
         {showError && run.lastError ? <RunErrorNotice message={run.lastError} hint={run.classifiedHint} /> : null}
         {renderErrorDetail ? <RunErrorNotice message={renderErrorDetail} /> : null}
         {setupCommand ? (
-          <SetupCommandPanel command={setupCommand.command} target={setupCommand.target} />
+          <SetupCommandPanel
+            key={setupCommandPanelKey(setupCommand.command)}
+            command={setupCommand.command}
+            target={setupCommand.target}
+          />
         ) : null}
 
         {needsDesktopApp(run) && canPublishDsImportRun(run) ? (
