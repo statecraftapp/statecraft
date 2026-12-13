@@ -267,6 +267,8 @@ export interface PendingBrowserApply {
   runId: string
   label: string
   files: string[]
+  /** The files in `files` that do not exist yet. */
+  newFiles?: string[]
 }
 
 type ApplyListener = () => void

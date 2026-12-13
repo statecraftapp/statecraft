@@ -271,5 +271,30 @@ export interface LocalAgentRunSnapshot {
   importRunId?: string
   /** The run page's address, where the user reviews and publishes. */
   importRunUrl?: string
+  /**
+   * A code handoff to a local folder: the agent's changes in its copy of the
+   * folder, waiting for the user to approve or decline. Present only while
+   * the run waits.
+   */
+  writeBack?: LocalAgentWriteBack
   activities: LocalAgentActivity[]
 }
+
+export interface LocalAgentWriteBackFile {
+  /** Path inside the user's folder. */
+  rel: string
+  /** The agent added this file. */
+  newFile: boolean
+  /** The user changed this file, or added one at this path, after the copy was made. */
+  conflict: boolean
+  bytes: number
+}
+
+export interface LocalAgentWriteBack {
+  files: LocalAgentWriteBackFile[]
+  /** Files the agent changed that Statecraft will not write, with the reason. */
+  rejected: { rel: string; reason: string }[]
+}
+
+/** The answer to a code handoff's approval screen. */
+export type LocalAgentWriteBackDecision = 'approve' | 'approve-overwrite' | 'decline'

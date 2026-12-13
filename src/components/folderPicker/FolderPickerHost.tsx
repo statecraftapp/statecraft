@@ -95,6 +95,7 @@ export function FolderPickerHost() {
 
 function ApplyConfirmDialog({ pending }: { pending: PendingBrowserApply }) {
   const [submitting, setSubmitting] = useState(false);
+  const newFiles = useMemo(() => new Set(pending.newFiles ?? []), [pending.newFiles]);
 
   const respond = async (approved: boolean) => {
     if (submitting) return;
@@ -144,6 +145,7 @@ function ApplyConfirmDialog({ pending }: { pending: PendingBrowserApply }) {
               <Text as="code" mono size="xs" truncate>
                 {file}
               </Text>
+              {newFiles.has(file) ? <Tag tone="accent">New</Tag> : null}
             </ListRow>
           ))}
         </Card>

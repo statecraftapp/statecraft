@@ -22,6 +22,8 @@ import type {
   LocalAgentPhase,
   LocalAgentRunSnapshot,
   LocalAgentRunState,
+  LocalAgentWriteBack,
+  LocalAgentWriteBackDecision,
   LocalUnregisterResult,
   McpClientStatus,
   McpSetupStatus,
@@ -44,6 +46,8 @@ export type {
   LocalAgentPhase,
   LocalAgentRunSnapshot,
   LocalAgentRunState,
+  LocalAgentWriteBack,
+  LocalAgentWriteBackDecision,
   McpClientStatus,
   McpSetupStatus,
 }
@@ -259,6 +263,23 @@ export async function cancelLocalAgentImport(
     { runId },
   )
   return run
+}
+
+/**
+ * Whether the editor shows the buttons that approve or decline a code
+ * handoff's changes. The desktop app asks in a native dialog instead.
+ */
+export function answersWriteBackInEditor(): boolean {
+  return !isDesktop()
+}
+
+/** Approve or decline a code handoff's changes before they are written to the folder. */
+export async function respondLocalAgentWriteBack(
+  runId: string,
+  decision: LocalAgentWriteBackDecision,
+): Promise<void> {
+  if (isDesktop()) throw new Error('Answer in the Statecraft dialog.')
+  await localApiPost('machine/agent-import/respond', { runId, decision })
 }
 
 /**

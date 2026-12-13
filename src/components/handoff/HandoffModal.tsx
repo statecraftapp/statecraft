@@ -37,6 +37,7 @@ import {
   type HandoffKind,
   type HandoffScope,
 } from './destinations';
+import { HandoffWriteBackReview } from './HandoffWriteBackReview';
 import { useHandoffRun } from './useHandoffRun';
 import { useFolderTarget } from './useFolderTarget';
 import {
@@ -417,7 +418,7 @@ export const HandoffModal: React.FC<{
       footerNote={
         useCodingAgent
           ? kind === 'local-folder'
-            ? `Runs locally with your coding agent via Statecraft MCP on ${folderImportPlace()}. Nothing is committed automatically — review with git diff.`
+            ? `Your coding agent works on a copy of the folder on ${folderImportPlace()}. Statecraft shows you its changes and writes them to your folder only if you approve.`
             : changeRequestHost
               ? `Runs your coding agent on ${folderImportPlace()}. It commits to a new branch and pushes it with your own git credentials.`
               : 'Runs locally with your coding agent via Statecraft MCP — no extra Anthropic API key required.'
@@ -468,7 +469,7 @@ export const HandoffModal: React.FC<{
                   ? cliReady
                     ? `The agent's summary below has the branch and the ${requestName} link.`
                     : `The agent's summary below has the branch. Open the ${requestName} from it.`
-                  : 'Working tree updated — inspect changes in your editor or git diff.'
+                  : 'Check the changes in your editor or with git diff.'
             }
             succeededActions={
               kind === 'markdown' && agentRun.resultText ? (
@@ -491,6 +492,13 @@ export const HandoffModal: React.FC<{
               ) : undefined
             }
           />
+          {agentRun.state === 'running' && agentRun.writeBack ? (
+            <HandoffWriteBackReview
+              key={agentRun.runId}
+              run={agentRun}
+              writeBack={agentRun.writeBack}
+            />
+          ) : null}
           {kind === 'markdown' &&
           agentRun.state === 'succeeded' &&
           agentRun.resultText ? (
