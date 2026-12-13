@@ -19,7 +19,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { errorBeyondStatus, failedBuildStatus, firstLine } from '../components/imports/runStatus';
+import { errorAfterFirstLine, errorBeyondStatus, failedBuildStatus, firstLine } from '../components/imports/runStatus';
 import { runWasCancelled } from '../../convex/lib/runCancel';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
@@ -252,11 +252,16 @@ function RunDetail({
 
   // The full error, unless the status line already holds all of it. A partly
   // built run's status is about the frames, so it always shows the reason here.
+  // "Nothing was built." shows the whole first line, so only the rest is added.
+  const nothingBuilt =
+    !!run.projectId && run.frameCount === 0 && run.currentPhase !== 'render_failed' && !folderProblem;
   const errorDetail = !failed
     ? undefined
     : run.projectId && run.frameCount > 0 && !folderProblem
       ? run.lastError
-      : errorBeyondStatus(run.lastError);
+      : nothingBuilt
+        ? errorAfterFirstLine(run.lastError)
+        : errorBeyondStatus(run.lastError);
 
   return (
     <OutboundRunView

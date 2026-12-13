@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { failedBuildStatus } from '../runStatus';
+import { errorAfterFirstLine, failedBuildStatus } from '../runStatus';
 
 test('a failed component edit with no frames says it built nothing, and why', () => {
   const status = failedBuildStatus({
@@ -19,13 +19,13 @@ test('a component edit whose coding agent stopped gives one next step: a new run
   const status = failedBuildStatus({
     frameCount: 0,
     lastError:
-      'Component inline failed: Claude Code stopped: Claude Code was stopped by SIGKILL (signal 9) before it finished. Start the run again.',
+      'Claude Code stopped: Claude Code was stopped by SIGKILL (signal 9) before it finished. Start the run again.',
     componentName: 'Chip',
     agentStopped: true,
   });
   assert.equal(
     status.text,
-    'Component inline failed: Claude Code stopped: Claude Code was stopped by SIGKILL (signal 9) before it finished. Edit Chip again to start a new run.',
+    'Claude Code stopped: Claude Code was stopped by SIGKILL (signal 9) before it finished. Edit Chip again to start a new run.',
   );
   assert.equal(status.text?.match(/again/g)?.length, 1);
 });
@@ -52,4 +52,11 @@ test('a run whose frames all failed the render check says they did not render', 
   assert.equal(status.text, '4 frames were built, but each one failed the render check. Open the component to see the errors, or edit Badge again.');
   const none = failedBuildStatus({ frameCount: 0, lastError: undefined, componentName: 'Badge', renderFailed: true });
   assert.match(none.text ?? '', /^The frames were built, but each one failed the render check\./);
+});
+
+test('the detail under "Nothing was built." leaves out the reason the status already gives', () => {
+  const lastError = 'Claude Code stopped: the task does not say what to build.\nstderr: exit 1\nmore';
+  assert.equal(errorAfterFirstLine(lastError), 'stderr: exit 1\nmore');
+  assert.equal(errorAfterFirstLine('One line only.'), undefined);
+  assert.equal(errorAfterFirstLine(undefined), undefined);
 });

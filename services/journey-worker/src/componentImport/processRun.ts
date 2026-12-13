@@ -373,9 +373,12 @@ export async function processComponentImportRun(
     }
     // `agent_stopped` tells the run page the coding agent stopped, so the
     // next step is a new run rather than a fix.
-    const phase = err instanceof LocalAgentStoppedError ? 'agent_stopped' : 'inline_failed';
-    await fail(client, serviceToken, runId, turnIndex, phase,
-      `Component inline failed: ${err instanceof Error ? err.message : String(err)}`);
+    // The coding agent's message already says what stopped, such as
+    // "Claude Code stopped: …", so it is shown as it is.
+    const stopped = err instanceof LocalAgentStoppedError;
+    const message = err instanceof Error ? err.message : String(err);
+    await fail(client, serviceToken, runId, turnIndex, stopped ? 'agent_stopped' : 'inline_failed',
+      stopped ? message : `Statecraft could not build the frames: ${message}`);
   } finally {
     // The run page counts frames from the project row, which only this
     // write updates. Without it, a run cancelled after the agent built

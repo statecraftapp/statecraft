@@ -66,6 +66,19 @@ export function failedBuildStatus(args: {
 }
 
 /**
+ * The lines of an error after its first one, or undefined when it has only
+ * one. For a status that already shows the whole first line, such as
+ * "Nothing was built." with its reason, so the page does not show it twice.
+ */
+export function errorAfterFirstLine(lastError: string | undefined): string | undefined {
+  const lines = lastError?.split('\n') ?? [];
+  const first = lines.findIndex((l) => l.trim());
+  if (first < 0) return undefined;
+  const rest = lines.slice(first + 1).join('\n').trim();
+  return rest || undefined;
+}
+
+/**
  * The error's full text when the status line could not hold all of it, else
  * undefined. Pass the status text the card shows.
  */
