@@ -8239,6 +8239,7 @@ async fn build_legacy_bundle(
     // Node first, so a missing Node is the first thing reported. The package
     // manager is resolved by `install_phase`, and only when it installs.
     probe_node_version()?;
+    stop_if_folder_needs_setup(&spec, &install_cwd).await?;
 
     ensure_local_scratch_dir(&spec.scratch).map_err(|e| {
         ImportError::plain(
@@ -8876,6 +8877,22 @@ async fn build_legacy_bundle(
 /// user directory that happens to collide with the name is left alone, and a
 /// failure is swallowed: a leftover scratch is untidy, a green build turned red
 /// by a cleanup is not.
+/// In a build that must leave the folder unchanged, stop with the "Folder
+/// needs setting up" error before the build folder is created, so a folder
+/// with no `node_modules` stays as it was. A Node version problem is reported
+/// first, as [`install_phase`] does. Shared like [`install_phase`].
+pub(super) async fn stop_if_folder_needs_setup(
+    spec: &LiveBundleSpec<'_>,
+    install_cwd: &Path,
+) -> Result<(), ImportError> {
+    if !spec.install.leave_repo_unchanged || spec.install.skip_install || has_node_modules(install_cwd) {
+        return Ok(());
+    }
+    let repo_bundler = spec.native.as_ref().is_some_and(|o| o.bundler.is_repo_bundler());
+    preflight_node_pin(install_cwd, repo_bundler, &mut Vec::new()).await?;
+    Err(folder_setup_error_checked(install_cwd, &spec.install).await)
+}
+
 /// Install the repo's dependencies for a build. Shared by the built-in bundler
 /// and by the build that uses the repo's own bundler
 /// (`super::native_build`). Returns warnings to fold into the build's warnings.
@@ -15800,6 +15817,23 @@ mod leave_repo_unchanged_tests {
         let offered = err.command.unwrap();
         assert_eq!(offered.command, "npm install -g corepack");
         assert_eq!(offered.source, SetupCommandSource::Corepack);
+    }
+
+    #[tokio::test]
+    async fn a_live_build_of_a_folder_that_needs_setting_up_creates_no_build_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, "package.json", r#"{"name":"x","packageManager":"npm@10.9.0"}"#);
+        write(repo, "src/index.ts", "export const A = 1;\n");
+        write(repo, "statecraft.yaml", "build:\n  entry: src/index.ts\n  framework: react\n");
+        let manifest =
+            crate::live_source::manifest::load_manifest(&repo.join("statecraft.yaml")).unwrap();
+        let inputs = manifest.live_build_inputs();
+        let scratch = scratch_dir_for(repo, None, "acme", LIVE_SCRATCH_DIR);
+        let spec = inputs.live_spec(repo, scratch, Vec::new(), false);
+        let err = build_live_bundle(spec, false, None).await.unwrap_err();
+        assert_eq!(err.title, FOLDER_SETUP_NEEDED_TITLE);
+        assert!(!repo.join(LIVE_SCRATCH_DIR).exists(), "the folder is unchanged");
     }
 
     #[tokio::test]

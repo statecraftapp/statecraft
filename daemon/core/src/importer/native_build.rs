@@ -21,7 +21,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::bundler::{
-    build_repo_write_warning, collect_bundle_assets, ensure_local_scratch_dir, install_phase, probe_node_version,
+    build_repo_write_warning, collect_bundle_assets, ensure_local_scratch_dir, install_phase, probe_node_version, stop_if_folder_needs_setup,
     resolve_install_cwd, scan_css_warnings, scan_external_default_imports, workspace_build_phase,
     BundleArtifacts, BundleAsset, LiveBundleSpec, RepoWriteProbe,
 };
@@ -351,6 +351,7 @@ pub async fn build(
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
     crate::node_manager::register_manifest_node(&install_cwd, spec.install.node.as_ref());
     probe_node_version()?;
+    stop_if_folder_needs_setup(spec, &install_cwd).await?;
     ensure_local_scratch_dir(&spec.scratch).map_err(|e| {
         ImportError::plain(
             "Could not create the build folder",
