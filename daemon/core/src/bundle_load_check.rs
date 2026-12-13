@@ -377,6 +377,31 @@ pub fn classify(
     Ok(warnings)
 }
 
+/// Name the source file of each Node built-in import the check could trace
+/// only to a built file. The build driver writes `node-imports.json` to the
+/// scratch folder while it builds with Vite, Rollup or tsdown: the repo file
+/// that imports each built-in, keyed without the `node:` prefix. Live builds
+/// make no source map, so a bare `import "node:http"` hoisted above every
+/// module's code is otherwise named only as `bundle.js`. A missing or
+/// unreadable file changes nothing.
+pub fn fill_node_import_sources(report: &mut BundleLoadReport, scratch: &Path) {
+    let Ok(text) = std::fs::read_to_string(scratch.join("node-imports.json")) else {
+        return;
+    };
+    let Ok(sources) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) else {
+        return;
+    };
+    for import in report.fatal_node_imports.iter_mut().chain(report.warn_node_imports.iter_mut()) {
+        if import.source.is_some() {
+            continue;
+        }
+        let key = import.module.strip_prefix("node:").unwrap_or(&import.module);
+        if let Some(source) = sources.get(key).filter(|s| !s.is_empty()) {
+            import.source = Some(source.clone());
+        }
+    }
+}
+
 /// The check could not run. This never fails a build, but it is never silent
 /// either: an unreported no-op is what issue #275 cost.
 pub fn scan_unavailable_warning(reason: &str) -> BuildWarning {

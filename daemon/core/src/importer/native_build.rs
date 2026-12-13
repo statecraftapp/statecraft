@@ -507,7 +507,8 @@ pub async fn build(
     let define_keys: Vec<String> = spec.defines.iter().map(|(k, _)| k.clone()).collect();
     let load_check_warnings =
         match crate::bundle_load_check::check_bundle(&js_path, &define_keys, spec.user_peers).await {
-            crate::bundle_load_check::Outcome::Ok(report) => {
+            crate::bundle_load_check::Outcome::Ok(mut report) => {
+                crate::bundle_load_check::fill_node_import_sources(&mut report, &spec.scratch);
                 crate::bundle_load_check::classify(&report, &log_path).map_err(|e| *e)?
             }
             crate::bundle_load_check::Outcome::InfraError { reason } => {

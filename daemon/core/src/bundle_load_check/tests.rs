@@ -717,6 +717,45 @@ fn a_lazy_node_import_becomes_a_warning() {
 }
 
 #[test]
+fn a_bare_node_import_is_named_from_the_build_drivers_record() {
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(
+        scratch.path().join("node-imports.json"),
+        r#"{"http":"node_modules/librechat-data-provider/dist/index.es.js","fs":"src/files.ts"}"#,
+    )
+    .unwrap();
+    let import = |module: &str, source: Option<&str>| NodeImport {
+        module: module.to_string(),
+        chunk: "bundle.js".to_string(),
+        source: source.map(str::to_string),
+    };
+    let mut report = BundleLoadReport {
+        fatal_node_imports: vec![import("node:http", None), import("node:https", None)],
+        warn_node_imports: vec![import("fs", Some("src/from-map.ts"))],
+        ..Default::default()
+    };
+    fill_node_import_sources(&mut report, scratch.path());
+    assert_eq!(
+        report.fatal_node_imports[0].source.as_deref(),
+        Some("node_modules/librechat-data-provider/dist/index.es.js")
+    );
+    assert_eq!(report.fatal_node_imports[1].source, None, "no record for https");
+    assert_eq!(report.warn_node_imports[0].source.as_deref(), Some("src/from-map.ts"), "a known source is kept");
+    let err = classify(&report, log_path()).unwrap_err();
+    assert!(
+        err.detail.contains("from `node_modules/librechat-data-provider/dist/index.es.js`"),
+        "{}",
+        err.detail
+    );
+
+    // No record leaves the report as it was.
+    let empty = tempfile::tempdir().unwrap();
+    let mut report = BundleLoadReport { fatal_node_imports: vec![import("node:http", None)], ..Default::default() };
+    fill_node_import_sources(&mut report, empty.path());
+    assert_eq!(report.fatal_node_imports[0].source, None);
+}
+
+#[test]
 fn build_time_constant_shape_is_recognised() {
     assert!(looks_like_build_time_constant("__DEV__"));
     assert!(looks_like_build_time_constant("__VUETIFY_VERSION__"));

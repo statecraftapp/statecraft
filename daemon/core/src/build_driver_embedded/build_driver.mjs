@@ -1,12 +1,12 @@
 import { existsSync, mkdirSync, writeFileSync, realpathSync, readFileSync, rmSync, renameSync, readdirSync, statSync, watch } from "node:fs";
 import path from "node:path";
+import { isBuiltin, createRequire } from "node:module";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { spawnSync, spawn } from "node:child_process";
 import v8 from "node:v8";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import net from "node:net";
-import { createRequire } from "node:module";
 function unresolvedStyle(message, entries) {
   if (!/resolve|not found|cannot find|can't find/i.test(message)) return null;
   for (const entry of entries) {
@@ -401,6 +401,61 @@ function writeEntry(input, styles2, opts = {}) {
 }
 function peerFileStem(specifier) {
   return specifier.replaceAll("/", "__");
+}
+const NODE_IMPORTS_FILE = "node-imports.json";
+function builtinName(id) {
+  const bare = id.startsWith("\0") ? id.slice(1) : id;
+  if (!isBuiltin(bare)) return void 0;
+  return bare.startsWith("node:") ? bare.slice(5) : bare;
+}
+function repoRelative(repoRoot, id) {
+  const file = (id.startsWith("\0") ? id.slice(1) : id).split("?")[0] ?? id;
+  if (!path.isAbsolute(file)) return file;
+  return path.relative(repoRoot, file).split(path.sep).join("/");
+}
+function pickImporter(importers) {
+  return importers.find((i) => !i.split(/[\\/]/).includes("node_modules")) ?? importers[0];
+}
+function nodeImportsPlugin(scratch, repoRoot) {
+  const file = path.join(scratch, NODE_IMPORTS_FILE);
+  rmSync(file, { force: true });
+  const seen = /* @__PURE__ */ new Map();
+  const note = (id, importer) => {
+    const name = builtinName(id);
+    if (!name || !importer) return;
+    const list = seen.get(name) ?? [];
+    if (!list.includes(importer)) list.push(importer);
+    seen.set(name, list);
+  };
+  return {
+    name: "statecraft:node-imports",
+    enforce: "pre",
+    resolveId(source, importer) {
+      note(source, importer);
+      return null;
+    },
+    buildEnd() {
+      const ctx = this;
+      try {
+        for (const id of ctx.getModuleIds?.() ?? []) {
+          if (!builtinName(id)) continue;
+          const info = ctx.getModuleInfo?.(id);
+          for (const importer of [...info?.importers ?? [], ...info?.dynamicImporters ?? []]) note(id, importer);
+        }
+      } catch {
+      }
+      const out = {};
+      for (const [name, importers] of seen) {
+        const pick = pickImporter(importers);
+        if (pick) out[name] = repoRelative(repoRoot, pick);
+      }
+      try {
+        writeFileSync(file, `${JSON.stringify(out)}
+`);
+      } catch {
+      }
+    }
+  };
 }
 function vendorUrl(name, version, file = "index") {
   return `/vendor/${name}@${version}/${file}.js`;
@@ -1250,6 +1305,7 @@ async function buildWithVite(input, preloaded) {
     clearScreen: false,
     logLevel: "info",
     plugins: [
+      nodeImportsPlugin(input.scratch, input.repoRoot),
       ...excludedSettingsPlugin(keptSettings),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,
@@ -3484,7 +3540,7 @@ function prepareRollup(input, user, frameFolders = []) {
     ...rest,
     input: entries,
     preserveEntrySignatures: "strict",
-    plugins: [preludeSideEffectsPlugin(written.preludeFile), statecraftFirst, ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [], ...kept, vueFlagsRollupPlugin(vueFlagDefaults(input)), joinCss],
+    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), statecraftFirst, ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [], ...kept, vueFlagsRollupPlugin(vueFlagDefaults(input)), joinCss],
     // Rollup only generates the output in memory, and Statecraft writes the
     // files to its own folder (see `writeOutput`). `dir` is the config's own
     // output folder, because plugins use it: @rollup/plugin-typescript checks
@@ -4150,7 +4206,7 @@ async function prepareTsdown(input, user, frameFolders = []) {
     define: { ...vueFlagDefaults(input), ...user.define ?? {}, ...defines },
     // One stylesheet, as a file, named for the bundle.
     css: user.css === false ? false : { ...user.css ?? {}, fileName: "bundle.css", splitting: false, inject: false },
-    plugins: [preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
+    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
     outputOptions: async (opts, format, context) => {
       const base = typeof userOutput === "function" ? await userOutput(opts, format, context) ?? opts : { ...opts, ...userOutput ?? {} };
       return {

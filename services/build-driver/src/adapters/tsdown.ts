@@ -23,6 +23,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { peerFileStem, preludeSideEffectsPlugin, writeEntry } from '../entry';
+import { nodeImportsPlugin } from '../nodeImports';
 import { createLiveServer, prepareLiveFolder, realPath } from '../liveServer';
 import { ownRuntimeWarning, planPeers, REACT_SHIM_EXTERNALS, writeExplicitFacades, type PeerPlan } from '../peers';
 import { pickConfig } from '../pickConfig';
@@ -230,7 +231,7 @@ export async function prepareTsdown(input: DriverInput, user: any, frameFolders:
     define: { ...vueFlagDefaults(input), ...(user.define ?? {}), ...defines },
     // One stylesheet, as a file, named for the bundle.
     css: user.css === false ? false : { ...(user.css ?? {}), fileName: 'bundle.css', splitting: false, inject: false },
-    plugins: [preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
+    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
     outputOptions: async (opts: any, format: string, context: any) => {
       const base =
         typeof userOutput === 'function'
