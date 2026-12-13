@@ -5,6 +5,7 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
+import { translateLocalError } from '../../utils/errorMessages';
 import {
   buildMcpImportOneLiner,
   canManageLocalMachine,
@@ -79,7 +80,7 @@ export function AddDesignSystem({
   const [restoring, setRestoring] = useState(
     () => localMachine && localStorage.getItem(localRunKey(workspaceId)) !== null,
   );
-  const { error, handleError, clearError } = useErrorState();
+  const { error, clearError, setError } = useErrorState();
   const [repo, setRepo] = useState(EMPTY_REPO_URL);
   const repoReady = isRepoUrl(repo.url);
   const repoArg = repoReady ? { url: repo.url.trim(), branch: repo.branch.trim() || undefined } : undefined;
@@ -134,7 +135,7 @@ export function AddDesignSystem({
       setLastRepo(target);
       setActiveRun(snap);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -151,7 +152,7 @@ export function AddDesignSystem({
       });
       setActiveRun(snap);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -173,7 +174,7 @@ export function AddDesignSystem({
       });
       setActiveRun(snap);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -240,7 +241,7 @@ export function AddDesignSystem({
                   runActionLabel="Import"
                   onPickAndRun={(client) => {
                     if (!repoArg) {
-                      handleError(new Error('Enter the repository’s address first.'), 'Could not start coding agent');
+                      setError(translateLocalError(new Error('Enter the repository’s address first.'), 'Could not start coding agent'));
                       return;
                     }
                     void runWithRepo(client.id, repoArg);
@@ -266,7 +267,7 @@ export function AddDesignSystem({
                 runActionLabel="Import"
                 onPickAndRun={(client) => {
                   if (!repoArg) {
-                    handleError(new Error('Enter the repository’s address first.'), 'Could not start coding agent');
+                    setError(translateLocalError(new Error('Enter the repository’s address first.'), 'Could not start coding agent'));
                     return;
                   }
                   void runWithRepo(client.id, repoArg);

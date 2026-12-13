@@ -5,6 +5,7 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { isSelectableDesignSystem } from '../../adapters/designSystemVisibility';
 import { useErrorState } from '../../hooks/useErrorState';
+import { translateLocalError } from '../../utils/errorMessages';
 import {
   cancelLocalAgentImport,
   getLocalAgentImport,
@@ -112,7 +113,7 @@ export function LocalAgentJourneyImportForm({
   const [busyClientId, setBusyClientId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<LocalAgentRunSnapshot | null>(null);
   const [liveSnap, setLiveSnap] = useState<LocalAgentRunSnapshot | null>(null);
-  const { error, handleError, clearError } = useErrorState();
+  const { error, clearError, setError } = useErrorState();
 
   useEffect(() => {
     if (!designSystemId && selectableAdapters.length === 1) {
@@ -156,7 +157,7 @@ export function LocalAgentJourneyImportForm({
       setActiveRun(snap);
       setLiveSnap(snap);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -173,7 +174,7 @@ export function LocalAgentJourneyImportForm({
       }
       await startWithFolder(client.id, folder);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
       setBusyClientId(null);
     }
   };

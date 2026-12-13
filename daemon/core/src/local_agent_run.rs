@@ -86,7 +86,7 @@ pub struct LocalAgentTaskOptions {
     pub prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clear_pending_edits: Option<bool>,
-    /// Design-system import from a repository: its full https address. The
+    /// Design-system import from a repository: its full https, http or SSH address. The
     /// repository is cloned before the agent starts, and the agent writes the
     /// address into `statecraft.yaml`. See [`repo_to_fetch`] and [`fetch_repo`].
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -222,32 +222,28 @@ fn change_request_steps(cr: &ChangeRequestOptions) -> String {
 }
 
 /// Where a repository given by address is cloned for a coding-agent import:
-/// `~/.statecraft/repos/<host>/<path>`, named from the address as given.
+/// `~/.statecraft/repos/<host name>/<path>`. The folder is named from the
+/// parsed host name and path, so the https and SSH addresses of one repository
+/// (`https://github.com/acme/ui` and `git@github.com:acme/ui.git`) share it.
+/// The address rules are [`crate::git_address::parse_repo_address`].
 fn repo_folder_for(url: &str) -> Result<PathBuf> {
-    let rest = url
-        .trim()
-        .strip_prefix("https://")
-        .ok_or_else(|| anyhow::anyhow!("Give the repository's full https address, for example https://github.com/acme/ui."))?;
-    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
-    let parts: Vec<&str> = rest.split('/').filter(|p| !p.is_empty()).collect();
-    let safe = |p: &&str| *p != "." && *p != ".." && !p.contains(['\\', ':', '@', '?', '#']);
-    // The host, then at least an owner and a name.
-    if parts.len() < 3 || !parts.iter().all(safe) {
-        bail!("Give the repository's full https address, for example https://github.com/acme/ui.");
-    }
+    let address = crate::git_address::parse_repo_address(url, crate::git_address::GitHostOptions::local())
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let home = directories::BaseDirs::new()
         .map(|b| b.home_dir().to_path_buf())
         .ok_or_else(|| anyhow::anyhow!("no home folder"))?;
-    let mut dir = home.join(".statecraft").join("repos");
-    for p in parts {
+    // An IPv6 host name keeps no brackets or colons in a folder name.
+    let host = address.parts.hostname.trim_start_matches('[').trim_end_matches(']').replace(':', "-");
+    let mut dir = home.join(".statecraft").join("repos").join(host);
+    for p in address.path.split('/') {
         dir.push(p);
     }
     Ok(dir)
 }
 
 /// Can a repository at this address be fetched for a coding-agent import?
-/// The same rules `repo_folder_for` applies: an https address with an owner
-/// and a name, and no path part that could leave the clone folder.
+/// The same rules `repo_folder_for` applies: an https, http or SSH address
+/// with an owner and a name, and no path part that could leave the clone folder.
 pub fn is_fetchable_repo_url(url: &str) -> bool {
     repo_folder_for(url).is_ok()
 }
@@ -3713,14 +3709,31 @@ mod tests {
     }
 
     #[test]
-    fn repo_folder_rejects_addresses_that_are_not_plain_https() {
+    fn https_and_ssh_addresses_of_one_repository_share_a_folder() {
+        let https = repo_folder_for("https://github.com/twentyhq/twenty").unwrap();
+        for other in [
+            "git@github.com:twentyhq/twenty.git",
+            "ssh://git@github.com/twentyhq/twenty.git",
+            "ssh://git@GitHub.com:22/twentyhq/twenty",
+            "http://github.com/twentyhq/twenty.git/",
+        ] {
+            assert_eq!(repo_folder_for(other).unwrap(), https, "{other}");
+        }
+        assert!(https.ends_with(".statecraft/repos/github.com/twentyhq/twenty"));
+    }
+
+    #[test]
+    fn repo_folder_rejects_addresses_that_are_not_plain_repository_addresses() {
         for bad in [
             "github.com/acme/ui",
-            "http://github.com/acme/ui",
             "https://github.com",
+            "https://github.com/acme",
             "https://github.com/../etc",
             "https://user@github.com/acme/ui",
             "https://github.com/acme/ui?x=1",
+            "git@github.com:/abs/path.git",
+            "http://169.254.169.254/acme/ui",
+            "ftp://github.com/acme/ui",
         ] {
             assert!(repo_folder_for(bad).is_err(), "{bad}");
         }

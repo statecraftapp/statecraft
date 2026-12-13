@@ -263,3 +263,15 @@ export function translateError(err: unknown, fallback?: string): TranslatedError
     raw: err,
   };
 }
+
+/**
+ * An error from this computer's own Statecraft server or desktop app, such as
+ * a coding agent that could not start. That server writes its error text for
+ * people to read, so show it under `title` in place of a general message.
+ */
+export function translateLocalError(err: unknown, title: string): TranslatedError {
+  const translated = translateError(err);
+  if (translated.code !== 'INTERNAL') return translated;
+  const text = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  return { code: 'INTERNAL', title, message: text.trim() || 'Try again.', raw: err };
+}

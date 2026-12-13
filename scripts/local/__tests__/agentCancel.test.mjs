@@ -121,3 +121,27 @@ test('stopping the stack stops running agents and their children', { skip: proce
   assert.equal(alive(pids.agent), false);
   assert.equal(alive(pids.child), false);
 });
+
+test('an import accepts an SSH address and says why a bad address is refused', { skip: process.platform === 'win32' }, async (t) => {
+  const { port } = await setUp(t, {});
+  const started = await post(port, '/local/machine/agent-import/start', {
+    client: 'claude-code',
+    task: { kind: 'design_system_import', repoUrl: 'git@github.com:twentyhq/twenty.git' },
+  });
+  assert.equal(started.state, 'running');
+  await post(port, '/local/machine/agent-import/cancel', { runId: started.runId });
+
+  for (const [repoUrl, why] of [
+    ['https://github.com/acme', /repository path/],
+    ['http://169.254.169.254/acme/ui', /metadata/],
+    ['https://user:secret@github.com/acme/ui', /sign-in details/],
+  ]) {
+    const res = await fetch(`http://127.0.0.1:${port}/local/machine/agent-import/start`, {
+      method: 'POST',
+      headers: { origin: ORIGIN, authorization: `Bearer ${SECRET}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ client: 'claude-code', task: { kind: 'design_system_import', repoUrl } }),
+    });
+    assert.equal(res.status, 400, repoUrl);
+    assert.match((await res.json()).error, why, repoUrl);
+  }
+});

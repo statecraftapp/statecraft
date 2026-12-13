@@ -1,0 +1,1762 @@
+{
+  "//": "Shared cases for the git address rules. convex/lib/ssrfGuard.ts, daemon/core/src/git_address.rs and scripts/local/lib/gitAddress.mjs all test against this file, so the 3 copies of the rules stay in step. Change a rule in all 3 places and add a case here.",
+  "parseGitHost": [
+    {
+      "input": "gitlab.com",
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.com",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "GitLab.COM.",
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.com",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "https://gitlab.com/",
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.com",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "git.acme.com:8443",
+      "expect": {
+        "transport": "https",
+        "hostname": "git.acme.com",
+        "port": "8443",
+        "user": ""
+      }
+    },
+    {
+      "input": "https://git.acme.com:443",
+      "expect": {
+        "transport": "https",
+        "hostname": "git.acme.com",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "http://localhost:3000",
+      "expect": {
+        "transport": "http",
+        "hostname": "localhost",
+        "port": "3000",
+        "user": ""
+      }
+    },
+    {
+      "input": "http://localhost:80",
+      "expect": {
+        "transport": "http",
+        "hostname": "localhost",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "ssh://git@github.com",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "github.com",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@github.com:22",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "github.com",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://deploy.bot@git.corp:2222",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "git.corp",
+        "port": "2222",
+        "user": "deploy.bot"
+      }
+    },
+    {
+      "input": "ssh://github.com",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "github.com",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "ssh://bad%20user@host",
+      "expect": null
+    },
+    {
+      "input": "ssh://%67it@host",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "host",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://%zz@host",
+      "expect": null
+    },
+    {
+      "input": "https://[::1]:8080",
+      "expect": {
+        "transport": "https",
+        "hostname": "[::1]",
+        "port": "8080",
+        "user": ""
+      }
+    },
+    {
+      "input": "http://[fe80::1]",
+      "expect": {
+        "transport": "http",
+        "hostname": "[fe80::1]",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "https://2130706433",
+      "expect": {
+        "transport": "https",
+        "hostname": "127.0.0.1",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "https://0x7f.1",
+      "expect": {
+        "transport": "https",
+        "hostname": "127.0.0.1",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "",
+      "expect": null
+    },
+    {
+      "input": "   ",
+      "expect": null
+    },
+    {
+      "input": "http://",
+      "expect": {
+        "transport": "https",
+        "hostname": "http",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "gitlab.com/group",
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.com",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "ftp://gitlab.com",
+      "expect": {
+        "transport": "https",
+        "hostname": "ftp",
+        "port": "",
+        "user": ""
+      }
+    },
+    {
+      "input": "exa mple.com",
+      "expect": null
+    },
+    {
+      "input": "HTTPS://GitLab.com",
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.com",
+        "port": "",
+        "user": ""
+      }
+    }
+  ],
+  "normalizeGitHost": [
+    {
+      "input": "gitlab.com",
+      "expect": "gitlab.com"
+    },
+    {
+      "input": "GitLab.COM.",
+      "expect": "gitlab.com"
+    },
+    {
+      "input": "https://gitlab.com/",
+      "expect": "gitlab.com"
+    },
+    {
+      "input": "git.acme.com:8443",
+      "expect": "git.acme.com:8443"
+    },
+    {
+      "input": "https://git.acme.com:443",
+      "expect": "git.acme.com"
+    },
+    {
+      "input": "http://localhost:3000",
+      "expect": "http://localhost:3000"
+    },
+    {
+      "input": "http://localhost:80",
+      "expect": "http://localhost"
+    },
+    {
+      "input": "ssh://git@github.com",
+      "expect": "ssh://git@github.com"
+    },
+    {
+      "input": "ssh://git@github.com:22",
+      "expect": "ssh://git@github.com"
+    },
+    {
+      "input": "ssh://deploy.bot@git.corp:2222",
+      "expect": "ssh://deploy.bot@git.corp:2222"
+    },
+    {
+      "input": "ssh://github.com",
+      "expect": "ssh://github.com"
+    },
+    {
+      "input": "ssh://bad%20user@host",
+      "expect": null
+    },
+    {
+      "input": "ssh://%67it@host",
+      "expect": "ssh://git@host"
+    },
+    {
+      "input": "ssh://%zz@host",
+      "expect": null
+    },
+    {
+      "input": "https://[::1]:8080",
+      "expect": "[::1]:8080"
+    },
+    {
+      "input": "http://[fe80::1]",
+      "expect": "http://[fe80::1]"
+    },
+    {
+      "input": "https://2130706433",
+      "expect": "127.0.0.1"
+    },
+    {
+      "input": "https://0x7f.1",
+      "expect": "127.0.0.1"
+    },
+    {
+      "input": "",
+      "expect": null
+    },
+    {
+      "input": "   ",
+      "expect": null
+    },
+    {
+      "input": "http://",
+      "expect": "http"
+    },
+    {
+      "input": "gitlab.com/group",
+      "expect": "gitlab.com"
+    },
+    {
+      "input": "ftp://gitlab.com",
+      "expect": "ftp"
+    },
+    {
+      "input": "exa mple.com",
+      "expect": null
+    },
+    {
+      "input": "HTTPS://GitLab.com",
+      "expect": "gitlab.com"
+    }
+  ],
+  "checkGitHost": [
+    {
+      "input": "gitlab.com",
+      "opts": {},
+      "ok": true
+    },
+    {
+      "input": "gitlab.com",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "gitlab.com",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "git.acme.com:8443",
+      "opts": {},
+      "ok": true
+    },
+    {
+      "input": "git.acme.com:8443",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "git.acme.com:8443",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://localhost:3000",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "http://localhost:3000",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://localhost:3000",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://10.0.0.5:8080",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "http://10.0.0.5:8080",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://10.0.0.5:8080",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://169.254.169.254",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "http://169.254.169.254",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "http://169.254.169.254",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://metadata.google.internal",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://metadata.google.internal",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://metadata.google.internal",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "ssh://git@github.com",
+      "opts": {},
+      "ok": false,
+      "reason": "bad_scheme"
+    },
+    {
+      "input": "ssh://git@github.com",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "bad_scheme"
+    },
+    {
+      "input": "ssh://git@github.com",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "gitlab.com/group",
+      "opts": {},
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "gitlab.com/group",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "gitlab.com/group",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "user@gitlab.com",
+      "opts": {},
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "user@gitlab.com",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "user@gitlab.com",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "https://gitlab.com?x=1",
+      "opts": {},
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "https://gitlab.com?x=1",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "https://gitlab.com?x=1",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "ftp://gitlab.com",
+      "opts": {},
+      "ok": false,
+      "reason": "bad_scheme"
+    },
+    {
+      "input": "ftp://gitlab.com",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "bad_scheme"
+    },
+    {
+      "input": "ftp://gitlab.com",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "bad_scheme"
+    },
+    {
+      "input": "https://192.168.1.10",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://192.168.1.10",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://192.168.1.10",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://[::ffff:127.0.0.1]",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://[::ffff:127.0.0.1]",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://[::ffff:127.0.0.1]",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://[fd00:ec2::254]",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://[fd00:ec2::254]",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://[fd00:ec2::254]",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://2130706433",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://2130706433",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://2130706433",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "git.corp",
+      "opts": {},
+      "ok": true
+    },
+    {
+      "input": "git.corp",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "git.corp",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://gitea.local:3000",
+      "opts": {},
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://gitea.local:3000",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "https://gitea.local:3000",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "",
+      "opts": {},
+      "ok": false,
+      "reason": "no_host"
+    },
+    {
+      "input": "",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "no_host"
+    },
+    {
+      "input": "",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "no_host"
+    },
+    {
+      "input": " https://gitlab.com/ ",
+      "opts": {},
+      "ok": true
+    },
+    {
+      "input": " https://gitlab.com/ ",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": " https://gitlab.com/ ",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://git.corp:8080",
+      "opts": {},
+      "ok": true
+    },
+    {
+      "input": "http://git.corp:8080",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": true
+    },
+    {
+      "input": "http://git.corp:8080",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    }
+  ],
+  "hostClass": [
+    {
+      "host": "localhost",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "api.localhost",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "printer.local",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "svc.internal",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "metadata",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "metadata.google.internal",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "x.metadata.google.internal",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "169.254.169.254",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "169.254.1.1",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "0.0.0.0",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "10.1.2.3",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "127.0.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "172.16.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "172.31.255.255",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "172.32.0.1",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "192.168.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "100.64.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "100.128.0.1",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "224.0.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "8.8.8.8",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "1.1.1.1",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "256.1.1.1",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "::1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "[::1]",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "::",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "fc00::1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "fd12:3456::1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "fe80::1",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "::ffff:127.0.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "::ffff:7f00:1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "::ffff:8.8.8.8",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "::ffff:169.254.169.254",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "::127.0.0.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "64:ff9b::a00:1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "64:ff9b::808:808",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "fd00:ec2::254",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "2606:4700::1111",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "zz::1",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "github.com",
+      "private": false,
+      "metadata": false
+    },
+    {
+      "host": "GITHUB.COM",
+      "private": false,
+      "metadata": false
+    }
+  ],
+  "repoAddress": [
+    {
+      "input": "https://github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui",
+      "opts": {},
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui.git/",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui.git/",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui.git/",
+      "opts": {},
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://GitLab.example.com/acme/design/ui.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.example.com",
+        "port": "",
+        "user": "",
+        "host": "gitlab.example.com",
+        "path": "acme/design/ui"
+      }
+    },
+    {
+      "input": "https://GitLab.example.com/acme/design/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.example.com",
+        "port": "",
+        "user": "",
+        "host": "gitlab.example.com",
+        "path": "acme/design/ui"
+      }
+    },
+    {
+      "input": "https://GitLab.example.com/acme/design/ui.git",
+      "opts": {},
+      "expect": {
+        "transport": "https",
+        "hostname": "gitlab.example.com",
+        "port": "",
+        "user": "",
+        "host": "gitlab.example.com",
+        "path": "acme/design/ui"
+      }
+    },
+    {
+      "input": "http://localhost:3000/acme/ui.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "http",
+        "hostname": "localhost",
+        "port": "3000",
+        "user": "",
+        "host": "http://localhost:3000",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "http://localhost:3000/acme/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "http",
+        "hostname": "localhost",
+        "port": "3000",
+        "user": "",
+        "host": "http://localhost:3000",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "http://localhost:3000/acme/ui.git",
+      "opts": {},
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "https://git.corp:8443/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "git.corp",
+        "port": "8443",
+        "user": "",
+        "host": "git.corp:8443",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://git.corp:8443/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "git.corp",
+        "port": "8443",
+        "user": "",
+        "host": "git.corp:8443",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://git.corp:8443/acme/ui",
+      "opts": {},
+      "expect": {
+        "transport": "https",
+        "hostname": "git.corp",
+        "port": "8443",
+        "user": "",
+        "host": "git.corp:8443",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "git@github.com:twentyhq/twenty.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "git@github.com:twentyhq/twenty.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "ssh",
+        "hostname": "github.com",
+        "port": "",
+        "user": "git",
+        "host": "ssh://git@github.com",
+        "path": "twentyhq/twenty"
+      }
+    },
+    {
+      "input": "git@github.com:twentyhq/twenty.git",
+      "opts": {},
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@github.com/twentyhq/twenty.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@github.com/twentyhq/twenty.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "ssh",
+        "hostname": "github.com",
+        "port": "",
+        "user": "git",
+        "host": "ssh://git@github.com",
+        "path": "twentyhq/twenty"
+      }
+    },
+    {
+      "input": "ssh://git@github.com/twentyhq/twenty.git",
+      "opts": {},
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@Git.Corp:2222/acme/design/ui.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@Git.Corp:2222/acme/design/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "ssh",
+        "hostname": "git.corp",
+        "port": "2222",
+        "user": "git",
+        "host": "ssh://git@git.corp:2222",
+        "path": "acme/design/ui"
+      }
+    },
+    {
+      "input": "ssh://git@Git.Corp:2222/acme/design/ui.git",
+      "opts": {},
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@github.com:22/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@github.com:22/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "ssh",
+        "hostname": "github.com",
+        "port": "",
+        "user": "git",
+        "host": "ssh://git@github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "ssh://git@github.com:22/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "git@github.com:/abs/path.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "git@github.com:/abs/path.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "git@github.com:/abs/path.git",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "github.com/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "ftp://github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ftp://github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ftp://github.com/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "https://user:secret@github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://user:secret@github.com/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://user:secret@github.com/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "http://user@git.corp/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "http://user@git.corp/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "http://user@git.corp/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui?tab=code",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui?tab=code",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui?tab=code",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui#readme",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui#readme",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui#readme",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "https://github.com/acme",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme",
+      "opts": {},
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://gitlab.com/",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://gitlab.com/",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://gitlab.com/",
+      "opts": {},
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/../etc",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/../etc",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/../etc",
+      "opts": {},
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/../ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/../ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/../ui",
+      "opts": {},
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/.hidden",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/.hidden",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/.hidden",
+      "opts": {},
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui%20x",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui%20x",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "https://github.com/acme/ui%20x",
+      "opts": {},
+      "expect": {
+        "error": "no_path"
+      }
+    },
+    {
+      "input": "ssh://git@169.254.169.254/acme/ui.git",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "ssh://git@169.254.169.254/acme/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "ssh://git@169.254.169.254/acme/ui.git",
+      "opts": {},
+      "expect": {
+        "error": "bad_scheme"
+      }
+    },
+    {
+      "input": "http://169.254.169.254/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "http://169.254.169.254/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "http://169.254.169.254/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "https://10.0.0.5/acme/ui",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "10.0.0.5",
+        "port": "",
+        "user": "",
+        "host": "10.0.0.5",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://10.0.0.5/acme/ui",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "10.0.0.5",
+        "port": "",
+        "user": "",
+        "host": "10.0.0.5",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "https://10.0.0.5/acme/ui",
+      "opts": {},
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "",
+      "opts": {},
+      "expect": {
+        "error": "not_a_url"
+      }
+    },
+    {
+      "input": "  https://github.com/acme/ui  ",
+      "opts": {
+        "allowPrivate": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "  https://github.com/acme/ui  ",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "  https://github.com/acme/ui  ",
+      "opts": {},
+      "expect": {
+        "transport": "https",
+        "hostname": "github.com",
+        "port": "",
+        "user": "",
+        "host": "github.com",
+        "path": "acme/ui"
+      }
+    }
+  ]
+}

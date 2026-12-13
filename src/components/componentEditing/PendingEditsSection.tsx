@@ -42,6 +42,7 @@ import { Link, useNavigate } from '@tanstack/react-router'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { useErrorState } from '../../hooks/useErrorState'
+import { translateLocalError } from '../../utils/errorMessages'
 import {
   bindDesignSystemFolder,
   canImportFolder,
@@ -150,7 +151,7 @@ export function PendingEditsSection({
       })
       setAgentRun(snap)
     } catch (e) {
-      agentErr.handleError(e, 'Could not start coding agent')
+      agentErr.setError(translateLocalError(e, 'Could not start coding agent'))
     } finally {
       setBusyClientId(null)
     }
@@ -172,7 +173,7 @@ export function PendingEditsSection({
       }).catch(() => undefined)
       await startAgentWithFolder(client.id, folder)
     } catch (e) {
-      agentErr.handleError(e, 'Could not start coding agent')
+      agentErr.setError(translateLocalError(e, 'Could not start coding agent'))
       setBusyClientId(null)
     }
   }

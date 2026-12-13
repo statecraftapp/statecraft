@@ -40,6 +40,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { gitHostOptions, parseRepoAddress } from './gitAddress.mjs';
 import { stopProcessGroup } from './processGroup.mjs';
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -907,10 +908,10 @@ export function createLocalApi({
       if (rawFolder) {
         folder = await check(rawFolder);
       } else if (taskKind === 'design_system_import' && typeof task?.repoUrl === 'string') {
-        // The run clones the repository first and shows its progress.
-        if (!/^https:\/\/\S+\/\S+$/.test(task.repoUrl.trim())) {
-          throw new ApiError(400, 'Give the repository’s full https address');
-        }
+        // The run clones the repository first and shows its progress. This
+        // editor runs on one machine, so git may use the user's own SSH setup.
+        const address = parseRepoAddress(task.repoUrl, { ...gitHostOptions(env ?? process.env), allowSsh: true });
+        if (!address.ok) throw new ApiError(400, address.message);
       } else if (taskKind !== 'editor_chat' && taskKind !== 'handoff_plan' && !WORKER_TASK_KINDS.has(taskKind)) {
         throw new ApiError(400, 'Choose a repository folder first');
       }

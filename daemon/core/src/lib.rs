@@ -26,6 +26,7 @@ pub mod folder_claims;
 pub mod folder_apply;
 pub mod folder_serve;
 pub mod folder_sources;
+pub mod git_address;
 pub mod handoff_copy;
 pub mod importer;
 pub mod jsx_sanitize;

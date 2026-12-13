@@ -5,6 +5,7 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { useProject } from '../../store/ProjectContext';
 import { useErrorState } from '../../hooks/useErrorState';
+import { translateLocalError } from '../../utils/errorMessages';
 import { folderImportPlace } from '../../lib/folderImport';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { DEFAULT_ASSETS_FOLDER, normaliseAssetsFolder } from '../../../convex/lib/handoffImages';
@@ -267,7 +268,7 @@ export const HandoffModal: React.FC<{
       });
       setAgentRun(snap);
     } catch (e) {
-      agentErr.handleError(e, 'Could not start coding agent');
+      agentErr.setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -289,7 +290,7 @@ export const HandoffModal: React.FC<{
       }
       await startAgentHandoff(client.id, folder);
     } catch (e) {
-      agentErr.handleError(e, 'Could not start coding agent');
+      agentErr.setError(translateLocalError(e, 'Could not start coding agent'));
       setBusyClientId(null);
     }
   };

@@ -48,6 +48,9 @@ tracing-appender = "0.2"
 # broken release. Pulled in via `tracing-appender` and `tauri`/`cookie`.
 time = "=0.3.47"
 uuid = { version = "1", features = ["v4"] }
+# WHATWG URL parsing, the same standard as JavaScript `new URL`, so the git
+# address rules read input the same way in Rust and TypeScript.
+url = "2"
 yrs = "0.23"
 keyring = "3"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }

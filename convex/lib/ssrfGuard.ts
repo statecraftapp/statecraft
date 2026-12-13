@@ -72,7 +72,8 @@ export interface SsrfCheck {
     | 'no_host'
     | 'private_host'
     | 'blocked_port'
-    | 'insecure_http';
+    | 'insecure_http'
+    | 'no_path';
   message?: string;
 }
 
@@ -235,7 +236,11 @@ export function parseGitHost(rawHost: string): GitHostParts | null {
   const port = url.port && url.port !== DEFAULT_PORT[transport] ? url.port : '';
   let user = '';
   if (transport === 'ssh' && url.username) {
-    user = decodeURIComponent(url.username);
+    try {
+      user = decodeURIComponent(url.username);
+    } catch {
+      return null;
+    }
     if (!/^[A-Za-z0-9._-]+$/.test(user)) return null;
   }
   return { transport, hostname, port, user };
@@ -277,6 +282,86 @@ export function gitHostBaseUrl(host: string): string {
   const port = p.port ? `:${p.port}` : '';
   const user = p.user ? `${p.user}@` : '';
   return `${p.transport}://${user}${p.hostname}${port}`;
+}
+
+/**
+ * Turn an SSH address in scp form (`git@host:org/repo.git`) into the
+ * equivalent `ssh://` URL. Other input is returned trimmed and unchanged.
+ */
+export function scpToSshUrl(raw: string): string {
+  const m = /^([A-Za-z0-9._-]+)@([^/:\s]+):(?!\/)(\S+)$/.exec(raw.trim());
+  return m ? `ssh://${m[1]}@${m[2]}/${m[3]}` : raw.trim();
+}
+
+/** A repository address read by `parseRepoAddress`. */
+export interface RepoAddress extends GitHostParts {
+  /** The host in the stored form `normalizeGitHost` gives. */
+  host: string;
+  /** The repository path, with no `.git` and no slashes at either end. */
+  path: string;
+}
+
+export type RepoAddressResult = ({ ok: true } & RepoAddress) | (SsrfCheck & { ok: false });
+
+/**
+ * Read a full repository address: `https://host/org/repo`, `http://host:3000/org/repo`,
+ * `ssh://git@host/org/repo.git` or `git@host:org/repo.git`. SSH addresses need
+ * `allowSsh`. The host goes through `checkGitHostForSsrf`, and the path must be
+ * 2 or more segments of letters, digits, `.`, `_` and `-`.
+ *
+ * The daemon (`daemon/core/src/git_address.rs`) and the local editor server
+ * (`scripts/local/lib/gitAddress.mjs`) carry copies of these rules. All 3 run
+ * the cases in `daemon/core/src/git_address_cases.json`.
+ */
+export function parseRepoAddress(raw: string, opts: SsrfOptions = {}): RepoAddressResult {
+  const fail = (reason: NonNullable<SsrfCheck['reason']>, message: string): RepoAddressResult => ({
+    ok: false,
+    reason,
+    message,
+  });
+  let url: URL;
+  try {
+    url = new URL(scpToSshUrl(raw));
+  } catch {
+    return fail('not_a_url', 'Give the full address, for example https://github.com/acme/ui.');
+  }
+  const scheme = url.protocol.replace(/:$/, '');
+  if (scheme !== 'https' && scheme !== 'http' && scheme !== 'ssh') {
+    return fail('bad_scheme', 'Give an https, http or SSH address, for example https://github.com/acme/ui.');
+  }
+  if (scheme === 'ssh' && !opts.allowSsh) {
+    return fail(
+      'bad_scheme',
+      'This server cannot use SSH addresses. Give the https address, for example https://github.com/acme/ui.',
+    );
+  }
+  if ((scheme !== 'ssh' && url.username) || url.password || url.search || url.hash) {
+    return fail('not_a_url', 'Give a plain address with no sign-in details, for example https://github.com/acme/ui.');
+  }
+  const rawHost = `${scheme}://${scheme === 'ssh' && url.username ? `${url.username}@` : ''}${url.host}`;
+  const guard = checkGitHostForSsrf(rawHost, opts);
+  if (!guard.ok) return { ...guard, ok: false };
+  const parts = parseGitHost(rawHost);
+  const host = normalizeGitHost(rawHost);
+  if (!parts || !host) return fail('not_a_url', 'Give the full address, for example https://github.com/acme/ui.');
+  const path = repoPathOf(url.pathname);
+  if (!path) {
+    return fail('no_path', 'The address must include the repository path, for example https://gitlab.com/acme/ui.');
+  }
+  return { ok: true, ...parts, host, path };
+}
+
+// A path of 2 to 20 segments. Each starts and ends with a letter or digit and
+// holds only letters, digits, `.`, `_` and `-`, so `..` and shell characters
+// cannot get through. The same rule as `parseRepoPath` in `repoPath.ts`, kept
+// here so this module stays dependency-free.
+function repoPathOf(pathname: string): string | null {
+  const trimmed = pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+  if (!trimmed || trimmed.length > 512) return null;
+  const segments = trimmed.split('/');
+  if (segments.length < 2 || segments.length > 20) return null;
+  const ok = segments.every((s) => /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(s));
+  return ok ? trimmed : null;
 }
 
 // True when `host` is a loopback, private, link-local or metadata address,
