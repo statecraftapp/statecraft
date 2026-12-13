@@ -22,6 +22,14 @@ test('an error with no text asks the user to try again', () => {
   assert.equal(translateLocalError(new Error('  '), 'Could not start coding agent').message, 'Try again.');
 });
 
+test('a local error that says something was not found keeps its own text', () => {
+  const text =
+    'Claude Code CLI executable was not found on this machine. Install `claude` first, then try again.';
+  const err = translateLocalError(new Error(text), 'Could not start coding agent');
+  assert.equal(err.title, 'Could not start coding agent');
+  assert.equal(err.message, text);
+});
+
 test('a known error keeps its usual wording', () => {
   assert.equal(translateLocalError(new Error('Not authenticated'), 'Could not start coding agent').code, 'UNAUTHENTICATED');
 });

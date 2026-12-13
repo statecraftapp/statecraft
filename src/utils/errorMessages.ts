@@ -184,7 +184,14 @@ function fromAppErrorData(data: AppErrorData, raw?: unknown): TranslatedError {
 // calls. Maps the known message strings to a friendly TranslatedError so the
 // UI never has to render raw backend text. Order matters: more specific
 // matches come first.
-function fromLegacyMessage(message: string, raw: unknown): TranslatedError | null {
+/**
+ * `generic` turns on the patterns that match any text, such as
+ * "<words> not found". They are for Convex's own messages. A local server's
+ * text is written for people, and those patterns would replace it: "Claude
+ * Code CLI executable was not found…" became a "not found" message that lost
+ * the install instruction.
+ */
+function fromLegacyMessage(message: string, raw: unknown, generic = true): TranslatedError | null {
   if (/Not authenticated/i.test(message)) {
     return fromAppErrorData({ code: 'UNAUTHENTICATED', action: 'sign-in' }, raw);
   }
@@ -225,6 +232,7 @@ function fromLegacyMessage(message: string, raw: unknown): TranslatedError | nul
   if (/Token .*not recognized|Invalid token|Token lacks/i.test(message)) {
     return fromAppErrorData({ code: 'TOKEN_INVALID' }, raw);
   }
+  if (!generic) return null;
   const notFoundMatch = /(\w[\w\s-]*?) not found/i.exec(message);
   if (notFoundMatch) {
     const noun = notFoundMatch[1].trim().toLowerCase();
@@ -270,8 +278,13 @@ export function translateError(err: unknown, fallback?: string): TranslatedError
  * people to read, so show it under `title` in place of a general message.
  */
 export function translateLocalError(err: unknown, title: string): TranslatedError {
-  const translated = translateError(err);
-  if (translated.code !== 'INTERNAL') return translated;
+  if (err instanceof ConvexError) {
+    const translated = translateError(err);
+    if (translated.code !== 'INTERNAL') return translated;
+  }
   const text = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  // Only the exact messages Convex sends, such as "Not authenticated".
+  const known = fromLegacyMessage(text, err, false);
+  if (known) return known;
   return { code: 'INTERNAL', title, message: text.trim() || 'Try again.', raw: err };
 }
