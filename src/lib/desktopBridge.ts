@@ -456,6 +456,12 @@ export function getSetupCommand(runId: string): Promise<SetupCommandRun | null> 
   return tauriInvoke<SetupCommandRun | null>('get_setup_command', { runId })
 }
 
+/** Stop a run from `startSetupCommand` and everything its command started.
+ * Resolves with the run once it has stopped. */
+export function cancelSetupCommand(runId: string): Promise<SetupCommandRun | null> {
+  return tauriInvoke<SetupCommandRun | null>('cancel_setup_command', { runId })
+}
+
 export function unregisterLiveSource(
   workspaceId: string,
   slug: string,

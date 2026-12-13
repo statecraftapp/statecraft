@@ -189,6 +189,17 @@ export async function getSetupCommand(runId: string): Promise<SetupCommandRun | 
   return run
 }
 
+/** Stop a run from `startSetupCommand` and everything its command started.
+ * Resolves with the run once it has stopped. */
+export async function cancelSetupCommand(runId: string): Promise<SetupCommandRun | null> {
+  if (isDesktop()) return desktop.cancelSetupCommand(runId)
+  const { run } = await localApiPost<{ run: SetupCommandRun | null }>(
+    'machine/setup-command/cancel',
+    { runId },
+  )
+  return run
+}
+
 export function unregisterLiveSource(
   workspaceId: string,
   slug: string,

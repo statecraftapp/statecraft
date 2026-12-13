@@ -2222,7 +2222,7 @@ pub fn trigger_live_build(
 #[serde(rename_all = "camelCase")]
 pub struct SetupCommandRun {
     pub run_id: String,
-    /// `running`, `succeeded` or `failed`.
+    /// `running`, `succeeded`, `failed` or `cancelled`.
     pub state: &'static str,
     /// The command's output so far, one line per entry.
     pub output: Vec<String>,
@@ -2240,6 +2240,8 @@ struct SetupRunEntry {
     cwd: PathBuf,
     /// The order the run finished in. `None` while it runs.
     finished: Option<u64>,
+    /// Stops the command. Taken when the user cancels.
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// The setup command runs this app started. One folder runs one command at
@@ -2263,9 +2265,30 @@ impl SetupRuns {
         let run = SetupCommandRun { run_id: run_id.to_string(), state: "running", output: Vec::new(), error: None };
         self.runs.insert(
             run_id.to_string(),
-            SetupRunEntry { run: run.clone(), cwd: cwd.to_path_buf(), finished: None },
+            SetupRunEntry { run: run.clone(), cwd: cwd.to_path_buf(), finished: None, cancel: None },
         );
         Ok(run)
+    }
+
+    /// Keep the sender that stops a run's command.
+    fn set_cancel(&mut self, run_id: &str, cancel: tokio::sync::oneshot::Sender<()>) {
+        if let Some(e) = self.runs.get_mut(run_id) {
+            e.cancel = Some(cancel);
+        }
+    }
+
+    /// Ask a running command to stop. Returns `false` for a run that is
+    /// unknown or has finished.
+    fn request_cancel(&mut self, run_id: &str) -> bool {
+        match self.runs.get_mut(run_id) {
+            Some(e) if e.finished.is_none() => {
+                if let Some(cancel) = e.cancel.take() {
+                    let _ = cancel.send(());
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     fn push_line(&mut self, run_id: &str, line: &str) {
@@ -2285,6 +2308,7 @@ impl SetupRuns {
             e.finished = Some(self.finished_count);
             e.run.state = state;
             e.run.error = error;
+            e.cancel = None;
         }
         let mut finished: Vec<(u64, String)> =
             self.runs.iter().filter_map(|(id, e)| e.finished.map(|n| (n, id.clone()))).collect();
@@ -2373,13 +2397,30 @@ pub async fn start_setup_command(
         }
     };
     let run_id = random_token();
-    let run = setup_runs().begin(&run_id, &cmd.cwd, &cmd.command)?;
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let run = {
+        let mut runs = setup_runs();
+        let run = runs.begin(&run_id, &cmd.cwd, &cmd.command)?;
+        runs.set_cancel(&run_id, cancel_tx);
+        run
+    };
     tracing::info!("running `{}` in {}", cmd.command, cmd.cwd.display());
     tauri::async_runtime::spawn(async move {
         let id = run_id.clone();
-        let result = setup_command::run(&cmd, &manifest, |line| setup_runs().push_line(&id, line)).await;
+        // A dropped sender is not a cancel. Only `send` stops the command.
+        let cancel = async move {
+            if cancel_rx.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let result =
+            setup_command::run_cancellable(&cmd, &manifest, cancel, |line| setup_runs().push_line(&id, line)).await;
         match result {
-            Ok(true) => {
+            Ok(setup_command::RunOutcome::Cancelled) => {
+                tracing::info!("cancelled `{}` in {}", cmd.command, cmd.cwd.display());
+                setup_runs().finish(&run_id, "cancelled", None);
+            }
+            Ok(setup_command::RunOutcome::Succeeded) => {
                 setup_runs().finish(&run_id, "succeeded", None);
                 if let Some((workspace_id, slug)) = registered {
                     if let Err(e) = core_manual_trigger::touch_entry_for_slug(&workspace_id, &slug) {
@@ -2388,7 +2429,7 @@ pub async fn start_setup_command(
                     let _ = app.emit("live-sources-changed", ());
                 }
             }
-            Ok(false) => setup_runs().finish(&run_id, "failed", None),
+            Ok(setup_command::RunOutcome::Failed) => setup_runs().finish(&run_id, "failed", None),
             Err(e) => setup_runs().finish(&run_id, "failed", Some(format!("Could not start `{}`: {e}", cmd.command))),
         }
     });
@@ -2399,6 +2440,28 @@ pub async fn start_setup_command(
 #[tauri::command]
 pub fn get_setup_command(run_id: String) -> Option<SetupCommandRun> {
     setup_runs().get(&run_id)
+}
+
+/// Stop a run started by `start_setup_command`. Core sends SIGTERM to the
+/// command's whole process group, then SIGKILL after a short wait. Returns
+/// the run once it has stopped, or `None` for an unknown run. A run that has
+/// already finished is returned as it is.
+#[tauri::command]
+pub async fn cancel_setup_command(run_id: String) -> Option<SetupCommandRun> {
+    use statecraft_sync_core::setup_command::SETUP_STOP_GRACE;
+    if !setup_runs().request_cancel(&run_id) {
+        return setup_runs().get(&run_id);
+    }
+    // Core stops the group within SETUP_STOP_GRACE, or soon after SIGKILL.
+    let deadline = tokio::time::Instant::now() + SETUP_STOP_GRACE + std::time::Duration::from_secs(5);
+    loop {
+        let run = setup_runs().get(&run_id);
+        let running = run.as_ref().is_some_and(|r| r.state == "running");
+        if !running || tokio::time::Instant::now() >= deadline {
+            return run;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(test)]
@@ -2437,6 +2500,25 @@ mod setup_run_tests {
         assert!(runs.get("run-5").is_some());
         // A running command is never removed.
         assert_eq!(runs.get("still-running").map(|r| r.state), Some("running"));
+    }
+
+    #[test]
+    fn cancel_reaches_only_a_running_command() {
+        let mut runs = SetupRuns::default();
+        runs.begin("a", Path::new("/repo"), "npm install").unwrap();
+        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+        runs.set_cancel("a", tx);
+        assert!(runs.request_cancel("a"));
+        assert_eq!(rx.try_recv(), Ok(()), "the command was told to stop");
+        // The run reads as running until its process group has gone.
+        assert_eq!(runs.get("a").map(|r| r.state), Some("running"));
+        runs.finish("a", "cancelled", None);
+        assert_eq!(runs.get("a").map(|r| r.state), Some("cancelled"));
+        // A finished or unknown run has nothing to stop.
+        assert!(!runs.request_cancel("a"));
+        assert!(!runs.request_cancel("missing"));
+        // The folder is free for the command again.
+        runs.begin("b", Path::new("/repo"), "npm install").unwrap();
     }
 
     #[test]

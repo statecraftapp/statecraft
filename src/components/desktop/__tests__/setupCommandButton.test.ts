@@ -1,15 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  CANCELLED_MESSAGE,
   RUN_LOST_MESSAGE,
   afterPoll,
+  canCancel,
   runButtonState,
   setupCommandFinishedText,
   setupCommandPanelKey,
   verifySetupCommandText,
 } from '../setupCommandButton'
 
-const run = (state: 'running' | 'succeeded' | 'failed') => ({ runId: 'r1', state, output: [] })
+const run = (state: 'running' | 'succeeded' | 'failed' | 'cancelled') => ({ runId: 'r1', state, output: [] })
 
 test('the Run button is ready before the command runs', () => {
   assert.equal(runButtonState(null, false), 'ready')
@@ -27,6 +29,20 @@ test('the Run button does not come back after the command succeeds', () => {
 
 test('the Run button comes back after the command fails, to try again', () => {
   assert.equal(runButtonState(run('failed'), false), 'ready')
+})
+
+test('Cancel shows only while the command runs', () => {
+  assert.equal(canCancel(null), false)
+  assert.equal(canCancel(run('running')), true)
+  assert.equal(canCancel(run('succeeded')), false)
+  assert.equal(canCancel(run('failed')), false)
+  assert.equal(canCancel(run('cancelled')), false)
+})
+
+test('a cancelled command says Cancelled and offers the command again', () => {
+  assert.deepEqual(afterPoll(run('cancelled')), { kind: 'finished', run: run('cancelled') })
+  assert.equal(runButtonState(run('cancelled'), false), 'ready')
+  assert.equal(CANCELLED_MESSAGE, 'Cancelled.')
 })
 
 test('a run lost to a restart stops waiting and offers the command again', () => {

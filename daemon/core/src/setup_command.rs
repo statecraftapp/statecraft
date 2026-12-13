@@ -293,14 +293,60 @@ fn command_for(cmd: &SetupCommand, manifest: &Manifest) -> Command {
     c
 }
 
+/// How long a cancelled command's process group has to exit after SIGTERM
+/// before it gets SIGKILL. The local API uses the same time
+/// (`SETUP_STOP_GRACE_MS` in `scripts/local/lib/localApi.mjs`).
+pub const SETUP_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How a setup command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Succeeded,
+    Failed,
+    /// The user cancelled it, and its process group has been stopped.
+    Cancelled,
+}
+
 /// Run `cmd`, which must come from [`find_allowed`], and pass each line of
 /// output to `on_line`. Returns whether it succeeded.
+///
+/// The command stays in this process's process group. `statecraft local
+/// run-setup-command` uses this: the local API starts it in a group of its
+/// own and cancels the run by stopping that whole group.
 pub async fn run(
     cmd: &SetupCommand,
     manifest: &Manifest,
-    mut on_line: impl FnMut(&str),
+    on_line: impl FnMut(&str),
 ) -> std::io::Result<bool> {
-    let mut child = command_for(cmd, manifest).spawn()?;
+    let outcome = run_inner(cmd, manifest, false, std::future::pending(), on_line).await?;
+    Ok(outcome == RunOutcome::Succeeded)
+}
+
+/// Run `cmd` like [`run`], in a process group of its own. When `cancel`
+/// completes first, send SIGTERM to the whole group, then SIGKILL after
+/// [`SETUP_STOP_GRACE`], and return [`RunOutcome::Cancelled`] once the group
+/// has gone.
+pub async fn run_cancellable(
+    cmd: &SetupCommand,
+    manifest: &Manifest,
+    cancel: impl std::future::Future<Output = ()>,
+    on_line: impl FnMut(&str),
+) -> std::io::Result<RunOutcome> {
+    run_inner(cmd, manifest, true, cancel, on_line).await
+}
+
+async fn run_inner(
+    cmd: &SetupCommand,
+    manifest: &Manifest,
+    own_process_group: bool,
+    cancel: impl std::future::Future<Output = ()>,
+    mut on_line: impl FnMut(&str),
+) -> std::io::Result<RunOutcome> {
+    let mut command = command_for(cmd, manifest);
+    if own_process_group {
+        command.process_group(0);
+    }
+    let mut child = command.spawn()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     if let Some(out) = child.stdout.take() {
         let tx = tx.clone();
@@ -321,10 +367,26 @@ pub async fn run(
         });
     }
     drop(tx);
-    while let Some(line) = rx.recv().await {
-        on_line(&line);
+    tokio::pin!(cancel);
+    loop {
+        tokio::select! {
+            line = rx.recv() => match line {
+                Some(line) => on_line(&line),
+                None => break,
+            },
+            () = &mut cancel => {
+                crate::process_registry::stop_process_group(&mut child, SETUP_STOP_GRACE).await;
+                return Ok(RunOutcome::Cancelled);
+            }
+        }
     }
-    Ok(child.wait().await?.success())
+    tokio::select! {
+        status = child.wait() => Ok(if status?.success() { RunOutcome::Succeeded } else { RunOutcome::Failed }),
+        () = &mut cancel => {
+            crate::process_registry::stop_process_group(&mut child, SETUP_STOP_GRACE).await;
+            Ok(RunOutcome::Cancelled)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -474,5 +536,48 @@ mod tests {
         let m = manifest(dir, "install:\n  installCommand: exit 3\n");
         let cmd = find_allowed(&m, "exit 3", dir).unwrap();
         assert!(!run(&cmd, &m, |_| {}).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_command_stops_with_everything_it_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "package.json", r#"{"name":"x"}"#);
+        // The command starts a background process that ignores SIGTERM, so
+        // only SIGKILL to the group stops it.
+        let script = "trap '' TERM; sleep 30 & echo started $!; wait";
+        let m = manifest(dir, &format!("install:\n  installCommand: \"{script}\"\n"));
+        let cmd = find_allowed(&m, script, dir).unwrap();
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut cancel_tx = Some(cancel_tx);
+        let mut sleep_pid = None;
+        let outcome = run_cancellable(&cmd, &m, async { let _ = cancel_rx.await; }, |line| {
+            if let Some(pid) = line.strip_prefix("started ") {
+                sleep_pid = pid.trim().parse::<i32>().ok();
+                if let Some(tx) = cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome, RunOutcome::Cancelled);
+        let pid = nix::unistd::Pid::from_raw(sleep_pid.expect("the command printed its child"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while nix::sys::signal::kill(pid, None).is_ok() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(nix::sys::signal::kill(pid, None), Err(nix::errno::Errno::ESRCH));
+    }
+
+    #[tokio::test]
+    async fn a_command_that_finishes_is_not_cancelled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "package.json", r#"{"name":"x"}"#);
+        let m = manifest(dir, "install:\n  installCommand: echo done\n");
+        let cmd = find_allowed(&m, "echo done", dir).unwrap();
+        let outcome = run_cancellable(&cmd, &m, std::future::pending(), |_| {}).await.unwrap();
+        assert_eq!(outcome, RunOutcome::Succeeded);
     }
 }

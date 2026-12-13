@@ -33,7 +33,7 @@ export type SetupCommandTarget =
 /** Progress of a setup command the user chose to run. */
 export interface SetupCommandRun {
   runId: string
-  state: 'running' | 'succeeded' | 'failed'
+  state: 'running' | 'succeeded' | 'failed' | 'cancelled'
   /** The command's output so far, one line per entry. */
   output: string[]
   /** Set when the command could not start or was refused. */

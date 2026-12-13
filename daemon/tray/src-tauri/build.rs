@@ -48,6 +48,7 @@ fn main() {
                 "trigger_live_build",
                 "start_setup_command",
                 "get_setup_command",
+                "cancel_setup_command",
                 "reveal_in_finder",
                 "open_external_url",
                 "restart_tray",

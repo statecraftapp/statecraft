@@ -3,7 +3,8 @@
 import type { SetupCommand, SetupCommandRun } from '../../lib/desktopTypes'
 
 /**
- * - `ready`: the command has not run, or it failed and can run again.
+ * - `ready`: the command has not run, or it failed or was cancelled and can
+ *   run again.
  * - `running`: the command is starting or running.
  * - `hidden`: the command succeeded. The build starts again, and the panel
  *   stays until the status refreshes. Showing the button in that time
@@ -16,6 +17,14 @@ export function runButtonState(run: SetupCommandRun | null, starting: boolean): 
   if (run?.state === 'succeeded') return 'hidden'
   return 'ready'
 }
+
+/** Whether the panel shows Cancel: only while the command runs. */
+export function canCancel(run: SetupCommandRun | null): boolean {
+  return run?.state === 'running'
+}
+
+/** Shown once a cancelled command and everything it started have stopped. */
+export const CANCELLED_MESSAGE = 'Cancelled.'
 
 /** What the panel does with a poll's answer for its run. */
 export type PollOutcome =

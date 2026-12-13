@@ -51,6 +51,10 @@ const MAX_SETUP_OUTPUT_LINES = 500;
 // Finished setup command runs kept for the page to read. Older ones are removed.
 const MAX_FINISHED_SETUP_RUNS = 20;
 const SETUP_RUN_ID = /^[a-f0-9]{32}$/;
+// How long a cancelled setup command's process group has to exit after
+// SIGTERM before it gets SIGKILL. The desktop app uses the same time
+// (`SETUP_STOP_GRACE` in `daemon/core/src/setup_command.rs`).
+const SETUP_STOP_GRACE_MS = 3000;
 const RUN_KINDS = new Set(['journey', 'designSystem', 'componentImport', 'designSystemPreview']);
 // Convex document ids: lowercase base32.
 const RUN_ID = /^[a-z0-9]{16,64}$/;
@@ -417,6 +421,7 @@ function rustError(stderr) {
  * @param {string} [opts.cacheDir]      the worker's build cache, where a folder import keeps its manifest
  * @param {(msg: string) => void} opts.log
  * @param {number} [opts.agentStopGraceMs]  how long a cancelled agent has to exit before SIGKILL
+ * @param {number} [opts.setupStopGraceMs]  how long a cancelled setup command has to exit before SIGKILL
  */
 export function createLocalApi({
   editorOrigin,
@@ -428,6 +433,7 @@ export function createLocalApi({
   cacheDir,
   log,
   agentStopGraceMs = 5000,
+  setupStopGraceMs = SETUP_STOP_GRACE_MS,
 }) {
   // runId → the serve process for it. One at a time per run: a new grant
   // replaces the old one, so the old process could only fail to pair.
@@ -443,8 +449,9 @@ export function createLocalApi({
   // runId → { snapshot, child, stopping } for an in-app local coding-agent
   // import run. `stopping` is set once a cancel or shutdown starts stopping it.
   const agentRuns = new Map();
-  // runId → { snapshot, child } for a setup command the user chose to run
-  // from a build error, such as the folder's install command.
+  // runId → { snapshot, child, cwd, stopping } for a setup command the user
+  // chose to run from a build error, such as the folder's install command.
+  // `stopping` is set once a cancel or shutdown starts stopping it.
   const setupRuns = new Map();
 
   const runBin = (args, extraEnv = {}, stdio = ['ignore', 'pipe', 'pipe'], options = {}) =>
@@ -458,6 +465,14 @@ export function createLocalApi({
   // anything the agent started. Resolves once they have all exited.
   const stopAgentRun = (record) => {
     record.stopping ??= stopProcessGroup(record.proc, { graceMs: agentStopGraceMs });
+    return record.stopping;
+  };
+
+  // Stop a setup command's process group: `run-setup-command`, the command
+  // and anything the command started. Resolves once they have all exited.
+  const stopSetupRun = (record) => {
+    if (!record.child) return Promise.resolve();
+    record.stopping ??= stopProcessGroup(record.child, { graceMs: setupStopGraceMs });
     return record.stopping;
   };
 
@@ -829,6 +844,7 @@ export function createLocalApi({
         snapshot: { runId, state: 'running', output: [], error: null },
         child: null,
         cwd,
+        stopping: null,
       };
       setupRuns.set(runId, record);
       // Map order is start order. Remove the oldest finished runs over the limit.
@@ -836,15 +852,14 @@ export function createLocalApi({
       for (const [id] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_SETUP_RUNS))) {
         setupRuns.delete(id);
       }
-      const child = runBin([
-        'local',
-        'run-setup-command',
-        ...target,
-        '--command',
-        command,
-        '--cwd',
-        cwd,
-      ]);
+      // A process group of its own, so Cancel can stop the command and
+      // everything it started. The command shares the group.
+      const child = runBin(
+        ['local', 'run-setup-command', ...target, '--command', command, '--cwd', cwd],
+        {},
+        ['ignore', 'pipe', 'pipe'],
+        { detached: true },
+      );
       record.child = child;
       log(`Running \`${command}\` in ${cwd}.`);
       let buf = '';
@@ -870,6 +885,8 @@ export function createLocalApi({
         record.snapshot = { ...record.snapshot, state: 'failed', error: `Could not run ${bin}: ${e.message}` };
       });
       child.on('exit', (code) => {
+        // `record.child` stays set while a cancel is stopping the group.
+        if (record.stopping) return;
         record.child = null;
         const ok = code === 0 && result === 'done ok';
         record.snapshot = {
@@ -885,6 +902,24 @@ export function createLocalApi({
         throw new ApiError(400, 'Unknown run');
       }
       return { run: setupRuns.get(body.runId)?.snapshot ?? null };
+    },
+    // Stop a running setup command: SIGTERM to its whole process group, then
+    // SIGKILL after a short wait. Answers once the group has gone. A run that
+    // has already finished is returned as it is.
+    '/local/machine/setup-command/cancel': async (body) => {
+      if (typeof body.runId !== 'string' || !SETUP_RUN_ID.test(body.runId)) {
+        throw new ApiError(400, 'Unknown run');
+      }
+      const record = setupRuns.get(body.runId);
+      if (!record) return { run: null };
+      if (record.snapshot.state !== 'running') return { run: record.snapshot };
+      log(`Cancelling the command in ${record.cwd}.`);
+      await stopSetupRun(record);
+      record.child = null;
+      if (record.snapshot.state === 'running') {
+        record.snapshot = { ...record.snapshot, state: 'cancelled', error: null };
+      }
+      return { run: record.snapshot };
     },
     '/local/machine/mcp-status': async () => {
       const out = await runShort(['mcp', 'status', '--json']);
@@ -1102,8 +1137,10 @@ export function createLocalApi({
 
   const close = async () => {
     pendingApplies.clear();
-    for (const record of setupRuns.values()) record.child?.kill('SIGTERM');
+    // Setup commands are in process groups of their own too.
+    const setupRunning = [...setupRuns.values()].filter((rec) => rec.child);
     setupRuns.clear();
+    await Promise.all(setupRunning.map(stopSetupRun));
     for (const child of serving.values()) child.kill('SIGTERM');
     serving.clear();
     // Agent runs are in process groups of their own, so stopping the stack

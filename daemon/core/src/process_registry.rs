@@ -128,6 +128,46 @@ impl Drop for RegistrationGuard {
     }
 }
 
+/// How often [`stop_process_group`] checks whether the group has exited.
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Whether any process in the group led by `pid` is still running.
+fn group_alive(pid: Pid) -> bool {
+    match killpg(pid, None) {
+        Ok(()) => true,
+        // EPERM means a process exists that this user cannot signal.
+        Err(err) => err == nix::errno::Errno::EPERM,
+    }
+}
+
+/// Stop `child`, which leads a process group of its own, and everything in
+/// that group. Send SIGTERM to the group, wait up to `grace` for the child
+/// and the group to exit, then send SIGKILL to what is left. Returns once the
+/// child has exited and been reaped.
+///
+/// Matches `stopProcessGroup` in `scripts/local/lib/processGroup.mjs`.
+pub async fn stop_process_group(child: &mut tokio::process::Child, grace: Duration) {
+    let Some(raw) = child.id() else {
+        // The child has already been reaped.
+        return;
+    };
+    let pid = Pid::from_raw(raw as i32);
+    let _ = killpg(pid, Signal::SIGTERM);
+    let deadline = tokio::time::Instant::now() + grace;
+    loop {
+        let exited = matches!(child.try_wait(), Ok(Some(_)) | Err(_));
+        if exited && !group_alive(pid) {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(STOP_POLL).await;
+    }
+    let _ = killpg(pid, Signal::SIGKILL);
+    let _ = child.wait().await;
+}
+
 /// Spawn `cmd` in its own process group, register the group leader, await
 /// the child to completion, and return the combined `Output`. Drop-in
 /// replacement for `cmd.output().await` on the live-build path.
@@ -374,5 +414,43 @@ mod tests {
         // Status flag carries the signal info (best-effort sanity check).
         let _ = output.status.signal();
     }
-}
 
+    /// A group that ignores SIGTERM gets SIGKILL once the grace time is up,
+    /// and a process it started stops with it.
+    #[tokio::test]
+    async fn stop_process_group_kills_a_group_that_ignores_sigterm() {
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args(["-c", "trap '' TERM; sleep 30 & echo $!; wait"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line).await.unwrap();
+        let sleep_pid = Pid::from_raw(line.trim().parse().unwrap());
+        let group = Pid::from_raw(child.id().unwrap() as i32);
+
+        let started = std::time::Instant::now();
+        stop_process_group(&mut child, Duration::from_millis(300)).await;
+        assert!(started.elapsed() >= Duration::from_millis(300), "SIGTERM was ignored, so it waited");
+        assert!(child.try_wait().unwrap().is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while group_alive(group) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!group_alive(group), "the group survived");
+        assert_eq!(nix::sys::signal::kill(sleep_pid, None), Err(nix::errno::Errno::ESRCH));
+    }
+
+    /// A group that obeys SIGTERM stops without waiting for the grace time.
+    #[tokio::test]
+    async fn stop_process_group_returns_early_when_sigterm_works() {
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("30").process_group(0);
+        let mut child = cmd.spawn().unwrap();
+        let started = std::time::Instant::now();
+        stop_process_group(&mut child, Duration::from_secs(10)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(child.try_wait().unwrap().is_some());
+    }
+}

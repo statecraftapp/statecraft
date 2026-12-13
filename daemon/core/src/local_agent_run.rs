@@ -686,16 +686,8 @@ const AGENT_OUTPUT_DRAIN: std::time::Duration = std::time::Duration::from_secs(2
 async fn stop_agent(child: &mut tokio::process::Child, own_process_group: bool) {
     #[cfg(unix)]
     if own_process_group {
-        if let Some(pid) = child.id() {
-            use nix::sys::signal::{killpg, Signal};
-            use nix::unistd::Pid;
-            let group = Pid::from_raw(pid as i32);
-            let _ = killpg(group, Signal::SIGTERM);
-            let _ = tokio::time::timeout(AGENT_STOP_GRACE, child.wait()).await;
-            let _ = killpg(group, Signal::SIGKILL);
-            let _ = child.wait().await;
-            return;
-        }
+        crate::process_registry::stop_process_group(child, AGENT_STOP_GRACE).await;
+        return;
     }
     let _ = own_process_group;
     let _ = child.kill().await;

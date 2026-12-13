@@ -15,8 +15,10 @@ const WORKSPACE = 'k17abcdefghijklmnop';
 // allowed is decided in Rust and tested there (`setup_command.rs`).
 // `local serve-folder --check` prints the folder. `local run-setup-command`
 // succeeds for `npm install`, fails with an error for anything else, and
-// takes 300 ms for a `--cwd` ending in `slow`. Every call is logged, so a
-// test can tell whether anything ran.
+// takes 300 ms for a `--cwd` ending in `slow`. For a `--cwd` ending in
+// `hang` it starts a process that ignores SIGTERM, prints its PID, ignores
+// SIGTERM itself and never ends. Every call is logged, so a test can tell
+// whether anything ran.
 function fakeBin(logFile) {
   return `#!${process.execPath}
 const fs = require('node:fs');
@@ -31,6 +33,14 @@ if (args[1] === 'run-setup-command') {
   if (arg('--command') !== 'npm install') {
     console.error('Error: \`' + arg('--command') + '\` was not run in ' + arg('--cwd') + '. Statecraft runs only the install command.');
     process.exit(1);
+  }
+  if (arg('--cwd').endsWith('hang')) {
+    const { spawn } = require('node:child_process');
+    const child = spawn('sh', ['-c', "trap '' TERM; sleep 30"], { stdio: 'ignore' });
+    process.on('SIGTERM', () => {});
+    console.log('out started ' + child.pid);
+    setInterval(() => {}, 1000);
+    return;
   }
   console.log('out added 12 packages');
   const end = () => {
@@ -69,6 +79,7 @@ async function setUp(t) {
     logsDir: dir,
     cacheDir: path.join(dir, 'cache'),
     log: () => {},
+    setupStopGraceMs: 300,
   });
   const server = http.createServer((req, res) => {
     if (!api.handler(req, res)) {
@@ -229,4 +240,58 @@ test('only the last 20 finished runs are kept', async (t) => {
   assert.equal(await status(ids[0]), null);
   assert.equal((await status(ids[1]))?.state, 'succeeded');
   assert.equal((await status(ids[21]))?.state, 'succeeded');
+});
+
+function alive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+test('Cancel stops the command and everything it started, then the folder is free', { skip: process.platform === 'win32' }, async (t) => {
+  const { port, dir } = await setUp(t);
+  const hang = path.join(dir, 'hang');
+  fs.mkdirSync(hang);
+  const body = { workspaceId: WORKSPACE, slug: 'acme-ui', command: 'npm install', cwd: hang };
+  const start = await call(port, '/local/machine/setup-command/start', body);
+  assert.equal(start.status, 200, JSON.stringify(start.json));
+  const runId = start.json.runId;
+  let pid;
+  for (let i = 0; i < 100 && !pid; i++) {
+    const { json } = await call(port, '/local/machine/setup-command/status', { runId });
+    const line = json.run.output.find((l) => l.startsWith('started '));
+    if (line) pid = Number(line.slice('started '.length));
+    else await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(pid && alive(pid), 'the command started a process');
+
+  const cancelled = await call(port, '/local/machine/setup-command/cancel', { runId });
+  assert.equal(cancelled.status, 200, JSON.stringify(cancelled.json));
+  assert.equal(cancelled.json.run.state, 'cancelled');
+  assert.equal(cancelled.json.run.error, null);
+  for (let i = 0; i < 40 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(alive(pid), false, 'the process that ignored SIGTERM was stopped');
+
+  const status = await call(port, '/local/machine/setup-command/status', { runId });
+  assert.equal(status.json.run.state, 'cancelled', 'the run stays cancelled after the CLI exits');
+  const again = await call(port, '/local/machine/setup-command/start', body);
+  assert.equal(again.status, 200, 'the command can run again');
+  await call(port, '/local/machine/setup-command/cancel', { runId: again.json.runId });
+});
+
+test('Cancel leaves a finished run as it is and refuses a malformed run id', async (t) => {
+  const { port, dir } = await setUp(t);
+  const start = await call(port, '/local/machine/setup-command/start', {
+    workspaceId: WORKSPACE, slug: 'acme-ui', command: 'npm install', cwd: dir,
+  });
+  await waitForEnd(port, start.json.runId);
+  const res = await call(port, '/local/machine/setup-command/cancel', { runId: start.json.runId });
+  assert.equal(res.json.run.state, 'succeeded');
+  const unknown = await call(port, '/local/machine/setup-command/cancel', { runId: 'b'.repeat(32) });
+  assert.equal(unknown.json.run, null);
+  const bad = await call(port, '/local/machine/setup-command/cancel', { runId: '../x' });
+  assert.equal(bad.status, 400);
 });

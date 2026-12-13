@@ -13,11 +13,19 @@ import type {
 } from '../../lib/desktopTypes'
 import {
   canRunSetupCommands,
+  cancelSetupCommand,
   getSetupCommand,
   startSetupCommand,
 } from '../../lib/localMachine'
 import { Button, CodeBlock, Row, Stack, Text } from '../../ui'
-import { RUN_LOST_MESSAGE, afterPoll, runButtonState, setupCommandFinishedText } from './setupCommandButton'
+import {
+  CANCELLED_MESSAGE,
+  RUN_LOST_MESSAGE,
+  afterPoll,
+  canCancel,
+  runButtonState,
+  setupCommandFinishedText,
+} from './setupCommandButton'
 
 const POLL_MS = 1000
 
@@ -39,6 +47,7 @@ export function SetupCommandPanel({
   const [lost, setLost] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const onFinishedRef = useRef(onFinished)
   onFinishedRef.current = onFinished
 
@@ -85,6 +94,20 @@ export function SetupCommandPanel({
     )
   }
 
+  const onCancel = async () => {
+    if (!runId) return
+    setError(null)
+    setCancelling(true)
+    try {
+      const stopped = await cancelSetupCommand(runId)
+      if (stopped) setRun(stopped)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setCancelling(false)
+    }
+  }
+
   const onRun = async () => {
     setError(null)
     setLost(false)
@@ -120,6 +143,11 @@ export function SetupCommandPanel({
               </>
             )}
           </Button>
+          {canCancel(run) ? (
+            <Button size="sm" variant="secondary" disabled={cancelling} onClick={() => void onCancel()}>
+              {cancelling ? 'Cancelling…' : 'Cancel'}
+            </Button>
+          ) : null}
         </Row>
       ) : null}
       {run && run.output.length > 0 ? (
@@ -135,6 +163,11 @@ export function SetupCommandPanel({
       {run?.state === 'failed' ? (
         <Text as="p" size="xs" tone="error">
           {run.error ?? 'The command failed. Check its output, fix the problem, then try again.'}
+        </Text>
+      ) : null}
+      {run?.state === 'cancelled' ? (
+        <Text as="p" size="xs" tone="secondary">
+          {CANCELLED_MESSAGE}
         </Text>
       ) : null}
       {lost ? (
