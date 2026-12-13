@@ -834,7 +834,7 @@ export const readHandoffContext = internalAction({
     if (transitions.length > 0) {
       const stateNameById = new Map(allStates.map((s) => [s.id, s.name]));
       lines.push(
-        `\n## Transitions\n${transitions
+        `\n## Transitions\nBuild these transitions and no others. Do not add navigation the design does not have, such as a Back link.\n${transitions
           .map(
             (t) =>
               `- \`${t.id}\`: ${stateNameById.get(t.fromStateId) ?? t.fromStateId} (\`${t.fromStateId}\`) -> ${stateNameById.get(t.toStateId) ?? t.toStateId} (\`${t.toStateId}\`)${t.label ? ` — "${t.label}"` : ''}`,

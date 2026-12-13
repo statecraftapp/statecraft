@@ -107,6 +107,12 @@ pub struct LocalAgentTaskOptions {
     /// `handoff.assetsFolder` in statecraft.yaml.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assets_folder: Option<String>,
+    /// Handoff only: the journey's transitions, one line each, such as
+    /// `Cart -> Checkout, "Pay"`. The prompt lists them and tells the agent to
+    /// build only these. An empty list means the journey has none. Absent
+    /// when the editor did not send them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transitions: Option<Vec<String>>,
 }
 
 /// A code handoff that ends in a pull request or merge request, made from the
@@ -715,6 +721,42 @@ fn build_handoff_args_hint(task: &LocalAgentTaskOptions) -> String {
     parts.join(", ")
 }
 
+/// The most transitions a handoff prompt lists. The specification from
+/// `read_handoff_context` lists every one.
+const MAX_PROMPT_TRANSITIONS: usize = 60;
+
+/// The sentence that limits a handoff to the journey's own transitions, so
+/// the agent does not add navigation the design does not have.
+fn handoff_transitions_clause(task: &LocalAgentTaskOptions) -> String {
+    let Some(list) = task.transitions.as_ref() else {
+        return String::new();
+    };
+    let lines: Vec<String> = list
+        .iter()
+        .map(|t| clamp_line(t, 160))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return " The journey has no transitions, so do not add any navigation between screens.".to_string();
+    }
+    let more = lines.len().saturating_sub(MAX_PROMPT_TRANSITIONS);
+    let shown = lines
+        .iter()
+        .take(MAX_PROMPT_TRANSITIONS)
+        .map(|l| json_quote(l))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let tail = if more > 0 {
+        format!(" and {more} more listed in the specification")
+    } else {
+        String::new()
+    };
+    format!(
+        " The journey has these transitions: {shown}{tail}. Build only these transitions. \
+         Do not add any other navigation between screens, such as a Back link."
+    )
+}
+
 /// A value quoted as a JSON string, so it cannot break out of the prompt's
 /// argument list.
 fn json_quote(raw: &str) -> String {
@@ -839,10 +881,11 @@ fn build_task_prompt(
                     "Inspect {target_clause} read-only (do not modify any files) to match existing routes, component conventions, state management, and tests, citing concrete file paths."
                 )
             };
+            let transitions = handoff_transitions_clause(task);
             format!(
                 "Produce a complete Markdown implementation plan from Statecraft using the `statecraft` MCP server: \
                  1) call `read_handoff_context` with {{ {args_hint} }}; \
-                 2) {repo_step} \
+                 2) {repo_step}{transitions} \
                  3) return ONLY the polished Markdown implementation plan (Summary, Files to Create or Modify, Screen & Transition Breakdown, Edge Cases & Review Comments, Verification Steps) as the final response."
             )
         }
@@ -861,11 +904,12 @@ fn build_task_prompt(
                          5) summarize the modified files and verification results."
                     .to_string(),
             };
+            let transitions = handoff_transitions_clause(task);
             format!(
                 "Implement this Statecraft design in {target_clause} using the `statecraft` MCP server: \
                  1) call `read_handoff_context` with {{ {args_hint} }}; \
                  2) inspect {target_clause}'s existing architecture, routing, styling, and component conventions; \
-                 3) copy the design's images with `save_handoff_images` when the specification lists any, then implement the screens, states, transitions, and open review comments idiomatically in the working tree; \
+                 3) copy the design's images with `save_handoff_images` when the specification lists any, then implement the screens, states, transitions, and open review comments idiomatically in the working tree.{transitions} \
                  {steps}"
             )
         }
@@ -4377,6 +4421,34 @@ mod tests {
         }))
         .unwrap();
         assert!(prepare_change_request(&mut task, 1).is_err());
+    }
+
+    #[test]
+    fn a_code_handoff_lists_the_journey_transitions_and_builds_only_those() {
+        let mut task: LocalAgentTaskOptions = serde_json::from_value(json!({
+            "kind": "handoff_code",
+            "projectId": "p1",
+            "transitions": ["Cart -> Checkout, Pay", "Checkout -> Done"],
+        }))
+        .unwrap();
+        let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("these transitions: \"Cart -> Checkout, Pay\"; \"Checkout -> Done\"."), "{prompt}");
+        assert!(prompt.contains("Build only these transitions."), "{prompt}");
+        assert!(prompt.contains("such as a Back link"), "{prompt}");
+
+        task.kind = LocalAgentTaskKind::HandoffPlan;
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("Build only these transitions."), "{prompt}");
+
+        task.kind = LocalAgentTaskKind::HandoffCode;
+        task.transitions = Some(Vec::new());
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(prompt.contains("The journey has no transitions"), "{prompt}");
+
+        task.transitions = None;
+        let prompt = build_task_prompt(None, &task, None, false, &agent);
+        assert!(!prompt.contains("these transitions:") && !prompt.contains("no transitions"), "{prompt}");
     }
 
     #[test]

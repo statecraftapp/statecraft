@@ -205,6 +205,11 @@ export interface LocalAgentTaskOptions {
    * into. Absent means `handoff.assetsFolder` in statecraft.yaml.
    */
   assetsFolder?: string
+  /**
+   * Handoff only: the journey's transitions, one line each. The agent builds
+   * only these. An empty list means the journey has none.
+   */
+  transitions?: string[]
 }
 
 /** The git hosts whose command-line tool can open a change request. */

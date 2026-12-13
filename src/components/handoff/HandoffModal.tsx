@@ -4,6 +4,7 @@ import { Link } from '@tanstack/react-router';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { useProject } from '../../store/ProjectContext';
+import { handoffTransitionLines } from './handoffTransitions';
 import { useErrorState } from '../../hooks/useErrorState';
 import { translateLocalError } from '../../utils/errorMessages';
 import { folderImportPlace } from '../../lib/folderImport';
@@ -240,9 +241,16 @@ export const HandoffModal: React.FC<{
         : undefined,
       assetsFolder:
         kind === 'local-folder' || changeRequestHost ? chosenAssetsFolder ?? undefined : undefined,
+      // The agent builds only these, so it does not add navigation the
+      // journey does not have.
+      transitions:
+        scope.kind !== 'components' && project
+          ? handoffTransitionLines(project, selectedStateIds)
+          : undefined,
     }),
     [
       brief,
+      project,
       chosenAssetsFolder,
       changeRequestHost,
       cliReady,
