@@ -17,6 +17,7 @@ import {
   startSetupCommand,
 } from '../../lib/localMachine'
 import { Button, CodeBlock, Row, Stack, Text } from '../../ui'
+import { runButtonState } from './setupCommandButton'
 
 const POLL_MS = 1000
 
@@ -60,6 +61,7 @@ export function SetupCommandPanel({
   }, [runId, running])
 
   const stop = (e: MouseEvent) => e.stopPropagation()
+  const buttonState = runButtonState(run, starting)
 
   if (!canRunSetupCommands()) {
     return (
@@ -95,17 +97,19 @@ export function SetupCommandPanel({
       <Text as="p" size="xs" tone="secondary">
         {command.reason} Statecraft runs this command only if you choose to.
       </Text>
-      <Row gap={2}>
-        <Button size="sm" disabled={starting || running} onClick={() => void onRun()}>
-          {running || starting ? (
-            'Running…'
-          ) : (
-            <>
-              Run <Text as="code" mono>{command.command}</Text> in {command.cwd}
-            </>
-          )}
-        </Button>
-      </Row>
+      {buttonState !== 'hidden' ? (
+        <Row gap={2}>
+          <Button size="sm" disabled={buttonState === 'running'} onClick={() => void onRun()}>
+            {buttonState === 'running' ? (
+              'Running…'
+            ) : (
+              <>
+                Run <Text as="code" mono>{command.command}</Text> in {command.cwd}
+              </>
+            )}
+          </Button>
+        </Row>
+      ) : null}
       {run && run.output.length > 0 ? (
         <CodeBlock size="sm" maxHeight={200}>
           {run.output.join('\n')}
