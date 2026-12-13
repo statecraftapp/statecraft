@@ -15,6 +15,12 @@ import {
   pickImportFolder,
 } from '../../lib/folderImport';
 import { Button, MenuItem, Popover, Stack, Text } from '../../ui';
+import { runtimeConfig } from '../../lib/runtimeConfig';
+import {
+  connectRepoSubtitle,
+  connectSourceDescriptions,
+  folderSourceNote,
+} from '../imports/modeCopy';
 
 // "Connect" — attach a source to a design system that has none (issue #164).
 //
@@ -42,6 +48,7 @@ export const ConnectSourceButton: React.FC<{
   // serve the files. Shown-but-disabled there so the reason is discoverable.
   const canUseFolder = canImportFolder();
   const place = folderImportPlace();
+  const descriptions = connectSourceDescriptions(runtimeConfig().localMode, canUseFolder);
 
   return (
     <>
@@ -69,7 +76,7 @@ export const ConnectSourceButton: React.FC<{
         <Stack role="menu" aria-label="Source kinds">
           <MenuItem
             icon={<GitHubLogoIcon />}
-            description="Your team sees new styles straight away"
+            description={descriptions.repo}
             onClick={() => {
               setMenuOpen(false);
               setPicked('repo');
@@ -79,11 +86,7 @@ export const ConnectSourceButton: React.FC<{
           </MenuItem>
           <MenuItem
             icon={<DesktopIcon />}
-            description={
-              canUseFolder
-                ? 'Only you see new styles straight away'
-                : 'Run Statecraft locally or open the desktop app to connect a folder'
-            }
+            description={descriptions.folder}
             disabled={!canUseFolder}
             onClick={() => {
               setMenuOpen(false);
@@ -114,11 +117,10 @@ export const ConnectSourceButton: React.FC<{
   );
 };
 
-/** What a folder connection does not give the rest of the team. */
+/** What a folder connection does not give. */
 const FolderNote: React.FC = () => (
   <Text as="p" size="sm" tone="secondary" lineHeight="normal">
-    Only you will see new styles straight away. Everyone else sees them after you publish. Pull
-    requests need a repository.
+    {folderSourceNote(runtimeConfig().localMode)}
   </Text>
 );
 
@@ -156,7 +158,7 @@ const ConnectRepoModal: React.FC<{
   return (
     <OutboundModalShell
       title="Connect a repository"
-      subtitle="Connect the repository these components are written in. Statecraft fetches it, builds it and keeps it running, so your team sees new styles straight away."
+      subtitle={connectRepoSubtitle(runtimeConfig().localMode)}
       onClose={onClose}
       footer={
         <>

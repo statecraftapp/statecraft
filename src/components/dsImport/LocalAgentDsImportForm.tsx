@@ -28,6 +28,7 @@ import {
   type McpClientStatus,
 } from '../../lib/localMachine';
 import { runtimeConfig } from '../../lib/runtimeConfig';
+import { folderFirst, folderSourceNote, serverImportMeta } from '../imports/modeCopy';
 import {
   Button,
   CopyField,
@@ -191,13 +192,48 @@ export function LocalAgentDsImportForm({
   }
 
   const remoteRows = rows.filter((r) => r.source !== 'folder');
+  const askFolderFirst = folderFirst(isLocalOnly, source);
+
+  const repoFields = (
+    <>
+      <RepoUrlFields value={repo} onChange={setRepo} />
+      <McpCodingAgentsCard
+        runActionLabel="Import"
+        onPickAndRun={(client) => {
+          if (!repoArg) {
+            setError(translateLocalError(new Error('Enter the repository’s address first.'), 'Could not start coding agent'));
+            return;
+          }
+          void startWithRepo(client.id, repoArg);
+        }}
+        busyClientId={busyClientId}
+      />
+    </>
+  );
+
+  const folderFields = (
+    <>
+      <McpCodingAgentsCard
+        onPickAndRun={(client) => void handlePickAndRun(client)}
+        busyClientId={busyClientId}
+      />
+      <Text size="xs" tone="secondary">
+        Or ask inside the folder:
+      </Text>
+      <CopyField size="sm" label="Ask your coding agent" value={folderOneLiner} />
+    </>
+  );
 
   return (
     <Stack align="center">
       <Stack gap={6} width="100%" maxWidth={680}>
         <PageHeader
           title="Import a design system"
-          description="Give the address of a React or Vue repository. A coding agent on this computer reads it and brings in its real components."
+          description={
+            askFolderFirst
+              ? 'Choose the folder with your React or Vue components. A coding agent on this computer reads it and brings in its real components.'
+              : 'Give the address of a React or Vue repository. A coding agent on this computer reads it and brings in its real components.'
+          }
           spaceBelow={0}
         />
 
@@ -205,53 +241,50 @@ export function LocalAgentDsImportForm({
 
         {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
 
-        <Stack gap={3}>
-          <RepoUrlFields value={repo} onChange={setRepo} />
-          <McpCodingAgentsCard
-            runActionLabel="Import"
-            onPickAndRun={(client) => {
-              if (!repoArg) {
-                setError(translateLocalError(new Error('Enter the repository’s address first.'), 'Could not start coding agent'));
-                return;
-              }
-              void startWithRepo(client.id, repoArg);
-            }}
-            busyClientId={busyClientId}
-          />
-          <Disclosure summary="Already working in an open terminal or another MCP client?">
-            <Stack gap={2} paddingTop={2}>
-              <Text size="xs" tone="secondary">
-                Run <code>statecraft mcp install</code> once if needed. Then ask your agent:
-              </Text>
-              <CopyField size="sm" label="Ask your coding agent" value={oneLiner} />
+        {askFolderFirst ? (
+          <>
+            <Stack gap={3}>{folderFields}</Stack>
+            <Disclosure summary="Import from a repository address instead">
+              <Stack gap={3} paddingTop={2}>
+                {repoFields}
+                <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                  Statecraft copies the repository to this computer, then the coding agent reads it.
+                </Text>
+              </Stack>
+            </Disclosure>
+          </>
+        ) : (
+          <>
+            <Stack gap={3}>
+              {repoFields}
+              <Disclosure summary="Already working in an open terminal or another MCP client?">
+                <Stack gap={2} paddingTop={2}>
+                  <Text size="xs" tone="secondary">
+                    Run <code>statecraft mcp install</code> once if needed. Then ask your agent:
+                  </Text>
+                  <CopyField size="sm" label="Ask your coding agent" value={oneLiner} />
+                </Stack>
+              </Disclosure>
             </Stack>
-          </Disclosure>
-        </Stack>
 
-        <Disclosure summary="Import from a folder on this computer instead">
-          <Stack gap={3} paddingTop={2}>
-            <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-              Use this if your code is not in a repository Statecraft can reach. Only you will see
-              new styles straight away. Everyone else sees them after you publish. Pull requests
-              need a repository.
-            </Text>
-            <McpCodingAgentsCard
-              onPickAndRun={(client) => void handlePickAndRun(client)}
-              busyClientId={busyClientId}
-            />
-            <Text size="xs" tone="secondary">
-              Or ask inside the folder:
-            </Text>
-            <CopyField size="sm" label="Ask your coding agent" value={folderOneLiner} />
-          </Stack>
-        </Disclosure>
+            <Disclosure summary="Import from a folder on this computer instead">
+              <Stack gap={3} paddingTop={2}>
+                <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                  Use this if your code is not in a repository Statecraft can reach.{' '}
+                  {folderSourceNote(isLocalOnly)}
+                </Text>
+                {folderFields}
+              </Stack>
+            </Disclosure>
+          </>
+        )}
 
         {/* In local mode the server import is offered only to someone who
             picked a repository source from the import menu. */}
         {(!isLocalOnly || (source !== undefined && source !== 'folder')) && remoteRows.length > 0 ? (
           <Disclosure
             summary="Or import from GitHub or GitLab without a coding agent"
-            meta="Runs on the server"
+            meta={serverImportMeta(isLocalOnly)}
           >
             <Stack gap={2.5} paddingTop={2}>
               <GroupedList>

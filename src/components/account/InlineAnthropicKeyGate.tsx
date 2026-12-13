@@ -8,6 +8,7 @@ import { useErrorState } from '../../hooks/useErrorState';
 import { ErrorBanner } from '../ErrorBanner';
 import { Button, Card, CopyField, Divider, Input, Row, Stack, Text } from '../../ui';
 import { useAnthropicKeyReady } from './useAnthropicKeyReady';
+import { anthropicKeyGateLede } from '../imports/modeCopy';
 import {
   buildMcpImportOneLiner,
   buildMcpJourneyImportOneLiner,
@@ -16,7 +17,7 @@ import {
 } from '../../lib/localMachine';
 
 /**
- * Inline Anthropic API key gate for import screens that run on the server.
+ * Inline Anthropic API key gate for import screens that Statecraft runs itself.
  *
  * Renders nothing while key status is loading or once either a user BYO key
  * or an operator `ANTHROPIC_API_KEY` is present. When neither is configured,
@@ -82,8 +83,8 @@ export function InlineAnthropicKeyGate({
     >
       <Stack gap={3.5}>
         <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-          An import that runs on this server uses Claude, so it needs an Anthropic API key. Paste a
-          key that starts with <code>sk-ant-</code>. Statecraft stores it encrypted.
+          {anthropicKeyGateLede(runtimeConfig().localMode)} Paste a key that starts
+          with <code>sk-ant-</code>. Statecraft stores it encrypted.
         </Text>
 
         <Row gap={2} wrap>

@@ -7,6 +7,8 @@ import { OutboundModalShell } from './outbound/OutboundModalShell';
 import { ErrorBanner } from './ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
 import { gitHostBaseUrl } from '../../convex/lib/ssrfGuard';
+import { runtimeConfig } from '../lib/runtimeConfig';
+import { notConnectedNote } from './imports/modeCopy';
 
 // "Update from repo" on a design system's settings page. The server fetches
 // the repo, publishes it and restarts its dev server. See
@@ -112,11 +114,7 @@ export function RepoSourceStatus({
         tone="warning"
         size="sm"
         title="Not connected to a repository"
-        note={
-          repoSource?.kind === 'folder'
-            ? 'This design system uses a folder on one computer. Your team sees new styles only after someone publishes. Pull requests need a repository.'
-            : 'Your team sees new styles only after someone publishes. Pull requests and component editing need a repository.'
-        }
+        note={notConnectedNote(repoSource?.kind, runtimeConfig().localMode)}
       />
     );
   }

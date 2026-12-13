@@ -15,6 +15,7 @@ import { ConnectYourCode } from '../components/firstUse/ConnectYourCode';
 import { NeedsApproval } from '../components/firstUse/NeedsApproval';
 import { FolderFromTheTerminal } from '../components/firstUse/FolderFromTheTerminal';
 import { runtimeConfig } from '../lib/runtimeConfig';
+import { firstUseFolderStep } from '../components/imports/modeCopy';
 import { PendingInvitesBanner } from './HomeRoute';
 
 /**
@@ -57,9 +58,11 @@ export function StartRoute() {
       : search.view === 'approval'
         ? 'approval'
         : search.source === 'folder'
-          ? canImportFolder()
-            ? 'folder'
-            : 'download'
+          ? // In Local mode the coding agent on this computer imports the
+            // folder, so this shows the first screen, which asks for it.
+            ({ agent: 'ask', folder: 'folder', download: 'download' } as const)[
+              firstUseFolderStep(runtimeConfig().localMode, canImportFolder())
+            ]
           : search.source
             ? 'connect'
             : 'ask';

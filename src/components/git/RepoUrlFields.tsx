@@ -1,6 +1,7 @@
 import { Field, Input, Stack } from '../../ui';
 import { isRepoUrl, type RepoUrlValue } from './repoUrl';
 import { runtimeConfig } from '../../lib/runtimeConfig';
+import { repoUrlHint } from '../imports/modeCopy';
 
 /** The repository address and branch, as the person types them. */
 export function RepoUrlFields({
@@ -18,7 +19,7 @@ export function RepoUrlFields({
       <Field
         label="Repository"
         labelStyle="sentence"
-        hint="For example, https://github.com/acme/ui. GitHub, GitLab or any Git server this Statecraft server can reach."
+        hint={repoUrlHint(runtimeConfig().localMode)}
         error={
           invalid
             ? runtimeConfig().localMode
