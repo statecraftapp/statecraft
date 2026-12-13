@@ -86,9 +86,16 @@ export function ownScratchUrl(root: string, scratch: string, base: string): { pl
  * own setup (another port, host or proxy), which frames cannot reach. Vite 8
  * reads the client port and host from `server.ws`, earlier releases from
  * `server.hmr`. Empty objects send hot updates over this server's own port.
+ *
+ * `origin` makes Vite write full addresses for assets, such as fonts in CSS
+ * it injects through `<style>` tags. Frames run on the canvas origin, so a
+ * bare `/@fs/...` address would go to the canvas and fail. A server reached
+ * under `base` behind a team server's proxy shares the canvas origin, so its
+ * paths already resolve and the repo's own `server.origin` is removed.
  */
-export function ownServerOptions(port: number) {
-  return { host: '127.0.0.1', port, strictPort: true, hmr: {}, ws: {} };
+export function ownServerOptions(port: number, base = '/') {
+  const origin = base === '/' ? `http://127.0.0.1:${port}` : undefined;
+  return { host: '127.0.0.1', port, strictPort: true, hmr: {}, ws: {}, origin };
 }
 
 /**
@@ -292,7 +299,7 @@ export async function serveWithVite(input: ServeInput, preloaded?: PreloadedVite
   // A port given by the daemon is part of the signed path on a team server.
   // Otherwise pick one now, so the repo's own `server.port` is never used.
   const listenPort = input.port || (await freePort());
-  const ownServer = ownServerOptions(listenPort);
+  const ownServer = ownServerOptions(listenPort, base);
   const lockServer = {
     name: 'statecraft:lock-server',
     enforce: 'post' as const,

@@ -1747,8 +1747,9 @@ function ownScratchUrl(root, scratch, base) {
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
   return { plain: `${base}${toPosix(rel)}/`, fs: `${base}@fs${toPosix(dir).replace(/^\/?/, "/")}/` };
 }
-function ownServerOptions(port) {
-  return { host: "127.0.0.1", port, strictPort: true, hmr: {}, ws: {} };
+function ownServerOptions(port, base = "/") {
+  const origin = base === "/" ? `http://127.0.0.1:${port}` : void 0;
+  return { host: "127.0.0.1", port, strictPort: true, hmr: {}, ws: {}, origin };
 }
 function withIgnored(user, test) {
   const list = user === void 0 || user === null ? [] : Array.isArray(user) ? user : [user];
@@ -1910,7 +1911,7 @@ async function serveWithVite(input, preloaded) {
     ...frameFolders
   ].map(realPath$1);
   const listenPort = input.port || await freePort();
-  const ownServer = ownServerOptions(listenPort);
+  const ownServer = ownServerOptions(listenPort, base);
   const lockServer = {
     name: "statecraft:lock-server",
     enforce: "post",

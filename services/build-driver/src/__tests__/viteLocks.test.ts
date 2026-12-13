@@ -100,6 +100,44 @@ test("the live server replaces the repo's hot-update port in both server.hmr and
   assert.equal(server.strictPort, true);
 });
 
+test('the live server writes full addresses for assets on its own port, and none behind a proxy', () => {
+  const repo = { origin: 'https://app.test' };
+  assert.equal({ ...repo, ...ownServerOptions(4100) }.origin, 'http://127.0.0.1:4100');
+  assert.equal({ ...repo, ...ownServerOptions(4100, '/dev/ds1/4100/n.s/') }.origin, undefined);
+});
+
+test('a font address in injected CSS points at the dev server, not the canvas', async () => {
+  const { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const vite = await import('vite');
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(), 'sc-origin-')));
+  try {
+    const root = path.join(dir, 'app');
+    mkdirSync(path.join(dir, 'fonts'), { recursive: true });
+    mkdirSync(root, { recursive: true });
+    writeFileSync(path.join(dir, 'fonts', 'inter.woff2'), 'font');
+    writeFileSync(path.join(root, 'a.css'), "@font-face { font-family: Inter; src: url('../fonts/inter.woff2'); }");
+    const server = await vite.createServer({
+      configFile: false,
+      root,
+      logLevel: 'silent',
+      appType: 'custom',
+      // `ws` is a Vite 8 setting that the installed types may not list.
+      server: { ...ownServerOptions(4100), fs: { allow: [dir] }, watch: null } as any,
+    });
+    try {
+      const out = await server.transformRequest('/a.css');
+      assert.ok(out, 'no CSS module');
+      assert.match(out.code, /url\(['"]?http:\/\/127\.0\.0\.1:4100\/@fs\/[^)]*inter\.woff2/, out.code);
+    } finally {
+      await server.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("the live server adds its frame-folder test to the repo's watch.ignored", () => {
   const test = (f: string) => f.startsWith('/frames/');
   assert.deepEqual(withIgnored(undefined, test), [test]);
