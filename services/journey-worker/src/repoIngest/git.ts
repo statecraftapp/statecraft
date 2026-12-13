@@ -517,9 +517,14 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
         [...withToken, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref ?? 'HEAD'],
         notes,
       );
-      await runGit([...withToken, 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD'], undefined);
-      const keepDeps = (await lockfileIds(dir)) === before;
-      await runGit(['-C', dir, 'clean', '-ffdxq', ...(keepDeps ? ['-e', 'node_modules'] : [])], undefined);
+      // A cancel stops only the fetch. Stopping `checkout` or `clean` part way
+      // would leave a mixed tree and a stale `.git/index.lock`, so they run to
+      // the end and the caller sees the cancel at its next check.
+      await gitAbortSignal.exit(async () => {
+        await runGit([...withToken, 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD'], undefined);
+        const keepDeps = (await lockfileIds(dir)) === before;
+        await runGit(['-C', dir, 'clean', '-ffdxq', ...(keepDeps ? ['-e', 'node_modules'] : [])], undefined);
+      });
       return;
     } catch (err) {
       // A cancelled fetch leaves the kept checkout as it was.

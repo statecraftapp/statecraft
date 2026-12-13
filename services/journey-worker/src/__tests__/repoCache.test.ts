@@ -127,3 +127,41 @@ test('a kept checkout moves to the new commit and keeps node_modules until a loc
   await updateCachedCheckout(dir, urls);
   assert.equal(existsSync(path.join(dir, 'node_modules')), false);
 });
+
+test('a cancel after the fetch lets the checkout of a kept folder finish', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const { chmodSync, readFileSync } = await import('node:fs');
+  const { updateCachedCheckout, withGitAbortSignal } = await import('../repoIngest/git');
+  const origin = tempDir('sc-origin-');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', origin, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args]);
+  git('init', '--quiet', '-b', 'main');
+  writeFileSync(path.join(origin, 'a.txt'), 'one');
+  git('add', '.');
+  git('commit', '--quiet', '-m', 'one');
+  const dir = path.join(tempDir('sc-kept-'), 'checkout');
+  const urls = { cloneUrl: `file://${origin}`, canonicalUrl: `file://${origin}`, ref: 'main', tokenOpts: [] };
+  await updateCachedCheckout(dir, urls);
+
+  // The checkout's hook marks that the checkout has started, then holds it
+  // open long enough for the cancel to land part way through.
+  const started = path.join(tempDir('sc-hook-'), 'started');
+  const hook = path.join(dir, '.git', 'hooks', 'post-checkout');
+  writeFileSync(hook, `#!/bin/sh\ntouch '${started}'\nsleep 1\n`);
+  chmodSync(hook, 0o755);
+  writeFileSync(path.join(origin, 'a.txt'), 'two');
+  git('commit', '--quiet', '-am', 'two');
+
+  const controller = new AbortController();
+  const watch = setInterval(() => {
+    if (existsSync(started)) controller.abort();
+  }, 10);
+  try {
+    await withGitAbortSignal(controller.signal, () => updateCachedCheckout(dir, urls));
+  } finally {
+    clearInterval(watch);
+  }
+  assert.ok(controller.signal.aborted, 'the cancel landed during the checkout');
+  assert.equal(readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'two');
+  assert.equal(existsSync(path.join(dir, '.git', 'index.lock')), false);
+});
