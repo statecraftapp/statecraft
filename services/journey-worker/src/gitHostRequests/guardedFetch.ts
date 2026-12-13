@@ -16,6 +16,11 @@
 // Redirects are followed by hand, up to 3, and each one is checked the same
 // way. A redirect to another host is refused, so the token never goes
 // anywhere but the host it was given for.
+//
+// Each call has a deadline that covers every lookup, connection, header and
+// body, redirects included, and a cap on the size of the reply. A host that
+// sends 1 byte every few seconds cannot hold a worker slot for longer than
+// the deadline.
 
 import http from 'node:http';
 import https from 'node:https';
@@ -53,8 +58,15 @@ export interface GuardOptions {
   ssrf: SsrfOptions;
   /** Looks up a host name's addresses. Replaced in tests. */
   resolve?: Resolver;
-  /** Per-request time limit. */
+  /** How long the socket may stay idle. */
   timeoutMs?: number;
+  /**
+   * The most time the whole call may take: every lookup, connection,
+   * header and body, redirects included.
+   */
+  deadlineMs?: number;
+  /** The largest reply body Statecraft reads, in bytes. */
+  maxBodyBytes?: number;
 }
 
 /** The addresses a request may connect to, after every one passed the checks. */
@@ -105,6 +117,24 @@ function blocked(hostname: string, opts: GuardOptions): GuardedFetchError {
 
 const MAX_REDIRECTS = 3;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
+const IDLE_TIMEOUT_MS = 20_000;
+const DEADLINE_MS = 60_000;
+
+/** `work`, or a refusal when `deadline` (a `Date.now()` time) passes first. */
+async function beforeDeadline<T>(work: Promise<T>, deadline: number, host: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => reject(new GuardedFetchError(`${host} did not answer in time.`, 'unreachable')),
+      Math.max(0, deadline - Date.now()),
+    );
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 
 /**
@@ -120,7 +150,7 @@ function requestPinned(
   url: URL,
   target: CheckedTarget,
   init: { method?: string; headers?: Record<string, string>; body?: string },
-  timeoutMs: number,
+  limits: { idleMs: number; deadline: number; maxBodyBytes: number },
 ): Promise<Response> {
   const pinned: LookupFunction = (_hostname, options, callback) => {
     const [first] = target.addresses;
@@ -139,25 +169,54 @@ function requestPinned(
     // an address this request did not check.
     agent: false,
     autoSelectFamily: true,
-    timeout: timeoutMs,
+    timeout: limits.idleMs,
   };
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const succeed = (res: Response) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      resolve(res);
+    };
+    // Settles with `err` first, then stops the request, so the reason given
+    // is the first one, not the closed connection that follows.
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      reject(err);
+      req.destroy();
+    };
+    // The deadline covers the connection, the headers and the whole body.
+    const deadline = setTimeout(
+      () => fail(new GuardedFetchError(`${url.hostname} did not answer in time.`, 'unreachable')),
+      Math.max(0, limits.deadline - Date.now()),
+    );
+    const tooLarge = () => new GuardedFetchError(`${url.hostname} sent too large a reply.`, 'unreachable');
     const req = mod.request(
       url,
       options,
       (res) => {
+        const declared = Number(res.headers['content-length']);
+        if (Number.isFinite(declared) && declared > limits.maxBodyBytes) {
+          fail(tooLarge());
+          return;
+        }
         const chunks: Buffer[] = [];
         let size = 0;
         res.on('data', (c: Buffer) => {
           size += c.length;
-          if (size > MAX_BODY_BYTES) {
-            req.destroy();
-            reject(new GuardedFetchError(`${url.hostname} sent too large a reply.`, 'unreachable'));
+          if (size > limits.maxBodyBytes) {
+            fail(tooLarge());
             return;
           }
           chunks.push(c);
         });
-        res.on('error', (err) => reject(err));
+        res.on('error', (err) => {
+          if (!settled) fail(err instanceof GuardedFetchError ? err : unreachable(err));
+        });
+        res.on('aborted', () => fail(new GuardedFetchError(`${url.hostname} closed the connection.`, 'unreachable')));
         res.on('end', () => {
           const status = res.statusCode ?? 502;
           const headers = new Headers();
@@ -167,16 +226,15 @@ function requestPinned(
           }
           const body = NULL_BODY_STATUS.has(status) ? null : Buffer.concat(chunks);
           try {
-            resolve(new Response(body, { status: status < 200 || status > 599 ? 502 : status, headers }));
+            succeed(new Response(body, { status: status < 200 || status > 599 ? 502 : status, headers }));
           } catch (err) {
-            reject(err);
+            fail(err);
           }
         });
       },
     );
-    req.on('timeout', () => req.destroy(new GuardedFetchError(`${url.hostname} did not answer in time.`, 'unreachable')));
-    req.on('error', (err) => {
-      if (err instanceof GuardedFetchError) return reject(err);
+    req.on('timeout', () => fail(new GuardedFetchError(`${url.hostname} did not answer in time.`, 'unreachable')));
+    function unreachable(err: Error): GuardedFetchError {
       // The code, such as ECONNREFUSED or EHOSTUNREACH, says why. macOS
       // answers EHOSTUNREACH for a local address until the user allows the
       // app to find devices on the local network.
@@ -185,7 +243,10 @@ function requestPinned(
         addresses: target.addresses.length,
         code: (err as NodeJS.ErrnoException).code ?? err.name,
       });
-      reject(new GuardedFetchError(`Statecraft could not reach ${url.hostname}.`, 'unreachable'));
+      return new GuardedFetchError(`Statecraft could not reach ${url.hostname}.`, 'unreachable');
+    }
+    req.on('error', (err) => {
+      if (!settled) fail(err instanceof GuardedFetchError ? err : unreachable(err));
     });
     if (init.body !== undefined) req.write(init.body);
     req.end();
@@ -200,9 +261,14 @@ export async function guardedFetch(
 ): Promise<Response> {
   let url = new URL(rawUrl);
   let request = init;
+  const limits = {
+    idleMs: opts.timeoutMs ?? IDLE_TIMEOUT_MS,
+    deadline: Date.now() + (opts.deadlineMs ?? DEADLINE_MS),
+    maxBodyBytes: opts.maxBodyBytes ?? MAX_BODY_BYTES,
+  };
   for (let hop = 0; ; hop++) {
-    const target = await checkTarget(url, opts);
-    const res = await requestPinned(url, target, request, opts.timeoutMs ?? 20_000);
+    const target = await beforeDeadline(checkTarget(url, opts), limits.deadline, url.hostname);
+    const res = await requestPinned(url, target, request, limits);
     const location = res.headers.get('location');
     if (![301, 302, 303, 307, 308].includes(res.status) || !location) return res;
     if (hop >= MAX_REDIRECTS) {

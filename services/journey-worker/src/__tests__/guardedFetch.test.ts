@@ -18,7 +18,7 @@ interface Seen {
 /** A local http server. `routes` maps a path to a handler. Records every request. */
 async function server(
   routes: Record<string, (req: http.IncomingMessage, res: http.ServerResponse) => void>,
-): Promise<{ port: number; seen: Seen[]; close: () => Promise<void> }> {
+): Promise<{ port: number; seen: Seen[]; close: () => Promise<void>; closeAll: () => void }> {
   const seen: Seen[] = [];
   const srv = http.createServer((req, res) => {
     seen.push({ url: req.url ?? '', authorization: req.headers.authorization });
@@ -31,7 +31,12 @@ async function server(
   });
   await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
   const { port } = srv.address() as { port: number };
-  return { port, seen, close: () => new Promise((r) => srv.close(() => r())) };
+  return {
+    port,
+    seen,
+    close: () => new Promise((r) => srv.close(() => r())),
+    closeAll: () => srv.closeAllConnections(),
+  };
 }
 
 /** A resolver that answers from a table and counts its lookups. */
@@ -191,6 +196,92 @@ test('a redirect on the same host is followed and checked again', async (t) => {
   const res = await guardedFetch(`http://git.corp:${srv.port}/start`, {}, { ssrf: PRIVATE_ALLOWED, resolve });
   assert.equal(await res.text(), 'here');
   assert.deepEqual(calls, ['git.corp', 'git.corp']);
+});
+
+test('a host that drips its reply never idles, but is stopped at the deadline', async (t) => {
+  const timers: NodeJS.Timeout[] = [];
+  const srv = await server({
+    '/slow': (_req, res) => {
+      res.setHeader('content-type', 'text/plain');
+      res.flushHeaders();
+      // 1 byte every 50 ms: well inside the idle limit, for ever.
+      timers.push(setInterval(() => res.write('x'), 50));
+    },
+  });
+  t.after(async () => {
+    for (const timer of timers) clearInterval(timer);
+    srv.closeAll();
+    await srv.close();
+  });
+  const { resolve } = resolver({ 'git.corp': ['127.0.0.1'] });
+  const started = Date.now();
+  const err = await refusal(
+    guardedFetch(`http://git.corp:${srv.port}/slow`, {}, {
+      ssrf: PRIVATE_ALLOWED,
+      resolve,
+      timeoutMs: 2000,
+      deadlineMs: 400,
+    }),
+  );
+  assert.equal(err.reason, 'unreachable');
+  assert.match(err.message, /did not answer in time/);
+  assert.ok(Date.now() - started < 1500, `took ${Date.now() - started} ms`);
+});
+
+test('a host that never sends its headers is stopped at the deadline', async (t) => {
+  const srv = await server({ '/silent': () => {} });
+  t.after(async () => {
+    srv.closeAll();
+    await srv.close();
+  });
+  const { resolve } = resolver({ 'git.corp': ['127.0.0.1'] });
+  const err = await refusal(
+    guardedFetch(`http://git.corp:${srv.port}/silent`, {}, { ssrf: PRIVATE_ALLOWED, resolve, timeoutMs: 5000, deadlineMs: 300 }),
+  );
+  assert.match(err.message, /did not answer in time/);
+});
+
+test('the deadline covers redirects as well as each request', async (t) => {
+  const srv = await server({
+    '/a': (_req, res) => setTimeout(() => {
+      res.statusCode = 302;
+      res.setHeader('location', '/b');
+      res.end();
+    }, 250),
+    '/b': (_req, res) => setTimeout(() => res.end('late'), 250),
+  });
+  t.after(async () => {
+    srv.closeAll();
+    await srv.close();
+  });
+  const { resolve } = resolver({ 'git.corp': ['127.0.0.1'] });
+  const err = await refusal(
+    guardedFetch(`http://git.corp:${srv.port}/a`, {}, { ssrf: PRIVATE_ALLOWED, resolve, deadlineMs: 400 }),
+  );
+  assert.match(err.message, /did not answer in time/);
+});
+
+test('a reply larger than the cap is refused, whether or not it declares its length', async (t) => {
+  const srv = await server({
+    '/declared': (_req, res) => {
+      res.setHeader('content-length', '5000');
+      res.end('x'.repeat(5000));
+    },
+    '/streamed': (_req, res) => {
+      res.write('x'.repeat(600));
+      res.end('x'.repeat(600));
+    },
+    '/small': (_req, res) => res.end('x'.repeat(500)),
+  });
+  t.after(srv.close);
+  const { resolve } = resolver({ 'git.corp': ['127.0.0.1'] });
+  const opts: GuardOptions = { ssrf: PRIVATE_ALLOWED, resolve, maxBodyBytes: 1000 };
+  for (const path of ['/declared', '/streamed']) {
+    const err = await refusal(guardedFetch(`http://git.corp:${srv.port}${path}`, {}, opts));
+    assert.match(err.message, /too large a reply/, path);
+  }
+  const ok = await guardedFetch(`http://git.corp:${srv.port}/small`, {}, opts);
+  assert.equal((await ok.text()).length, 500);
 });
 
 test('a job for a public http host is refused before any request, and the result holds no token', async () => {
