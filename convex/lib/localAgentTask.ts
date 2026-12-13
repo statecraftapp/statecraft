@@ -56,6 +56,27 @@ export function agentStartProblem(args: {
   return null;
 }
 
+/**
+ * How a run stands, as the coding agent working on it reports its own end:
+ *
+ * - `cancelled`: the user cancelled the run, or deleted it.
+ * - `failed`: the run failed.
+ * - `succeeded`: the run finished, or is ready for the user.
+ * - `running`: the worker still has the run.
+ *
+ * The desktop app stops the agent as soon as it reads `cancelled`.
+ */
+export type AgentRunOutcome = 'running' | 'succeeded' | 'failed' | 'cancelled';
+
+export function agentRunOutcome(run: { status: string; currentPhase?: string | null } | null): AgentRunOutcome {
+  if (!run) return 'cancelled';
+  if (run.status === 'cancel_requested' || run.currentPhase === 'cancelled') return 'cancelled';
+  if (run.currentPhase === 'refinement_cancelled') return 'cancelled';
+  if (run.status === 'failed') return 'failed';
+  if (run.status === 'done' || STOP_STATUSES.has(run.status)) return 'succeeded';
+  return 'running';
+}
+
 /** Run statuses where the worker is not working on the run, so no task can come. */
 const STOP_STATUSES = new Set([
   'idle',

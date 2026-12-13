@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  agentRunOutcome,
   agentStartProblem,
   chooseAgentRoute,
   decideAgentTask,
@@ -116,4 +117,20 @@ test('a run fails at once when its coding agent cannot be started', () => {
     agentStartProblem({ localMachine: true, agentFound: false, agentName: 'Claude Code' }) ?? '',
     /cannot start Claude Code/,
   );
+});
+
+test('the agent reads a cancelled run as cancelled, before and after the worker ends it', () => {
+  assert.equal(agentRunOutcome({ status: 'cancel_requested' }), 'cancelled');
+  assert.equal(agentRunOutcome({ status: 'idle', currentPhase: 'cancelled' }), 'cancelled');
+  assert.equal(agentRunOutcome({ status: 'failed', currentPhase: 'cancelled' }), 'cancelled');
+  assert.equal(agentRunOutcome({ status: 'idle', currentPhase: 'refinement_cancelled' }), 'cancelled');
+  assert.equal(agentRunOutcome(null), 'cancelled');
+});
+
+test('the agent reads a failed run as failed and a finished run as succeeded', () => {
+  assert.equal(agentRunOutcome({ status: 'failed', currentPhase: 'no_pr' }), 'failed');
+  assert.equal(agentRunOutcome({ status: 'idle', currentPhase: 'pr_opened' }), 'succeeded');
+  assert.equal(agentRunOutcome({ status: 'done' }), 'succeeded');
+  assert.equal(agentRunOutcome({ status: 'building' }), 'running');
+  assert.equal(agentRunOutcome({ status: 'verifying' }), 'running');
 });

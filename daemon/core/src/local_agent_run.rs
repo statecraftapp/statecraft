@@ -514,8 +514,9 @@ pub struct StartAgentImportSpec {
 }
 
 /// How long a cancelled agent's group has to exit after SIGTERM before it gets
-/// SIGKILL.
-const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+/// SIGKILL. With the 1 second check for a cancel in Statecraft
+/// (`CANCEL_POLL`), every process is gone within about 4 seconds of Cancel.
+const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Stop a cancelled agent. With its own process group, send SIGTERM to the
 /// group, wait up to `AGENT_STOP_GRACE` for the agent to exit, then send
@@ -537,6 +538,48 @@ async fn stop_agent(child: &mut tokio::process::Child, own_process_group: bool) 
     let _ = own_process_group;
     let _ = child.kill().await;
 }
+
+/// Stop a cancelled agent, mark the run cancelled and tell the listener.
+async fn stop_cancelled_agent(
+    child: &mut tokio::process::Child,
+    own_process_group: bool,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+) -> LocalAgentRunSnapshot {
+    stop_agent(child, own_process_group).await;
+    let out = {
+        let mut snap = lock_recover(snapshot);
+        snap.state = LocalAgentRunState::Cancelled;
+        snap.headline = "Cancelled.".to_string();
+        snap.detail = None;
+        snap.updated_at_ms = now_ms();
+        snap.clone()
+    };
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+    out
+}
+
+/// Stop every other process in this process's group, and this process with
+/// them, when it leads the group. Does nothing otherwise.
+///
+/// `statecraft local run-agent` calls this once a cancelled run has ended.
+/// The agent shares the command's group, so programs the agent started stop
+/// too, even when Statecraft cancelled the run rather than the editor
+/// stopping the command. Call it last: this process does not survive it.
+#[cfg(unix)]
+pub fn stop_own_process_group() {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::{getpgrp, getpid};
+    let group = getpgrp();
+    if group == getpid() {
+        let _ = killpg(group, Signal::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+pub fn stop_own_process_group() {}
 
 fn now_ms() -> f64 {
     SystemTime::now()
@@ -1561,28 +1604,25 @@ async fn run_cli_subprocess(
     let mut parser_state = StreamTracker::default();
     let mut stdout_lines = stdout.map(|so| BufReader::new(so).lines());
 
+    // A cancel from any Statecraft page reaches the agent through this.
+    let (remote_cancel_tx, mut remote_cancel_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let _watch = watch_run_for_cancel(worker_run.map(str::to_owned), Arc::clone(&snapshot), remote_cancel_tx);
+
     loop {
         tokio::select! {
             changed = cancel_rx.changed() => {
                 if changed.is_ok() && *cancel_rx.borrow() {
-                    stop_agent(&mut child, own_process_group).await;
-                    let out = {
-                        let mut snap = lock_recover(&snapshot);
-                        snap.state = LocalAgentRunState::Cancelled;
-                        snap.headline = "Cancelled.".to_string();
-                        snap.detail = None;
-                        snap.updated_at_ms = now_ms();
-                        snap.clone()
-                    };
-                    if let Some(cb) = on_update.as_ref() {
-                        cb(&out);
-                    }
+                    let out = stop_cancelled_agent(&mut child, own_process_group, &snapshot, on_update.as_ref()).await;
                     if let Some(run) = worker_run {
                         let msg = format!("{} was stopped on this computer. Start the run again.", out.client_label);
                         let _ = report_worker_agent_ended(run, Some(&msg)).await;
                     }
                     return out;
                 }
+            }
+            Some(()) = remote_cancel_rx.recv() => {
+                // Statecraft already knows: the run was cancelled there.
+                return stop_cancelled_agent(&mut child, own_process_group, &snapshot, on_update.as_ref()).await;
             }
             next_line = async {
                 match stdout_lines.as_mut() {
@@ -1664,10 +1704,10 @@ async fn run_cli_subprocess(
     // open task fails at once even with no Statecraft page open.
     if let Some(run) = worker_run {
         let reason = final_snap.error.clone().or_else(|| parser_state.last_agent_text.clone());
-        let work_open = report_worker_agent_ended(run, reason.as_deref()).await;
+        let report = report_worker_agent_ended(run, reason.as_deref()).await;
         let mut snap = lock_recover(&snapshot);
         if snap.state != LocalAgentRunState::Cancelled {
-            settle_worker_verdict(&mut snap, exit_clean, work_open, parser_state.last_agent_text.clone());
+            settle_worker_verdict(&mut snap, exit_clean, report.as_ref(), parser_state.last_agent_text.clone());
             snap.updated_at_ms = now_ms();
         }
         final_snap = snap.clone();
@@ -1683,27 +1723,68 @@ async fn run_cli_subprocess(
 /// run's agent ended.
 const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 
+/// How a Statecraft run stands, as `convex/lib/localAgentTask.ts`
+/// (`agentRunOutcome`) reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunOutcome {
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl RunOutcome {
+    fn parse(value: Option<&Value>) -> Option<Self> {
+        match value.and_then(Value::as_str)? {
+            "running" => Some(Self::Running),
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+}
+
+/// What Statecraft said when it was told the agent ended.
+#[derive(Debug, Clone)]
+struct AgentEndReport {
+    /// The run still had work for the agent.
+    work_open: bool,
+    /// How the run stands. `None` from a Statecraft that does not say.
+    outcome: Option<RunOutcome>,
+    /// The run's own error, when it failed.
+    run_error: Option<String>,
+}
+
+/// A Convex client signed in as the user, or `None` when this computer is
+/// not signed in.
+fn signed_in_client() -> Option<crate::convex_client::ConvexHttpClient> {
+    let stored = auth::load().ok().flatten()?;
+    Some(
+        crate::convex_client::ConvexHttpClient::new(stored.deployment_url)
+            .with_token(&stored.token)
+            .with_refresh_token(stored.refresh_token)
+            .with_persist_callback(auth::persist_refresh_callback())
+            .with_load_callback(auth::load_callback()),
+    )
+}
+
 /// Tell Statecraft that the coding agent on a worker run has ended
 /// (`localAgentTasks:reportAgentStopped`). When the run still has work for
-/// the agent, the worker fails it with `reason` straight away. Returns
-/// whether work was open, or `None` when Statecraft could not be asked.
-async fn report_worker_agent_ended(run_id: &str, reason: Option<&str>) -> Option<bool> {
+/// the agent, the worker fails it with `reason` straight away. Returns what
+/// Statecraft said, or `None` when it could not be asked.
+async fn report_worker_agent_ended(run_id: &str, reason: Option<&str>) -> Option<AgentEndReport> {
     if run_id.is_empty() {
         return None;
     }
-    let stored = auth::load().ok().flatten()?;
-    let client = crate::convex_client::ConvexHttpClient::new(stored.deployment_url)
-        .with_token(&stored.token)
-        .with_refresh_token(stored.refresh_token)
-        .with_persist_callback(auth::persist_refresh_callback())
-        .with_load_callback(auth::load_callback());
+    let client = signed_in_client()?;
     let mut args = json!({ "runId": run_id });
     if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         args["error"] = json!(r);
     }
     let call = client.mutation("localAgentTasks:reportAgentStopped", args);
     match tokio::time::timeout(REPORT_TIMEOUT, call).await {
-        Ok(Ok(value)) => value.get("workOpen").and_then(Value::as_bool),
+        Ok(Ok(value)) => parse_end_report(&value),
         Ok(Err(err)) => {
             tracing::warn!("telling Statecraft the coding agent ended failed: {err:#}");
             None
@@ -1715,36 +1796,139 @@ async fn report_worker_agent_ended(run_id: &str, reason: Option<&str>) -> Option
     }
 }
 
-/// The final state of a worker run's agent. An agent that exited cleanly
-/// succeeded when Statecraft has no more work for it, and failed when it left
-/// work open. When Statecraft could not be asked, the verdict from the
-/// agent's output stands (`finalize_task_verdict`). An agent that crashed or
-/// was stopped has already failed.
+fn parse_end_report(value: &Value) -> Option<AgentEndReport> {
+    Some(AgentEndReport {
+        work_open: value.get("workOpen").and_then(Value::as_bool)?,
+        outcome: RunOutcome::parse(value.get("outcome")),
+        run_error: value
+            .get("runError")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+    })
+}
+
+/// The final state of a worker run's agent. It follows the run:
+///
+/// - The run was cancelled: the agent was cancelled, however it exited.
+/// - The agent exited cleanly and left no work open: it failed when the run
+///   failed, and succeeded otherwise.
+/// - The agent exited cleanly but left work open: it failed.
+///
+/// When Statecraft could not be asked, the verdict from the agent's output
+/// stands (`finalize_task_verdict`). An agent that crashed has already failed.
 fn settle_worker_verdict(
     snap: &mut LocalAgentRunSnapshot,
     exit_clean: bool,
-    work_open: Option<bool>,
+    report: Option<&AgentEndReport>,
     last_agent_text: Option<String>,
 ) {
+    let Some(report) = report else {
+        return;
+    };
+    if report.outcome == Some(RunOutcome::Cancelled) {
+        snap.state = LocalAgentRunState::Cancelled;
+        snap.headline = "Cancelled.".to_string();
+        snap.detail = None;
+        snap.error = None;
+        return;
+    }
     if !exit_clean {
         return;
     }
-    match work_open {
-        Some(false) => {
-            snap.state = LocalAgentRunState::Succeeded;
-            snap.phase = LocalAgentPhase::Publish;
-            snap.headline = "Finished its part of the run.".to_string();
-            snap.detail = None;
-            snap.error = None;
+    if report.work_open {
+        snap.state = LocalAgentRunState::Failed;
+        snap.headline = "The coding agent ended before its task was done.".to_string();
+        snap.error = Some(last_agent_text.unwrap_or_else(|| {
+            "The coding agent ended without finishing its task.".to_string()
+        }));
+        return;
+    }
+    if report.outcome == Some(RunOutcome::Failed) {
+        snap.state = LocalAgentRunState::Failed;
+        snap.headline = "The run failed.".to_string();
+        snap.detail = None;
+        snap.error = Some(
+            report
+                .run_error
+                .clone()
+                .unwrap_or_else(|| "The run failed in Statecraft. Its page says why.".to_string()),
+        );
+        return;
+    }
+    snap.state = LocalAgentRunState::Succeeded;
+    snap.phase = LocalAgentPhase::Publish;
+    snap.headline = "Finished its part of the run.".to_string();
+    snap.detail = None;
+    snap.error = None;
+}
+
+/// How often the app asks Statecraft whether the agent's run was cancelled.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Stops the task it holds when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Watch the agent's Statecraft run, and send on `cancelled` once Statecraft
+/// says the run was cancelled. The run is the worker run the agent carries
+/// out, or the import run it started (`import_run_id`), once it has one.
+///
+/// Every run page's Cancel only cancels the run in Statecraft. This is how
+/// that cancel reaches the agent's processes on this computer, in the
+/// desktop app and in `statecraft local run-agent` alike, whether or not a
+/// page is open. Returns `None` when this computer is not signed in.
+fn watch_run_for_cancel(
+    worker_run: Option<String>,
+    snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
+    cancelled: tokio::sync::mpsc::Sender<()>,
+) -> Option<AbortOnDrop> {
+    let client = Arc::new(signed_in_client()?);
+    let ask = move |run: String| {
+        let client = Arc::clone(&client);
+        async move {
+            let call = client.query("localAgentTasks:agentRunState", json!({ "runId": run }));
+            match tokio::time::timeout(CANCEL_POLL * 2, call).await {
+                Ok(Ok(value)) => RunOutcome::parse(value.get("outcome")),
+                _ => None,
+            }
         }
-        Some(true) => {
-            snap.state = LocalAgentRunState::Failed;
-            snap.headline = "The coding agent ended before its task was done.".to_string();
-            snap.error = Some(last_agent_text.unwrap_or_else(|| {
-                "The coding agent ended without finishing its task.".to_string()
-            }));
+    };
+    Some(AbortOnDrop(tokio::spawn(poll_run_for_cancel(
+        worker_run, snapshot, cancelled, CANCEL_POLL, ask,
+    ))))
+}
+
+/// Ask `ask` how the run stands every `every`, and send on `cancelled` once
+/// it says `Cancelled`. A failed ask is tried again on the next tick.
+async fn poll_run_for_cancel<F, Fut>(
+    worker_run: Option<String>,
+    snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
+    cancelled: tokio::sync::mpsc::Sender<()>,
+    every: std::time::Duration,
+    ask: F,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Option<RunOutcome>>,
+{
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let run = worker_run.clone().or_else(|| lock_recover(&snapshot).import_run_id.clone());
+        let Some(run) = run.filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        if ask(run).await == Some(RunOutcome::Cancelled) {
+            let _ = cancelled.send(()).await;
+            return;
         }
-        None => {}
     }
 }
 
@@ -2965,6 +3149,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_run_cancelled_in_statecraft_is_noticed_on_the_next_check() {
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::Trace)));
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cancelled_after = 3;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let asked_in = Arc::clone(&asked);
+        let task = tokio::spawn(poll_run_for_cancel(
+            Some("run1".into()),
+            Arc::clone(&snapshot),
+            tx,
+            std::time::Duration::from_millis(10),
+            move |run: String| {
+                let asked = Arc::clone(&asked_in);
+                async move {
+                    let mut asked = lock_recover(&asked);
+                    asked.push(run);
+                    Some(if asked.len() >= cancelled_after { RunOutcome::Cancelled } else { RunOutcome::Running })
+                }
+            },
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the cancel was noticed")
+            .expect("a cancel was sent");
+        task.await.unwrap();
+        let asked = lock_recover(&asked).clone();
+        assert_eq!(asked.len(), cancelled_after);
+        assert!(asked.iter().all(|r| r == "run1"));
+    }
+
+    #[tokio::test]
+    async fn an_import_run_is_watched_once_the_agent_has_started_it() {
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::DesignSystemImport)));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let task = tokio::spawn(poll_run_for_cancel(
+            None,
+            Arc::clone(&snapshot),
+            tx,
+            std::time::Duration::from_millis(10),
+            |run: String| async move { (run == "imp1").then_some(RunOutcome::Cancelled) },
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "no run to watch yet");
+        lock_recover(&snapshot).import_run_id = Some("imp1".into());
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("the cancel was noticed")
+            .expect("a cancel was sent");
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn fetch_repo_clones_then_switches_branch_and_logs_progress() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
@@ -3454,13 +3690,13 @@ mod tests {
         // the run. Statecraft says no work is left, so it succeeded.
         let (mut snap, _) = worker_run_stream("{\"state\":\"stop\"}", false, "All done.");
         assert_eq!(snap.state, LocalAgentRunState::Failed);
-        settle_worker_verdict(&mut snap, true, Some(false), Some("All done.".into()));
+        settle_worker_verdict(&mut snap, true, Some(&ended(false, RunOutcome::Succeeded)), Some("All done.".into()));
         assert_eq!(snap.state, LocalAgentRunState::Succeeded);
         assert_eq!(snap.error, None);
 
         // The output said stop, but the worker has posted another task.
         let (mut snap, _) = worker_run_stream("The run has ended. Stop.", false, "Bye.");
-        settle_worker_verdict(&mut snap, true, Some(true), Some("Bye.".into()));
+        settle_worker_verdict(&mut snap, true, Some(&ended(true, RunOutcome::Running)), Some("Bye.".into()));
         assert_eq!(snap.state, LocalAgentRunState::Failed);
         assert_eq!(snap.error.as_deref(), Some("Bye."));
 
@@ -3475,8 +3711,52 @@ mod tests {
         let mut snap = blank_snapshot(LocalAgentTaskKind::Trace);
         snap.state = LocalAgentRunState::Failed;
         snap.error = Some("Claude Code was stopped by SIGKILL (signal 9) before it finished.".into());
-        settle_worker_verdict(&mut snap, false, Some(false), None);
+        settle_worker_verdict(&mut snap, false, Some(&ended(false, RunOutcome::Failed)), None);
         assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    fn ended(work_open: bool, outcome: RunOutcome) -> AgentEndReport {
+        AgentEndReport { work_open, outcome: Some(outcome), run_error: None }
+    }
+
+    #[test]
+    fn an_agent_on_a_failed_run_is_failed_with_the_run_error() {
+        // The export failed with no pull request before the agent asked for
+        // more work. The agent's part is not a success.
+        let (mut snap, _) = worker_run_stream("The run has ended. Stop.", false, "Done.");
+        let report = AgentEndReport {
+            work_open: false,
+            outcome: Some(RunOutcome::Failed),
+            run_error: Some("The agent finished without opening a PR.".into()),
+        };
+        settle_worker_verdict(&mut snap, true, Some(&report), Some("Done.".into()));
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+        assert_eq!(snap.headline, "The run failed.");
+        assert_eq!(snap.error.as_deref(), Some("The agent finished without opening a PR."));
+    }
+
+    #[test]
+    fn an_agent_on_a_cancelled_run_is_cancelled_however_it_exited() {
+        for exit_clean in [true, false] {
+            let (mut snap, _) = worker_run_stream("The user cancelled the run. Stop.", false, "Stopping.");
+            settle_worker_verdict(&mut snap, exit_clean, Some(&ended(false, RunOutcome::Cancelled)), None);
+            assert_eq!(snap.state, LocalAgentRunState::Cancelled, "exit_clean {exit_clean}");
+            assert_eq!(snap.headline, "Cancelled.");
+            assert_eq!(snap.error, None);
+        }
+    }
+
+    #[test]
+    fn statecraft_reports_are_read_with_or_without_an_outcome() {
+        let report = parse_end_report(&json!({"workOpen": false, "outcome": "failed", "runError": " No PR. "}))
+            .expect("report");
+        assert!(!report.work_open);
+        assert_eq!(report.outcome, Some(RunOutcome::Failed));
+        assert_eq!(report.run_error.as_deref(), Some("No PR."));
+        // An older Statecraft gives only `workOpen`.
+        let old = parse_end_report(&json!({"workOpen": false})).expect("report");
+        assert_eq!(old.outcome, None);
+        assert!(parse_end_report(&Value::Null).is_none());
     }
 
     #[cfg(unix)]

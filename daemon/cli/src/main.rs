@@ -3499,7 +3499,7 @@ async fn cmd_local_run_agent(
 ) -> Result<()> {
     use std::io::Write;
     use statecraft_sync_core::local_agent_run::{
-        start, LocalAgentTaskOptions, StartAgentImportSpec,
+        start, stop_own_process_group, LocalAgentRunState, LocalAgentTaskOptions, StartAgentImportSpec,
     };
 
     let task: LocalAgentTaskOptions = match task_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -3530,12 +3530,23 @@ async fn cmd_local_run_agent(
 
     // SIGTERM or SIGINT cancels the run: the agent is stopped, then this
     // command exits. Without this, stopping the command left the agent running.
+    // A run cancelled in Statecraft ends by itself (`watch_run_for_cancel`).
+    // Either way, a cancelled run then stops what is left of this command's
+    // process group, such as the agent's MCP server and shell commands.
     let code = tokio::select! {
-        _ = &mut fut => return Ok(()),
+        _ = &mut fut => {
+            if handle.snapshot().state == LocalAgentRunState::Cancelled {
+                let _ = std::io::stdout().flush();
+                stop_own_process_group();
+            }
+            return Ok(());
+        }
         code = stop_signal() => code,
     };
     handle.cancel();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), &mut fut).await;
+    let _ = std::io::stdout().flush();
+    stop_own_process_group();
     std::process::exit(code);
 }
 

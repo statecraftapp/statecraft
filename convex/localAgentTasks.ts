@@ -28,7 +28,14 @@ import { requireMembership } from './workspaces';
 import { auth } from './auth';
 import { normalizeBearer, peekServiceToken, resolveServiceToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
-import { agentWorkOpen, decideAgentTask, parseTaskTools, type AgentTaskView } from './lib/localAgentTask';
+import {
+  agentRunOutcome,
+  agentWorkOpen,
+  decideAgentTask,
+  parseTaskTools,
+  type AgentRunOutcome,
+  type AgentTaskView,
+} from './lib/localAgentTask';
 
 const MAX_AGENT_NAME = 60;
 const MAX_SUMMARY = 2_000;
@@ -389,17 +396,53 @@ export const attachAgent = mutation({
  */
 export const reportAgentStopped = mutation({
   args: { runId: v.id('runs'), error: v.optional(v.string()) },
-  handler: async (ctx, { runId, error }): Promise<{ workOpen: boolean } | null> => {
+  handler: async (
+    ctx,
+    { runId, error },
+  ): Promise<{ workOpen: boolean; outcome: AgentRunOutcome; runError?: string } | null> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     const handoff = await handoffForRun(ctx, runId);
     if (!handoff || handoff.userId !== userId) return null;
     const run = await ctx.db.get(handoff.runId);
     const task = await oldestOpenTask(ctx, handoff._id);
-    if (!agentWorkOpen(run, task)) return { workOpen: false };
+    const outcome = agentRunOutcome(run);
+    if (!agentWorkOpen(run, task)) {
+      return { workOpen: false, outcome, runError: outcome === 'failed' ? run?.lastError : undefined };
+    }
     const message =
       error?.trim().slice(0, MAX_ERROR_CHARS) || 'The coding agent stopped before it finished the task.';
     await ctx.db.patch(handoff._id, { agentError: message });
-    return { workOpen: true };
+    return { workOpen: true, outcome };
+  },
+});
+
+/**
+ * How a run the user's coding agent works on stands. The desktop app reads
+ * this about once a second while the agent runs, and stops the agent's
+ * processes when it says `cancelled`. Every run page's Cancel, and a cancel
+ * from anywhere else, reaches the agent this way.
+ *
+ * Takes any run id as text, because the agent of a design-system or journey
+ * import learns its run id from a tool result. Null when the id is not a run
+ * id or the user cannot see the run.
+ */
+export const agentRunState = query({
+  args: { runId: v.string() },
+  handler: async (ctx, { runId }): Promise<{ outcome: AgentRunOutcome } | null> => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) return null;
+    const id = ctx.db.normalizeId('runs', runId);
+    if (!id) return null;
+    const run = await ctx.db.get(id);
+    if (!run) return { outcome: 'cancelled' };
+    if (run.userId !== userId) {
+      try {
+        await requireMembership(ctx, run.workspaceId, 'viewer');
+      } catch {
+        return null;
+      }
+    }
+    return { outcome: agentRunOutcome(run) };
   },
 });
