@@ -112,7 +112,11 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
     if let Some((_, label)) = &agent {
         create["codingAgent"] = json!(label);
     }
-    let created = client.mutation("prReviewRuns:createLocal", create).await?;
+    let sent_manifest = create.get("manifestPath").is_some();
+    let created = client
+        .mutation("prReviewRuns:createLocal", create)
+        .await
+        .map_err(|err| explain_create_error(err, sent_manifest))?;
     let run_id = created
         .get("runId")
         .and_then(Value::as_str)
@@ -374,8 +378,38 @@ fn review_summary(
     body
 }
 
+/// An older server's `createLocal` has no `manifestPath` argument and refuses
+/// the whole call. Say what to do in place of Convex's validator text.
+fn explain_create_error(err: anyhow::Error, sent_manifest: bool) -> anyhow::Error {
+    let text = format!("{err:#}");
+    if sent_manifest && text.contains("manifestPath") && (text.contains("extra field") || text.contains("ArgumentValidationError")) {
+        return anyhow::anyhow!(
+            "This Statecraft server is too old for a statecraft.yaml outside the checkout's root folder. \
+             Update the server, or run the review from a checkout with statecraft.yaml at its root."
+        );
+    }
+    err
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_older_server_that_refuses_the_manifest_path_says_to_update() {
+        let refused = anyhow::anyhow!(
+            "ArgumentValidationError: Object contains extra field `manifestPath` that is not in the validator."
+        );
+        let err = super::explain_create_error(refused, true);
+        assert!(format!("{err}").starts_with("This Statecraft server is too old"), "{err}");
+        // Any other error is passed on as it is.
+        let other = super::explain_create_error(anyhow::anyhow!("Not authenticated"), true);
+        assert_eq!(format!("{other}"), "Not authenticated");
+        let unsent = super::explain_create_error(
+            anyhow::anyhow!("ArgumentValidationError: extra field `manifestPath`"),
+            false,
+        );
+        assert!(format!("{unsent}").starts_with("ArgumentValidationError"));
+    }
+
     use super::*;
 
     #[test]
