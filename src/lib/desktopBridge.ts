@@ -451,6 +451,11 @@ export function startSetupCommand(
   return tauriInvoke<SetupCommandRun>('start_setup_command', args)
 }
 
+/** The command running in `cwd`, or null when none runs there. */
+export function getRunningSetupCommand(cwd: string): Promise<SetupCommandRun | null> {
+  return tauriInvoke<SetupCommandRun | null>('current_setup_command', { cwd })
+}
+
 /** The progress of a run from `startSetupCommand`. */
 export function getSetupCommand(runId: string): Promise<SetupCommandRun | null> {
   return tauriInvoke<SetupCommandRun | null>('get_setup_command', { runId })

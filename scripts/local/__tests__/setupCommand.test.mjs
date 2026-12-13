@@ -295,3 +295,29 @@ test('Cancel leaves a finished run as it is and refuses a malformed run id', asy
   const bad = await call(port, '/local/machine/setup-command/cancel', { runId: '../x' });
   assert.equal(bad.status, 400);
 });
+
+test('a page loaded while a command runs finds it by its folder', async (t) => {
+  const { port, dir } = await setUp(t);
+  const cwd = path.join(dir, 'pkg-slow');
+  fs.mkdirSync(cwd);
+  const none = await call(port, '/local/machine/setup-command/current', { cwd });
+  assert.equal(none.status, 200);
+  assert.equal(none.json.run, null);
+  const start = await call(port, '/local/machine/setup-command/start', {
+    workspaceId: WORKSPACE,
+    slug: 'acme-ui',
+    command: 'npm install',
+    cwd,
+  });
+  assert.equal(start.status, 200, JSON.stringify(start.json));
+  const current = await call(port, '/local/machine/setup-command/current', { cwd });
+  assert.equal(current.json.run?.runId, start.json.runId);
+  assert.equal(current.json.run?.state, 'running');
+  await waitForEnd(port, start.json.runId);
+  const after = await call(port, '/local/machine/setup-command/current', { cwd });
+  assert.equal(after.json.run, null);
+  // A path that fails the folder check finds nothing, and is not an error.
+  const bad = await call(port, '/local/machine/setup-command/current', { cwd: 'relative/path' });
+  assert.equal(bad.status, 200);
+  assert.equal(bad.json.run, null);
+});

@@ -2323,6 +2323,11 @@ impl SetupRuns {
     fn get(&self, run_id: &str) -> Option<SetupCommandRun> {
         self.runs.get(run_id).map(|e| e.run.clone())
     }
+
+    /// The run in progress in `cwd`, if there is one.
+    fn running_in(&self, cwd: &std::path::Path) -> Option<SetupCommandRun> {
+        self.runs.values().find(|e| e.finished.is_none() && e.cwd == cwd).map(|e| e.run.clone())
+    }
 }
 
 fn setup_runs() -> std::sync::MutexGuard<'static, SetupRuns> {
@@ -2442,6 +2447,16 @@ pub fn get_setup_command(run_id: String) -> Option<SetupCommandRun> {
     setup_runs().get(&run_id)
 }
 
+/// The command running in `cwd`, so a page loaded while it runs shows
+/// Running and Cancel in place of Run. `None` when none runs there.
+#[tauri::command]
+pub fn current_setup_command(cwd: String) -> Option<SetupCommandRun> {
+    let given = std::path::Path::new(&cwd);
+    let runs = setup_runs();
+    runs.running_in(given)
+        .or_else(|| std::fs::canonicalize(given).ok().and_then(|real| runs.running_in(&real)))
+}
+
 /// Stop a run started by `start_setup_command`. Core sends SIGTERM to the
 /// command's whole process group, then SIGKILL after a short wait. Returns
 /// the run once it has stopped, or `None` for an unknown run. A run that has
@@ -2468,6 +2483,19 @@ pub async fn cancel_setup_command(run_id: String) -> Option<SetupCommandRun> {
 mod setup_run_tests {
     use super::{overwrite_conflicts_prompt, read_manifest_slug, setup_target, SetupRuns, SetupTarget, MAX_FINISHED_SETUP_RUNS};
     use std::path::Path;
+
+    /// A page loaded while a command runs asks for it by folder, so it shows
+    /// Running and Cancel in place of Run.
+    #[test]
+    fn the_running_command_is_found_by_its_folder() {
+        let mut runs = SetupRuns::default();
+        assert!(runs.running_in(Path::new("/repo")).is_none());
+        runs.begin("a", Path::new("/repo"), "pnpm install").unwrap();
+        assert_eq!(runs.running_in(Path::new("/repo")).map(|r| r.run_id), Some("a".to_string()));
+        assert!(runs.running_in(Path::new("/other")).is_none());
+        runs.finish("a", "succeeded", None);
+        assert!(runs.running_in(Path::new("/repo")).is_none());
+    }
 
     #[test]
     fn a_folder_runs_one_command_at_a_time() {

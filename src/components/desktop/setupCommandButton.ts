@@ -52,6 +52,34 @@ export function setupCommandPanelKey(command: Pick<SetupCommand, 'command' | 'cw
   return `${command.command}\n${command.cwd}`
 }
 
+/** What a panel shows when it loads, before the user does anything. */
+export type RestoredRun =
+  | { kind: 'none' }
+  /** A command runs in the folder: show Running and Cancel, and poll it. */
+  | { kind: 'running'; run: SetupCommandRun }
+  /** The run this page started last has ended. Show how it ended. */
+  | { kind: 'finished'; run: SetupCommandRun }
+  /** The run this page started last is gone, because Statecraft restarted. */
+  | { kind: 'lost' }
+
+/**
+ * What a panel shows on load. `running` is the command running in the
+ * folder now, from `getRunningSetupCommand`. `last` is the answer for the
+ * run this browser tab started last for the same command and folder:
+ * `undefined` when it started none, `null` when Statecraft no longer knows it.
+ */
+export function restoredRun(running: SetupCommandRun | null, last: SetupCommandRun | null | undefined): RestoredRun {
+  if (running) return { kind: 'running', run: running }
+  if (last === undefined) return { kind: 'none' }
+  if (last === null) return { kind: 'lost' }
+  return last.state === 'running' ? { kind: 'running', run: last } : { kind: 'finished', run: last }
+}
+
+/** The session storage key for the run a tab started for one command and folder. */
+export function lastRunStorageKey(command: Pick<SetupCommand, 'command' | 'cwd'>): string {
+  return `statecraft.setupCommandRun:${setupCommandPanelKey(command)}`
+}
+
 /** Shown when a run was lost to a restart. */
 export const RUN_LOST_MESSAGE = 'Statecraft restarted before the command finished. Run it again.'
 

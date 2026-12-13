@@ -5,6 +5,8 @@ import {
   RUN_LOST_MESSAGE,
   afterPoll,
   canCancel,
+  lastRunStorageKey,
+  restoredRun,
   runButtonState,
   setupCommandFinishedText,
   setupCommandPanelKey,
@@ -85,4 +87,26 @@ test('the finished text names the button that builds again', () => {
   assert.equal(setupCommandFinishedText(false, false), 'The command finished. Statecraft is building again.')
   assert.equal(setupCommandFinishedText(true, true), 'The command finished. Select Retry to build and publish again.')
   assert.equal(setupCommandFinishedText(true, false), 'The command finished. Start the import again to build with it.')
+})
+
+test('a panel loaded while its command runs shows Running and Cancel', () => {
+  const running = { runId: 'r1', state: 'running' as const, output: ['resolving'], error: null }
+  const restored = restoredRun(running, undefined)
+  assert.deepEqual(restored, { kind: 'running', run: running })
+  if (restored.kind !== 'running') return
+  assert.equal(runButtonState(restored.run, false), 'running')
+  assert.equal(canCancel(restored.run), true)
+})
+
+test('a panel loaded after its run ended shows how it ended, or that it was lost', () => {
+  const failed = { runId: 'r1', state: 'failed' as const, output: [], error: 'exit 1' }
+  assert.deepEqual(restoredRun(null, failed), { kind: 'finished', run: failed })
+  // The stack restarted, so it no longer knows the run.
+  assert.deepEqual(restoredRun(null, null), { kind: 'lost' })
+  // This tab started nothing.
+  assert.deepEqual(restoredRun(null, undefined), { kind: 'none' })
+  assert.equal(
+    lastRunStorageKey({ command: 'npm install', cwd: '/r' }),
+    'statecraft.setupCommandRun:npm install\n/r',
+  )
 })

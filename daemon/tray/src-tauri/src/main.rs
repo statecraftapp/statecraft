@@ -143,6 +143,7 @@ fn main() {
             commands::trigger_live_build,
             commands::start_setup_command,
             commands::get_setup_command,
+            commands::current_setup_command,
             commands::cancel_setup_command,
             commands::reveal_in_finder,
             commands::open_external_url,

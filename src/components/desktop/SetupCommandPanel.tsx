@@ -14,6 +14,7 @@ import type {
 import {
   canRunSetupCommands,
   cancelSetupCommand,
+  getRunningSetupCommand,
   getSetupCommand,
   startSetupCommand,
 } from '../../lib/localMachine'
@@ -23,9 +24,29 @@ import {
   RUN_LOST_MESSAGE,
   afterPoll,
   canCancel,
+  lastRunStorageKey,
+  restoredRun,
   runButtonState,
   setupCommandFinishedText,
 } from './setupCommandButton'
+
+/** The run this tab started last for a command, kept across a page reload. */
+function readLastRunId(key: string): string | undefined {
+  try {
+    return window.sessionStorage.getItem(key) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+function writeLastRunId(key: string, runId: string | null) {
+  try {
+    if (runId) window.sessionStorage.setItem(key, runId)
+    else window.sessionStorage.removeItem(key)
+  } catch {
+    /* Storage can be off. The panel then shows Run after a reload. */
+  }
+}
 
 const POLL_MS = 1000
 
@@ -50,6 +71,32 @@ export function SetupCommandPanel({
   const [cancelling, setCancelling] = useState(false)
   const onFinishedRef = useRef(onFinished)
   onFinishedRef.current = onFinished
+  const storageKey = lastRunStorageKey(command)
+  const allowed = canRunSetupCommands()
+
+  // On load, ask for the command running in the folder, so a reload during
+  // a run shows Running and Cancel in place of Run.
+  useEffect(() => {
+    if (!allowed) return
+    let cancelled = false
+    const lastId = readLastRunId(storageKey)
+    void Promise.all([
+      getRunningSetupCommand(command.cwd).catch(() => null),
+      lastId ? getSetupCommand(lastId).catch(() => null) : Promise.resolve(undefined),
+    ]).then(([running, last]) => {
+      if (cancelled) return
+      const restored = restoredRun(running, last)
+      if (restored.kind === 'running' || restored.kind === 'finished') {
+        setRun((current) => current ?? restored.run)
+      } else if (restored.kind === 'lost') {
+        setLost(true)
+      }
+      if (restored.kind !== 'running') writeLastRunId(storageKey, null)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [allowed, command.cwd, storageKey])
 
   const runId = run?.runId
   const running = run?.state === 'running'
@@ -64,11 +111,15 @@ export function SetupCommandPanel({
           if (outcome.kind === 'lost') {
             setRun(null)
             setLost(true)
+            writeLastRunId(storageKey, null)
             onFinishedRef.current?.()
             return
           }
           setRun(outcome.run)
-          if (outcome.kind === 'finished') onFinishedRef.current?.()
+          if (outcome.kind === 'finished') {
+            writeLastRunId(storageKey, null)
+            onFinishedRef.current?.()
+          }
         })
         .catch((e: unknown) => {
           if (!cancelled) setError(e instanceof Error ? e.message : String(e))
@@ -78,12 +129,12 @@ export function SetupCommandPanel({
       cancelled = true
       window.clearInterval(timer)
     }
-  }, [runId, running])
+  }, [runId, running, storageKey])
 
   const stop = (e: MouseEvent) => e.stopPropagation()
   const buttonState = runButtonState(run, starting)
 
-  if (!canRunSetupCommands()) {
+  if (!allowed) {
     return (
       <Stack gap={1} onClick={stop}>
         <Text as="p" size="xs" tone="secondary">
@@ -113,13 +164,13 @@ export function SetupCommandPanel({
     setLost(false)
     setStarting(true)
     try {
-      setRun(
-        await startSetupCommand({
-          ...target,
-          command: command.command,
-          cwd: command.cwd,
-        }),
-      )
+      const started = await startSetupCommand({
+        ...target,
+        command: command.command,
+        cwd: command.cwd,
+      })
+      writeLastRunId(storageKey, started.runId)
+      setRun(started)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {

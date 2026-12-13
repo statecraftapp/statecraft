@@ -39,6 +39,7 @@
     "allow-trigger-live-build",
     "allow-start-setup-command",
     "allow-get-setup-command",
+    "allow-current-setup-command",
     "allow-cancel-setup-command",
     "allow-suggest-tailwind-paths",
     "allow-suggest-panda-config-paths",

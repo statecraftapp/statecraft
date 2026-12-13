@@ -897,6 +897,21 @@ export function createLocalApi({
       });
       return record.snapshot;
     },
+    // The command running in a folder, so a page loaded while it runs shows
+    // Running and Cancel in place of Run. `null` when none runs there, or
+    // when the folder does not pass the folder check.
+    '/local/machine/setup-command/current': async (body) => {
+      let cwd;
+      try {
+        cwd = await check(body.cwd);
+      } catch {
+        return { run: null };
+      }
+      for (const record of setupRuns.values()) {
+        if (record.cwd === cwd && record.snapshot.state === 'running') return { run: record.snapshot };
+      }
+      return { run: null };
+    },
     '/local/machine/setup-command/status': async (body) => {
       if (typeof body.runId !== 'string' || !SETUP_RUN_ID.test(body.runId)) {
         throw new ApiError(400, 'Unknown run');

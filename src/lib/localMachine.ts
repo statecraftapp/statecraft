@@ -179,6 +179,17 @@ export function startSetupCommand(
   return localApiPost<SetupCommandRun>('machine/setup-command/start', args)
 }
 
+/** The command running in `cwd`, or null when none runs there. A page that
+ * loads while a command runs uses it to show Running and Cancel. */
+export async function getRunningSetupCommand(cwd: string): Promise<SetupCommandRun | null> {
+  if (isDesktop()) return desktop.getRunningSetupCommand(cwd)
+  const { run } = await localApiPost<{ run: SetupCommandRun | null }>(
+    'machine/setup-command/current',
+    { cwd },
+  )
+  return run
+}
+
 /** The progress of a run from `startSetupCommand`. */
 export async function getSetupCommand(runId: string): Promise<SetupCommandRun | null> {
   if (isDesktop()) return desktop.getSetupCommand(runId)
