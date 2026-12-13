@@ -71,6 +71,8 @@ import {
   VANISHED_RUN_STATUS,
 } from './lib/runs';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
+import { prReviewChildSource } from './lib/prReviewChildSource';
+import { readYjsBytesForProject, readYjsIdsForProject } from './lib/yjsRunReads';
 
 // This module is the facade for `runs` rows with `kind: 'prReview'`. Function
 // names are unchanged; every run id is checked to be this kind. Its children
@@ -1218,6 +1220,94 @@ export const getRunStatus = query({
 // requires membership; the worker has elevated service-token trust and
 // needs this on re-runs to seed `turnIndex` past prior attempts so new
 // turns don't collide at indices 0,1,2…
+async function requirePrReviewReader(ctx: QueryCtx, serviceToken: string) {
+  const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
+  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
+  if (!resolved.scopes.includes('prreview:run')) {
+    throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
+  }
+}
+
+/**
+ * The project, when it is in the run's workspace and uses the run's design
+ * system. The component-use check reads only these projects.
+ */
+async function projectOnRunDesignSystem(
+  ctx: QueryCtx,
+  run: RunOf<typeof KIND>,
+  projectId: Id<'projects'>,
+): Promise<Doc<'projects'> | null> {
+  const project = await ctx.db.get(projectId);
+  if (!project) return null;
+  if (project.workspaceId !== run.workspaceId) return null;
+  if (project.designSystemId !== String(run.designSystemId)) return null;
+  return project;
+}
+
+// The workspace's journeys on the run's design system, and that design
+// system's YAML. The worker reads the component names from the YAML and marks
+// every journey that uses a changed component as affected, whatever the
+// survey agent proposed. Projects that earlier PR reviews made, and component
+// edit projects, are left out.
+export const listDesignSystemJourneys = query({
+  args: {
+    serviceToken: v.string(),
+    runId: runIdArg,
+  },
+  handler: async (ctx, { serviceToken, runId }) => {
+    await requirePrReviewReader(ctx, serviceToken);
+    const run = await requireRunOfKind(ctx, runId, KIND);
+    const ds = await ctx.db.get(run.designSystemId);
+    const dsYaml = ds ? (await readDesignSystemBody(ctx, ds)).yaml : '';
+    const projects = await ctx.db
+      .query('projects')
+      .withIndex('by_workspace', (q) => q.eq('workspaceId', run.workspaceId))
+      .collect();
+    return {
+      dsYaml,
+      journeys: projects
+        .filter(
+          (p) =>
+            p.designSystemId === String(run.designSystemId) &&
+            p.source !== 'pr-review' &&
+            p.source !== 'component-import',
+        )
+        .map((p) => ({ projectId: p._id, name: p.name, slug: p.slug })),
+    };
+  },
+});
+
+// Chunked Yjs reads for one project from `listDesignSystemJourneys`. Same
+// shape as the other run families' hydration reads.
+export const listJourneyYjsIds = query({
+  args: {
+    serviceToken: v.string(),
+    runId: runIdArg,
+    projectId: v.id('projects'),
+  },
+  handler: async (ctx, { serviceToken, runId, projectId }) => {
+    await requirePrReviewReader(ctx, serviceToken);
+    const run = await requireRunOfKind(ctx, runId, KIND);
+    if (!(await projectOnRunDesignSystem(ctx, run, projectId))) return [];
+    return readYjsIdsForProject(ctx, projectId);
+  },
+});
+
+export const getJourneyYjsBytes = query({
+  args: {
+    serviceToken: v.string(),
+    runId: runIdArg,
+    projectId: v.id('projects'),
+    ids: v.array(v.id('yjsUpdates')),
+  },
+  handler: async (ctx, { serviceToken, runId, projectId, ids }) => {
+    await requirePrReviewReader(ctx, serviceToken);
+    const run = await requireRunOfKind(ctx, runId, KIND);
+    if (!(await projectOnRunDesignSystem(ctx, run, projectId))) return [];
+    return readYjsBytesForProject(ctx, projectId, ids);
+  },
+});
+
 export const getTurnsForRun = query({
   args: {
     serviceToken: v.string(),
@@ -1245,19 +1335,6 @@ export const getTurnsForRun = query({
 // (the workspace member whose `workspaceApiToken` minted the run) to resolve
 // their credential for the repo.
 //
-/** The `repoSource` a PR-review child run clones from. See `prReviewRepoRef`. */
-function prReviewChildRepoSource(run: RunOf<typeof KIND>) {
-  if ((run.provider ?? 'github') === 'gitlab') {
-    return {
-      kind: 'git' as const,
-      host: run.host ?? 'gitlab.com',
-      repoPath: run.repo,
-      gitProvider: 'gitlab' as const,
-    };
-  }
-  return { kind: 'github' as const, repo: run.repo };
-}
-
 /**
  * The `RepoRef` for a PR-review run, assembled from its flat columns.
  *
@@ -1492,17 +1569,7 @@ export const spawnJourneyImportChild = mutation({
       // to travel with it rather than being re-derived.
       // A review of a checkout on this machine renders from that folder, as
       // the review read it.
-      ...(run.localCheckout
-        ? {
-            repoSource: { kind: 'folder' as const, label: run.repo },
-            folderLocalPath: run.localCheckout.path,
-          }
-        : {
-            repoSource: {
-              ...prReviewChildRepoSource(run),
-              ref: run.headSha,
-            },
-          }),
+      ...prReviewChildSource(run),
       designSystemId: childDesignSystemId,
       framework: run.framework,
       journeys: [],
@@ -1573,10 +1640,9 @@ export const spawnDsBuildChild = mutation({
       userId: run.userId,
       // Skip the agent loop and go straight to publish.
       status: 'publishing',
-      repoSource: {
-        ...prReviewChildRepoSource(run),
-        ref: run.headSha,
-      },
+      // A review of a checkout on this machine builds that folder in place,
+      // as the review read it. The change may not be on the host yet.
+      ...prReviewChildSource(run),
       frameworkHint: canonical.framework ?? 'react',
       // Placeholder so `prepareImportDesignSystemRow` can insert the
       // ephemeral DS row. The actual build manifest is read from the PR's

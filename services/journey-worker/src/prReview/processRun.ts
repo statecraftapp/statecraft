@@ -37,6 +37,8 @@ import { localFolderPathFor } from '../localFolder.js';
 import { runPrSurvey } from './surveyAgent.js';
 import { buildSurveyPrompt, buildSurveyUserMessage } from './prompts.js';
 import { detectDsSourceChange } from './dsDiffCheck.js';
+import { changedComponents, componentTagNames, journeysUsingChangedComponents } from './componentUse.js';
+import { readProjectFromYjs } from '../outbound/readProject.js';
 import { log } from '../log.js';
 import type { RepoCredential } from '../../../../convex/lib/repoCredential.js';
 import { parseOwnerRepo, parseRepoPath } from '../../../../convex/lib/repoPath.js';
@@ -420,13 +422,35 @@ export async function processPrReviewRun(args: {
       return;
     }
 
+    // Every journey that uses a changed component is affected, whatever the
+    // survey agent proposed. See `componentUse.ts`.
+    const forcedJourneys = await journeysUsingChangedComponentsForRun(
+      client,
+      serviceToken,
+      run._id,
+      prChangedFilePaths,
+      new Set(surveyResult.journeys.map((j) => j.slug)),
+    );
+    if (forcedJourneys.length > 0) {
+      await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'phase',
+        content: JSON.stringify({
+          phase: 'component_use_check',
+          journeys: forcedJourneys.map((j) => j.slug),
+        }),
+      });
+    }
+    const journeys = [...surveyResult.journeys, ...forcedJourneys];
+
     // Persist the surveyed journeys so the next push's row carries them as
     // `previousJourneys` for slug continuity.
     await client.updatePrReviewRun(serviceToken, run._id, attemptId, {
-      surveyedJourneys: surveyResult.journeys,
+      surveyedJourneys: journeys,
     });
 
-    if (surveyResult.journeys.length === 0) {
+    if (journeys.length === 0) {
       // Nothing to render is a valid outcome (CI-only PR, internal refactor
       // with no UI surface). Surface it clearly.
       await client.updatePrReviewRun(serviceToken, run._id, attemptId, {
@@ -462,18 +486,14 @@ export async function processPrReviewRun(args: {
         runId: run._id,
         dsRowOverrideId: designSystemIdForChildren,
       });
-    } else if (run.localCheckout) {
-      // A design-system build clones the change from its host, which a local
-      // checkout may not be on yet. The renders use the published design
-      // system. To render new components, publish them first.
-      designSystemIdForChildren = undefined;
-      log.info('pr-review skipping ds diff check (local checkout)', { runId: run._id });
     } else {
     // If the PR touched design-system source, the DS bundle has to be
     // rebuilt from the PR's checkout into an ephemeral row before the render
     // children spawn. Otherwise the agent's component palette and the bundle
     // both come from the last-published, stale workspace DS and the new
     // components in the PR are invisible. See `dsDiffCheck.ts`.
+    // A review of a local checkout builds that folder in place, so the
+    // change does not have to be on the host.
     //
     // The build child runs the existing `processPublishRun` path against the
     // PR's headSha. On done, it patches the parent's `dsRowOverrideId` so
@@ -622,8 +642,8 @@ export async function processPrReviewRun(args: {
       kind: 'phase',
       content: JSON.stringify({
         phase: 'spawning_renderers',
-        count: surveyResult.journeys.length,
-        journeys: surveyResult.journeys.map((j) => j.slug),
+        count: journeys.length,
+        journeys: journeys.map((j) => j.slug),
       }),
     });
 
@@ -642,7 +662,7 @@ export async function processPrReviewRun(args: {
       slug: string;
       journeyName: string;
     }> = [];
-    for (const journey of surveyResult.journeys) {
+    for (const journey of journeys) {
       // Project name is the user-facing identifier in the workspace list.
       const projectName = `PR #${run.prNumber}: ${journey.name}`;
       const preexistingProjectId = previousProjectBySlug.get(journey.slug);
@@ -910,4 +930,50 @@ async function fail(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * The workspace's journeys on the run's design system that use a component
+ * the change touched, and that the survey did not propose. A failed read is
+ * logged and gives no journeys, so the survey's own answer still stands.
+ */
+async function journeysUsingChangedComponentsForRun(
+  client: ConvexClientWrapper,
+  serviceToken: string,
+  runId: Id<'runs'>,
+  changedFiles: string[],
+  proposedSlugs: Set<string>,
+) {
+  try {
+    const listed = await client.raw.query(client.api.prReviewRuns.listDesignSystemJourneys, { serviceToken, runId });
+    const changed = changedComponents(componentTagNames(listed.dsYaml), changedFiles);
+    if (changed.size === 0 || listed.journeys.length === 0) return [];
+    const withFrames = [];
+    for (const j of listed.journeys) {
+      if (proposedSlugs.has(j.slug)) continue;
+      const read = await readProjectFromYjs({
+        listIds: () =>
+          client.raw.query(client.api.prReviewRuns.listJourneyYjsIds, { serviceToken, runId, projectId: j.projectId }),
+        getBytes: (ids) =>
+          client.raw.query(client.api.prReviewRuns.getJourneyYjsBytes, {
+            serviceToken,
+            runId,
+            projectId: j.projectId,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            ids: ids as any,
+          }),
+      });
+      withFrames.push({ name: j.name, slug: j.slug, states: read.states });
+    }
+    const forced = journeysUsingChangedComponents(withFrames, changed, proposedSlugs);
+    log.info('pr-review component use check', {
+      runId,
+      changedComponents: [...changed.keys()],
+      forcedJourneys: forced.map((f) => f.slug),
+    });
+    return forced;
+  } catch (err) {
+    log.error('pr-review component use check failed', { runId, error: String(err) });
+    return [];
+  }
 }

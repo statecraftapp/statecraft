@@ -1,0 +1,120 @@
+// Which journeys use a component the change touched.
+//
+// The survey agent judges which journeys a change affects, and it can miss
+// one. A change that reshapes every Button affects every journey with a
+// Button in it, whatever the agent says. This module makes that check
+// without a model:
+//
+//   1. Read the component tag names from the design system's YAML.
+//   2. Take a component as changed when a changed file is named after it:
+//      `Button.tsx`, `button.vue`, or `button/index.ts` for `Button`.
+//   3. Take a journey as affected when one of its frames uses a changed
+//      component's tag, such as `<Button` or, in Vue, `<my-button`.
+//
+// Over-detection is acceptable here for the same reason as in
+// `dsDiffCheck.ts`: an extra render costs minutes, and a missed journey
+// ships a change nobody looked at.
+
+import path from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import type { AffectedJourney } from './surveyAgent.js';
+
+/** The most changed files listed as a forced journey's key files. */
+const MAX_KEY_FILES = 10;
+
+/** The tag names of the components a design system's YAML lists. */
+export function componentTagNames(dsYaml: string): string[] {
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(dsYaml);
+  } catch {
+    return [];
+  }
+  const components = (parsed as { components?: unknown } | null)?.components;
+  if (!Array.isArray(components)) return [];
+  const names = new Set<string>();
+  for (const c of components) {
+    const tag = (c as { tagName?: unknown } | null)?.tagName;
+    if (typeof tag === 'string' && tag.trim()) names.add(tag.trim());
+  }
+  return [...names];
+}
+
+function squash(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+/** The name a changed file stands for: its base name, or its folder's for `index.*`. */
+function fileComponentName(file: string): string {
+  const base = path.posix.basename(file).replace(/\.[^.]+$/, '').replace(/\.(stories|test|spec|styles?)$/i, '');
+  if (base.toLowerCase() === 'index') return squash(path.posix.basename(path.posix.dirname(file)));
+  return squash(base);
+}
+
+/**
+ * The components whose files the change touched, each with the files that
+ * matched it. A dotted tag such as `Card.Header` matches on `Card`.
+ */
+export function changedComponents(tagNames: string[], changedFiles: string[]): Map<string, string[]> {
+  const byName = new Map<string, string[]>();
+  const fileNames = changedFiles.map((f) => ({ file: f, name: fileComponentName(f) }));
+  for (const tag of tagNames) {
+    const key = squash(tag.split('.')[0] ?? tag);
+    if (!key) continue;
+    const files = fileNames.filter((f) => f.name === key).map((f) => f.file);
+    if (files.length > 0) byName.set(tag, files);
+  }
+  return byName;
+}
+
+function kebab(name: string): string {
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
+}
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** The tags from `tagNames` that the frame code uses as elements. */
+export function componentsUsedIn(code: string, tagNames: string[]): string[] {
+  return tagNames.filter((tag) => {
+    const forms = new Set([tag, kebab(tag)]);
+    return [...forms].some((form) => new RegExp(`<${escapeRe(form)}(?=[\\s/>])`).test(code));
+  });
+}
+
+export interface JourneyFrames {
+  name: string;
+  slug: string;
+  states: Array<{ code: string }>;
+}
+
+/**
+ * A journey for each one whose frames use a changed component. Journeys the
+ * survey already proposed, by slug, are left out.
+ */
+export function journeysUsingChangedComponents(
+  journeys: JourneyFrames[],
+  changed: Map<string, string[]>,
+  proposedSlugs: Set<string>,
+): AffectedJourney[] {
+  if (changed.size === 0) return [];
+  const tags = [...changed.keys()];
+  const out: AffectedJourney[] = [];
+  for (const j of journeys) {
+    if (proposedSlugs.has(j.slug)) continue;
+    const used = new Set<string>();
+    for (const s of j.states) for (const tag of componentsUsedIn(s.code, tags)) used.add(tag);
+    if (used.size === 0) continue;
+    const names = [...used];
+    const keyFiles = [...new Set(names.flatMap((n) => changed.get(n) ?? []))].slice(0, MAX_KEY_FILES);
+    out.push({
+      slug: j.slug,
+      name: j.name,
+      summary: `"${j.name}" uses ${names.join(', ')}, which this change modifies. Render the journey's frames with the changed ${names.length === 1 ? 'component' : 'components'}.`,
+      keyFiles,
+      estStateCount: j.states.length,
+    });
+  }
+  return out;
+}
