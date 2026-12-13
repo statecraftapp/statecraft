@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   anthropicKeyGateLede,
+  anthropicKeySectionHelp,
   connectRepoSubtitle,
   connectSourceDescriptions,
   firstUseFolderStep,
   folderFirst,
   folderSourceNote,
   notConnectedNote,
+  platformKeyNote,
   repoUrlHint,
   serverImportMeta,
 } from '../modeCopy'
@@ -21,6 +23,15 @@ test('the API key card names the server on a team server only', () => {
     'To import without a coding agent, Statecraft needs an Anthropic API key.',
   )
   assert.doesNotMatch(anthropicKeyGateLede(true), TEAM_WORDS)
+})
+
+test('the Integrations page names the server on a team server only', () => {
+  assert.match(anthropicKeySectionHelp(false), /run on this server/)
+  assert.match(platformKeyNote(false), /^This server already has/)
+  for (const text of [anthropicKeySectionHelp(true), platformKeyNote(true)]) {
+    assert.doesNotMatch(text, TEAM_WORDS)
+    assert.doesNotMatch(text, /\bserver\b/i)
+  }
 })
 
 test('the repository hint names this computer in Local mode', () => {

@@ -7,6 +7,8 @@ import { useErrorState } from '../hooks/useErrorState';
 import { GitlabSection, GitHostsSection } from '../components/account/GitHostsSection';
 import { AnthropicKeyPanel } from '../components/account/AnthropicKeyPanel';
 import { IntegrationRow, GitHubGlyph, MonogramGlyph } from '../components/account/integrationRows';
+import { anthropicKeySectionHelp } from '../components/imports/modeCopy';
+import { runtimeConfig } from '../lib/runtimeConfig';
 import {
   Button, Input, Page, PageHeader, Row, SettingsSection, Stack, StatusDot, Text,
 } from '../ui';
@@ -73,7 +75,7 @@ export function AccountIntegrationsRoute() {
         <div>
           <SettingsSection
             title="Anthropic"
-            help="Agent features that run on this server use your key, such as the AI chat, handoffs and imports on the server."
+            help={anthropicKeySectionHelp(runtimeConfig().localMode)}
           >
             <AnthropicKeyPanel />
           </SettingsSection>

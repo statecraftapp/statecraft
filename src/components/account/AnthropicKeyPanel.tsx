@@ -4,6 +4,8 @@ import { api } from '../../../convex/_generated/api';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
 import { Button, Input, Row, Stack, Text } from '../../ui';
+import { runtimeConfig } from '../../lib/runtimeConfig';
+import { platformKeyNote } from '../imports/modeCopy';
 
 // The user's own Anthropic API key. Agent runs (chat, imports, handoff) call
 // Anthropic with it. Stored encrypted; only the last 4 characters come back.
@@ -60,8 +62,7 @@ export function AnthropicKeyPanel() {
         <Stack gap={3}>
           {keyInfo?.platformKeyConfigured ? (
             <Text as="p" size="base" tone="secondary">
-              This server already has an Anthropic API key, so agent runs work without one.
-              Add your own key if you want runs to use it instead.
+              {platformKeyNote(runtimeConfig().localMode)}
             </Text>
           ) : null}
         <Row gap={2} wrap>

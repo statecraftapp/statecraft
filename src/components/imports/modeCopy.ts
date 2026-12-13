@@ -9,6 +9,20 @@ export function anthropicKeyGateLede(localMode: boolean): string {
     : 'An import that runs on this server uses Claude, so it needs an Anthropic API key.';
 }
 
+/** Help text under the Anthropic heading on the Integrations page. */
+export function anthropicKeySectionHelp(localMode: boolean): string {
+  return localMode
+    ? 'Statecraft uses your key for agent features, such as the AI chat, handoffs and imports.'
+    : 'Agent features that run on this server use your key, such as the AI chat, handoffs and imports on the server.';
+}
+
+/** Note on the Anthropic key panel when Statecraft already has a key of its own. */
+export function platformKeyNote(localMode: boolean): string {
+  return localMode
+    ? 'Statecraft already has an Anthropic API key, so agent runs work without one. Add your own key if you want runs to use it instead.'
+    : 'This server already has an Anthropic API key, so agent runs work without one. Add your own key if you want runs to use it instead.';
+}
+
 /** Hint under the repository address field. */
 export function repoUrlHint(localMode: boolean): string {
   return localMode
