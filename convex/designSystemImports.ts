@@ -27,6 +27,7 @@ import {
 } from './lib/folderRelay';
 import { writeDesignSystemBody } from './lib/designSystemBodies';
 import { proposedConfigFields } from './dsImportConfig';
+import { setupCommandValidator } from './runFields';
 import {
   appendRunTurn,
   getRunOfKind,
@@ -307,6 +308,7 @@ export const submitRefinement = mutation({
         currentPhase: 'refinement_queued',
         lastError: undefined,
         classifiedHint: undefined,
+        lastErrorCommand: undefined,
         updatedAt: Date.now(),
       });
       return;
@@ -332,6 +334,7 @@ async function dispatchRefinement(ctx: MutationCtx, runId: Id<'runs'>) {
     currentPhase: 'refinement_queued',
     lastError: undefined,
     classifiedHint: undefined,
+    lastErrorCommand: undefined,
     pendingFolderDispatch: undefined,
     updatedAt: Date.now(),
   });
@@ -352,6 +355,7 @@ async function dispatchPublish(ctx: MutationCtx, runId: Id<'runs'>) {
     // happy path here because the previous terminal cleared it.)
     lastError: undefined,
     classifiedHint: undefined,
+    lastErrorCommand: undefined,
     pendingFolderDispatch: undefined,
     updatedAt: now,
   });
@@ -373,6 +377,7 @@ async function deferUntilFolderServed(
     pendingFolderDispatch: { kind, requestedAt },
     lastError: undefined,
     classifiedHint: undefined,
+    lastErrorCommand: undefined,
     updatedAt: requestedAt,
   });
   await ctx.scheduler.runAfter(FOLDER_DISPATCH_WAIT_MS, internal.designSystemImports._expireFolderDispatch, {
@@ -489,6 +494,7 @@ export const publishToWorkspace = mutation({
         currentPhase: 'publish_approved',
         lastError: undefined,
         classifiedHint: undefined,
+        lastErrorCommand: undefined,
         updatedAt: Date.now(),
       });
       return { status: 'publishing' as const };
@@ -777,6 +783,9 @@ export const failPublishRun = mutation({
     runId: runIdArg,
     lastError: v.string(),
     classifiedHint: v.optional(v.string()),
+    // A command the failed build offers the user to run, such as the
+    // folder's install command.
+    setupCommand: v.optional(setupCommandValidator),
     tokenIdToRevoke: v.optional(v.id('workspaceApiTokens')),
     // The attempt this worker claimed. Optional so a worker from before this
     // field existed still gets through.
@@ -784,7 +793,7 @@ export const failPublishRun = mutation({
   },
   handler: async (
     ctx,
-    { serviceToken, runId, lastError, classifiedHint, tokenIdToRevoke, attemptId },
+    { serviceToken, runId, lastError, classifiedHint, setupCommand, tokenIdToRevoke, attemptId },
   ) => {
     await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
@@ -805,6 +814,7 @@ export const failPublishRun = mutation({
       currentPhase: 'publish_failed',
       lastError,
       classifiedHint,
+      lastErrorCommand: setupCommand,
       publishingClaimedAtMs: undefined,
       updatedAt: now,
     });
@@ -937,6 +947,7 @@ export const update = mutation({
       currentPhase: v.optional(v.string()),
       lastError: v.optional(v.string()),
       classifiedHint: v.optional(v.string()),
+      lastErrorCommand: v.optional(setupCommandValidator),
       queuedUserPrompts: v.optional(
         v.array(
           v.object({
@@ -979,6 +990,7 @@ export const update = mutation({
     if (patch.currentPhase !== undefined) merged.currentPhase = patch.currentPhase;
     if (patch.lastError !== undefined) merged.lastError = patch.lastError;
     if (patch.classifiedHint !== undefined) merged.classifiedHint = patch.classifiedHint;
+    if (patch.lastErrorCommand !== undefined) merged.lastErrorCommand = patch.lastErrorCommand;
     if (patch.queuedUserPrompts !== undefined) {
       merged.queuedUserPrompts = patch.queuedUserPrompts;
     }

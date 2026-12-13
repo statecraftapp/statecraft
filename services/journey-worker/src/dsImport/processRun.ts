@@ -39,6 +39,7 @@ import {
 } from '../localFolder.js';
 import { workerCacheDir } from '../config.js';
 import type { DsToolContext } from './tools.js';
+import type { OfferedSetupCommand } from './setupCommand.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 
 export async function processDsRun(
@@ -408,7 +409,15 @@ export async function processDsRun(
     // package install. Statecraft does not change the folder on its own, so
     // the run stops with the commands, and the user starts it again.
     if (result.folderSetupNeeded) {
-      await fail(client, serviceToken, run._id, turnIndex, 'folder_setup_needed', result.folderSetupNeeded);
+      await fail(
+        client,
+        serviceToken,
+        run._id,
+        turnIndex,
+        'folder_setup_needed',
+        result.folderSetupNeeded,
+        result.folderSetupCommand ?? undefined,
+      );
       return;
     }
 
@@ -613,6 +622,9 @@ async function fail(
   turnIndex: { next: number },
   phase: string,
   message: string,
+  // A command the failure offers the user to run, such as the folder's
+  // install command. The run page shows it.
+  setupCommand?: OfferedSetupCommand,
 ): Promise<void> {
   await recordFailure({
     label: 'ds',
@@ -623,6 +635,7 @@ async function fail(
         status: 'failed',
         currentPhase: phase,
         lastError: message,
+        ...(setupCommand ? { lastErrorCommand: setupCommand } : {}),
       }),
     writeTranscript: () =>
       client.appendDsTurn(serviceToken, runId, {

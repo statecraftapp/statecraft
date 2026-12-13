@@ -751,12 +751,20 @@ enum LocalCmd {
     /// after checking it was built from what the repo declares. Prints
     /// `out <line>` for each line of output, then `done ok` or `done failed`.
     /// Starts a rebuild when it succeeds. For `/local/machine/setup-command/*`.
+    ///
+    /// Takes either `--workspace` and `--slug` for a registered design
+    /// system, or `--manifest` and `--repo-root` for a folder import that is
+    /// not registered yet. An import is not rebuilt: the user publishes again.
     #[command(hide = true)]
     RunSetupCommand {
-        #[arg(long)]
-        workspace: String,
-        #[arg(long)]
-        slug: String,
+        #[arg(long, requires = "slug", conflicts_with_all = ["manifest", "repo_root"])]
+        workspace: Option<String>,
+        #[arg(long, requires = "workspace")]
+        slug: Option<String>,
+        #[arg(long, requires = "repo_root")]
+        manifest: Option<PathBuf>,
+        #[arg(long, requires = "manifest")]
+        repo_root: Option<PathBuf>,
         #[arg(long = "command")]
         run: String,
         #[arg(long)]
@@ -2560,8 +2568,19 @@ async fn run(command: Cmd) -> Result<()> {
                 workspace,
                 slug,
             } => cmd_local_live_unregister(&workspace, &slug),
-            LocalCmd::RunSetupCommand { workspace, slug, run, cwd } => {
-                cmd_local_run_setup_command(&workspace, &slug, &run, &cwd).await
+            LocalCmd::RunSetupCommand { workspace, slug, manifest, repo_root, run, cwd } => {
+                let target = match (workspace, slug, manifest, repo_root) {
+                    (Some(workspace), Some(slug), None, None) => {
+                        SetupTarget::Registered { workspace, slug }
+                    }
+                    (None, None, Some(manifest), Some(repo_root)) => {
+                        SetupTarget::Import { manifest, repo_root }
+                    }
+                    _ => anyhow::bail!(
+                        "Pass --workspace and --slug, or --manifest and --repo-root"
+                    ),
+                };
+                cmd_local_run_setup_command(&target, &run, &cwd).await
             }
             LocalCmd::ChangeRequestCli { host } => cmd_local_change_request_cli(&host).await,
             LocalCmd::CheckOpenPath { path } => cmd_local_check_open_path(&path),
@@ -3429,15 +3448,26 @@ fn cmd_local_live_build(workspace_id: &str, slug: &str) -> Result<()> {
 /// Run an offered setup command for a registered design system. Nothing runs
 /// unless `setup_command::prepare_registered` rebuilds the same command from
 /// the repo's declared fields.
-async fn cmd_local_run_setup_command(
-    workspace_id: &str,
-    slug: &str,
-    command: &str,
-    cwd: &Path,
-) -> Result<()> {
+/// What a setup command is run for.
+enum SetupTarget {
+    /// A design system registered on this computer.
+    Registered { workspace: String, slug: String },
+    /// A folder import that is not registered yet, with the manifest it
+    /// built with.
+    Import { manifest: PathBuf, repo_root: PathBuf },
+}
+
+async fn cmd_local_run_setup_command(target: &SetupTarget, command: &str, cwd: &Path) -> Result<()> {
     use statecraft_sync_core::setup_command;
-    let (cmd, manifest) = setup_command::prepare_registered(workspace_id, slug, command, cwd)
-        .map_err(anyhow::Error::msg)?;
+    let (cmd, manifest) = match target {
+        SetupTarget::Registered { workspace, slug } => {
+            setup_command::prepare_registered(workspace, slug, command, cwd)
+        }
+        SetupTarget::Import { manifest, repo_root } => {
+            setup_command::prepare_import_run(manifest, repo_root, command, cwd)
+        }
+    }
+    .map_err(anyhow::Error::msg)?;
     let ok = setup_command::run(&cmd, &manifest, |line| println!("out {line}"))
         .await
         .with_context(|| format!("starting `{}` in {}", cmd.command, cmd.cwd.display()))?;
@@ -3446,8 +3476,10 @@ async fn cmd_local_run_setup_command(
         std::process::exit(1);
     }
     println!("done ok");
-    if let Err(err) = manual_trigger::touch_entry_for_slug(workspace_id, slug) {
-        eprintln!("The command worked, but the build did not start again: {err:#}");
+    if let SetupTarget::Registered { workspace, slug } = target {
+        if let Err(err) = manual_trigger::touch_entry_for_slug(workspace, slug) {
+            eprintln!("The command worked, but the build did not start again: {err:#}");
+        }
     }
     Ok(())
 }
@@ -8434,7 +8466,12 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
         PublishMode::BuildOnly => "buildonly",
         PublishMode::Real => "real",
     };
-    let emit_failure = |title: &str, detail: String, suggestion: Option<String>| {
+    // `command` is a command the error offers the user to run, such as the
+    // folder's install command. The DS-import worker shows it on the run.
+    let emit_failure_with_command = |title: &str,
+                                     detail: String,
+                                     suggestion: Option<String>,
+                                     command: Option<&statecraft_sync_core::setup_command::SetupCommand>| {
         let payload = json!({
             "status": "failed",
             "designSystem": resolved_slug,
@@ -8450,9 +8487,13 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
                 "title": title,
                 "detail": detail,
                 "suggestion": suggestion,
+                "command": command,
             },
         });
         let _ = emit(payload);
+    };
+    let emit_failure = |title: &str, detail: String, suggestion: Option<String>| {
+        emit_failure_with_command(title, detail, suggestion, None)
     };
 
     // Validate + BuildOnly skip the token entirely (no Convex roundtrip).
@@ -8725,10 +8766,11 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
             std::process::exit(1);
         }
         Err(CiPublishError::Build(import_err)) => {
-            emit_failure(
+            emit_failure_with_command(
                 &import_err.title,
                 import_err.detail.clone(),
                 import_err.suggestion.clone(),
+                import_err.command.as_ref(),
             );
             std::process::exit(1);
         }
@@ -10419,6 +10461,24 @@ mod tests {
             }
             _ => panic!("wrong command"),
         }
+    }
+
+    #[test]
+    fn run_setup_command_takes_a_design_system_or_an_import() {
+        let base = ["statecraft", "local", "run-setup-command", "--command", "npm install", "--cwd", "/r"];
+        let with = |extra: &[&'static str]| {
+            let mut args: Vec<&str> = base.to_vec();
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        assert!(with(&["--workspace", "w", "--slug", "acme-ui"]).is_ok());
+        assert!(with(&["--manifest", "/c/setup-manifest.yaml", "--repo-root", "/r"]).is_ok());
+        assert!(with(&["--workspace", "w"]).is_err(), "a workspace needs a slug");
+        assert!(with(&["--manifest", "/c/setup-manifest.yaml"]).is_err(), "a manifest needs a repo root");
+        assert!(
+            with(&["--workspace", "w", "--slug", "s", "--manifest", "/m", "--repo-root", "/r"]).is_err(),
+            "not both"
+        );
     }
 
     #[test]

@@ -50,6 +50,8 @@ import {
   startFolderImportServe,
 } from '../lib/folderImport';
 import { phasesForDsRun } from '../components/imports/dsImportPhases';
+import { importSetupCommand } from '../components/imports/importSetupCommand';
+import { SetupCommandPanel } from '../components/desktop/SetupCommandPanel';
 import { firstLine, type RunStatus } from '../components/imports/runStatus';
 import { repoSourceLabel } from '../utils/repoSourceLabel';
 
@@ -172,8 +174,10 @@ function RunDetail({
     renderCheckFailed && run.lastError && firstLine(run.lastError) !== run.lastError.trim()
       ? run.lastError
       : undefined;
+  // A command the failed build offers, such as the folder's install command.
+  const setupCommand = importSetupCommand(run);
 
-  const renderChecked = (run.componentRenderStatus ?? []).some(
+  const renderChecked =(run.componentRenderStatus ?? []).some(
     (s) => s.status === 'ok' || s.status === 'error',
   );
   const components =
@@ -212,6 +216,9 @@ function RunDetail({
 
         {showError && run.lastError ? <RunErrorNotice message={run.lastError} hint={run.classifiedHint} /> : null}
         {renderErrorDetail ? <RunErrorNotice message={renderErrorDetail} /> : null}
+        {setupCommand ? (
+          <SetupCommandPanel command={setupCommand.command} target={setupCommand.target} />
+        ) : null}
 
         {needsDesktopApp(run) && canPublishDsImportRun(run) ? (
           <Notice

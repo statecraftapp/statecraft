@@ -563,8 +563,7 @@ function OnThisMacRow({
           {status.variant === 'failed' && row.status?.errors?.[0]?.command ? (
             <SetupCommandPanel
               command={row.status.errors[0].command}
-              workspaceId={row.workspaceId}
-              slug={row.slug}
+              target={{ workspaceId: row.workspaceId, slug: row.slug }}
               onFinished={onRefresh}
             />
           ) : null}

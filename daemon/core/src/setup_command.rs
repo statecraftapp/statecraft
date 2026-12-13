@@ -110,7 +110,17 @@ pub fn install_cwd_for(manifest: &Manifest) -> Option<PathBuf> {
 
 /// Every command Statecraft may offer for this manifest.
 pub fn allowed_commands(manifest: &Manifest) -> Vec<SetupCommand> {
-    let Some(install_cwd) = install_cwd_for(manifest) else {
+    match manifest.path.parent() {
+        Some(repo_root) => allowed_commands_in(manifest, repo_root),
+        None => Vec::new(),
+    }
+}
+
+/// As [`allowed_commands`], for a manifest that lives outside the folder it
+/// builds, such as the one a folder import writes into Statecraft's own build
+/// folder. `install.installCwd` resolves against `repo_root`.
+pub fn allowed_commands_in(manifest: &Manifest, repo_root: &Path) -> Vec<SetupCommand> {
+    let Ok(install_cwd) = resolve_install_cwd(repo_root, manifest.install.install_cwd.as_deref()) else {
         return Vec::new();
     };
     let inputs = manifest.bundle_inputs();
@@ -136,11 +146,15 @@ pub const NOT_ALLOWED: &str = "Statecraft runs only the install command from sta
 /// The allowed command for this manifest that matches `command` in `cwd`
 /// exactly. Errors with the reason when there is none.
 pub fn find_allowed(manifest: &Manifest, command: &str, cwd: &Path) -> Result<SetupCommand, String> {
+    pick_allowed(allowed_commands(manifest), command, cwd)
+}
+
+fn pick_allowed(allowed: Vec<SetupCommand>, command: &str, cwd: &Path) -> Result<SetupCommand, String> {
     let same_dir = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
     };
-    allowed_commands(manifest)
+    allowed
         .into_iter()
         .find(|c| c.command == command && same_dir(&c.cwd, cwd))
         .ok_or_else(|| format!("`{command}` was not run in {}. {NOT_ALLOWED}", cwd.display()))
@@ -180,6 +194,65 @@ pub fn prepare_registered(
     let manifest = crate::live_source::manifest::load_manifest(&manifest_abs)
         .map_err(|e| format!("{e:#}"))?;
     let cmd = find_allowed(&manifest, command, cwd)?;
+    Ok((cmd, manifest))
+}
+
+/// The file a folder import keeps when its build stops with a command to run:
+/// the manifest it built with, in the run's folder under Statecraft's build
+/// cache. The design system is not registered yet, so the command is checked
+/// against this file.
+pub const IMPORT_SETUP_MANIFEST: &str = "setup-manifest.yaml";
+
+/// Where the import run `run_id` keeps [`IMPORT_SETUP_MANIFEST`]: the worker's
+/// `<cache>/ds-build/<run_id>/`. Refuses a run id that is not a plain id.
+pub fn import_run_manifest(cache_dir: &Path, run_id: &str) -> Result<PathBuf, String> {
+    let plain = !run_id.is_empty()
+        && run_id.len() <= 64
+        && run_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !plain {
+        return Err(format!("`{run_id}` is not an import run."));
+    }
+    Ok(cache_dir.join("ds-build").join(run_id).join(IMPORT_SETUP_MANIFEST))
+}
+
+/// Check a request to run `command` in `cwd` for a folder import that is not
+/// registered yet. `manifest_path` is the manifest the import built with (see
+/// [`import_run_manifest`]) and `repo_root` the folder it imports. Refuses on a
+/// team server, for a folder too broad to be a project, for a `cwd` outside
+/// `repo_root`, and for any command [`allowed_commands_in`] does not rebuild
+/// from the manifest.
+pub fn prepare_import_run(
+    manifest_path: &Path,
+    repo_root: &Path,
+    command: &str,
+    cwd: &Path,
+) -> Result<(SetupCommand, Manifest), String> {
+    if crate::deployment::team_server().is_some() {
+        return Err(TEAM_SERVER_REFUSAL.to_string());
+    }
+    let open = |p: &Path| {
+        p.canonicalize()
+            .map_err(|e| format!("Statecraft cannot open {}: {e}", p.display()))
+    };
+    let root = open(repo_root)?;
+    let canonical = open(cwd)?;
+    for dir in [&root, &canonical] {
+        if crate::folder_serve::is_dangerous_import_root(dir) {
+            return Err(format!("Statecraft does not run commands in {}.", dir.display()));
+        }
+    }
+    if !canonical.starts_with(&root) {
+        return Err(format!(
+            "Statecraft runs commands for this import only inside {}.",
+            root.display()
+        ));
+    }
+    if !manifest_path.is_file() {
+        return Err("This import has no command waiting to run. Publish it again.".to_string());
+    }
+    let manifest = crate::live_source::manifest::load_manifest_with_root(manifest_path, Some(&root))
+        .map_err(|e| format!("{e:#}"))?;
+    let cmd = pick_allowed(allowed_commands_in(&manifest, &root), command, cwd)?;
     Ok((cmd, manifest))
 }
 
@@ -326,6 +399,52 @@ mod tests {
         assert!(find_allowed(&m, "npm install; rm -rf ~", dir).is_err());
         assert!(find_allowed(&m, "npm install", &dir.join("src")).is_err(), "another folder");
         assert!(find_allowed(&m, COREPACK_INSTALL, dir).is_err(), "npm needs no Corepack");
+    }
+
+    #[test]
+    fn import_run_manifests_live_in_the_build_cache() {
+        let cache = Path::new("/cache");
+        assert_eq!(
+            import_run_manifest(cache, "k57abc_1-2").unwrap(),
+            Path::new("/cache/ds-build/k57abc_1-2/setup-manifest.yaml")
+        );
+        for bad in ["", "../x", "a/b", "a b", "a.b", &"a".repeat(65)] {
+            assert!(import_run_manifest(cache, bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_import_command_is_checked_against_the_import_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let repo = home.join("me").join("LibreChat");
+        write(&repo, "package.json", r#"{"name":"x","packageManager":"npm@10.9.0"}"#);
+        write(&repo, "client/package.json", r#"{"name":"client","packageManager":"npm@10.9.0"}"#);
+        write(&repo, "client/src/index.ts", "export const A = 1;\n");
+        // The manifest sits in Statecraft's build folder, outside the repo.
+        let build = tmp.path().join("cache").join("ds-build").join("run1");
+        write(
+            &build,
+            IMPORT_SETUP_MANIFEST,
+            "build:\n  entry: client/src/index.ts\n  framework: react\ninstall:\n  installCwd: client\n",
+        );
+        let manifest_path = build.join(IMPORT_SETUP_MANIFEST);
+        let client = repo.join("client");
+
+        let (cmd, _) = prepare_import_run(&manifest_path, &repo, "npm install", &client).unwrap();
+        assert_eq!(cmd.command, "npm install");
+        assert_eq!(cmd.cwd.canonicalize().unwrap(), client.canonicalize().unwrap());
+
+        let err = prepare_import_run(&manifest_path, &repo, "npm install", &repo).unwrap_err();
+        assert!(err.contains(NOT_ALLOWED), "the install folder is client/: {err}");
+        let err = prepare_import_run(&manifest_path, &repo, "npm run setup", &client).unwrap_err();
+        assert!(err.contains(NOT_ALLOWED), "{err}");
+        let other = home.join("me").join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let err = prepare_import_run(&manifest_path, &repo, "npm install", &other).unwrap_err();
+        assert!(err.contains("only inside"), "{err}");
+        let err = prepare_import_run(&build.join("missing.yaml"), &repo, "npm install", &client).unwrap_err();
+        assert!(err.contains("no command waiting"), "{err}");
     }
 
     #[tokio::test]

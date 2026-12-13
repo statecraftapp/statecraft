@@ -17,6 +17,21 @@ import { v } from 'convex/values';
 import { gitRepoSourceFields } from './repoSourceFields';
 import { proposedConfigFields } from './dsImportConfig';
 
+// A command a build offers the user to run before building again, such as
+// the folder's install command. Written by the daemon
+// (`daemon/core/src/setup_command.rs`). Never run without a click.
+export const setupCommandValidator = v.object({
+  command: v.string(),
+  cwd: v.string(),
+  reason: v.string(),
+  source: v.union(
+    v.literal('installCommand'),
+    v.literal('packageManager'),
+    v.literal('nodeVersionManager'),
+    v.literal('corepack'),
+  ),
+});
+
 // Fields every run kind carries.
 export const runSharedFields = {
   workspaceId: v.id('workspaces'),
@@ -681,6 +696,10 @@ export const dsImportRunValidator = v.object({
   // Set on finalize() — the `designSystems` row the import minted.
   finalDesignSystemId: v.optional(v.id('designSystems')),
   classifiedHint: v.optional(v.string()),
+  // A command the failed build offers the user to run, such as the folder's
+  // install command. Set only with `lastError`, and cleared with it. The run
+  // page shows it with a button in Local mode, and as text on a team server.
+  lastErrorCommand: v.optional(setupCommandValidator),
   // The `currentPhase` we last told the user about, via
   // `dsImportNotify.reconcile`. Terminal writes on this table are scattered
   // across five files with no shared writer beneath them, and two of the

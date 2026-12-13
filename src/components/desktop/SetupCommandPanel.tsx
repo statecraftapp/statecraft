@@ -1,11 +1,16 @@
 // The command a failed build needs run first, such as the folder's install
 // command, with a button that runs it. Nothing runs until the user clicks.
-// The daemon checks the command again before running it, and starts the
-// build again when it succeeds. On a team server the command is shown for the
-// user to run.
+// The daemon checks the command again before running it. For a registered
+// design system it starts the build again when the command succeeds. For a
+// folder import the user publishes again. On a team server the command is
+// shown for the user to run.
 
 import { useEffect, useRef, useState, type MouseEvent } from 'react'
-import type { SetupCommand, SetupCommandRun } from '../../lib/desktopTypes'
+import type {
+  SetupCommand,
+  SetupCommandRun,
+  SetupCommandTarget,
+} from '../../lib/desktopTypes'
 import {
   canRunSetupCommands,
   getSetupCommand,
@@ -17,13 +22,12 @@ const POLL_MS = 1000
 
 export function SetupCommandPanel({
   command,
-  workspaceId,
-  slug,
+  target,
   onFinished,
 }: {
   command: SetupCommand
-  workspaceId: string
-  slug: string
+  /** The registered design system, or the folder import, the command is for. */
+  target: SetupCommandTarget
   /** Called once the command has run, to refresh the build status. */
   onFinished?: () => void
 }) {
@@ -74,8 +78,7 @@ export function SetupCommandPanel({
     try {
       setRun(
         await startSetupCommand({
-          workspaceId,
-          slug,
+          ...target,
           command: command.command,
           cwd: command.cwd,
         }),
@@ -110,7 +113,9 @@ export function SetupCommandPanel({
       ) : null}
       {run?.state === 'succeeded' ? (
         <Text as="p" size="xs" tone="secondary">
-          The command finished. Statecraft is building again.
+          {'importRunId' in target
+            ? 'The command finished. Try the import again.'
+            : 'The command finished. Statecraft is building again.'}
         </Text>
       ) : null}
       {run?.state === 'failed' ? (

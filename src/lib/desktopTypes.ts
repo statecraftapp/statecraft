@@ -24,6 +24,12 @@ export interface SetupCommand {
   source: 'installCommand' | 'packageManager' | 'nodeVersionManager' | 'corepack'
 }
 
+/** What a setup command is run for: a design system registered on this
+ * computer, or a folder import that is not registered yet. */
+export type SetupCommandTarget =
+  | { workspaceId: string; slug: string }
+  | { importRunId: string; repoRoot: string }
+
 /** Progress of a setup command the user chose to run. */
 export interface SetupCommandRun {
   runId: string

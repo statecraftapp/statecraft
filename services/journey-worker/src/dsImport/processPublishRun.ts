@@ -35,6 +35,7 @@ import {
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
 import { FOLDER_SETUP_NEEDED_TITLE, localFolderArgs } from './bundlerRunner.js';
+import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
 import {
   FOLDER_PATH_NOT_RECORDED_MESSAGE,
   LocalFolderMissingError,
@@ -71,7 +72,11 @@ export async function processPublishRun(
   // Helpers used by every terminal branch, set up early so we don't
   // need to thread tokenId through nested catches.
   let mintedTokenId: Id<'workspaceApiTokens'> | undefined;
-  const failTerminal = async (lastError: string, classifiedHint?: string) => {
+  const failTerminal = async (
+    lastError: string,
+    classifiedHint?: string,
+    setupCommand?: OfferedSetupCommand,
+  ) => {
     try {
       await client.failPublishRun(
         serviceToken,
@@ -80,6 +85,7 @@ export async function processPublishRun(
         classifiedHint,
         mintedTokenId,
         run.attemptId,
+        setupCommand,
       );
     } catch (e) {
       log.error('ds-publish: failPublishRun call failed', {
@@ -337,14 +343,21 @@ export async function processPublishRun(
       detail?: string;
       suggestion?: string;
     };
+    // Local mode: an offered command, such as the folder's install command,
+    // goes on the run for the page to show with a button. The manifest is
+    // kept so the daemon can check the command against it before running it.
+    const setupCommand = buildDir
+      ? await keepOfferedCommand(buildDir, manifestPath, payload.error)
+      : undefined;
     if (buildDir && err.title === FOLDER_SETUP_NEEDED_TITLE && err.detail) {
-      await failTerminal(err.detail, 'folder_setup_needed');
+      await failTerminal(err.detail, 'folder_setup_needed', setupCommand);
       return;
     }
     const detail = [err.detail, err.suggestion].filter(Boolean).join('\n\n');
     await failTerminal(
       detail || `statecraft publish failed (status: ${status}).`,
       err.title ?? 'publish_failed',
+      setupCommand,
     );
   } catch (err) {
     log.error('ds-publish: unexpected error', {

@@ -10,6 +10,7 @@ import { ConvexHttpClient } from 'convex/browser';
 import type { RepoCredential } from '../../../convex/lib/repoCredential.js';
 import { api } from '../../../convex/_generated/api.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';
+import type { OfferedSetupCommand } from './dsImport/setupCommand.js';
 
 // The subset of a run module's Convex functions `ProjectMutator` writes
 // through. `api.journeyImports` and `api.traceRuns` both satisfy this
@@ -250,6 +251,7 @@ export interface ConvexClientWrapper {
     classifiedHint?: string,
     tokenIdToRevoke?: Id<'workspaceApiTokens'>,
     attemptId?: string,
+    setupCommand?: OfferedSetupCommand,
   ): Promise<void>;
 
   // -- PR-Review runs --------------------------------------------------------
@@ -582,6 +584,7 @@ export interface DsRunPatch {
   currentPhase?: string;
   lastError?: string;
   classifiedHint?: string;
+  lastErrorCommand?: OfferedSetupCommand;
   queuedUserPrompts?: Array<{
     id: string;
     text: string;
@@ -1217,12 +1220,14 @@ export function makeConvexClient(url: string): ConvexClientWrapper {
       classifiedHint,
       tokenIdToRevoke,
       attemptId,
+      setupCommand,
     ) {
       await raw.mutation(api.designSystemImports.failPublishRun, {
         serviceToken: token,
         runId,
         lastError,
         classifiedHint,
+        setupCommand,
         tokenIdToRevoke,
         attemptId,
       });

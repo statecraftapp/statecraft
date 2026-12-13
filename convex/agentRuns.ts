@@ -530,6 +530,7 @@ export const _beginWait = internalMutation({
         currentPhase: 'awaiting_publish_confirmation',
         lastError: undefined,
         classifiedHint: undefined,
+        lastErrorCommand: undefined,
         updatedAt: Date.now(),
       });
       await addTurn(ctx, run._id, 'system', 'phase', REVIEW_REQUESTED_TURN);

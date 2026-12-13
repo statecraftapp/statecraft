@@ -2182,17 +2182,44 @@ fn update_setup_run(run_id: &str, f: impl FnOnce(&mut SetupCommandRun)) {
 /// and package.json and refuses anything else, refuses a folder too broad to
 /// be a project, and refuses on a team server. Output streams into the run,
 /// which `get_setup_command` returns. On success the build starts again.
+///
+/// A folder import that is not registered yet passes `import_run_id` and
+/// `repo_root` in place of `workspace_id` and `slug`. The command is checked
+/// against the manifest the import built with, which the worker keeps in the
+/// local stack's build cache. Nothing rebuilds afterwards: the user publishes
+/// again.
 #[tauri::command]
 pub async fn start_setup_command(
     app: AppHandle,
-    workspace_id: String,
-    slug: String,
+    workspace_id: Option<String>,
+    slug: Option<String>,
+    import_run_id: Option<String>,
+    repo_root: Option<String>,
     command: String,
     cwd: String,
 ) -> Result<SetupCommandRun, String> {
     use statecraft_sync_core::setup_command;
-    let (cmd, manifest) =
-        setup_command::prepare_registered(&workspace_id, &slug, &command, std::path::Path::new(&cwd))?;
+    let cwd_path = std::path::Path::new(&cwd);
+    let (registered, (cmd, manifest)) = match (workspace_id, slug, import_run_id, repo_root) {
+        (Some(workspace_id), Some(slug), None, None) => {
+            let prepared = setup_command::prepare_registered(&workspace_id, &slug, &command, cwd_path)?;
+            (Some((workspace_id, slug)), prepared)
+        }
+        (None, None, Some(run_id), Some(repo_root)) => {
+            let cache = statecraft_sync_core::local_stack::data_dir()
+                .map_err(|e| format!("{e:#}"))?
+                .join("cache");
+            let manifest_path = setup_command::import_run_manifest(&cache, &run_id)?;
+            let prepared = setup_command::prepare_import_run(
+                &manifest_path,
+                std::path::Path::new(&repo_root),
+                &command,
+                cwd_path,
+            )?;
+            (None, prepared)
+        }
+        _ => return Err("Expected a design system or an import run".to_string()),
+    };
     let run_id = random_token();
     let run = SetupCommandRun { run_id: run_id.clone(), state: "running", output: Vec::new(), error: None };
     setup_runs().lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.clone(), run.clone());
@@ -2212,10 +2239,12 @@ pub async fn start_setup_command(
         match result {
             Ok(true) => {
                 update_setup_run(&run_id, |r| r.state = "succeeded");
-                if let Err(e) = core_manual_trigger::touch_entry_for_slug(&workspace_id, &slug) {
-                    tracing::warn!("the command worked, but the build did not start again: {e:#}");
+                if let Some((workspace_id, slug)) = registered {
+                    if let Err(e) = core_manual_trigger::touch_entry_for_slug(&workspace_id, &slug) {
+                        tracing::warn!("the command worked, but the build did not start again: {e:#}");
+                    }
+                    let _ = app.emit("live-sources-changed", ());
                 }
-                let _ = app.emit("live-sources-changed", ());
             }
             Ok(false) => update_setup_run(&run_id, |r| r.state = "failed"),
             Err(e) => update_setup_run(&run_id, |r| {

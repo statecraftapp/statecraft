@@ -28,6 +28,7 @@ import {
 } from './freeIdentifiers.js';
 import { componentInsertSnippet, renderCiBuildBlocks } from './manifest.js';
 import { localScratchDir, prepareLocalScratch } from '../localFolder.js';
+import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
 import type {
   BuildAttemptInput,
   ProposedComponent,
@@ -205,6 +206,10 @@ export interface DryBuildOutcome {
     // first. The message to show the user, which names the folder and the
     // commands. The run stops rather than letting the agent retry.
     folderSetupNeeded?: string;
+    // The command that error offers the user to run, such as the folder's
+    // install command. The build's manifest is kept so the daemon can check
+    // the command against it (see `setupCommand.ts`).
+    folderSetupCommand?: OfferedSetupCommand;
   };
 }
 
@@ -548,6 +553,10 @@ export async function runDryBuild(opts: {
     // and shows the CLI's message, which names the folder and the commands.
     const folderSetupNeeded =
       opts.buildDir && err.title === FOLDER_SETUP_NEEDED_TITLE ? err.detail ?? baseHint : undefined;
+    const folderSetupCommand =
+      opts.buildDir && folderSetupNeeded
+        ? await keepOfferedCommand(opts.buildDir, manifestAbs, payload.error)
+        : undefined;
     return {
       attempt: {
         attemptId: opts.attemptId,
@@ -564,6 +573,7 @@ export async function runDryBuild(opts: {
         classifiedError: err.title ?? 'build_failed',
         hint,
         folderSetupNeeded,
+        folderSetupCommand,
       },
     };
   } finally {

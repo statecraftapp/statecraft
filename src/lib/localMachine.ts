@@ -26,6 +26,7 @@ import type {
   McpClientStatus,
   McpSetupStatus,
   SetupCommandRun,
+  SetupCommandTarget,
 } from './desktopTypes'
 import { runtimeConfig } from './runtimeConfig'
 import {
@@ -167,12 +168,9 @@ export function canRunSetupCommands(): boolean {
 }
 
 /** Run a command a build offered, after the user clicked its button. */
-export function startSetupCommand(args: {
-  workspaceId: string
-  slug: string
-  command: string
-  cwd: string
-}): Promise<SetupCommandRun> {
+export function startSetupCommand(
+  args: SetupCommandTarget & { command: string; cwd: string },
+): Promise<SetupCommandRun> {
   if (isDesktop()) return desktop.startSetupCommand(args)
   return localApiPost<SetupCommandRun>('machine/setup-command/start', args)
 }

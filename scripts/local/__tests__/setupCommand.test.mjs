@@ -59,6 +59,7 @@ async function setUp(t) {
     bin,
     env: process.env,
     logsDir: dir,
+    cacheDir: path.join(dir, 'cache'),
     log: () => {},
   });
   const server = http.createServer((req, res) => {
@@ -150,4 +151,39 @@ test('nothing runs without a start request', async (t) => {
   assert.equal(res.json.run, null);
   await call(port, '/local/machine/live-list', {}).catch(() => {});
   assert.ok(!calls().some((args) => args[1] === 'run-setup-command'), 'no setup command ran');
+});
+
+test('a folder import is checked against the manifest kept in the build cache', async (t) => {
+  const { port, dir, calls } = await setUp(t);
+  const importRunId = 'k57abcdefghijklmnop';
+  const start = await call(port, '/local/machine/setup-command/start', {
+    importRunId,
+    repoRoot: dir,
+    command: 'npm install',
+    cwd: dir,
+  });
+  assert.equal(start.status, 200, JSON.stringify(start.json));
+  const run = await waitForEnd(port, start.json.runId);
+  assert.equal(run.state, 'succeeded');
+  const ran = calls().find((args) => args[1] === 'run-setup-command');
+  assert.deepEqual(ran, [
+    'local', 'run-setup-command',
+    '--manifest', path.join(dir, 'cache', 'ds-build', importRunId, 'setup-manifest.yaml'),
+    '--repo-root', dir,
+    '--command', 'npm install', '--cwd', dir,
+  ]);
+});
+
+test('a malformed import request is refused before anything runs', async (t) => {
+  const { port, dir, calls } = await setUp(t);
+  const bad = [
+    { importRunId: '../x', repoRoot: dir, command: 'npm install', cwd: dir },
+    { importRunId: 'k57abcdefghijklmnop', repoRoot: 'relative', command: 'npm install', cwd: dir },
+    { importRunId: 'k57abcdefghijklmnop', command: 'npm install', cwd: dir },
+  ];
+  for (const body of bad) {
+    const res = await call(port, '/local/machine/setup-command/start', body);
+    assert.equal(res.status, 400, JSON.stringify(body));
+  }
+  assert.ok(!calls().some((args) => args[1] === 'run-setup-command'), 'nothing ran');
 });

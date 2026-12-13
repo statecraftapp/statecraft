@@ -19,6 +19,7 @@ import type {
   LocalUnregisterResult,
   McpSetupStatus,
   SetupCommandRun,
+  SetupCommandTarget,
 } from './desktopTypes'
 
 async function tauriInvoke<T>(
@@ -444,12 +445,9 @@ export function triggerLiveBuild(
 /** Run a command a build offered, after the user clicked its button. The
  * daemon checks the command against what the repo declares and refuses on a
  * team server. */
-export function startSetupCommand(args: {
-  workspaceId: string
-  slug: string
-  command: string
-  cwd: string
-}): Promise<SetupCommandRun> {
+export function startSetupCommand(
+  args: SetupCommandTarget & { command: string; cwd: string },
+): Promise<SetupCommandRun> {
   return tauriInvoke<SetupCommandRun>('start_setup_command', args)
 }
 

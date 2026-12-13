@@ -49,6 +49,10 @@ const SETUP_RUN_ID = /^[a-f0-9]{32}$/;
 const RUN_KINDS = new Set(['journey', 'designSystem', 'componentImport', 'designSystemPreview']);
 // Convex document ids: lowercase base32.
 const RUN_ID = /^[a-z0-9]{16,64}$/;
+// The manifest a folder import keeps in `<cache>/ds-build/<runId>/` when its
+// build stops with a command to run. The same name as
+// `IMPORT_SETUP_MANIFEST` in `daemon/core/src/setup_command.rs`.
+const IMPORT_SETUP_MANIFEST = 'setup-manifest.yaml';
 const LIVE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/;
 const MANIFEST_FILE_RE = /\.ya?ml$/i;
 const STATECRAFT_YAML_RE = /^statecraft\.ya?ml$/i;
@@ -405,6 +409,7 @@ function rustError(stderr) {
  * @param {string} opts.bin             the `statecraft` binary
  * @param {object} opts.env             base environment for the serve process
  * @param {string} opts.logsDir
+ * @param {string} [opts.cacheDir]      the worker's build cache, where a folder import keeps its manifest
  * @param {(msg: string) => void} opts.log
  * @param {number} [opts.agentStopGraceMs]  how long a cancelled agent has to exit before SIGKILL
  */
@@ -415,6 +420,7 @@ export function createLocalApi({
   bin,
   env,
   logsDir,
+  cacheDir,
   log,
   agentStopGraceMs = 5000,
 }) {
@@ -782,9 +788,24 @@ export function createLocalApi({
     // Rust side rebuilds the command from statecraft.yaml and package.json
     // and refuses anything else, so the text sent here only selects one of
     // those. The folder goes through the same check as a folder import.
+    //
+    // A folder import that is not registered yet sends `importRunId` and
+    // `repoRoot` in place of `workspaceId` and `slug`. The command is then
+    // checked against the manifest the import built with, which the worker
+    // keeps in its build cache.
     '/local/machine/setup-command/start': async (body) => {
-      const workspaceId = validId(body.workspaceId, 'workspace');
-      const slug = validLiveSlug(body.slug);
+      let target;
+      if (body.importRunId !== undefined) {
+        const importRunId = validId(body.importRunId, 'run');
+        if (!cacheDir) throw new ApiError(400, 'This stack has no build cache');
+        const repoRoot = await check(body.repoRoot);
+        const manifest = path.join(cacheDir, 'ds-build', importRunId, IMPORT_SETUP_MANIFEST);
+        target = ['--manifest', manifest, '--repo-root', repoRoot];
+      } else {
+        const workspaceId = validId(body.workspaceId, 'workspace');
+        const slug = validLiveSlug(body.slug);
+        target = ['--workspace', workspaceId, '--slug', slug];
+      }
       const command = validSetupCommand(body.command);
       const cwd = await check(body.cwd);
       const runId = randomBytes(16).toString('hex');
@@ -796,10 +817,7 @@ export function createLocalApi({
       const child = runBin([
         'local',
         'run-setup-command',
-        '--workspace',
-        workspaceId,
-        '--slug',
-        slug,
+        ...target,
         '--command',
         command,
         '--cwd',

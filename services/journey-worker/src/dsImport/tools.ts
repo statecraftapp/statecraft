@@ -18,6 +18,7 @@ import { renderGeneratedManifest, type GeneratedManifest } from './manifest.js';
 import { wrapUntrusted } from '../untrusted.js';
 import { parseDesignSystemYaml } from './yamlValidator.js';
 import { runDryBuild } from './bundlerRunner.js';
+import type { OfferedSetupCommand } from './setupCommand.js';
 import type { ComponentRenderResult } from '../renderHarness.js';
 
 interface DsTool {
@@ -209,6 +210,8 @@ export interface DsToolContext {
   // the run fails with it, because Statecraft does not change the folder on
   // its own.
   folderSetupNeeded: { value: string | null };
+  // The command that message offers the user to run, if any.
+  folderSetupCommand: { value: OfferedSetupCommand | null };
 }
 
 /** Whether the agent may see `rel`. Always true outside Local mode. */
@@ -759,6 +762,7 @@ export function makeDsTools(ctx: DsToolContext) {
       );
       if (outcome.payload.folderSetupNeeded) {
         ctx.folderSetupNeeded.value = outcome.payload.folderSetupNeeded;
+        ctx.folderSetupCommand.value = outcome.payload.folderSetupCommand ?? null;
       }
       await ctx.client.recordBuildAttempt(
         ctx.serviceToken,

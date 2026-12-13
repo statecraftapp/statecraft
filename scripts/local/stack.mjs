@@ -888,6 +888,7 @@ async function main() {
         bin: process.env.STATECRAFT_BIN ?? 'statecraft',
         env: baseEnv(),
         logsDir: p.logs,
+        cacheDir: p.cache,
         log,
       });
       // The play viewer gets no sign-in secret. It is its own origin, but it

@@ -24,6 +24,7 @@ import type { GeneratedManifest } from './manifest.js';
 import type { ComponentRenderResult } from '../renderHarness.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 import { ANTHROPIC_MODEL } from '../model.js';
+import type { OfferedSetupCommand } from './setupCommand.js';
 
 const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 64_000;
@@ -71,6 +72,8 @@ export interface DsAgentResult {
   // Local mode: the folder needs a command run in it before it can build. The
   // message for the user, or null. See `DsToolContext.folderSetupNeeded`.
   folderSetupNeeded: string | null;
+  // The command that message offers the user to run, or null.
+  folderSetupCommand: OfferedSetupCommand | null;
 }
 
 interface ToolDef {
@@ -115,6 +118,7 @@ export async function runDsAgent(opts: {
     lastRenderBundleError: { value: null },
     localFolder: opts.localFolder,
     folderSetupNeeded: { value: null },
+    folderSetupCommand: { value: null },
   };
   const tools = makeDsTools(toolCtx);
 
@@ -452,5 +456,6 @@ export async function runDsAgent(opts: {
         .reverse()
         .find((v) => v !== '__ok__') ?? null,
     folderSetupNeeded: toolCtx.folderSetupNeeded.value,
+    folderSetupCommand: toolCtx.folderSetupCommand.value,
   };
 }
