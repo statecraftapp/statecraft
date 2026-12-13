@@ -44,6 +44,13 @@ test('git connects to the checked address and follows no redirect when a token g
     '-c',
     'http.curloptResolve=git.corp:80:[fd00::5]',
   ]);
+  // Every checked address is given, so curl can try the next one.
+  assert.deepEqual((await checkHttpTokenHost('http://macbookpro:18997', resolvesTo(['fd00::7', '192.168.178.79']))).gitOpts, [
+    '-c',
+    'http.followRedirects=false',
+    '-c',
+    'http.curloptResolve=macbookpro:18997:[fd00::7],192.168.178.79',
+  ]);
   // An address needs no pin, and https needs neither option.
   assert.deepEqual((await checkHttpTokenHost('http://10.0.0.5:8080', fails)).gitOpts, ['-c', 'http.followRedirects=false']);
   assert.deepEqual(await checkHttpTokenHost('https://git.example.com', fails), { refusal: null, gitOpts: [] });

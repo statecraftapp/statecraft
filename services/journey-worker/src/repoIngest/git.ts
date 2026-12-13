@@ -268,8 +268,10 @@ export async function checkHttpTokenHost(
   }
   const gitOpts = ['-c', 'http.followRedirects=false'];
   if (!literal) {
-    const address = addresses[0].includes(':') ? `[${addresses[0]}]` : addresses[0];
-    gitOpts.push('-c', `http.curloptResolve=${h}:${parts.port || '80'}:${address}`);
+    // Every checked address, so curl can try the next one when the first
+    // does not connect, as a name with an IPv6 and an IPv4 address needs.
+    const list = addresses.map((a) => (a.includes(':') ? `[${a}]` : a)).join(',');
+    gitOpts.push('-c', `http.curloptResolve=${h}:${parts.port || '80'}:${list}`);
   }
   return { refusal: null, gitOpts };
 }

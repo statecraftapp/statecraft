@@ -93,7 +93,8 @@ test('a clone that carries a token over http connects to the address that was ch
   // the address the check found.
   const port = new URL(server.url).port;
   const host = `http://git.pin.invalid:${port}`;
-  const checked = await checkHttpTokenHost(host, async () => ['127.0.0.1']);
+  // The server listens on 127.0.0.1 only, so git must move past ::1.
+  const checked = await checkHttpTokenHost(host, async () => ['::1', '127.0.0.1']);
   assert.equal(checked.refusal, null);
   const dir = path.join(tempDir('sc-pin-clone-'), 'checkout');
   const url = `${host}/repo.git`;

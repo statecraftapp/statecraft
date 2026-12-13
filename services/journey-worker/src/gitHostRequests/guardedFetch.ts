@@ -29,6 +29,7 @@ import {
   type SsrfOptions,
 } from '../../../../convex/lib/ssrfGuard.js';
 import type { FetchLike } from '../../../../convex/lib/refAdvertisement.js';
+import { log } from '../log.js';
 
 export type GuardReason = 'blocked_host' | 'insecure_http' | 'unreachable' | 'redirect';
 
@@ -56,15 +57,16 @@ export interface GuardOptions {
   timeoutMs?: number;
 }
 
-/** The address a request may connect to, after every address passed the checks. */
+/** The addresses a request may connect to, after every one passed the checks. */
 export interface CheckedTarget {
-  address: string;
-  family: 4 | 6;
+  /** In the order the resolver gave them. Never empty. */
+  addresses: Array<{ address: string; family: 4 | 6 }>;
 }
 
 /**
- * Check where `url` points, as above. Returns the first address, which the
- * request must connect to. Throws `GuardedFetchError` when the host is refused.
+ * Check where `url` points, as above. Returns every address the name has.
+ * The request may connect only to these. Throws `GuardedFetchError` when the
+ * host is refused.
  */
 export async function checkTarget(url: URL, opts: GuardOptions): Promise<CheckedTarget> {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -89,8 +91,7 @@ export async function checkTarget(url: URL, opts: GuardOptions): Promise<Checked
   if (url.protocol === 'http:' && !addresses.every((a) => isPrivateHost(a))) {
     throw new GuardedFetchError(insecureHttpTokenMessage(hostname), 'insecure_http');
   }
-  const address = addresses[0];
-  return { address, family: address.includes(':') ? 6 : 4 };
+  return { addresses: addresses.map((address) => ({ address, family: address.includes(':') ? 6 : 4 })) };
 }
 
 function blocked(hostname: string, opts: GuardOptions): GuardedFetchError {
@@ -106,7 +107,15 @@ const MAX_REDIRECTS = 3;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const NULL_BODY_STATUS = new Set([101, 204, 205, 304]);
 
-/** One request, connected to `target.address` whatever the name resolves to now. */
+/**
+ * One request, connected to an address in `target` whatever the name resolves
+ * to now.
+ *
+ * Node tries each address in turn until one connects. A name on a home or
+ * office network often has an IPv6 address as well as an IPv4 one, and a git
+ * server may listen on only one of them. Trying only the first address made
+ * the request fail with "could not reach" while the server was up.
+ */
 function requestPinned(
   url: URL,
   target: CheckedTarget,
@@ -114,8 +123,9 @@ function requestPinned(
   timeoutMs: number,
 ): Promise<Response> {
   const pinned: LookupFunction = (_hostname, options, callback) => {
-    if (options.all) callback(null, [{ address: target.address, family: target.family }]);
-    else callback(null, target.address, target.family);
+    const [first] = target.addresses;
+    if (options.all) callback(null, target.addresses);
+    else callback(null, first.address, first.family);
   };
   const mod = url.protocol === 'https:' ? https : http;
   return new Promise((resolve, reject) => {
@@ -128,6 +138,7 @@ function requestPinned(
         // No keep-alive pool: a pooled socket could carry the next request to
         // an address this request did not check.
         agent: false,
+        autoSelectFamily: true,
         timeout: timeoutMs,
       },
       (res) => {
@@ -160,9 +171,18 @@ function requestPinned(
       },
     );
     req.on('timeout', () => req.destroy(new GuardedFetchError(`${url.hostname} did not answer in time.`, 'unreachable')));
-    req.on('error', (err) =>
-      reject(err instanceof GuardedFetchError ? err : new GuardedFetchError(`Statecraft could not reach ${url.hostname}.`, 'unreachable')),
-    );
+    req.on('error', (err) => {
+      if (err instanceof GuardedFetchError) return reject(err);
+      // The code, such as ECONNREFUSED or EHOSTUNREACH, says why. macOS
+      // answers EHOSTUNREACH for a local address until the user allows the
+      // app to find devices on the local network.
+      log.warn('git host request could not connect', {
+        host: url.hostname,
+        addresses: target.addresses.length,
+        code: (err as NodeJS.ErrnoException).code ?? err.name,
+      });
+      reject(new GuardedFetchError(`Statecraft could not reach ${url.hostname}.`, 'unreachable'));
+    });
     if (init.body !== undefined) req.write(init.body);
     req.end();
   });

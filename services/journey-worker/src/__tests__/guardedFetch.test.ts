@@ -118,6 +118,30 @@ test('an internal http name that resolves to a private address gets the request'
   assert.equal(srv.seen[0].authorization, TOKEN);
 });
 
+test('a name with an IPv6 address the server does not listen on still gets the request', async (t) => {
+  // The server listens on 127.0.0.1 only, so ::1 refuses the connection.
+  const srv = await server({ '/ok': (_req, res) => res.end('second address') });
+  t.after(srv.close);
+  const { resolve } = resolver({ macbookpro: ['::1', '127.0.0.1'] });
+  const res = await guardedFetch(`http://macbookpro:${srv.port}/ok`, { headers: { authorization: TOKEN } }, {
+    ssrf: PRIVATE_ALLOWED,
+    resolve,
+    timeoutMs: 3000,
+  });
+  assert.equal(await res.text(), 'second address');
+});
+
+test('a name whose every address refuses the connection cannot be reached', async () => {
+  const srv = await server({});
+  const port = srv.port;
+  await srv.close();
+  const { resolve } = resolver({ macbookpro: ['::1', '127.0.0.1'] });
+  const err = await refusal(
+    guardedFetch(`http://macbookpro:${port}/ok`, {}, { ssrf: PRIVATE_ALLOWED, resolve, timeoutMs: 3000 }),
+  );
+  assert.equal(err.reason, 'unreachable');
+});
+
 test('the request connects to the address that was checked, even if the name changes after', async (t) => {
   const srv = await server({ '/ok': (_req, res) => res.end('pinned') });
   t.after(srv.close);
