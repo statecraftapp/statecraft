@@ -1107,7 +1107,7 @@ mod tests {
                             .unwrap_or(0);
                         if req.len() >= split + 4 + len {
                             if let Ok(body) = serde_json::from_slice(&req[split + 4..split + 4 + len]) {
-                                kept.lock().unwrap().push(body);
+                                crate::locks::lock_recover(&kept).push(body);
                             }
                             break;
                         }
@@ -1154,7 +1154,7 @@ mod tests {
         build_state.unwrap();
         assert!(!status.ok);
         assert!(status.errors[0].message.contains("Put the version in quotes"));
-        let seen = seen.lock().unwrap();
+        let seen = crate::locks::lock_recover(&seen);
         let paths: Vec<&str> = seen.iter().filter_map(|b| b["path"].as_str()).collect();
         assert_eq!(paths, ["designSystems:recordBuildState", "designSystems:updateStatus", "designSystems:recordBuildState"]);
         assert_eq!(seen[0]["args"][0]["update"]["kind"], "starting");
