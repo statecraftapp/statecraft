@@ -178,12 +178,15 @@ pub async fn run_live_build(
     // the same `load_manifest` the CI publish path uses, so the daemon and
     // CI build from one source of truth (issue #49).
     let manifest_abs = repo_root.join(&manifest_path);
-    let manifest = load_manifest(&manifest_abs).map_err(|e| {
-        BuildError::Setup(format!(
-            "loading manifest `{}` (from the live-sources registry): {e}",
-            manifest_path
-        ))
-    })?;
+    // A manifest that cannot be used is a failed build, so the editor's row
+    // and `statecraft live status` show the reason, such as a Node version
+    // that needs quotes, in place of the previous result.
+    let manifest = match load_manifest(&manifest_abs) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            return Err(report_unusable_manifest(engine, slug, manifest_load_error(&manifest_path, &e)).await);
+        }
+    };
     // Issue #256: findings that are not build failures. Seeded from the
     // manifest with the keys the build did not read, which serde drops in
     // silence, then extended with the artifact scans once the bundle exists.
@@ -202,12 +205,15 @@ pub async fn run_live_build(
     match super::row_schema_check::check_row_schema(&manifest).await {
         super::row_schema_check::RowSchemaVerdict::Ok { warnings: w } => warnings.extend(w),
         super::row_schema_check::RowSchemaVerdict::Invalid(failure) => {
-            return Err(BuildError::Setup(format!(
-                "manifest `{}` does not match the design-system schema the canvas \
-                 enforces, so publishing it would blank every frame in this \
-                 workspace.\n\n{}",
-                manifest_path, failure.summary
-            )));
+            let err = ImportError::plain(
+                format!("`{manifest_path}` does not match the design system schema"),
+                format!(
+                    "Statecraft did not build it, because the canvas would not show any frame \
+                     that uses this design system.\n\n{}",
+                    failure.summary
+                ),
+            );
+            return Err(report_unusable_manifest(engine, slug, err).await);
         }
         super::row_schema_check::RowSchemaVerdict::Unavailable { reason } => {
             warnings.push(super::row_schema_check::unavailable_warning(&reason));
@@ -311,19 +317,7 @@ pub async fn run_live_build(
     // build`) can detect "build A → build B" via the server-minted
     // `attemptId`. Fire-and-forget: a Convex write failure here adds
     // ~100ms latency to the first poll but doesn't break the build.
-    let build_started_at = now_ms();
-    if let Err(e) = engine
-        .client()
-        .record_build_state(
-            &known.id,
-            BuildStateUpdate::Starting {
-                started_at_ms: build_started_at,
-                phase: "build",
-                publisher_kind: Some("desktop"),
-            },
-        )
-        .await
-    {
+    if let Err(e) = start_attempt(engine.client(), &known.id).await {
         warn!(
             "[ws:{}] recording lastBuild start for {slug} failed: {e:#}",
             engine.workspace_id
@@ -636,6 +630,44 @@ enum BuildStatusUpdate<'a> {
     Failed(&'a ImportError),
 }
 
+/// Record the start of a build attempt. The server gives it a new
+/// `attemptId`, so `statecraft live status --wait` waits for this attempt's
+/// result rather than printing the previous one.
+async fn start_attempt(client: &crate::convex_client::ConvexHttpClient, design_system_id: &str) -> Result<()> {
+    client
+        .record_build_state(
+            design_system_id,
+            BuildStateUpdate::Starting {
+                started_at_ms: now_ms(),
+                phase: "build",
+                publisher_kind: Some("desktop"),
+            },
+        )
+        .await
+}
+
+/// The failed build for a manifest that does not load. The detail is the
+/// loader's own message, such as "put the version in quotes".
+fn manifest_load_error(manifest_path: &str, err: &super::manifest::ManifestError) -> ImportError {
+    ImportError::plain(format!("`{manifest_path}` is not valid"), err.to_string())
+}
+
+/// Report a manifest that cannot be used as a failed build attempt: the
+/// editor's row, `statecraft live status` and `_status.md` all show `err`,
+/// and the previous build's result no longer reads as current. Nothing is
+/// reported for a slug the server has not acknowledged yet, or for a
+/// built-in row. Returns the error for the caller to return.
+async fn report_unusable_manifest(engine: &WorkspaceSyncEngine, slug: &str, err: ImportError) -> BuildError {
+    if let Some(known) = engine.known_for_slug(slug).filter(|k| k.builtin_key.is_none()) {
+        engine.clear_build_phase(slug);
+        if let Err(e) = start_attempt(engine.client(), &known.id).await {
+            warn!("[ws:{}] recording lastBuild start for {slug} failed: {e:#}", engine.workspace_id);
+        }
+        publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Failed(&err), &[]).await;
+    }
+    BuildError::Setup(format!("{}\n{}", err.title, err.detail))
+}
+
 /// Push a fresh `DesignSystemStatus` to Convex and update the engine's
 /// in-memory copy so `_status.md` regen picks it up immediately.
 /// Phase: `resolver` for both ok and failure, since Vite-build outcomes affect
@@ -653,6 +685,42 @@ async fn publish_build_status(
     outcome: BuildStatusUpdate<'_>,
     warnings: &[crate::importer::BuildWarning],
 ) {
+    let (status, build_state) = send_build_status(engine.client(), design_system_id, outcome, warnings).await;
+    match status {
+        Ok(status) => engine.record_status(slug, status),
+        Err(e) => warn!(
+            "[ws:{}] publishing build status for {slug} failed: {e:#}",
+            engine.workspace_id
+        ),
+    }
+    if let Err(e) = build_state {
+        warn!(
+            "[ws:{}] recording lastBuild terminal state for {slug} failed: {e:#}",
+            engine.workspace_id
+        );
+    }
+
+    // Refresh `_status.md` so the new verdict (FAIL after build error,
+    // back to OK on recovery) lands on disk in the same write cycle as
+    // the Convex publish, so agents tailing the file see the change
+    // without waiting for the next poll-driven regen.
+    if let Err(err) = engine.write_status_md() {
+        warn!(
+            "[ws:{}] _status.md regen after build status publish failed: {err:#}",
+            engine.workspace_id
+        );
+    }
+}
+
+/// The two Convex writes of [`publish_build_status`]: the row's status, and
+/// the terminal `lastBuild` slot. Returns the status when its write
+/// succeeded, and the result of the `lastBuild` write.
+async fn send_build_status(
+    client: &crate::convex_client::ConvexHttpClient,
+    design_system_id: &str,
+    outcome: BuildStatusUpdate<'_>,
+    warnings: &[crate::importer::BuildWarning],
+) -> (Result<DesignSystemStatus>, Result<()>) {
     let now = now_ms();
 
     // Build owned copies for both writes: the BuildStateUpdate borrows
@@ -709,19 +777,10 @@ async fn publish_build_status(
         }
     };
 
-    let status_for_record = status.clone();
-    if let Err(e) = engine
-        .client()
+    let status_result = client
         .update_design_system_status(design_system_id, &status)
         .await
-    {
-        warn!(
-            "[ws:{}] publishing build status for {slug} failed: {e:#}",
-            engine.workspace_id
-        );
-    } else {
-        engine.record_status(slug, status_for_record);
-    }
+        .map(|()| status);
 
     // Push terminal `lastBuild` for `--wait` pollers. Independent of the
     // status write above so a transient network failure on one doesn't
@@ -738,27 +797,8 @@ async fn publish_build_status(
             log_path: log_path.as_deref(),
         },
     };
-    if let Err(e) = engine
-        .client()
-        .record_build_state(design_system_id, build_update)
-        .await
-    {
-        warn!(
-            "[ws:{}] recording lastBuild terminal state for {slug} failed: {e:#}",
-            engine.workspace_id
-        );
-    }
-
-    // Refresh `_status.md` so the new verdict (FAIL after build error,
-    // back to OK on recovery) lands on disk in the same write cycle as
-    // the Convex publish, so agents tailing the file see the change
-    // without waiting for the next poll-driven regen.
-    if let Err(err) = engine.write_status_md() {
-        warn!(
-            "[ws:{}] _status.md regen after build status publish failed: {err:#}",
-            engine.workspace_id
-        );
-    }
+    let build_state = client.record_build_state(design_system_id, build_update).await;
+    (status_result, build_state)
 }
 
 /// Resolve `(repo_root, manifest_path)` for `slug` in `workspace_id`.
@@ -1037,6 +1077,88 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Convex server that answers every mutation with success and keeps
+    /// each request body.
+    async fn recording_server() -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let kept = std::sync::Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 8192];
+                loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req);
+                    if let Some(split) = text.find("\r\n\r\n") {
+                        let len = text[..split]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                            .unwrap_or(0);
+                        if req.len() >= split + 4 + len {
+                            if let Ok(body) = serde_json::from_slice(&req[split + 4..split + 4 + len]) {
+                                kept.lock().unwrap().push(body);
+                            }
+                            break;
+                        }
+                    }
+                }
+                let body = r#"{"status":"success","value":null}"#;
+                let res = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(res.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// Memos, reduced: an unquoted `version: 22.22` in the `node:` block.
+    /// The failed build carries the loader's message, so the editor's row
+    /// shows it.
+    #[test]
+    fn an_unloadable_manifest_becomes_a_failed_build_with_the_loaders_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statecraft.yaml");
+        fs::write(&path, "slug: memos\nbuild:\n  framework: react\n  entry: ./src/index.ts\nnode:\n  version: 22.22\n").unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(dir.path().join("src/index.ts"), "export {};\n").unwrap();
+        let err = load_manifest(&path).expect_err("an unquoted version is refused");
+        let failed = manifest_load_error("web/statecraft.yaml", &err);
+        assert_eq!(failed.title, "`web/statecraft.yaml` is not valid");
+        assert!(failed.detail.contains("quotes"), "{}", failed.detail);
+    }
+
+    /// The report starts a new attempt, then writes the failed status and
+    /// the failed `lastBuild`, so an earlier "ok" no longer reads as current.
+    #[tokio::test]
+    async fn an_unusable_manifest_is_reported_as_a_new_failed_attempt() {
+        let (url, seen) = recording_server().await;
+        let client = crate::convex_client::ConvexHttpClient::new(url);
+        let err = ImportError::plain("`statecraft.yaml` is not valid", "Put the version in quotes, such as \"22.22\".");
+        start_attempt(&client, "ds1").await.unwrap();
+        let (status, build_state) = send_build_status(&client, "ds1", BuildStatusUpdate::Failed(&err), &[]).await;
+        let status = status.unwrap();
+        build_state.unwrap();
+        assert!(!status.ok);
+        assert!(status.errors[0].message.contains("Put the version in quotes"));
+        let seen = seen.lock().unwrap();
+        let paths: Vec<&str> = seen.iter().filter_map(|b| b["path"].as_str()).collect();
+        assert_eq!(paths, ["designSystems:recordBuildState", "designSystems:updateStatus", "designSystems:recordBuildState"]);
+        assert_eq!(seen[0]["args"][0]["update"]["kind"], "starting");
+        assert_eq!(seen[1]["args"][0]["status"]["ok"], false);
+        assert_eq!(seen[2]["args"][0]["update"]["kind"], "failed");
+        assert_eq!(seen[2]["args"][0]["update"]["error"]["title"], "`statecraft.yaml` is not valid");
+    }
 
     #[test]
     fn the_build_cap_refuses_to_be_configured_to_zero() {
