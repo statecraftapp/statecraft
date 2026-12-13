@@ -4112,21 +4112,25 @@ function peerFiles(peers, outDir) {
   }
   return out;
 }
-async function runTsdown(tsdown, options) {
+function tsdownFailure(err, userPlugins2) {
+  const e = err;
+  const errors = Array.isArray(e?.errors) ? e.errors : [];
+  const text = errors.length ? errors.slice(0, 5).map((x) => String(x?.message ?? x)).join("\n\n") : String(e?.message ?? e);
+  const tagged = [...String(e?.message ?? "").matchAll(/\[plugin ([^\]\s]+)\]/g)].map((m) => m[1]);
+  const named = [e?.plugin, ...errors.map((x) => x?.plugin), ...tagged];
+  const plugin = named.find((n) => typeof n === "string" && userPlugins2.includes(n));
+  if (!plugin) return new DriverError("tsdown build failed", text);
+  return new DriverError(
+    `The \`${plugin}\` plugin failed`,
+    text,
+    `If this plugin is only needed for the published package, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.`
+  );
+}
+async function runTsdown(tsdown, options, userPlugins2) {
   try {
     await tsdown.build(options);
   } catch (err) {
-    const e = err;
-    const errors = Array.isArray(e?.errors) ? e.errors : [];
-    const text = errors.length ? errors.slice(0, 5).map((x) => String(x?.message ?? x)).join("\n\n") : String(e?.message ?? e);
-    const named = errors.map((x) => x?.plugin).find((n) => typeof n === "string");
-    const plugin = named ?? /\[plugin ([^\]\s]+)\]/.exec(String(e?.message ?? ""))?.[1];
-    const own = plugin && (plugin.startsWith("statecraft:") || plugin.startsWith("tsdown:") || plugin.startsWith("builtin:"));
-    throw new DriverError(
-      plugin && !own ? `The \`${plugin}\` plugin failed` : "tsdown build failed",
-      text,
-      plugin && !own ? `If this plugin is only needed for the published package, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.` : "If a plugin in your config is only needed for the published package, add its name to `build.pluginFilter.exclude` in statecraft.yaml."
-    );
+    throw tsdownFailure(err, userPlugins2);
   }
 }
 async function buildWithTsdown(input) {
@@ -4136,7 +4140,7 @@ async function buildWithTsdown(input) {
   const user = await loadTsdownConfig(input, false);
   const prepared = await prepareTsdown(input, user);
   rmSync(prepared.outDir, { recursive: true, force: true });
-  await runTsdown(tsdown, { ...prepared.options, logLevel: "warn" });
+  await runTsdown(tsdown, { ...prepared.options, logLevel: "warn" }, prepared.kept);
   if (!existsSync(path.join(prepared.outDir, "bundle.js"))) {
     throw new DriverError("Bundle output missing", `tsdown finished but did not write ${path.join(prepared.outDir, "bundle.js")}.`);
   }
@@ -4200,7 +4204,7 @@ async function serveWithTsdown(input) {
       do {
         again = false;
         try {
-          await runTsdown(tsdown, options);
+          await runTsdown(tsdown, options, prepared.kept);
           server.built();
         } catch (err) {
           console.error(`Statecraft: the build failed. Frames keep the last good build.
@@ -4214,7 +4218,7 @@ ${err.detail ?? err}`);
       running = null;
     }
   };
-  await runTsdown(tsdown, options);
+  await runTsdown(tsdown, options, prepared.kept);
   server.built();
   const root = realPath(input.configRoot);
   const live = realPath(liveFolder);
@@ -4431,14 +4435,20 @@ const LEFT_OVER = [
 function unprocessedTailwind(css) {
   return LEFT_OVER.filter((r) => r.pattern.test(css)).map((r) => r.shown);
 }
-function tailwindWarning(outDir) {
+function tailwindAdvice(bundler) {
+  if (bundler === "tsdown") {
+    return "tsdown runs PostCSS only when its config sets `css: { transformer: 'postcss' }`. Without that, the Tailwind plugin in `postcss.config` does not run. Check that the tsdown config sets it.";
+  }
+  return "Check that the bundler config adds Tailwind: its Vite plugin, or its PostCSS plugin in `postcss.config`. For an Astro app, set `build.bundler: astro` in statecraft.yaml.";
+}
+function tailwindWarning(outDir, bundler) {
   const file = path.join(outDir, "bundle.css");
   if (!existsSync(file)) return null;
   const found = unprocessedTailwind(readFileSync(file, "utf8"));
   if (found.length === 0) return null;
   return {
     code: "tailwind_not_run",
-    message: `The bundle's stylesheet still contains ${found.map((f) => `\`${f}\``).join(" and ")}, so Tailwind did not run and Tailwind classes have no styles. Check that the bundler config adds Tailwind: its Vite plugin, or its PostCSS plugin in \`postcss.config\`. For an Astro app, set \`build.bundler: astro\` in statecraft.yaml.`
+    message: `The bundle's stylesheet still contains ${found.map((f) => `\`${f}\``).join(" and ")}, so Tailwind did not run and Tailwind classes have no styles. ` + tailwindAdvice(bundler)
   };
 }
 const OWN_FILE = (() => {
@@ -4595,7 +4605,7 @@ async function main() {
   const argvWarning = commandLineWarning(commandLine.stop(), commandLine.shown);
   if (argvWarning) result.warnings.push(argvWarning);
   result.notes.push(...classScannerNotes(input.classScanner));
-  const warning = tailwindWarning(path.join(input.scratch, "dist"));
+  const warning = tailwindWarning(path.join(input.scratch, "dist"), bundler);
   if (warning) result.warnings.push(warning);
   return result;
 }

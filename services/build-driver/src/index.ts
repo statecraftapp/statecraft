@@ -67,7 +67,7 @@ async function main(): Promise<DriverResult> {
   const argvWarning = commandLineWarning(commandLine.stop(), commandLine.shown);
   if (argvWarning) result.warnings.push(argvWarning);
   result.notes.push(...classScannerNotes(input.classScanner));
-  const warning = tailwindWarning(path.join(input.scratch, 'dist'));
+  const warning = tailwindWarning(path.join(input.scratch, 'dist'), bundler);
   if (warning) result.warnings.push(warning);
   return result;
 }

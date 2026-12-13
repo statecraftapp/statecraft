@@ -236,24 +236,32 @@ function peerFiles(peers: PeerPlan | null, outDir: string): Record<string, strin
   return out;
 }
 
-async function runTsdown(tsdown: LoadedTsdown, options: Record<string, any>): Promise<void> {
+/**
+ * The error for a failed tsdown build. It names a plugin, and suggests
+ * leaving it out, only when the error names a plugin from the user's config.
+ * An error from a config hook, or from tsdown itself, names no plugin.
+ */
+export function tsdownFailure(err: unknown, userPlugins: string[]): DriverError {
+  const e = err as any;
+  const errors: any[] = Array.isArray(e?.errors) ? e.errors : [];
+  const text = errors.length ? errors.slice(0, 5).map((x) => String(x?.message ?? x)).join('\n\n') : String(e?.message ?? e);
+  // Rolldown names the plugin in `errors[].plugin`. Other errors name it in the message.
+  const tagged = [...String(e?.message ?? '').matchAll(/\[plugin ([^\]\s]+)\]/g)].map((m) => m[1]);
+  const named = [e?.plugin, ...errors.map((x) => x?.plugin), ...tagged];
+  const plugin = named.find((n): n is string => typeof n === 'string' && userPlugins.includes(n));
+  if (!plugin) return new DriverError('tsdown build failed', text);
+  return new DriverError(
+    `The \`${plugin}\` plugin failed`,
+    text,
+    `If this plugin is only needed for the published package, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.`,
+  );
+}
+
+async function runTsdown(tsdown: LoadedTsdown, options: Record<string, any>, userPlugins: string[]): Promise<void> {
   try {
     await tsdown.build(options);
   } catch (err) {
-    const e = err as any;
-    const errors: any[] = Array.isArray(e?.errors) ? e.errors : [];
-    const text = errors.length ? errors.slice(0, 5).map((x) => String(x?.message ?? x)).join('\n\n') : String(e?.message ?? e);
-    // Rolldown names the plugin in `errors[].plugin`. Other errors name it in the message.
-    const named = errors.map((x) => x?.plugin).find((n): n is string => typeof n === 'string');
-    const plugin = named ?? /\[plugin ([^\]\s]+)\]/.exec(String(e?.message ?? ''))?.[1];
-    const own = plugin && (plugin.startsWith('statecraft:') || plugin.startsWith('tsdown:') || plugin.startsWith('builtin:'));
-    throw new DriverError(
-      plugin && !own ? `The \`${plugin}\` plugin failed` : 'tsdown build failed',
-      text,
-      plugin && !own
-        ? `If this plugin is only needed for the published package, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.`
-        : 'If a plugin in your config is only needed for the published package, add its name to `build.pluginFilter.exclude` in statecraft.yaml.',
-    );
+    throw tsdownFailure(err, userPlugins);
   }
 }
 
@@ -264,7 +272,7 @@ export async function buildWithTsdown(input: DriverInput): Promise<DriverSuccess
   const user = await loadTsdownConfig(input, false);
   const prepared = await prepareTsdown(input, user);
   rmSync(prepared.outDir, { recursive: true, force: true });
-  await runTsdown(tsdown, { ...prepared.options, logLevel: 'warn' });
+  await runTsdown(tsdown, { ...prepared.options, logLevel: 'warn' }, prepared.kept);
   if (!existsSync(path.join(prepared.outDir, 'bundle.js'))) {
     throw new DriverError('Bundle output missing', `tsdown finished but did not write ${path.join(prepared.outDir, 'bundle.js')}.`);
   }
@@ -335,7 +343,7 @@ export async function serveWithTsdown(input: ServeInput): Promise<void> {
       do {
         again = false;
         try {
-          await runTsdown(tsdown, options);
+          await runTsdown(tsdown, options, prepared.kept);
           server.built();
         } catch (err) {
           console.error(`Statecraft: the build failed. Frames keep the last good build.\n${(err as DriverError).detail ?? err}`);
@@ -349,7 +357,7 @@ export async function serveWithTsdown(input: ServeInput): Promise<void> {
     }
   };
 
-  await runTsdown(tsdown, options);
+  await runTsdown(tsdown, options, prepared.kept);
   server.built();
 
   // Generated folders inside the repo are ignored, except the folder of
