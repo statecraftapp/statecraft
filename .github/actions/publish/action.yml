@@ -9,8 +9,9 @@ description: >
   subsequent publishes rotate the bundle.
 
   Self-contained: it checks out your repo, sets up the Node and package
-  manager your repo already declares (`.nvmrc`, `packageManager`, lockfile),
-  installs the CLI, and publishes. Dependencies are installed by the CLI from
+  manager your repo declares (the `node:` block and `install.packageManager`
+  in statecraft.yaml, or `packageManager` in package.json), installs the CLI,
+  and publishes. Dependencies are installed by the CLI from
   the manifest's own `install:` config, so CI and your desktop daemon run the
   identical build. Both halves can be turned off — see `checkout` and
   `skip-install` — for a job that needs to own its own setup.
@@ -67,16 +68,17 @@ inputs:
     default: 'true'
   node-version:
     description: >
-      Override the Node version installed on the runner. By default the action
-      reads `.nvmrc`, then `package.json#engines.node`, falling back to
-      `lts/*`. Set this if those misfire for your repo.
+      Not used. The run fails if this is set. The action reads the Node
+      version from the `node:` block in statecraft.yaml, the same as the
+      Statecraft desktop app and CLI.
     required: false
     default: ''
   package-manager:
     description: >
-      Override the package manager (pnpm | npm | yarn). By default the action
-      reads `package.json#packageManager`, then falls back to lockfile
-      detection. Set this if those misfire (e.g. a monorepo with mixed PMs).
+      Not used. The run fails if this is set. The action reads the package
+      manager from `install.packageManager` in statecraft.yaml, or
+      `packageManager` in package.json, the same as the Statecraft desktop
+      app and CLI.
     required: false
     default: ''
   dry-run:
@@ -129,13 +131,15 @@ runs:
       if: inputs.checkout == 'true'
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-    # Mirror the repo's own declared toolchain rather than imposing one, so the
-    # CLI's install runs the way the repo's engineers already run it.
+    # Set up only the Node and package manager the repo declares in
+    # statecraft.yaml or package.json. The desktop app and CLI read the same
+    # places. `.nvmrc`, `engines.node` and lockfiles are never read.
     - name: Resolve toolchain versions
       id: tc
       shell: bash
       env:
         STATECRAFT_REPO_ROOT: ${{ github.workspace }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
         INPUT_NODE_VERSION: ${{ inputs.node-version }}
         INPUT_PACKAGE_MANAGER: ${{ inputs.package-manager }}
       run: bash "$GITHUB_ACTION_PATH/scripts/resolve-toolchain.sh"

@@ -31,8 +31,7 @@ jobs:
 ```
 
 It checks out your repo, sets up the Node and package manager your repo
-already declares (`.nvmrc`, `package.json#packageManager`, lockfile), installs
-the CLI, and publishes. Dependencies are installed by the CLI using the
+declares, installs the CLI, and publishes. Dependencies are installed by the CLI using the
 manifest's own `install:` config — so CI and your desktop daemon run the
 identical build rather than two that merely resemble each other.
 
@@ -58,6 +57,23 @@ between install and build — for monorepos whose siblings need building first.
 Those belong in `statecraft.yaml`, because a step you add to the workflow
 instead is a step your desktop daemon never runs.
 
+## Node and package manager
+
+The action sets up only what the repo declares. The Statecraft desktop app and
+CLI read the same places, so every build uses the same tools.
+
+- **Node**: the `node:` block in `statecraft.yaml`, for example
+  `node: { version: "22.12.0" }`. With no block, the build uses the runner's
+  Node.
+- **Package manager**: `install.packageManager` in `statecraft.yaml`, for
+  example `pnpm@9.15.0`, or the `packageManager` field in the install
+  folder's `package.json`. With neither, the run fails with "Package manager
+  not set". pnpm needs a version.
+
+The action does not read `.nvmrc`, `.node-version`, `engines.node` or
+lockfiles. It sets up npm, pnpm or Yarn. A repo that declares Bun fails with
+"Bun is not supported here".
+
 Mint the token in the Statecraft workspace under **Settings → API tokens**. It
 needs the `bundle:publish` scope, and it is workspace-scoped — store it as a
 repository secret.
@@ -75,8 +91,8 @@ manifest; later publishes rotate its bundle.
 | `clear-pending-edits` | `false` | Resolve this design system's pending component edits. **Destructive — see below.** |
 | `checkout` | `true` | Check out the repo at the triggering ref. Turn off if the job already did. |
 | `skip-install` | `false` | Skip the manifest's install because the job already installed. |
-| `node-version` | detected | Override Node, if `.nvmrc` / `engines.node` detection misfires. |
-| `package-manager` | detected | Override pnpm/npm/yarn, if `packageManager` / lockfile detection misfires. |
+| `node-version` | not used | The run fails if this is set. Use the `node:` block in `statecraft.yaml`. |
+| `package-manager` | not used | The run fails if this is set. Use `install.packageManager` in `statecraft.yaml`, or `packageManager` in `package.json`. |
 | `dry-run` | `false` | Validate the manifest and stop — no install, no build, no upload. |
 | `statecraft-url` | required | Editor URL of your Statecraft server (for example `https://editor.statecraft.example.com`). Only a dry run can leave it empty. |
 | `statecraft-cli-version` | `latest` | Pin the CLI version. |
@@ -118,4 +134,5 @@ Discard control in the workspace UI.
   build log can't be mistaken for a failure (or vice versa).
 - `scripts/install-cli.sh` mirrors `.github/actions/pr-review/scripts/install-cli.sh`
   so each action directory remains self-contained; if you change one, change
-  both.
+  both. The same goes for `scripts/resolve-toolchain.sh` and
+  `scripts/read-toolchain.cjs`, and a test checks that those copies match.

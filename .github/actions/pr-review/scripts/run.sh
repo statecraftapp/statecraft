@@ -154,29 +154,37 @@ if [[ "$needs_build" == "true" ]]; then
   echo "Ephemeral DS: $ephemeral_ds_slug ($ephemeral_ds_id)"
   echo "::endgroup::"
 
-  echo "::group::Installing dependencies (${STATECRAFT_PKG_MANAGER:-pnpm})"
+  # The package manager comes from statecraft.yaml or package.json, never a
+  # default. It is empty when `install.installCommand` installs the packages
+  # and nothing declares a package manager. Then `statecraft publish` runs
+  # that command itself.
   pushd "$repo_root" >/dev/null
-  case "${STATECRAFT_PKG_MANAGER:-pnpm}" in
-    pnpm) pnpm install --frozen-lockfile ;;
-    npm)  npm ci ;;
-    yarn) yarn install --immutable ;;
-    *)
-      echo "::error::Unknown package manager: ${STATECRAFT_PKG_MANAGER}"
-      exit 1
-      ;;
-  esac
-  echo "::endgroup::"
+  publish_install=()
+  if [[ -n "${STATECRAFT_PKG_MANAGER:-}" ]]; then
+    echo "::group::Installing dependencies ($STATECRAFT_PKG_MANAGER)"
+    case "$STATECRAFT_PKG_MANAGER" in
+      pnpm) pnpm install --frozen-lockfile ;;
+      npm)  npm ci ;;
+      yarn) yarn install --immutable ;;
+      *)
+        echo "::error::Unknown package manager: ${STATECRAFT_PKG_MANAGER}"
+        exit 1
+        ;;
+    esac
+    echo "::endgroup::"
+    # The install above has run, so the CLI does not install again.
+    publish_install=(--skip-install)
+  fi
 
   echo "::group::Building + publishing ephemeral design system"
   status_file=$(mktemp)
-  # `--skip-install` because we just ran the install above with the
-  # customer's lockfile + their PM. `--status-file` lets us read a clean
-  # JSON outcome regardless of the CLI's textual log output.
+  # `--status-file` lets us read a clean JSON outcome regardless of the
+  # CLI's textual log output.
   if ! STATECRAFT_TOKEN="$ephemeral_token" statecraft publish \
         --url "$base_url" \
         --slug "$ephemeral_ds_slug" \
         --manifest "$repo_root/statecraft.yaml" \
-        --skip-install \
+        ${publish_install[@]+"${publish_install[@]}"} \
         --status-file "$status_file"; then
     publish_error=$(jq -r '.error.detail // .error.title // ""' "$status_file" 2>/dev/null || echo "")
     if [[ -z "$publish_error" ]]; then

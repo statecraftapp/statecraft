@@ -4,8 +4,7 @@ Generate a visual preview of the user journeys touched by a pull request. On
 PR open / synchronize, this action checks out the PR head, runs a diff-check
 on the runner, and — if the PR touches design-system source — installs your
 repo's dependencies and runs `statecraft publish` against an ephemeral DS
-snapshot using **your own toolchain** (the pnpm/Node/lockfile/.npmrc your
-own `publish.yml` uses). It then POSTs the PR's coordinates + the ephemeral
+snapshot using the Node and package manager your repo declares. It then POSTs the PR's coordinates + the ephemeral
 DS id to a Statecraft workspace; a server-side worker runs a survey agent
 that proposes affected journeys, spawns one render run per journey, and
 posts a sticky PR comment with preview links.
@@ -73,22 +72,26 @@ jobs:
           # scope: "checkout flow"
           # Optional: override slug if your statecraft.yaml doesn't have one.
           # design-system: my-ds-slug
-          # Optional: override toolchain detection if heuristics misfire.
-          # node-version: "20"
-          # package-manager: pnpm
 ```
 
 ## Where the build runs
 
-The action builds your design system on the GitHub Actions runner. It uses your repo's own Node version, package manager, lockfile and `.npmrc`, so the build matches your `publish.yml`. Most pull requests do not touch design-system source, so they skip the build.
+The action builds your design system on the GitHub Actions runner. Most pull requests do not touch design-system source, so they skip the build.
+
+The action sets up only the Node and package manager your repo declares. The Statecraft desktop app and CLI read the same places, so every build uses the same tools.
+
+- **Node**: the `node:` block in `statecraft.yaml`, for example `node: { version: "22.12.0" }`. With no block, the build uses the runner's Node.
+- **Package manager**: `install.packageManager` in `statecraft.yaml`, for example `pnpm@9.15.0`, or the `packageManager` field in the install folder's `package.json`. With neither, the run fails with "Package manager not set". pnpm needs a version.
+
+The action does not read `.nvmrc`, `.node-version`, `engines.node` or lockfiles. It sets up npm, pnpm or Yarn. A repo that declares Bun fails with "Bun is not supported here". When `install.installCommand` installs the packages and nothing declares a package manager, `statecraft publish` runs that command.
 
 ## Inputs
 
 | Name | Required | Default | Notes |
 |------|----------|---------|-------|
 | `statecraft-token` | yes | — | `sck_…` workspace token with `pr-review:run` scope. |
-| `node-version` | no | (heuristic) | Override the Node.js version installed on the runner. Default reads `.nvmrc`, then `package.json#engines.node`, falls back to `lts/*`. |
-| `package-manager` | no | (heuristic) | Override the package manager (`pnpm` / `npm` / `yarn`). Default reads `package.json#packageManager`, then falls back to lockfile detection. |
+| `node-version` | no | not used | The run fails if this is set. Use the `node:` block in `statecraft.yaml`. |
+| `package-manager` | no | not used | The run fails if this is set. Use `install.packageManager` in `statecraft.yaml`, or `packageManager` in `package.json`. |
 | `statecraft-cli-version` | no | `latest` | Statecraft CLI version installed for the DS-build step. Pin to lock against breaking changes between minor action releases. |
 | `statecraft-base-url` | yes | - | Your Statecraft server's editor URL, for example `https://editor.statecraft.example.com`. |
 | `statecraft-web-origin` | no | `statecraft-base-url` | Optional override for the editor URL used to build preview links in the PR comment. |

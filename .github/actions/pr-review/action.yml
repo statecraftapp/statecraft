@@ -61,18 +61,17 @@ inputs:
     default: ${{ github.token }}
   node-version:
     description: >
-      Override the Node.js version installed on the runner. By default the
-      action reads `.nvmrc`, then `package.json#engines.node`, falling back
-      to `lts/*`. Pass an explicit value here if those heuristics misfire
-      for your repo.
+      Not used. The run fails if this is set. The action reads the Node
+      version from the `node:` block in statecraft.yaml, the same as the
+      Statecraft desktop app and CLI.
     required: false
     default: ''
   package-manager:
     description: >
-      Override the package manager (pnpm | npm | yarn). By default the
-      action reads `package.json#packageManager`, then falls back to
-      lockfile detection. Pass an explicit value here if those heuristics
-      misfire (e.g. monorepo with mixed PMs).
+      Not used. The run fails if this is set. The action reads the package
+      manager from `install.packageManager` in statecraft.yaml, or
+      `packageManager` in package.json, the same as the Statecraft desktop
+      app and CLI.
     required: false
     default: ''
   statecraft-cli-version:
@@ -108,12 +107,9 @@ runs:
         ref: ${{ github.event.pull_request.head.sha }}
         fetch-depth: 0
 
-    # Resolve which Node + package manager versions to set up so the
-    # install on the runner matches the customer's own publish CI. We
-    # deliberately mirror their setup (read `.nvmrc`, `packageManager`,
-    # lockfile) rather than imposing ours — the point of v2 is to use the
-    # customer's existing toolchain, not patch around its incompatibility
-    # with ours.
+    # Set up only the Node and package manager the repo declares in
+    # statecraft.yaml or package.json. The desktop app and CLI read the same
+    # places. `.nvmrc`, `engines.node` and lockfiles are never read.
     - name: Resolve toolchain versions
       id: tc
       shell: bash
