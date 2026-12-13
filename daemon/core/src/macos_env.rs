@@ -119,11 +119,14 @@ pub fn ensure_path_for_tooling() {
 /// The local stack passes it through to its children.
 pub const PATH_ENRICHED_ENV: &str = "STATECRAFT_PATH_ENRICHED";
 
-/// Node directories belonging to a version manager, newest usable first.
+/// The Node directory each version manager names as its default: nvm's
+/// `alias/default` and fnm's `aliases/default`.
 ///
 /// Ordered after the login shell's answer and after the fixed system
 /// locations, so it only supplies a `node` that nothing else did and cannot
-/// override a version the engineer's own profile selects.
+/// override a version the engineer's own profile selects. Only a default the
+/// engineer set is used. Statecraft does not pick one of the installed
+/// versions itself, so with no default the result is "Node.js not found".
 fn version_manager_node_dirs() -> Vec<String> {
     let home = match std::env::var_os("HOME") {
         Some(h) => PathBuf::from(h),
@@ -133,8 +136,7 @@ fn version_manager_node_dirs() -> Vec<String> {
 
     // nvm. `$NVM_DIR/alias/default` holds either a version (`v22.22.0`) or the
     // name of another alias. Only the direct form is followed, because chasing
-    // alias chains is nvm's job; an unresolved alias falls through to the
-    // newest install below.
+    // alias chains is nvm's job.
     let nvm = std::env::var_os("NVM_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".nvm"));
@@ -153,32 +155,6 @@ fn version_manager_node_dirs() -> Vec<String> {
             }
         }
     }
-    // Every other installed version, newest first. Sorted by parsed version
-    // rather than by string, so `v9` doesn't outrank `v22`.
-    let mut installed: Vec<(Vec<u64>, PathBuf)> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&versions) {
-        for entry in entries.flatten() {
-            let bin = entry.path().join("bin");
-            if !bin.join("node").exists() {
-                continue;
-            }
-            let name = entry.file_name();
-            let parsed = name
-                .to_string_lossy()
-                .trim_start_matches('v')
-                .split('.')
-                .map(|p| p.parse::<u64>().unwrap_or(0))
-                .collect::<Vec<_>>();
-            installed.push((parsed, bin));
-        }
-    }
-    installed.sort_by(|a, b| b.0.cmp(&a.0));
-    out.extend(
-        installed
-            .into_iter()
-            .map(|(_, bin)| bin.to_string_lossy().into_owned()),
-    );
-
     // fnm keeps a `default` alias symlink in both of the places it may store
     // state, depending on how it was installed.
     for base in [
@@ -299,30 +275,24 @@ mod tests {
         let dirs = with_home(&home, version_manager_node_dirs);
 
         assert_eq!(
-            dirs.first().map(String::as_str),
-            Some(versions.join("v20.11.1/bin").to_string_lossy().as_ref()),
-            "the engineer's own default wins over the newest install"
+            dirs,
+            vec![versions.join("v20.11.1/bin").to_string_lossy().into_owned()],
+            "only the engineer's own default is used"
         );
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    /// No default alias: take the newest, and sort by version rather than by
-    /// string so `v9` does not outrank `v22`.
+    /// No default alias: Statecraft does not choose one of the installed
+    /// versions, so nvm supplies no directory.
     #[test]
-    fn without_an_alias_the_newest_version_leads() {
+    fn without_a_default_alias_no_nvm_version_is_chosen() {
         let home = std::env::temp_dir().join(format!("sc-nvm-newest-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let versions = home.join(".nvm/versions/node");
         fake_node(&versions.join("v9.11.2/bin"));
         fake_node(&versions.join("v22.22.0/bin"));
 
-        let dirs = with_home(&home, version_manager_node_dirs);
-
-        assert_eq!(
-            dirs.first().map(String::as_str),
-            Some(versions.join("v22.22.0/bin").to_string_lossy().as_ref()),
-            "v22 outranks v9"
-        );
+        assert!(with_home(&home, version_manager_node_dirs).is_empty());
         let _ = std::fs::remove_dir_all(&home);
     }
 
