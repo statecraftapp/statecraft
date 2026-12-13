@@ -1795,6 +1795,9 @@ pub async fn start_local_agent_import(
         on_update: None,
         // Cancel stops the agent and everything it started.
         own_process_group: true,
+        // A code handoff to a local folder asks in a native dialog before
+        // writing, for the same reason `start_component_apply` does.
+        confirm_write_back: Some(native_write_back_confirm(app.clone())),
     })
     .map_err(|e| format!("{e:#}"))?;
 
@@ -1805,6 +1808,82 @@ pub async fn start_local_agent_import(
         let _ = fut.await;
     });
     Ok(initial)
+}
+
+/// Show a two-button native dialog. A dialog that cannot be shown reads as
+/// the second button.
+async fn ask_native(app: &AppHandle, title: &str, body: String, yes: &str, no: &str) -> bool {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .message(body)
+        .title(title)
+        .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom(
+            yes.to_string(),
+            no.to_string(),
+        ))
+        .show(move |approved| {
+            let _ = tx.send(approved);
+        });
+    rx.await.unwrap_or(false)
+}
+
+/// The desktop app's approval screen for a code handoff to a local folder
+/// (`statecraft_sync_core::handoff_copy`). It lists each file and marks new
+/// files and files the user changed since the copy was made. Those conflicts
+/// are kept unless the user chooses to overwrite them in a second dialog.
+fn native_write_back_confirm(app: AppHandle) -> statecraft_sync_core::local_agent_run::ConfirmWriteBack {
+    use statecraft_sync_core::handoff_copy::{WriteBackDecision, WriteBackPlan};
+    Arc::new(move |label: String, plan: WriteBackPlan| {
+        let app = app.clone();
+        Box::pin(async move {
+            const SHOWN: usize = 15;
+            let mut lines: Vec<String> = plan
+                .files
+                .iter()
+                .take(SHOWN)
+                .map(|f| match (f.new_file, f.conflict) {
+                    (_, true) => format!("  {} (you changed this file since the copy was made)", f.rel),
+                    (true, false) => format!("  {} (new)", f.rel),
+                    (false, false) => format!("  {}", f.rel),
+                })
+                .collect();
+            if plan.files.len() > SHOWN {
+                lines.push(format!("  and {} more", plan.files.len() - SHOWN));
+            }
+            let n = plan.files.len();
+            let mut body = format!(
+                "The coding agent changed {n} file{} in a copy of {label}. Statecraft writes them to {label} only if you approve:\n\n{}",
+                if n == 1 { "" } else { "s" },
+                lines.join("\n"),
+            );
+            if !plan.rejected.is_empty() {
+                body.push_str(&format!(
+                    "\n\nStatecraft will not write {} other file{}, such as build settings or scripts.",
+                    plan.rejected.len(),
+                    if plan.rejected.len() == 1 { "" } else { "s" },
+                ));
+            }
+            body.push_str("\n\nYour existing files are backed up first, and nothing is committed.");
+            if !ask_native(&app, "Write the agent's changes to your folder?", body, "Write changes", "Decline").await {
+                return WriteBackDecision::Decline;
+            }
+            let conflicts = plan.conflict_count();
+            let overwrite_conflicts = conflicts > 0
+                && ask_native(
+                    &app,
+                    "Overwrite files you changed?",
+                    format!(
+                        "You changed {conflicts} of these file{} after the copy was made. Overwrite {} with the agent's version?",
+                        if conflicts == 1 { "" } else { "s" },
+                        if conflicts == 1 { "it" } else { "them" },
+                    ),
+                    "Overwrite",
+                    "Keep my versions",
+                )
+                .await;
+            WriteBackDecision::Approve { overwrite_conflicts }
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = WriteBackDecision> + Send>>
+    })
 }
 
 #[tauri::command]
