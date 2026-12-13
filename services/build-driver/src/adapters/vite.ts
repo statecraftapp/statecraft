@@ -14,7 +14,7 @@ import { ownRuntimeWarning, peerFacadePlugin, planPeers, REACT_SHIM_EXTERNALS } 
 import { importFromRepo, majorOf } from '../resolvePackage';
 import { excludedPluginSettings, excludedSettingsPlugin, isExcluded } from '../excludedSettings';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
-import { warn } from '../failure';
+import { firstErrorLine, setUserPlugins, warn } from '../failure';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export type ViteModule = {
@@ -55,6 +55,29 @@ export function missingBundle(outDir: string): DriverError {
       ? 'A plugin in your Vite config sent the build to a folder of its own. This happens with frameworks that build the whole app for several environments, such as TanStack Start. Statecraft cannot build these yet.'
       : undefined,
   );
+}
+
+/**
+ * The user's Vite config, loaded by Vite. Vite bundles the config file with
+ * plugins of its own, such as `externalize-deps`, before running it. An error
+ * there comes from the config or the packages it imports, not from a plugin
+ * the config lists.
+ */
+export async function loadViteConfig(vite: ViteModule, input: DriverInput): Promise<{ path: string; config: any } | null> {
+  try {
+    return await vite.loadConfigFromFile(
+      { command: 'build', mode: 'production', isSsrBuild: false, isPreview: false },
+      input.configFile ?? undefined,
+      input.configRoot,
+    );
+  } catch (err) {
+    console.error((err as Error)?.stack ?? String(err));
+    throw new DriverError(
+      'Your Vite config could not load',
+      firstErrorLine(err),
+      'Vite runs the config file before the build starts. Check that the packages it imports are installed and built. The build log has the whole error.',
+    );
+  }
 }
 
 /** The option names in a Rollup or Rolldown `output`, which may be a list. */
@@ -162,11 +185,7 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
   // With no `build.bundlerConfig`, Vite looks for its own config file.
   const loaded = preloaded
     ? { path: preloaded.file ?? path.join(input.configRoot, 'vite.config'), config: preloaded.config }
-    : await vite.loadConfigFromFile(
-        { command: 'build', mode: 'production', isSsrBuild: false, isPreview: false },
-        input.configFile ?? undefined,
-        input.configRoot,
-      );
+    : await loadViteConfig(vite, input);
   const user: Record<string, any> =
     typeof input.configIndex === 'string' ? (pickConfigKey(loaded?.config, input.configIndex) as Record<string, any>) : (loaded?.config ?? {});
   const configDir = preloaded ? input.configRoot : loaded ? path.dirname(loaded.path) : input.configRoot;
@@ -186,6 +205,7 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
     dropped.push(String(p.name));
     return false;
   });
+  setUserPlugins(userPlugins.map((p) => String(p?.name ?? 'unnamed')));
 
   // Settings the excluded plugins add, such as the JSX runtime.
   const keptSettings = excludedPluginSettings(input, dropped.length > 0, !!preloaded);

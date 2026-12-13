@@ -22,16 +22,52 @@ export function takeWarnings(): DriverWarning[] {
 }
 
 /**
+ * Names of the plugins from the user's bundler config, once the adapter has
+ * read them. `null` until then.
+ */
+let userPlugins: Set<string> | null = null;
+
+/** Record the plugins from the user's config, so a failure is blamed only on one of them. */
+export function setUserPlugins(names: string[]): void {
+  userPlugins = new Set(names);
+}
+
+/**
  * The user's plugin that threw, if the error names one. Rollup sets `plugin`
  * on the error. Rolldown collects errors in `errors` and writes
  * `[plugin <name>]` in the message.
+ *
+ * Once the adapter has recorded the plugins from the user's config, only
+ * those count. The bundler's own plugins, such as Vite's `vite:css` or the
+ * `externalize-deps` plugin that loads a Vite config, are not the user's, and
+ * a user's plugin may also be named `vite:<something>`. Before that, names
+ * with Statecraft's or the bundler's own prefixes do not count.
  */
 export function failingUserPlugin(err: unknown): string | null {
   const e = err as { plugin?: unknown; errors?: Array<{ plugin?: unknown }>; message?: string };
   const names = [e?.plugin, ...(e?.errors ?? []).map((x) => x?.plugin)];
   for (const m of String(e?.message ?? '').matchAll(/\[plugin ([^\]\s]+)\]/g)) names.push(m[1]);
+  const known = userPlugins;
   const own = (n: string) => n.startsWith('statecraft:') || n.startsWith('vite:') || n.startsWith('builtin:') || n.startsWith('rolldown:');
-  return names.find((n): n is string => typeof n === 'string' && !own(n)) ?? null;
+  const users = (n: string) => (known ? known.has(n) : !own(n));
+  return names.find((n): n is string => typeof n === 'string' && users(n)) ?? null;
+}
+
+/**
+ * The first line of an error that says what went wrong. Leaves out the
+ * "Build failed with 1 error:" heading, esbuild's file position and the
+ * `[plugin <name>]` tag.
+ */
+export function firstErrorLine(err: unknown): string {
+  const e = err as { errors?: Array<{ text?: unknown; message?: unknown }>; message?: unknown };
+  const first = e?.errors?.[0];
+  const text = String(first?.text ?? first?.message ?? e?.message ?? err);
+  const lines = text.split('\n').map((l) => l.trim());
+  const line = lines.find((l) => l !== '' && !/^Build failed with \d+ errors?:?$/i.test(l)) ?? text.trim();
+  return line
+    .replace(/^\S+:\d+:\d+: ERROR: /, '')
+    .replace(/\[plugin:? [^\]]+\]\s*/g, '')
+    .trim();
 }
 
 function styleSuggestion(message: string, styles: string[]): string | undefined {

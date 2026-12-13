@@ -32,12 +32,26 @@ function warn(warning) {
 function takeWarnings() {
   return collected.splice(0);
 }
+let userPlugins = null;
+function setUserPlugins(names) {
+  userPlugins = new Set(names);
+}
 function failingUserPlugin(err) {
   const e = err;
   const names = [e?.plugin, ...(e?.errors ?? []).map((x) => x?.plugin)];
   for (const m of String(e?.message ?? "").matchAll(/\[plugin ([^\]\s]+)\]/g)) names.push(m[1]);
+  const known = userPlugins;
   const own = (n) => n.startsWith("statecraft:") || n.startsWith("vite:") || n.startsWith("builtin:") || n.startsWith("rolldown:");
-  return names.find((n) => typeof n === "string" && !own(n)) ?? null;
+  const users = (n) => known ? known.has(n) : !own(n);
+  return names.find((n) => typeof n === "string" && users(n)) ?? null;
+}
+function firstErrorLine$1(err) {
+  const e = err;
+  const first = e?.errors?.[0];
+  const text = String(first?.text ?? first?.message ?? e?.message ?? err);
+  const lines = text.split("\n").map((l) => l.trim());
+  const line = lines.find((l) => l !== "" && !/^Build failed with \d+ errors?:?$/i.test(l)) ?? text.trim();
+  return line.replace(/^\S+:\d+:\d+: ERROR: /, "").replace(/\[plugin:? [^\]]+\]\s*/g, "").trim();
 }
 function styleSuggestion(message, styles2) {
   const name = unresolvedStyle(message, styles2);
@@ -998,6 +1012,22 @@ ${written.slice(0, 10).join("\n")}` : "It wrote no JavaScript or CSS files.";
     nested ? "A plugin in your Vite config sent the build to a folder of its own. This happens with frameworks that build the whole app for several environments, such as TanStack Start. Statecraft cannot build these yet." : void 0
   );
 }
+async function loadViteConfig(vite, input) {
+  try {
+    return await vite.loadConfigFromFile(
+      { command: "build", mode: "production", isSsrBuild: false, isPreview: false },
+      input.configFile ?? void 0,
+      input.configRoot
+    );
+  } catch (err) {
+    console.error(err?.stack ?? String(err));
+    throw new DriverError(
+      "Your Vite config could not load",
+      firstErrorLine$1(err),
+      "Vite runs the config file before the build starts. Check that the packages it imports are installed and built. The build log has the whole error."
+    );
+  }
+}
 function outputKeys(output) {
   const list = Array.isArray(output) ? output : output && typeof output === "object" ? [output] : [];
   return [...new Set(list.flatMap((o) => o && typeof o === "object" ? Object.keys(o) : []))].sort();
@@ -1063,11 +1093,7 @@ async function buildWithVite(input, preloaded) {
   const usesRolldown = major >= 8;
   const bundlerOptionsKey = usesRolldown ? "rolldownOptions" : "rollupOptions";
   process.env.NODE_ENV = "production";
-  const loaded = preloaded ? { path: preloaded.file ?? path.join(input.configRoot, "vite.config"), config: preloaded.config } : await vite.loadConfigFromFile(
-    { command: "build", mode: "production", isSsrBuild: false, isPreview: false },
-    input.configFile ?? void 0,
-    input.configRoot
-  );
+  const loaded = preloaded ? { path: preloaded.file ?? path.join(input.configRoot, "vite.config"), config: preloaded.config } : await loadViteConfig(vite, input);
   const user = typeof input.configIndex === "string" ? pickConfigKey(loaded?.config, input.configIndex) : loaded?.config ?? {};
   const configDir = preloaded ? input.configRoot : loaded ? path.dirname(loaded.path) : input.configRoot;
   const root = user.root ? path.resolve(configDir, user.root) : configDir;
@@ -1075,7 +1101,7 @@ async function buildWithVite(input, preloaded) {
   const dropped = [];
   const excluded = (name) => isExcluded(input.pluginExclude, name);
   const leftOut = [];
-  const userPlugins = (await flattenPlugins$1(user.plugins)).filter((p) => {
+  const userPlugins2 = (await flattenPlugins$1(user.plugins)).filter((p) => {
     const own = preloaded?.leaveOut?.find((l) => l.name === p?.name);
     if (own) {
       leftOut.push(`Left out ${preloaded?.label}'s \`${own.name}\` plugin: ${own.reason}`);
@@ -1085,6 +1111,7 @@ async function buildWithVite(input, preloaded) {
     dropped.push(String(p.name));
     return false;
   });
+  setUserPlugins(userPlugins2.map((p) => String(p?.name ?? "unnamed")));
   const keptSettings = excludedPluginSettings(input, dropped.length > 0, !!preloaded);
   if (keptSettings) leftOut.push(keptSettings.note);
   const styles2 = input.styles;
@@ -1181,7 +1208,7 @@ async function buildWithVite(input, preloaded) {
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,
       ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [],
-      ...userPlugins,
+      ...userPlugins2,
       lock
     ],
     define: { ...user.define ?? {}, "process.env.NODE_ENV": '"production"', ...defines },
@@ -1214,7 +1241,7 @@ async function buildWithVite(input, preloaded) {
     throw missingBundle(outDir);
   }
   const notes = [...preloaded?.notes ?? [], ...leftOut];
-  const kept = userPlugins.map((p) => String(p?.name ?? "unnamed"));
+  const kept = userPlugins2.map((p) => String(p?.name ?? "unnamed"));
   notes.push(`Used ${kept.length} plugin${kept.length === 1 ? "" : "s"} from your ${preloaded?.label ?? "Vite"} config: ${kept.join(", ") || "none"}.`);
   if (droppedOutput.length > 0) {
     notes.push(`Left out your config's output settings, because Statecraft decides the output files: ${droppedOutput.join(", ")}.`);
@@ -1765,7 +1792,7 @@ async function serveWithVite(input, preloaded) {
   const root = user.root ? path.resolve(configDir, user.root) : configDir;
   const excluded = (name) => isExcluded(input.pluginExclude, name);
   const allPlugins = await flattenPlugins$1(user.plugins);
-  const userPlugins = allPlugins.filter((p) => !excluded(p?.name) && !preloaded?.leaveOut?.some((l) => l.name === p?.name));
+  const userPlugins2 = allPlugins.filter((p) => !excluded(p?.name) && !preloaded?.leaveOut?.some((l) => l.name === p?.name));
   const keptSettings = excludedPluginSettings(input, allPlugins.some((p) => excluded(p?.name)), !!preloaded);
   if (keptSettings) process.stderr.write(`[statecraft] ${keptSettings.note}
 `);
@@ -1906,7 +1933,7 @@ async function serveWithVite(input, preloaded) {
       identify,
       inlineResolver,
       ...peers ? [devPeerFacadePlugin(peers, input.configRoot)] : [],
-      ...userPlugins,
+      ...userPlugins2,
       lockServer
     ],
     define: { ...user.define ?? {}, ...defines },
