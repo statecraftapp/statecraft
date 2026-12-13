@@ -3203,7 +3203,7 @@ pub fn scan_external_default_imports(js: &[u8], overridden: &[String]) -> Option
 /// and `collect_bundle_assets` uploaded every file: `BTMuli/TeyvatGuide` was
 /// refused at 106.4 MB against a 40 MB cap while emitting 646 kB of code, and
 /// the failure named a cause (external deps, syntax-highlighter grammars) that
-/// could not be acted on. `publicDir: false` fixes that, and this reports it.
+/// could not be acted on. `build.copyPublicDir: false` fixes that, and this reports it.
 ///
 /// This warns and never fails. Every vite app has a `public/` dir, so the repo
 /// is not misconfigured and there is nothing to change in the manifest. The
@@ -9202,7 +9202,7 @@ async fn build_legacy_bundle(
     );
 
     // #259, same rule as the three above: report when the build ignored
-    // something. We now set `publicDir: false`, which is correct (those files
+    // something. We now set `build.copyPublicDir: false`, which is correct (those files
     // were never addressable from a frame), but a repo that keeps its images
     // in `public/` deserves to be told they are not in the bundle rather than
     // to find out from a broken `<img>`.
@@ -11459,7 +11459,8 @@ fn synthesise_vite_config_with_peers(
          \x20 // single-file design systems (they emit no asset URLs).\n\
          \x20 base: './',\n\
          \x20 // `root` is the user's repo, so vite would otherwise copy their\n\
-         \x20 // whole `public/` tree into our dist/ — and\n\
+         \x20 // whole `public/` tree into our dist/ (see `copyPublicDir`\n\
+         \x20 // below) — and\n\
          \x20 // `collect_bundle_assets` walks all of dist/, so every one of\n\
          \x20 // those files is uploaded, counted against the size and asset\n\
          \x20 // caps, and makes `is_multi_asset()` true. TeyvatGuide failed\n\
@@ -11474,7 +11475,11 @@ fn synthesise_vite_config_with_peers(
          \x20 // bundle.js and bundle.css are ever turned into URLs. A design\n\
          \x20 // system references an image through the manifest's `assets:`\n\
          \x20 // block, which takes a full URL and bypasses the bundle.\n\
-         \x20 publicDir: false,\n\
+         \x20 //\n\
+         \x20 // `publicDir` itself stays on, so vite can still resolve a\n\
+         \x20 // stylesheet that imports a public file by its absolute path,\n\
+         \x20 // such as `/fonts/fonts.css`. Turning it off makes that\n\
+         \x20 // import fail the build with ENOENT.\n\
          \x20 plugins: [\n\
          \x20   scMissingExportGuard,\n\
          {extra_package_fallback_line}\
@@ -11532,6 +11537,7 @@ fn synthesise_vite_config_with_peers(
          \x20   cssCodeSplit: false,\n\
          \x20   outDir: resolve(__dirname, 'dist'),\n\
          \x20   emptyOutDir: true,\n\
+         \x20   copyPublicDir: false,\n\
          \x20   // Every specifier in `external` below resolves, at render time,\n\
          \x20   // through the iframe importmap to a browser ES module. That is\n\
          \x20   // true by construction: an external is either a baseline peer\n\
@@ -14832,7 +14838,7 @@ mod tests {
     }
 
     #[test]
-    fn vite_config_disables_the_public_dir() {
+    fn vite_config_does_not_copy_the_public_dir() {
         // #259. `root` is the user's repo, so the default `publicDir` is
         // `<repo>/public` and vite copies all of it into our dist/. That is
         // dead weight in every direction: `collect_bundle_assets` uploads it,
@@ -14856,9 +14862,12 @@ mod tests {
             None, &Default::default(),
         );
         assert!(
-            config.contains("publicDir: false"),
-            "expected publicDir to be disabled, got {config}"
+            config.contains("copyPublicDir: false"),
+            "expected the public dir not to be copied, got {config}"
         );
+        // The public dir itself stays on, so a stylesheet can still import a
+        // public file such as `@import url('/fonts/fonts.css')`.
+        assert!(!config.contains("publicDir: false"), "publicDir must stay on, got {config}");
         // The pipeline's own emitted assets are a different thing and must
         // still land under assets/; this switch does not stop code-splitting.
         assert!(

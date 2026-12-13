@@ -91,6 +91,42 @@ test('a plugin that adds a Rollup plugin from its config hook still runs in the 
   assert.match(readFileSync(path.join(outDir, 'bundle.js'), 'utf8'), /const global = globalThis/);
 });
 
+test('a stylesheet that imports a public file builds, and the public folder is not copied', async (t) => {
+  const { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const vite = await import('vite');
+  const dir = mkdtempSync(path.join(tmpdir(), 'sc-vite-public-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  // Statecraft's own src/ui/Root/global.css has this import.
+  mkdirSync(path.join(dir, 'public', 'fonts'), { recursive: true });
+  writeFileSync(path.join(dir, 'public', 'fonts', 'fonts.css'), '@font-face { font-family: Inter; src: url(/fonts/inter.woff2); }\n');
+  writeFileSync(path.join(dir, 'global.css'), "@import url('/fonts/fonts.css');\n.a { color: red; }\n");
+  const entry = path.join(dir, 'entry.js');
+  writeFileSync(entry, "import './global.css';\nexport const a = 1;\n");
+  const outDir = path.join(dir, 'dist');
+  const own = (): Record<string, any> => ({
+    outDir,
+    write: true,
+    emptyOutDir: true,
+    copyPublicDir: false,
+    cssCodeSplit: false,
+    rollupOptions: {
+      input: { bundle: entry },
+      preserveEntrySignatures: 'strict',
+      output: {
+        format: 'es',
+        entryFileNames: '[name].js',
+        assetFileNames: (info: { name?: string }) => (info.name?.endsWith('.css') ? 'bundle.css' : '[name][extname]'),
+      },
+    },
+  });
+  await vite.build({ configFile: false, root: dir, logLevel: 'silent', plugins: [lockOutput(own, false)], build: own() });
+  const css = readFileSync(path.join(outDir, 'bundle.css'), 'utf8');
+  assert.match(css, /font-family:\s*Inter/);
+  assert.equal(existsSync(path.join(outDir, 'fonts')), false, 'the public folder is not copied');
+});
+
 test("the live server replaces the repo's hot-update port in both server.hmr and server.ws", () => {
   const repo = { hmr: { clientPort: 3036 }, ws: { clientPort: 3036, host: 'app.test' }, port: 5173 };
   const server = { ...repo, ...ownServerOptions(4100) };

@@ -316,7 +316,9 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
     root,
     mode: 'production',
     base: './',
-    publicDir: false,
+    // `publicDir` stays on so a stylesheet can import a public file, such as
+    // `@import url('/fonts/fonts.css')`. `copyPublicDir: false` in the build
+    // options keeps the folder out of the bundle.
     clearScreen: false,
     logLevel: 'info',
     plugins: [
@@ -433,7 +435,6 @@ export function lockOutput(own: () => Record<string, any>, usesRolldown: boolean
     enforce: 'post' as const,
     config(config: Record<string, any>) {
       config.base = './';
-      config.publicDir = false;
       config.build = lock(config.build);
     },
     // Vite 6 and later. Frameworks such as TanStack Start give the `client`
