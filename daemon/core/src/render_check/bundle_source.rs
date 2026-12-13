@@ -16,7 +16,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::importer::bundler::{scratch_dir_for, LIVE_SCRATCH_DIR};
-use crate::live_source::{manifest::load_manifest, registry, sidecar};
+use crate::live_source::{manifest::load_manifest, registry};
 
 /// Where a design system's last local build put its entry bundle.
 pub struct LocalBundle {
@@ -40,32 +40,13 @@ pub fn locate(workspace_id: &str, ds_slug: &str) -> Result<LocalBundle, String> 
     // which is the ordinary shape for a monorepo subpackage. Reading the
     // manifest is the only way to know; assuming the repo root is wrong for
     // every design system that lives in a workspace package.
-    let sidecar_doc = sidecar::read(&entry.repo_root)
-        .map_err(|e| {
-            format!(
-                "reading `.statecraft/live.json` in {}: {e}",
-                entry.repo_root.display()
-            )
-        })?
-        .ok_or_else(|| {
-            format!(
-                "no `.statecraft/live.json` in {} — the repo is in the registry but not set \
-                 up to build.",
-                entry.repo_root.display()
-            )
-        })?;
-    let sidecar_entry = sidecar_doc
-        .design_systems
-        .iter()
-        .find(|e| e.slug == ds_slug)
-        .ok_or_else(|| {
-            format!(
-                "`.statecraft/live.json` in {} does not carry an entry for `{ds_slug}`.",
-                entry.repo_root.display()
-            )
-        })?;
-
-    let manifest_abs = entry.repo_root.join(&sidecar_entry.manifest_path);
+    let manifest_abs = entry.manifest_abs().ok_or_else(|| {
+        format!(
+            "the registration for `{ds_slug}` does not say where its statecraft.yaml is. \
+             Run `statecraft live register` in {} to register it again.",
+            entry.repo_root.display()
+        )
+    })?;
     let manifest = load_manifest(&manifest_abs)
         .map_err(|e| format!("loading manifest {}: {e}", manifest_abs.display()))?;
 

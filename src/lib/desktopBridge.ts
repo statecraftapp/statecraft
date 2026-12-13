@@ -438,12 +438,10 @@ export function triggerLiveBuild(
 export function unregisterLiveSource(
   workspaceId: string,
   slug: string,
-  keepSidecar = false,
 ): Promise<LocalUnregisterResult> {
   return tauriInvoke<LocalUnregisterResult>('unregister_live_source', {
     workspaceId,
     slug,
-    keepSidecar,
   })
 }
 

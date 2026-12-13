@@ -88,16 +88,15 @@ export interface LiveDsRow {
   buildPhase: BuildPhaseInfo | null
   yamlPath: string
   statusMdPath: string
-  sidecarPath: string | null
+  /** Absolute path to the design system's `statecraft.yaml`, from the
+   * per-machine registry. */
+  manifestPath: string | null
   createdAt: number | null
   updatedAt: number
 }
 
 export interface LocalUnregisterResult {
   registryRemoved: boolean
-  sidecarStripped: boolean
-  sidecarError: string | null
-  sidecarPath: string
   repoRoot: string
 }
 

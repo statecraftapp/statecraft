@@ -7,8 +7,8 @@
 //!   3. Validate the optional frame-component file exists; convert too.
 //!   4. Refuse if the workspace already has a design system with this slug
 //!      and it isn't an idempotent re-init of the same `kind: live` row.
-//!   5. Upsert the sidecar (`<repo>/.statecraft/live.json`) and registry
-//!      (`<state-dir>/live-sources.json`).
+//!   5. Upsert the per-machine registry (`<state-dir>/live-sources.json`).
+//!      Nothing is written into the repo for the registration.
 //!   6. Create the Convex `designSystems` row with starter YAML and no
 //!      bundle pointer (the daemon will publish on first build).
 //!
@@ -270,12 +270,14 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
         .find(|r| r.slug == args.slug);
 
     let now = now_epoch_ms();
-    let sidecar_entry = sidecar::SidecarEntry {
-        // upsert sets workspace_id from the arg; None here keeps them in lock-step.
-        workspace_id: None,
+    let previous = registry::find(&args.workspace_id, &args.slug)?;
+    let registry_entry = registry::RegistryEntry {
+        workspace_id: args.workspace_id.clone(),
         slug: args.slug.clone(),
-        manifest_path: manifest_rel.clone(),
-        created_at: now,
+        repo_root: repo_root.clone(),
+        manifest_path: Some(manifest_rel.clone()),
+        created_at: Some(previous.as_ref().and_then(|e| e.created_at).unwrap_or(now)),
+        old_file_mentioned: previous.as_ref().is_some_and(|e| e.old_file_mentioned),
     };
 
     if let Some(row) = existing.as_ref() {
@@ -286,10 +288,7 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
                 args.slug,
             );
         }
-        let existing_registry = registry::for_workspace(&args.workspace_id)?
-            .into_iter()
-            .find(|e| e.slug == args.slug);
-        if let Some(reg) = existing_registry.as_ref() {
+        if let Some(reg) = previous.as_ref() {
             if reg.repo_root != repo_root {
                 bail!(
                     "Slug `{}` is already registered to a different repo at {}. \
@@ -299,14 +298,9 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
                 );
             }
         }
-        // Idempotent re-init: refresh sidecar + registry, leave the Convex
-        // row untouched. The daemon picks up the manifest on its next build.
-        sidecar::upsert_entry(&repo_root, &args.workspace_id, sidecar_entry)?;
-        registry::upsert(registry::RegistryEntry {
-            workspace_id: args.workspace_id.clone(),
-            slug: args.slug.clone(),
-            repo_root: repo_root.clone(),
-        })?;
+        // Idempotent re-init: refresh the registry, leave the Convex row
+        // untouched. The daemon picks up the manifest on its next build.
+        registry::upsert(registry_entry)?;
         bump_mtime_best_effort(&manifest_abs);
         return Ok(InitLiveOutcome {
             design_system_id: row.id.clone(),
@@ -317,15 +311,9 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
         });
     }
 
-    // Fresh registration. Sidecar + registry first (cheap, local) so a
-    // network failure on the Convex side doesn't leave the engineer with a
-    // half-written sidecar.
-    sidecar::upsert_entry(&repo_root, &args.workspace_id, sidecar_entry)?;
-    registry::upsert(registry::RegistryEntry {
-        workspace_id: args.workspace_id.clone(),
-        slug: args.slug.clone(),
-        repo_root: repo_root.clone(),
-    })?;
+    // Fresh registration. Registry first (cheap, local). Nothing is written
+    // into the repo for the registration.
+    registry::upsert(registry_entry)?;
 
     let framework_for_convex = if framework == "react" { None } else { Some(framework.as_str()) };
     // Pin the row's slug to the one the daemon already honored locally

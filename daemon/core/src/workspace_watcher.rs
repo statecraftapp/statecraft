@@ -721,9 +721,8 @@ mod tests {
         // `.output` is ignored; a plain `output` directory is ordinary source.
         // Worth pinning because `out` IS in the list and `output` is not.
         assert!(!is_ignored_path(&repo.join("src/output/format.ts")));
-        // `.statecraft/live.json` sidecar is intentionally ignored too,
-        // since it's daemon-managed, not user source. Sidecar edits flow
-        // through the CLI's `live update`, not file watching.
+        // The old `.statecraft/live.json` is ignored too. It is not user
+        // source, and Statecraft no longer writes it.
         assert!(is_ignored_path(&repo.join(".statecraft/live.json")));
     }
 

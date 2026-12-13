@@ -150,13 +150,11 @@ export async function triggerLiveBuild(
 export function unregisterLiveSource(
   workspaceId: string,
   slug: string,
-  keepSidecar = false,
 ): Promise<LocalUnregisterResult> {
-  if (isDesktop()) return desktop.unregisterLiveSource(workspaceId, slug, keepSidecar)
+  if (isDesktop()) return desktop.unregisterLiveSource(workspaceId, slug)
   return localApiPost<LocalUnregisterResult>('machine/live-unregister', {
     workspaceId,
     slug,
-    keepSidecar,
   })
 }
 

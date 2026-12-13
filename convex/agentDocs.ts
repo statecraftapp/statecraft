@@ -583,7 +583,7 @@ through the daemon's own reconcile pass (~2 seconds).
     running — the resume-on-startup mtime walk picks the touch up on
     next daemon start. Errors clearly if the slug isn't registered
     locally.
-  - \`live rm --slug <s> [--workspace <ws>] [--keep-sidecar]\` —
+  - \`live rm --slug <s> [--workspace <ws>]\` —
     deregister from this machine; doesn't touch the Convex row so
     collaborators keep rendering the last-published bundle.
 

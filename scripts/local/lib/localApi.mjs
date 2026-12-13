@@ -762,16 +762,7 @@ export function createLocalApi({
     '/local/machine/live-unregister': async (body) => {
       const workspaceId = validId(body.workspaceId, 'workspace');
       const slug = validLiveSlug(body.slug);
-      const args = [
-        'local',
-        'live-unregister',
-        '--workspace',
-        workspaceId,
-        '--slug',
-        slug,
-      ];
-      if (body.keepSidecar === true) args.push('--keep-sidecar');
-      const out = await runShort(args);
+      const out = await runShort(['local', 'live-unregister', '--workspace', workspaceId, '--slug', slug]);
       return JSON.parse(out);
     },
     '/local/machine/mcp-status': async () => {

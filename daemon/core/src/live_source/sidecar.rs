@@ -1,15 +1,14 @@
-//! Read/write/upsert the per-repo `<repo>/.statecraft/live.json` sidecar
-//! that records which `kind: live` design systems an engineer's repo is
-//! publishing, and where each one's `statecraft.yaml` manifest lives.
+//! Read the old per-repo `<repo>/.statecraft/live.json` file.
 //!
-//! As of issue #49 the sidecar is a thin pointer: build config no
-//! longer lives here. The manifest (`statecraft.yaml`) is the single
-//! source of truth for the build, read identically by the desktop daemon
-//! on every rebuild and by `statecraft publish` from CI. The sidecar only
-//! records the `(workspaceId, slug)` registration and the repo-relative
-//! path to that DS's manifest.
+//! Older versions wrote this file into the user's repo to record which
+//! `kind: live` design systems it publishes and where each `statecraft.yaml`
+//! is. Statecraft now keeps that in the per-machine registry
+//! (`live-sources.json`, see [`super::registry`]) and writes nothing into the
+//! repo. This module only reads the old file, so that
+//! [`super::registry::read`] can move an existing registration across once.
+//! Nothing here writes or deletes it.
 //!
-//! Sidecar shape (one per repo, gitignored):
+//! Old file shape:
 //!
 //! ```json
 //! {
@@ -23,17 +22,8 @@
 //! }
 //! ```
 //!
-//! Paths inside the sidecar are repo-relative so `git mv` of the repo doesn't
-//! break the registration. Each entry carries its own `workspaceId`, so
-//! the same repo can publish to multiple workspaces (e.g. a personal
-//! sandbox + a team workspace) without conflict. Within a single
-//! `(workspaceId, slug)` pair, [`upsert_entry`] replaces in place rather
-//! than appending: same-slug-same-workspace is treated as an update.
-//!
-//! `workspaceId` lives on each entry. (A long-retired layout kept a single
-//! top-level `workspaceId` for all entries; that shim has been removed.)
-//!
-//! All functions are pure I/O over the filesystem; no Convex calls or async.
+//! The module also holds the Tailwind-mode and CSS-engine normalisers that
+//! the CLI and manifest generator share.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,7 +33,6 @@ use serde::{Deserialize, Serialize};
 
 pub const SIDECAR_DIR: &str = ".statecraft";
 pub const SIDECAR_FILENAME: &str = "live.json";
-pub const SIDECAR_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sidecar {
@@ -52,23 +41,16 @@ pub struct Sidecar {
     pub design_systems: Vec<SidecarEntry>,
 }
 
-/// A thin registration pointer. Build config lives in the manifest at
-/// `manifest_path`, not here (issue #49).
+/// One registration in the old file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SidecarEntry {
-    /// Workspace this DS publishes to. Set by [`upsert_entry`] and always
-    /// emitted on [`write`]; `Option` only so the field can be filled in
-    /// after the entry struct is constructed.
     #[serde(rename = "workspaceId", default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
     pub slug: String,
-    /// Repo-relative path to this DS's `statecraft.yaml` manifest (e.g.
-    /// `./statecraft.yaml` or `./packages/ui/statecraft.yaml`). The daemon
-    /// resolves it against the repo root and `load_manifest`s it on every
-    /// rebuild; `statecraft publish` reads the same file from CI.
+    /// Repo-relative path to this design system's `statecraft.yaml`.
     #[serde(rename = "manifestPath")]
     pub manifest_path: String,
-    /// Epoch milliseconds captured at `import` time. Display-only.
+    /// Epoch milliseconds captured at registration. Display only.
     #[serde(rename = "createdAt")]
     pub created_at: f64,
 }
@@ -100,14 +82,12 @@ pub fn normalise_css_engine(raw: &str) -> Result<Option<String>> {
     crate::importer::css_engines::normalise_id(raw).map_err(anyhow::Error::msg)
 }
 
+/// Where an older version wrote the file for `repo_root`.
 pub fn sidecar_path(repo_root: &Path) -> PathBuf {
     repo_root.join(SIDECAR_DIR).join(SIDECAR_FILENAME)
 }
 
-/// Read the sidecar at `<repo_root>/.statecraft/live.json`. Returns Ok(None)
-/// when the file doesn't exist (a repo that hasn't been initialised yet).
-/// Bubbles up parse errors so a corrupted sidecar fails loudly rather than
-/// silently dropping the engineer's previous registrations.
+/// Read the old file in `repo_root`. `Ok(None)` when there is none.
 pub fn read(repo_root: &Path) -> Result<Option<Sidecar>> {
     let path = sidecar_path(repo_root);
     if !path.exists() {
@@ -119,138 +99,44 @@ pub fn read(repo_root: &Path) -> Result<Option<Sidecar>> {
     Ok(Some(parsed))
 }
 
-/// Write a sidecar to disk. Stamps the current `SIDECAR_VERSION`; every
-/// entry carries its own `workspaceId`.
-pub fn write(repo_root: &Path, sidecar: &Sidecar) -> Result<()> {
-    let dir = repo_root.join(SIDECAR_DIR);
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let path = sidecar_path(repo_root);
-    let to_write = Sidecar {
-        version: SIDECAR_VERSION,
-        design_systems: sidecar.design_systems.clone(),
+/// The old file's entry for `(workspace_id, slug)` in `repo_root`. `None` when
+/// there is no file, it cannot be read, or it has no such entry.
+pub fn read_entry(repo_root: &Path, workspace_id: &str, slug: &str) -> Option<SidecarEntry> {
+    let sidecar = match read(repo_root) {
+        Ok(s) => s?,
+        Err(err) => {
+            tracing::warn!("{err:#}");
+            return None;
+        }
     };
-    let body =
-        serde_json::to_string_pretty(&to_write).context("serializing sidecar")?;
-    fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
-    Ok(())
-}
-
-/// Strip the `(workspace_id, slug)` entry from the sidecar at `repo_root`.
-/// Returns `Ok(true)` if a matching entry was removed and the sidecar
-/// rewritten; `Ok(false)` when the sidecar didn't exist or didn't carry
-/// that pair. Other workspaces' entries are left untouched.
-pub fn strip_entry(repo_root: &Path, workspace_id: &str, slug: &str) -> Result<bool> {
-    let Some(mut sc) = read(repo_root)
-        .with_context(|| format!("reading sidecar at {}", sidecar_path(repo_root).display()))?
-    else {
-        return Ok(false);
-    };
-    let before = sc.design_systems.len();
-    sc.design_systems.retain(|e| {
-        !(e.slug == slug && e.workspace_id.as_deref() == Some(workspace_id))
-    });
-    if sc.design_systems.len() == before {
-        return Ok(false);
-    }
-    write(repo_root, &sc).with_context(|| {
-        format!("writing sidecar at {}", sidecar_path(repo_root).display())
-    })?;
-    Ok(true)
-}
-
-/// Append a new entry, or replace one with the same `(workspace_id, slug)`
-/// pair. Returns the updated sidecar so the caller can act on it.
-/// `entry.workspace_id` is set from the `workspace_id` argument; any value
-/// already on the entry is overwritten so callers don't need to keep the
-/// two in sync.
-pub fn upsert_entry(
-    repo_root: &Path,
-    workspace_id: &str,
-    mut entry: SidecarEntry,
-) -> Result<Sidecar> {
-    entry.workspace_id = Some(workspace_id.to_string());
-    let mut sidecar = read(repo_root)?.unwrap_or_else(|| Sidecar {
-        version: SIDECAR_VERSION,
-        design_systems: Vec::new(),
-    });
-    if let Some(existing) = sidecar.design_systems.iter_mut().find(|e| {
-        e.slug == entry.slug && e.workspace_id.as_deref() == Some(workspace_id)
-    }) {
-        *existing = entry;
-    } else {
-        sidecar.design_systems.push(entry);
-    }
-    write(repo_root, &sidecar)?;
-    Ok(sidecar)
+    sidecar
+        .design_systems
+        .into_iter()
+        .find(|e| e.slug == slug && e.workspace_id.as_deref() == Some(workspace_id))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
-
-    fn make_entry(slug: &str) -> SidecarEntry {
-        SidecarEntry {
-            workspace_id: None,
-            slug: slug.into(),
-            manifest_path: "./statecraft.yaml".into(),
-            created_at: 0.0,
-        }
-    }
 
     #[test]
-    fn roundtrip_empty_then_upsert() {
-        let tmp = TempDir::new().unwrap();
+    fn read_entry_matches_workspace_and_slug() {
+        let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        assert!(read(root).unwrap().is_none());
-
-        let entry = SidecarEntry {
-            workspace_id: None,
-            slug: "acme-ui".into(),
-            manifest_path: "./packages/ui/statecraft.yaml".into(),
-            created_at: 1714003200000.0,
-        };
-        let sidecar = upsert_entry(root, "ws_123", entry).unwrap();
-        assert_eq!(sidecar.design_systems.len(), 1);
-        assert_eq!(
-            sidecar.design_systems[0].workspace_id.as_deref(),
-            Some("ws_123"),
-        );
-
-        let reread = read(root).unwrap().unwrap();
-        assert_eq!(reread.design_systems[0].slug, "acme-ui");
-        assert_eq!(
-            reread.design_systems[0].manifest_path,
-            "./packages/ui/statecraft.yaml",
-        );
-        assert_eq!(
-            reread.design_systems[0].workspace_id.as_deref(),
-            Some("ws_123"),
-        );
-    }
-
-    #[test]
-    fn upsert_replaces_same_slug() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        upsert_entry(root, "ws_1", make_entry("ui")).unwrap();
-        let mut updated = make_entry("ui");
-        updated.manifest_path = "./other.yaml".into();
-        let updated = upsert_entry(root, "ws_1", updated).unwrap();
-        assert_eq!(updated.design_systems.len(), 1);
-        assert_eq!(updated.design_systems[0].manifest_path, "./other.yaml");
-    }
-
-    #[test]
-    fn thin_entry_serialises_minimally() {
-        let entry = make_entry("x");
-        let json = serde_json::to_string(&entry).unwrap();
-        assert!(json.contains("manifestPath"), "got {json}");
-        // No build fields leak into the thin sidecar.
-        assert!(!json.contains("install"), "got {json}");
-        assert!(!json.contains("tailwind"), "got {json}");
-        assert!(!json.contains("cssEngine"), "got {json}");
-        assert!(!json.contains("entry"), "got {json}");
+        assert!(read_entry(root, "ws", "ui").is_none());
+        fs::create_dir_all(root.join(".statecraft")).unwrap();
+        fs::write(
+            sidecar_path(root),
+            r#"{"version":2,"designSystems":[
+                {"workspaceId":"ws_a","slug":"ui","manifestPath":"./a.yaml","createdAt":1},
+                {"workspaceId":"ws_b","slug":"ui","manifestPath":"./b.yaml","createdAt":2}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(read_entry(root, "ws_b", "ui").unwrap().manifest_path, "./b.yaml");
+        assert!(read_entry(root, "ws_c", "ui").is_none());
+        fs::write(sidecar_path(root), "not json").unwrap();
+        assert!(read_entry(root, "ws_a", "ui").is_none());
     }
 
     #[test]
@@ -260,66 +146,5 @@ mod tests {
         assert_eq!(normalise_tailwind_mode("  none  ").unwrap(), "none");
         assert!(normalise_tailwind_mode("v5").is_err());
         assert!(normalise_tailwind_mode("").is_err());
-    }
-
-    #[test]
-    fn cross_workspace_registrations_coexist() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        upsert_entry(root, "ws_a", make_entry("x")).unwrap();
-        let final_sidecar = upsert_entry(root, "ws_b", make_entry("y")).unwrap();
-        assert_eq!(final_sidecar.design_systems.len(), 2);
-
-        let reread = read(root).unwrap().unwrap();
-        let slug_workspaces: Vec<_> = reread
-            .design_systems
-            .iter()
-            .map(|e| (e.slug.as_str(), e.workspace_id.as_deref().unwrap()))
-            .collect();
-        assert!(slug_workspaces.contains(&("x", "ws_a")));
-        assert!(slug_workspaces.contains(&("y", "ws_b")));
-    }
-
-    #[test]
-    fn same_slug_in_two_workspaces_coexists() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        upsert_entry(root, "ws_a", make_entry("ui")).unwrap();
-        upsert_entry(root, "ws_b", make_entry("ui")).unwrap();
-        let reread = read(root).unwrap().unwrap();
-        assert_eq!(reread.design_systems.len(), 2);
-        let mut updated = make_entry("ui");
-        updated.manifest_path = "./changed.yaml".into();
-        upsert_entry(root, "ws_a", updated).unwrap();
-        let reread = read(root).unwrap().unwrap();
-        assert_eq!(reread.design_systems.len(), 2);
-        let ws_a_entry = reread
-            .design_systems
-            .iter()
-            .find(|e| e.workspace_id.as_deref() == Some("ws_a"))
-            .unwrap();
-        assert_eq!(ws_a_entry.manifest_path, "./changed.yaml");
-    }
-
-    #[test]
-    fn strip_entry_removes_only_named_slug() {
-        let tmp = TempDir::new().unwrap();
-        let root = tmp.path();
-        upsert_entry(root, "ws", make_entry("a")).unwrap();
-        upsert_entry(root, "ws", make_entry("b")).unwrap();
-        let removed = strip_entry(root, "ws", "a").unwrap();
-        assert!(removed);
-        let reread = read(root).unwrap().unwrap();
-        assert_eq!(reread.design_systems.len(), 1);
-        assert_eq!(reread.design_systems[0].slug, "b");
-        let removed_again = strip_entry(root, "ws", "a").unwrap();
-        assert!(!removed_again);
-    }
-
-    #[test]
-    fn strip_entry_no_sidecar_returns_false() {
-        let tmp = TempDir::new().unwrap();
-        let removed = strip_entry(tmp.path(), "ws", "a").unwrap();
-        assert!(!removed);
     }
 }

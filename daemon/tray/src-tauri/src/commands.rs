@@ -27,7 +27,7 @@ use statecraft_sync_core::pkce::{
     handoff_url, pkce_challenge, random_token, PendingLoopbackCallback,
 };
 use statecraft_sync_core::live_source::{
-    manage as core_manage, manual_trigger as core_manual_trigger, sidecar as core_sidecar,
+    manage as core_manage, manual_trigger as core_manual_trigger,
 };
 use statecraft_sync_core::workspace_sync_engine::BuildPhaseInfo;
 
@@ -1423,8 +1423,8 @@ pub struct WireAliasEntry {
 }
 
 /// Register a `kind: live` design system from the tray UI. Wraps the same
-/// core `init_live` the CLI calls — writes the per-repo sidecar
-/// (`<repo>/.statecraft/live.json`), the per-machine registry
+/// core `init_live` the CLI calls — writes `statecraft.yaml` when the
+/// wizard generates one, the per-machine registry
 /// (`<state-dir>/live-sources.json`), and creates the Convex row with
 /// starter YAML. The daemon's reconcile loop picks the new entry up within
 /// ~5s and starts watching/building.
@@ -1461,7 +1461,7 @@ pub async fn init_live(
         .await
         .ok_or_else(|| "Not signed in".to_string())?;
     // The wizard collects the build shape; init_live generates a
-    // `statecraft.yaml` from it and registers a thin sidecar pointing at it
+    // `statecraft.yaml` from it and records it in the registry
     // (issue #49). The manifest is the build source of truth thereafter:
     // the daemon reads it on every rebuild, and it's the same file CI
     // publish reads.
@@ -1533,7 +1533,7 @@ pub async fn init_live(
 /// core validates that the manifest resolves inside `repo_root` and reads
 /// framework/entry/install/tailwind straight out of it. Nothing is written to
 /// the repo (`generated_manifest: false`). The daemon's reconcile loop picks
-/// the new sidecar up within ~5s and starts watching/building.
+/// the new registry entry up within ~5s and starts watching/building.
 #[tauri::command]
 pub async fn register_live_manifest(
     state: State<'_, Arc<AppState>>,
@@ -1804,12 +1804,12 @@ pub async fn cancel_local_agent_import(
 // --- Local design-system management ------------------------------------
 //
 // These commands surface the per-workspace engine's in-memory state plus
-// the per-machine registry/sidecar so the tray's "Design systems on this
+// the per-machine registry so the tray's "Design systems on this
 // machine" panel can render live build status and offer in-app
 // remediations for failed builds. Engine state-change emits land via the
 // `live-sources-changed` Tauri event (see `sync_daemon::coalesced_emitter`);
 // `update_live_source` and `unregister_live_source` also emit
-// synchronously after their sidecar/registry writes so the UI doesn't
+// synchronously after their registry writes so the UI doesn't
 // wait on a daemon poll to refresh.
 
 #[derive(Serialize)]
@@ -1836,9 +1836,9 @@ pub struct LiveDsRow {
     /// Parsed `source.kind` from the YAML (`"live" | "npm" | "css" | "none"
     /// | "host" | "unknown"`). Drives the external badge's sub-label.
     pub source_kind: String,
-    /// `"react"` or `"vue"`, read from the per-repo sidecar. Defaults to
-    /// `"react"` for sidecars written before Vue support shipped. `None`
-    /// for rows in `liveBuiltElsewhere` or `external` (no sidecar on this
+    /// `"react"` or `"vue"`, read from the manifest. Defaults to
+    /// `"react"` when the manifest cannot be read. `None`
+    /// for rows in `liveBuiltElsewhere` or `external` (not registered on this
     /// machine).
     pub framework: Option<String>,
     /// Absolute repo root recorded in the per-machine registry. `None`
@@ -1850,7 +1850,7 @@ pub struct LiveDsRow {
     pub repo_root_exists: Option<bool>,
     pub entry: Option<String>,
     pub frame_component: Option<String>,
-    /// Per-repo install config from the sidecar. `None` for non-local rows.
+    /// Install config from the manifest. `None` for non-local rows.
     pub install: Option<LiveInstallSnapshot>,
     pub status: Option<DesignSystemStatus>,
     pub published_bundle: Option<PublishedBundle>,
@@ -1862,12 +1862,11 @@ pub struct LiveDsRow {
     /// `<workspace>/_design-systems/_status.md` — workspace-wide,
     /// canonical agent feedback file.
     pub status_md_path: String,
-    /// `<repo>/.statecraft/live.json` — the per-repo sidecar. `None` for
-    /// rows with no local registration.
-    pub sidecar_path: Option<String>,
-    /// Sidecar `createdAt` epoch ms. None when the row's registry entry
-    /// has no matching sidecar slug (drift: registry points at a sidecar
-    /// that was edited externally) or the row isn't local.
+    /// Absolute path to the design system's `statecraft.yaml`, from the
+    /// per-machine registry. `None` for rows with no local registration.
+    pub manifest_path: Option<String>,
+    /// Registration time in epoch ms, from the registry. `None` when the row
+    /// isn't local or the registry has no time for it.
     pub created_at: Option<f64>,
     /// Engine's last-observed Convex `updatedAt`. Useful for ordering and
     /// debug.
@@ -1900,7 +1899,7 @@ pub struct LiveInstallSnapshot {
 /// right controls:
 ///
 ///   - `liveOnThisMachine` — `kind: live` with a matching per-machine
-///     registry entry. Full build + sidecar editor + unregister UI.
+///     registry entry. Full build + unregister UI.
 ///   - `liveBuiltElsewhere` — `kind: live` with no local registry entry.
 ///     Could be CI-published (`publisherKind: 'ci'` on the published
 ///     bundle) or another machine's daemon. Read-only summary plus an
@@ -1942,25 +1941,17 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
                 None
             };
 
-            let (category, framework, repo_root, repo_root_exists, entry_path, frame_component, install, sidecar_path, created_at) =
+            let (category, framework, repo_root, repo_root_exists, entry_path, frame_component, install, manifest_path, created_at) =
                 match registry_entry {
                     Some(entry) => {
-                        // liveOnThisMachine: the sidecar is a thin pointer
-                        // (issue #49); load the manifest it points at for the
-                        // framework, entry, frame, and install/build config
-                        // shown in the panel. A missing/invalid manifest
-                        // degrades to defaults rather than failing the list.
-                        let sidecar_path = core_sidecar::sidecar_path(&entry.repo_root);
-                        let sidecar = core_sidecar::read(&entry.repo_root).ok().flatten();
-                        let sidecar_entry = sidecar.as_ref().and_then(|sc| {
-                            sc.design_systems.iter().find(|e| {
-                                e.slug == ds.slug
-                                    && e.workspace_id.as_deref() == Some(&workspace_id)
-                            })
-                        });
-                        let manifest = sidecar_entry.and_then(|e| {
-                            core_load_manifest(&entry.repo_root.join(&e.manifest_path)).ok()
-                        });
+                        // liveOnThisMachine: the registry names the manifest;
+                        // load it for the framework, entry, frame, and
+                        // install/build config shown in the panel. A
+                        // missing/invalid manifest degrades to defaults rather
+                        // than failing the list.
+                        let manifest_abs = entry.manifest_abs();
+                        let manifest =
+                            manifest_abs.as_ref().and_then(|p| core_load_manifest(p).ok());
 
                         let framework = manifest
                             .as_ref()
@@ -2045,8 +2036,8 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
                             entry_display,
                             frame_display,
                             Some(install),
-                            Some(sidecar_path.display().to_string()),
-                            sidecar_entry.map(|e| e.created_at),
+                            manifest_abs.map(|p| p.display().to_string()),
+                            entry.created_at,
                         )
                     }
                     None => {
@@ -2080,7 +2071,7 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
                 build_phase: ds.build_phase,
                 yaml_path: ds_folder.join(format!("{}.yaml", ds.slug)).display().to_string(),
                 status_md_path: status_md_path.clone(),
-                sidecar_path,
+                manifest_path,
                 created_at,
                 updated_at: ds.updated_at,
             });
@@ -2099,41 +2090,30 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
 #[serde(rename_all = "camelCase")]
 pub struct LocalUnregisterResult {
     pub registry_removed: bool,
-    pub sidecar_stripped: bool,
-    pub sidecar_error: Option<String>,
-    pub sidecar_path: String,
     pub repo_root: String,
 }
 
 /// Remove the `(workspace_id, slug)` registration on this machine.
 /// Doesn't touch the Convex row — collaborators keep rendering the last
-/// good bundle. Mirrors the CLI's `local rm` verb. Emits
+/// good bundle. Mirrors the CLI's `live rm` verb. Emits
 /// `live-sources-changed` so the panel refreshes immediately.
 #[tauri::command]
 pub async fn unregister_live_source(
     app: AppHandle,
     workspace_id: String,
     slug: String,
-    keep_sidecar: Option<bool>,
 ) -> Result<LocalUnregisterResult, String> {
-    let outcome = core_manage::unregister_live(
-        &workspace_id,
-        &slug,
-        keep_sidecar.unwrap_or(false),
-    )
-    .map_err(|e| format!("{e:#}"))?;
+    let outcome =
+        core_manage::unregister_live(&workspace_id, &slug).map_err(|e| format!("{e:#}"))?;
     let _ = app.emit("live-sources-changed", ());
     Ok(LocalUnregisterResult {
         registry_removed: outcome.registry_removed,
-        sidecar_stripped: outcome.sidecar_stripped,
-        sidecar_error: outcome.sidecar_error,
-        sidecar_path: outcome.sidecar_path.display().to_string(),
         repo_root: outcome.registry_entry.repo_root.display().to_string(),
     })
 }
 
 /// Manually nudge a rebuild for a registered `kind: live` slug. Bumps
-/// the mtime of the sidecar's entry file so the daemon's watcher fires a
+/// the mtime of the registered statecraft.yaml so the daemon's watcher fires a
 /// build within ~150ms. Returns the touched entry path so the UI can
 /// echo it in a toast. Errors surface to the UI as plain strings.
 #[tauri::command]
@@ -2147,7 +2127,7 @@ pub fn trigger_live_build(
 }
 
 /// Reveal a path in Finder. Wraps `open_folder` so the panel's "Reveal
-/// status.md" / "Reveal yaml" / "Reveal sidecar" buttons can stay typed
+/// status.md" / "Reveal yaml" / "Reveal manifest" buttons can stay typed
 /// without each duplicating the opener boilerplate.
 #[tauri::command]
 pub fn reveal_in_finder(app: AppHandle, path: String) -> Result<(), String> {

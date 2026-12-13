@@ -31,7 +31,7 @@ use statecraft_sync_core::live_source::manifest::{
     load_manifest, rewrite_import_seed_preamble, strip_ci_only_blocks, Manifest,
 };
 use statecraft_sync_core::live_source::{
-    registry, row_schema_check, scope_detect, sidecar, yaml_is_live_source,
+    registry, row_schema_check, scope_detect, yaml_is_live_source,
 };
 use statecraft_sync_core::render_check::{self, StateToCheck};
 
@@ -127,7 +127,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_local_design_systems",
             "title": "List local design systems",
-            "description": "List `kind: live` design systems registered on this machine (`live-sources.json` and `.statecraft/live.json`).",
+            "description": "List `kind: live` design systems registered on this machine (`live-sources.json`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1529,7 +1529,7 @@ async fn run_publish_tool(
             .unwrap_or_else(|_| checked.manifest_dir.clone()),
     };
 
-    // 1. Register / confirm the `kind: live` row + `.statecraft/live.json` +
+    // 1. Register / confirm the `kind: live` row +
     //    `live-sources.json` so subsequent edits in the repository rebuild live.
     let init_outcome = init_live(InitLiveArgs {
         client,
@@ -1767,15 +1767,9 @@ fn run_list_local(args: &Value) -> Result<(String, Value)> {
                 continue;
             }
         }
-        let sc = sidecar::read(&entry.repo_root).ok().flatten();
-        let sc_entry = sc.as_ref().and_then(|doc| {
-            doc.design_systems.iter().find(|e| {
-                e.slug == entry.slug
-                    && e.workspace_id.as_deref() == Some(entry.workspace_id.as_str())
-            })
-        });
-        let manifest_rel = sc_entry
-            .map(|e| e.manifest_path.clone())
+        let manifest_rel = entry
+            .manifest_path
+            .clone()
             .unwrap_or_else(|| "statecraft.yaml".to_string());
         let manifest = load_manifest(&entry.repo_root.join(&manifest_rel)).ok();
         items.push(json!({

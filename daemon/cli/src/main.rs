@@ -30,7 +30,6 @@ use statecraft_sync_core::live_source::{
     manage,
     manual_trigger,
     registry,
-    sidecar::{self, SIDECAR_DIR},
 };
 use statecraft_sync_core::session;
 use statecraft_sync_core::sync_engine::SyncEngine;
@@ -747,8 +746,6 @@ enum LocalCmd {
         workspace: String,
         #[arg(long)]
         slug: String,
-        #[arg(long)]
-        keep_sidecar: bool,
     },
     /// Print, as JSON, whether `gh` (`--host github`) or `glab`
     /// (`--host gitlab`) is installed and signed in, for
@@ -936,10 +933,10 @@ Register a `kind: live` design system in the current repo so the daemon
 continuously rebuilds and publishes on every file change.
 
 Run from inside the repo containing your component library. The CLI writes
-two small files:
+nothing into the repo. It records the repo and its statecraft.yaml in the
+per-machine registry the daemon reads:
 
-  <repo>/.statecraft/live.json    — per-repo sidecar (gitignore this)
-  <state-dir>/live-sources.json   — per-machine registry the daemon reads
+  <state-dir>/live-sources.json
 
 …and registers the design system on the server with no bundle pointer yet.
 The first time sync runs (the desktop app, `statecraft local start`, or
@@ -1054,8 +1051,8 @@ EXAMPLES:
         #[arg(long)]
         json: bool,
     },
-    /// Deregister a `kind: live` design system from the local registry +
-    /// sidecar. Does NOT delete the design system from the server — that's
+    /// Deregister a `kind: live` design system from the local registry.
+    /// Changes nothing in the repo. Does NOT delete the design system from the server — that's
     /// reserved for the editor UI so a stray CLI run can't drop a
     /// teammate's work. Re-run `live register` to re-register.
     Rm {
@@ -1067,12 +1064,6 @@ EXAMPLES:
         /// from this machine.
         #[arg(long)]
         workspace: Option<String>,
-        /// Keep the per-repo `.statecraft/local.json` sidecar intact —
-        /// only the per-machine registry entry is removed. The default
-        /// (without this flag) also strips the matching slug from the
-        /// sidecar so a clean re-import starts from a blank slate.
-        #[arg(long)]
-        keep_sidecar: bool,
     },
 }
 
@@ -2280,8 +2271,7 @@ async fn run(command: Cmd) -> Result<()> {
             LiveCmd::Rm {
                 slug,
                 workspace,
-                keep_sidecar,
-            } => cmd_local_rm(slug, workspace, keep_sidecar).await,
+            } => cmd_local_rm(slug, workspace).await,
         },
         Cmd::Publish {
             slug,
@@ -2546,8 +2536,7 @@ async fn run(command: Cmd) -> Result<()> {
             LocalCmd::LiveUnregister {
                 workspace,
                 slug,
-                keep_sidecar,
-            } => cmd_local_live_unregister(&workspace, &slug, keep_sidecar),
+            } => cmd_local_live_unregister(&workspace, &slug),
             LocalCmd::ChangeRequestCli { host } => cmd_local_change_request_cli(&host).await,
             LocalCmd::CheckOpenPath { path } => cmd_local_check_open_path(&path),
             LocalCmd::RunAgent {
@@ -3176,7 +3165,7 @@ fn manifest_install_json(
 fn cmd_local_live_list() -> Result<()> {
     use statecraft_sync_core::daemon_status;
     use statecraft_sync_core::live_source::manifest::load_manifest as core_load_manifest;
-    use statecraft_sync_core::live_source::{registry, sidecar as core_sidecar};
+    use statecraft_sync_core::live_source::registry;
     use statecraft_sync_core::live_status;
 
     let live_workspaces = live_status::read()
@@ -3215,17 +3204,8 @@ fn cmd_local_live_list() -> Result<()> {
 
             let row_json = match reg_entry {
                 Some(entry) => {
-                    let sidecar_path = core_sidecar::sidecar_path(&entry.repo_root);
-                    let sidecar = core_sidecar::read(&entry.repo_root).ok().flatten();
-                    let sidecar_entry = sidecar.as_ref().and_then(|sc| {
-                        sc.design_systems.iter().find(|e| {
-                            e.slug == ds.slug
-                                && e.workspace_id.as_deref() == Some(&workspace_id)
-                        })
-                    });
-                    let manifest = sidecar_entry.and_then(|e| {
-                        core_load_manifest(&entry.repo_root.join(&e.manifest_path)).ok()
-                    });
+                    let manifest =
+                        entry.manifest_abs().and_then(|p| core_load_manifest(&p).ok());
                     let framework = manifest
                         .as_ref()
                         .map(|m| m.build.framework.as_str().to_string())
@@ -3259,8 +3239,8 @@ fn cmd_local_live_list() -> Result<()> {
                         "buildPhase": ds.build_phase,
                         "yamlPath": ds_folder.join(format!("{}.yaml", ds.slug)).display().to_string(),
                         "statusMdPath": status_md_path,
-                        "sidecarPath": sidecar_path.display().to_string(),
-                        "createdAt": sidecar_entry.map(|e| e.created_at),
+                        "manifestPath": entry.manifest_abs().map(|p| p.display().to_string()),
+                        "createdAt": entry.created_at,
                         "updatedAt": ds.updated_at,
                     })
                 }
@@ -3291,7 +3271,7 @@ fn cmd_local_live_list() -> Result<()> {
                         "buildPhase": ds.build_phase,
                         "yamlPath": ds_folder.join(format!("{}.yaml", ds.slug)).display().to_string(),
                         "statusMdPath": status_md_path,
-                        "sidecarPath": null,
+                        "manifestPath": null,
                         "createdAt": null,
                         "updatedAt": ds.updated_at,
                     })
@@ -3308,16 +3288,7 @@ fn cmd_local_live_list() -> Result<()> {
         if seen_pairs.contains(&(entry.workspace_id.clone(), entry.slug.clone())) {
             continue;
         }
-        let sidecar_path = core_sidecar::sidecar_path(&entry.repo_root);
-        let sidecar = core_sidecar::read(&entry.repo_root).ok().flatten();
-        let sidecar_entry = sidecar.as_ref().and_then(|sc| {
-            sc.design_systems.iter().find(|e| {
-                e.slug == entry.slug
-                    && e.workspace_id.as_deref() == Some(&entry.workspace_id)
-            })
-        });
-        let manifest = sidecar_entry
-            .and_then(|e| core_load_manifest(&entry.repo_root.join(&e.manifest_path)).ok());
+        let manifest = entry.manifest_abs().and_then(|p| core_load_manifest(&p).ok());
         let display_name = manifest
             .as_ref()
             .and_then(|m| m.name.clone())
@@ -3359,8 +3330,8 @@ fn cmd_local_live_list() -> Result<()> {
             "buildPhase": null,
             "yamlPath": fallback_ds_folder.join(format!("{}.yaml", entry.slug)).display().to_string(),
             "statusMdPath": fallback_ds_folder.join("_status.md").display().to_string(),
-            "sidecarPath": sidecar_path.display().to_string(),
-            "createdAt": sidecar_entry.map(|e| e.created_at),
+            "manifestPath": entry.manifest_abs().map(|p| p.display().to_string()),
+            "createdAt": entry.created_at,
             "updatedAt": 0.0,
         });
         rows.push((String::new(), entry.slug.clone(), row_json));
@@ -3428,15 +3399,11 @@ fn cmd_local_live_build(workspace_id: &str, slug: &str) -> Result<()> {
     Ok(())
 }
 
-fn cmd_local_live_unregister(workspace_id: &str, slug: &str, keep_sidecar: bool) -> Result<()> {
-    let outcome =
-        statecraft_sync_core::live_source::manage::unregister_live(workspace_id, slug, keep_sidecar)?;
+fn cmd_local_live_unregister(workspace_id: &str, slug: &str) -> Result<()> {
+    let outcome = statecraft_sync_core::live_source::manage::unregister_live(workspace_id, slug)?;
     signal_running_sync_daemon();
     let out = serde_json::json!({
         "registryRemoved": outcome.registry_removed,
-        "sidecarStripped": outcome.sidecar_stripped,
-        "sidecarError": outcome.sidecar_error,
-        "sidecarPath": outcome.sidecar_path.display().to_string(),
         "repoRoot": outcome.registry_entry.repo_root.display().to_string(),
     });
     println!("{}", serde_json::to_string(&out)?);
@@ -6041,7 +6008,7 @@ async fn cmd_design_system_rm(ds_ref: &str, yes: bool) -> Result<()> {
     );
 
     // If this DS was a registered `kind: live` source, tear down its
-    // per-machine registry entry and repo sidecar too. Deleting only the Convex
+    // per-machine registry entry too. Deleting only the Convex
     // row leaves the registration orphaned, which caused the slug divergence on
     // a later re-import (#183 Bug C). Most design systems are not live sources,
     // so a missing registry entry is a harmless no-op; `unregister_live` is
@@ -6050,19 +6017,9 @@ async fn cmd_design_system_rm(ds_ref: &str, yes: bool) -> Result<()> {
         .map(|entries| entries.iter().any(|e| e.slug == ds.slug))
         .unwrap_or(false);
     if is_live_source {
-        match manage::unregister_live(&ds.workspace_id, &ds.slug, false) {
-            Ok(outcome) => {
-                if let Some(err) = outcome.sidecar_error {
-                    eprintln!(
-                        "Note: cleared the live-source registry entry, but updating the \
-                         repo sidecar failed: {err}",
-                    );
-                } else {
-                    println!(
-                        "Removed live-source registration for {}/{} (registry + sidecar).",
-                        ws_slug, ds.slug,
-                    );
-                }
+        match manage::unregister_live(&ds.workspace_id, &ds.slug) {
+            Ok(_) => {
+                println!("Removed live-source registration for {}/{}.", ws_slug, ds.slug);
             }
             Err(err) => {
                 // Raced with another caller, or a corrupt registry — non-fatal;
@@ -6714,7 +6671,7 @@ fn parse_define_flag(raw: &str) -> std::result::Result<(String, String), String>
 }
 
 async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
-    use dialoguer::{theme::ColorfulTheme, Confirm};
+    mention_old_live_files();
     use statecraft_sync_core::live_source::init::{
         AliasEntry, BundleConfig, GenerateArgs, ManifestSource,
     };
@@ -6896,7 +6853,7 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
 
     if outcome.already_initialised {
         println!(
-            "✓ `{}` is already initialised in this workspace ({}). Sidecar refreshed → {}.",
+            "✓ `{}` is already registered in this workspace ({}). Registration refreshed → {}.",
             outcome.slug, outcome.design_system_id, outcome.manifest_path,
         );
     } else if outcome.generated_manifest {
@@ -6910,39 +6867,6 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
             "✓ Registered `{}` from {} (id={}).",
             outcome.slug, outcome.manifest_path, outcome.design_system_id,
         );
-    }
-
-    // Gitignore advisory — purely informational, never blocks the success.
-    // Skipped silently if the repo doesn't have a .gitignore (might not be a
-    // git repo, in which case there's nothing useful to suggest).
-    let gitignore = repo_root.join(".gitignore");
-    if gitignore.exists() {
-        let body = std::fs::read_to_string(&gitignore).unwrap_or_default();
-        let already_ignored = body
-            .lines()
-            .any(|line| line.trim() == SIDECAR_DIR || line.trim() == &format!("{SIDECAR_DIR}/"));
-        if !already_ignored {
-            let prompt = format!(
-                "Add `{SIDECAR_DIR}/` to .gitignore? (the sidecar contains your local paths and shouldn't be committed)"
-            );
-            let confirmed = Confirm::with_theme(&ColorfulTheme::default())
-                .with_prompt(prompt)
-                .default(true)
-                .interact()
-                .unwrap_or(false);
-            if confirmed {
-                let mut new_body = body;
-                if !new_body.ends_with('\n') && !new_body.is_empty() {
-                    new_body.push('\n');
-                }
-                new_body.push_str(&format!("{SIDECAR_DIR}/\n"));
-                if let Err(err) = std::fs::write(&gitignore, new_body) {
-                    eprintln!("⚠  Failed to update .gitignore: {err}");
-                } else {
-                    println!("  ✓ Added `{SIDECAR_DIR}/` to .gitignore");
-                }
-            }
-        }
     }
 
     if args.wait {
@@ -7062,7 +6986,21 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
     Ok(())
 }
 
+/// Tell the user, once for each repo, that the old `<repo>/.statecraft/live.json`
+/// is no longer used. The file is left in place for the user to delete.
+fn mention_old_live_files() {
+    match registry::old_files_to_mention() {
+        Ok(files) => {
+            for old in files {
+                eprintln!("{}", registry::old_file_message(&old));
+            }
+        }
+        Err(err) => tracing::debug!("checking for old live.json files: {err:#}"),
+    }
+}
+
 async fn cmd_local_list() -> Result<()> {
+    mention_old_live_files();
     let entries = registry::read().context("reading local-sources registry")?;
     if entries.is_empty() {
         println!(
@@ -7084,36 +7022,20 @@ async fn cmd_local_list() -> Result<()> {
         Err(_) => Default::default(),
     };
 
-    // Pull the manifest path from each repo's sidecar + the framework from
-    // the manifest itself, so the list tells the user *what* is registered,
-    // not just where. A missing/unreadable sidecar or manifest surfaces as
-    // `?` rather than aborting — the drift is itself useful information.
-    // Filter by (workspace_id, slug) so a repo publishing the same slug to
-    // two workspaces shows the right manifest on each row.
-    type SidecarFacts = (String /*framework*/, String /*manifest path*/);
-    fn read_facts(repo_root: &Path, workspace_id: &str, slug: &str) -> SidecarFacts {
-        match sidecar::read(repo_root) {
-            Ok(Some(sc)) => match sc.design_systems.iter().find(|e| {
-                e.slug == slug && e.workspace_id.as_deref() == Some(workspace_id)
-            }) {
-                Some(e) => {
-                    // Framework comes from the manifest (the build source of
-                    // truth). Best-effort — show `?` if it won't load.
-                    let manifest_abs = repo_root.join(&e.manifest_path);
-                    let framework =
-                        match statecraft_sync_core::live_source::manifest::load_manifest(
-                            &manifest_abs,
-                        ) {
-                            Ok(m) => m.build.framework.as_str().to_string(),
-                            Err(_) => "?".into(),
-                        };
-                    (framework, e.manifest_path.clone())
-                }
-                None => ("?".into(), "(slug not in sidecar)".into()),
-            },
-            Ok(None) => ("?".into(), "(no sidecar)".into()),
-            Err(_) => ("?".into(), "(sidecar unreadable)".into()),
-        }
+    // The manifest path comes from the registry and the framework from the
+    // manifest itself, so the list tells the user *what* is registered, not
+    // just where. A missing manifest shows as `?` rather than aborting.
+    fn read_facts(entry: &registry::RegistryEntry) -> (String, String) {
+        let Some(manifest_path) = entry.manifest_path.clone() else {
+            return ("?".into(), "(manifest not recorded)".into());
+        };
+        let framework = match statecraft_sync_core::live_source::manifest::load_manifest(
+            &entry.repo_root.join(&manifest_path),
+        ) {
+            Ok(m) => m.build.framework.as_str().to_string(),
+            Err(_) => "?".into(),
+        };
+        (framework, manifest_path)
     }
 
     let any_unknown_workspace = entries
@@ -7132,7 +7054,7 @@ async fn cmd_local_list() -> Result<()> {
             .get(&entry.workspace_id)
             .cloned()
             .unwrap_or_else(|| entry.workspace_id.clone());
-        let (framework, entry_path) = read_facts(&entry.repo_root, &entry.workspace_id, &entry.slug);
+        let (framework, entry_path) = read_facts(entry);
         let repo_status = if entry.repo_root.is_dir() {
             entry.repo_root.display().to_string()
         } else {
@@ -7613,7 +7535,6 @@ fn emit_terminal_json(
 async fn cmd_local_rm(
     slug: String,
     workspace_hint: Option<String>,
-    keep_sidecar: bool,
 ) -> Result<()> {
     let entries = registry::read().context("reading local-sources registry")?;
 
@@ -7681,29 +7602,6 @@ async fn cmd_local_rm(
         anyhow::bail!("Registry entry vanished mid-call — re-run if needed.");
     }
     println!("✓ Removed registry entry for slug `{}`.", entry.slug);
-
-    if !keep_sidecar {
-        // Sidecar lives at <repo>/.statecraft/live.json. Strip just this
-        // slug; if the resulting designSystems list is empty, leave the
-        // sidecar in place rather than deleting it (other tooling might
-        // care about the workspace_id binding).
-        let sidecar_path = sidecar::sidecar_path(&entry.repo_root);
-        match sidecar::strip_entry(&entry.repo_root, &entry.workspace_id, &entry.slug) {
-            Ok(true) => println!(
-                "✓ Stripped slug from sidecar at {}.",
-                sidecar_path.display()
-            ),
-            Ok(false) => {
-                // Repo moved or sidecar was deleted manually. Nothing to do.
-            }
-            Err(err) => {
-                eprintln!(
-                    "⚠  Failed to update sidecar at {}: {err:#}",
-                    sidecar_path.display()
-                );
-            }
-        }
-    }
 
     println!();
     println!(
@@ -10358,6 +10256,7 @@ async fn cmd_local_stack_start(bundle: Option<PathBuf>, no_open: bool, port: Opt
     let editor = ready.editor_url.clone().unwrap_or_default();
     // The launcher has already printed the address on stderr.
     println!("Statecraft is running at {editor}. The statecraft command now uses it.");
+    mention_old_live_files();
     println!();
     println!("Next, import your components:");
     println!("  1. Run `statecraft mcp install` to connect Claude Code, Codex or Cursor.");

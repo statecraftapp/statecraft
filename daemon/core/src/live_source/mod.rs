@@ -1,8 +1,8 @@
-//! `kind: live` design-system support — sidecar/registry I/O, CLI init flow,
+//! `kind: live` design-system support — registry I/O, CLI init flow,
 //! and the daemon's continuous build-and-publish loop.
 //!
 //! Module map:
-//!   - `sidecar`           — per-repo `.statecraft/live.json`
+//!   - `sidecar`           — reads the old per-repo `.statecraft/live.json` once
 //!   - `registry`          — per-machine `<state-dir>/live-sources.json`
 //!   - `init`              — `init_live()` action backing `live register`
 

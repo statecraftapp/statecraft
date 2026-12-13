@@ -3,7 +3,7 @@
 //!
 //! Pipeline (per fire):
 //!   1. Look up the registry entry → repo root.
-//!   2. Load the sidecar entry → entry path + optional frame-component path.
+//!   2. Load the manifest the registry entry names.
 //!   3. Read current `publishedBundle` metadata from in-memory `known`
 //!      (no extra network round-trip).
 //!   4. Run `bundler::build_live_bundle` against the warm scratch dir.
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
 use super::manifest::load_manifest;
-use super::{registry, scope_detect, sidecar};
+use super::{registry, scope_detect};
 use crate::bundle_upload::{BundleUpload, UploadAuth};
 use crate::convex_client::{
     BuildStateUpdate, DesignSystemStatus, DesignSystemStatusError,
@@ -170,18 +170,18 @@ pub async fn run_live_build(
     // dropped on every return path, including the `?` on the next line.
     let _build_window =
         crate::live_source::build_echo::BuildWindow::open(&engine.workspace_id, slug);
-    let (repo_root, sidecar_entry) = load_sources(&engine.workspace_id, slug)?;
+    let (repo_root, manifest_path) = load_sources(&engine.workspace_id, slug)?;
 
-    // The sidecar is a thin pointer; the build config is the manifest at
+    // The registry names the manifest; the build config is the manifest at
     // `manifest_path`. Load it on every rebuild — editing `statecraft.yaml`
     // (which the watcher sees) takes effect on the next build, and this is
     // the same `load_manifest` the CI publish path uses, so the daemon and
     // CI build from one source of truth (issue #49).
-    let manifest_abs = repo_root.join(&sidecar_entry.manifest_path);
+    let manifest_abs = repo_root.join(&manifest_path);
     let manifest = load_manifest(&manifest_abs).map_err(|e| {
         BuildError::Setup(format!(
-            "loading manifest `{}` (pointed at by the sidecar): {e}",
-            sidecar_entry.manifest_path
+            "loading manifest `{}` (from the live-sources registry): {e}",
+            manifest_path
         ))
     })?;
     // Issue #256: findings that are not build failures. Seeded from the
@@ -206,7 +206,7 @@ pub async fn run_live_build(
                 "manifest `{}` does not match the design-system schema the canvas \
                  enforces, so publishing it would blank every frame in this \
                  workspace.\n\n{}",
-                sidecar_entry.manifest_path, failure.summary
+                manifest_path, failure.summary
             )));
         }
         super::row_schema_check::RowSchemaVerdict::Unavailable { reason } => {
@@ -459,7 +459,7 @@ pub async fn run_live_build(
                 has_frame,
                 // Already repo-relative: it is what we joined onto
                 // `repo_root` to load the manifest a few dozen lines up.
-                Some(sidecar_entry.manifest_path.as_str()),
+                Some(manifest_path.as_str()),
             )
             .await
         {
@@ -760,22 +760,22 @@ async fn publish_build_status(
     }
 }
 
-/// Resolve `(repo_root, sidecar_entry)` for `slug` in `workspace_id`.
-/// Splits the registry-then-sidecar lookup out so the build path stays
+/// Resolve `(repo_root, manifest_path)` for `slug` in `workspace_id`.
+/// Splits the registry lookup out so the build path stays
 /// linear and the error messages stay specific.
 /// The scratch directory `run_live_build` would use for this slug, resolved the
-/// same way it does: sidecar → manifest → manifest dir + `install.installCwd`.
+/// same way it does: registry → manifest → manifest dir + `install.installCwd`.
 ///
-/// `None` when the sidecar or manifest can't be read. Callers that are only
+/// `None` when the registry entry or manifest cannot be read. Callers that are only
 /// checking something (the resume sweep) skip; the build path reports the
 /// underlying error properly instead of coming through here.
 /// Whether the design system builds with the repo's own bundler, and so gets a
 /// dev server. See `importer::dev_server`.
 fn uses_dev_server(workspace_id: &str, slug: &str) -> bool {
-    let Ok((repo_root, sidecar_entry)) = load_sources(workspace_id, slug) else {
+    let Ok((repo_root, manifest_path)) = load_sources(workspace_id, slug) else {
         return false;
     };
-    let Ok(manifest) = load_manifest(&repo_root.join(&sidecar_entry.manifest_path)) else {
+    let Ok(manifest) = load_manifest(&repo_root.join(&manifest_path)) else {
         return false;
     };
     manifest
@@ -786,8 +786,8 @@ fn uses_dev_server(workspace_id: &str, slug: &str) -> bool {
 }
 
 fn scratch_for_registered_slug(workspace_id: &str, slug: &str) -> Option<PathBuf> {
-    let (repo_root, sidecar_entry) = load_sources(workspace_id, slug).ok()?;
-    let manifest = load_manifest(&repo_root.join(&sidecar_entry.manifest_path)).ok()?;
+    let (repo_root, manifest_path) = load_sources(workspace_id, slug).ok()?;
+    let manifest = load_manifest(&repo_root.join(&manifest_path)).ok()?;
     let manifest_dir = manifest
         .path
         .parent()
@@ -804,7 +804,7 @@ fn scratch_for_registered_slug(workspace_id: &str, slug: &str) -> Option<PathBuf
 fn load_sources(
     workspace_id: &str,
     slug: &str,
-) -> Result<(PathBuf, sidecar::SidecarEntry), BuildError> {
+) -> Result<(PathBuf, String), BuildError> {
     let entries = registry::for_workspace(workspace_id)
         .map_err(|e| BuildError::Setup(format!("reading live-sources registry: {e:#}")))?;
     let registry_entry = entries
@@ -824,31 +824,15 @@ fn load_sources(
         )));
     }
 
-    let sidecar = sidecar::read(&repo_root)
-        .map_err(|e| BuildError::Setup(format!("reading sidecar: {e:#}")))?
-        .ok_or_else(|| {
-            BuildError::Setup(format!(
-                "sidecar at {} no longer exists — re-run init-live to recreate it",
-                sidecar::sidecar_path(&repo_root).display()
-            ))
-        })?;
+    let manifest_path = registry_entry.manifest_path.clone().ok_or_else(|| {
+        BuildError::Setup(format!(
+            "the registration for `{slug}` does not say where its statecraft.yaml is. \
+             Run `statecraft live register` in {} to register it again.",
+            repo_root.display(),
+        ))
+    })?;
 
-    // Filter by (workspace_id, slug) so a repo publishing the same slug
-    // to multiple workspaces resolves to the right entry. v1 sidecars are
-    // normalised by `sidecar::read` to carry workspace_id on each entry.
-    let sidecar_entry = sidecar
-        .design_systems
-        .into_iter()
-        .find(|e| {
-            e.slug == slug && e.workspace_id.as_deref() == Some(workspace_id)
-        })
-        .ok_or_else(|| {
-            BuildError::Setup(format!(
-                "sidecar lists no entry for slug `{slug}` in workspace `{workspace_id}` — registry and sidecar are out of sync"
-            ))
-        })?;
-
-    Ok((repo_root, sidecar_entry))
+    Ok((repo_root, manifest_path))
 }
 
 /// Start, restart or stop the design system's dev server to match this build,

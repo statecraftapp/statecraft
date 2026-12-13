@@ -561,8 +561,8 @@ export default defineSchema({
     //
     // The row stored no repo/ref for any load kind before this. Live systems
     // recorded repo identity only machine-locally (`~/.statecraft/
-    // live-sources.json` + `<repo>/.statecraft/live.json`, which between them
-    // hold an absolute folder path and nothing else) and CI publish tokens
+    // live-sources.json`, which holds
+    // an absolute folder path and nothing else) and CI publish tokens
     // carry no repo either — so "open a PR against the design system's repo"
     // had nothing to fill in. Both halves of component editing need it: the
     // handoff opens the PR there, and the preview is an export-agent run

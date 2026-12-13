@@ -7,9 +7,9 @@
 //! so a synthetic touch is enough to nudge a build without inventing new
 //! IPC.
 //!
-//! Resolution is `(workspace_id, slug)` → registry → repo_root → sidecar
-//! entry → absolute `statecraft.yaml` path. Failures (slug not registered
-//! on this machine, sidecar missing, manifest path no longer exists)
+//! Resolution is `(workspace_id, slug)` → registry entry → absolute
+//! `statecraft.yaml` path. Failures (slug not registered
+//! on this machine, manifest path no longer exists)
 //! surface as `anyhow::Error` so both the CLI and the tray can render them.
 //!
 //! Caveat: if the daemon isn't running, the touch is harmless. The
@@ -42,7 +42,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{bail, Context, Result};
 
-use super::{registry, sidecar};
+use super::registry;
 use crate::auth;
 
 
@@ -128,41 +128,18 @@ pub fn touch_entry_for_slug(workspace_id: &str, slug: &str) -> Result<PathBuf> {
             )
         })?;
 
-    let sidecar_doc = sidecar::read(&registry_entry.repo_root)
-        .with_context(|| {
-            format!(
-                "reading sidecar at {}",
-                sidecar::sidecar_path(&registry_entry.repo_root).display()
-            )
-        })?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no sidecar at {} — the registry points here but the file is missing. \
-                 Re-run `statecraft live register` to recreate it.",
-                sidecar::sidecar_path(&registry_entry.repo_root).display()
-            )
-        })?;
-
-    let entry = sidecar_doc
-        .design_systems
-        .iter()
-        .find(|e| {
-            e.workspace_id.as_deref() == Some(workspace_id) && e.slug == slug
-        })
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "sidecar at {} has no entry for workspace `{workspace_id}` / slug `{slug}`",
-                sidecar::sidecar_path(&registry_entry.repo_root).display()
-            )
-        })?;
-
-    let manifest_abs = registry_entry.repo_root.join(&entry.manifest_path);
+    let manifest_abs = registry_entry.manifest_abs().ok_or_else(|| {
+        anyhow::anyhow!(
+            "the registration for `{slug}` does not say where its statecraft.yaml is. \
+             Run `statecraft live register` in {} to register it again.",
+            registry_entry.repo_root.display()
+        )
+    })?;
     if !manifest_abs.exists() {
         bail!(
-            "manifest {} doesn't exist on disk (sidecar's `manifestPath: \"{}\"` is stale). \
-             Re-run `statecraft live register --manifest <path>` to repoint it.",
+            "manifest {} doesn't exist on disk. Run `statecraft live register --manifest <path>` \
+             to point the registration at it again.",
             manifest_abs.display(),
-            entry.manifest_path,
         );
     }
 
