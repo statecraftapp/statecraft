@@ -20,6 +20,10 @@
 // rewrites the URL to canonical form after fetch, and we overwrite
 // `origin.url` afterwards anyway.
 //
+// A dumb-http git server (one that serves the repository as plain files)
+// cannot serve a shallow clone. When git says so, the clone or fetch runs once
+// more without `--depth`, and `ClonedRepo.notes` says so for the run log.
+//
 // With no credential the clone runs anonymously, which is all a public repo
 // needs on any host. If an anonymous clone 404s the repo is most likely private,
 // and `classifyCloneError` says so in terms of whichever host it is.
@@ -50,6 +54,7 @@ import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
 import { isLocalSingleUser } from '../config.js';
 import { acquireRepoCheckout } from './repoCache.js';
 import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies.js';
+import { log } from '../log.js';
 import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import {
   checkGitHostForSsrf,
@@ -83,7 +88,54 @@ export interface ClonedRepo {
    * releases it for the next run, and the caller must not delete or move it.
    */
   kept?: boolean;
+  /**
+   * Things the run log should say about how the clone went, such as a full
+   * clone because the server could not serve a shallow one. Empty when there
+   * is nothing to say.
+   */
+  notes?: string[];
   cleanup: () => Promise<void>;
+}
+
+/** What the run log says when a dumb-http server made the clone a full one. */
+export const FULL_CLONE_NOTE =
+  'The git server cannot send a shallow copy, so Statecraft downloaded the whole repository. This can take longer.';
+
+const DUMB_HTTP_SHALLOW = /dumb http transport does not support shallow/i;
+
+/**
+ * Run a git command that has `--depth`. If a dumb-http server refuses a
+ * shallow transfer, run it once more without `--depth` and add
+ * `FULL_CLONE_NOTE` to `notes`. The retry also drops `--filter`, which a
+ * dumb-http server cannot serve either. Kept, it would mark the clone as
+ * partial, and git would then try to fetch missing files from a server that
+ * cannot send them. Exported for tests.
+ */
+export async function runGitShallow(
+  args: string[],
+  notes: string[],
+  run: (args: string[]) => Promise<string> = (a) => runGit(a, undefined),
+): Promise<string> {
+  try {
+    return await run(args);
+  } catch (err) {
+    const stderr = (err as { stderr?: string }).stderr ?? '';
+    const at = args.indexOf('--depth');
+    if (at < 0 || !DUMB_HTTP_SHALLOW.test(stderr)) throw err;
+    if (!notes.includes(FULL_CLONE_NOTE)) notes.push(FULL_CLONE_NOTE);
+    log.warn('git server cannot serve a shallow clone; retrying without --depth', {});
+    const full = [...args.slice(0, at), ...args.slice(at + 2)].filter((a) => !a.startsWith('--filter='));
+    // A fetch with `--filter` marks `origin` as partial before the server
+    // refuses it. Left in place, the retry asks the server for each missing
+    // file in turn, which took 30 seconds for a 3-file repository.
+    const dir = args[0] === '-C' ? args[1] : null;
+    if (dir && args.some((a) => a.startsWith('--filter='))) {
+      for (const key of ['remote.origin.promisor', 'remote.origin.partialclonefilter']) {
+        await run(['-C', dir, 'config', '--unset-all', key]).catch(() => undefined);
+      }
+    }
+    return await run(full);
+  }
 }
 
 export interface SubmoduleResult {
@@ -237,9 +289,10 @@ export async function shallowCloneRepo(args: {
 
   // The kept clone for this repository, when no other run holds it.
   const cached = useCache ? await acquireRepoCheckout(host, repoPath).catch(() => null) : null;
+  const notes: string[] = [];
   if (cached) {
     try {
-      await updateCachedCheckout(cached.dir, { cloneUrl, canonicalUrl, ref, tokenOpts });
+      await updateCachedCheckout(cached.dir, { cloneUrl, canonicalUrl, ref, tokenOpts, notes });
     } catch (err) {
       await cached.release();
       const e = err as { stderr?: string };
@@ -251,6 +304,7 @@ export async function shallowCloneRepo(args: {
       repoRoot: cached.dir,
       submodules,
       kept: true,
+      notes,
       cleanup: () => {
         unmarkWorkerCopy(cached.dir);
         return cached.release();
@@ -264,7 +318,7 @@ export async function shallowCloneRepo(args: {
   await fs.mkdir(dir, { recursive: true });
 
   try {
-    await freshClone(dir, { cloneUrl, canonicalUrl, ref, tokenOpts });
+    await freshClone(dir, { cloneUrl, canonicalUrl, ref, tokenOpts, notes });
   } catch (err) {
     await fs.rm(dir, { recursive: true, force: true });
     const e = err as { code?: number; stderr?: string };
@@ -289,6 +343,7 @@ export async function shallowCloneRepo(args: {
   return {
     repoRoot: dir,
     submodules,
+    notes,
     cleanup: async () => {
       unmarkWorkerCopy(dir);
       await fs.rm(dir, { recursive: true, force: true });
@@ -301,10 +356,12 @@ interface CloneUrls {
   canonicalUrl: string;
   ref?: string;
   tokenOpts: string[];
+  /** Where `runGitShallow` records a full clone. */
+  notes?: string[];
 }
 
 /** Clone into an empty `dir`, then point `origin` at the URL with no token. */
-async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts }: CloneUrls): Promise<void> {
+async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts, notes = [] }: CloneUrls): Promise<void> {
   // `git clone --branch X` accepts only a branch or tag name, not a commit SHA.
   // PR-review passes the PR's headSha here so the clone reflects what the PR
   // will look like post-merge, and that is a hex SHA. Detect it and use
@@ -315,9 +372,9 @@ async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts 
   if (refIsSha) {
     await runGit(['init', '--quiet', dir], undefined);
     await runGit(['-C', dir, 'remote', 'add', 'origin', cloneUrl], undefined);
-    await runGit(
+    await runGitShallow(
       ['-C', dir, ...tokenOpts, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref!],
-      undefined,
+      notes,
     );
     await runGit(['-C', dir, ...tokenOpts, 'checkout', '--quiet', 'FETCH_HEAD'], undefined);
   } else {
@@ -333,7 +390,7 @@ async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts 
       cloneArgs.push('--branch', ref);
     }
     cloneArgs.push(cloneUrl, dir);
-    await runGit(cloneArgs, undefined);
+    await runGitShallow(cloneArgs, notes);
   }
 
   // Rewrite the remote URL so the token doesn't end up in `.git/config`.
@@ -376,7 +433,7 @@ async function lockfileIds(dir: string): Promise<string> {
  * Exported for tests.
  */
 export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promise<void> {
-  const { cloneUrl, ref, tokenOpts } = urls;
+  const { cloneUrl, ref, tokenOpts, notes = [] } = urls;
   let existing = false;
   try {
     await fs.access(join(dir, '.git'));
@@ -388,9 +445,9 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
     try {
       const withToken = ['-C', dir, '-c', `remote.origin.url=${cloneUrl}`, ...tokenOpts];
       const before = await lockfileIds(dir);
-      await runGit(
+      await runGitShallow(
         [...withToken, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref ?? 'HEAD'],
-        undefined,
+        notes,
       );
       await runGit([...withToken, 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD'], undefined);
       const keepDeps = (await lockfileIds(dir)) === before;

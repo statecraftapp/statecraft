@@ -271,6 +271,14 @@ export async function processPrReviewRun(args: {
         // with a journey-import clone of the same repo on the same machine.
         runId: `pr-${run._id}`,
       });
+      for (const note of cloned.notes ?? []) {
+        await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
+          turnIndex: turnIndex.next++,
+          role: 'system',
+          kind: 'message',
+          content: note,
+        });
+      }
     } catch (err) {
       const kind = err instanceof RepoCloneError ? `repo_clone_${err.kind}` : 'repo_clone_unknown';
       await fail(client, serviceToken, run._id, attemptId, turnIndex, kind,

@@ -468,7 +468,8 @@ EXAMPLES:
         #[arg(long)]
         repo: String,
         /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
-        /// `git.acme.com`. Requires a credential for that host, connected under
+        /// `git.acme.com`, or `http://git.corp:3000` on a private network.
+        /// Requires a credential for that host, connected under
         /// Account → Integrations. With --host, --repo is a path on that host
         /// and may be a nested group (`group/subgroup/project`).
         #[arg(long)]
@@ -540,7 +541,8 @@ EXAMPLES:
         #[arg(long)]
         repo: String,
         /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
-        /// `git.acme.com`. Requires a credential for that host, connected under
+        /// `git.acme.com`, or `http://git.corp:3000` on a private network.
+        /// Requires a credential for that host, connected under
         /// Account → Integrations. With --host, the repo argument is a path on
         /// that host and may be a nested group (`group/subgroup/project`).
         #[arg(long)]
@@ -868,7 +870,8 @@ EXAMPLES:
         #[arg(long, conflicts_with_all = ["repo", "host", "ref"])]
         folder: Option<PathBuf>,
         /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
-        /// `git.acme.com`. Requires a credential for that host, connected under
+        /// `git.acme.com`, or `http://git.corp:3000` on a private network.
+        /// Requires a credential for that host, connected under
         /// Account → Integrations. With --host, the repo argument is a path on
         /// that host and may be a nested group (`group/subgroup/project`).
         #[arg(long)]
@@ -905,7 +908,8 @@ EXAMPLES:
         /// host (nested groups allowed).
         repo: String,
         /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
-        /// `git.acme.com`. Requires a credential for that host, connected under
+        /// `git.acme.com`, or `http://git.corp:3000` on a private network.
+        /// Requires a credential for that host, connected under
         /// Account → Integrations. With --host, the repo argument is a path on
         /// that host and may be a nested group (`group/subgroup/project`).
         #[arg(long)]
@@ -1570,7 +1574,8 @@ EXAMPLES:
         /// with --host, a path on that host. Mutually exclusive with --folder.
         #[arg(long)]
         repo: Option<String>,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com`.
+        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
+        /// `http://git.corp:3000` on a private network.
         /// Requires a credential for it under Account → Integrations.
         #[arg(long, requires = "repo")]
         host: Option<String>,
@@ -1706,7 +1711,8 @@ enum DsImportCmd {
         #[arg(long, conflicts_with_all = ["repo", "host", "ref"])]
         folder: Option<PathBuf>,
         /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
-        /// `git.acme.com`. Requires a credential for that host, connected under
+        /// `git.acme.com`, or `http://git.corp:3000` on a private network.
+        /// Requires a credential for that host, connected under
         /// Account → Integrations.
         #[arg(long)]
         host: Option<String>,
@@ -8876,24 +8882,15 @@ fn validate_repo_spec(repo: &str, host: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Reject an obviously-unusable `--host` before it reaches the server. The real
-/// SSRF guard is server-side (`convex/lib/ssrfGuard.ts`) and re-run again in the
-/// worker with DNS resolution; this is only here so a typo fails locally with a
-/// clear message instead of a validation error round-trip.
+/// Reject an unusable `--host` before it reaches the server, with the git
+/// address rules the server uses (`statecraft_sync_core::git_address`, a copy of
+/// `convex/lib/ssrfGuard.ts`). The server checks again with its own settings,
+/// and the worker checks the addresses the host resolves to. So this allows
+/// private hosts and SSH addresses, which a server may refuse.
 fn validate_host(host: Option<&str>) -> Result<()> {
     let Some(h) = host else { return Ok(()) };
-    let trimmed = h.trim();
-    if trimmed.is_empty()
-        || trimmed.contains("://")
-        || trimmed.contains('/')
-        || trimmed.contains('@')
-        || trimmed.contains(char::is_whitespace)
-    {
-        anyhow::bail!(
-            "--host must be just a hostname (got: {h}). Example: `gitlab.com` or `git.acme.com`.",
-        );
-    }
-    Ok(())
+    let opts = statecraft_sync_core::git_address::GitHostOptions { allow_private: true, allow_ssh: true };
+    statecraft_sync_core::git_address::check_git_host(h, opts).map_err(|e| anyhow::anyhow!("--host {h:?}: {e}"))
 }
 
 /// Trim + bound-check the optional `--message` brief on `propose`/`export`.
@@ -10696,15 +10693,29 @@ mod tests {
     }
 
     #[test]
-    fn host_flag_must_be_a_bare_hostname() {
+    fn host_flag_takes_any_git_host_the_server_might_accept() {
         assert!(validate_host(None).is_ok());
-        assert!(validate_host(Some("gitlab.com")).is_ok());
-        assert!(validate_host(Some("git.acme.co.uk")).is_ok());
-        assert!(validate_host(Some("https://gitlab.com")).is_err());
-        assert!(validate_host(Some("gitlab.com/group")).is_err());
-        assert!(validate_host(Some("user@gitlab.com")).is_err());
-        assert!(validate_host(Some("git lab.com")).is_err());
-        assert!(validate_host(Some("")).is_err());
+        for ok in [
+            "gitlab.com",
+            "git.acme.co.uk",
+            "https://gitlab.com",
+            "git.acme.com:8443",
+            "http://git.corp:8080",
+            "http://192.168.1.20:3000",
+            "ssh://git@git.corp",
+        ] {
+            assert!(validate_host(Some(ok)).is_ok(), "{ok}");
+        }
+        for bad in [
+            "gitlab.com/group",
+            "user@gitlab.com",
+            "git lab.com",
+            "",
+            "ftp://gitlab.com",
+            "http://169.254.169.254",
+        ] {
+            assert!(validate_host(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

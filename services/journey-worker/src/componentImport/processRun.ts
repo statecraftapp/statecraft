@@ -447,6 +447,14 @@ async function resolveSource(
       credential: credentialFrom(credentialResult),
       runId: `component-${run._id}`,
     });
+    for (const note of cloned.notes ?? []) {
+      await client.appendTurn(serviceToken, runId, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'message',
+        content: note,
+      });
+    }
     // A monorepo's design system lives in a sub-folder: the manifest's
     // `repo.path`. Read from there, so the component search and the agent's
     // listings start in the design system rather than the repository root.

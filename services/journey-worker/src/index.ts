@@ -705,6 +705,14 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     source = new LocalFsSource(repoRoot);
     cleanupRepo = cloned.cleanup;
     log.info('cloned repo', { runId: run._id, host: target.host, repo: target.repoPath, repoRoot });
+    for (const note of cloned.notes ?? []) {
+      await client.appendTurn(config.serviceToken, run._id, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'message',
+        content: note,
+      });
+    }
     // A submodule we couldn't fetch is a hole in what the agent can read, and
     // the agent has no way to tell that hole from "this repo has no layout".
     // Put it in the transcript so a thin extraction is explicable afterwards.

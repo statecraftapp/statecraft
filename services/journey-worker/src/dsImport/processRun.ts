@@ -287,6 +287,14 @@ export async function processDsRun(
     }
 
     log.info('ds: cloned repo', { runId: run._id, repoRoot: cloned.repoRoot });
+    for (const note of cloned.notes ?? []) {
+      await client.appendDsTurn(serviceToken, run._id, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'message',
+        content: note,
+      });
+    }
   }
 
   // Mutable state shared with the agent's tools. Seeded from the run row on

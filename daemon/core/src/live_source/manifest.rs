@@ -413,7 +413,8 @@ pub struct ManifestDefine {
 /// The manifest's `repo:` block. Given by the author, never inferred.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestRepo {
-    /// Full `https://` address of the repository.
+    /// Full address of the repository: https, http or SSH. See
+    /// [`crate::git_address::parse_repo_address`].
     pub url: String,
     /// Branch to fetch. `None` uses the repository's default branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,8 +427,8 @@ pub struct ManifestRepo {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
-    #[error("manifest at {path}: `repo.url` must be the repository's full https address, for example `https://github.com/acme/ui`. Got `{got}`.")]
-    BadRepoUrl { path: PathBuf, got: String },
+    #[error("manifest at {path}: `repo.url` is `{got}`. {why}")]
+    BadRepoUrl { path: PathBuf, got: String, why: String },
     #[error("manifest at {path}: `env` names must use letters, digits and `_`, and must not start with a digit. Got `{got}`.")]
     BadEnvName { path: PathBuf, got: String },
     #[error("manifest at {path}: `node.manager` must be nvm, fnm or volta. Got `{got}`.")]
@@ -2842,14 +2843,15 @@ impl ManifestRepo {
     }
 }
 
-/// Check `repo.url` is a full https address with a host and a path, and trim
-/// the optional fields. The server checks the host itself.
+/// Check `repo.url` is a full repository address with a host and a path, and
+/// trim the optional fields. Uses the server's address rules
+/// ([`crate::git_address`]). Private hosts and SSH addresses pass here,
+/// because the server decides whether it allows them.
 fn validate_repo(path: &Path, repo: ManifestRepo) -> Result<ManifestRepo, ManifestError> {
     let url = repo.url.trim().to_string();
-    let rest = url.strip_prefix("https://").unwrap_or("");
-    let (host, repo_path) = rest.split_once('/').unwrap_or((rest, ""));
-    if host.is_empty() || repo_path.trim_matches('/').is_empty() || url.contains(char::is_whitespace) {
-        return Err(ManifestError::BadRepoUrl { path: path.to_path_buf(), got: repo.url });
+    let opts = crate::git_address::GitHostOptions { allow_private: true, allow_ssh: true };
+    if let Err(e) = crate::git_address::parse_repo_address(&url, opts) {
+        return Err(ManifestError::BadRepoUrl { path: path.to_path_buf(), got: repo.url, why: e.message });
     }
     let trimmed = |v: Option<String>| v.map(|s| s.trim().trim_matches('/').to_string()).filter(|s| !s.is_empty());
     Ok(ManifestRepo { url, branch: trimmed(repo.branch), path: trimmed(repo.path) })
@@ -3880,11 +3882,33 @@ mod unknown_key_tests {
     }
 
     #[test]
-    fn load_manifest_rejects_a_repo_url_that_is_not_a_full_https_address() {
-        for bad in ["acme/ui", "github.com/acme/ui", "http://github.com/acme/ui", "https://github.com", "https://github.com/"] {
+    fn load_manifest_rejects_a_repo_url_that_is_not_a_full_repository_address() {
+        for bad in [
+            "acme/ui",
+            "github.com/acme/ui",
+            "https://github.com",
+            "https://github.com/",
+            "ftp://github.com/acme/ui",
+            "https://user:secret@github.com/acme/ui",
+            "http://169.254.169.254/acme/ui",
+        ] {
             let (_dir, path) = write_repo_manifest(&format!("repo:\n  url: {bad}\n"));
             let err = load_manifest(&path).expect_err(bad);
             assert!(matches!(err, ManifestError::BadRepoUrl { .. }), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn load_manifest_accepts_http_ssh_and_private_repo_urls() {
+        for good in [
+            "http://git.corp:8080/acme/ui.git",
+            "http://192.168.1.20:3000/acme/ui",
+            "git@github.com:acme/ui.git",
+            "ssh://git@git.corp:2222/acme/design/ui.git",
+        ] {
+            let (_dir, path) = write_repo_manifest(&format!("repo:\n  url: \"{good}\"\n"));
+            let repo = load_manifest(&path).expect(good).repo.expect(good);
+            assert_eq!(repo.url, good);
         }
     }
 
