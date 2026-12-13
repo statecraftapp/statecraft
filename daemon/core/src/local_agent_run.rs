@@ -475,6 +475,11 @@ pub struct LocalAgentRunSnapshot {
     /// run waits. See [`crate::handoff_copy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_back: Option<WriteBackPlan>,
+    /// The user declined a code handoff's changes, so nothing was written.
+    /// Set with state `cancelled`, so the editor can say "Declined" rather
+    /// than "Cancelled".
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub declined: bool,
     pub activities: Vec<LocalAgentActivity>,
 }
 
@@ -1118,6 +1123,7 @@ pub fn start(
         import_run_id: None,
         import_run_url: None,
         write_back: None,
+        declined: false,
         activities: vec![LocalAgentActivity {
             id: "act-0".to_string(),
             kind: "phase".to_string(),
@@ -1430,6 +1436,7 @@ async fn finish_handoff_copy(
             return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Cancelled, "Cancelled.".to_string(), None);
         }
         Some(WriteBackDecision::Decline) => {
+            lock_recover(&snapshot).declined = true;
             return finish_snapshot(
                 &snapshot,
                 on_update,
@@ -3759,6 +3766,7 @@ mod tests {
             import_run_id: None,
             import_run_url: None,
             write_back: None,
+            declined: false,
             activities: Vec::new(),
         }
     }
@@ -4527,6 +4535,7 @@ mod tests {
         run.decision_tx.send(Some(WriteBackDecision::Decline)).unwrap();
         let out = task.await.unwrap();
         assert_eq!(out.state, LocalAgentRunState::Cancelled);
+        assert!(out.declined, "a decline is told apart from a cancel");
         assert!(out.write_back.is_none());
         assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v1");
         assert!(!run.repo.join("src/Checkout.tsx").exists());

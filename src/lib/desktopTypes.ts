@@ -277,6 +277,8 @@ export interface LocalAgentRunSnapshot {
    * the run waits.
    */
   writeBack?: LocalAgentWriteBack
+  /** The user declined a code handoff's changes. Set with state `cancelled`. */
+  declined?: boolean
   activities: LocalAgentActivity[]
 }
 
