@@ -2087,9 +2087,14 @@ fn shorthand_family_list(value: &str) -> Option<&str> {
 /// The first family in a comma-separated list, unquoted and trimmed.
 fn first_family(value: &str) -> Option<String> {
     let raw = value.split(',').next()?.trim();
-    // A `var(--...)` family can't be resolved by a text scan, and guessing
-    // would report a fault that may not exist.
-    if raw.is_empty() || raw.starts_with("var(") {
+    // A CSS function, such as `var(--sans)` or Tailwind 4's
+    // `--theme(--default-font-family, ...)` left in when Tailwind did not
+    // run, can't be resolved by a text scan, and guessing would report a
+    // fault that may not exist. Splitting on commas also cuts the function's
+    // arguments apart, which printed names such as
+    // `--theme(--default-font-family`. A name starting with `--` is a custom
+    // property, never a family.
+    if raw.is_empty() || raw.contains('(') || raw.starts_with("--") {
         return None;
     }
     let unquoted = raw
@@ -12696,6 +12701,24 @@ mod tests {
 
         // And the other supported route: declared in the manifest's `fonts:`.
         assert!(scan_missing_font_faces(css, repo.path(), &["Roboto".to_string()], false).is_none());
+    }
+
+    #[test]
+    fn a_family_that_is_a_css_function_or_variable_is_not_reported() {
+        // LibreChat's CSS when Tailwind 4 did not run: `--theme(...)` is left
+        // in, and a comma split printed `--theme(--default-font-family`.
+        let repo = repo_with_a_webfont();
+        let css = b"html{font-family:--theme(--default-font-family, ui-sans-serif, system-ui)}\
+                    body{font-family:var(--font-sans), Inter}\
+                    code{font:12px/1.5 theme(fontFamily.mono)}\
+                    pre{font-family:--mono}";
+        assert!(scan_missing_font_faces(css, repo.path(), &[], false).is_none());
+
+        // A real family next to them is still reported, and named cleanly.
+        let mixed = b"html{font-family:--theme(--default-font-family, ui-sans-serif)}p{font-family:Roboto}";
+        let w = scan_missing_font_faces(mixed, repo.path(), &[], false).expect("Roboto is undeclared");
+        assert!(w.message.contains("Roboto"), "{}", w.message);
+        assert!(!w.message.contains("--theme"), "{}", w.message);
     }
 
     // ---- issue #303: the repo has no webfont to be missing -----------------
