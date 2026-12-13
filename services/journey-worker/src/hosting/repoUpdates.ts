@@ -445,6 +445,26 @@ export async function removeFailedClone(
   await fs.rmdir(path.join(root, designSystemId)).catch(() => {});
 }
 
+/**
+ * Clear the dev server records and unfinished updates an older Local stack
+ * left in Convex. Used in Local mode, at start. A server too old to have the
+ * mutation, or any other failure, is logged and does not stop the worker: the
+ * canvas ignores team dev servers in Local mode either way.
+ */
+export async function clearLocalHostingState(
+  raw: Pick<ConvexHttpClient, 'mutation'>,
+  serviceToken: string,
+): Promise<number> {
+  try {
+    const { cleared } = await raw.mutation(api.repoUpdates.clearHostingForLocalMode, { serviceToken });
+    if (cleared > 0) log.info('hosting: cleared state an older Local stack left', { designSystems: cleared });
+    return cleared;
+  } catch (err) {
+    log.errorWithCause('hosting: could not clear state an older Local stack left', err);
+    return 0;
+  }
+}
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CONVEX_ID = /^[0-9a-z]{16,64}$/;
 

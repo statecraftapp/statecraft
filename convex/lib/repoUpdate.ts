@@ -10,6 +10,30 @@ export function repoUpdatesEnabled(env: Record<string, string | undefined> = pro
   return env.LOCAL_SINGLE_USER !== '1';
 }
 
+/** The error a Local mode worker records on an update an older version left queued or running. */
+export const LOCAL_MODE_UPDATE_STOPPED =
+  'Local mode does not update design systems from a repository, so this update was stopped. Publish from the folder on this computer instead, for example with `statecraft publish`.';
+
+/**
+ * The patch that clears the hosting state an older Local stack left on a
+ * design system, or `null` when there is none. An older worker ran team
+ * hosting in Local mode, so a row can still hold its `devServer`, which
+ * points at a loopback port nothing listens on, and a queued or running
+ * `repoUpdate` nothing will finish.
+ */
+export function localModeHostingCleanup(
+  row: Pick<Doc<'designSystems'>, 'devServer' | 'repoUpdate'>,
+  now: number,
+): Partial<Pick<Doc<'designSystems'>, 'devServer' | 'repoUpdate'>> | null {
+  const patch: Partial<Pick<Doc<'designSystems'>, 'devServer' | 'repoUpdate'>> = {};
+  if (row.devServer) patch.devServer = undefined;
+  const update = row.repoUpdate;
+  if (update && (update.status === 'queued' || update.status === 'running')) {
+    patch.repoUpdate = { ...update, status: 'failed', completedAtMs: now, error: LOCAL_MODE_UPDATE_STOPPED };
+  }
+  return Object.keys(patch).length > 0 ? patch : null;
+}
+
 /** What an update fetches: the repo, branch, manifest path and commit. */
 export type RepoUpdateTarget = {
   repo: string;

@@ -24,7 +24,7 @@ import { throwAppError } from './lib/appErrors';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import { DEV_SERVER_SHAPE, signedDevServerPath } from './lib/devServerAccess';
-import { queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
+import { localModeHostingCleanup, queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 
 const SCOPE = 'journey:run';
@@ -227,6 +227,35 @@ export const startHosting = mutation({
         },
       });
     }
+  },
+});
+
+/**
+ * Clear the hosting state an older Local stack left: team dev server records
+ * and updates that are still queued or running. A Local mode worker calls
+ * this once at start. Refused on a team server, where the worker hosts. Local
+ * mode has one person's design systems, so it reads them all.
+ */
+export const clearHostingForLocalMode = mutation({
+  args: { serviceToken: v.string() },
+  handler: async (ctx, { serviceToken }) => {
+    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    if (repoUpdatesEnabled()) {
+      throwAppError('CONFLICT', {
+        resource: 'design-system',
+        hint: 'team-server',
+        message: 'This server hosts design systems from their repositories, so its hosting state is kept.',
+      });
+    }
+    const now = Date.now();
+    let cleared = 0;
+    for (const row of await ctx.db.query('designSystems').collect()) {
+      const patch = localModeHostingCleanup(row, now);
+      if (!patch) continue;
+      await ctx.db.patch(row._id, patch);
+      cleared++;
+    }
+    return { cleared };
   },
 });
 

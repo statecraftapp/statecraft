@@ -51,7 +51,7 @@ import { processPreviewRun } from './preview/processRun.js';
 import { startTrackedRun, type RunKind } from './runEnvelope.js';
 import { describeError } from './errors.js';
 import { recordFailure } from './failRun.js';
-import { removeLeftoverClones, runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
+import { clearLocalHostingState, removeLeftoverClones, runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
 import { subscribeToQueue, Wakeup } from './claimSignal.js';
 import { runDsHealthChecks } from './dsHealth.js';
 import { runGitHostRequests } from './gitHostRequests/processor.js';
@@ -148,6 +148,8 @@ async function main() {
   if (config.localSingleUser) {
     // Local mode never clones repos. Delete clones an earlier version left.
     await removeLeftoverClones().catch((err) => log.errorWithCause('hosting: could not remove old clones', err));
+    // Clear the dev server records and unfinished updates that version left.
+    await clearLocalHostingState(convex.raw, config.serviceToken);
   }
   const hosting = !runsHosting(config)
     ? Promise.resolve()

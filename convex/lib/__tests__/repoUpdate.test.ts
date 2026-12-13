@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Doc, Id } from '../../_generated/dataModel';
-import { queueRepoUpdate, repoUpdatesEnabled } from '../repoUpdate';
+import { LOCAL_MODE_UPDATE_STOPPED, localModeHostingCleanup, queueRepoUpdate, repoUpdatesEnabled } from '../repoUpdate';
 
 const ds = 'ds1' as Id<'designSystems'>;
 const user = 'user1' as Id<'users'>;
@@ -108,4 +108,36 @@ test('git repos compare the host and the repo path', async () => {
   edit({ repoSource: { kind: 'git', host: 'gitlab.example.com', repoPath: 'team/ui-next' } });
   assert.equal(await queueRepoUpdate(ctx, ds, user, {}), true);
   assert.equal(patches.length, 2);
+});
+
+test('Local mode clears the dev server and unfinished updates an older stack left', () => {
+  const devServer = { origin: 'http://127.0.0.1:5173', entry: '/e.js', peers: [], preambles: [], startedAtMs: 1 };
+  for (const status of ['queued', 'running'] as const) {
+    const patch = localModeHostingCleanup(
+      { devServer, repoUpdate: { status, requestedAtMs: 1, requestedBy: user, attemptId: 'a1' } },
+      500,
+    );
+    assert.ok(patch);
+    assert.ok('devServer' in patch && patch.devServer === undefined, 'the dev server record is removed');
+    assert.equal(patch.repoUpdate?.status, 'failed');
+    assert.equal(patch.repoUpdate?.completedAtMs, 500);
+    assert.equal(patch.repoUpdate?.error, LOCAL_MODE_UPDATE_STOPPED);
+    assert.equal(patch.repoUpdate?.requestedBy, user);
+  }
+});
+
+test('Local mode leaves finished updates and rows with no hosting state alone', () => {
+  assert.equal(localModeHostingCleanup({}, 500), null);
+  assert.equal(
+    localModeHostingCleanup({ repoUpdate: { status: 'failed', requestedAtMs: 1, requestedBy: user, error: 'x' } }, 500),
+    null,
+  );
+  const done = localModeHostingCleanup(
+    {
+      devServer: { origin: 'http://127.0.0.1:5173', entry: '/e.js', peers: [], preambles: [], startedAtMs: 1 },
+      repoUpdate: { status: 'done', requestedAtMs: 1, requestedBy: user },
+    },
+    500,
+  );
+  assert.deepEqual(done, { devServer: undefined });
 });

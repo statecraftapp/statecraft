@@ -19,6 +19,15 @@ test("a person's own servers come first, newest first, then the team server's", 
   assert.deepEqual(orderDevServers([], undefined), []);
 });
 
+test('with hosting off, a team dev server an older Local stack left is ignored', () => {
+  const ordered = orderDevServers([server(1, 100)], server(9, 50), false);
+  assert.deepEqual(
+    ordered.map((s) => s.origin),
+    ['http://127.0.0.1:1'],
+  );
+  assert.deepEqual(orderDevServers([], server(9, 50), false), []);
+});
+
 test("a team server reached by a signed path is given without its loopback origin", () => {
   const [team] = orderDevServers([], { ...server(9, 1), basePath: '/dev/x/9/n.s/' });
   assert.equal(team.origin, '');

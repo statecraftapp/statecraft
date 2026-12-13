@@ -58,13 +58,18 @@ type PersonalDevServer = Doc<'personalDevServers'>['devServer'];
  * The dev servers a person's canvas tries, in order: their own computers'
  * servers, newest first, then the team server's. The canvas uses the first it
  * can reach, so another computer's server is skipped.
+ *
+ * With hosting off, as in Local mode, there is no team server dev server. A
+ * record an older Local stack left is ignored, so the canvas does not wait on
+ * a port nothing listens on.
  */
 export function orderDevServers(
   personal: PersonalDevServer[],
   team: Doc<'designSystems'>['devServer'],
+  hostingOn = true,
 ): Array<NonNullable<ReturnType<typeof devServerForClient>> | PersonalDevServer> {
   const own = [...personal].sort((a, b) => b.startedAtMs - a.startedAtMs);
-  const shared = devServerForClient(team);
+  const shared = hostingOn ? devServerForClient(team) : null;
   return shared ? [...own, shared] : own;
 }
 

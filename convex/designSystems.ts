@@ -36,7 +36,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { auth } from './auth';
 import { DEV_SERVER_SHAPE, orderDevServers } from './lib/devServerAccess';
-import { queueRepoUpdate } from './lib/repoUpdate';
+import { queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
 import { repoSourceFromUrl } from './lib/repoUrl';
 import {
   BUNDLE_MAX_ASSET_COUNT,
@@ -993,6 +993,7 @@ async function devServersFor(ctx: QueryCtx, row: Doc<'designSystems'>, userId: I
   return orderDevServers(
     personal.map((p) => p.devServer),
     row.devServer,
+    repoUpdatesEnabled(),
   );
 }
 
