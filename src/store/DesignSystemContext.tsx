@@ -12,6 +12,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DesignSystemAdapter, ThemeMode } from '../types/designSystem';
 import { parseDesignSystemYaml } from '../adapters/yamlSchema';
+import { isUnpublishedPreview } from '../adapters/designSystemVisibility';
 import {
     resolveCustomAdapter,
     formatResolveErrorHint,
@@ -470,6 +471,7 @@ export const useSyncWorkspaceDesignSystems = (
         const misses: (typeof rows)[number][] = [];
 
         for (const row of rows) {
+            if (isUnpublishedPreview(row)) continue;
             const cached = cacheRef.current.get(row._id);
             if (cached && cached.updatedAt === row.updatedAt) {
                 // Patch framework + createdAt + prReviewRunId +

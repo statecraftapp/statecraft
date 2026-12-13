@@ -36,3 +36,14 @@ export interface DesignSystemVisibilityFields {
 export function isSelectableDesignSystem(row: DesignSystemVisibilityFields): boolean {
     return row.prReviewRunId === undefined && row.previewOfDesignSystemId === undefined;
 }
+
+/**
+ * True for a PR-review preview row that has not published a bundle. Nothing
+ * can render against it, and no project uses it yet, so the editor does not
+ * try to load it. Loading it would fail with "hasn't been published yet" on
+ * every project page. Once it publishes, its `updatedAt` changes and the
+ * editor loads it.
+ */
+export function isUnpublishedPreview(row: { prReviewRunId?: string; publishedBundle?: unknown }): boolean {
+    return row.prReviewRunId !== undefined && row.publishedBundle == null;
+}

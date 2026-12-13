@@ -72,6 +72,7 @@ import {
 } from './lib/runs';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { checkoutRelativePath, prReviewChildSource } from './lib/prReviewChildSource';
+import { keepEndedPreview, keepPreviewAtRunEnd } from './lib/prReviewEphemeral';
 import { readYjsBytesForProject, readYjsIdsForProject } from './lib/yjsRunReads';
 
 // This module is the facade for `runs` rows with `kind: 'prReview'`. Function
@@ -1810,11 +1811,12 @@ export const cleanupEphemeralDs = mutation({
     // re-pointing to canonical was the documented "ephemeral served its
     // purpose" semantic. See the schema comment on
     // `designSystems.prReviewRunId` for the historical reasoning.
-    if (parent.buildMode === 'runner') {
+    const dsRow = await ctx.db.get(parent.dsRowOverrideId);
+    // A runner-built preview that never published shows nothing, so it is
+    // deleted like a v1 row rather than kept for its preview links.
+    if (dsRow && keepPreviewAtRunEnd(dsRow, parent)) {
       return { cleaned: false as const, reason: 'runner_build_persists' as const };
     }
-
-    const dsRow = await ctx.db.get(parent.dsRowOverrideId);
     if (!dsRow) {
       // Already deleted (maybe by an earlier cleanup or the safety-net cron).
       // Clear the parent's pointer so future cleanups short-circuit.
@@ -1894,12 +1896,8 @@ export const cleanupEphemeralDs = mutation({
 // doesn't race this sweep.
 //
 // Wired to a 5-min cron in `convex/crons.ts`.
-// How long a v2 (runner-built) ephemeral DS row outlives its terminal parent
-// before the sweep reaps it. Long enough that a preview link stays viewable for
-// the whole life of a code review and any follow-up discussion; short enough
-// that a workspace doing continuous PR review doesn't accumulate a full manifest
-// per PR forever.
-const V2_EPHEMERAL_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+// How long a row outlives its terminal parent is `keepEndedPreview`
+// (`lib/prReviewEphemeral.ts`).
 
 // Cap the rows examined per sweep. The `by_is_ephemeral` range is the leaked
 // set, so before the TTL above existed this `.collect()` grew without bound,
@@ -1913,8 +1911,6 @@ export const _cleanupEphemeralDsSweep = internalMutation({
   args: {},
   handler: async (ctx) => {
     const now = Date.now();
-    const staleCutoff = now - 60 * 60 * 1000;
-    const v2EphemeralCutoff = now - V2_EPHEMERAL_TTL_MS;
     // Reads only ephemeral rows via the dedicated `by_is_ephemeral` index.
     // Every PR-review-scoped row is stamped `isEphemeral: true` at insert
     // (schema `designSystems` + the mint / claim / import sites), so this
@@ -2025,9 +2021,10 @@ export const _cleanupEphemeralDsSweep = internalMutation({
           // customer to update their workflow, and old workflows would
           // silently never send one. If one is added later it becomes an
           // addition on top of this, not a replacement for it.
-          if (parent.buildMode === 'runner') {
-            if (parent.updatedAt > v2EphemeralCutoff) continue;
-          } else if (parent.updatedAt > staleCutoff) continue;
+          // A runner-built row that never published is reaped after the
+          // short grace period: an ended run will not publish it, and every
+          // project page logs that it "hasn't been published yet".
+          if (keepEndedPreview(dsRow, parent, now)) continue;
         }
       }
       const wsProjects = await ctx.db
