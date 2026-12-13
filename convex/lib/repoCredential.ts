@@ -156,12 +156,17 @@ export function buildCloneUrl(args: {
   const rawUser = userinfoUserFor(cred.scheme, cred.username);
   const user = cred.scheme === 'basic' ? encodeURIComponent(rawUser) : rawUser;
   const port = parts.port ? `:${parts.port}` : '';
-  return `${parts.transport}://${user}:${token}@${parts.hostname}${port}/${args.repoPath}.git`;
+  return `${parts.transport}://${user}:${token}@${parts.hostname}${port}/${withoutGitSuffix(args.repoPath)}.git`;
 }
 
 /** The same URL with no credential in it, which `origin` is reset to post-clone. */
 export function canonicalCloneUrl(host: string, repoPath: string): string {
-  return `${gitHostBaseUrl(host)}/${repoPath}.git`;
+  return `${gitHostBaseUrl(host)}/${withoutGitSuffix(repoPath)}.git`;
+}
+
+/** The repository path with no trailing `.git`, so the clone URL never ends in `.git.git`. */
+function withoutGitSuffix(repoPath: string): string {
+  return repoPath.replace(/\.git$/i, '');
 }
 
 /**

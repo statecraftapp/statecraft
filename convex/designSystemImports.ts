@@ -158,7 +158,13 @@ export const create = mutation({
       // while a GitHub install isn't.
       const checked = await assertGitRepoSource(ctx, member.userId, args.repoSource, 'design-system-import');
       // An address carries no connection; record the one that will be used.
-      args.repoSource = { ...args.repoSource, connectionId: checked.connectionId };
+      // The checked path too, so a path typed as `group/name.git` is
+      // not cloned as `group/name.git.git`.
+      args.repoSource = {
+        ...args.repoSource,
+        repoPath: checked.repoPath,
+        connectionId: checked.connectionId,
+      };
     } else {
       if (!args.repoSource.repo) {
         throwAppError('VALIDATION', {

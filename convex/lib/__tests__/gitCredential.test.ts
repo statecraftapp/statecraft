@@ -5,6 +5,7 @@ import type { ActionCtx, QueryCtx } from '../../_generated/server';
 import type { Id } from '../../_generated/dataModel';
 import { findServerInstallationForOwner, resolveRepoCredential } from '../gitCredential';
 import { checkGitHostTokenTransport } from '../ssrfGuard';
+import { buildCloneUrl, canonicalCloneUrl } from '../repoCredential';
 
 const ME = 'users:me' as Id<'users'>;
 const ADMIN = 'users:admin' as Id<'users'>;
@@ -132,4 +133,17 @@ test('http hosts on private addresses may carry a token, public addresses may no
     assert.equal(check.reason, 'insecure_http');
     assert.match(check.message ?? '', /https/);
   }
+});
+
+test('a repository path typed with .git is cloned once with .git, not .git.git', () => {
+  assert.equal(
+    canonicalCloneUrl('http://127.0.0.1:18999', 'e2e/final-small.git'),
+    'http://127.0.0.1:18999/e2e/final-small.git',
+  );
+  assert.equal(canonicalCloneUrl('gitlab.com', 'acme/ui'), 'https://gitlab.com/acme/ui.git');
+  const credential = { accessToken: 't', scheme: 'oauth2' as const };
+  assert.equal(
+    buildCloneUrl({ host: 'gitlab.com', repoPath: 'acme/ui.git', credential }),
+    buildCloneUrl({ host: 'gitlab.com', repoPath: 'acme/ui', credential }),
+  );
 });

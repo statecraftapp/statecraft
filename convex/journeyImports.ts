@@ -115,7 +115,10 @@ export const create = mutation({
       // Unlike GitHub, where a public repo clones anonymously and a missing
       // install only matters for private ones, a non-GitHub host is on this
       // list only because the user connected it.
-      await assertGitRepoSource(ctx, member.userId, args.repoSource, 'journey-import');
+      const checked = await assertGitRepoSource(ctx, member.userId, args.repoSource, 'journey-import');
+      // The checked path, so a path typed as `group/name.git` is not
+      // cloned as `group/name.git.git`.
+      args.repoSource = { ...args.repoSource, repoPath: checked.repoPath };
     } else if (args.repoSource.kind === 'github') {
       if (!args.repoSource.repo) {
         throwAppError('VALIDATION', { resource: 'journey-import', hint: 'github-repo-required' });
