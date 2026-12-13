@@ -3,6 +3,7 @@ import { internalMutation, mutation } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { throwAppError } from './lib/appErrors';
+import { shouldTouchLastUsed } from './lib/serviceTokenUse';
 
 const TOKEN_PREFIX = 'sct_';
 
@@ -98,7 +99,9 @@ export async function resolveServiceToken(
   if (!row) return null;
   if (row.revokedAt !== undefined) return null;
   if (row.expiresAt !== undefined && row.expiresAt < Date.now()) return null;
-  await ctx.db.patch(row._id, { lastUsedAt: Date.now() });
+  // At most once a minute. See `serviceTokenUse.ts`.
+  const now = Date.now();
+  if (shouldTouchLastUsed(row.lastUsedAt, now)) await ctx.db.patch(row._id, { lastUsedAt: now });
   return { tokenId: row._id, scopes: row.scopes };
 }
 
