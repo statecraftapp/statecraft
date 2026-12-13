@@ -400,6 +400,11 @@ export function OnThisMacDesignSystems({
                 error={registerError ?? undefined}
               >
                 <Input
+                  // The visible label is linked through `id`. The name is also
+                  // set on the input, so tools that read only the input's own
+                  // attributes find it.
+                  name="slug"
+                  aria-label="Slug"
                   value={register.slug}
                   autoFocus
                   required
