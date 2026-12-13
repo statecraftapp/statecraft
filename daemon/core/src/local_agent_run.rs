@@ -506,7 +506,7 @@ pub struct LocalAgentRunSnapshot {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
     /// A code handoff's build check did not run, because the copy has no
-    /// installed packages. Holds the command that runs it in the user's folder.
+    /// installed packages. Holds the build command statecraft.yaml declares, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_check_skipped: Option<BuildCheckSkip>,
     pub activities: Vec<LocalAgentActivity>,

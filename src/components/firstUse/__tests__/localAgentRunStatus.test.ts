@@ -70,7 +70,7 @@ test('a failed fetch shows the headline with no detail after it', () => {
   });
 });
 
-const SKIP = { reason: 'no installed packages', command: 'npm run typecheck', cwd: '/Users/a/twenty-ui' };
+const SKIP = { reason: 'no installed packages', command: 'pnpm -r build', cwd: '/Users/a/twenty' };
 
 test('a handoff with no installed packages shows the build check as skipped, not done', () => {
   const snap = handoff({ state: 'succeeded', phase: 'publish', buildCheckSkipped: SKIP });
@@ -83,9 +83,9 @@ test('a handoff with no installed packages shows the build check as skipped, not
   });
   const notice = buildCheckSkipNotice(SKIP);
   assert.equal(notice.title, 'The build was not checked');
-  assert.equal(notice.command, 'npm run typecheck');
+  assert.equal(notice.command, 'pnpm -r build');
   assert.match(notice.text, /no installed packages/);
-  assert.match(notice.text, /run this in \/Users\/a\/twenty-ui:$/);
+  assert.match(notice.text, /run the build command from statecraft.yaml in \/Users\/a\/twenty:$/);
 });
 
 test('a skipped build check with no declared command names the folder', () => {

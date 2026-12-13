@@ -114,7 +114,7 @@ export function buildCheckSkipNotice(skip: LocalAgentBuildCheckSkip): {
   return {
     title: 'The build was not checked',
     text: skip.command
-      ? `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run this in ${skip.cwd}:`
+      ? `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run the build command from statecraft.yaml in ${skip.cwd}:`
       : `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run your build or typecheck in ${skip.cwd}.`,
     command: skip.command,
   };

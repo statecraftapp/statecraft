@@ -286,7 +286,8 @@ export interface LocalAgentRunSnapshot {
   declined?: boolean
   /**
    * A code handoff's build check did not run, because the agent's copy has no
-   * installed packages. `command` runs the check in `cwd`, the user's folder.
+   * installed packages. `command` is the build command the folder's
+   * statecraft.yaml declares, run in `cwd`. Without one, `cwd` is the user's folder.
    */
   buildCheckSkipped?: LocalAgentBuildCheckSkip
   activities: LocalAgentActivity[]

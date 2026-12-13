@@ -243,10 +243,12 @@ impl HandoffCopy {
         if self.has_installed_packages() {
             return None;
         }
+        let declared = build_check_command(&self.source);
+        let cwd = declared.as_ref().map(|(_, cwd)| cwd.clone()).unwrap_or_else(|| self.source.clone());
         Some(BuildCheckSkip {
             reason: "no installed packages".to_string(),
-            command: build_check_command(&self.source),
-            cwd: self.source.display().to_string(),
+            command: declared.map(|(cmd, _)| cmd),
+            cwd: cwd.display().to_string(),
         })
     }
 }
@@ -257,31 +259,21 @@ impl HandoffCopy {
 pub struct BuildCheckSkip {
     /// Why it did not run, for "Skipped: <reason>".
     pub reason: String,
-    /// The command that runs the check in the user's folder, when the folder
+    /// The build command the folder's `statecraft.yaml` declares, when it
     /// declares one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// The user's folder, where the command runs.
+    /// Where the user runs the check: the folder the command runs in, or the
+    /// user's folder when there is no command.
     pub cwd: String,
 }
 
-/// The command that checks the build in `folder`, from the scripts its
-/// `package.json` declares: `typecheck`, then `build`. Without either, a
-/// folder with a `tsconfig.json` gets `npx tsc --noEmit`.
-pub fn build_check_command(folder: &Path) -> Option<String> {
-    let scripts = fs::read_to_string(folder.join("package.json"))
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|pkg| pkg.get("scripts").cloned());
-    let pm = crate::importer::bundler::read_package_manager_field(folder)
-        .map(|pm| pm.binary())
-        .unwrap_or("npm");
-    for name in ["typecheck", "build"] {
-        if scripts.as_ref().and_then(|s| s.get(name)).is_some_and(|v| v.is_string()) {
-            return Some(format!("{pm} run {name}"));
-        }
-    }
-    folder.join("tsconfig.json").is_file().then(|| "npx tsc --noEmit".to_string())
+/// The build command that `folder/statecraft.yaml` declares in
+/// `install.workspaceBuildCommand`, and the folder it runs in. Statecraft
+/// does not guess a command from `package.json` scripts or the package
+/// manager, so a folder without a declared command gets `None`.
+pub fn build_check_command(folder: &Path) -> Option<(String, PathBuf)> {
+    crate::live_source::manifest::read_workspace_build_command(&folder.join("statecraft.yaml"))
 }
 
 impl HandoffCopy {
@@ -503,31 +495,49 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_without_installed_packages_skips_the_build_check_and_names_the_command() {
+    fn a_copy_without_installed_packages_skips_the_build_check_with_no_guessed_command() {
         let fx = fixture();
         fs::remove_dir_all(fx.repo.join("node_modules")).unwrap();
         fs::write(fx.repo.join("package.json"), br#"{"scripts":{"build":"vite build","typecheck":"tsc -b"}}"#).unwrap();
+        fs::write(fx.repo.join("tsconfig.json"), b"{}").unwrap();
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc2").unwrap();
         assert!(!copy.has_installed_packages());
         assert_eq!(
             copy.build_check_skip(),
             Some(BuildCheckSkip {
                 reason: "no installed packages".to_string(),
-                command: Some("npm run typecheck".to_string()),
+                command: None,
                 cwd: fx.repo.display().to_string(),
             })
         );
     }
 
     #[test]
-    fn the_build_check_command_comes_from_the_folder() {
+    fn a_skipped_build_check_names_the_command_statecraft_yaml_declares() {
+        let fx = fixture();
+        fs::remove_dir_all(fx.repo.join("node_modules")).unwrap();
+        fs::write(
+            fx.repo.join("statecraft.yaml"),
+            b"install:\n  installCwd: ../\n  workspaceBuildCommand: pnpm -r build\n",
+        )
+        .unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc3").unwrap();
+        let skip = copy.build_check_skip().unwrap();
+        assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
+        assert_eq!(skip.cwd, fx.repo.join("../").display().to_string());
+    }
+
+    #[test]
+    fn the_build_check_command_comes_only_from_statecraft_yaml() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
-        assert_eq!(build_check_command(folder), None);
         fs::write(folder.join("tsconfig.json"), b"{}").unwrap();
-        assert_eq!(build_check_command(folder).as_deref(), Some("npx tsc --noEmit"));
         fs::write(folder.join("package.json"), br#"{"packageManager":"pnpm@9.0.0","scripts":{"build":"vite build"}}"#).unwrap();
-        assert_eq!(build_check_command(folder).as_deref(), Some("pnpm run build"));
+        assert_eq!(build_check_command(folder), None);
+        fs::write(folder.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: \"  \"\n").unwrap();
+        assert_eq!(build_check_command(folder), None);
+        fs::write(folder.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: npx nx build ui\n").unwrap();
+        assert_eq!(build_check_command(folder), Some(("npx nx build ui".to_string(), folder.to_path_buf())));
     }
 
     #[test]

@@ -1014,6 +1014,26 @@ pub fn read_slug(path: &Path) -> Result<Option<String>, ManifestError> {
     Ok(parsed.slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
+/// The build command a manifest declares in `install.workspaceBuildCommand`,
+/// and the folder it runs in: `install.installCwd` against the manifest's
+/// folder. Only the YAML is read, with no path checks. `None` when the file
+/// is missing, does not parse or declares no command.
+pub fn read_workspace_build_command(path: &Path) -> Option<(String, PathBuf)> {
+    let yaml = std::fs::read_to_string(path).ok()?;
+    let parsed: ManifestRaw = serde_yaml::from_str(&yaml).ok()?;
+    let install = parsed.install?;
+    let cmd = install.workspace_build_command?.trim().to_string();
+    if cmd.is_empty() {
+        return None;
+    }
+    let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let cwd = match install.install_cwd.as_deref().map(str::trim) {
+        Some(rel) if !rel.is_empty() && rel != "." => resolve_relative(&base, rel),
+        _ => base,
+    };
+    Some((cmd, cwd))
+}
+
 /// As [`load_manifest`], but relative paths resolve against `root` when it is
 /// given, rather than against the manifest's own directory. This lets the
 /// manifest live outside the repository it describes, so a build can read a
