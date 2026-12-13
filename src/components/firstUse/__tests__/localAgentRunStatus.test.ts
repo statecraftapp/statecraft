@@ -91,6 +91,23 @@ test('a handoff with no installed packages shows the build check as skipped, not
   assert.match(notice.text, /Run the build command from statecraft.yaml in \/Users\/a\/twenty:$/);
 });
 
+test('a build check that could not be kept inside the copy asks the user to run it after approval', () => {
+  const notice = buildCheckSkipNotice({
+    reason: 'Statecraft cannot keep the build command from writing outside the copy on this system',
+    command: 'pnpm build',
+    cwd: '/home/a/ui',
+    afterApproval: true,
+  });
+  assert.equal(notice.command, 'pnpm build');
+  assert.match(notice.text, /After you approve the changes, run the build command from statecraft.yaml in \/home\/a\/ui:$/);
+  const snap = handoff({
+    state: 'succeeded',
+    phase: 'publish',
+    buildCheckSkipped: { reason: 'Statecraft cannot keep the build command from writing outside the copy on this system', command: 'pnpm build', cwd: '/home/a/ui', afterApproval: true },
+  });
+  assert.equal(derivePhases(snap).find((p) => p.key === 'check')?.state, 'skipped');
+});
+
 test('a skipped build check with no declared command names the folder', () => {
   const notice = buildCheckSkipNotice({ reason: 'no installed packages', cwd: '/Users/a/ui' });
   assert.equal(notice.command, undefined);

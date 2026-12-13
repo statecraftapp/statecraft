@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use crate::auth;
 use crate::change_request_cli::{self, ChangeRequestHost};
 use crate::change_request_git;
-use crate::handoff_copy::{BuildCheckRun, BuildCheckSkip, HandoffCopy, WriteBackDecision, WriteBackPlan};
+use crate::handoff_copy::{BuildCheckOutcome, BuildCheckRun, BuildCheckSkip, HandoffCopy, WriteBackDecision, WriteBackPlan};
 use crate::locks::lock_recover;
 use crate::mcp_config;
 
@@ -1417,6 +1417,7 @@ fn handoff_check_skip_without_copy(folder: &Path, is_scratch: bool) -> BuildChec
         reason: if is_scratch { "not run in a new folder" } else { "not run for pull requests" }.to_string(),
         command: declared.map(|(cmd, _)| cmd),
         cwd: cwd.display().to_string(),
+        after_approval: false,
     }
 }
 
@@ -1514,6 +1515,7 @@ async fn finish_handoff_copy(
                     reason: "the agent made no changes".to_string(),
                     command: None,
                     cwd: copy.source().display().to_string(),
+                    after_approval: false,
                 });
             }
         }
@@ -1521,7 +1523,9 @@ async fn finish_handoff_copy(
     }
 
     // The declared build check runs after the changes are listed, so files
-    // the check writes are never offered for write-back.
+    // the check writes are never offered for write-back. It runs in a
+    // sandbox that refuses writes outside the copy, so it cannot change the
+    // user's folder before approval. Without that sandbox it does not run.
     if let Ok(check) = copy.build_check_plan() {
         {
             let mut snap = lock_recover(&snapshot);
@@ -1538,8 +1542,9 @@ async fn finish_handoff_copy(
             let _ = cancel_rx.wait_for(|c| *c).await;
         };
         match crate::handoff_copy::run_build_check(&check, cancelled).await {
-            Some(result) => lock_recover(&snapshot).build_check = Some(result),
-            None => {
+            BuildCheckOutcome::Ran(result) => lock_recover(&snapshot).build_check = Some(result),
+            BuildCheckOutcome::Skipped(skip) => lock_recover(&snapshot).build_check_skipped = Some(skip),
+            BuildCheckOutcome::Cancelled => {
                 return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Cancelled, "Cancelled.".to_string(), None);
             }
         }
@@ -4748,7 +4753,10 @@ mod tests {
     }
 
     /// The declared build check runs in the copy before the approval screen,
-    /// and its real result is what the run reports.
+    /// and its real result is what the run reports. Its cache write through
+    /// the `node_modules` link does not reach the user's folder. Without a
+    /// sandbox, the check is reported as skipped for the user to run after
+    /// approval.
     #[tokio::test]
     async fn the_declared_build_check_runs_before_approval_and_reports_its_result() {
         let dir = tempfile::tempdir().unwrap();
@@ -4761,7 +4769,7 @@ mod tests {
         std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
         std::fs::write(
             repo.join("statecraft.yaml"),
-            b"install:\n  workspaceBuildCommand: \"echo 'error TS2304: Cannot find name' && exit 2\"\n",
+            b"install:\n  workspaceBuildCommand: \"mkdir -p node_modules/.cache; echo 'error TS2304: Cannot find name' && exit 2\"\n",
         )
         .unwrap();
         let copy = HandoffCopy::create_in(&base, &repo, "agent-check").unwrap();
@@ -4774,10 +4782,17 @@ mod tests {
             finish_handoff_copy(copy, "agent-check", snap, None, cancel_rx, decision_rx, None).await
         });
         until_listed(&snapshot).await;
-        let check = lock_recover(&snapshot).build_check.clone().expect("the check ran");
-        assert!(!check.passed);
-        assert!(check.output.as_deref().unwrap().contains("error TS2304"));
-        assert!(lock_recover(&snapshot).build_check_skipped.is_none());
+        if cfg!(target_os = "macos") {
+            let check = lock_recover(&snapshot).build_check.clone().expect("the check ran");
+            assert!(!check.passed);
+            assert!(check.output.as_deref().unwrap().contains("error TS2304"));
+            assert!(lock_recover(&snapshot).build_check_skipped.is_none());
+        } else {
+            let skip = lock_recover(&snapshot).build_check_skipped.clone().expect("the check was skipped");
+            assert!(skip.after_approval);
+            assert!(lock_recover(&snapshot).build_check.is_none());
+        }
+        assert!(!repo.join("node_modules/.cache").exists());
         decision_tx.send(Some(WriteBackDecision::Decline)).unwrap();
         task.await.unwrap();
     }

@@ -299,6 +299,11 @@ export interface LocalAgentBuildCheckSkip {
   reason: string
   command?: string
   cwd: string
+  /**
+   * Statecraft could not run the command in the agent's copy without it
+   * writing outside the copy. The user runs it after they approve the changes.
+   */
+  afterApproval?: boolean
 }
 
 export interface LocalAgentBuildCheckRun {

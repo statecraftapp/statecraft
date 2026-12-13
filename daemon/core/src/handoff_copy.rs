@@ -23,6 +23,13 @@
 //! copied `package.json` is linked into the copy, so the agent can run the
 //! repository's checks. The agent's sandbox refuses writes through those
 //! links, because they lead outside the copy.
+//!
+//! After the agent finishes, Statecraft runs the build command that
+//! `statecraft.yaml` declares in the copy ([`run_build_check`]). On macOS it
+//! runs under `sandbox-exec`, which refuses writes outside the copy and the
+//! check's own temporary folder, including writes through the
+//! `node_modules` links. Where no such sandbox is available, the command
+//! does not run and the user is shown it to run after approval.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -252,6 +259,7 @@ impl HandoffCopy {
             reason: reason.to_string(),
             command,
             cwd: cwd.display().to_string(),
+            after_approval: false,
         };
         let Some((command, cwd)) = build_check_command(&self.source) else {
             return Err(skip("statecraft.yaml declares no build command", None, &self.source));
@@ -263,7 +271,7 @@ impl HandoffCopy {
         if fs::symlink_metadata(copy_cwd.join("node_modules")).is_err() {
             return Err(skip("no installed packages", Some(command), &cwd));
         }
-        Ok(BuildCheckPlan { command, copy_cwd, user_cwd: cwd })
+        Ok(BuildCheckPlan { command, copy_root: self.root.clone(), copy_cwd, user_cwd: cwd })
     }
 }
 
@@ -293,10 +301,25 @@ fn relative_inside(base: &Path, path: &Path) -> Option<PathBuf> {
 pub struct BuildCheckPlan {
     /// The command `install.workspaceBuildCommand` declares.
     pub command: String,
+    /// The copy. The command may write only inside it.
+    pub copy_root: PathBuf,
     /// The folder in the copy that the command runs in.
     pub copy_cwd: PathBuf,
     /// The same folder in the user's folder, for messages.
     pub user_cwd: PathBuf,
+}
+
+impl BuildCheckPlan {
+    /// The skipped check for when the command cannot run in the copy. The
+    /// user runs it in their folder after they approve the changes.
+    pub fn skip_after_approval(&self, reason: String) -> BuildCheckSkip {
+        BuildCheckSkip {
+            reason,
+            command: Some(self.command.clone()),
+            cwd: self.user_cwd.display().to_string(),
+            after_approval: true,
+        }
+    }
 }
 
 /// The result of a code handoff's build check that ran.
@@ -314,45 +337,185 @@ pub struct BuildCheckRun {
 }
 
 /// How long the build check may run before it is stopped and counted as failed.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const BUILD_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// How many lines of a failed check's output are kept.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const BUILD_CHECK_OUTPUT_LINES: usize = 40;
 
-/// Run the declared build check in the copy. `None` when `cancel` resolves
-/// first.
+/// What happened to a build check that Statecraft tried to run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildCheckOutcome {
+    /// The command ran in the copy, with its writes confined to it.
+    Ran(BuildCheckRun),
+    /// Statecraft cannot confine the command's writes on this computer, so
+    /// the command did not run.
+    Skipped(BuildCheckSkip),
+    /// The run was cancelled before the command finished.
+    Cancelled,
+}
+
+/// The macOS tool that runs a command under a Seatbelt sandbox profile.
+/// Claude Code's Bash sandbox uses the same mechanism on macOS.
+#[cfg(target_os = "macos")]
+const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// The sandbox profile for the build check. It allows everything except
+/// file writes, then allows writes only inside the copy, the check's own
+/// temporary folder and `/dev`. Seatbelt matches a write against the real
+/// path of the file, so a write through a `node_modules` link in the copy
+/// is matched against the user's folder and refused.
+#[cfg(target_os = "macos")]
+const BUILD_CHECK_PROFILE: &str = r#"(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath (param "COPY"))
+  (subpath (param "CHECK_TMP"))
+  (subpath "/dev"))
+"#;
+
+/// Why Statecraft cannot confine the build check's writes on this
+/// computer, or `None` when it can.
+pub async fn build_check_unconfined_reason() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        // The probe fails when `sandbox-exec` is missing, or when Statecraft
+        // itself runs in a sandbox that does not allow another inside it.
+        let probe = tokio::process::Command::new(SANDBOX_EXEC)
+            .args(["-p", "(version 1)\n(allow default)\n(deny file-write*)", "/usr/bin/true"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+        match probe {
+            Ok(status) if status.success() => None,
+            _ => Some("the sandbox that keeps the build command from writing outside the copy did not start".to_string()),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some("Statecraft cannot keep the build command from writing outside the copy on this system".to_string())
+    }
+}
+
+/// Run the declared build check in the copy, with its writes confined to
+/// the copy and a temporary folder of its own. Nothing it does reaches the
+/// user's folder, including writes through the `node_modules` links. When
+/// the writes cannot be confined, the command does not run.
 pub async fn run_build_check(
     plan: &BuildCheckPlan,
     cancel: impl std::future::Future<Output = ()>,
-) -> Option<BuildCheckRun> {
-    let mut cmd = crate::node_manager::build_sh_command(&plan.command, &plan.copy_cwd);
-    let bin = plan.copy_cwd.join("node_modules").join(".bin");
-    let mut path = vec![bin];
-    if let Some(current) = std::env::var_os("PATH") {
-        path.extend(std::env::split_paths(&current));
+) -> BuildCheckOutcome {
+    if let Some(reason) = build_check_unconfined_reason().await {
+        return BuildCheckOutcome::Skipped(plan.skip_after_approval(reason));
     }
-    if let Ok(joined) = std::env::join_paths(path) {
-        cmd.env("PATH", joined);
+    run_confined(plan, cancel).await
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn run_confined(plan: &BuildCheckPlan, _cancel: impl std::future::Future<Output = ()>) -> BuildCheckOutcome {
+    BuildCheckOutcome::Skipped(
+        plan.skip_after_approval("Statecraft cannot keep the build command from writing outside the copy on this system".to_string()),
+    )
+}
+
+/// A temporary folder for one build check, in the system temp folder.
+/// `TMPDIR` points here while the check runs. Dropping it deletes it. Its
+/// name starts with [`COPY_PREFIX`], so a folder left by a killed run is
+/// deleted with old copies.
+#[cfg(target_os = "macos")]
+struct CheckTmp(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl CheckTmp {
+    fn create() -> std::io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("{COPY_PREFIX}check-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self(fs::canonicalize(&dir)?))
     }
-    cmd.current_dir(&plan.copy_cwd)
-        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CheckTmp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `cmd` wrapped in `sandbox-exec`, so that it can write only inside `copy`
+/// and `tmp`. Both must be real paths, with no links.
+#[cfg(target_os = "macos")]
+fn confine_writes(cmd: tokio::process::Command, copy: &Path, tmp: &Path) -> tokio::process::Command {
+    let inner = cmd.as_std();
+    let mut out = tokio::process::Command::new(SANDBOX_EXEC);
+    out.arg("-D")
+        .arg(format!("COPY={}", copy.display()))
+        .arg("-D")
+        .arg(format!("CHECK_TMP={}", tmp.display()))
+        .arg("-p")
+        .arg(BUILD_CHECK_PROFILE)
+        .arg(inner.get_program())
+        .args(inner.get_args());
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(v) => out.env(key, v),
+            None => out.env_remove(key),
+        };
+    }
+    if let Some(dir) = inner.get_current_dir() {
+        out.current_dir(dir);
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+async fn run_confined(plan: &BuildCheckPlan, cancel: impl std::future::Future<Output = ()>) -> BuildCheckOutcome {
     let run = |passed: bool, output: Option<String>| BuildCheckRun {
         passed,
         command: plan.command.clone(),
         cwd: plan.user_cwd.display().to_string(),
         output,
     };
+    // Seatbelt compares real paths, and the system temp folder is a link on
+    // macOS (`/var` leads to `/private/var`).
+    let prepared = CheckTmp::create().and_then(|tmp| {
+        let root = fs::canonicalize(&plan.copy_root)?;
+        let cwd = fs::canonicalize(&plan.copy_cwd)?;
+        Ok((tmp, root, cwd))
+    });
+    let (tmp, root, cwd) = match prepared {
+        Ok(p) => p,
+        Err(e) => return BuildCheckOutcome::Ran(run(false, Some(format!("Statecraft could not prepare the check: {e}")))),
+    };
+    let mut inner = crate::node_manager::build_sh_command(&plan.command, &cwd);
+    let mut path = vec![cwd.join("node_modules").join(".bin")];
+    if let Some(current) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&current));
+    }
+    if let Ok(joined) = std::env::join_paths(path) {
+        inner.env("PATH", joined);
+    }
+    inner
+        .current_dir(&cwd)
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+        .env("TMPDIR", &tmp.0)
+        .env("TMP", &tmp.0)
+        .env("TEMP", &tmp.0);
+    let mut cmd = confine_writes(inner, &root, &tmp.0);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     let child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return Some(run(false, Some(format!("Statecraft could not start the command: {e}")))),
+        Err(e) => return BuildCheckOutcome::Ran(run(false, Some(format!("Statecraft could not start the command: {e}")))),
     };
-    tokio::select! {
-        _ = cancel => None,
-        done = tokio::time::timeout(BUILD_CHECK_TIMEOUT, child.wait_with_output()) => Some(match done {
+    let outcome = tokio::select! {
+        _ = cancel => BuildCheckOutcome::Cancelled,
+        done = tokio::time::timeout(BUILD_CHECK_TIMEOUT, child.wait_with_output()) => BuildCheckOutcome::Ran(match done {
             Err(_) => run(false, Some(format!(
                 "Statecraft stopped the command after {} minutes.",
                 BUILD_CHECK_TIMEOUT.as_secs() / 60
@@ -365,13 +528,31 @@ pub async fn run_build_check(
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
-                run(false, Some(output_tail(&text)))
+                run(false, Some(failed_output(&text)))
             }
         }),
+    };
+    drop(tmp);
+    outcome
+}
+
+/// The output kept for a failed check. When the output shows a refused
+/// write, a first line says that Statecraft blocks writes outside the copy.
+#[cfg(target_os = "macos")]
+fn failed_output(text: &str) -> String {
+    let tail = output_tail(text);
+    if text.contains("Operation not permitted") || text.contains("EPERM") {
+        format!(
+            "Statecraft blocks writes outside the agent's copy until you approve the changes. \
+             The command may have failed because it tried to write outside the copy, such as to a cache in node_modules.\n{tail}"
+        )
+    } else {
+        tail
     }
 }
 
 /// The last lines of a command's output that are not blank.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn output_tail(text: &str) -> String {
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let start = lines.len().saturating_sub(BUILD_CHECK_OUTPUT_LINES);
@@ -396,6 +577,10 @@ pub struct BuildCheckSkip {
     /// Where the user runs the check: the folder the command runs in, or the
     /// user's folder when there is no command.
     pub cwd: String,
+    /// The user runs the command after they approve the changes, because
+    /// Statecraft could not run it in the copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_approval: bool,
 }
 
 /// The build command that `folder/statecraft.yaml` declares in
@@ -642,17 +827,32 @@ mod tests {
                 reason: "statecraft.yaml declares no build command".to_string(),
                 command: None,
                 cwd: fx.repo.display().to_string(),
+                after_approval: false,
             })
         );
     }
 
+    fn yaml_command(fx: &Fixture, command: &str) {
+        let yaml = format!("install:\n  workspaceBuildCommand: {}\n", serde_json::to_string(command).unwrap());
+        fs::write(fx.repo.join("statecraft.yaml"), yaml).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn ran(plan: &BuildCheckPlan) -> BuildCheckRun {
+        match run_build_check(plan, std::future::pending()).await {
+            BuildCheckOutcome::Ran(run) => run,
+            other => panic!("the check did not run: {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_build_check_that_passes_is_reported_as_passed() {
         let fx = fixture();
-        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: \"true\"\n").unwrap();
+        yaml_command(&fx, "true");
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc4").unwrap();
         let plan = copy.build_check_plan().unwrap();
-        let run = run_build_check(&plan, std::future::pending()).await.unwrap();
+        let run = ran(&plan).await;
         assert!(run.passed);
         assert_eq!(run.output, None);
         assert_eq!(run.cwd, fx.repo.display().to_string());
@@ -660,30 +860,102 @@ mod tests {
 
     /// Vben, reduced: the package folder has `node_modules`, but not the
     /// tool the command runs. The check fails with its output.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_build_check_that_fails_keeps_its_output() {
         let fx = fixture();
-        fs::write(
-            fx.repo.join("statecraft.yaml"),
-            b"install:\n  workspaceBuildCommand: \"echo building; echo 'vue-tsc: command not found' >&2; exit 127\"\n",
-        )
-        .unwrap();
+        yaml_command(&fx, "echo building; echo 'vue-tsc: command not found' >&2; exit 127");
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc5").unwrap();
         let plan = copy.build_check_plan().unwrap();
-        let run = run_build_check(&plan, std::future::pending()).await.unwrap();
+        let run = ran(&plan).await;
         assert!(!run.passed);
         let output = run.output.unwrap();
         assert!(output.contains("vue-tsc: command not found"), "{output}");
         assert!(output.contains("building"), "{output}");
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_cancelled_build_check_has_no_result() {
         let fx = fixture();
-        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: sleep 30\n").unwrap();
+        yaml_command(&fx, "sleep 30");
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc6").unwrap();
         let plan = copy.build_check_plan().unwrap();
-        assert_eq!(run_build_check(&plan, std::future::ready(())).await, None);
+        assert_eq!(run_build_check(&plan, std::future::ready(())).await, BuildCheckOutcome::Cancelled);
+    }
+
+    /// A build that writes a cache into `node_modules` writes through the
+    /// copy's link into the user's folder. The sandbox refuses the write, the
+    /// user's folder is unchanged, and the check fails with its output.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_write_through_a_node_modules_link_does_not_reach_the_users_folder() {
+        let fx = fixture();
+        yaml_command(&fx, "mkdir -p node_modules/.vite && echo cached > node_modules/.vite/deps.json");
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc8").unwrap();
+        assert!(fs::symlink_metadata(copy.root().join("node_modules")).unwrap().file_type().is_symlink());
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(!run.passed);
+        assert!(!fx.repo.join("node_modules/.vite").exists());
+        let output = run.output.unwrap();
+        assert!(output.contains("Operation not permitted"), "{output}");
+        assert!(output.starts_with("Statecraft blocks writes outside the agent's copy"), "{output}");
+    }
+
+    /// Named negative. Changing a file inside a package is refused too, as
+    /// is a write to any other folder outside the copy.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_build_check_cannot_write_to_any_folder_outside_the_copy() {
+        let fx = fixture();
+        let outside = fx._dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let target = fs::canonicalize(outside).unwrap().join("leak.txt");
+        yaml_command(&fx, &format!("echo x > node_modules/react/index.js; echo x > {}", target.display()));
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc9").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(!run.passed);
+        assert_eq!(read(&fx.repo.join("node_modules/react/index.js")), b"react");
+        assert!(!target.exists());
+    }
+
+    /// The check may write inside the copy and in its own temporary folder,
+    /// which is deleted when the check ends.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_build_check_can_write_in_the_copy_and_its_temporary_folder() {
+        let fx = fixture();
+        yaml_command(&fx, "mkdir -p dist && echo built > dist/out.js && echo \"$TMPDIR\" > tmp-path && echo t > \"$TMPDIR/t\"");
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc10").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(run.passed, "{:?}", run.output);
+        assert_eq!(read(&copy.root().join("dist/out.js")), b"built\n");
+        assert!(!fx.repo.join("dist").exists());
+        let tmp = String::from_utf8(read(&copy.root().join("tmp-path"))).unwrap();
+        let tmp = PathBuf::from(tmp.trim());
+        assert!(tmp.file_name().unwrap().to_string_lossy().starts_with(COPY_PREFIX), "{}", tmp.display());
+        assert!(!tmp.exists());
+    }
+
+    /// Where Statecraft cannot confine the command's writes, the command
+    /// does not run. The user is shown it to run after approval.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn without_a_sandbox_the_build_check_is_skipped_and_not_run() {
+        let fx = fixture();
+        yaml_command(&fx, "touch ran");
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc11").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let BuildCheckOutcome::Skipped(skip) = run_build_check(&plan, std::future::pending()).await else {
+            panic!("the check ran without a sandbox");
+        };
+        assert!(skip.after_approval);
+        assert_eq!(skip.command.as_deref(), Some("touch ran"));
+        assert_eq!(skip.cwd, fx.repo.display().to_string());
+        assert!(!copy.root().join("ran").exists());
     }
 
     #[test]
@@ -700,6 +972,7 @@ mod tests {
                 reason: "statecraft.yaml declares no build command".to_string(),
                 command: None,
                 cwd: fx.repo.display().to_string(),
+                after_approval: false,
             })
         );
     }
