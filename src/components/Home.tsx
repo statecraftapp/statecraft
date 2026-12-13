@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "convex/react";
-import { FigmaLogoIcon } from "@radix-ui/react-icons";
+import { FigmaLogoIcon, CameraIcon } from "@radix-ui/react-icons";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { useProject } from "../store/ProjectContext";
@@ -13,6 +13,8 @@ import { prContextLink } from "../utils/repoSourceLabel";
 import { ImportSourceMenuButton } from "./git/ImportSourceMenu";
 import { runtimeConfig } from "../lib/runtimeConfig";
 import { useFigmaAccess } from "./figmaImport/useFigmaAccess";
+import { TraceModal } from "./trace/TraceModal";
+import { projectImportRows } from "./imports/projectImportRows";
 import {
   ActionMenu, Avatar, Badge, Button, Field, Input, Modal, Page, PageHeader,
   Row, Stack, Table, TableCell, TableRow, Text,
@@ -104,6 +106,7 @@ export const Home: React.FC = () => {
   }, [visibleProjects, searchQuery, dsFilter]);
 
   const [isCreatingProject, setIsCreatingProject] = useState(false);
+  const [traceOpen, setTraceOpen] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [dupName, setDupName] = useState("");
@@ -174,7 +177,7 @@ export const Home: React.FC = () => {
               title={
                 adapters.length === 0
                   ? "Connect a design system first"
-                  : "Import a user journey from your code or from Figma"
+                  : "Import a user journey from your code, or rebuild a design or a live page"
               }
               onPick={(source) =>
                 wsId &&
@@ -184,32 +187,31 @@ export const Home: React.FC = () => {
                   search: { source },
                 })
               }
-              // Only servers with a Figma app get this group
-              // (convex/lib/figmaAccess.ts). Strictly `=== true`: `undefined`
-              // is "still asking", and a row that flashes in is worse than one
-              // that arrives a beat late.
-              extraGroup={
-                figmaAllowed === true
-                  ? {
-                      eyebrow: "Design",
-                      rows: [
-                        {
-                          key: "figma",
-                          label: "Figma",
-                          status:
-                            "Rebuild frames from a Figma file in your design system",
-                          mark: <FigmaLogoIcon width={20} height={20} />,
-                          onPick: () =>
-                            wsId &&
-                            navigate({
-                              to: "/w/$workspaceId/figma-import/new",
-                              params: { workspaceId: wsId },
-                            }),
-                        },
-                      ],
+              // Figma shows only on servers with a Figma app
+              // (convex/lib/figmaAccess.ts). See `projectImportRows`.
+              extraGroup={{
+                eyebrow: "Design",
+                rows: projectImportRows(figmaAllowed).map((row) => ({
+                  ...row,
+                  mark:
+                    row.key === "figma" ? (
+                      <FigmaLogoIcon width={20} height={20} />
+                    ) : (
+                      <CameraIcon width={20} height={20} />
+                    ),
+                  onPick: () => {
+                    if (!wsId) return;
+                    if (row.key === "trace") {
+                      setTraceOpen(true);
+                      return;
                     }
-                  : undefined
-              }
+                    void navigate({
+                      to: "/w/$workspaceId/figma-import/new",
+                      params: { workspaceId: wsId },
+                    });
+                  },
+                })),
+              }}
             />
 
             <Button
@@ -389,6 +391,9 @@ export const Home: React.FC = () => {
           }}
         />
       )}
+      {traceOpen && wsId ? (
+        <TraceModal workspaceId={wsId} onClose={() => setTraceOpen(false)} />
+      ) : null}
     </Page>
   );
 };
