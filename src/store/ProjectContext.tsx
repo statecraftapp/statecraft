@@ -58,11 +58,11 @@ import {
   yDocToProject,
 } from '../collab/yjsSchema';
 import { applyTextDiff } from '../collab/diffApply';
+import { backfillStatePids } from '../collab/backfillPids';
 import { useWorkspaceRole, canEditRole } from '../hooks/useWorkspaceRole';
 import { useDesignSystem } from './DesignSystemContext';
 import { isSelectableDesignSystem } from '../adapters/designSystemVisibility';
 import {
-  ensurePersistentIds as vueEnsurePersistentIds,
   getElementSource as vueGetElementSource,
   removeElement as vueRemoveElement,
   removeElements as vueRemoveElements,
@@ -74,8 +74,6 @@ import {
   updateElementPropByPid as vueUpdateElementPropByPid,
 } from '../utils/vueAstUtils';
 import {
-  dedupTransitionAttributes,
-  ensurePersistentIds,
   getOutermostPid,
   getTriggerPid,
   parseTransitionProps,
@@ -504,53 +502,18 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return () => { ydoc.off('update', fire); };
   }, [ydoc]);
 
-  // --- One-time pid backfill: ensure every JSX element in every state has a data-pid ---
+  // --- One-time pid backfill: ensure every element in every state has a data-pid ---
+  // `backfillStatePids` reads the framework from the doc, so a Vue project
+  // takes the Vue path even before `activeProjection` is set. The Vue path
+  // parses with @vue/compiler-dom and splices `data-pid` in by source
+  // position, which keeps the user's formatting and never marks `<template>`.
+  // `activeProjection` stays a dependency so the effect runs again once the
+  // doc has states.
   const backfilledRef = useRef<string | null>(null);
   useEffect(() => {
     if (!ydoc || !ydocProjectId) return;
     if (backfilledRef.current === ydocProjectId) return;
-    const isVue = (activeProjection?.framework ?? 'react') === 'vue';
-    // Wait until the doc has been seeded / hydrated, so the states array is
-    // present.
-    const states = getStates(ydoc);
-    if (states.length === 0) return;
-    backfilledRef.current = ydocProjectId;
-    // Check each state's code for missing pids and rewrite Y.Text in place if
-    // needed. `seen` is threaded across states so a pid appearing in more than
-    // one state (from legacy duplicate pastes) is re-minted on the second and
-    // later occurrences, keeping pids unique project-wide. `seenTransitions`
-    // does the same for `data-transition` attributes, so only one element
-    // carries a given transition and duplicates have the attribute stripped.
-    //
-    // Vue takes a parallel path: `vueAstUtils.ensurePersistentIds` parses with
-    // @vue/compiler-dom and splices `data-pid` in by source position, which
-    // preserves user formatting and avoids the React-Babel mangling that
-    // previously corrupted Vue `<template>` source. Transition-attribute dedup
-    // is React-only, because it cleans up legacy paste collisions in JSX-era
-    // pre-pid projects; Vue projects have always had pid-aware paste, so no
-    // duplicate `data-transition` attribute has ever been written on Vue
-    // source.
-    ydoc.transact(() => {
-      const seen = new Set<string>();
-      const seenTransitions = new Set<string>();
-      for (let i = 0; i < states.length; i++) {
-        const m = states.get(i);
-        const text = m.get('code') as Y.Text | undefined;
-        if (!text) continue;
-        const current = text.toString();
-        if (!current) continue;
-        let next: string;
-        if (isVue) {
-          next = vueEnsurePersistentIds(current, seen);
-        } else {
-          const withPids = ensurePersistentIds(current, seen);
-          next = dedupTransitionAttributes(withPids, seenTransitions);
-        }
-        if (next !== current) {
-          applyTextDiff(text, next);
-        }
-      }
-    }, 'backfill-pids');
+    if (backfillStatePids(ydoc, 'backfill-pids')) backfilledRef.current = ydocProjectId;
   }, [ydoc, ydocProjectId, activeProjection]);
 
   // --- One-time transition-attribute migration: every transition should have

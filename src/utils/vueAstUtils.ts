@@ -134,7 +134,18 @@ export const ensurePersistentIds = (code: string, taken?: Set<string>): string =
     }
     const edits: Edit[] = [];
     walkElements(root, (el) => {
-        if (isTemplateWrapper(el)) return;
+        if (isTemplateWrapper(el)) {
+            // A `<template>` never renders, so it never gets a pid. Remove
+            // one that a React-path backfill put there, with the space
+            // before it. The first element inside gets its own pid below.
+            const stray = findAttr(el, 'data-pid');
+            if (stray) {
+                let start = stray.loc.start.offset;
+                while (start > 0 && /\s/.test(code[start - 1])) start--;
+                edits.push({ start, end: stray.loc.end.offset, text: '' });
+            }
+            return;
+        }
         const existing = findAttr(el, 'data-pid');
         if (existing) {
             const val = existing.value;

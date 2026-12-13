@@ -64,9 +64,8 @@ import {
   yDocToProject,
 } from '../../collab/yjsSchema'
 import { applyTextDiff } from '../../collab/diffApply'
+import { backfillStatePids } from '../../collab/backfillPids'
 import {
-  dedupTransitionAttributes,
-  ensurePersistentIds,
   getOutermostPid,
   getTriggerPid,
   parseTransitionProps,
@@ -79,7 +78,6 @@ import {
 } from '../../utils/astUtils'
 import { hashSnapshotData } from '../../utils/snapshotHash'
 import {
-  ensurePersistentIds as vueEnsurePersistentIds,
   getElementSource as vueGetElementSource,
   removeElement as vueRemoveElement,
   removeElements as vueRemoveElements,
@@ -356,40 +354,17 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [currentSelectionShape])
 
   // --- One-time pid backfill (canvas-side) ---
-  // Mirrors the editor's backfill: ensure every JSX element in every state
-  // has a data-pid. Canvas runs it too because canvas-originated edits use
-  // pids to address elements (drag, copy/paste, prop edits). Running on
-  // both sides is idempotent: yjs converges, and the writes that win are
-  // whichever ran first.
+  // Mirrors the editor's backfill: ensure every element in every state has a
+  // data-pid. Canvas runs it too because canvas-originated edits use pids to
+  // address elements (drag, copy/paste, prop edits). Running on both sides is
+  // idempotent: yjs converges, and the writes that win are whichever ran
+  // first. The framework comes from the doc, never from a default.
   const [backfilledProjectId, setBackfilledProjectId] = useState<string | null>(null)
   useEffect(() => {
     if (!ydoc || !bridgedProject?.id) return
     if (backfilledProjectId === bridgedProject.id) return
-    const states = getStates(ydoc)
-    if (states.length === 0) return
-    setBackfilledProjectId(bridgedProject.id)
-    ydoc.transact(() => {
-      const seen = new Set<string>()
-      const seenTransitions = new Set<string>()
-      for (let i = 0; i < states.length; i++) {
-        const m = states.get(i)
-        const text = m.get('code') as Y.Text | undefined
-        if (!text) continue
-        const current = text.toString()
-        if (!current) continue
-        let next: string
-        if (isVue) {
-          next = vueEnsurePersistentIds(current, seen)
-        } else {
-          const withPids = ensurePersistentIds(current, seen)
-          next = dedupTransitionAttributes(withPids, seenTransitions)
-        }
-        if (next !== current) {
-          applyTextDiff(text, next)
-        }
-      }
-    }, ORIGIN_LOCAL)
-  }, [ydoc, bridgedProject?.id, backfilledProjectId, isVue])
+    if (backfillStatePids(ydoc, ORIGIN_LOCAL)) setBackfilledProjectId(bridgedProject.id)
+  }, [ydoc, bridgedProject?.id, backfilledProjectId])
 
   // --- Undo/redo proxy to the editor's authoritative stack (issue #93) ---
   // The canvas has no UndoManager of its own. A split stack made Cmd+Z "skip"
