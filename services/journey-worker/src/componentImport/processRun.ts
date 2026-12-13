@@ -54,6 +54,8 @@ import { log } from '../log.js';
 import { LocalAgentStoppedError } from '../localAgentBridge.js';
 import { locateComponentSource } from './locate.js';
 import { recordFailure } from '../failRun.js';
+import { isCancelStateError } from '../convexClient.js';
+import { cancelRequested, endCancelled } from './cancel.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
 import {
   buildComponentInlineSystemPrompt,
@@ -170,6 +172,13 @@ export async function processComponentImportRun(
 
   const mutator = new ProjectMutator(client, serviceToken, runId, runSurfaceMutatorApi(base.api.componentImports));
   try {
+    // The clone can take a minute or more. Stop here if the user cancelled
+    // during it.
+    if (await cancelRequested(client, serviceToken, runId)) {
+      await endCancelled(client, serviceToken, runId, turnIndex);
+      return;
+    }
+
     // -- Locate + read the component's real source ----------------------------
     await client.updateRun(serviceToken, runId, {
       status: 'building',
@@ -217,6 +226,12 @@ export async function processComponentImportRun(
 
     const supporting = await readSupportingFiles(source, located.path);
 
+    // On the folder arm every read is a round-trip, so the search can be slow.
+    if (await cancelRequested(client, serviceToken, runId)) {
+      await endCancelled(client, serviceToken, runId, turnIndex);
+      return;
+    }
+
     // -- Mint the project ------------------------------------------------------
     let projectId: string;
     try {
@@ -251,6 +266,11 @@ export async function processComponentImportRun(
     } catch (err) {
       await fail(client, serviceToken, runId, turnIndex, 'project_mint_failed',
         `Failed to mint the component's project: ${String(err)}`);
+      return;
+    }
+
+    if (await cancelRequested(client, serviceToken, runId)) {
+      await endCancelled(client, serviceToken, runId, turnIndex);
       return;
     }
 
@@ -311,6 +331,13 @@ export async function processComponentImportRun(
       currentPhase: result.cancelled ? 'cancelled' : 'inlined',
     });
   } catch (err) {
+    // A cancel that landed between the checks above makes the next status
+    // write fail with a `cancel-state-transition` CONFLICT. End the run as
+    // cancelled rather than show that error.
+    if (isCancelStateError(err)) {
+      await endCancelled(client, serviceToken, runId, turnIndex);
+      return;
+    }
     // `agent_stopped` tells the run page the coding agent stopped, so the
     // next step is a new run rather than a fix.
     const phase = err instanceof LocalAgentStoppedError ? 'agent_stopped' : 'inline_failed';
@@ -517,6 +544,12 @@ async function fail(
   phase: string,
   message: string,
 ): Promise<void> {
+  // A step that fails after the user cancelled ends the run as cancelled. The
+  // user asked for the run to stop, so the error is not news to them.
+  if (await cancelRequested(client, serviceToken, runId)) {
+    await endCancelled(client, serviceToken, runId, turnIndex);
+    return;
+  }
   await recordFailure({
     label: 'component-import',
     runId: String(runId),

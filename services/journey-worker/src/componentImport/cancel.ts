@@ -1,0 +1,67 @@
+// Ending a component-import run that the user cancelled outside the agent loop.
+//
+// The agent loop checks for a cancel at every turn. The steps before it do not:
+// the clone, the component search and the project mint can take a minute or
+// more on a large repo. A cancel that lands during one of them leaves the row
+// in `cancel_requested`, and the next `status: 'building'` write is rejected
+// with a `cancel-state-transition` CONFLICT. Without these helpers that
+// rejection reached the run page as a raw server error and the run ended
+// "Failed".
+
+import type { Id } from '../../../../convex/_generated/dataModel.js';
+import { isStaleAttemptError, isTerminalStateError } from '../convexClient.js';
+import { pollStatusSafely } from '../pollStatusSafely.js';
+import { log } from '../log.js';
+
+export interface CancelClient {
+  getRunStatus(token: string, runId: Id<'runs'>): Promise<{ status: string } | null>;
+  updateRun(token: string, runId: Id<'runs'>, patch: { status: 'idle'; currentPhase: string }): Promise<unknown>;
+  appendTurn(
+    token: string,
+    runId: Id<'runs'>,
+    turn: { turnIndex: number; role: 'system'; kind: 'phase'; content: string },
+  ): Promise<unknown>;
+}
+
+/** True when the user has asked to cancel the run. A failed poll counts as no. */
+export async function cancelRequested(
+  client: Pick<CancelClient, 'getRunStatus'>,
+  serviceToken: string,
+  runId: Id<'runs'>,
+): Promise<boolean> {
+  const status = await pollStatusSafely('component-import:step', String(runId), () =>
+    client.getRunStatus(serviceToken, runId),
+  );
+  return status?.status === 'cancel_requested';
+}
+
+/**
+ * Ends the run as cancelled: status `idle`, phase `cancelled`, which the run
+ * page shows as "Cancelled." with no error.
+ */
+export async function endCancelled(
+  client: CancelClient,
+  serviceToken: string,
+  runId: Id<'runs'>,
+  turnIndex: { next: number },
+): Promise<void> {
+  log.info('component-import run cancelled outside the agent loop', { runId: String(runId) });
+  try {
+    await client.updateRun(serviceToken, runId, { status: 'idle', currentPhase: 'cancelled' });
+  } catch (err) {
+    // Someone else already ended the run. Leave their state alone.
+    if (isStaleAttemptError(err) || isTerminalStateError(err)) return;
+    throw err;
+  }
+  try {
+    await client.appendTurn(serviceToken, runId, {
+      turnIndex: turnIndex.next++,
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({ phase: 'cancelled', cancelled: true }),
+    });
+  } catch (err) {
+    log.warn('component-import cancel transcript write failed', { runId: String(runId), error: String(err) });
+  }
+}
+
