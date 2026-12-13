@@ -55,6 +55,7 @@ import { clearLocalHostingState, removeLeftoverClones, runHosting, stopAllDevSer
 import { subscribeToQueue, Wakeup } from './claimSignal.js';
 import { runDsHealthChecks } from './dsHealth.js';
 import { runGitHostRequests } from './gitHostRequests/processor.js';
+import { shouldExitIdle } from './idleExit.js';
 
 // How long the claim has to keep failing before it is worth an alert.
 const CLAIM_ESCALATE_AFTER_MS = 5 * 60_000;
@@ -171,6 +172,15 @@ async function main() {
           isShuttingDown: () => shutdown,
         });
 
+  // Tracks the last time anything happened (a run or a git host request
+  // started or finished). Idle-exit checks `Date.now() - lastNonIdleAt`
+  // against `exitAfterIdleMs`. Initialised to "now" so a freshly-booted
+  // worker with nothing queued still has to wait the full idle window before
+  // exiting, giving `convex run` callers time to seed a run after starting
+  // the worker.
+  let lastNonIdleAt = Date.now();
+  let gitHostRequestsInFlight = 0;
+
   // Requests that carry a git access token, which Convex queues for the
   // worker because only the worker can check a host's addresses first.
   const gitHostRequests = runGitHostRequests({
@@ -178,6 +188,10 @@ async function main() {
     raw: convex.raw,
     serviceToken: config.serviceToken,
     isShuttingDown: () => shutdown,
+    onActiveChange: (active) => {
+      gitHostRequestsInFlight = active;
+      lastNonIdleAt = Date.now();
+    },
   }).catch((err) => log.errorWithCause('git host requests stopped', err));
 
   // Wake the claim loop when the queue changes, a run finishes, or a shutdown
@@ -196,13 +210,6 @@ async function main() {
       ? Math.min(config.claimFallbackMs, config.exitAfterIdleMs)
       : config.claimFallbackMs;
 
-  // Tracks the last time anything happened (a run was claimed, or a run
-  // finished). Idle-exit checks `Date.now() - lastNonIdleAt` against
-  // `exitAfterIdleMs`. Initialised to "now" so a freshly-booted worker
-  // with nothing queued still has to wait the full idle window before
-  // exiting, giving `convex run` callers time to seed a run after starting
-  // the worker.
-  let lastNonIdleAt = Date.now();
 
   // A failing claim is usually transient: Convex has a blip and the next tick
   // succeeds. Escalating on the first failure filed STATECRAFT-56 and -57 for
@@ -420,9 +427,13 @@ async function main() {
     // Idle-exit is checked after the catch, so a worker whose claim keeps
     // failing still counts as idle.
     if (
-      config.exitAfterIdleMs > 0 &&
-      inFlight.size === 0 &&
-      Date.now() - lastNonIdleAt >= config.exitAfterIdleMs
+      shouldExitIdle({
+        exitAfterIdleMs: config.exitAfterIdleMs,
+        runsInFlight: inFlight.size,
+        gitHostRequestsInFlight,
+        lastNonIdleAt,
+        now: Date.now(),
+      })
     ) {
       log.info('exit-after-idle threshold reached', {
         idleMs: Date.now() - lastNonIdleAt,
