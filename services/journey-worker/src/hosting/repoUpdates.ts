@@ -15,6 +15,7 @@ import { homedir } from 'node:os';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { parse as parseYaml } from 'yaml';
 import type { ConvexHttpClient } from 'convex/browser';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../../../convex/_generated/api.js';
@@ -131,6 +132,9 @@ async function reconcile(deps: HostingDeps): Promise<void> {
     const cloneDir = await latestClone(ROOT, ds.designSystemId);
     if (!cloneDir) continue;
     lastStartAt.set(ds.designSystemId, Date.now());
+    // A design system with no `build.bundler` has no dev server. That is not
+    // an error, and frames use the published bundle.
+    if (!(await manifestHasDevServer(path.join(cloneDir, ds.manifestPath)))) continue;
     try {
       await startDevServer(deps, ds.designSystemId, ds.slug, path.join(cloneDir, ds.manifestPath));
       log.info('hosting: dev server started', { designSystemId: ds.designSystemId });
@@ -222,11 +226,22 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
     // The new clone is published, so it can serve. Move the dev server over.
     await fs.writeFile(readyMarker(cloneDir), commit);
     let devServer: DevServerRecord | null = null;
-    try {
-      devServer = await startDevServer(deps, designSystemId, slug, manifest);
-    } catch (err) {
-      // The bundle is published, so frames still work without a dev server.
-      log.errorWithCause('hosting: dev server did not start', err, { designSystemId });
+    if (!(await manifestHasDevServer(manifest))) {
+      // No `build.bundler`, so no dev server. One from the previous clone
+      // cannot keep running once that clone is removed below.
+      const running = hosted.get(designSystemId);
+      if (running) {
+        hosted.delete(designSystemId);
+        running.child.kill('SIGTERM');
+      }
+      log.info('hosting: no dev server, because the manifest sets no build.bundler', { designSystemId });
+    } else {
+      try {
+        devServer = await startDevServer(deps, designSystemId, slug, manifest);
+      } catch (err) {
+        // The bundle is published, so frames still work without a dev server.
+        log.errorWithCause('hosting: dev server did not start', err, { designSystemId });
+      }
     }
     await finish({ ok: true, commit, tokenIdToRevoke: tokenId, devServer });
     await removeOtherClones(ROOT, designSystemId, cloneDir);
@@ -243,6 +258,27 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
     await removeFailedClone(ROOT, designSystemId, cloneDir, tempClone);
     await finish({ ok: false, error: message, tokenIdToRevoke: tokenId }).catch(() => {});
   }
+}
+
+/**
+ * Whether a manifest's design system has a dev server: only one that sets
+ * `build.bundler` does (`statecraft design-system serve`). A manifest that
+ * cannot be read gets `true`, so the start reports the real problem.
+ */
+export function manifestDeclaresBundler(manifestText: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(manifestText);
+  } catch {
+    return true;
+  }
+  const bundler = (parsed as { build?: { bundler?: unknown } } | null)?.build?.bundler;
+  return typeof bundler === 'string' && bundler.trim() !== '';
+}
+
+async function manifestHasDevServer(manifest: string): Promise<boolean> {
+  const text = await fs.readFile(manifest, 'utf8').catch(() => null);
+  return text === null ? true : manifestDeclaresBundler(text);
 }
 
 /**
