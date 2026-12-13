@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use statecraft_sync_core::bundle_upload::{upload_and_publish, BundleUpload, UploadAuth};
+use statecraft_sync_core::confined_fs;
 use statecraft_sync_core::convex_client::{
     BuildStateUpdate, ConvexHttpClient, DesignSystemStatus, WorkspaceSummary,
 };
@@ -478,33 +479,14 @@ fn check_image_path(rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Write `bytes` to `rel` under `root`. Refuses a folder or file that is a
-/// symbolic link leading out of the repository.
+/// Write `bytes` to `rel` under `root`. The MCP server runs outside the
+/// agent's sandbox, and the agent can make links in the repository, so no
+/// link on the path is followed: not a linked folder, not a link at the
+/// image's name, and not a link at the temporary file's name
+/// ([`confined_fs::write_file`]).
 fn write_image(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
     check_image_path(rel)?;
-    let target = root.join(rel);
-    let parent = target.parent().context("the path has no folder")?;
-    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let real_parent = parent.canonicalize()?;
-    if !real_parent.starts_with(root) {
-        bail!("the folder leads outside the repository");
-    }
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .context("the path has no file name")?;
-    let dest = real_parent.join(file_name);
-    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            bail!("a link or folder already has this name");
-        }
-    }
-    let tmp = real_parent.join(format!(".{file_name}.statecraft-tmp"));
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        anyhow::anyhow!("writing {rel}: {e}")
-    })
+    confined_fs::write_file(root, rel, bytes, confined_fs::Target::Either, true)
 }
 
 async fn save_handoff_images(
@@ -2162,6 +2144,39 @@ components:
             assert!(write_image(&root, "linked/b.png", b"x").is_err());
             assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_never_redirects_an_image_write() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("App.tsx");
+        std::fs::write(&victim, b"user code").unwrap();
+        std::fs::create_dir_all(root.join("public/images")).unwrap();
+
+        // A link at the temporary name an older version used.
+        symlink(&victim, root.join("public/images/.hero.png.statecraft-tmp")).unwrap();
+        write_image(&root, "public/images/hero.png", b"png").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"user code");
+        assert_eq!(std::fs::read(root.join("public/images/hero.png")).unwrap(), b"png");
+
+        // A link at the image's own name.
+        symlink(&victim, root.join("public/images/logo.png")).unwrap();
+        assert!(write_image(&root, "public/images/logo.png", b"png").is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"user code");
+
+        // A linked parent folder, at the top and deeper down.
+        symlink(outside.path(), root.join("assets")).unwrap();
+        assert!(write_image(&root, "assets/a.png", b"png").is_err());
+        assert!(write_image(&root, "assets/new/a.png", b"png").is_err());
+        symlink(outside.path(), root.join("public/linked")).unwrap();
+        assert!(write_image(&root, "public/linked/sub/a.png", b"png").is_err());
+        let mut left: Vec<_> = std::fs::read_dir(outside.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, vec![std::ffi::OsString::from("App.tsx")]);
     }
 
     #[test]
