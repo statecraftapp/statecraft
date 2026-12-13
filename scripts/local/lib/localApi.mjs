@@ -15,6 +15,8 @@
 //   POST /local/folder-apply          serve a bound folder in apply mode
 //   POST /local/folder-apply/pending  current file-write plan awaiting confirmation
 //   POST /local/folder-apply/respond  approve or decline a pending file-write plan
+//   POST /local/machine/agent-import/respond  approve or decline a coding-agent
+//                                     handoff's changes before they are written
 //
 // Serving, binding and apply run `statecraft local …`, so the deny-list,
 // gitignore pruning, `folder-sources.json` registry, manifest-derived write
@@ -565,6 +567,9 @@ export function createLocalApi({
                   runId,
                   label: typeof payload.label === 'string' ? payload.label : 'folder',
                   files: payload.files.filter((f) => typeof f === 'string'),
+                  newFiles: Array.isArray(payload.newFiles)
+                    ? payload.newFiles.filter((f) => typeof f === 'string')
+                    : [],
                   stdin: child.stdin,
                 });
               }
@@ -681,7 +686,9 @@ export function createLocalApi({
     '/local/folder-apply/pending': async () => {
       const first = pendingApplies.values().next().value;
       return {
-        pending: first ? { runId: first.runId, label: first.label, files: first.files } : null,
+        pending: first
+          ? { runId: first.runId, label: first.label, files: first.files, newFiles: first.newFiles }
+          : null,
       };
     },
     '/local/folder-apply/respond': async (body) => {
@@ -922,7 +929,13 @@ export function createLocalApi({
         const logFd = fs.openSync(path.join(logsDir, 'agent-import.log'), 'a');
         // A new process group, which the coding agent and its children join,
         // so Cancel can stop all of them (`stopAgentRun`).
-        const child = runBin(args, {}, ['ignore', 'pipe', 'pipe'], { detached: true });
+        // Standard input carries the answer to a code handoff's approval
+        // screen (`/local/machine/agent-import/respond`). If it closes,
+        // `run-agent` declines the changes.
+        const child = runBin(args, {}, ['pipe', 'pipe', 'pipe'], { detached: true });
+        child.stdin.on('error', () => {
+          // `run-agent` has exited; there is nothing left to answer.
+        });
         // `child` is cleared when `run-agent` exits. `proc` is kept, since the
         // agent it started may still be running in the group.
         const record = { snapshot: null, child, proc: child, stopping: null };
@@ -994,6 +1007,24 @@ export function createLocalApi({
     '/local/machine/agent-import/status': async (body) => {
       const runId = validId(body.runId, 'run');
       return { run: agentRuns.get(runId)?.snapshot ?? null };
+    },
+    '/local/machine/agent-import/respond': async (body) => {
+      const runId = validId(body.runId, 'run');
+      const decision = body.decision;
+      if (decision !== 'approve' && decision !== 'approve-overwrite' && decision !== 'decline') {
+        throw new ApiError(400, 'Expected decision approve, approve-overwrite or decline');
+      }
+      const record = agentRuns.get(runId);
+      // Only a run that is showing its changes can be answered.
+      if (!record?.child || !record.snapshot?.writeBack) {
+        throw new ApiError(409, 'This run is not waiting for approval');
+      }
+      try {
+        record.child.stdin.write(`${decision}\n`);
+      } catch {
+        throw new ApiError(409, 'This run has ended');
+      }
+      return { ok: true };
     },
     '/local/machine/agent-import/cancel': async (body) => {
       const runId = validId(body.runId, 'run');
