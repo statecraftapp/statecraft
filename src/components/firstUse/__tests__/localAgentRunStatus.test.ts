@@ -30,13 +30,14 @@ test('a declined handoff says so once, with no failed step', () => {
   });
   const phases = derivePhases(snap);
   assert.ok(phases.every((p) => p.state !== 'failed'), JSON.stringify(phases));
-  assert.equal(phases.at(-1)?.state, 'pending');
-  assert.equal(phases.at(-2)?.state, 'done');
+  assert.equal(phases[phases.length - 1].state, 'pending');
+  assert.equal(phases[phases.length - 2].state, 'done');
 });
 
 test('a cancelled handoff still reads as cancelled', () => {
   const snap = handoff({ headline: 'Cancelled.' });
   const status = deriveRunStatus(snap, 'unused');
   assert.equal(status?.lead, 'Cancelled.');
-  assert.equal(derivePhases(snap).at(-1)?.state, 'failed');
+  const phases = derivePhases(snap);
+  assert.equal(phases[phases.length - 1].state, 'failed');
 });
