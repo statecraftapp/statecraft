@@ -71,7 +71,7 @@ import {
   VANISHED_RUN_STATUS,
 } from './lib/runs';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
-import { prReviewChildSource } from './lib/prReviewChildSource';
+import { checkoutRelativePath, prReviewChildSource } from './lib/prReviewChildSource';
 import { readYjsBytesForProject, readYjsIdsForProject } from './lib/yjsRunReads';
 
 // This module is the facade for `runs` rows with `kind: 'prReview'`. Function
@@ -426,7 +426,7 @@ async function upsertPrReviewRun(
     designSystem: Doc<'designSystems'>;
     buildMode: 'worker' | 'runner';
     ephemeralDsRow: Doc<'designSystems'> | null;
-    localCheckout?: { path: string; baseRef: string };
+    localCheckout?: { path: string; baseRef: string; manifestPath?: string };
   },
 ): Promise<{ runId: Id<'runs'>; reused: boolean }> {
     const now = Date.now();
@@ -574,6 +574,9 @@ export const createLocal = mutation({
     designSystemSlug: v.string(),
     scope: v.optional(v.string()),
     codingAgent: v.optional(v.string()),
+    // The design system's `statecraft.yaml`, relative to the checkout. Absent
+    // means the checkout root.
+    manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
@@ -608,6 +611,14 @@ export const createLocal = mutation({
     if (args.scope !== undefined && args.scope.length > MAX_SCOPE_LEN) {
       throwAppError('VALIDATION', { resource: 'pr-review', hint: 'scope-too-long' });
     }
+    const manifestPath = args.manifestPath === undefined ? undefined : checkoutRelativePath(args.manifestPath);
+    if (manifestPath === null) {
+      throwAppError('VALIDATION', {
+        resource: 'pr-review',
+        hint: 'manifest-path',
+        message: 'The manifest must be a file inside the checkout, such as packages/ui/statecraft.yaml.',
+      });
+    }
     const slug = args.designSystemSlug.trim();
     const designSystem = await ctx.db
       .query('designSystems')
@@ -630,7 +641,11 @@ export const createLocal = mutation({
       designSystem,
       buildMode: 'worker',
       ephemeralDsRow: null,
-      localCheckout: { path: checkoutPath, baseRef: args.baseRef.trim() },
+      localCheckout: {
+        path: checkoutPath,
+        baseRef: args.baseRef.trim(),
+        ...(manifestPath && manifestPath !== 'statecraft.yaml' ? { manifestPath } : {}),
+      },
     });
     if (args.codingAgent) {
       await openLocalAgentHandoff(ctx, {
@@ -1657,6 +1672,7 @@ export const spawnDsBuildChild = mutation({
       },
       queuedUserPrompts: [],
       prReviewParentId: runId,
+      ...(run.localCheckout?.manifestPath ? { prReviewManifestPath: run.localCheckout.manifestPath } : {}),
       attemptId: run.attemptId,
       createdAt: now,
       updatedAt: now,

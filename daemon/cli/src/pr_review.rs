@@ -98,6 +98,11 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
         "checkoutPath": checkout.display().to_string(),
         "designSystemSlug": design_system,
     });
+    // The design system build reads the manifest from the checkout, so it
+    // needs the path when the manifest is in a package folder.
+    if let Some(rel) = manifest_path_in_checkout(&checkout, &manifest_path)? {
+        create["manifestPath"] = json!(rel);
+    }
     if let Some(n) = args.pr {
         create["prNumber"] = json!(n);
     }
@@ -172,6 +177,32 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The manifest's path relative to the checkout, written with `/`, or `None`
+/// when it is the checkout's own `statecraft.yaml` or does not exist. A
+/// manifest outside the checkout is an error, because the build reads the
+/// checkout only.
+fn manifest_path_in_checkout(checkout: &Path, manifest: &Path) -> Result<Option<String>> {
+    let Ok(manifest) = manifest.canonicalize() else {
+        return Ok(None);
+    };
+    let checkout = checkout
+        .canonicalize()
+        .with_context(|| format!("reading {}", checkout.display()))?;
+    let rel = manifest.strip_prefix(&checkout).map_err(|_| {
+        anyhow::anyhow!(
+            "{} is not inside the checkout {}. Pass a manifest from this checkout with --manifest.",
+            manifest.display(),
+            checkout.display()
+        )
+    })?;
+    let rel = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((rel != "statecraft.yaml").then_some(rel))
 }
 
 /// Run a git command in `dir` and return its trimmed output.
@@ -333,6 +364,24 @@ mod tests {
         );
         assert_eq!(repo_path_from_url("https://github.com/acme"), None);
         assert_eq!(repo_path_from_url("git@github.com:acme/ui.git"), None);
+    }
+
+    #[test]
+    fn the_manifest_path_is_sent_relative_to_the_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout = dir.path().join("repo");
+        std::fs::create_dir_all(checkout.join("packages/ui")).unwrap();
+        std::fs::write(checkout.join("statecraft.yaml"), "").unwrap();
+        std::fs::write(checkout.join("packages/ui/statecraft.yaml"), "").unwrap();
+        std::fs::write(dir.path().join("outside.yaml"), "").unwrap();
+
+        assert_eq!(
+            manifest_path_in_checkout(&checkout, &checkout.join("packages/ui/statecraft.yaml")).unwrap(),
+            Some("packages/ui/statecraft.yaml".to_string())
+        );
+        assert_eq!(manifest_path_in_checkout(&checkout, &checkout.join("statecraft.yaml")).unwrap(), None);
+        assert_eq!(manifest_path_in_checkout(&checkout, &checkout.join("missing.yaml")).unwrap(), None);
+        assert!(manifest_path_in_checkout(&checkout, &dir.path().join("outside.yaml")).is_err());
     }
 
     #[test]

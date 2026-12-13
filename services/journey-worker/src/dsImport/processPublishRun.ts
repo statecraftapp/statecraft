@@ -33,6 +33,7 @@ import {
   shallowCloneRepo,
 } from '../repoIngest/git.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
+import { checkoutRelativePath, prReviewManifestMissingMessage } from '../../../../convex/lib/prReviewChildSource.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
 import { FOLDER_SETUP_NEEDED_TITLE, STATECRAFT_CLONE_FLAG, localFolderArgs } from './bundlerRunner.js';
 import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
@@ -241,14 +242,16 @@ export async function processPublishRun(
     let manifestPath: string;
     let dsYamlPath: string | undefined;
     if (run.prReviewParentId) {
-      const repoManifest = path.join(cloneDir, 'statecraft.yaml');
+      // `statecraft pr-review --manifest` records the manifest's path when it
+      // is in a package folder, as it is in most monorepos.
+      const manifestRel =
+        run.prReviewManifestPath === undefined ? 'statecraft.yaml' : checkoutRelativePath(run.prReviewManifestPath);
+      const repoManifest = manifestRel === null ? null : path.join(cloneDir, manifestRel);
       try {
+        if (repoManifest === null) throw new Error('outside the checkout');
         await fs.access(repoManifest);
       } catch {
-        await failTerminal(
-          'PR-review DS build requires `statecraft.yaml` at the repo root, but the file is missing in the PR\'s checkout.',
-          'missing_repo_manifest',
-        );
+        await failTerminal(prReviewManifestMissingMessage(run.prReviewManifestPath), 'missing_repo_manifest');
         return;
       }
       manifestPath = repoManifest;

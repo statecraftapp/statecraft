@@ -570,6 +570,9 @@ export interface ClaimedDsRun {
   // skip `--yaml-for-row` (let the daemon derive editor-format yaml from
   // the PR's manifest, same as a human CI publish).
   prReviewParentId?: Id<'runs'>;
+  // Set with `prReviewParentId` when the manifest is not at the checkout
+  // root: its path relative to the checkout.
+  prReviewManifestPath?: string;
   // Surfaced by the `publish` claim so `processPublishRun` can write the
   // statecraft.yaml to disk for the spawned CLI to read. Absent on
   // the analyze claim returns (the analyze loop doesn't need it).

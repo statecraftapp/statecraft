@@ -724,6 +724,10 @@ export const dsImportRunValidator = v.object({
   // advances; (c) `cancelChildren` on the parent cascades cancellation to
   // this row.
   prReviewParentId: v.optional(v.id('runs')),
+  // Set with `prReviewParentId` when the review is of a checkout on this
+  // machine and its manifest is not at the checkout root: the manifest's path
+  // relative to the checkout, such as `packages/ui/statecraft.yaml`.
+  prReviewManifestPath: v.optional(v.string()),
 });
 
 // ── PR review ────────────────────────────────────────────────────────────────
@@ -744,7 +748,11 @@ export const prReviewRunValidator = v.object({
   // Local mode only). The worker reads the change from this folder instead of
   // the host: the diff is the working tree against `baseSha`, and the render
   // runs read the same folder. `baseRef` is the ref the user gave, for display.
-  localCheckout: v.optional(v.object({ path: v.string(), baseRef: v.string() })),
+  // `manifestPath` is the design system's `statecraft.yaml`, relative to the
+  // checkout, when it is not at the root. The design system build reads it.
+  localCheckout: v.optional(
+    v.object({ path: v.string(), baseRef: v.string(), manifestPath: v.optional(v.string()) }),
+  ),
   // The repo, as its host addresses it: `owner/name` on GitHub, a possibly
   // nested path on GitLab. Indexed alongside workspaceId + provider +
   // prNumber for upsert.
