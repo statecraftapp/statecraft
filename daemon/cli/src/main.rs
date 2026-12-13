@@ -524,8 +524,8 @@ EXAMPLES:
     },
     /// Export a Statecraft project to a real repo as a change request: a pull
     /// request on GitHub, a merge request on GitLab (issues #186, #207). An
-    /// agent writes production code matching the repo's conventions, verifies
-    /// it against the repo's own typecheck and lint, and opens the request. It
+    /// agent writes production code matching the repo's conventions, runs the
+    /// repo's declared verify command (see --verify-cmd), and opens the request. It
     /// only ever opens a request and never touches the base branch.
     ///
     /// Server-only. On github.com it needs the server's GitHub App installed
@@ -563,8 +563,10 @@ EXAMPLES:
         /// State id — required when --unit single.
         #[arg(long)]
         state: Option<String>,
-        /// Optional verify command override (e.g. "npm run typecheck").
-        /// Auto-discovered from package.json when omitted.
+        /// Command that checks the change, for example "pnpm run typecheck".
+        /// When omitted, the run uses `install.verifyCommand` from the repo's
+        /// statecraft.yaml. If neither is set, the change is not checked.
+        /// Statecraft never picks a command from package.json script names.
         #[arg(long)]
         verify_cmd: Option<String>,
         /// Allow the agent to edit package.json / lockfiles (off by default).

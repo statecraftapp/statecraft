@@ -1,6 +1,6 @@
 // Export-family tools (issue #186): read_design + the write set
 // (write_file/delete_file/move_file, each gated by the two-gate allow-list) +
-// verify (repo typecheck/lint/build, capped + streak-guarded, cancel-pollable)
+// verify (the declared verify command, capped + streak-guarded, cancel-pollable)
 // + the terminal open_pr (refuses unless the last verify succeeded, then
 // re-validates every staged path before building the commit). Repo-read tools
 // come from ../outbound/repoTools.
@@ -202,7 +202,7 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
   const verify = betaZodTool({
     name: 'verify',
     description:
-      "Run the repo's OWN checks (install → typecheck → lint) against your changes and return the first failure with its errors. Fix the reported files, then verify again. You MUST reach a passing verify before open_pr will accept.",
+      "Install packages, then run the verify command the repo or the handoff declares, and return the first failure with its errors. Fix the reported files, then verify again. If no verify command is declared, verify passes without checking anything and says so. You MUST reach a passing verify before open_pr will accept.",
     inputSchema: z.object({}),
     run: async () => {
       if (ctx.verifyAttempts.count >= MAX_VERIFY_ATTEMPTS) {

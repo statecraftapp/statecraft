@@ -681,6 +681,7 @@ const KNOWN_BUILD_KEYS: &[&str] = &[
     "install.skipInstall",
     "install.registry",
     "install.workspaceBuildCommand",
+    "install.verifyCommand",
     "name",
     "node.manager",
     "node.version",
@@ -3281,6 +3282,12 @@ struct InstallRaw {
     run_install_scripts: bool,
     #[serde(rename = "workspaceBuildCommand", default)]
     workspace_build_command: Option<String>,
+    /// The command a handoff runs to check the agent's change. The build
+    /// does not run it. It is read here only so the unknown-key warning
+    /// does not report it.
+    #[serde(rename = "verifyCommand", default)]
+    #[allow(dead_code)]
+    verify_command: Option<String>,
     /// Scope → registry URL. `default` (or `*`) sets the base registry.
     #[serde(default)]
     registry: std::collections::BTreeMap<String, String>,
@@ -4408,6 +4415,25 @@ mod tests {
             !m.warnings
                 .iter()
                 .any(|w| w.code == "unknown_manifest_key"),
+            "{:?}",
+            m.warnings
+        );
+    }
+
+    #[test]
+    fn install_verify_command_is_not_reported_as_an_unknown_key() {
+        // A handoff reads `install.verifyCommand`. The build does not run it,
+        // but it must not be reported as a typo either.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
+        let path = write_manifest(
+            tmp.path(),
+            "build:\n  entry: ./entry.ts\n  framework: react\n\
+             install:\n  verifyCommand: pnpm run typecheck\n",
+        );
+        let m = load_manifest(&path).unwrap();
+        assert!(
+            !m.warnings.iter().any(|w| w.code == "unknown_manifest_key"),
             "{:?}",
             m.warnings
         );

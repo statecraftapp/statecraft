@@ -800,13 +800,16 @@ export const HandoffModal: React.FC<{
         {writesCode && (
           <Disclosure summary="Options" open={showOptions} onOpenChange={setShowOptions}>
             <Stack gap={3}>
-              <Field label="Verify command (override)" hint="Leave blank to auto-discover from package.json scripts.">
+              <Field
+                label="Verify command"
+                hint="Leave blank to use install.verifyCommand from statecraft.yaml. If neither is set, the change is not checked."
+              >
                 <Input
                   type="text"
                   onPanel
                   value={verifyCommand}
                   onChange={(e) => setVerifyCommand(e.target.value)}
-                  placeholder="(auto: tsc --noEmit → lint)"
+                  placeholder="pnpm run typecheck"
                 />
               </Field>
               <Checkbox

@@ -60,7 +60,7 @@ Where a frame uses \`var(--…)\`, map it back through whatever indirection the 
 ${scopeLine}
 
 ## Finishing
-Write your changes, then run \`verify\`. It runs the repo's own typecheck and lint, not ours. It must pass.
+Write your changes, then run \`verify\`. It runs the verify command the repo declares, not ours. It must pass.
 
 There is no pull request at the end of this run. The verified tree gets built into a preview bundle the designer views their real projects against. If the change can't be expressed cleanly, fail loudly: say what you couldn't do and stop. A preview that renders a plausible approximation risks the designer approving something that was never achievable.`;
 }

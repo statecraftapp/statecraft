@@ -768,6 +768,10 @@ export const DesignSystemYamlZ = z.object({
       skipInstall: z.boolean().optional(),
       runInstallScripts: z.boolean().optional(),
       workspaceBuildCommand: z.string().optional(),
+      // The command a handoff runs to check the agent's change, for example
+      // `pnpm run typecheck`. With none set, and none passed with the
+      // handoff, the change is not checked.
+      verifyCommand: z.string().optional(),
       /**
        * Scope → registry URL (issue #278). `default` (or `*`) sets the base
        * registry; anything else is a scope, with a leading `@` optional.

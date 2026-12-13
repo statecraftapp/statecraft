@@ -1,7 +1,8 @@
 // Verify the agent's generated code against the repo's own toolchain (issue
 // #186). Runs the package manager the repo declares to install deps, without
-// lifecycle scripts by default since they are arbitrary code, then typecheck,
-// lint and optionally build, returning the first failure classified. It runs
+// lifecycle scripts by default since they are arbitrary code, then the verify
+// commands the repo or the handoff declares, returning the first failure
+// classified. With no declared command it skips, and installs nothing. It runs
 // only in a temporary clone or copy, never in the user's own folder. `spawnAndCollect` /
 // `stripAnsi` / `tailLines` are copied from dsImport/bundlerRunner.ts.
 
@@ -126,15 +127,6 @@ export interface VerifyResult {
   classifiedError?: string;
   hint?: string;
   stderrTail?: string;
-}
-
-async function exists(p: string): Promise<boolean> {
-  try {
-    await fs.stat(p);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 export type PackageManagerName = 'npm' | 'pnpm' | 'yarn' | 'bun';
@@ -300,18 +292,29 @@ async function probePackageManagerVersion(bin: string, prefix: string[], cwd: st
   }
 }
 
-async function readScripts(repoRoot: string): Promise<Record<string, string>> {
-  try {
-    const raw = await fs.readFile(path.join(repoRoot, 'package.json'), 'utf8');
-    const pkg = JSON.parse(raw) as { scripts?: Record<string, string> };
-    return pkg.scripts ?? {};
-  } catch {
-    return {};
-  }
+/** What to add so Statecraft knows how to check a change. */
+export const VERIFY_COMMAND_MISSING_FIX =
+  'Add `install.verifyCommand` to statecraft.yaml, for example `pnpm run typecheck`, or pass a verify command with the handoff.';
+
+/**
+ * The commands verify runs. They come from, in order:
+ *
+ * 1. The verify command passed with the handoff.
+ * 2. `install.verifyCommand` in statecraft.yaml.
+ *
+ * Statecraft never picks commands from package.json script names or from
+ * which config files exist. With nothing declared, verify runs nothing.
+ */
+export async function declaredVerifyCommands(repoRoot: string, overrideCommands?: string[]): Promise<string[]> {
+  const fromOverride = (overrideCommands ?? []).map((c) => c.trim()).filter(Boolean);
+  if (fromOverride.length > 0) return fromOverride;
+  const install = await readManifestInstall(repoRoot);
+  const cmd = typeof install.verifyCommand === 'string' ? install.verifyCommand.trim() : '';
+  return cmd ? [cmd] : [];
 }
 
-// Turn a discovered/override command into an argv for spawn. Override commands
-// are arbitrary shell strings, so route them through `sh -c`.
+// Turn a declared command into an argv for spawn. Declared commands are
+// arbitrary shell strings, so route them through `sh -c`.
 function shellArgv(cmd: string): { bin: string; args: string[] } {
   return { bin: 'sh', args: ['-c', cmd] };
 }
@@ -331,6 +334,16 @@ export async function runVerify(args: {
       phase: 'install',
       classifiedError: 'not_a_copy',
       hint: `Verify installs packages only in a clone or copy of the repository that Statecraft made. ${repoRoot} is not one, so nothing was installed.`,
+    };
+  }
+
+  // With no declared command there is nothing to check, so skip the install too.
+  const verifyCommands = await declaredVerifyCommands(repoRoot, overrideCommands);
+  if (verifyCommands.length === 0) {
+    return {
+      ok: true,
+      phase: 'none',
+      hint: `Statecraft did not check the change, because no verify command is declared. ${VERIFY_COMMAND_MISSING_FIX}`,
     };
   }
 
@@ -379,37 +392,8 @@ export async function runVerify(args: {
     };
   }
 
-  // 2. Build the command list.
-  const commands: Array<{ phase: VerifyResult['phase']; bin: string; args: string[]; label: string }> = [];
-  if (overrideCommands && overrideCommands.length > 0) {
-    for (const cmd of overrideCommands) {
-      const { bin, args: a } = shellArgv(cmd);
-      commands.push({ phase: 'command', bin, args: a, label: cmd });
-    }
-  } else {
-    const scripts = await readScripts(repoRoot);
-    // typecheck: prefer a `typecheck` script, else tsc --noEmit if TS is present.
-    if (scripts.typecheck && runner) {
-      commands.push({ phase: 'typecheck', bin: runner.bin, args: [...runner.prefix, 'run', 'typecheck'], label: `${pm} run typecheck` });
-    } else if (await exists(path.join(repoRoot, 'tsconfig.json'))) {
-      const { bin, args: a } = shellArgv('npx --no-install tsc --noEmit');
-      commands.push({ phase: 'typecheck', bin, args: a, label: 'tsc --noEmit' });
-    }
-    // lint second.
-    if (scripts.lint && runner) {
-      commands.push({ phase: 'lint', bin: runner.bin, args: [...runner.prefix, 'run', 'lint'], label: `${pm} run lint` });
-    }
-    // Full build is intentionally not run by default (slow, side-effectful);
-    // it's only reached via an explicit verify-command override.
-  }
-
-  if (commands.length === 0) {
-    return {
-      ok: true,
-      phase: 'none',
-      hint: 'No typecheck/lint discovered — install succeeded but there was nothing to verify. Consider passing a verify command.',
-    };
-  }
+  // 2. Build the command list from the declared commands only.
+  const commands = verifyCommands.map((cmd) => ({ phase: 'command' as const, ...shellArgv(cmd), label: cmd }));
 
   // 3. Run in order; first failure wins.
   for (const c of commands) {

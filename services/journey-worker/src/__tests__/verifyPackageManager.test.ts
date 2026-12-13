@@ -6,6 +6,8 @@ import test, { after } from 'node:test';
 
 import {
   PACKAGE_MANAGER_MISSING_FIX,
+  VERIFY_COMMAND_MISSING_FIX,
+  declaredVerifyCommands,
   installArgsFor,
   isTemporaryCopy,
   packageManagerCommand,
@@ -73,7 +75,7 @@ test('a lockfile with no declared package manager is still a failure', async () 
     await markWorkerCopy(dir);
     const res = await resolveDeclaredPackageManager(dir);
     assert.ok(!res.ok, lockfile);
-    const verify = await runVerify({ repoRoot: dir, allowDependencyChanges: false });
+    const verify = await runVerify({ repoRoot: dir, overrideCommands: ['true'], allowDependencyChanges: false });
     assert.equal(verify.ok, false);
     assert.equal(verify.classifiedError, 'package_manager_not_set', lockfile);
   }
@@ -108,4 +110,34 @@ test('a folder under the temp folder is not a copy unless the worker made it', a
   assert.equal(await isTemporaryCopy(path.join(copy, 'packages/ui')), true);
   unmarkWorkerCopy(copy);
   assert.equal(await isTemporaryCopy(copy), false);
+});
+
+test('verify commands come from the handoff, then install.verifyCommand, never from script names', async () => {
+  const dir = repo({
+    'statecraft.yaml': 'install:\n  packageManager: pnpm\n  verifyCommand: pnpm run check:types\n',
+    'package.json': '{"scripts":{"typecheck":"tsc","lint":"eslint ."}}',
+  });
+  assert.deepEqual(await declaredVerifyCommands(dir), ['pnpm run check:types']);
+  assert.deepEqual(await declaredVerifyCommands(dir, ['  npm test  ']), ['npm test']);
+  assert.deepEqual(await declaredVerifyCommands(dir, ['  ']), ['pnpm run check:types']);
+
+  const scriptsOnly = repo({
+    'package.json': '{"packageManager":"pnpm@10.4.1","scripts":{"typecheck":"tsc","lint":"eslint ."}}',
+    'tsconfig.json': '{}',
+  });
+  assert.deepEqual(await declaredVerifyCommands(scriptsOnly), []);
+});
+
+test('with no verify command declared, verify skips, installs nothing and says how to add one', async () => {
+  // No package manager is declared either. A skip must not fail on that.
+  const dir = repo({
+    'package.json': '{"scripts":{"typecheck":"exit 1","lint":"exit 1"}}',
+    'tsconfig.json': '{}',
+  });
+  await markWorkerCopy(dir);
+  const res = await runVerify({ repoRoot: dir, allowDependencyChanges: false });
+  assert.equal(res.ok, true);
+  assert.equal(res.phase, 'none');
+  assert.ok(res.hint?.includes(VERIFY_COMMAND_MISSING_FIX), res.hint);
+  unmarkWorkerCopy(dir);
 });
