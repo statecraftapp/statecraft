@@ -45,7 +45,7 @@ import {
   removeLocalBuildDirIfEnded,
   localFolderPathFor,
   localScratchDir,
-  prepareLocalScratch,
+  ignoreLocalScratch,
   resolveLocalFolder,
 } from '../localFolder.js';
 import { workerCacheDir } from '../config.js';
@@ -277,6 +277,7 @@ export async function processPublishRun(
     }
 
     // -- Spawn the real `statecraft publish` --------------------------------
+    let localScratch: string | undefined;
     const args = buildPublishArgs(
       manifestPath,
       dsYamlPath,
@@ -285,9 +286,10 @@ export async function processPublishRun(
     );
     if (buildDir) {
       const installCwd = run.proposedConfig?.installCwd;
-      const scratch = localScratchDir(cloneDir, typeof installCwd === 'string' ? installCwd : undefined);
-      await prepareLocalScratch(cloneDir, scratch);
-      args.push(...localFolderArgs(cloneDir, scratch));
+      // The CLI creates the scratch, and only after its check for a folder
+      // that needs setting up. Nothing is written to the folder before that.
+      localScratch = localScratchDir(cloneDir, typeof installCwd === 'string' ? installCwd : undefined);
+      args.push(...localFolderArgs(cloneDir, localScratch));
     } else {
       // The worker's own clone or materialized copy, never the user's folder.
       args.push(STATECRAFT_CLONE_FLAG);
@@ -301,6 +303,7 @@ export async function processPublishRun(
     const result = await spawnAndCollect(BIN, args, cloneDir, minted.token, {
       timeoutMs: PUBLISH_TIMEOUT_MS,
     });
+    if (localScratch) await ignoreLocalScratch(cloneDir, localScratch).catch(() => false);
 
     if (result.kind === 'timeout') {
       await failTerminal(

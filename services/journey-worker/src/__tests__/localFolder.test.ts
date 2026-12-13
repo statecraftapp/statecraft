@@ -21,7 +21,7 @@ import {
   localFolderPathFor,
   localBuildDir,
   localScratchDir,
-  prepareLocalScratch,
+  ignoreLocalScratch,
   removeLocalBuildDirIfEnded,
   resolveLocalFolder,
   runHasEnded,
@@ -161,7 +161,9 @@ test('the build scratch sits in the folder, under installCwd when it is inside',
 test('the build scratch is ignored by git without changing .gitignore', async () => {
   const root = makeRepo();
   const scratch = localScratchDir(root);
-  await prepareLocalScratch(root, scratch);
+  // The CLI creates the scratch after its setup check.
+  mkdirSync(scratch, { recursive: true });
+  assert.equal(await ignoreLocalScratch(root, scratch), false);
   assert.equal(readFileSync(path.join(root, '.statecraft-live-build/.gitignore'), 'utf8'), '*\n');
   assert.equal(readFileSync(path.join(root, '.gitignore'), 'utf8'), 'ignored.txt\n');
   const status = execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { cwd: root }).toString();
@@ -171,11 +173,21 @@ test('the build scratch is ignored by git without changing .gitignore', async ()
 
   // A scratch base whose own ignore file does not cover it goes in the exclude file.
   writeFileSync(path.join(root, '.statecraft-live-build/.gitignore'), '');
-  await prepareLocalScratch(root, scratch);
-  await prepareLocalScratch(root, scratch);
+  assert.equal(await ignoreLocalScratch(root, scratch), true);
+  assert.equal(await ignoreLocalScratch(root, scratch), false);
   const lines = readFileSync(exclude, 'utf8').split('\n').filter((l) => l === '/.statecraft-live-build/');
   assert.equal(lines.length, 1);
   assert.equal(readFileSync(path.join(root, '.gitignore'), 'utf8'), 'ignored.txt\n');
+});
+
+test('with no scratch from the CLI, nothing is written to the folder or its git settings', async () => {
+  const root = makeRepo();
+  const exclude = path.join(root, '.git/info/exclude');
+  const before = readFileSync(exclude, 'utf8');
+  assert.equal(await ignoreLocalScratch(root, localScratchDir(root, 'src')), false);
+  assert.equal(existsSync(path.join(root, '.statecraft-live-build')), false);
+  assert.equal(existsSync(path.join(root, 'src/.statecraft-live-build')), false);
+  assert.equal(readFileSync(exclude, 'utf8'), before);
 });
 
 test('a run that ends removes its build directory, whatever the outcome', async () => {

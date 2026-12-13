@@ -42,6 +42,7 @@ import { isPrunedRel, isSensitiveRel, normalizeRel } from './folderFilter.js';
 import { wrapUntrusted } from './untrusted.js';
 import { markWorkerCopy, unmarkWorkerCopy } from './workerCopies.js';
 import { resolveInside } from './pathInside.js';
+import { log } from './log.js';
 
 /** A text read of a file bigger than this is refused, as the daemon does. */
 const MAX_TEXT_READ_BYTES = 2_000_000;
@@ -522,31 +523,38 @@ export function localScratchDir(root: string, installCwd?: string): string {
 }
 
 /**
- * Create the scratch and make sure git ignores it.
+ * Make sure git ignores the scratch that `statecraft publish` created.
  *
- * The scratch base gets a `.gitignore` holding `*`, which is what the daemon
- * writes there too. If git still does not ignore the scratch, its path is
- * added to the repository's own `.git/info/exclude`. The repository's
- * `.gitignore` is never changed.
+ * The CLI creates the scratch only after its check for a folder that needs
+ * setting up, so this runs after the CLI and creates nothing itself. When the
+ * scratch does not exist, for example because the CLI stopped with "Folder
+ * needs setting up", it does nothing.
+ *
+ * The CLI writes a `.gitignore` holding `*` in the scratch base. If git still
+ * does not ignore the scratch, its path is added to the repository's own
+ * `.git/info/exclude`, and the worker log says so. The repository's
+ * `.gitignore` is never changed. Returns true when it changed the exclude file.
  */
-export async function prepareLocalScratch(root: string, scratch: string): Promise<void> {
+export async function ignoreLocalScratch(root: string, scratch: string): Promise<boolean> {
   const base = path.dirname(scratch);
-  await fs.mkdir(scratch, { recursive: true });
+  if (!(await fs.access(scratch).then(() => true, () => false))) return false;
   const seed = path.join(base, '.gitignore');
   if (!(await fs.access(seed).then(() => true, () => false))) {
     await fs.writeFile(seed, '*\n', 'utf8');
   }
-  if (!(await insideGitWorkTree(root))) return;
+  if (!(await insideGitWorkTree(root))) return false;
   const probe = path.join(scratch, 'bundle.js');
   const checked = await runGit(root, ['check-ignore', '-q', '--no-index', probe]);
-  if (checked.code === 0) return;
+  if (checked.code === 0) return false;
   const where = await runGit(root, ['rev-parse', '--git-path', 'info/exclude']);
-  if (where.code !== 0) return;
+  if (where.code !== 0) return false;
   const exclude = path.resolve(root, where.stdout.toString().trim());
   const rel = path.relative(root, base).split(path.sep).join('/');
   const current = await fs.readFile(exclude, 'utf8').catch(() => '');
   const line = `/${rel}/`;
-  if (current.split('\n').some((l) => l.trim() === line)) return;
+  if (current.split('\n').some((l) => l.trim() === line)) return false;
   await fs.mkdir(path.dirname(exclude), { recursive: true });
   await fs.appendFile(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, 'utf8');
+  log.info('local folder: added the build scratch to .git/info/exclude', { exclude, line });
+  return true;
 }

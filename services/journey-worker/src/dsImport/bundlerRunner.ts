@@ -27,7 +27,7 @@ import {
   type FreeIdentifierScan,
 } from './freeIdentifiers.js';
 import { componentInsertSnippet, renderCiBuildBlocks } from './manifest.js';
-import { localScratchDir, prepareLocalScratch } from '../localFolder.js';
+import { ignoreLocalScratch, localScratchDir } from '../localFolder.js';
 import { resolveInside } from '../pathInside.js';
 import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
 import type {
@@ -306,7 +306,8 @@ export async function runDryBuild(opts: {
       ? localScratchDir(opts.repoRoot, opts.proposedConfig.installCwd)
       : undefined;
     if (localScratch) {
-      await prepareLocalScratch(opts.repoRoot, localScratch);
+      // The CLI creates the scratch, and only after its check for a folder
+      // that needs setting up. Nothing is written to the folder before that.
       args.push(...localFolderArgs(opts.repoRoot, localScratch));
     } else {
       // The worker's own clone or materialized copy, never the user's folder.
@@ -326,6 +327,7 @@ export async function runDryBuild(opts: {
       opts.signal,
     );
     const completedAtMs = Date.now();
+    if (localScratch) await ignoreLocalScratch(opts.repoRoot, localScratch).catch(() => false);
 
     if (result.kind === 'timeout') {
       // Surface the tail of stderr so the agent (and the user) can see
