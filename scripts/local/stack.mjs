@@ -44,7 +44,7 @@ import { exportJWK, exportPKCS8, generateKeyPair } from 'jose';
 import { issueAdminKey } from './lib/adminKey.mjs';
 import { ensureBackendBinary } from './lib/backendBinary.mjs';
 import { pushFunctions, runMutation, runQuery, setEnv, waitForBackend } from './lib/convexApi.mjs';
-import { defaultDataDir, layout } from './lib/paths.mjs';
+import { defaultDataDir, layout, workerDirEnv, workerDirs } from './lib/paths.mjs';
 import { securityHeaders } from './lib/csp.mjs';
 import { createLocalApi } from './lib/localApi.mjs';
 import { scrubArgv } from './lib/scrubArgv.mjs';
@@ -325,23 +325,27 @@ function workerIdentity() {
 }
 
 /**
- * Let the worker reach its own folder on the data volume and nothing else
- * there. Everything else in the data directory becomes owner-only, then the
- * directory itself lets other users pass through to a path they already know,
- * but not list it. New files the stack writes are owner-only too.
+ * Let the worker reach its own folders on the data volume (`workerDirs`) and
+ * nothing else there. Everything else in the data directory becomes
+ * owner-only, then the directory itself lets other users pass through to a
+ * path they already know, but not list it. New files the stack writes are
+ * owner-only too.
  */
-function shareHostedWithWorker(p) {
+function shareWorkerDirsWithWorker(p) {
   const worker = workerIdentity();
   if (worker.uid === undefined) return;
   process.umask(0o077);
+  const own = new Set(workerDirs(p));
   for (const name of fs.readdirSync(p.dataDir)) {
     const file = path.join(p.dataDir, name);
-    if (file === p.hosted) continue;
+    if (own.has(file)) continue;
     const stat = fs.lstatSync(file);
     if (!stat.isSymbolicLink()) fs.chmodSync(file, stat.mode & 0o700);
   }
-  fs.chownSync(p.hosted, worker.uid, worker.gid);
-  fs.chmodSync(p.hosted, 0o700);
+  for (const dir of own) {
+    fs.chownSync(dir, worker.uid, worker.gid);
+    fs.chmodSync(dir, 0o700);
+  }
   fs.chmodSync(p.dataDir, 0o711);
 }
 
@@ -539,10 +543,10 @@ async function main() {
   fs.mkdirSync(p.convexDir, { recursive: true });
   // Only this user may read the data directory: the database, its files and
   // secrets.json are all under it. On a server the worker runs as someone
-  // else, and may reach only its own folder (`shareHostedWithWorker`).
+  // else, and may reach only its own folders (`shareWorkerDirsWithWorker`).
   fs.chmodSync(p.dataDir, 0o700);
-  fs.mkdirSync(p.hosted, { recursive: true });
-  if (opts.server) shareHostedWithWorker(p);
+  for (const dir of workerDirs(p)) fs.mkdirSync(dir, { recursive: true });
+  if (opts.server) shareWorkerDirsWithWorker(p);
 
   // One stack per data directory. A second start reports the running one.
   // A stack.json whose launcher is gone was left by a launcher that did not
@@ -744,7 +748,9 @@ async function main() {
         ...(server ? { FOLDER_RELAY_URL: internalRelayUrl } : {}),
         STATECRAFT_APP_URL: editorOrigin,
         STATECRAFT_BIN: process.env.STATECRAFT_BIN ?? 'statecraft',
-        STATECRAFT_HOSTED_DIR: p.hosted,
+        // The worker's folders under this stack's data directory. A Local
+        // stack and a team server on one machine each keep their own clones.
+        ...workerDirEnv(p),
         NODE_ENV: 'production',
         // Browsers reach dev servers through the front port's `/dev/` route.
         ...(server ? { STATECRAFT_DEV_SERVER_PROXY: '1' } : {}),
@@ -754,15 +760,13 @@ async function main() {
               WORKER_OPERATOR_ENV.filter((k) => process.env[k]?.trim()).map((k) => [k, process.env[k].trim()]),
             )
           : {}),
-        // On one machine the worker reads chosen folders from disk, keeps
-        // clones in the data directory, and runs git, gh and glab with the
-        // user's own sign-ins, SSH agent and git config. A team server passes
-        // none of these.
+        // On one machine the worker reads chosen folders from disk and runs
+        // git, gh and glab with the user's own sign-ins, SSH agent and git
+        // config. A team server passes none of these.
         ...(server
           ? {}
           : {
               LOCAL_SINGLE_USER: '1',
-              STATECRAFT_CACHE_DIR: p.cache,
               ...localUserEnv({ server }),
             }),
         // The shared fallback key, if the operator set one. The worker strips

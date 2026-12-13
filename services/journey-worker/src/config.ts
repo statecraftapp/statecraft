@@ -87,8 +87,9 @@ export function runsHosting(config: Pick<WorkerConfig, 'exitAfterIdleMs' | 'loca
 /**
  * The worker's own directory for things it keeps between runs: repository
  * clones and design-system build output. Never inside a user's folder.
- * `STATECRAFT_CACHE_DIR` when the launcher sets it, otherwise a folder in the
- * system temp directory.
+ * The stack sets `STATECRAFT_CACHE_DIR` to `<data dir>/cache`, so a Local
+ * stack and a team server on one machine each keep their own clones. A worker
+ * started without the stack uses a folder in the system temp directory.
  */
 export function workerCacheDir(): string {
   const v = process.env.STATECRAFT_CACHE_DIR;
