@@ -26,8 +26,11 @@
 //! daemon detects this on next reconcile, logs a hand-off hint, and skips the
 //! entry rather than silently dropping the registration.
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nix::fcntl::{Flock, FlockArg};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -73,19 +76,77 @@ pub fn registry_path() -> Result<PathBuf> {
 /// Read the registry. An entry with no manifest path takes it from the old
 /// per-repo file, and the registry is saved with it.
 pub fn read() -> Result<Vec<RegistryEntry>> {
-    let path = registry_path()?;
+    read_at(&registry_path()?)
+}
+
+/// [`read`] for the registry at `path`. The file is replaced in one rename,
+/// so a read never sees half a file and needs no lock. Only the move from the
+/// old per-repo files writes, and it takes the lock and reads again first, so
+/// it cannot overwrite an entry another process has just added.
+fn read_at(path: &Path) -> Result<Vec<RegistryEntry>> {
+    let parsed = read_file(path)?;
+    if !parsed.iter().any(|e| e.manifest_path.is_none()) {
+        return Ok(parsed);
+    }
+    let mut out = parsed;
+    let saved = update_at(path, |entries| {
+        let changed = migrate_from_old_files(entries);
+        out = entries.clone();
+        changed
+    });
+    if let Err(err) = saved {
+        tracing::warn!("saving manifest paths moved from .statecraft/live.json: {err:#}");
+        migrate_from_old_files(&mut out);
+    }
+    Ok(out)
+}
+
+/// The entries in the file at `path`, as they are. No file means none.
+fn read_file(path: &Path) -> Result<Vec<RegistryEntry>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-    let mut parsed: Vec<RegistryEntry> = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parsing {}", path.display()))?;
-    if migrate_from_old_files(&mut parsed) {
-        if let Err(err) = write(&parsed) {
-            tracing::warn!("saving manifest paths moved from .statecraft/live.json: {err:#}");
-        }
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Hold the registry's lock file, `live-sources.json.lock`, until the value is
+/// dropped. `flock` is released by the kernel when the process exits, so a
+/// crash never leaves it held. `None` when the lock cannot be taken, for
+/// example on a filesystem without `flock`: the change then goes ahead
+/// unlocked rather than not at all.
+fn lock(path: &Path) -> Option<Flock<File>> {
+    let lock_path = path.with_extension("json.lock");
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|err| tracing::debug!("registry lock: opening {} failed: {err}", lock_path.display()))
+        .ok()?;
+    Flock::lock(file, FlockArg::LockExclusive)
+        .map_err(|(_, errno)| tracing::debug!("registry lock: flock failed: {errno}"))
+        .ok()
+}
+
+/// Read, change and save the registry at `path` under its lock, so two
+/// processes that change it at once both keep their change. `change` returns
+/// whether it changed anything. The file is saved only when it did.
+fn update_at(path: &Path, change: impl FnOnce(&mut Vec<RegistryEntry>) -> bool) -> Result<bool> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    Ok(parsed)
+    let _lock = lock(path);
+    let mut entries = read_file(path)?;
+    // Entries written by an older version get their manifest path here too,
+    // so a change never saves an entry that is missing one it could have.
+    let migrated = migrate_from_old_files(&mut entries);
+    let changed = change(&mut entries);
+    if changed || migrated {
+        write_at(path, &entries)?;
+    }
+    Ok(changed)
 }
 
 /// Fill in `manifest_path` and `created_at` from the old
@@ -103,28 +164,51 @@ pub fn migrate_from_old_files(entries: &mut [RegistryEntry]) -> bool {
     changed
 }
 
+/// Replace the whole registry. Prefer a change made under the lock, such as
+/// [`upsert`] or [`remove`].
 pub fn write(entries: &[RegistryEntry]) -> Result<()> {
-    let path = registry_path()?;
+    write_at(&registry_path()?, entries)
+}
+
+/// Write to a new file beside the registry, then rename it into place. A
+/// reader sees the old file or the new one, never half of either.
+fn write_at(path: &Path, entries: &[RegistryEntry]) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
     let body = serde_json::to_string_pretty(entries).context("serializing registry")?;
-    fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
+    let tmp = path.with_extension(format!(
+        "json.tmp-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, body).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        err
+    }).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
 }
 
 /// Insert or replace by `(workspaceId, slug)`.
 pub fn upsert(entry: RegistryEntry) -> Result<()> {
-    let mut entries = read()?;
-    if let Some(existing) = entries
-        .iter_mut()
-        .find(|e| e.workspace_id == entry.workspace_id && e.slug == entry.slug)
-    {
-        *existing = entry;
-    } else {
-        entries.push(entry);
-    }
-    write(&entries)
+    upsert_at(&registry_path()?, entry)
+}
+
+fn upsert_at(path: &Path, entry: RegistryEntry) -> Result<()> {
+    update_at(path, |entries| {
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|e| e.workspace_id == entry.workspace_id && e.slug == entry.slug)
+        {
+            *existing = entry;
+        } else {
+            entries.push(entry);
+        }
+        true
+    })?;
+    Ok(())
 }
 
 /// Subset matching a workspace — what the daemon's startup reconcile uses to
@@ -146,25 +230,22 @@ pub fn find(workspace_id: &str, slug: &str) -> Result<Option<RegistryEntry>> {
 /// Remove the entry for `(workspaceId, slug)`. No-op if not registered.
 /// Returned `bool` says whether something was actually removed.
 pub fn remove(workspace_id: &str, slug: &str) -> Result<bool> {
-    let mut entries = read()?;
-    let before = entries.len();
-    entries.retain(|e| !(e.workspace_id == workspace_id && e.slug == slug));
-    let removed = entries.len() != before;
-    if removed {
-        write(&entries)?;
-    }
-    Ok(removed)
+    update_at(&registry_path()?, |entries| {
+        let before = entries.len();
+        entries.retain(|e| !(e.workspace_id == workspace_id && e.slug == slug));
+        entries.len() != before
+    })
 }
 
 /// Old `<repo>/.statecraft/live.json` files the user has not been told about,
 /// one per repo. Marks every entry in those repos as told, so each file is
 /// named once. The files are left in place.
 pub fn old_files_to_mention() -> Result<Vec<PathBuf>> {
-    let mut entries = read()?;
-    let found = take_old_files_to_mention(&mut entries);
-    if !found.is_empty() {
-        write(&entries)?;
-    }
+    let mut found = Vec::new();
+    update_at(&registry_path()?, |entries| {
+        found = take_old_files_to_mention(entries);
+        !found.is_empty()
+    })?;
     Ok(found)
 }
 
@@ -267,6 +348,54 @@ mod tests {
         assert!(entries.iter().all(|e| e.old_file_mentioned));
         assert!(take_old_files_to_mention(&mut entries).is_empty());
         assert!(root.join(".statecraft/live.json").exists(), "the old file is left in place");
+    }
+
+    /// Two processes that register at once both keep their entry. Threads
+    /// with their own file handles stand in for the processes: `flock` locks
+    /// per open file, so it blocks between them the same way.
+    #[test]
+    fn registrations_made_at_once_are_all_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(REGISTRY_FILENAME);
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        let mut e = entry(Path::new("/r"), "ws", &format!("ui-{i}-{j}"));
+                        e.manifest_path = Some("./statecraft.yaml".into());
+                        upsert_at(&path, e).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(read_at(&path).unwrap().len(), 80);
+        // Every write went through a temporary file that was renamed into place.
+        let left: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// A read that moves manifest paths over from the old per-repo files saves
+    /// them, and keeps an entry added since the file was first read.
+    #[test]
+    fn the_move_from_old_files_saves_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        write_old_file(&root, OLD);
+        let path = tmp.path().join(REGISTRY_FILENAME);
+        write_at(&path, &[entry(&root, "ws_a", "ui")]).unwrap();
+        let read = read_at(&path).unwrap();
+        assert_eq!(read[0].manifest_path.as_deref(), Some("./packages/ui/statecraft.yaml"));
+        // Saved, so the old file is not needed again.
+        assert_eq!(read_file(&path).unwrap()[0].manifest_path.as_deref(), Some("./packages/ui/statecraft.yaml"));
     }
 
     #[test]
