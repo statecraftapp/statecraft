@@ -688,14 +688,62 @@ fn packages_not_installed_by_statecraft_hint(install_cwd: &Path, install: &Insta
     ))
 }
 
-/// Add [`packages_not_installed_by_statecraft_hint`] to a failed build. Errors
-/// about setting up the folder, Node or the package manager already say what
-/// to do, so they are left as they are.
+/// The package a build error says it cannot find, when no `node_modules`
+/// folder from `install_cwd` upwards has it. That is the evidence that the
+/// install is missing or stopped part way. `None` for any other error: a
+/// relative or absolute path, a package that is installed but not built, or a
+/// failure that has nothing to do with packages.
+fn package_missing_from_install(text: &str, install_cwd: &Path) -> Option<String> {
+    const OPENERS: [(&str, char); 6] = [
+        ("Cannot find package '", '\''),
+        ("Cannot find module '", '\''),
+        ("Could not resolve \"", '"'),
+        ("Failed to resolve import \"", '"'),
+        ("failed to resolve import \"", '"'),
+        ("Can't resolve '", '\''),
+    ];
+    for (opener, close) in OPENERS {
+        for (idx, _) in text.match_indices(opener) {
+            let rest = &text[idx + opener.len()..];
+            let Some(end) = rest.find(close) else { continue };
+            let spec = &rest[..end];
+            if spec.is_empty() || spec.starts_with('.') || spec.starts_with('/') || spec.contains(':') || spec.contains('\\') {
+                continue;
+            }
+            let mut parts = spec.split('/');
+            let first = parts.next().unwrap_or_default();
+            let name = if first.starts_with('@') {
+                match parts.next() {
+                    Some(second) if !second.is_empty() => format!("{first}/{second}"),
+                    _ => continue,
+                }
+            } else {
+                first.to_string()
+            };
+            let installed = install_cwd
+                .ancestors()
+                .any(|dir| dir.join("node_modules").join(&name).exists());
+            if !installed {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Add [`packages_not_installed_by_statecraft_hint`] to a failed build, and
+/// offer the install command, only when the error names a package that is
+/// not installed. Any other failure keeps its own message, because the
+/// install would not fix it. Errors about setting up the folder, Node or the
+/// package manager already say what to do, so they are left as they are.
 fn with_install_hint(mut err: ImportError, hint: Option<String>, install_cwd: &Path, install: &InstallOverrides) -> ImportError {
     let Some(hint) = hint else { return err };
     if [FOLDER_SETUP_NEEDED_TITLE, PACKAGE_MANAGER_MISSING_TITLE, NODE_NOT_SET_TITLE].contains(&err.title.as_str()) {
         return err;
     }
+    let text = format!("{}\n{}", err.title, err.detail);
+    let Some(missing) = package_missing_from_install(&text, install_cwd) else { return err };
+    let hint = format!("The build could not find `{missing}`, and it is not in node_modules. {hint}");
     err.suggestion = Some(match err.suggestion.take() {
         Some(s) if !s.trim().is_empty() => format!("{s}\n\n{hint}"),
         _ => hint,
@@ -16080,6 +16128,30 @@ mod leave_repo_unchanged_tests {
         let err = with_install_hint(failed, Some(hint.clone()), dir, &user);
         assert!(err.suggestion.as_deref().unwrap().contains(&hint));
         assert_eq!(err.command.map(|c| c.command).as_deref(), Some("corepack yarn install"));
+
+        // Failures the install would not fix keep their own message and get
+        // no Run button: a config that could not load because a workspace
+        // package is not built, a Node built-in in the bundle, and a package
+        // that is installed.
+        let built_in = format!("Cannot find module '{}/internal/vite-config/dist/index.mjs'", dir.display());
+        for detail in [
+            built_in.as_str(),
+            "The bundle imports `node:http`, from `../data-provider/dist/index.mjs`.",
+            "Could not resolve \"react\" from \"src/a.tsx\"",
+            "Could not resolve \"react/jsx-runtime\" from \"src/a.tsx\"",
+            "Could not resolve \"./missing\" from \"src/a.tsx\"",
+        ] {
+            let other = with_install_hint(ImportError::plain("Vite build failed", detail), Some(hint.clone()), dir, &user);
+            assert_eq!(other.suggestion, None, "{detail}");
+            assert!(other.command.is_none(), "{detail}");
+        }
+        let scoped = with_install_hint(
+            ImportError::plain("Vite build failed", "Cannot find package '@acme/ui' imported from /x/vite.config.mjs"),
+            Some(hint.clone()),
+            dir,
+            &user,
+        );
+        assert!(scoped.suggestion.as_deref().unwrap().contains("could not find `@acme/ui`"));
 
         // Setup errors already say what to do.
         let setup = ImportError::plain(FOLDER_SETUP_NEEDED_TITLE, "Run this");
