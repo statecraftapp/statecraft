@@ -1500,6 +1500,24 @@ async fn finish_handoff_copy(
     let repo_name = lock_recover(&snapshot).repo_name.clone();
     note_step_with_icon(&snapshot, on_update, "plan", "Listing the agent's changes".to_string(), "fileCode");
     let copy = Arc::new(copy);
+    // The agent's sandbox refuses `ln` of a file it cannot write. If a hard
+    // link to a file outside the copy is there anyway, writing to it in the
+    // copy has already changed that file, so the run stops and names it.
+    let scanner = Arc::clone(&copy);
+    let links = tokio::task::spawn_blocking(move || scanner.hard_links()).await.unwrap_or_default();
+    if !links.is_empty() {
+        let lines = links.iter().map(|l| l.line()).collect::<Vec<_>>().join("\n");
+        return finish_snapshot(
+            &snapshot,
+            on_update,
+            LocalAgentRunState::Failed,
+            format!(
+                "Statecraft stopped the run. The agent linked a file in the copy to a file outside it, \
+                 so a file in {repo_name} may have changed. Nothing was written."
+            ),
+            Some(format!("Check these files:\n{lines}")),
+        );
+    }
     let lister = Arc::clone(&copy);
     let plan = match tokio::task::spawn_blocking(move || lister.plan()).await {
         Ok(Ok(plan)) => plan,
@@ -5007,6 +5025,33 @@ mod tests {
         assert!(out.write_back.is_none());
         let json = serde_json::to_value(&out).unwrap();
         assert_eq!(json["noChanges"], true);
+        assert_eq!(std::fs::read(repo.join("src/App.tsx")).unwrap(), b"v1");
+    }
+
+    /// A hard link from the copy to a file in the user's folder stops the
+    /// run before anything is listed, and names the file that may have
+    /// changed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hard_link_to_the_users_folder_stops_the_run_and_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, "agent-hardlink").unwrap();
+        std::fs::hard_link(repo.join("src/App.tsx"), copy.root().join("x")).unwrap();
+        std::fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_decision_tx, decision_rx) = watch::channel(None);
+        let out = finish_handoff_copy(copy, "agent-hardlink", Arc::clone(&snapshot), None, cancel_rx, decision_rx, None).await;
+        assert_eq!(out.state, LocalAgentRunState::Failed);
+        assert!(out.headline.starts_with("Statecraft stopped the run."), "{}", out.headline);
+        let error = out.error.unwrap();
+        assert!(error.contains("src/App.tsx: the file x in the copy is also a name for this file in your folder"), "{error}");
+        assert!(out.write_back.is_none());
         assert_eq!(std::fs::read(repo.join("src/App.tsx")).unwrap(), b"v1");
     }
 

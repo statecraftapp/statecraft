@@ -10,6 +10,11 @@
 //! 2. runs the agent in the copy, with its file tools and shell confined to
 //!    it (`configure_claude_args` and `configure_codex_args` in
 //!    [`crate::local_agent_run`]);
+//!    The sandboxes refuse `ln` of a file the agent cannot write, so the
+//!    agent cannot give a file in the user's folder a second name in the
+//!    copy and change it there. After the agent exits, Statecraft still
+//!    looks for such hard links ([`HandoffCopy::hard_links`]), and stops the
+//!    run and names the file if it finds one;
 //! 3. lists the files the agent changed or added ([`HandoffCopy::plan`]) and
 //!    vets them with [`crate::folder_apply::vet_handoff_plan`];
 //! 4. marks a file as a conflict when the user changed it in their folder
@@ -132,6 +137,63 @@ pub struct HandoffCopy {
     source: PathBuf,
     /// sha256 of each copied file at copy time, keyed by relative path.
     hashes: BTreeMap<String, String>,
+    /// Each copied file in the user's folder at copy time: its device, inode
+    /// and number of hard links. [`HandoffCopy::hard_links`] compares them
+    /// after the agent exits.
+    originals: BTreeMap<String, FileIdentity>,
+}
+
+/// A file's device, inode and number of names (hard links).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+}
+
+impl FileIdentity {
+    #[cfg(unix)]
+    fn of(meta: &fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Some(Self { dev: meta.dev(), ino: meta.ino(), nlink: meta.nlink() })
+    }
+
+    #[cfg(not(unix))]
+    fn of(_meta: &fs::Metadata) -> Option<Self> {
+        None
+    }
+}
+
+/// A hard link the agent made between the copy and a file outside it. The
+/// file outside the copy may have been changed before the user approved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardLinkFinding {
+    /// The file's path in the copy, when the link is in the copy.
+    pub copy_rel: Option<String>,
+    /// The file's path in the user's folder, when Statecraft can tell which
+    /// file it is.
+    pub original: Option<String>,
+}
+
+impl HardLinkFinding {
+    /// One line for the run's detail.
+    pub fn line(&self) -> String {
+        match (&self.copy_rel, &self.original) {
+            (Some(copy), Some(original)) if copy == original => {
+                format!("{original}: the file in the copy is also a name for this file in your folder")
+            }
+            (Some(copy), Some(original)) => {
+                format!("{original}: the file {copy} in the copy is also a name for this file in your folder")
+            }
+            (None, Some(original)) => {
+                format!("{original}: this file in your folder gained a second name while the agent worked")
+            }
+            (Some(copy), None) => {
+                format!("{copy}: this file in the copy is also a name for a file outside the copy")
+            }
+            (None, None) => "a file outside the copy gained a second name".to_string(),
+        }
+    }
 }
 
 impl HandoffCopy {
@@ -161,7 +223,7 @@ impl HandoffCopy {
         }
         // From here on, dropping `copy` deletes the folder, so a failed copy
         // leaves nothing behind.
-        let mut copy = HandoffCopy { root, source, hashes: BTreeMap::new() };
+        let mut copy = HandoffCopy { root, source, hashes: BTreeMap::new(), originals: BTreeMap::new() };
         copy.fill()?;
         Ok(copy)
     }
@@ -173,10 +235,10 @@ impl HandoffCopy {
             let src = self.source.join(&rel);
             // The walk only lists regular files, but one could have been
             // swapped for a link since. Never follow it.
-            match fs::symlink_metadata(&src) {
-                Ok(meta) if meta.is_file() => {}
+            let identity = match fs::symlink_metadata(&src) {
+                Ok(meta) if meta.is_file() => FileIdentity::of(&meta),
                 _ => continue,
-            }
+            };
             let bytes = match fs::read(&src) {
                 Ok(b) => b,
                 Err(_) => continue, // removed since the walk
@@ -186,6 +248,9 @@ impl HandoffCopy {
                 fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
             }
             fs::write(&dest, &bytes).with_context(|| format!("copying {rel}"))?;
+            if let Some(identity) = identity {
+                self.originals.insert(rel.clone(), identity);
+            }
             self.hashes.insert(rel, sha256_hex(&bytes));
         }
         self.link_node_modules();
@@ -219,6 +284,42 @@ impl HandoffCopy {
             #[cfg(windows)]
             let _ = std::os::windows::fs::symlink_dir(&from, &to);
         }
+    }
+
+    /// Hard links between the copy and files outside it, found after the
+    /// agent exits. The agent's sandbox refuses `ln` of a file it cannot
+    /// write, so this list is normally empty. It finds:
+    ///
+    /// - a file in the user's folder that has more names than it had when the
+    ///   copy was made, wherever the new name is;
+    /// - a file anywhere in the copy, including hidden folders, with more
+    ///   than 1 name. When the other name is a file in the user's folder,
+    ///   that file is named.
+    ///
+    /// A link the agent made and then removed before it exited leaves no
+    /// trace, so it cannot be found here.
+    pub fn hard_links(&self) -> Vec<HardLinkFinding> {
+        let mut found: Vec<HardLinkFinding> = Vec::new();
+        let mut by_inode: BTreeMap<(u64, u64), String> = BTreeMap::new();
+        for (rel, before) in &self.originals {
+            let Ok(meta) = fs::symlink_metadata(self.source.join(rel)) else { continue };
+            let Some(now) = FileIdentity::of(&meta) else { continue };
+            by_inode.insert((now.dev, now.ino), rel.clone());
+            if now.dev == before.dev && now.ino == before.ino && now.nlink > before.nlink {
+                found.push(HardLinkFinding { copy_rel: None, original: Some(rel.clone()) });
+            }
+        }
+        let mut in_copy: Vec<(String, FileIdentity)> = Vec::new();
+        collect_linked_files(&self.root, &self.root, &mut in_copy);
+        in_copy.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, id) in in_copy {
+            let original = by_inode.get(&(id.dev, id.ino)).cloned();
+            if let Some(name) = &original {
+                found.retain(|f| !(f.copy_rel.is_none() && f.original.as_deref() == Some(name.as_str())));
+            }
+            found.push(HardLinkFinding { copy_rel: Some(rel), original });
+        }
+        found
     }
 
     /// The copy. The agent runs here.
@@ -272,6 +373,27 @@ impl HandoffCopy {
             return Err(skip("no installed packages", Some(command), &cwd));
         }
         Ok(BuildCheckPlan { command, copy_root: self.root.clone(), copy_cwd, user_cwd: cwd })
+    }
+}
+
+/// Every regular file under `dir` with more than 1 name, with its path
+/// relative to `root`. Links to folders, such as the `node_modules` links,
+/// are not followed.
+fn collect_linked_files(root: &Path, dir: &Path, out: &mut Vec<(String, FileIdentity)>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            collect_linked_files(root, &path, out);
+        } else if meta.is_file() {
+            let Some(id) = FileIdentity::of(&meta) else { continue };
+            if id.nlink > 1 {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    out.push((rel.to_string_lossy().replace('\\', "/"), id));
+                }
+            }
+        }
     }
 }
 
@@ -1229,6 +1351,61 @@ mod tests {
         assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v1");
         assert!(fs::symlink_metadata(fx.repo.join("src/New.tsx")).is_err());
         cleanup_state("handoff_copy_test_14");
+    }
+
+    #[test]
+    fn a_copy_with_no_hard_links_has_no_findings() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-hl0").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"agent").unwrap();
+        assert_eq!(copy.hard_links(), Vec::new());
+    }
+
+    /// A hard link in a hidden folder of the copy to a file in the user's
+    /// folder is found, and the file in the user's folder is named.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_in_the_copy_names_the_file_in_the_users_folder() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-hl1").unwrap();
+        fs::create_dir_all(copy.root().join(".hidden")).unwrap();
+        fs::hard_link(fx.repo.join("src/App.tsx"), copy.root().join(".hidden/x")).unwrap();
+        assert_eq!(
+            copy.hard_links(),
+            vec![HardLinkFinding { copy_rel: Some(".hidden/x".to_string()), original: Some("src/App.tsx".to_string()) }]
+        );
+    }
+
+    /// Named negative. A link made outside the copy, such as in a temporary
+    /// folder, is found from the file's link count in the user's folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_outside_the_copy_is_found_from_the_users_file() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-hl2").unwrap();
+        fs::hard_link(fx.repo.join("src/Other.tsx"), fx.base.join("elsewhere")).unwrap();
+        let found = copy.hard_links();
+        assert_eq!(found, vec![HardLinkFinding { copy_rel: None, original: Some("src/Other.tsx".to_string()) }]);
+        assert_eq!(found[0].line(), "src/Other.tsx: this file in your folder gained a second name while the agent worked");
+    }
+
+    /// The build check's sandbox refuses `ln` of a file it cannot write, so
+    /// the check cannot make a second name for a file in the user's folder
+    /// and change it through the copy.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_build_check_cannot_hard_link_a_file_from_the_users_folder() {
+        let fx = fixture();
+        let original = fx.repo.join("src/App.tsx");
+        yaml_command(&fx, &format!("ln {} x && echo changed > x", original.display()));
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-hl3").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(!run.passed);
+        assert!(run.output.unwrap().contains("Operation not permitted"));
+        assert!(!copy.root().join("x").exists());
+        assert_eq!(read(&original), b"app v1");
+        assert_eq!(copy.hard_links(), Vec::new());
     }
 
     #[cfg(unix)]
