@@ -49,6 +49,7 @@ import {
 import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
 import { isLocalSingleUser } from '../config.js';
 import { acquireRepoCheckout } from './repoCache.js';
+import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies.js';
 import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import {
   checkGitHostForSsrf,
@@ -245,7 +246,16 @@ export async function shallowCloneRepo(args: {
       throw classifyCloneError(e.stderr ?? String(err), { host, ref, hadToken });
     }
     const submodules = await initSubmodules(cached.dir);
-    return { repoRoot: cached.dir, submodules, kept: true, cleanup: () => cached.release() };
+    await markWorkerCopy(cached.dir);
+    return {
+      repoRoot: cached.dir,
+      submodules,
+      kept: true,
+      cleanup: () => {
+        unmarkWorkerCopy(cached.dir);
+        return cached.release();
+      },
+    };
   }
 
   // Per-run dir. Using runId guarantees no collision with a concurrent run.
@@ -274,11 +284,13 @@ export async function shallowCloneRepo(args: {
   // (private, ssh-only, dead URL) leaves the clone intact and the run
   // continues.
   const submodules = await initSubmodules(dir);
+  await markWorkerCopy(dir);
 
   return {
     repoRoot: dir,
     submodules,
     cleanup: async () => {
+      unmarkWorkerCopy(dir);
       await fs.rm(dir, { recursive: true, force: true });
     },
   };

@@ -20,6 +20,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { log } from '../log.js';
 import { RemoteSocketSource, type FolderRunId } from '../remoteSource.js';
+import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies.js';
 
 // Matches the daemon's ceiling for the binary read path (folder_serve.rs
 // MAX_BINARY_FILE_BYTES). Files above it are refused daemon-side (too_large);
@@ -89,7 +90,9 @@ export async function materializeFolderToTemp(opts: {
   });
 
   const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), `${tmpPrefix}-${runId}-`));
+  await markWorkerCopy(repoRoot);
   const removeTree = async () => {
+    unmarkWorkerCopy(repoRoot);
     try {
       await fs.rm(repoRoot, { recursive: true, force: true });
     } catch {

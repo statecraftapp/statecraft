@@ -39,6 +39,7 @@ import {
 } from './fileSource.js';
 import { isPrunedRel, isSensitiveRel, normalizeRel } from './folderFilter.js';
 import { wrapUntrusted } from './untrusted.js';
+import { markWorkerCopy, unmarkWorkerCopy } from './workerCopies.js';
 
 /** A text read of a file bigger than this is refused, as the daemon does. */
 const MAX_TEXT_READ_BYTES = 2_000_000;
@@ -366,7 +367,9 @@ export async function copyFolderToTemp(opts: {
   const { root, runId, tmpPrefix = 'folder' } = opts;
   const files = await listFolderFiles(root);
   const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), `${tmpPrefix}-${runId}-`));
+  await markWorkerCopy(repoRoot);
   const cleanup = async () => {
+    unmarkWorkerCopy(repoRoot);
     await fs.rm(repoRoot, { recursive: true, force: true }).catch(() => undefined);
   };
   const hashes = new Map<string, string>();

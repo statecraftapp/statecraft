@@ -12,6 +12,7 @@ import {
   resolveDeclaredPackageManager,
   runVerify,
 } from '../export/verifyRunner';
+import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies';
 
 const tempDirs: string[] = [];
 function repo(files: Record<string, string>): string {
@@ -69,6 +70,7 @@ test('with nothing declared, verify fails and names the folder', async () => {
 test('a lockfile with no declared package manager is still a failure', async () => {
   for (const lockfile of ['pnpm-lock.yaml', 'yarn.lock', 'package-lock.json', 'bun.lock']) {
     const dir = repo({ 'package.json': '{"name":"x"}', [lockfile]: '' });
+    await markWorkerCopy(dir);
     const res = await resolveDeclaredPackageManager(dir);
     assert.ok(!res.ok, lockfile);
     const verify = await runVerify({ repoRoot: dir, allowDependencyChanges: false });
@@ -85,11 +87,25 @@ test('Yarn 2 and later skip builds with --mode=skip-build, not --ignore-scripts'
   assert.deepEqual(installArgsFor('npm', undefined), ['install', '--no-audit', '--no-fund', '--ignore-scripts']);
 });
 
-test('verify never installs outside a temporary copy', async () => {
+test('verify never installs outside a clone or copy the worker made', async () => {
   assert.equal(await isTemporaryCopy(homedir()), false);
   assert.equal(await isTemporaryCopy(tmpdir()), false);
-  assert.equal(await isTemporaryCopy(repo({})), true);
   const res = await runVerify({ repoRoot: homedir(), allowDependencyChanges: false });
   assert.equal(res.ok, false);
   assert.equal(res.classifiedError, 'not_a_copy');
+});
+
+test('a folder under the temp folder is not a copy unless the worker made it', async () => {
+  // A user's own folder can live under /tmp. Being there is not enough.
+  const users = repo({ 'statecraft.yaml': 'install:\n  packageManager: pnpm\n', 'package.json': '{}' });
+  assert.equal(await isTemporaryCopy(users), false);
+  const res = await runVerify({ repoRoot: users, allowDependencyChanges: false });
+  assert.equal(res.classifiedError, 'not_a_copy');
+
+  const copy = repo({ 'packages/ui/package.json': '{}' });
+  await markWorkerCopy(copy);
+  assert.equal(await isTemporaryCopy(copy), true);
+  assert.equal(await isTemporaryCopy(path.join(copy, 'packages/ui')), true);
+  unmarkWorkerCopy(copy);
+  assert.equal(await isTemporaryCopy(copy), false);
 });

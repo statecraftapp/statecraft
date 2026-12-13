@@ -7,13 +7,13 @@
 
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 
 import { parse as parseYaml } from 'yaml';
 
 import { buildChildEnv } from '../childEnv.js';
 import { log } from '../log.js';
+import { isWorkerCopy } from '../workerCopies.js';
 
 const SIGTERM_GRACE_MS = 5_000;
 const INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -275,18 +275,12 @@ function majorOf(version: string | undefined): number | undefined {
 }
 
 /**
- * Whether `dir` is inside the system temp folder, where every clone and
- * folder copy this worker makes lives. Verify installs packages only there,
- * so it never writes into the user's own folder.
+ * Whether `dir` is, or is inside, a clone or folder copy this worker made.
+ * Verify installs packages only there, so it never writes into the user's own
+ * folder, even one that is under the system temp folder.
  */
 export async function isTemporaryCopy(dir: string): Promise<boolean> {
-  try {
-    const [real, tmp] = await Promise.all([fs.realpath(dir), fs.realpath(os.tmpdir())]);
-    const rel = path.relative(tmp, real);
-    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
-  } catch {
-    return false;
-  }
+  return isWorkerCopy(dir);
 }
 
 // Record which package-manager build is about to run, before it runs. The
@@ -336,7 +330,7 @@ export async function runVerify(args: {
       ok: false,
       phase: 'install',
       classifiedError: 'not_a_copy',
-      hint: `Verify installs packages only in a temporary copy of the repository. ${repoRoot} is not one, so nothing was installed.`,
+      hint: `Verify installs packages only in a clone or copy of the repository that Statecraft made. ${repoRoot} is not one, so nothing was installed.`,
     };
   }
 
