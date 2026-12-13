@@ -349,8 +349,14 @@ export async function readNodeBlock(
 ): Promise<{ ok: true; node?: NodeBlock } | { ok: false; message: string }> {
   const raw = await readManifestBlock(repoRoot, 'node');
   if (!raw) return { ok: true };
-  const version =
-    typeof raw.version === 'number' ? String(raw.version) : typeof raw.version === 'string' ? raw.version.trim() : '';
+  // YAML reads an unquoted `22.10` as the number 22.1, so a number is refused.
+  if (typeof raw.version === 'number') {
+    return {
+      ok: false,
+      message: `Put \`node.version\` in statecraft.yaml in quotes, such as \`version: "22.12.0"\`. YAML reads an unquoted version as a number and can drop digits, so 22.10 becomes 22.1. This one was read as ${raw.version}.`,
+    };
+  }
+  const version = typeof raw.version === 'string' ? raw.version.trim() : '';
   const managerRaw = typeof raw.manager === 'string' ? raw.manager.trim().toLowerCase() : '';
   if (!version) {
     return { ok: false, message: 'The `node:` block in statecraft.yaml needs `version`, for example `node: { version: 22.12.0 }`.' };

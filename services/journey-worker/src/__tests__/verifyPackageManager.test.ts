@@ -143,12 +143,19 @@ test('when Corepack is needed and missing, verify offers the command that instal
 test('the node: block is read with the daemon rules', async () => {
   const read = (body: string) => readNodeBlock(repo({ 'statecraft.yaml': body }));
   assert.deepEqual(await read('build:\n  entry: x\n'), { ok: true });
-  assert.deepEqual(await read('node:\n  version: 22\n'), { ok: true, node: { version: '22' } });
+  assert.deepEqual(await read('node:\n  version: "22"\n'), { ok: true, node: { version: '22' } });
+  assert.deepEqual(await read("node:\n  version: '22.10'\n"), { ok: true, node: { version: '22.10' } });
+  // YAML reads an unquoted version as a number, so 22.10 would become 22.1.
+  for (const unquoted of ['22.10', '22']) {
+    const result = await read(`node:\n  version: ${unquoted}\n`);
+    assert.equal(result.ok, false, unquoted);
+    if (!result.ok) assert.match(result.message, /in quotes/);
+  }
   assert.deepEqual(await read('node:\n  manager: fnm\n  version: 22.12.0\n'), {
     ok: true,
     node: { manager: 'fnm', version: '22.12.0' },
   });
-  assert.equal((await read('node:\n  manager: fnm\n  version: 22\n')).ok, false);
+  assert.equal((await read('node:\n  manager: fnm\n  version: "22"\n')).ok, false);
   assert.equal((await read('node:\n  manager: asdf\n  version: 22.12.0\n')).ok, false);
   assert.equal((await read('node:\n  manager: nvm\n')).ok, false);
 });

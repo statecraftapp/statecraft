@@ -734,11 +734,11 @@ fn package_missing_from_install(text: &str, install_cwd: &Path) -> Option<String
 /// Add [`packages_not_installed_by_statecraft_hint`] to a failed build, and
 /// offer the install command, only when the error names a package that is
 /// not installed. Any other failure keeps its own message, because the
-/// install would not fix it. Errors about setting up the folder, Node or the
+/// install would not fix it. Errors about setting up the folder or the
 /// package manager already say what to do, so they are left as they are.
 fn with_install_hint(mut err: ImportError, hint: Option<String>, install_cwd: &Path, install: &InstallOverrides) -> ImportError {
     let Some(hint) = hint else { return err };
-    if [FOLDER_SETUP_NEEDED_TITLE, PACKAGE_MANAGER_MISSING_TITLE, NODE_NOT_SET_TITLE].contains(&err.title.as_str()) {
+    if [FOLDER_SETUP_NEEDED_TITLE, PACKAGE_MANAGER_MISSING_TITLE].contains(&err.title.as_str()) {
         return err;
     }
     let text = format!("{}\n{}", err.title, err.detail);
@@ -4923,10 +4923,6 @@ fn write_toolchain_marker(scratch: &Path) -> std::io::Result<()> {
     fs::write(scratch.join(".toolchain-pkg-json.cache"), pkg)
 }
 
-/// Error title for a build whose running Node does not satisfy the repo and
-/// whose `statecraft.yaml` has no `node:` block.
-pub const NODE_NOT_SET_TITLE: &str = "Node version not set";
-
 /// Turn a [`crate::node_manager::NodeProblem`] into the build error.
 /// `install_cwd` is the folder the build runs in, where the offered command
 /// runs too.
@@ -4964,17 +4960,6 @@ pub(crate) fn node_problem_error(
             )),
             log_path: None,
         },
-        NodeProblem::Mismatch { declared, running } => ImportError {
-            command: None,
-            title: NODE_NOT_SET_TITLE.to_string(),
-            detail: format!(
-                "This repo needs Node {}. Statecraft is running Node {running}. \
-                 The requirement comes from `{}`.",
-                declared.version, declared.source,
-            ),
-            suggestion: Some(node_not_set_suggestion(running)),
-            log_path: None,
-        },
         NodeProblem::RunningDiffers { version, running } => ImportError {
             command: None,
             title: format!("Node {version} is not the Node on PATH"),
@@ -4993,27 +4978,10 @@ pub(crate) fn node_problem_error(
     }
 }
 
-/// How to add the `node:` block. When the running Node is known, the first
-/// option names it, so a user with no version manager can build with it.
-fn node_not_set_suggestion(running: &str) -> String {
-    let use_running = if running == "unknown" {
-        "To build with the Node on PATH, add `node: { version: <its version> }` to statecraft.yaml."
-            .to_string()
-    } else {
-        format!(
-            "To build with the Node on PATH, add `node: {{ version: {running} }}` to statecraft.yaml."
-        )
-    };
-    format!(
-        "{use_running} To have a version manager run the version the repo asks for, name it too, \
-         for example `node: {{ manager: fnm, version: 22.12.0 }}`. The manager can be nvm, fnm or volta."
-    )
-}
-
 #[cfg(test)]
 mod node_problem_error_tests {
     use super::*;
-    use crate::node_manager::{DeclaredNode, NodeProblem, NodeSetting, VersionManager};
+    use crate::node_manager::{NodeProblem, NodeSetting, VersionManager};
 
     #[test]
     fn missing_version_names_the_install_command() {
@@ -5031,31 +4999,6 @@ mod node_problem_error_tests {
         assert_eq!(offered.command, "fnm install 22.12.0");
         assert_eq!(offered.cwd, Path::new("/repo"));
         assert_eq!(offered.source, crate::setup_command::SetupCommandSource::NodeVersionManager);
-    }
-
-    #[test]
-    fn mismatch_names_the_file_and_the_node_block() {
-        let err = node_problem_error(
-            &NodeProblem::Mismatch {
-                declared: DeclaredNode { version: ">=22".into(), source: "package.json engines.node".into() },
-                running: "20.11.1".into(),
-            },
-            Path::new("/repo"),
-        );
-        assert!(err.command.is_none(), "nothing to run until the node: block is added");
-        assert_eq!(err.title, NODE_NOT_SET_TITLE);
-        assert_eq!(
-            err.detail,
-            "This repo needs Node >=22. Statecraft is running Node 20.11.1. \
-             The requirement comes from `package.json engines.node`."
-        );
-        let suggestion = err.suggestion.unwrap();
-        assert!(suggestion.contains("`node: { manager: fnm, version: 22.12.0 }`"), "{suggestion}");
-        // A user with no version manager is told how to build with the Node they have.
-        assert!(
-            suggestion.starts_with("To build with the Node on PATH, add `node: { version: 20.11.1 }`"),
-            "{suggestion}"
-        );
     }
 
     #[test]
@@ -5077,40 +5020,16 @@ mod node_problem_error_tests {
 /// populated `node_modules`. The wrapped `vite build` and workspace-build
 /// spawns downstream need the right Node in all of those branches.
 ///
-/// See [`crate::node_manager::choose_node`]. The running Node is used when it
-/// satisfies the repo. Otherwise the `node:` block's manager runs its exact
-/// version, if that version is installed. Every other case stops the build
-/// with a message naming what to do. Nothing here installs Node.
+/// See [`crate::node_manager::choose_node`]. Only the `node:` block of
+/// statecraft.yaml is read: without one, the running Node is used. With one,
+/// the running Node is used when it is that version. Otherwise the block's
+/// manager runs its exact version, if that version is installed. Every other
+/// case stops the build with a message naming what to do. Nothing here
+/// installs Node.
 async fn preflight_node_pin(
     install_cwd: &Path,
     repo_bundler: bool,
-    warnings: &mut Vec<BuildWarning>,
 ) -> Result<(), ImportError> {
-    // Report a stale pin before deciding anything with it: a `.nvmrc` and an
-    // `engines.node` range that disagree are not resolved silently (#300).
-    if let Some(c) = crate::node_manager::node_pin_contradiction(install_cwd) {
-        let chosen = match &c.resolved {
-            Some(v) => format!("The build checks Node against `{v}`."),
-            None => "The build uses the Node Statecraft is running.".to_string(),
-        };
-        // Only the `.nvmrc` arm drops the pin. `volta.node` is reported and
-        // still wins (see `required_node_pin`).
-        let outcome = if c.pin_was_used() {
-            format!(
-                "The pin is still used, because `{}` is enforced on every command the repo's own developers run",
-                c.pin_source,
-            )
-        } else {
-            "`engines.node` is the one the repo's own tooling enforces, so the pin is not used".to_string()
-        };
-        warnings.push(BuildWarning::new(
-            "node_pin_contradicts_engines",
-            format!(
-                "This repo pins Node {} in `{}`, and its `package.json` `engines.node` says `{}`, which that version does not satisfy. One of the two files is out of date. {outcome}. {chosen} If the pin is the correct one, widen `engines.node`; if it is stale, delete it.",
-                c.pin, c.pin_source, c.range,
-            ),
-        ));
-    }
     let setting = match crate::node_manager::choose_node_for(install_cwd) {
         Ok(crate::node_manager::NodeChoice::Running) => return Ok(()),
         Ok(crate::node_manager::NodeChoice::Manager(s)) => s,
@@ -9384,7 +9303,7 @@ pub(super) async fn stop_if_folder_needs_setup(
         return Ok(());
     }
     let repo_bundler = spec.native.as_ref().is_some_and(|o| o.bundler.is_repo_bundler());
-    preflight_node_pin(install_cwd, repo_bundler, &mut Vec::new()).await?;
+    preflight_node_pin(install_cwd, repo_bundler).await?;
     Err(folder_setup_error_checked(install_cwd, &spec.install).await)
 }
 
@@ -9414,7 +9333,7 @@ pub(super) async fn install_phase(
     // still wrap with the chosen Node): use the running Node or the
     // installed `node:` version, or stop with a message.
     let repo_bundler = spec.native.as_ref().is_some_and(|o| o.bundler.is_repo_bundler());
-    preflight_node_pin(&install_cwd, repo_bundler, &mut install_warnings).await?;
+    preflight_node_pin(&install_cwd, repo_bundler).await?;
     // A build that must leave the repo unchanged installs nothing. It stops
     // when there is nothing installed, and otherwise uses what is there.
     if spec.install.leave_repo_unchanged && !spec.install.skip_install {

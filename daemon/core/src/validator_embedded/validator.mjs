@@ -2935,9 +2935,6 @@ function handlePipeResult(left, next, ctx) {
   }
   return next._zod.run({ value: left.value, issues: left.issues }, ctx);
 }
-const $ZodPreprocess = /* @__PURE__ */ $constructor("$ZodPreprocess", (inst, def) => {
-  $ZodPipe.init(inst, def);
-});
 const $ZodReadonly = /* @__PURE__ */ $constructor("$ZodReadonly", (inst, def) => {
   $ZodType.init(inst, def);
   defineLazyInternal(inst, "propValues", (zod) => zod.def.innerType._zod.propValues);
@@ -5937,10 +5934,6 @@ function pipe(in_, out) {
     // ...util.normalizeParams(params),
   });
 }
-const ZodPreprocess = /* @__PURE__ */ $constructor("ZodPreprocess", (inst, def) => {
-  ZodPipe.init(inst, def);
-  $ZodPreprocess.init(inst, def);
-});
 const ZodReadonly = /* @__PURE__ */ $constructor("ZodReadonly", (inst, def) => {
   $ZodReadonly.init(inst, def);
   ZodType.init(inst, def);
@@ -5963,13 +5956,6 @@ function refine(fn, _params = {}) {
 }
 function superRefine(fn, params) {
   return /* @__PURE__ */ _superRefine(fn, params);
-}
-function preprocess(fn, schema2) {
-  return new ZodPreprocess({
-    type: "pipe",
-    in: transform(fn),
-    out: schema2
-  });
 }
 const ZodIssueCode = {
   custom: "custom"
@@ -13234,11 +13220,18 @@ const DesignSystemYamlZ = object({
   // `22.12.0`). Statecraft never installs Node.
   node: object({
     manager: _enum(["nvm", "fnm", "volta"]).optional(),
-    // YAML reads `version: 22` as a number.
-    version: preprocess(
-      (v) => typeof v === "number" ? String(v) : v,
-      string$1().regex(/^\d+(\.\d+){0,2}$/)
-    )
+    // YAML reads an unquoted `22.10` as the number 22.1, so a number is
+    // refused rather than turned back into text.
+    version: unknown().superRefine((v, ctx) => {
+      if (typeof v === "number") {
+        ctx.addIssue({
+          code: "custom",
+          message: `Put \`node.version\` in quotes, such as \`version: "22.12.0"\`. YAML reads an unquoted version as a number and can drop digits, so 22.10 becomes 22.1. This one was read as ${v}.`
+        });
+      } else if (typeof v !== "string" || !/^\d+(\.\d+){0,2}$/.test(v)) {
+        ctx.addIssue({ code: "custom", message: '`node.version` must be a version such as "22.12.0", "22.12" or "22".' });
+      }
+    }).transform((v) => v)
   }).superRefine((node2, ctx) => {
     if (node2.manager && !/^\d+\.\d+\.\d+$/.test(node2.version)) {
       ctx.addIssue({

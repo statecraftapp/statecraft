@@ -818,11 +818,18 @@ export const DesignSystemYamlZ = z.object({
   node: z
     .object({
       manager: z.enum(['nvm', 'fnm', 'volta']).optional(),
-      // YAML reads `version: 22` as a number.
-      version: z.preprocess(
-        (v) => (typeof v === 'number' ? String(v) : v),
-        z.string().regex(/^\d+(\.\d+){0,2}$/),
-      ),
+      // YAML reads an unquoted `22.10` as the number 22.1, so a number is
+      // refused rather than turned back into text.
+      version: z.unknown().superRefine((v, ctx) => {
+        if (typeof v === 'number') {
+          ctx.addIssue({
+            code: 'custom',
+            message: `Put \`node.version\` in quotes, such as \`version: "22.12.0"\`. YAML reads an unquoted version as a number and can drop digits, so 22.10 becomes 22.1. This one was read as ${v}.`,
+          });
+        } else if (typeof v !== 'string' || !/^\d+(\.\d+){0,2}$/.test(v)) {
+          ctx.addIssue({ code: 'custom', message: '`node.version` must be a version such as "22.12.0", "22.12" or "22".' });
+        }
+      }).transform((v) => v as string),
     })
     .superRefine((node, ctx) => {
       if (node.manager && !/^\d+\.\d+\.\d+$/.test(node.version)) {

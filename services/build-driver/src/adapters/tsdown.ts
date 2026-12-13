@@ -82,7 +82,7 @@ async function loadTsdownConfig(input: DriverInput, watch: boolean): Promise<any
       throw new DriverError(
         'Node is too old for tsdown',
         `Node ${process.versions.node} cannot load TypeScript files such as \`${path.basename(file)}\`. tsdown needs Node 22.18 or later.`,
-        'Raise the Node version the repo uses, for example in `.nvmrc`.',
+        'Build with Node 22.18 or later. Set it in the `node:` block of statecraft.yaml, for example `node: { version: "22.18.0" }`.',
       );
     }
     try {

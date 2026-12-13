@@ -1,21 +1,20 @@
 //! Node version checks and version-manager wrapping for builds.
 //!
 //! The daemon's bundler spawns `npm` / `pnpm` / `yarn` / `vite` and
-//! user-supplied install commands. A repo can declare the Node it needs in
-//! `.nvmrc`, `.node-version`, `package.json` `volta.node` or `engines.node`.
-//! `statecraft.yaml` can give a Node version in its `node:` block, and
-//! optionally a version manager to run it with.
+//! user-supplied install commands. The only place Statecraft reads a Node
+//! version from is the `node:` block of `statecraft.yaml`, which can also name
+//! a version manager to run it with. Statecraft does not read `.nvmrc`,
+//! `.node-version`, `volta.node` or `engines.node`: a repo's setup comes from
+//! `statecraft.yaml`, never from guesses about the repo's files.
 //!
 //! Statecraft never installs Node and never searches for a version manager.
 //!
-//!   1. [`declared_node`] reads what the repo declares. `node.version` from
-//!      `statecraft.yaml` wins when it is set.
-//!   2. [`choose_node`] decides. The running Node is used when it satisfies
-//!      the declaration. Otherwise the `node:` block's manager runs the exact
-//!      version, but only when that version is already installed. A `node:`
-//!      block with no manager only checks the running Node. A range is
-//!      checked against the running Node and is never used to pick a version.
-//!   3. [`build_command`] / [`build_sh_command`] wrap each spawn with the
+//!   1. [`choose_node`] decides. With no `node:` block the running Node is
+//!      used. With one, the running Node is used when it is that version.
+//!      Otherwise the block's manager runs the exact version, but only when
+//!      that version is already installed. A block with no manager only
+//!      checks the running Node.
+//!   2. [`build_command`] / [`build_sh_command`] wrap each spawn with the
 //!      manager named in `node:` when the running Node is not that version.
 //!
 //! None of the commands used here download Node: `fnm exec --using`,
@@ -104,9 +103,6 @@ impl From<NodeSetting> for NodeBlock {
         NodeBlock { manager: Some(s.manager), version: s.version }
     }
 }
-
-/// Where `declared_node` says a version from the `node:` block came from.
-pub const NODE_BLOCK_SOURCE: &str = "statecraft.yaml `node.version`";
 
 /// The `node:` block for each install folder, registered once per build in
 /// the same way as the manifest's `env:`.
@@ -242,238 +238,6 @@ fn node_version_from(program: &str, install_cwd: &Path) -> Option<String> {
     Some(raw.trim_start_matches('v').to_string())
 }
 
-/// Look for a Node version pin in this repo. Precedence:
-///   1. `.nvmrc` (most explicit user intent) — **unless an `engines.node`
-///      range excludes it**, see below
-///   2. `.node-version`, on the same terms as `.nvmrc`
-///   3. `package.json` `volta.node` (project-locked)
-///   4. `package.json` `engines.node` (only when an exact pin — semver
-///      ranges fall through)
-///
-/// Returns `(version, source)` where `source` is a human-readable
-/// pointer at the originating file (used in error messages).
-///
-/// **The `.nvmrc` carve-out (issue #300).** "Most explicit user intent" holds
-/// when the two files agree, or when only one exists. It does not hold when
-/// `engines.node` names a range the `.nvmrc` value does not satisfy: that is
-/// not two opinions, it is evidence that one of the two files is stale, and
-/// the range is the one the repo's own tooling enforces. Khan Academy's
-/// `wonder-blocks` has `.nvmrc` → 16 against `engines.node` →
-/// `>=24.18 <25`, so we provisioned a Node that predates the pnpm and the Vite
-/// the repo builds with, silently and in favour of the file nothing checks.
-///
-/// `volta.node` is deliberately **not** dropped the same way. It sits in the
-/// same `package.json` as `engines`, and volta enforces it on every command the
-/// repo's own developers run — a contradiction there is live and would have
-/// been noticed. A `.nvmrc` is the one nothing reads. Both are reported by
-/// [`node_pin_contradiction`]; only the `.nvmrc` is overridden.
-pub fn required_node_pin(install_cwd: &Path) -> Option<(String, String)> {
-    for pin in [read_nvmrc(install_cwd), read_node_version_file(install_cwd)]
-        .into_iter()
-        .flatten()
-    {
-        if !pin_excluded_by_engines_range(install_cwd, &pin.0) {
-            return Some(pin);
-        }
-        // Fall through, so the range becomes the requirement instead.
-    }
-    if let Some(pin) = read_volta_node(install_cwd) {
-        return Some(pin);
-    }
-    if let Some(pin) = read_engines_node_if_exact(install_cwd) {
-        return Some(pin);
-    }
-    None
-}
-
-/// Does an `engines.node` range exist that `version` does not satisfy?
-///
-/// `None` from `node_range_satisfied` means we could not translate the range,
-/// which is not evidence of anything — the pin stands.
-fn pin_excluded_by_engines_range(install_cwd: &Path, version: &str) -> bool {
-    let Some((range, _)) = read_engines_node_range(install_cwd) else {
-        return false;
-    };
-    let Some(parsed) = parse_loose_version(version) else {
-        return false;
-    };
-    node_range_satisfied(&range, &parsed) == Some(false)
-}
-
-/// A repo whose Node pin and `engines.node` range contradict each other.
-#[derive(Debug, Clone)]
-pub struct NodePinContradiction {
-    /// The pinned version, as written.
-    pub pin: String,
-    /// Where the pin came from (`.nvmrc`, `package.json volta.node`).
-    pub pin_source: String,
-    /// The `engines.node` range that excludes it.
-    pub range: String,
-    /// The version or range the build checks the running Node against, once
-    /// precedence has been applied.
-    pub resolved: Option<String>,
-}
-
-impl NodePinContradiction {
-    /// Did the pin we are reporting survive precedence?
-    ///
-    /// The two arms answer opposite questions and the warning has to say which
-    /// happened. A `.nvmrc` excluded by `engines.node` is dropped, so the
-    /// sentence is "the pin is not used". A `volta.node` in the same state is
-    /// deliberately kept (see `required_node_pin`), so the same sentence would
-    /// be the opposite of what the build just did.
-    pub fn pin_was_used(&self) -> bool {
-        match (&self.resolved, parse_loose_version(&self.pin)) {
-            (Some(r), Some(pin)) => parse_loose_version(r) == Some(pin),
-            _ => false,
-        }
-    }
-}
-
-/// Report a `.nvmrc` or `volta.node` pin that an `engines.node` range excludes.
-///
-/// Split out from [`required_node_pin`] rather than folded into it because the
-/// two answer different questions and only one of them has somewhere to put a
-/// sentence: pin discovery runs inside `build_command`, which has no warning
-/// channel, while the preflight has the build's warning vec. Per the "a build
-/// that ignores something says so" rule, resolving a contradiction silently is
-/// the defect even when the version we now choose is the right one.
-pub fn node_pin_contradiction(install_cwd: &Path) -> Option<NodePinContradiction> {
-    let (range, _) = read_engines_node_range(install_cwd)?;
-    for (pin, source) in [
-        read_nvmrc(install_cwd),
-        read_node_version_file(install_cwd),
-        read_volta_node(install_cwd),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let Some(parsed) = parse_loose_version(&pin) else {
-            continue;
-        };
-        if node_range_satisfied(&range, &parsed) == Some(false) {
-            return Some(NodePinContradiction {
-                pin,
-                pin_source: source,
-                range,
-                resolved: repo_node_requirement(install_cwd).map(|d| d.version),
-            });
-        }
-    }
-    None
-}
-
-fn read_nvmrc(install_cwd: &Path) -> Option<(String, String)> {
-    let path = install_cwd.join(".nvmrc");
-    let raw = std::fs::read_to_string(&path).ok()?;
-    let version = resolve_nvmrc_pin(raw.trim())?;
-    Some((version, ".nvmrc".to_string()))
-}
-
-/// `.node-version` holds a bare version, read the same way as `.nvmrc`.
-fn read_node_version_file(install_cwd: &Path) -> Option<(String, String)> {
-    let raw = std::fs::read_to_string(install_cwd.join(".node-version")).ok()?;
-    let version = resolve_nvmrc_pin(raw.trim())?;
-    Some((version, ".node-version".to_string()))
-}
-
-/// LTS codenames, from `nodejs/Release`'s `schedule.json`. Only the
-/// even (LTS) majors have one, and nvm's `lts/<codename>` spelling
-/// names exactly one of them.
-const LTS_CODENAMES: &[(&str, u64)] = &[
-    ("argon", 4),
-    ("boron", 6),
-    ("carbon", 8),
-    ("dubnium", 10),
-    ("erbium", 12),
-    ("fermium", 14),
-    ("gallium", 16),
-    ("hydrogen", 18),
-    ("iron", 20),
-    ("jod", 22),
-    ("krypton", 24),
-];
-
-/// Turn a `.nvmrc` line into a version pin, or `None` when it isn't one.
-///
-/// nvm accepts aliases as well as versions, and an alias is not a pin.
-/// elk's `.nvmrc` holds `lts/*`, which names no version to compare the
-/// running Node against.
-///
-/// `lts/<codename>` names one specific LTS line, so it is a pin and
-/// resolves to that major. Everything else non-numeric (the floating
-/// aliases `lts/*`, `node`, `latest`, `stable`, nvm's own `system` /
-/// `default`, and any user-defined alias) names no version we can
-/// resolve without asking nvm. Those return `None`, which lets
-/// [`required_node_pin`] fall through to `volta.node` / exact
-/// `engines.node` as if the file were absent. An unrecognised codename
-/// returns `None` too, since building on the daemon's own Node is safer
-/// than guessing a major from a name we do not know.
-fn resolve_nvmrc_pin(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    // A version, with or without nvm's optional `v` prefix.
-    let bare = trimmed.trim_start_matches('v');
-    if !bare.is_empty()
-        && bare
-            .split('.')
-            .next()
-            .is_some_and(|major| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Some(bare.to_string());
-    }
-    // `lts/<codename>` — case-insensitive, as nvm treats it.
-    let lower = trimmed.to_ascii_lowercase();
-    let codename = lower.strip_prefix("lts/")?;
-    LTS_CODENAMES
-        .iter()
-        .find(|(name, _)| codename == *name)
-        .map(|(_, major)| major.to_string())
-}
-
-fn read_volta_node(install_cwd: &Path) -> Option<(String, String)> {
-    let pkg = install_cwd.join("package.json");
-    let raw = std::fs::read_to_string(&pkg).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let node = json.get("volta")?.get("node")?.as_str()?;
-    Some((node.to_string(), "package.json volta.node".to_string()))
-}
-
-/// Return `engines.node` only when it is an exact version pin: no
-/// caret, tilde, range operators, or `||`. Ranges are read by
-/// [`read_engines_node_range`] and only checked against the running Node.
-fn read_engines_node_if_exact(install_cwd: &Path) -> Option<(String, String)> {
-    let pkg = install_cwd.join("package.json");
-    let raw = std::fs::read_to_string(&pkg).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let node = json.get("engines")?.get("node")?.as_str()?.trim();
-    // Any non-exact marker => skip. `>=20`, `^22`, `~22.1`, `22 || 24`
-    // etc all fall through.
-    if node.contains([' ', '>', '<', '=', '^', '~', '|', '*', 'x', 'X']) {
-        return None;
-    }
-    // At this point `node` is a bare version like `22.22.2` or `22`.
-    Some((node.to_string(), "package.json engines.node".to_string()))
-}
-
-/// The non-exact counterpart of [`read_engines_node_if_exact`]: return
-/// `engines.node` only when it is a range. Exactly one of the two
-/// returns `Some` for any given `engines.node` value.
-fn read_engines_node_range(install_cwd: &Path) -> Option<(String, String)> {
-    let pkg = install_cwd.join("package.json");
-    let raw = std::fs::read_to_string(&pkg).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let node = json.get("engines")?.get("node")?.as_str()?.trim();
-    if node.is_empty()
-        || !node.contains([' ', '>', '<', '=', '^', '~', '|', '*', 'x', 'X'])
-    {
-        return None;
-    }
-    Some((node.to_string(), "package.json engines.node".to_string()))
-}
-
 /// Node floor for the scratch Vite build, mirroring Vite 7's own
 /// `engines.node`: `^20.19.0 || >=22.12.0`. That excludes all of 21.x
 /// and 22.0–22.11, which is Vite's rule rather than ours.
@@ -524,77 +288,7 @@ pub fn check_pin_runs_driver(required: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `25` → `25.0.0`, `25.7` → `25.7.0`, `25.7.0` → itself. Node version
-/// strings are always plain triples-or-prefixes; anything else → None.
-fn parse_loose_version(s: &str) -> Option<semver::Version> {
-    let mut parts = s.trim().trim_start_matches('v').splitn(3, '.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next().map_or(Some(0), |p| p.parse().ok())?;
-    let patch = parts.next().map_or(Some(0), |p| p.parse().ok())?;
-    Some(semver::Version::new(major, minor, patch))
-}
-
-/// Does `version` satisfy the node-semver `range`? `None` when the
-/// range doesn't translate.
-///
-/// The `semver` crate speaks Cargo ranges, not node-semver, but the
-/// dialects are close: node's ` ` (AND) maps to Cargo's `, `, `||`
-/// alternatives we split ourselves, and hyphen ranges `a - b` map to
-/// `>=a, <=b`. Comparator semantics on partial versions (`>=20`,
-/// `<15`, `<=20`, wildcards `20.x`) agree between the two for the
-/// shapes that appear in real `engines.node` fields. Known divergence:
-/// a bare `20.1` means `20.1.x` in node but `^20.1` in Cargo — both
-/// accept any 20.x ≥ 20.1, close enough for picking a build Node.
-fn node_range_satisfied(range: &str, version: &semver::Version) -> Option<bool> {
-    let mut any = false;
-    for alt in range.split("||") {
-        let alt = alt.trim();
-        if alt.is_empty() {
-            return None;
-        }
-        // Hyphen range: `16 - 20` (spaces required in node-semver).
-        let cargo_style = if let Some((lo, hi)) = alt.split_once(" - ") {
-            format!(">={}, <={}", lo.trim(), hi.trim())
-        } else {
-            // node-semver separates ANDed comparators with whitespace;
-            // Cargo wants commas.
-            alt.split_whitespace().collect::<Vec<_>>().join(", ")
-        };
-        let req = semver::VersionReq::parse(&cargo_style).ok()?;
-        if req.matches(version) {
-            any = true;
-        }
-    }
-    Some(any)
-}
-
-/// The Node a build needs, and the file that says so.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeclaredNode {
-    /// An exact version (`22.12.0`), a version prefix (`22`) or an
-    /// `engines.node` range (`>=20`), as written.
-    pub version: String,
-    /// Where it came from, for messages (`.nvmrc`, `package.json engines.node`).
-    pub source: String,
-}
-
-impl DeclaredNode {
-    /// Does `actual` satisfy this declaration? A range is checked as a range.
-    /// A range that cannot be read is treated as satisfied: it gives no
-    /// version to compare against, and blocking on it would stop builds that
-    /// work.
-    pub fn satisfied_by(&self, actual: &str) -> bool {
-        if is_exact_version(&self.version) {
-            return node_versions_match(self.version.trim_start_matches('v'), actual);
-        }
-        match parse_loose_version(actual) {
-            Some(v) => node_range_satisfied(&self.version, &v) != Some(false),
-            None => true,
-        }
-    }
-}
-
-/// `22`, `22.12` or `22.12.0`, with an optional `v`. Anything else is a range.
+/// `22`, `22.12` or `22.12.0`, with an optional `v`.
 pub fn is_exact_version(s: &str) -> bool {
     let bare = s.trim().trim_start_matches('v');
     !bare.is_empty()
@@ -606,25 +300,6 @@ pub fn is_exact_version(s: &str) -> bool {
 pub fn is_full_version(s: &str) -> bool {
     let bare = s.trim();
     is_exact_version(bare) && !bare.starts_with('v') && bare.split('.').count() == 3
-}
-
-/// What the repo's own files declare: an exact pin from
-/// [`required_node_pin`], else an `engines.node` range.
-pub fn repo_node_requirement(install_cwd: &Path) -> Option<DeclaredNode> {
-    if let Some((version, source)) = required_node_pin(install_cwd) {
-        return Some(DeclaredNode { version, source });
-    }
-    let (version, source) = read_engines_node_range(install_cwd)?;
-    Some(DeclaredNode { version, source })
-}
-
-/// The Node the build for `install_cwd` needs. `node.version` from
-/// `statecraft.yaml` wins over the repo's files when it is set.
-pub fn declared_node(install_cwd: &Path) -> Option<DeclaredNode> {
-    if let Some(block) = manifest_node_block(install_cwd) {
-        return Some(DeclaredNode { version: block.version, source: NODE_BLOCK_SOURCE.to_string() });
-    }
-    repo_node_requirement(install_cwd)
 }
 
 /// Which Node a build runs under.
@@ -643,8 +318,6 @@ pub enum NodeProblem {
     NotInstalled(NodeSetting),
     /// `node:` names a manager that cannot be run.
     ManagerUnavailable { setting: NodeSetting, reason: String },
-    /// The running Node does not satisfy the repo and `node:` is not set.
-    Mismatch { declared: DeclaredNode, running: String },
     /// `node:` gives a version and no manager, and the Node on PATH is a
     /// different version.
     RunningDiffers { version: String, running: String },
@@ -652,25 +325,22 @@ pub enum NodeProblem {
 
 /// Decide which Node to build with.
 ///
-/// `installed` asks the manager whether a version is present. It is only
-/// called when the running Node does not satisfy `declared` and `node:`
-/// names a manager. Nothing here installs Node.
+/// With no `node:` block the running Node is used: Statecraft does not read a
+/// Node version from anywhere else. `installed` asks the manager whether a
+/// version is present. It is only called when the running Node is not the
+/// block's version and the block names a manager. Nothing here installs Node.
 pub fn choose_node(
-    declared: Option<&DeclaredNode>,
     running: Option<&str>,
     block: Option<&NodeBlock>,
     installed: impl FnOnce(&NodeSetting) -> Result<bool, String>,
 ) -> Result<NodeChoice, NodeProblem> {
-    let Some(declared) = declared else {
+    let Some(block) = block else {
         return Ok(NodeChoice::Running);
     };
-    if running.is_some_and(|r| declared.satisfied_by(r)) {
+    if running.is_some_and(|r| node_versions_match(&block.version, r)) {
         return Ok(NodeChoice::Running);
     }
     let running = running.unwrap_or("unknown").to_string();
-    let Some(block) = block else {
-        return Err(NodeProblem::Mismatch { declared: declared.clone(), running });
-    };
     match block.managed() {
         Some(s) => match installed(&s) {
             Ok(true) => Ok(NodeChoice::Manager(s)),
@@ -682,12 +352,14 @@ pub fn choose_node(
 }
 
 /// [`choose_node`] for `install_cwd`, with the registered `node:` block, the
-/// running Node and the real manager probe.
+/// running Node and the real manager probe. The running Node is only asked
+/// for when a `node:` block is registered.
 pub fn choose_node_for(install_cwd: &Path) -> Result<NodeChoice, NodeProblem> {
-    let block = manifest_node_block(install_cwd);
-    let declared = declared_node(install_cwd);
+    let Some(block) = manifest_node_block(install_cwd) else {
+        return Ok(NodeChoice::Running);
+    };
     let running = current_node_version(install_cwd);
-    choose_node(declared.as_ref(), running.as_deref(), block.as_ref(), version_installed)
+    choose_node(running.as_deref(), Some(&block), version_installed)
 }
 
 /// Whether `corepack` runs under the Node [`build_command`] selects for
@@ -717,8 +389,7 @@ async fn corepack_runs(install_cwd: &Path) -> bool {
 
 /// Exact-or-major-prefix match. `22.22.2` matches `22.22.2` (full),
 /// matches `22.22` (major.minor prefix), matches `22` (major prefix).
-/// This way `engines.node: "22"` is satisfied by `22.22.2` even
-/// though we're not running a full semver engine.
+/// This way `node.version: "22"` is satisfied by `22.22.2`.
 pub fn node_versions_match(required: &str, actual: &str) -> bool {
     if required == actual {
         return true;
@@ -931,262 +602,10 @@ mod tests {
         assert!(!node_versions_match("22.22.2.1", "22.22.2"));
     }
 
-    #[test]
-    fn read_engines_node_skips_semver_ranges() {
-        for ranged in [">=20", "^22", "~22.1", "22 || 24", "22.x", "*"] {
-            let tmp = TempDir::new().unwrap();
-            let pkg = format!("{{\"engines\": {{\"node\": \"{ranged}\"}}}}");
-            std::fs::write(tmp.path().join("package.json"), pkg).unwrap();
-            assert!(
-                read_engines_node_if_exact(tmp.path()).is_none(),
-                "expected `{ranged}` to be treated as a range",
-            );
-        }
-    }
-
-    #[test]
-    fn read_engines_node_keeps_exact_pin() {
-        let tmp = TempDir::new().unwrap();
-        let pkg = r#"{"engines": {"node": "22.22.2"}}"#;
-        std::fs::write(tmp.path().join("package.json"), pkg).unwrap();
-        let (req, src) = read_engines_node_if_exact(tmp.path()).unwrap();
-        assert_eq!(req, "22.22.2");
-        assert!(src.contains("engines"), "got {src}");
-    }
-
-    #[test]
-    fn read_volta_node_picks_up_pin() {
-        let tmp = TempDir::new().unwrap();
-        let pkg = r#"{"volta": {"node": "22.22.2", "yarn": "4.12.0"}}"#;
-        std::fs::write(tmp.path().join("package.json"), pkg).unwrap();
-        let (req, src) = read_volta_node(tmp.path()).unwrap();
-        assert_eq!(req, "22.22.2");
-        assert!(src.contains("volta"), "got {src}");
-    }
-
-    #[test]
-    fn read_nvmrc_strips_v_prefix() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "v22.22.2\n").unwrap();
-        let (req, _src) = read_nvmrc(tmp.path()).unwrap();
-        assert_eq!(req, "22.22.2");
-
-        std::fs::write(tmp.path().join(".nvmrc"), "22.22.2").unwrap();
-        let (req, _src) = read_nvmrc(tmp.path()).unwrap();
-        assert_eq!(req, "22.22.2");
-    }
-
-    #[test]
-    fn nvmrc_aliases_are_not_pins() {
-        // `lts/<codename>` names one LTS line, so it is a pin.
-        assert_eq!(resolve_nvmrc_pin("lts/iron").as_deref(), Some("20"));
-        assert_eq!(resolve_nvmrc_pin("lts/Jod").as_deref(), Some("22"));
-        assert_eq!(resolve_nvmrc_pin("LTS/hydrogen").as_deref(), Some("18"));
-        assert_eq!(resolve_nvmrc_pin("lts/krypton").as_deref(), Some("24"));
-
-        // Floating aliases name no version; elk's `.nvmrc` is the first of these.
-        for alias in ["lts/*", "node", "latest", "stable", "--lts", "system", "default"] {
-            assert!(
-                resolve_nvmrc_pin(alias).is_none(),
-                "`{alias}` should not resolve to a pin"
-            );
-        }
-        // An unrecognised codename is deferred to, not guessed at.
-        assert!(resolve_nvmrc_pin("lts/unobtanium").is_none());
-        assert!(resolve_nvmrc_pin("").is_none());
-    }
-
-    #[test]
-    fn nvmrc_alias_falls_through_to_the_next_source() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "lts/*\n").unwrap();
-        // A floating alias reads as "no pin here", so the file below speaks.
-        assert!(read_nvmrc(tmp.path()).is_none());
-        assert!(required_node_pin(tmp.path()).is_none());
-
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"volta": {"node": "22.11.0"}}"#,
-        )
-        .unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "22.11.0");
-        assert!(src.contains("volta"), "got {src}");
-
-        // A codename still wins over volta, the way a version does.
-        std::fs::write(tmp.path().join(".nvmrc"), "lts/iron").unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "20");
-        assert_eq!(src, ".nvmrc");
-    }
-
-    #[test]
-    fn required_node_pin_precedence() {
-        let tmp = TempDir::new().unwrap();
-        // No pin → None
-        assert!(required_node_pin(tmp.path()).is_none());
-
-        // engines.node alone → that wins
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": "20.0.0"}}"#,
-        )
-        .unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "20.0.0");
-        assert!(src.contains("engines"));
-
-        // Add volta.node → volta wins over engines
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": "20.0.0"}, "volta": {"node": "21.0.0"}}"#,
-        )
-        .unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "21.0.0");
-        assert!(src.contains("volta"));
-
-        // Add .nvmrc → .nvmrc wins over everything
-        std::fs::write(tmp.path().join(".nvmrc"), "22.22.2").unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "22.22.2");
-        assert_eq!(src, ".nvmrc");
-    }
-
-    // ---- issue #300: a stale .nvmrc against an engines.node range ----------
-
-    /// Khan Academy's `wonder-blocks`, verbatim: `.nvmrc` → 16 against
-    /// `engines.node` → `>=24.18 <25`. Node 16 predates the pnpm and the Vite
-    /// the repo builds with, and we provisioned it, silently, in favour of the
-    /// file no tooling checks.
-    #[test]
-    fn an_nvmrc_the_engines_range_excludes_does_not_win() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "16").unwrap();
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": ">=24.18 <25"}}"#,
-        )
-        .unwrap();
-        // The pin is dropped, so nothing exact remains and the range resolves.
-        assert!(required_node_pin(tmp.path()).is_none());
-
-        let c = node_pin_contradiction(tmp.path()).expect("should report");
-        assert_eq!(c.pin, "16");
-        assert_eq!(c.pin_source, ".nvmrc");
-        assert_eq!(c.range, ">=24.18 <25");
-    }
-
-    /// The negative control, and the load-bearing one: a `.nvmrc` that the
-    /// range permits must keep winning, exactly as before. Overreaching here
-    /// would repoint every repo that has both files and agrees with itself.
-    #[test]
-    fn an_nvmrc_the_engines_range_permits_still_wins() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "22.11.0").unwrap();
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": ">=20"}}"#,
-        )
-        .unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "22.11.0");
-        assert_eq!(src, ".nvmrc");
-        assert!(node_pin_contradiction(tmp.path()).is_none());
-    }
-
-    #[test]
-    fn an_nvmrc_with_no_engines_block_is_untouched() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "16").unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "16");
-        assert_eq!(src, ".nvmrc");
-        assert!(node_pin_contradiction(tmp.path()).is_none());
-
-        // An *exact* `engines.node` is not a range and never contradicts: it is
-        // read by `read_engines_node_if_exact`, one rung below the `.nvmrc`.
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": "20.0.0"}}"#,
-        )
-        .unwrap();
-        assert_eq!(required_node_pin(tmp.path()).unwrap().0, "16");
-        assert!(node_pin_contradiction(tmp.path()).is_none());
-    }
-
-    /// A range we cannot translate is not evidence of anything, so the pin
-    /// stands and nothing is reported. Silence here is the honest answer.
-    #[test]
-    fn an_unparseable_engines_range_leaves_the_pin_alone() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "16").unwrap();
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": ">=lts/*"}}"#,
-        )
-        .unwrap();
-        assert_eq!(required_node_pin(tmp.path()).unwrap().0, "16");
-        assert!(node_pin_contradiction(tmp.path()).is_none());
-    }
-
-    /// `volta.node` is reported but not overridden. It lives in the same
-    /// `package.json` as `engines` and volta enforces it on every command the
-    /// repo's own developers run, so a contradiction there is live and someone
-    /// has seen it. A `.nvmrc` is the one nothing reads.
-    #[test]
-    fn a_volta_pin_is_reported_but_still_wins() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": ">=22"}, "volta": {"node": "18.0.0"}}"#,
-        )
-        .unwrap();
-        let (req, src) = required_node_pin(tmp.path()).unwrap();
-        assert_eq!(req, "18.0.0");
-        assert!(src.contains("volta"), "got {src}");
-        let c = node_pin_contradiction(tmp.path()).expect("should report");
-        assert_eq!(c.pin, "18.0.0");
-        assert!(c.pin_source.contains("volta"), "got {}", c.pin_source);
-        // And the warning has to say so: reporting a pin that WON with the
-        // `.nvmrc` arm's "so the pin is not used" is self-contradictory, and
-        // says the opposite of what the build did.
-        assert!(c.pin_was_used(), "volta pin won, resolved = {:?}", c.resolved);
-    }
-
-    #[test]
-    fn node_range_satisfied_translates_node_semver() {
-        let v = |s: &str| parse_loose_version(s).unwrap();
-        assert_eq!(node_range_satisfied(">=20", &v("22.1.0")), Some(true));
-        assert_eq!(node_range_satisfied(">=20", &v("18.0.0")), Some(false));
-        assert_eq!(node_range_satisfied("^22", &v("22.5.1")), Some(true));
-        assert_eq!(node_range_satisfied("^22", &v("23.0.0")), Some(false));
-        assert_eq!(node_range_satisfied("20 || 22", &v("22.9.0")), Some(true));
-        assert_eq!(node_range_satisfied("20 || 22", &v("21.0.0")), Some(false));
-        assert_eq!(
-            node_range_satisfied(">=14.17.0 <15 || >=16.13.0", &v("14.18.2")),
-            Some(true)
-        );
-        assert_eq!(
-            node_range_satisfied(">=14.17.0 <15 || >=16.13.0", &v("15.2.0")),
-            Some(false)
-        );
-        assert_eq!(node_range_satisfied("16 - 20", &v("18.0.0")), Some(true));
-        assert_eq!(node_range_satisfied("16 - 20", &v("21.0.0")), Some(false));
-        assert_eq!(node_range_satisfied("20.x", &v("20.11.1")), Some(true));
-        // Garbage doesn't translate.
-        assert_eq!(node_range_satisfied("not-a-range", &v("20.0.0")), None);
-        assert_eq!(node_range_satisfied("", &v("20.0.0")), None);
-    }
-
     // ---- choosing a Node without installing one ----------------------------
 
     fn fnm_22() -> NodeSetting {
         NodeSetting { manager: VersionManager::Fnm, version: "22.12.0".to_string() }
-    }
-
-    fn declared(version: &str, source: &str) -> DeclaredNode {
-        DeclaredNode { version: version.to_string(), source: source.to_string() }
     }
 
     fn never_probed(_: &NodeSetting) -> Result<bool, String> {
@@ -1194,26 +613,38 @@ mod tests {
     }
 
     #[test]
-    fn running_node_that_satisfies_the_repo_is_used() {
-        let nvmrc = declared("22", ".nvmrc");
+    fn without_a_node_block_the_running_node_is_used() {
+        assert_eq!(choose_node(Some("26.15.0"), None, never_probed), Ok(NodeChoice::Running));
+        assert_eq!(choose_node(None, None, never_probed), Ok(NodeChoice::Running));
+    }
+
+    /// A repo's own pin files are not read. Only the `node:` block counts.
+    #[test]
+    fn repo_pin_files_are_ignored() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join(".nvmrc"), "16").unwrap();
+        std::fs::write(tmp.path().join(".node-version"), "16.0.0").unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"engines": {"node": "16.0.0"}, "volta": {"node": "16.0.0"}}"#,
+        )
+        .unwrap();
+        // No Node 16 runs here, so a build that read the files would stop.
+        assert_eq!(choose_node_for(tmp.path()), Ok(NodeChoice::Running));
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+    }
+
+    #[test]
+    fn node_block_on_the_running_version_is_used_without_asking_the_manager() {
         assert_eq!(
-            choose_node(Some(&nvmrc), Some("22.14.0"), None, never_probed),
+            choose_node(Some("22.12.0"), Some(&fnm_22().into()), never_probed),
             Ok(NodeChoice::Running)
         );
-        // A range is checked against the running Node, even with `node:` set.
-        let range = declared(">=20", "package.json engines.node");
-        assert_eq!(
-            choose_node(Some(&range), Some("26.15.0"), Some(&fnm_22().into()), never_probed),
-            Ok(NodeChoice::Running)
-        );
-        // Nothing declared.
-        assert_eq!(choose_node(None, Some("26.15.0"), None, never_probed), Ok(NodeChoice::Running));
     }
 
     #[test]
     fn node_block_with_installed_version_uses_the_manager() {
-        let d = declared("22.12.0", "statecraft.yaml `node.version`");
-        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22().into()), |s| {
+        let got = choose_node(Some("26.15.0"), Some(&fnm_22().into()), |s| {
             assert_eq!(s, &fnm_22());
             Ok(true)
         });
@@ -1222,8 +653,7 @@ mod tests {
 
     #[test]
     fn node_block_with_missing_version_stops_and_names_the_install_command() {
-        let d = declared("22.12.0", "statecraft.yaml `node.version`");
-        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22().into()), |_| Ok(false));
+        let got = choose_node(Some("26.15.0"), Some(&fnm_22().into()), |_| Ok(false));
         assert_eq!(got, Err(NodeProblem::NotInstalled(fnm_22())));
         assert_eq!(VersionManager::Fnm.install_command("22.12.0"), "fnm install 22.12.0");
         assert_eq!(VersionManager::Nvm.install_command("22.12.0"), "nvm install 22.12.0");
@@ -1232,34 +662,19 @@ mod tests {
 
     #[test]
     fn node_block_with_unrunnable_manager_stops() {
-        let d = declared("22.12.0", "statecraft.yaml `node.version`");
-        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22().into()), |_| {
+        let got = choose_node(Some("26.15.0"), Some(&fnm_22().into()), |_| {
             Err("`fnm list` could not start".to_string())
         });
         assert!(matches!(got, Err(NodeProblem::ManagerUnavailable { .. })), "{got:?}");
     }
 
     #[test]
-    fn mismatch_without_node_block_stops() {
-        let d = declared("22.12.0", ".nvmrc");
-        let got = choose_node(Some(&d), Some("26.15.0"), None, never_probed);
-        assert_eq!(
-            got,
-            Err(NodeProblem::Mismatch { declared: d, running: "26.15.0".to_string() })
-        );
-    }
-
-    #[test]
     fn node_block_without_manager_checks_the_running_node() {
         let block = NodeBlock { manager: None, version: "22.12.0".to_string() };
-        let d = declared("22.12.0", NODE_BLOCK_SOURCE);
-        assert_eq!(
-            choose_node(Some(&d), Some("22.12.0"), Some(&block), never_probed),
-            Ok(NodeChoice::Running)
-        );
+        assert_eq!(choose_node(Some("22.12.0"), Some(&block), never_probed), Ok(NodeChoice::Running));
         // A different running Node stops the build. No manager is asked.
         assert_eq!(
-            choose_node(Some(&d), Some("20.11.1"), Some(&block), never_probed),
+            choose_node(Some("20.11.1"), Some(&block), never_probed),
             Err(NodeProblem::RunningDiffers {
                 version: "22.12.0".to_string(),
                 running: "20.11.1".to_string(),
@@ -1267,72 +682,32 @@ mod tests {
         );
         // A major version accepts any release of it.
         let major = NodeBlock { manager: None, version: "22".to_string() };
-        assert_eq!(
-            choose_node(Some(&declared("22", NODE_BLOCK_SOURCE)), Some("22.14.0"), Some(&major), never_probed),
-            Ok(NodeChoice::Running)
-        );
+        assert_eq!(choose_node(Some("22.14.0"), Some(&major), never_probed), Ok(NodeChoice::Running));
     }
 
     #[test]
-    fn registered_node_block_without_manager_wins_and_wraps_nothing() {
+    fn registered_node_block_without_manager_wraps_nothing() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "20").unwrap();
         let block = NodeBlock { manager: None, version: "16.0.0".to_string() };
         register_manifest_node(tmp.path(), Some(&block));
-        assert_eq!(declared_node(tmp.path()), Some(declared("16.0.0", NODE_BLOCK_SOURCE)));
+        assert_eq!(manifest_node_block(tmp.path()), Some(block));
         assert_eq!(manifest_node(tmp.path()), None);
         assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
         register_manifest_node(tmp.path(), None);
     }
 
-    /// An unsatisfied `engines.node` range is reported as the range. No major
-    /// is picked from it.
     #[test]
-    fn engines_range_is_not_used_to_pick_a_version() {
+    fn registered_node_block_wraps_commands() {
         let tmp = TempDir::new().unwrap();
-        std::fs::write(
-            tmp.path().join("package.json"),
-            r#"{"engines": {"node": ">=20.19 <21 || >=22.12"}}"#,
-        )
-        .unwrap();
-        let d = repo_node_requirement(tmp.path()).unwrap();
-        assert_eq!(d.version, ">=20.19 <21 || >=22.12");
-        assert_eq!(d.source, "package.json engines.node");
-        assert!(!d.satisfied_by("18.20.0"));
-        assert!(d.satisfied_by("22.12.0"));
-        let got = choose_node(Some(&d), Some("18.20.0"), None, never_probed);
-        assert_eq!(
-            got,
-            Err(NodeProblem::Mismatch { declared: d, running: "18.20.0".to_string() })
-        );
-    }
-
-    #[test]
-    fn node_version_file_is_read() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".node-version"), "v22.12.0\n").unwrap();
-        let d = repo_node_requirement(tmp.path()).unwrap();
-        assert_eq!(d, declared("22.12.0", ".node-version"));
-    }
-
-    #[test]
-    fn registered_node_block_wins_and_wraps_commands() {
-        let tmp = TempDir::new().unwrap();
-        std::fs::write(tmp.path().join(".nvmrc"), "20").unwrap();
         // A version no running Node will match, so the wrap always applies.
         let setting = NodeSetting { manager: VersionManager::Fnm, version: "16.0.0".to_string() };
         register_manifest_node(tmp.path(), Some(&setting.into()));
-        assert_eq!(
-            declared_node(tmp.path()),
-            Some(declared("16.0.0", "statecraft.yaml `node.version`"))
-        );
         let cmd = build_command("npm", tmp.path());
         let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(cmd.as_std().get_program(), "fnm");
         assert_eq!(args, ["exec", "--using", "16.0.0", "--", "npm"]);
         register_manifest_node(tmp.path(), None);
-        assert_eq!(declared_node(tmp.path()), Some(declared("20", ".nvmrc")));
-        // Without `node:` nothing is wrapped, whatever the repo declares.
+        // Without `node:` nothing is wrapped.
         assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
     }
 
@@ -1372,49 +747,6 @@ mod tests {
         for bad in ["22", "22.12", "v22.12.0", ">=22", "22.x.0", "lts/jod", ""] {
             assert!(!is_full_version(bad), "{bad}");
         }
-    }
-
-    #[test]
-    fn read_engines_node_range_complements_exact() {
-        for (value, is_range) in [
-            (">=20", true),
-            ("^22", true),
-            ("22 || 24", true),
-            ("20.x", true),
-            ("22.22.2", false),
-            ("22", false),
-        ] {
-            let tmp = TempDir::new().unwrap();
-            let pkg = format!("{{\"engines\": {{\"node\": \"{value}\"}}}}");
-            std::fs::write(tmp.path().join("package.json"), pkg).unwrap();
-            assert_eq!(
-                read_engines_node_range(tmp.path()).is_some(),
-                is_range,
-                "range-ness of `{value}`",
-            );
-            assert_eq!(
-                read_engines_node_if_exact(tmp.path()).is_some(),
-                !is_range,
-                "exact-ness of `{value}`",
-            );
-        }
-    }
-
-    #[test]
-    fn parse_loose_version_pads_missing_parts() {
-        assert_eq!(
-            parse_loose_version("25"),
-            Some(semver::Version::new(25, 0, 0))
-        );
-        assert_eq!(
-            parse_loose_version("v25.7"),
-            Some(semver::Version::new(25, 7, 0))
-        );
-        assert_eq!(
-            parse_loose_version("25.7.1"),
-            Some(semver::Version::new(25, 7, 1))
-        );
-        assert_eq!(parse_loose_version("abc"), None);
     }
 
     #[test]

@@ -436,7 +436,9 @@ pub enum ManifestError {
     BadNodeManager { path: PathBuf, got: String },
     #[error("manifest at {path}: `node.version` must be a version such as `22.12.0`. With `node.manager` set it must have all 3 parts. Got `{got}`.")]
     BadNodeVersion { path: PathBuf, got: String },
-    #[error("manifest at {path}: `node:` needs `version`, for example `node: {{ version: 22.12.0 }}` or `node: {{ manager: fnm, version: 22.12.0 }}`.")]
+    #[error("manifest at {path}: `node.version` must be in quotes, such as `version: \"22.12.0\"`. YAML reads an unquoted version as a number and can drop digits, so `22.10` becomes 22.1. This one was read as {got}.")]
+    NodeVersionNotQuoted { path: PathBuf, got: String },
+    #[error("manifest at {path}: `node:` needs `version`, for example `node: {{ version: \"22.12.0\" }}` or `node: {{ manager: fnm, version: \"22.12.0\" }}`.")]
     IncompleteNode { path: PathBuf },
     #[error("manifest at {path}: `build.classScanner` must be `tailwind4`, `tailwind3`, `unocss`, `panda` or `none`. Got `{got}`.")]
     BadClassScanner { path: PathBuf, got: String },
@@ -1958,11 +1960,15 @@ fn native_build_options(
 /// `22` or `22.12` is accepted too.
 fn parse_node(abs: &Path, raw: NodeRaw) -> Result<crate::node_manager::NodeBlock, ManifestError> {
     let manager_raw = raw.manager.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let version_raw = raw.version.and_then(|v| match v {
-        serde_yaml::Value::String(s) => Some(s.trim().to_string()),
-        serde_yaml::Value::Number(n) => Some(n.to_string()),
+    // YAML reads an unquoted `22.10` as the number 22.1, so a number is
+    // refused rather than turned back into text.
+    let version_raw = match raw.version {
+        Some(serde_yaml::Value::Number(n)) => {
+            return Err(ManifestError::NodeVersionNotQuoted { path: abs.to_path_buf(), got: n.to_string() });
+        }
+        Some(serde_yaml::Value::String(s)) => Some(s.trim().to_string()),
         _ => None,
-    });
+    };
     let Some(version) = version_raw.filter(|s| !s.is_empty()) else {
         return Err(ManifestError::IncompleteNode { path: abs.to_path_buf() });
     };
@@ -3308,8 +3314,8 @@ struct InstallRaw {
 struct NodeRaw {
     #[serde(default)]
     manager: Option<String>,
-    /// A value rather than a string, so `version: 22` reaches validation and
-    /// gets the "must be exact" message instead of a type error.
+    /// A value rather than a string, so an unquoted `version: 22.10`, which YAML
+    /// reads as a number, gets the "put it in quotes" message.
     #[serde(default)]
     version: Option<serde_yaml::Value>,
 }
@@ -4250,7 +4256,7 @@ mod tests {
         let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: asdf\n  version: 22.12.0\n"));
         assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::BadNodeManager { .. }));
 
-        for bad in ["22", "22.12", "\">=22\"", "v22.12.0"] {
+        for bad in ["\"22\"", "\"22.12\"", "\">=22\"", "v22.12.0"] {
             let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: nvm\n  version: {bad}\n"));
             assert!(
                 matches!(load_manifest(&path).unwrap_err(), ManifestError::BadNodeVersion { .. }),
@@ -4262,7 +4268,7 @@ mod tests {
         assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::IncompleteNode { .. }));
 
         // No manager: build with the Node on PATH and check its version.
-        for (written, want) in [("22.12.0", "22.12.0"), ("22", "22"), ("\"22.12\"", "22.12")] {
+        for (written, want) in [("22.12.0", "22.12.0"), ("\"22\"", "22"), ("\"22.12\"", "22.12"), ("'22.10'", "22.10")] {
             let path = write_manifest(tmp.path(), &format!("{base}node:\n  version: {written}\n"));
             let m = load_manifest(&path).unwrap();
             assert_eq!(
@@ -4277,6 +4283,14 @@ mod tests {
                 matches!(load_manifest(&path).unwrap_err(), ManifestError::BadNodeVersion { .. }),
                 "{bad}"
             );
+        }
+
+        // YAML reads an unquoted version as a number: `22.10` would become 22.1.
+        for (manager, written) in [("", "22.10"), ("", "22"), ("  manager: fnm\n", "22.10")] {
+            let path = write_manifest(tmp.path(), &format!("{base}node:\n{manager}  version: {written}\n"));
+            let err = load_manifest(&path).unwrap_err();
+            assert!(matches!(err, ManifestError::NodeVersionNotQuoted { .. }), "{written}: {err}");
+            assert!(err.to_string().contains("must be in quotes"), "{err}");
         }
     }
 
