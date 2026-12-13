@@ -131,8 +131,9 @@ pub fn allowed_commands_in(manifest: &Manifest, repo_root: &Path) -> Vec<SetupCo
     if let Some(setting) = inputs.install.node.as_ref().and_then(|n| n.managed()) {
         out.push(node(&install_cwd, &setting));
     }
-    if let Some((pm, _, _)) = declared_package_manager(&install_cwd, &inputs.install) {
-        if pm != PackageManager::Npm {
+    if let Some((pm, version, _)) = declared_package_manager(&install_cwd, &inputs.install) {
+        // npm needs Corepack only when a version is declared.
+        if pm != PackageManager::Npm || version.is_some() {
             out.push(corepack(&install_cwd, pm.binary()));
         }
     }
@@ -399,6 +400,16 @@ mod tests {
         assert!(find_allowed(&m, "npm install; rm -rf ~", dir).is_err());
         assert!(find_allowed(&m, "npm install", &dir.join("src")).is_err(), "another folder");
         assert!(find_allowed(&m, COREPACK_INSTALL, dir).is_err(), "npm needs no Corepack");
+    }
+
+    #[test]
+    fn npm_with_a_version_runs_through_corepack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "package.json", r#"{"name":"x"}"#);
+        let m = manifest(dir, "install:\n  packageManager: npm@10.9.0\n");
+        assert!(find_allowed(&m, "corepack npm@10.9.0 install", dir).is_ok());
+        assert!(find_allowed(&m, COREPACK_INSTALL, dir).is_ok(), "Corepack can be installed for it");
     }
 
     #[test]

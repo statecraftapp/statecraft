@@ -805,7 +805,8 @@ pub fn declared_package_manager(
 /// `packageManager` field in package.json. `None` when none of those is set.
 ///
 /// pnpm and Yarn declared in package.json run through Corepack, so the command
-/// shown is `corepack <pm> install`. A bare `yarn` may not be on PATH. That is
+/// shown is `corepack <pm> install`. Any package manager but Bun declared with
+/// a version in `install.packageManager` runs as `corepack <pm>@<v> install`. A bare `yarn` may not be on PATH. That is
 /// also why Yarn with `yarnPath` in `.yarnrc.yml` gets `corepack yarn install`.
 pub fn install_command_for(install_cwd: &Path, install: &InstallOverrides) -> Option<String> {
     if let Some(cmd) = install.install_command.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
@@ -814,7 +815,8 @@ pub fn install_command_for(install_cwd: &Path, install: &InstallOverrides) -> Op
     let (pm, version, from_package_json) = declared_package_manager(install_cwd, install)?;
     let corepack_pm = matches!(pm, PackageManager::Pnpm | PackageManager::Yarn);
     Some(match version {
-        Some(v) if corepack_pm => format!("corepack {}@{v} install", pm.binary()),
+        // npm with a version runs through Corepack too (`explicit_toolchain`).
+        Some(v) if corepack_pm || pm == PackageManager::Npm => format!("corepack {}@{v} install", pm.binary()),
         _ if corepack_pm && from_package_json => format!("corepack {} install", pm.binary()),
         _ if pm == PackageManager::Yarn && yarn_path_declared(install_cwd) => "corepack yarn install".to_string(),
         _ => format!("{} install", pm.binary()),
@@ -900,7 +902,7 @@ fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides, corepack_i
     // the declared package manager is one that runs through Corepack.
     let command = if corepack_missing {
         declared_package_manager(install_cwd, install)
-            .filter(|(pm, _, _)| *pm != PackageManager::Npm)
+            .filter(|(pm, version, _)| *pm != PackageManager::Npm || version.is_some())
             .map(|(pm, _, _)| crate::setup_command::corepack(install_cwd, pm.binary()))
     } else {
         crate::setup_command::install(install_cwd, install)
@@ -1253,7 +1255,9 @@ async fn preflight_package_manager(
     install_cwd: &Path,
 ) -> Result<(), ImportError> {
     let pm = toolchain.package_manager;
-    if pm == PackageManager::Npm {
+    // npm ships with Node, unless a version is declared: `npm@<v>` runs
+    // through Corepack, so Corepack is checked for it too.
+    if pm == PackageManager::Npm && !toolchain.corepack {
         return Ok(());
     }
     if !toolchain.corepack {
@@ -16148,6 +16152,15 @@ mod leave_repo_unchanged_tests {
         assert_eq!(install_command_for(field.path(), &none).as_deref(), Some("corepack yarn install"));
         write(field.path(), "package.json", r#"{"packageManager":"npm@10.9.0"}"#);
         assert_eq!(install_command_for(field.path(), &none).as_deref(), Some("npm install"));
+        // `install.packageManager: npm@<v>` runs through Corepack, and the
+        // command shown is the one the build runs.
+        let npm_versioned = InstallOverrides {
+            package_manager: Some(PackageManager::Npm),
+            package_manager_version: Some("10.9.0".into()),
+            ..Default::default()
+        };
+        assert_eq!(install_command_for(dir, &npm_versioned).as_deref(), Some("corepack npm@10.9.0 install"));
+        assert!(explicit_toolchain(PackageManager::Npm, Some("10.9.0")).unwrap().corepack);
     }
 
     #[test]
