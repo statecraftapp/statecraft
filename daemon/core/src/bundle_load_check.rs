@@ -217,14 +217,17 @@ pub enum Outcome {
 /// URL, so we do not know what it exports.
 ///
 /// `framework` chooses the frame's import map, which decides which bare
-/// imports a frame can resolve.
+/// imports a frame can resolve. `vue_version` is the manifest's `vueVersion:`:
+/// the Vue frame has no runtime for a version Statecraft does not ship, unless
+/// the bundle brings its own `vue`.
 pub async fn check_bundle(
     entry_js: &Path,
     define_keys: &[String],
     overridden_specifiers: &[String],
     framework: crate::importer::bundler::Framework,
+    vue_version: Option<&str>,
 ) -> Outcome {
-    match run_check(entry_js, define_keys, overridden_specifiers, framework).await {
+    match run_check(entry_js, define_keys, overridden_specifiers, framework, vue_version).await {
         Ok(report) => Outcome::Ok(Box::new(report)),
         Err(err) => Outcome::InfraError {
             reason: format!("{err:#}"),
@@ -237,6 +240,7 @@ async fn run_check(
     define_keys: &[String],
     overridden_specifiers: &[String],
     framework: crate::importer::bundler::Framework,
+    vue_version: Option<&str>,
 ) -> Result<BundleLoadReport> {
     let bundle_path: PathBuf =
         crate::embedded_node::ensure_embedded_bundle("bundle-load-check", BUNDLE_LOAD_CHECK_BUNDLE)
@@ -247,6 +251,7 @@ async fn run_check(
         "defineKeys": define_keys,
         "overriddenSpecifiers": overridden_specifiers,
         "framework": framework.as_str(),
+        "vueVersion": vue_version,
     }))
     .context("building bundle-load-check stdin envelope")?;
 

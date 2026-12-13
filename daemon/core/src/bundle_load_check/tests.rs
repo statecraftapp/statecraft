@@ -69,7 +69,7 @@ async fn scan_for(
     framework: Framework,
 ) -> BundleLoadReport {
     let dist = Dist::new(files);
-    match check_bundle(&dist.entry(), defines, overridden, framework).await {
+    match check_bundle(&dist.entry(), defines, overridden, framework, None).await {
         Outcome::Ok(report) => *report,
         Outcome::InfraError { reason } => panic!("bundle-load check could not run: {reason}"),
     }
@@ -609,6 +609,30 @@ async fn the_frame_import_map_follows_the_framework() {
     assert!(scan_vue(&files).await.fatal_unprovided_imports.is_empty());
     let react = scan(&files, &[]).await;
     assert_eq!(react.fatal_unprovided_imports[0].module, "vue");
+}
+
+/// The Vue frame has no runtime for a `vueVersion` Statecraft does not ship,
+/// so the check must not count `vue` as provided for it. A bundle that brings
+/// its own `vue` under `peers/` still passes.
+#[tokio::test]
+async fn a_vue_version_statecraft_does_not_ship_has_no_runtime() {
+    let check = |files: Vec<(&'static str, &'static str)>, version: &'static str| async move {
+        let dist = Dist::new(&files);
+        match check_bundle(&dist.entry(), &[], &[], Framework::Vue, Some(version)).await {
+            Outcome::Ok(report) => *report,
+            Outcome::InfraError { reason } => panic!("bundle-load check could not run: {reason}"),
+        }
+    };
+    let bundle = ("bundle.js", "import { ref } from 'vue';\nexport const a = ref;");
+    let other = check(vec![bundle], "3.4.0").await;
+    assert_eq!(other.fatal_unprovided_imports.len(), 1, "{:?}", other.fatal_unprovided_imports);
+    assert_eq!(other.fatal_unprovided_imports[0].module, "vue");
+
+    let shipped = check(vec![bundle], crate::importer::bundler::DEFAULT_VUE_VERSION).await;
+    assert!(shipped.fatal_unprovided_imports.is_empty(), "{:?}", shipped.fatal_unprovided_imports);
+
+    let own_vue = check(vec![bundle, ("peers/vue.js", "export const ref = () => {};")], "3.4.0").await;
+    assert!(own_vue.fatal_unprovided_imports.is_empty(), "{:?}", own_vue.fatal_unprovided_imports);
 }
 
 #[tokio::test]

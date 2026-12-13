@@ -44706,6 +44706,12 @@ const REACT_PEERS = [
   }
 ];
 const DEFAULT_VUE_VERSION = "3.5.47";
+function vueRuntimeUrl(version) {
+  return version === DEFAULT_VUE_VERSION ? vendorUrl("vue", version) : null;
+}
+function vueSharedUrl(version) {
+  return version === DEFAULT_VUE_VERSION ? vendorUrl("@vue/shared", version) : null;
+}
 const DEFAULT_VUE_RUNTIME = vendorUrl("vue", DEFAULT_VUE_VERSION);
 const VUE_PEERS = [
   {
@@ -44805,11 +44811,18 @@ function ownPeerSpecifiers(entryJs) {
     return [];
   }
 }
-function providedSpecifiers(framework, declaredPeers, ownPeers) {
-  const keys = /* @__PURE__ */ new Set([...declaredPeers, ...ownPeers]);
+function providedSpecifiers(framework, declaredPeers, ownPeers, vueVersion) {
+  const own = new Set(ownPeers);
+  const keys = /* @__PURE__ */ new Set([...declaredPeers, ...own]);
   for (const fw of framework ? [framework] : ["react", "vue"]) {
     for (const key of Object.keys(buildImportmapEntries(fw))) keys.add(key);
     for (const key of FRAME_ONLY_KEYS[fw]) keys.add(key);
+  }
+  if (framework === "vue" && vueVersion) {
+    if (!own.has("vue") && vueRuntimeUrl(vueVersion) === null) {
+      for (const key of ["vue", "@vue/runtime-core", "@vue/runtime-dom"]) keys.delete(key);
+    }
+    if (vueSharedUrl(vueVersion) === null) keys.delete("@vue/shared");
   }
   const prefixes = [...keys].filter((k) => k.endsWith("/"));
   return (spec) => {
@@ -44869,7 +44882,8 @@ async function main() {
     Array.isArray(input.overriddenSpecifiers) ? input.overriddenSpecifiers : []
   );
   const framework = input.framework === "react" || input.framework === "vue" ? input.framework : void 0;
-  const provided = providedSpecifiers(framework, overridden, ownPeerSpecifiers(input.entryJs));
+  const vueVersion = typeof input.vueVersion === "string" && input.vueVersion ? input.vueVersion : void 0;
+  const provided = providedSpecifiers(framework, overridden, ownPeerSpecifiers(input.entryJs), vueVersion);
   const scan = await scanFreeIdentifiers(input.entryJs, {
     defineKeys: Array.isArray(input.defineKeys) ? input.defineKeys : [],
     log,
@@ -44918,3 +44932,6 @@ async function main() {
   exit(result.ok ? 0 : 1);
 }
 await main();
+export {
+  providedSpecifiers
+};

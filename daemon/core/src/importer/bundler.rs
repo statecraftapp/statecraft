@@ -9145,6 +9145,7 @@ async fn build_legacy_bundle(
         &define_keys,
         spec.user_peers,
         spec.framework,
+        spec.vue_version.as_deref(),
     )
     .await
     {
