@@ -2725,6 +2725,30 @@ fn apply_tool_call(
                 Some("layers"),
             );
         }
+        "read_run_task" => {
+            advance_phase(snap, LocalAgentPhase::Survey);
+            snap.headline = "Reading the task…".to_string();
+            snap.detail = None;
+        }
+        "call_run_tool" => {
+            let tool = input
+                .and_then(|v| v.get("name"))
+                .and_then(Value::as_str)
+                .map(|t| clamp_line(t, 60))
+                .unwrap_or_else(|| "a tool".to_string());
+            snap.headline = "Working on the task…".to_string();
+            snap.detail = Some(format!("Running {tool}"));
+            push_activity(snap, tracker, "tool", format!("Ran {tool}"), None, Some("terminal"));
+        }
+        "wait_run_tool" => {
+            snap.headline = "Working on the task…".to_string();
+            snap.detail = Some("Waiting for a tool to finish".to_string());
+        }
+        "finish_run_task" => {
+            snap.headline = "Finishing the task…".to_string();
+            snap.detail = None;
+            push_activity(snap, tracker, "tool", "Finished a task".to_string(), None, Some("layers"));
+        }
         "wait_for_user" => {
             snap.headline = "Waiting for you in Statecraft…".to_string();
             snap.detail = Some("Review the import on its page in Statecraft.".to_string());
@@ -2845,8 +2869,37 @@ fn apply_tool_result(
         }
         "read_run_task" => {
             tracker.run_task_stopped = !is_error && run_task_said_stop(structured, text);
+            if is_error {
+                return;
+            }
+            let state = structured.and_then(|sc| sc.get("state")).and_then(Value::as_str);
+            if tracker.run_task_stopped {
+                snap.headline = "Finishing…".to_string();
+                snap.detail = None;
+            } else if state == Some("waiting") || (state.is_none() && text.contains("Call read_run_task again")) {
+                snap.headline = "Waiting for Statecraft…".to_string();
+                snap.detail = Some("Statecraft is preparing the next task".to_string());
+            } else {
+                snap.headline = "Working on the task…".to_string();
+                snap.detail = structured
+                    .and_then(|sc| sc.get("title"))
+                    .and_then(Value::as_str)
+                    .map(|t| clamp_line(t, 80))
+                    .filter(|t| !t.is_empty());
+            }
         }
         _ => {}
+    }
+}
+
+/// The agent has started work. Replaces the "Starting …" headline, which
+/// otherwise stays until the agent's first Statecraft tool call.
+fn note_agent_started(snap: &mut LocalAgentRunSnapshot) {
+    if snap.state == LocalAgentRunState::Running && snap.headline.starts_with("Starting ") {
+        snap.headline = format!("{} is working…", snap.client_label);
+        if is_worker_task(snap.task_kind) {
+            snap.detail = Some("Reading the task".to_string());
+        }
     }
 }
 
@@ -2887,7 +2940,10 @@ fn apply_claude_stream_line(
     };
 
     match val.get("type").and_then(Value::as_str).unwrap_or("") {
+        // Claude Code's first event, once it has loaded its tools.
+        "system" => note_agent_started(snap),
         "assistant" => {
+            note_agent_started(snap);
             if let Some(content) = val
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -2977,6 +3033,11 @@ fn apply_claude_stream_line(
                 tracker.explicit_error =
                     result_text.or_else(|| Some("Claude Code reported a run error.".to_string()));
             }
+            // Claude Code's last event. The verdict replaces this once it exits.
+            if snap.state == LocalAgentRunState::Running {
+                snap.headline = "Finishing…".to_string();
+                snap.detail = None;
+            }
         }
         _ => {}
     }
@@ -2995,7 +3056,9 @@ fn apply_codex_stream_line(
 
     let event_type = val.get("type").and_then(Value::as_str).unwrap_or("");
     match event_type {
+        "thread.started" | "turn.started" => note_agent_started(snap),
         "item.started" | "item.completed" => {
+            note_agent_started(snap);
             let Some(item) = val.get("item") else {
                 return;
             };
@@ -3713,6 +3776,49 @@ mod tests {
         snap.error = Some("Claude Code was stopped by SIGKILL (signal 9) before it finished.".into());
         settle_worker_verdict(&mut snap, false, Some(&ended(false, RunOutcome::Failed)), None);
         assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    #[test]
+    fn the_headline_follows_the_agent_through_a_worker_task() {
+        let mut snap = blank_snapshot(LocalAgentTaskKind::Export);
+        snap.headline = "Starting Claude Code…".to_string();
+        snap.detail = Some("Waiting for Statecraft to prepare the code export".to_string());
+        let mut tracker = StreamTracker::default();
+        let root = Path::new("/tmp/acme");
+        let mut step = |line: Value| {
+            apply_claude_stream_line(&mut snap, &mut tracker, root, &line.to_string());
+            (snap.headline.clone(), snap.detail.clone())
+        };
+
+        let (headline, detail) = step(json!({"type":"system","subtype":"init"}));
+        assert_eq!(headline, "Claude Code is working…");
+        assert_eq!(detail.as_deref(), Some("Reading the task"));
+
+        let (headline, _) = step(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__statecraft__read_run_task","input":{"runId":"r1"}}]}}));
+        assert_eq!(headline, "Reading the task…");
+
+        let (headline, _) = step(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Statecraft is still preparing the next task. Call read_run_task again."}]}}));
+        assert_eq!(headline, "Waiting for Statecraft…");
+
+        let (headline, detail) = step(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__statecraft__call_run_tool","input":{"runId":"r1","taskId":"k1","name":"write_file","input":{}}}]}}));
+        assert_eq!(headline, "Working on the task…");
+        assert_eq!(detail.as_deref(), Some("Running write_file"));
+
+        let (headline, _) = step(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"mcp__statecraft__finish_run_task","input":{"runId":"r1","taskId":"k1","summary":"Done"}}]}}));
+        assert_eq!(headline, "Finishing the task…");
+
+        let (headline, _) = step(json!({"type":"result","subtype":"success","is_error":false,"result":"Done."}));
+        assert_eq!(headline, "Finishing…");
+    }
+
+    #[test]
+    fn a_codex_run_leaves_the_starting_headline_once_it_starts() {
+        let mut snap = blank_snapshot(LocalAgentTaskKind::Trace);
+        snap.headline = "Starting Codex…".to_string();
+        snap.client_label = "Codex".to_string();
+        let mut tracker = StreamTracker::default();
+        apply_codex_stream_line(&mut snap, &mut tracker, Path::new("/tmp/acme"), r#"{"type":"thread.started","thread_id":"t"}"#);
+        assert_eq!(snap.headline, "Codex is working…");
     }
 
     fn ended(work_open: bool, outcome: RunOutcome) -> AgentEndReport {
