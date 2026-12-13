@@ -4,6 +4,8 @@ import {
   changedComponents,
   componentTagNames,
   componentsUsedIn,
+  limitAddedRenders,
+  MAX_ADDED_RENDERS,
   journeysUsingChangedComponents,
 } from '../prReview/componentUse';
 
@@ -70,4 +72,39 @@ test('a journey the survey already proposed is not added twice', () => {
   const journeys = [{ name: 'Checkout', slug: 'checkout', states: [{ code: '<Button />' }] }];
   assert.deepEqual(journeysUsingChangedComponents(journeys, changed, new Set(['checkout'])), []);
   assert.deepEqual(journeysUsingChangedComponents(journeys, new Map(), new Set()), []);
+});
+
+test('journeys that use the most changed components come first', () => {
+  const changed = changedComponents(['Button', 'IconButton'], ['src/Button.tsx', 'src/IconButton.tsx']);
+  const forced = journeysUsingChangedComponents(
+    [
+      { name: 'One', slug: 'one', states: [{ code: '<Button />' }] },
+      { name: 'Both', slug: 'both', states: [{ code: '<Button />' }, { code: '<IconButton />' }] },
+      { name: 'Other one', slug: 'other-one', states: [{ code: '<IconButton />' }] },
+    ],
+    changed,
+    new Set(),
+  );
+  assert.deepEqual(
+    forced.map((j) => j.slug),
+    ['both', 'one', 'other-one'],
+  );
+  assert.ok(!('usedCount' in forced[0]), 'the stored journey keeps its schema shape');
+});
+
+test('60 journeys that use a changed component render 10, and every one stays affected', () => {
+  const changed = changedComponents(['Button'], ['src/Button.tsx']);
+  const journeys = Array.from({ length: 60 }, (_, i) => ({
+    name: `Journey ${i}`,
+    slug: `journey-${i}`,
+    states: [{ code: '<Button />' }],
+  }));
+  const forced = journeysUsingChangedComponents(journeys, changed, new Set());
+  assert.equal(forced.length, 60);
+  const { render, notRendered } = limitAddedRenders(forced);
+  assert.equal(MAX_ADDED_RENDERS, 10);
+  assert.equal(render.length, 10);
+  assert.equal(notRendered.length, 50);
+  assert.deepEqual([...render, ...notRendered], forced, 'none are dropped');
+  assert.deepEqual(limitAddedRenders(forced.slice(0, 3)), { render: forced.slice(0, 3), notRendered: [] });
 });

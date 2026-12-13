@@ -550,7 +550,7 @@ http.route({
 // plus enough metadata to render the PR comment without the Action having to
 // dial Convex's query API separately:
 //   200 { status, currentPhase, previewLinks, lastError,
-//         surveyedJourneyCount, updatedAt, workspaceId }
+//         surveyedJourneyCount, notRenderedJourneys, updatedAt, workspaceId }
 //   400 { error }  — missing runId
 //   401 { error }  — missing/invalid bearer
 //   403 { error }  — token lacks pr-review:run scope

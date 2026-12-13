@@ -90,8 +90,31 @@ export interface JourneyFrames {
 }
 
 /**
+ * The most journeys the component-use check adds to the renders. The same
+ * limit as the survey agent's `MAX_PROPOSED_JOURNEYS`. Each render is a full
+ * journey-import run, so 60 journeys that use a changed Button would
+ * otherwise start 60 runs and outlast the review's wait for them.
+ */
+export const MAX_ADDED_RENDERS = 10;
+
+/**
+ * Split the journeys the component-use check found into the ones to render
+ * and the rest. `added` must already be ordered with the most affected first,
+ * as `journeysUsingChangedComponents` returns it. Every journey stays in the
+ * review's list of affected journeys. Only the renders are limited.
+ */
+export function limitAddedRenders(
+  added: AffectedJourney[],
+  limit = MAX_ADDED_RENDERS,
+): { render: AffectedJourney[]; notRendered: AffectedJourney[] } {
+  return { render: added.slice(0, limit), notRendered: added.slice(limit) };
+}
+
+/**
  * A journey for each one whose frames use a changed component. Journeys the
- * survey already proposed, by slug, are left out.
+ * survey already proposed, by slug, are left out. The journeys that use the
+ * most changed components come first. Journeys that use the same number keep
+ * their order.
  */
 export function journeysUsingChangedComponents(
   journeys: JourneyFrames[],
@@ -100,7 +123,7 @@ export function journeysUsingChangedComponents(
 ): AffectedJourney[] {
   if (changed.size === 0) return [];
   const tags = [...changed.keys()];
-  const out: AffectedJourney[] = [];
+  const out: Array<AffectedJourney & { usedCount: number }> = [];
   for (const j of journeys) {
     if (proposedSlugs.has(j.slug)) continue;
     const used = new Set<string>();
@@ -114,7 +137,9 @@ export function journeysUsingChangedComponents(
       summary: `"${j.name}" uses ${names.join(', ')}, which this change modifies. Render the journey's frames with the changed ${names.length === 1 ? 'component' : 'components'}.`,
       keyFiles,
       estStateCount: j.states.length,
+      usedCount: names.length,
     });
   }
-  return out;
+  // `sort` is stable, so equal counts keep the workspace's order.
+  return out.sort((a, b) => b.usedCount - a.usedCount).map(({ usedCount: _usedCount, ...journey }) => journey);
 }

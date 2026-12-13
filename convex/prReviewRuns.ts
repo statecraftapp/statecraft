@@ -486,6 +486,7 @@ async function upsertPrReviewRun(
         framework,
         previousJourneys,
         surveyedJourneys: [],
+        notRenderedJourneys: undefined,
         previewLinks: [],
         queuedUserPrompts: [],
         localCheckout: p.localCheckout,
@@ -675,6 +676,7 @@ export const localStatus = query({
       previewLinks: row.previewLinks,
       lastError: row.lastError ?? null,
       surveyedJourneyCount: row.surveyedJourneys.length,
+      notRenderedJourneys: row.notRenderedJourneys ?? [],
       updatedAt: row.updatedAt,
       workspaceId: row.workspaceId,
       dsBuildStatus: row.dsBuildStatus ?? null,
@@ -986,6 +988,7 @@ export const pollStatusByToken = query({
       previewLinks: row.previewLinks,
       lastError: row.lastError ?? null,
       surveyedJourneyCount: row.surveyedJourneys.length,
+      notRenderedJourneys: row.notRenderedJourneys ?? [],
       updatedAt: row.updatedAt,
       // The Action needs `workspaceId` to construct
       // `/w/{workspaceId}/p/{projectId}` URLs for the PR comment.
@@ -1102,6 +1105,7 @@ export const update = mutation({
           }),
         ),
       ),
+      notRenderedJourneys: v.optional(v.array(v.object({ slug: v.string(), name: v.string() }))),
       previewLinks: v.optional(
         v.array(
           v.object({
@@ -1156,6 +1160,7 @@ export const update = mutation({
     if (patch.currentPhase !== undefined) merged.currentPhase = patch.currentPhase;
     if (patch.lastError !== undefined) merged.lastError = patch.lastError;
     if (patch.surveyedJourneys !== undefined) merged.surveyedJourneys = patch.surveyedJourneys;
+    if (patch.notRenderedJourneys !== undefined) merged.notRenderedJourneys = patch.notRenderedJourneys;
     if (patch.previewLinks !== undefined) merged.previewLinks = patch.previewLinks;
     if (patch.queuedUserPrompts !== undefined) merged.queuedUserPrompts = patch.queuedUserPrompts;
     await patchRun(ctx, runId, KIND, merged);

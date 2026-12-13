@@ -524,6 +524,7 @@ export interface PrReviewRunPatch {
     keyFiles: string[];
     estStateCount: number;
   }>;
+  notRenderedJourneys?: Array<{ slug: string; name: string }>;
   previewLinks?: Array<{
     projectId: Id<'projects'>;
     slug: string;

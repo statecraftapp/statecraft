@@ -37,7 +37,13 @@ import { localFolderPathFor } from '../localFolder.js';
 import { runPrSurvey } from './surveyAgent.js';
 import { buildSurveyPrompt, buildSurveyUserMessage } from './prompts.js';
 import { detectDsSourceChange } from './dsDiffCheck.js';
-import { changedComponents, componentTagNames, journeysUsingChangedComponents } from './componentUse.js';
+import {
+  MAX_ADDED_RENDERS,
+  changedComponents,
+  componentTagNames,
+  journeysUsingChangedComponents,
+  limitAddedRenders,
+} from './componentUse.js';
 import { readProjectFromYjs } from '../outbound/readProject.js';
 import { log } from '../log.js';
 import type { RepoCredential } from '../../../../convex/lib/repoCredential.js';
@@ -431,6 +437,10 @@ export async function processPrReviewRun(args: {
       prChangedFilePaths,
       new Set(surveyResult.journeys.map((j) => j.slug)),
     );
+    // Every one of them stays in the list of affected journeys, but only the
+    // first `MAX_ADDED_RENDERS`, the ones that use the most changed
+    // components, are rendered.
+    const { render: forcedRenders, notRendered } = limitAddedRenders(forcedJourneys);
     if (forcedJourneys.length > 0) {
       await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
         turnIndex: turnIndex.next++,
@@ -439,15 +449,28 @@ export async function processPrReviewRun(args: {
         content: JSON.stringify({
           phase: 'component_use_check',
           journeys: forcedJourneys.map((j) => j.slug),
+          rendered: forcedRenders.map((j) => j.slug),
+          notRendered: notRendered.map((j) => j.slug),
+          renderLimit: MAX_ADDED_RENDERS,
         }),
       });
     }
-    const journeys = [...surveyResult.journeys, ...forcedJourneys];
+    if (notRendered.length > 0) {
+      await client.appendPrReviewTurn(serviceToken, run._id, attemptId, {
+        turnIndex: turnIndex.next++,
+        role: 'system',
+        kind: 'message',
+        content: `${forcedJourneys.length} more journeys use a changed component. Statecraft renders at most ${MAX_ADDED_RENDERS} of them, starting with the ones that use the most changed components. Also affected, but not rendered: ${notRendered.map((j) => j.name).join(', ')}.`,
+      });
+    }
+    const affected = [...surveyResult.journeys, ...forcedJourneys];
+    const journeys = [...surveyResult.journeys, ...forcedRenders];
 
-    // Persist the surveyed journeys so the next push's row carries them as
-    // `previousJourneys` for slug continuity.
+    // Persist every affected journey, rendered or not. The next push's row
+    // carries the rendered ones as `previousJourneys` for slug continuity.
     await client.updatePrReviewRun(serviceToken, run._id, attemptId, {
-      surveyedJourneys: journeys,
+      surveyedJourneys: affected,
+      notRenderedJourneys: notRendered.map((j) => ({ slug: j.slug, name: j.name })),
     });
 
     if (journeys.length === 0) {

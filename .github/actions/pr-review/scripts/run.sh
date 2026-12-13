@@ -335,6 +335,7 @@ echo "status=$status" >>"$GITHUB_OUTPUT"
 
 # Build the preview-links JSON enriched with full URLs the comment can link to.
 preview_links_json='[]'
+not_rendered=''
 last_error=''
 ds_build_status=''
 if [[ "$status" == "done" || "$status" == "failed" || "$status" == "cancel_requested" ]]; then
@@ -349,6 +350,9 @@ if [[ "$status" == "done" || "$status" == "failed" || "$status" == "cancel_reque
   preview_links_json=$(jq --arg origin "$web_origin" --arg ws "$workspace_id" \
     '[.previewLinks[] | . + {url: ($origin + "/w/" + $ws + "/p/" + (.projectId|tostring))}]' \
     "$poll_response")
+  # Affected journeys the review did not render, because the component-use
+  # check found more than it renders. Older servers do not send the field.
+  not_rendered=$(jq -r '[(.notRenderedJourneys // [])[] | .name] | join(", ")' "$poll_response")
 fi
 rm -f "$poll_response"
 
@@ -375,6 +379,9 @@ build_body() {
         body+="**Statecraft preview** · $count journey$( [[ $count == 1 ]] || echo s ) affected by this PR:"$'\n\n'
         body+=$(jq -r '.[] | "- [" + .journeyName + "](" + .url + ")"' <<<"$preview_links_json")
         body+=$'\n'
+      fi
+      if [[ -n "$not_rendered" ]]; then
+        body+=$'\n'"Also affected, but not rendered: $not_rendered. Statecraft renders at most 10 of the journeys that use a changed component."$'\n'
       fi
       ;;
     failed)

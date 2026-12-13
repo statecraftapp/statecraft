@@ -844,6 +844,16 @@ export const prReviewRunValidator = v.object({
       estStateCount: v.number(),
     }),
   ),
+  // Affected journeys the review did not render, because the component-use
+  // check found more than it renders. They are also in `surveyedJourneys`.
+  notRenderedJourneys: v.optional(
+    v.array(
+      v.object({
+        slug: v.string(),
+        name: v.string(),
+      }),
+    ),
+  ),
   // Slug → projectId from the most recent successful run. The survey
   // agent gets these slugs as a hint so it can re-use them where the
   // journey still applies; the render phase reuses the existing project

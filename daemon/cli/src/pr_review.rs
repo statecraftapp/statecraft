@@ -151,6 +151,7 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
     let site = statecraft_sync_core::deployment::site_url();
     let workspace = row.get("workspaceId").and_then(Value::as_str).unwrap_or(&workspace_id);
     let links = preview_links(&row, site.trim_end_matches('/'), workspace);
+    let not_rendered = not_rendered_journeys(&row);
     if args.json {
         println!(
             "{}",
@@ -158,6 +159,7 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
                 "runId": run_id,
                 "status": status,
                 "previewLinks": links.iter().map(|(name, url)| json!({ "journeyName": name, "url": url })).collect::<Vec<_>>(),
+                "notRenderedJourneys": not_rendered,
                 "lastError": row.get("lastError"),
             })
         );
@@ -167,6 +169,7 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
             review_summary(
                 &status,
                 &links,
+                &not_rendered,
                 row.get("lastError").and_then(Value::as_str),
                 row.get("dsBuildStatus").and_then(Value::as_str) == Some("failed"),
                 args.timeout,
@@ -307,11 +310,25 @@ fn preview_links(row: &Value, site: &str, workspace_id: &str) -> Vec<(String, St
         .unwrap_or_default()
 }
 
+/// The names of affected journeys the review did not render, because the
+/// component-use check found more than it renders.
+fn not_rendered_journeys(row: &Value) -> Vec<String> {
+    row.get("notRenderedJourneys")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(|j| j.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The result in Markdown, with the same wording as the comment CI posts on
 /// the pull request.
 fn review_summary(
     status: &str,
     links: &[(String, String)],
+    not_rendered: &[String],
     last_error: Option<&str>,
     ds_build_failed: bool,
     timeout_secs: u64,
@@ -329,6 +346,13 @@ fn review_summary(
             ));
             for (name, url) in links {
                 body.push_str(&format!("- [{name}]({url})\n"));
+            }
+            if !not_rendered.is_empty() {
+                body.push_str(&format!(
+                    "\nAlso affected, but not rendered: {}. Statecraft renders at most 10 of the journeys \
+                     that use a changed component.\n",
+                    not_rendered.join(", "),
+                ));
             }
         }
         "failed" => {
@@ -396,14 +420,29 @@ mod tests {
     #[test]
     fn summary_lists_the_affected_journeys() {
         let links = vec![("Checkout".to_string(), "https://e/w/1/p/2".to_string())];
-        let body = review_summary("done", &links, None, false, 600);
+        let body = review_summary("done", &links, &[], None, false, 600);
         assert!(body.contains("1 journey affected by this PR"));
         assert!(body.contains("- [Checkout](https://e/w/1/p/2)"));
+        assert!(!body.contains("not rendered"));
+    }
+
+    #[test]
+    fn summary_lists_affected_journeys_that_were_not_rendered() {
+        let links = vec![("Checkout".to_string(), "https://e/w/1/p/2".to_string())];
+        let row = json!({ "notRenderedJourneys": [{ "slug": "a", "name": "Sign in" }, { "slug": "b", "name": "Settings" }] });
+        let not_rendered = not_rendered_journeys(&row);
+        assert_eq!(not_rendered, ["Sign in", "Settings"]);
+        let body = review_summary("done", &links, &not_rendered, None, false, 600);
+        assert!(
+            body.contains("Also affected, but not rendered: Sign in, Settings."),
+            "{body}"
+        );
+        assert!(not_rendered_journeys(&json!({})).is_empty());
     }
 
     #[test]
     fn summary_shows_the_error_when_the_review_fails() {
-        let body = review_summary("failed", &[], Some("boom"), true, 600);
+        let body = review_summary("failed", &[], &[], Some("boom"), true, 600);
         assert!(body.contains("design system build failed"));
         assert!(body.contains("```\nboom\n```"));
     }
