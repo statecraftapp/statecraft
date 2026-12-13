@@ -17,7 +17,7 @@ import {
   startSetupCommand,
 } from '../../lib/localMachine'
 import { Button, CodeBlock, Row, Stack, Text } from '../../ui'
-import { runButtonState } from './setupCommandButton'
+import { RUN_LOST_MESSAGE, afterPoll, runButtonState } from './setupCommandButton'
 
 const POLL_MS = 1000
 
@@ -33,6 +33,7 @@ export function SetupCommandPanel({
   onFinished?: () => void
 }) {
   const [run, setRun] = useState<SetupCommandRun | null>(null)
+  const [lost, setLost] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
   const onFinishedRef = useRef(onFinished)
@@ -46,9 +47,16 @@ export function SetupCommandPanel({
     const timer = window.setInterval(() => {
       void getSetupCommand(runId)
         .then((next) => {
-          if (cancelled || !next) return
-          setRun(next)
-          if (next.state !== 'running') onFinishedRef.current?.()
+          if (cancelled) return
+          const outcome = afterPoll(next)
+          if (outcome.kind === 'lost') {
+            setRun(null)
+            setLost(true)
+            onFinishedRef.current?.()
+            return
+          }
+          setRun(outcome.run)
+          if (outcome.kind === 'finished') onFinishedRef.current?.()
         })
         .catch((e: unknown) => {
           if (!cancelled) setError(e instanceof Error ? e.message : String(e))
@@ -76,6 +84,7 @@ export function SetupCommandPanel({
 
   const onRun = async () => {
     setError(null)
+    setLost(false)
     setStarting(true)
     try {
       setRun(
@@ -125,6 +134,11 @@ export function SetupCommandPanel({
       {run?.state === 'failed' ? (
         <Text as="p" size="xs" tone="error">
           {run.error ?? 'The command failed. Check its output, fix the problem, then try again.'}
+        </Text>
+      ) : null}
+      {lost ? (
+        <Text as="p" size="xs" tone="error">
+          {RUN_LOST_MESSAGE}
         </Text>
       ) : null}
       {error ? (
