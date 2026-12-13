@@ -1,8 +1,8 @@
+import { readFileSync, statSync, readdirSync } from "node:fs";
+import path$1, { resolve as resolve$1, dirname } from "node:path";
 import { argv, stderr, exit, stdout, stdin } from "node:process";
-import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
-import path$1, { resolve as resolve$1, dirname } from "node:path";
 var commonjsGlobal = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : typeof global !== "undefined" ? global : typeof self !== "undefined" ? self : {};
 function getDefaultExportFromCjs(x) {
   return x && x.__esModule && Object.prototype.hasOwnProperty.call(x, "default") ? x["default"] : x;
@@ -44105,19 +44105,32 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         plugins: ["importAttributes"]
       });
       const followStatic = staticFromEntry ? staticQueue : dynamicQueue;
-      const noteExternal = (spec, names) => {
-        if (spec.startsWith("./") || spec.startsWith("../")) return;
-        const entry = externals.get(spec) ?? { names: /* @__PURE__ */ new Set(), loadFatal: false };
-        for (const n of names) entry.names.add(n);
-        if (staticFromEntry) entry.loadFatal = true;
-        externals.set(spec, entry);
-      };
       let rawMap;
       let traceMap;
       const sourceOf = (loc, offset) => {
         if (rawMap === void 0) rawMap = readSourceMap(file, code);
         if (traceMap === void 0) traceMap = toTraceMap(rawMap);
         return importOrigin(traceMap, ast.comments ?? [], loc, offset);
+      };
+      const noteExternal = (spec, names, sites) => {
+        if (spec.startsWith("./") || spec.startsWith("../")) return;
+        const entry = externals.get(spec) ?? { names: /* @__PURE__ */ new Set(), loadFatal: false };
+        for (const n of names) entry.names.add(n);
+        if (staticFromEntry) entry.loadFatal = true;
+        if (sites && (!entry.site || staticFromEntry && !entry.site.loadFatal) && opts.locateExternal?.(spec)) {
+          let source;
+          for (const site of sites) {
+            source = sourceOf(site.loc, site.start);
+            if (source) break;
+          }
+          if (!source && rawMap) source = sourceThatImports(rawMap, path$1.dirname(file), spec);
+          entry.site = {
+            chunk: path$1.relative(entryDir, file).split(path$1.sep).join("/"),
+            ...source ? { source } : {},
+            loadFatal: staticFromEntry
+          };
+        }
+        externals.set(spec, entry);
       };
       const noteNodeImport = (spec, dynamic, sites) => {
         if (!isNodeBuiltin(spec)) return;
@@ -44188,15 +44201,17 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         ImportDeclaration(p) {
           const spec = p.node.source.value;
           enqueueRelative(spec, file, followStatic);
-          noteNodeImport(spec, false, [
+          const importSites = [
             p.node,
             ...p.node.specifiers.map((sp) => p.scope.getBinding(sp.local.name)?.referencePaths[0]?.node ?? {})
-          ]);
+          ];
+          noteNodeImport(spec, false, importSites);
           noteExternal(
             spec,
             p.node.specifiers.map(
               (sp) => sp.type === "ImportDefaultSpecifier" ? "default" : sp.type === "ImportNamespaceSpecifier" ? "*" : sp.imported.type === "Identifier" ? sp.imported.name : sp.imported.value
-            )
+            ),
+            importSites
           );
         },
         ExportNamedDeclaration(p) {
@@ -44211,13 +44226,14 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
                 // `vue` has to provide for `export { ref } from 'vue'`.
                 sp.type === "ExportSpecifier" ? [sp.local.name] : ["*"]
               )
-            )
+            ),
+            [p.node]
           );
         },
         ExportAllDeclaration(p) {
           enqueueRelative(p.node.source.value, file, followStatic);
           noteNodeImport(p.node.source.value, false, [p.node]);
-          noteExternal(p.node.source.value, ["*"]);
+          noteExternal(p.node.source.value, ["*"], [p.node]);
         },
         // …and `import('./chunk.js')`, which is how most of a code-split
         // build's chunks are actually reached.
@@ -44261,7 +44277,8 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
   const externalImports = [...externals.entries()].map(([module, e]) => ({
     module,
     names: [...e.names].sort(),
-    loadFatal: e.loadFatal
+    loadFatal: e.loadFatal,
+    ...e.site ? { site: e.site } : {}
   })).sort((a, b) => a.module.localeCompare(b.module));
   return done({ free, guardedOnly, externalImports, nodeImports, chunksScanned, missingChunks });
 }
@@ -44455,6 +44472,312 @@ const peerExports = {
   "@vue/runtime-core": ["BaseTransition", "BaseTransitionPropsValidators", "Comment", "DeprecationTypes", "EffectScope", "ErrorCodes", "ErrorTypeStrings", "Fragment", "KeepAlive", "ReactiveEffect", "Static", "Suspense", "Teleport", "Text", "TrackOpTypes", "Transition", "TransitionGroup", "TriggerOpTypes", "VueElement", "assertNumber", "callWithAsyncErrorHandling", "callWithErrorHandling", "camelize", "capitalize", "cloneVNode", "compatUtils", "compile", "computed", "createApp", "createBlock", "createCommentVNode", "createElementBlock", "createElementVNode", "createHydrationRenderer", "createPropsRestProxy", "createRenderer", "createSSRApp", "createSlots", "createStaticVNode", "createTextVNode", "createVNode", "customRef", "defineAsyncComponent", "defineComponent", "defineCustomElement", "defineEmits", "defineExpose", "defineModel", "defineOptions", "defineProps", "defineSSRCustomElement", "defineSlots", "devtools", "effect", "effectScope", "getCurrentInstance", "getCurrentScope", "getCurrentWatcher", "getTransitionRawChildren", "guardReactiveProps", "h", "handleError", "hasInjectionContext", "hydrate", "hydrateOnIdle", "hydrateOnInteraction", "hydrateOnMediaQuery", "hydrateOnVisible", "initCustomFormatter", "initDirectivesForSSR", "inject", "isMemoSame", "isProxy", "isReactive", "isReadonly", "isRef", "isRuntimeOnly", "isShallow", "isVNode", "markRaw", "mergeDefaults", "mergeModels", "mergeProps", "nextTick", "nodeOps", "normalizeClass", "normalizeProps", "normalizeStyle", "onActivated", "onBeforeMount", "onBeforeUnmount", "onBeforeUpdate", "onDeactivated", "onErrorCaptured", "onMounted", "onRenderTracked", "onRenderTriggered", "onScopeDispose", "onServerPrefetch", "onUnmounted", "onUpdated", "onWatcherCleanup", "openBlock", "patchProp", "popScopeId", "provide", "proxyRefs", "pushScopeId", "queuePostFlushCb", "reactive", "readonly", "ref", "registerRuntimeCompiler", "render", "renderList", "renderSlot", "resolveComponent", "resolveDirective", "resolveDynamicComponent", "resolveFilter", "resolveTransitionHooks", "setBlockTracking", "setDevtoolsHook", "setTransitionHooks", "shallowReactive", "shallowReadonly", "shallowRef", "ssrContextKey", "ssrUtils", "stop", "toDisplayString", "toHandlerKey", "toHandlers", "toRaw", "toRef", "toRefs", "toValue", "transformVNodeArgs", "triggerRef", "unref", "useAttrs", "useCssModule", "useCssVars", "useHost", "useId", "useModel", "useSSRContext", "useShadowRoot", "useSlots", "useTemplateRef", "useTransitionState", "vModelCheckbox", "vModelDynamic", "vModelRadio", "vModelSelect", "vModelText", "vShow", "version", "warn", "watch", "watchEffect", "watchPostEffect", "watchSyncEffect", "withAsyncContext", "withCtx", "withDefaults", "withDirectives", "withKeys", "withMemo", "withModifiers", "withScopeId"],
   "@vue/runtime-dom": ["BaseTransition", "BaseTransitionPropsValidators", "Comment", "DeprecationTypes", "EffectScope", "ErrorCodes", "ErrorTypeStrings", "Fragment", "KeepAlive", "ReactiveEffect", "Static", "Suspense", "Teleport", "Text", "TrackOpTypes", "Transition", "TransitionGroup", "TriggerOpTypes", "VueElement", "assertNumber", "callWithAsyncErrorHandling", "callWithErrorHandling", "camelize", "capitalize", "cloneVNode", "compatUtils", "compile", "computed", "createApp", "createBlock", "createCommentVNode", "createElementBlock", "createElementVNode", "createHydrationRenderer", "createPropsRestProxy", "createRenderer", "createSSRApp", "createSlots", "createStaticVNode", "createTextVNode", "createVNode", "customRef", "defineAsyncComponent", "defineComponent", "defineCustomElement", "defineEmits", "defineExpose", "defineModel", "defineOptions", "defineProps", "defineSSRCustomElement", "defineSlots", "devtools", "effect", "effectScope", "getCurrentInstance", "getCurrentScope", "getCurrentWatcher", "getTransitionRawChildren", "guardReactiveProps", "h", "handleError", "hasInjectionContext", "hydrate", "hydrateOnIdle", "hydrateOnInteraction", "hydrateOnMediaQuery", "hydrateOnVisible", "initCustomFormatter", "initDirectivesForSSR", "inject", "isMemoSame", "isProxy", "isReactive", "isReadonly", "isRef", "isRuntimeOnly", "isShallow", "isVNode", "markRaw", "mergeDefaults", "mergeModels", "mergeProps", "nextTick", "nodeOps", "normalizeClass", "normalizeProps", "normalizeStyle", "onActivated", "onBeforeMount", "onBeforeUnmount", "onBeforeUpdate", "onDeactivated", "onErrorCaptured", "onMounted", "onRenderTracked", "onRenderTriggered", "onScopeDispose", "onServerPrefetch", "onUnmounted", "onUpdated", "onWatcherCleanup", "openBlock", "patchProp", "popScopeId", "provide", "proxyRefs", "pushScopeId", "queuePostFlushCb", "reactive", "readonly", "ref", "registerRuntimeCompiler", "render", "renderList", "renderSlot", "resolveComponent", "resolveDirective", "resolveDynamicComponent", "resolveFilter", "resolveTransitionHooks", "setBlockTracking", "setDevtoolsHook", "setTransitionHooks", "shallowReactive", "shallowReadonly", "shallowRef", "ssrContextKey", "ssrUtils", "stop", "toDisplayString", "toHandlerKey", "toHandlers", "toRaw", "toRef", "toRefs", "toValue", "transformVNodeArgs", "triggerRef", "unref", "useAttrs", "useCssModule", "useCssVars", "useHost", "useId", "useModel", "useSSRContext", "useShadowRoot", "useSlots", "useTemplateRef", "useTransitionState", "vModelCheckbox", "vModelDynamic", "vModelRadio", "vModelSelect", "vModelText", "vShow", "version", "warn", "watch", "watchEffect", "watchPostEffect", "watchSyncEffect", "withAsyncContext", "withCtx", "withDefaults", "withDirectives", "withKeys", "withMemo", "withModifiers", "withScopeId"]
 };
+function vendorUrl(name, version, file = "index") {
+  return `/vendor/${name}@${version}/${file}.js`;
+}
+const REACT_VERSION = "18.3.1";
+const REACT_PEERS = [
+  // Every /vendor/ file leaves the other vendored packages as bare imports,
+  // so react-dom and the bundle's components share the importmap's React.
+  // `react/jsx-dev-runtime` is there for development builds, such as a
+  // Vite dev server's.
+  {
+    specifier: "react",
+    importmapUrl: vendorUrl("react", REACT_VERSION),
+    externalSpec: "react",
+    locked: true,
+    workerResolver: "pinned-react",
+    subpathEntries: {
+      "react/jsx-dev-runtime": vendorUrl("react", REACT_VERSION, "jsx-dev-runtime")
+    },
+    lockedPrefixes: ["react/"]
+  },
+  {
+    specifier: "react-dom",
+    importmapUrl: vendorUrl("react-dom", REACT_VERSION),
+    externalSpec: "react-dom",
+    locked: true,
+    workerResolver: "worker-node",
+    subpathEntries: {
+      "react-dom/client": vendorUrl("react-dom", REACT_VERSION, "client")
+    },
+    lockedPrefixes: ["react-dom/"]
+  },
+  // Tracked separately for the locked-peer guard and worker-resolver
+  // bookkeeping; the actual importmap URL lives in `react-dom`'s
+  // `subpathEntries` above so flattening produces a single entry.
+  {
+    specifier: "react-dom/client",
+    importmapUrl: null,
+    externalSpec: null,
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  // Vite library mode emits bare imports for the automatic JSX runtime;
+  // the daemon externalises it so the bundle stays slim. Unlocked as a row,
+  // but a design system still cannot repoint it, because it falls under the
+  // locked `react/` prefix.
+  {
+    specifier: "react/jsx-runtime",
+    importmapUrl: vendorUrl("react", REACT_VERSION, "jsx-runtime"),
+    externalSpec: "react/jsx-runtime",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  // React's internal task-scheduling package. Two copies would mean two
+  // task queues and broken concurrent-mode behaviour, so it's locked. The
+  // browser pulls it transitively via react's resolved URL; the daemon
+  // doesn't list it as an external because no first-party DS bundle
+  // declares it as a direct peer.
+  {
+    specifier: "scheduler",
+    importmapUrl: null,
+    externalSpec: null,
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@emotion/react",
+    importmapUrl: vendorUrl("@emotion/react", "11.14.0"),
+    externalSpec: "@emotion/react",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@emotion/styled",
+    importmapUrl: vendorUrl("@emotion/styled", "11.14.0"),
+    externalSpec: "@emotion/styled",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@emotion/cache",
+    importmapUrl: vendorUrl("@emotion/cache", "11.14.0"),
+    externalSpec: "@emotion/cache",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@ant-design/cssinjs",
+    importmapUrl: vendorUrl("@ant-design/cssinjs", "1.21.1"),
+    externalSpec: "@ant-design/cssinjs",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  // Importmap-only conveniences. Useful for url-source bundles that pull these
+  // in directly, but not part of the bundler's externals baseline (no DS YAML
+  // has yet needed them as a declared peer).
+  {
+    specifier: "@ant-design/colors",
+    importmapUrl: vendorUrl("@ant-design/colors", "6.0.0"),
+    externalSpec: null,
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@ant-design/fast-color",
+    importmapUrl: vendorUrl("@ant-design/fast-color", "2.0.6"),
+    externalSpec: null,
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@rc-component/qrcode",
+    importmapUrl: vendorUrl("@rc-component/qrcode", "1.0.0"),
+    externalSpec: null,
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@griffel/react",
+    importmapUrl: vendorUrl("@griffel/react", "1.5.27"),
+    externalSpec: "@griffel/react",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "class-variance-authority",
+    importmapUrl: vendorUrl("class-variance-authority", "0.7.1"),
+    externalSpec: "class-variance-authority",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "clsx",
+    importmapUrl: vendorUrl("clsx", "2.1.1"),
+    externalSpec: "clsx",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "tailwind-merge",
+    importmapUrl: vendorUrl("tailwind-merge", "3.5.0"),
+    externalSpec: "tailwind-merge",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@radix-ui/react-slot",
+    importmapUrl: vendorUrl("@radix-ui/react-slot", "1.2.4"),
+    externalSpec: "@radix-ui/react-slot",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "styled-components",
+    importmapUrl: vendorUrl("styled-components", "5.3.11"),
+    externalSpec: "styled-components",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "styletron-react",
+    importmapUrl: vendorUrl("styletron-react", "6.1.1"),
+    externalSpec: "styletron-react",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "styletron-engine-atomic",
+    importmapUrl: vendorUrl("styletron-engine-atomic", "1.5.0"),
+    externalSpec: "styletron-engine-atomic",
+    locked: false,
+    workerResolver: "worker-node"
+  },
+  // Routing libraries, pinned so the canvas's `<CanvasRouterIsolation>`
+  // wrapper and any DS bundle that imports these share one module
+  // instance. Without the pin (and the matching daemon-side baseline
+  // external), a bundled `<Link>` and the wrapper's `<MemoryRouter>` live
+  // in two different NavigationContexts; `useContext` returns null and
+  // the canvas crashes with `h.useContext(...) is null`.
+  {
+    specifier: "react-router-dom",
+    importmapUrl: vendorUrl("react-router-dom", "7.18.7"),
+    externalSpec: "react-router-dom",
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "wouter",
+    importmapUrl: vendorUrl("wouter", "3.5.0"),
+    externalSpec: "wouter",
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "wouter/memory-location",
+    importmapUrl: vendorUrl("wouter", "3.5.0", "memory-location"),
+    externalSpec: "wouter/memory-location",
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  {
+    specifier: "@tanstack/react-router",
+    importmapUrl: vendorUrl("@tanstack/react-router", "1.168.21"),
+    externalSpec: "@tanstack/react-router",
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  // Next.js framework primitives are inert shims. The browser canvas
+  // serves them from `public/canvas-shims/`; the worker provides parallel
+  // Node-side shims in `services/journey-worker/src/peerShims.ts` because
+  // the real next packages are tightly coupled to the `next dev`/
+  // `next build` runtime and do not function standalone.
+  {
+    specifier: "next/link",
+    importmapUrl: "/canvas-shims/next-link.js",
+    externalSpec: "next/link",
+    locked: true,
+    workerResolver: "shim"
+  },
+  {
+    specifier: "next/navigation",
+    importmapUrl: "/canvas-shims/next-navigation.js",
+    externalSpec: "next/navigation",
+    locked: true,
+    workerResolver: "shim"
+  },
+  {
+    specifier: "next/router",
+    importmapUrl: "/canvas-shims/next-router.js",
+    externalSpec: "next/router",
+    locked: true,
+    workerResolver: "shim"
+  }
+];
+const DEFAULT_VUE_VERSION = "3.5.47";
+const DEFAULT_VUE_RUNTIME = vendorUrl("vue", DEFAULT_VUE_VERSION);
+const VUE_PEERS = [
+  {
+    specifier: "vue",
+    importmapUrl: DEFAULT_VUE_RUNTIME,
+    externalSpec: "vue",
+    locked: true,
+    workerResolver: "pinned-vue"
+  },
+  {
+    // Stateless helpers (`isString`, `hasOwn`, …). A second copy is harmless
+    // at runtime, which is why the worker resolves it from node_modules rather
+    // than folding it into the pinned runtime.
+    //
+    // Locked anyway, and the reason is version lockstep rather than identity:
+    // `buildVueImportmapJson` re-points all four Vue pins together from one
+    // `vueVersion`, passing them as `alsoLocked`, so a design system has never
+    // been able to override this one in practice. Saying so in the row is what
+    // makes `liveBaselineExternals` keep it externalised (issue #280) — a
+    // `@vue/shared` inlined at one version beside a `vue` pinned at another is
+    // a mismatch nothing would report.
+    specifier: "@vue/shared",
+    importmapUrl: vendorUrl("@vue/shared", DEFAULT_VUE_VERSION),
+    externalSpec: "@vue/shared",
+    locked: true,
+    workerResolver: "worker-node"
+  },
+  {
+    // Deliberately points at the same module as `vue`. `vue`'s dist build
+    // inlines runtime-dom and runtime-core and re-exports their full surface,
+    // and a second runtime copy does more than waste bytes: Vue's vnode markers
+    // (`Fragment`, `Text`, …) are plain `Symbol()` rather than `Symbol.for()`,
+    // so vnodes minted by one copy are silently refused by the other. Same
+    // reasoning as the worker's `pinned-vue`. `buildVueImportmapJson`
+    // re-points all three together when a DS pins its own `vueVersion`.
+    //
+    // Locked for that reason: this alias resolves to the `vue` runtime, so a
+    // design system repointing it lands a second copy just as surely as
+    // repointing `vue` itself would. It read `locked: false` until issue #276,
+    // which was harmless only because no consumer honoured `locked` at all.
+    specifier: "@vue/runtime-core",
+    importmapUrl: DEFAULT_VUE_RUNTIME,
+    externalSpec: "@vue/runtime-core",
+    locked: true,
+    workerResolver: "pinned-vue"
+  },
+  {
+    specifier: "@vue/runtime-dom",
+    importmapUrl: DEFAULT_VUE_RUNTIME,
+    externalSpec: "@vue/runtime-dom",
+    locked: true,
+    workerResolver: "pinned-vue"
+  }
+];
+const HOST_PEERS = {
+  react: REACT_PEERS,
+  vue: VUE_PEERS
+};
+function buildImportmapEntries(framework) {
+  const out = {};
+  for (const entry of HOST_PEERS[framework]) {
+    if (entry.importmapUrl !== null) {
+      out[entry.specifier] = entry.importmapUrl;
+    }
+    if (entry.subpathEntries) {
+      for (const [key, url] of Object.entries(entry.subpathEntries)) {
+        out[key] = url;
+      }
+    }
+  }
+  return out;
+}
 const PEER_EXPORTS = peerExports;
 function missingExports(externals, fatalOnly, overridden) {
   const out = [];
@@ -44470,6 +44793,30 @@ function missingExports(externals, fatalOnly, overridden) {
     }
   }
   return out;
+}
+const FRAME_ONLY_KEYS = {
+  react: ["react-live"],
+  vue: []
+};
+function ownPeerSpecifiers(entryJs) {
+  try {
+    return readdirSync(path$1.join(path$1.dirname(entryJs), "peers")).filter((name) => name.endsWith(".js")).map((name) => name.slice(0, -".js".length).split("__").join("/"));
+  } catch {
+    return [];
+  }
+}
+function providedSpecifiers(framework, declaredPeers, ownPeers) {
+  const keys = /* @__PURE__ */ new Set([...declaredPeers, ...ownPeers]);
+  for (const fw of framework ? [framework] : ["react", "vue"]) {
+    for (const key of Object.keys(buildImportmapEntries(fw))) keys.add(key);
+    for (const key of FRAME_ONLY_KEYS[fw]) keys.add(key);
+  }
+  const prefixes = [...keys].filter((k) => k.endsWith("/"));
+  return (spec) => {
+    if (/^(?:\/|[a-zA-Z][a-zA-Z0-9+.-]*:)/.test(spec) && !spec.startsWith("node:")) return true;
+    if (isNodeBuiltin(spec)) return true;
+    return keys.has(spec) || prefixes.some((p) => spec.startsWith(p));
+  };
 }
 function parseArgs(list) {
   const args = { stdinJson: false };
@@ -44518,29 +44865,47 @@ async function main() {
     warn: (msg, fields) => stderr.write(`${msg}${fields ? " " + JSON.stringify(fields) : ""}
 `)
   };
+  const overridden = new Set(
+    Array.isArray(input.overriddenSpecifiers) ? input.overriddenSpecifiers : []
+  );
+  const framework = input.framework === "react" || input.framework === "vue" ? input.framework : void 0;
+  const provided = providedSpecifiers(framework, overridden, ownPeerSpecifiers(input.entryJs));
   const scan = await scanFreeIdentifiers(input.entryJs, {
     defineKeys: Array.isArray(input.defineKeys) ? input.defineKeys : [],
-    log
+    log,
+    locateExternal: (spec) => !provided(spec)
   });
   const fatalIdentifiers = scan.free.filter((f) => f.loadFatal === true);
   const warnIdentifiers = scan.free.filter((f) => f.loadFatal !== true && f.moduleScope === true);
   const otherFree = scan.free.filter((f) => f.moduleScope !== true);
-  const overridden = new Set(
-    Array.isArray(input.overriddenSpecifiers) ? input.overriddenSpecifiers : []
-  );
   const fatalMissingExports = missingExports(scan.externalImports, true, overridden);
   const warnMissingExports = missingExports(scan.externalImports, false, overridden);
   const staticNodeImports = scan.nodeImports.filter((n) => !n.dynamic && !overridden.has(n.module));
   const fatalNodeImports = staticNodeImports.filter((n) => n.loadFatal);
   const warnNodeImports = staticNodeImports.filter((n) => !n.loadFatal);
+  const unprovided = scan.externalImports.flatMap(
+    (ext) => ext.site && !provided(ext.module) ? [
+      {
+        module: ext.module,
+        chunk: ext.site.chunk,
+        ...ext.site.source ? { source: ext.site.source } : {},
+        loadFatal: ext.site.loadFatal
+      }
+    ] : []
+  );
+  const strip = ({ loadFatal: _, ...rest }) => rest;
+  const fatalUnprovidedImports = unprovided.filter((u) => u.loadFatal).map(strip);
+  const warnUnprovidedImports = unprovided.filter((u) => !u.loadFatal).map(strip);
   const result = {
-    ok: fatalIdentifiers.length === 0 && fatalMissingExports.length === 0 && fatalNodeImports.length === 0,
+    ok: fatalIdentifiers.length === 0 && fatalMissingExports.length === 0 && fatalNodeImports.length === 0 && fatalUnprovidedImports.length === 0,
     fatalIdentifiers,
     fatalMissingExports,
     warnIdentifiers,
     warnMissingExports,
     fatalNodeImports,
     warnNodeImports,
+    fatalUnprovidedImports,
+    warnUnprovidedImports,
     otherFree,
     guardedOnly: scan.guardedOnly,
     externalImports: scan.externalImports,

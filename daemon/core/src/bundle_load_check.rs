@@ -44,6 +44,9 @@
 //!   closure is fatal too: a browser cannot load one, although Node, where
 //!   `project check` renders, can. An `import()` of a built-in is allowed,
 //!   because it runs only when the code calls it.
+//!   A static import of a bare package that nothing gives the frame is fatal
+//!   for the same reason. A package is given when it is a declared peer, in
+//!   the frame's import map, or a file under the bundle's `peers/` folder.
 //! - **Warn** — the same, but only reachable through a dynamic `import()`. It
 //!   throws when that route is opened, which may be never.
 //! - **Neither** — a free name inside a function body. Reported in the build
@@ -132,6 +135,32 @@ impl NodeImport {
     }
 }
 
+/// A static import of a bare package that the frame cannot resolve.
+///
+/// The package is not a declared peer, not in the frame's import map, not a
+/// file under the bundle's `peers/` folder and not a Node built-in. The browser
+/// refuses the module with "Failed to resolve module specifier".
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UnprovidedImport {
+    pub module: String,
+    /// The chunk that holds the import, relative to the entry's folder.
+    pub chunk: String,
+    /// The source file that brought the import in, when the bundle says.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl UnprovidedImport {
+    /// "`pkg`, from `src/actions.ts`", or the chunk when the source is unknown.
+    fn describe(&self) -> String {
+        match &self.source {
+            Some(source) => format!("`{}`, from `{}`", self.module, source),
+            None => format!("`{}`, in the built file `{}`", self.module, self.chunk),
+        }
+    }
+}
+
 /// What the Node side reports. Field names match `bundleLoadCheck.ts`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -150,6 +179,10 @@ pub struct BundleLoadReport {
     pub fatal_node_imports: Vec<NodeImport>,
     #[serde(default)]
     pub warn_node_imports: Vec<NodeImport>,
+    #[serde(default)]
+    pub fatal_unprovided_imports: Vec<UnprovidedImport>,
+    #[serde(default)]
+    pub warn_unprovided_imports: Vec<UnprovidedImport>,
     #[serde(default)]
     pub other_free: Vec<FreeIdentifier>,
     #[serde(default)]
@@ -182,12 +215,16 @@ pub enum Outcome {
 /// host pins — which is precisely the URL a `peers:` entry says not to use.
 /// Same rule as an unrecorded specifier, and the same reason: it is not our
 /// URL, so we do not know what it exports.
+///
+/// `framework` chooses the frame's import map, which decides which bare
+/// imports a frame can resolve.
 pub async fn check_bundle(
     entry_js: &Path,
     define_keys: &[String],
     overridden_specifiers: &[String],
+    framework: crate::importer::bundler::Framework,
 ) -> Outcome {
-    match run_check(entry_js, define_keys, overridden_specifiers).await {
+    match run_check(entry_js, define_keys, overridden_specifiers, framework).await {
         Ok(report) => Outcome::Ok(Box::new(report)),
         Err(err) => Outcome::InfraError {
             reason: format!("{err:#}"),
@@ -199,6 +236,7 @@ async fn run_check(
     entry_js: &Path,
     define_keys: &[String],
     overridden_specifiers: &[String],
+    framework: crate::importer::bundler::Framework,
 ) -> Result<BundleLoadReport> {
     let bundle_path: PathBuf =
         crate::embedded_node::ensure_embedded_bundle("bundle-load-check", BUNDLE_LOAD_CHECK_BUNDLE)
@@ -208,6 +246,7 @@ async fn run_check(
         "entryJs": entry_js.to_string_lossy(),
         "defineKeys": define_keys,
         "overriddenSpecifiers": overridden_specifiers,
+        "framework": framework.as_str(),
     }))
     .context("building bundle-load-check stdin envelope")?;
 
@@ -302,6 +341,9 @@ pub fn classify(
     if !report.fatal_node_imports.is_empty() {
         return Err(Box::new(node_import_error(report, build_log)));
     }
+    if !report.fatal_unprovided_imports.is_empty() {
+        return Err(Box::new(unprovided_import_error(report, build_log)));
+    }
     if !report.fatal_identifiers.is_empty() || !report.fatal_missing_exports.is_empty() {
         return Err(Box::new(fatal_error(report, build_log)));
     }
@@ -317,6 +359,21 @@ pub fn classify(
                  Browsers cannot load Node built-ins, so that part fails to load on the canvas \
                  when something opens it, such as a route or a tab. Stop importing the module \
                  in code the design system's components use.",
+                join_names(&list)
+            ),
+        ));
+    }
+
+    if !report.warn_unprovided_imports.is_empty() {
+        let list: Vec<String> =
+            report.warn_unprovided_imports.iter().map(UnprovidedImport::describe).collect();
+        warnings.push(BuildWarning::new(
+            "bundle_unprovided_import",
+            format!(
+                "A part of the bundle that loads later imports a package the canvas cannot \
+                 find: {}. That part fails to load on the canvas when something opens it, such \
+                 as a route or a tab. Build the package so the bundle includes it, or declare \
+                 it under `peers:` in statecraft.yaml.",
                 join_names(&list)
             ),
         ));
@@ -439,6 +496,36 @@ fn node_import_error(report: &BundleLoadReport, build_log: &Path) -> ImportError
          an API client. Import only the browser part of that package, or move the server code \
          into its own file. Code that loads the module with `await import('node:…')` inside a \
          function is allowed, because it runs only when the function is called."
+        .to_string();
+    ImportError {
+        command: None,
+        title,
+        detail,
+        suggestion: Some(suggestion),
+        log_path: Some(build_log.to_path_buf()),
+    }
+}
+
+/// A static import of a bare package that nothing gives the frame, in a chunk
+/// the entry loads.
+fn unprovided_import_error(report: &BundleLoadReport, build_log: &Path) -> ImportError {
+    let imports = &report.fatal_unprovided_imports;
+    let list: Vec<String> = imports.iter().map(UnprovidedImport::describe).collect();
+    let title = if imports.len() == 1 {
+        format!("Bundle imports `{}`, which the canvas cannot find", imports[0].module)
+    } else {
+        format!("Bundle imports {} packages the canvas cannot find", imports.len())
+    };
+    let detail = format!(
+        "The bundle imports {}. The build left the import in place instead of including the \
+         package, and the canvas has no address for it. The browser stops loading the bundle \
+         with \"Failed to resolve module specifier\", so no component renders.",
+        join_names(&list)
+    );
+    let suggestion = "If the package is part of your repo, such as a workspace package, build \
+         it first so its built files exist, then build the design system again. If the bundle \
+         is meant to load the package from an address, declare it under `peers:` in \
+         statecraft.yaml."
         .to_string();
     ImportError {
         command: None,

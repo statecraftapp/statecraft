@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::importer::bundler::Framework;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -46,6 +47,11 @@ async fn scan(files: &[(&str, &str)], defines: &[String]) -> BundleLoadReport {
     scan_with_peers(files, defines, &[]).await
 }
 
+/// `scan` for a Vue design system, whose frames map `vue` and not `react`.
+async fn scan_vue(files: &[(&str, &str)]) -> BundleLoadReport {
+    scan_for(files, &[], &[], Framework::Vue).await
+}
+
 /// `scan` plus the manifest's `peers:` specifiers, i.e. the ones whose exports
 /// the check must not claim to know (issue #276).
 async fn scan_with_peers(
@@ -53,8 +59,17 @@ async fn scan_with_peers(
     defines: &[String],
     overridden: &[String],
 ) -> BundleLoadReport {
+    scan_for(files, defines, overridden, Framework::React).await
+}
+
+async fn scan_for(
+    files: &[(&str, &str)],
+    defines: &[String],
+    overridden: &[String],
+    framework: Framework,
+) -> BundleLoadReport {
     let dist = Dist::new(files);
-    match check_bundle(&dist.entry(), defines, overridden).await {
+    match check_bundle(&dist.entry(), defines, overridden, framework).await {
         Outcome::Ok(report) => *report,
         Outcome::InfraError { reason } => panic!("bundle-load check could not run: {reason}"),
     }
@@ -222,13 +237,10 @@ async fn declared_defines_are_forgiven() {
 async fn importing_a_name_vue_does_not_export_is_load_fatal() {
     // `nuxt-ui-dashboard`, reduced: its `#imports` shim opened
     // `export * from 'vue'`, which promises every name asked of it.
-    let r = scan(
-        &[(
-            "bundle.js",
-            "import { ref, useState } from 'vue';\nexport const a = ref(1), b = useState;",
-        )],
-        &[],
-    )
+    let r = scan_vue(&[(
+        "bundle.js",
+        "import { ref, useState } from 'vue';\nexport const a = ref(1), b = useState;",
+    )])
     .await;
     assert_eq!(
         r.fatal_missing_exports,
@@ -243,14 +255,7 @@ async fn importing_a_name_vue_does_not_export_is_load_fatal() {
 
 #[tokio::test]
 async fn a_namespace_import_asks_for_no_name_and_is_never_fatal() {
-    let r = scan(
-        &[(
-            "bundle.js",
-            "import * as vue from 'vue';\nexport const a = vue;",
-        )],
-        &[],
-    )
-    .await;
+    let r = scan_vue(&[("bundle.js", "import * as vue from 'vue';\nexport const a = vue;")]).await;
     assert!(r.ok, "`import * as` binds the namespace, not a name");
 }
 
@@ -258,12 +263,13 @@ async fn a_namespace_import_asks_for_no_name_and_is_never_fatal() {
 /// guessing at its exports would manufacture a failure on a bundle that loads.
 #[tokio::test]
 async fn an_unrecorded_specifier_is_skipped_rather_than_guessed() {
-    let r = scan(
+    let r = scan_with_peers(
         &[(
             "bundle.js",
             "import { anything } from 'some-user-peer';\nexport const a = anything;",
         )],
         &[],
+        &["some-user-peer".to_string()],
     )
     .await;
     assert!(r.ok);
@@ -536,6 +542,97 @@ async fn a_source_that_only_imports_the_module_dynamically_is_not_named() {
     )
     .await;
     assert_eq!(r.fatal_node_imports[0].source, None);
+}
+
+// ---------------------------------------------------------------------------
+// Bare imports of packages the frame cannot resolve
+
+/// LibreChat, reduced: tsdown kept `librechat-data-provider` as an import
+/// because that workspace package was not built.
+#[tokio::test]
+async fn a_bare_import_nothing_provides_is_fatal_and_names_the_source_file() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "import { dataService } from 'librechat-data-provider';\n\
+             //#region src/components/Chat.tsx\n\
+             export const load = () => dataService.get();\n\
+             //#endregion\n",
+        )],
+        &[],
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(
+        r.fatal_unprovided_imports,
+        vec![UnprovidedImport {
+            module: "librechat-data-provider".to_string(),
+            chunk: "bundle.js".to_string(),
+            source: Some("src/components/Chat.tsx".to_string()),
+        }]
+    );
+    let err = classify(&r, log_path()).unwrap_err();
+    assert!(err.title.contains("`librechat-data-provider`"), "{}", err.title);
+    assert!(err.detail.contains("src/components/Chat.tsx"), "{}", err.detail);
+}
+
+/// Named negative. Host peers, declared peers, the bundle's own `peers/`
+/// files, Node built-ins (reported by their own check) and URLs all resolve.
+#[tokio::test]
+async fn a_bare_import_the_frame_can_resolve_is_not_reported() {
+    let r = scan_with_peers(
+        &[
+            (
+                "bundle.js",
+                "import React from 'react';\n\
+                 import { jsx } from 'react/jsx-runtime';\n\
+                 import { LiveProvider } from 'react-live';\n\
+                 import { x } from 'my-pinned-peer';\n\
+                 import { y } from 'own-peer/sub';\n\
+                 import z from 'https://example.com/z.js';\n\
+                 export const a = [React, jsx, LiveProvider, x, y, z];",
+            ),
+            ("peers/own-peer__sub.js", "export const y = 1;"),
+        ],
+        &[],
+        &["my-pinned-peer".to_string()],
+    )
+    .await;
+    assert!(r.fatal_unprovided_imports.is_empty(), "{:?}", r.fatal_unprovided_imports);
+    assert!(r.warn_unprovided_imports.is_empty(), "{:?}", r.warn_unprovided_imports);
+}
+
+/// The import map depends on the framework: a React frame has no `vue`.
+#[tokio::test]
+async fn the_frame_import_map_follows_the_framework() {
+    let files = [("bundle.js", "import { ref } from 'vue';\nexport const a = ref;")];
+    assert!(scan_vue(&files).await.fatal_unprovided_imports.is_empty());
+    let react = scan(&files, &[]).await;
+    assert_eq!(react.fatal_unprovided_imports[0].module, "vue");
+}
+
+#[tokio::test]
+async fn a_dynamic_import_of_a_missing_package_is_allowed() {
+    let r = scan(&[("bundle.js", "export const load = () => import('not-built');")], &[]).await;
+    assert!(r.ok, "{:?}", r.fatal_unprovided_imports);
+    assert!(r.warn_unprovided_imports.is_empty());
+}
+
+#[tokio::test]
+async fn a_missing_package_in_a_lazily_loaded_chunk_warns() {
+    let r = scan(
+        &[
+            ("bundle.js", "export const go = () => import('./c.js');"),
+            ("c.js", "import { a } from 'not-built';\nexport const b = a;"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(r.ok);
+    assert_eq!(r.warn_unprovided_imports[0].module, "not-built");
+    assert_eq!(r.warn_unprovided_imports[0].chunk, "c.js");
+    let warnings = classify(&r, log_path()).unwrap();
+    assert!(warnings.iter().any(|w| w.code == "bundle_unprovided_import"));
 }
 
 // ---------------------------------------------------------------------------

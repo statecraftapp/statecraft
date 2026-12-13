@@ -105,6 +105,22 @@ export interface ExternalImport {
   names: string[];
   /** True when at least one of those imports is in the static entry closure. */
   loadFatal: boolean;
+  /**
+   * Where the first static import of it sits, for a specifier the caller
+   * asked about through `locateExternal`. A static import in the entry
+   * closure is preferred over one in a lazily loaded chunk.
+   */
+  site?: ExternalImportSite;
+}
+
+/** The chunk, and the source file when the bundle says, that imports a bare specifier. */
+export interface ExternalImportSite {
+  /** The chunk that holds the import, relative to the entry's folder. */
+  chunk: string;
+  /** The source file that brought the import in, when the bundle says. */
+  source?: string;
+  /** True when the chunk is in the entry's static import closure. */
+  loadFatal: boolean;
 }
 
 /**
@@ -283,7 +299,16 @@ const MAX_TOTAL_BYTES = 64 * 1024 * 1024;
  */
 export async function scanFreeIdentifiers(
   entryJsAbs: string,
-  opts: { defineKeys?: string[]; log?: ScanLogger } = {},
+  opts: {
+    defineKeys?: string[];
+    log?: ScanLogger;
+    /**
+     * Bare specifiers whose static import site should be recorded on
+     * `ExternalImport.site`. Finding the source file can read a source map,
+     * so only the specifiers the caller needs are located.
+     */
+    locateExternal?: (spec: string) => boolean;
+  } = {},
 ): Promise<FreeIdentifierScan> {
   const startedAt = Date.now();
   const log = opts.log ?? SILENT_LOGGER;
@@ -308,8 +333,8 @@ export async function scanFreeIdentifiers(
     string,
     { unguarded: number; total: number; moduleScope: boolean; loadFatal: boolean }
   >();
-  // specifier -> { names, loadFatal }
-  const externals = new Map<string, { names: Set<string>; loadFatal: boolean }>();
+  // specifier -> { names, loadFatal, site }
+  const externals = new Map<string, { names: Set<string>; loadFatal: boolean; site?: ExternalImportSite }>();
   // Property names the bundle assigns somewhere: `globalThis.Prism = Prism`,
   // `Eo().__INTLIFY_PROD_DEVTOOLS__ = !1`. See `selfAssigned` below.
   const selfAssigned = new Set<string>();
@@ -378,13 +403,6 @@ export async function scanFreeIdentifiers(
       // queue.
       const followStatic = staticFromEntry ? staticQueue : dynamicQueue;
 
-      const noteExternal = (spec: string, names: string[]): void => {
-        if (spec.startsWith('./') || spec.startsWith('../')) return;
-        const entry = externals.get(spec) ?? { names: new Set<string>(), loadFatal: false };
-        for (const n of names) entry.names.add(n);
-        if (staticFromEntry) entry.loadFatal = true;
-        externals.set(spec, entry);
-      };
 
       let rawMap: EncodedSourceMap | null | undefined;
       let traceMap: TraceMap | null | undefined;
@@ -392,6 +410,32 @@ export async function scanFreeIdentifiers(
         if (rawMap === undefined) rawMap = readSourceMap(file, code);
         if (traceMap === undefined) traceMap = toTraceMap(rawMap);
         return importOrigin(traceMap, ast.comments ?? [], loc, offset);
+      };
+      const noteExternal = (
+        spec: string,
+        names: string[],
+        sites?: Array<{ loc?: t.SourceLocation | null; start?: number | null }>,
+      ): void => {
+        if (spec.startsWith('./') || spec.startsWith('../')) return;
+        const entry = externals.get(spec) ?? { names: new Set<string>(), loadFatal: false };
+        for (const n of names) entry.names.add(n);
+        if (staticFromEntry) entry.loadFatal = true;
+        // `sites` is passed only for a static import. A site in the entry
+        // closure replaces one found earlier in a lazy chunk.
+        if (sites && (!entry.site || (staticFromEntry && !entry.site.loadFatal)) && opts.locateExternal?.(spec)) {
+          let source: string | undefined;
+          for (const site of sites) {
+            source = sourceOf(site.loc, site.start);
+            if (source) break;
+          }
+          if (!source && rawMap) source = sourceThatImports(rawMap, path.dirname(file), spec);
+          entry.site = {
+            chunk: path.relative(entryDir, file).split(path.sep).join('/'),
+            ...(source ? { source } : {}),
+            loadFatal: staticFromEntry,
+          };
+        }
+        externals.set(spec, entry);
       };
       const noteNodeImport = (
         spec: string,
@@ -479,10 +523,11 @@ export async function scanFreeIdentifiers(
           // A bundler moves every import to the top of the chunk, outside the
           // code of the file that wrote it. The first use of an imported name
           // is still inside that file's code, so it is tried after the import.
-          noteNodeImport(spec, false, [
+          const importSites = [
             p.node,
             ...p.node.specifiers.map((sp) => p.scope.getBinding(sp.local.name)?.referencePaths[0]?.node ?? {}),
-          ]);
+          ];
+          noteNodeImport(spec, false, importSites);
           noteExternal(
             spec,
             p.node.specifiers.map((sp) =>
@@ -494,6 +539,7 @@ export async function scanFreeIdentifiers(
                     ? sp.imported.name
                     : sp.imported.value,
             ),
+            importSites,
           );
         },
         ExportNamedDeclaration(p: NodePath<t.ExportNamedDeclaration>) {
@@ -507,6 +553,7 @@ export async function scanFreeIdentifiers(
               // `vue` has to provide for `export { ref } from 'vue'`.
               sp.type === 'ExportSpecifier' ? [sp.local.name] : ['*'],
             ),
+            [p.node],
           );
         },
         ExportAllDeclaration(p: NodePath<t.ExportAllDeclaration>) {
@@ -514,7 +561,7 @@ export async function scanFreeIdentifiers(
           noteNodeImport(p.node.source.value, false, [p.node]);
           // `export * from 'vue'` asks for no name in particular, so there is
           // nothing here that a module can fail to provide.
-          noteExternal(p.node.source.value, ['*']);
+          noteExternal(p.node.source.value, ['*'], [p.node]);
         },
         // …and `import('./chunk.js')`, which is how most of a code-split
         // build's chunks are actually reached.
@@ -569,6 +616,7 @@ export async function scanFreeIdentifiers(
       module,
       names: [...e.names].sort(),
       loadFatal: e.loadFatal,
+      ...(e.site ? { site: e.site } : {}),
     }))
     .sort((a, b) => a.module.localeCompare(b.module));
 
