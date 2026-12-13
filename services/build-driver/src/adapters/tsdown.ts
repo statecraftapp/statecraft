@@ -28,6 +28,7 @@ import { ownRuntimeWarning, planPeers, REACT_SHIM_EXTERNALS, writeExplicitFacade
 import { pickConfig } from '../pickConfig';
 import type { ServeInput } from '../serve';
 import { DriverError, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
+import { warn } from '../failure';
 import { frameStyleWrappers } from './tsup';
 import { vueFlagDefaults } from '../vueFlags';
 
@@ -128,7 +129,7 @@ async function prepareTsdown(input: DriverInput, user: any, frameFolders: string
   if (peers) await writeExplicitFacades(peers, input.configRoot);
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = [
     ...new Set([
       ...input.externals,

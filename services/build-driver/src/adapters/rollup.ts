@@ -24,6 +24,7 @@ import { pickConfig } from '../pickConfig';
 import { majorOf } from '../resolvePackage';
 import type { ServeInput } from '../serve';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
+import { warn } from '../failure';
 import { vueFlagDefaults, vueFlagsRollupPlugin } from '../vueFlags';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -118,7 +119,7 @@ export function prepareRollup(input: DriverInput, user: any, frameFolders: strin
   const peers = planPeers(input.configRoot, input.scratch, { live, framework: input.framework });
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = new Set([
     ...input.externals,
     ...(input.framework === 'react' ? REACT_SHIM_EXTERNALS : []),

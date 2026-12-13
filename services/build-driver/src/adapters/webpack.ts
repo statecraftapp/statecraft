@@ -21,6 +21,7 @@ import { importFromRepo, majorOf } from '../resolvePackage';
 import { pickConfig } from '../pickConfig';
 import { loadNextBundler, loadNextConfig } from './nextjs';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
+import { warn } from '../failure';
 import { liveExportFixPlugin } from './webpackLiveExportFix';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -203,7 +204,7 @@ export function prepareConfig(
   for (const [spec, file] of peers?.facades ?? []) writeFileSync(file, facadeSource(peers.targets.get(spec) ?? spec));
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = [
     ...new Set([
       ...input.externals,

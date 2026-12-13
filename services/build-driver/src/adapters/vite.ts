@@ -14,6 +14,7 @@ import { ownRuntimeWarning, peerFacadePlugin, planPeers, REACT_SHIM_EXTERNALS } 
 import { importFromRepo, majorOf } from '../resolvePackage';
 import { excludedPluginSettings, excludedSettingsPlugin, isExcluded } from '../excludedSettings';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
+import { warn } from '../failure';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 export type ViteModule = {
@@ -203,7 +204,7 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
     ]),
   ];
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
 
   const outDir = path.join(input.scratch, 'dist');
   rmSync(outDir, { recursive: true, force: true });

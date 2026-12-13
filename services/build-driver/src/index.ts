@@ -9,7 +9,7 @@
 // Exit codes: 0 when the build succeeds, 1 when it fails.
 
 import { readFileSync } from 'node:fs';
-import { unresolvedStyle } from './styleErrors';
+import { failureResult, takeWarnings } from './failure';
 import { buildWithVite } from './adapters/vite';
 import { buildWithWebpack } from './adapters/webpack';
 import { buildWithAstro, serveWithAstro } from './adapters/astro';
@@ -96,27 +96,8 @@ async function build(input: DriverInput, bundler: BundlerId): Promise<DriverSucc
   }
 }
 
-/**
- * The user's plugin that threw, if the error names one. Rollup sets `plugin` on
- * the error. Rolldown collects errors in `errors` and writes
- * `[plugin <name>]` in the message.
- */
-function failingUserPlugin(err: unknown): string | null {
-  const e = err as { plugin?: unknown; errors?: Array<{ plugin?: unknown }>; message?: string };
-  const names = [e?.plugin, ...(e?.errors ?? []).map((x) => x?.plugin)];
-  for (const m of String(e?.message ?? '').matchAll(/\[plugin ([^\]\s]+)\]/g)) names.push(m[1]);
-  const own = (n: string) => n.startsWith('statecraft:') || n.startsWith('vite:') || n.startsWith('builtin:') || n.startsWith('rolldown:');
-  return (names.find((n): n is string => typeof n === 'string' && !own(n)) ?? null);
-}
-
 /** The manifest's `build.styles`, kept for error messages. */
 let styles: string[] = [];
-
-function styleSuggestion(message: string): string | undefined {
-  const name = unresolvedStyle(message, styles);
-  if (!name) return undefined;
-  return `\`${name}\` in \`build.styles\` is not a file in the repo, so a plugin in the bundler config must supply it. Check that the config loads that plugin and that \`build.pluginFilter.exclude\` in statecraft.yaml does not list it.`;
-}
 
 function emit(result: DriverResult, code: number): void {
   // Exit only after the pipe has taken the line, or the daemon can miss it.
@@ -124,27 +105,12 @@ function emit(result: DriverResult, code: number): void {
 }
 
 main().then(
-  (result) => emit(result, 0),
+  (result) => {
+    if (result.ok) result.warnings.unshift(...takeWarnings());
+    emit(result, 0);
+  },
   (err: unknown) => {
-    if (err instanceof DriverError) {
-      emit({ ok: false, error: { title: err.title, detail: err.detail, suggestion: withArgvNote(err.suggestion ?? styleSuggestion(err.detail ?? '')) } }, 1);
-    } else {
-      const e = err as Error;
-      console.error(e?.stack ?? String(err));
-      const plugin = failingUserPlugin(err);
-      emit({
-        ok: false,
-        error: {
-          title: plugin ? `The \`${plugin}\` plugin failed` : 'Build failed',
-          detail: e?.message ?? String(err),
-          suggestion: withArgvNote(
-            styleSuggestion(e?.message ?? String(err)) ??
-              (plugin
-                ? `If this plugin is only needed for the whole app, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.`
-                : undefined),
-          ),
-        },
-      }, 1);
-    }
+    if (!(err instanceof DriverError)) console.error((err as Error)?.stack ?? String(err));
+    emit(failureResult(err, { styles, withNote: withArgvNote }), 1);
   },
 );

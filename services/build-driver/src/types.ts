@@ -92,6 +92,8 @@ export interface DriverSuccess {
 export interface DriverFailure {
   ok: false;
   error: { title: string; detail: string; suggestion?: string };
+  /** Warnings found before the build failed. One may name the fix. */
+  warnings: DriverWarning[];
 }
 
 export type DriverResult = DriverSuccess | DriverFailure;

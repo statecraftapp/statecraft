@@ -252,7 +252,8 @@ pub struct DriverSuccess {
 #[derive(Debug)]
 enum DriverResult {
     Success(DriverSuccess),
-    Failure(DriverErrorBody),
+    /// The error, and the warnings the driver found before the build failed.
+    Failure(DriverErrorBody, Vec<BuildWarning>),
 }
 
 /// Find the line the driver printed its result on.
@@ -266,7 +267,13 @@ fn parse_result(stdout: &str) -> Option<DriverResult> {
             if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
                 serde_json::from_value(v).ok().map(DriverResult::Success)
             } else {
-                serde_json::from_value(v.get("error")?.clone()).ok().map(DriverResult::Failure)
+                let warnings = v
+                    .get("warnings")
+                    .and_then(|w| serde_json::from_value(w.clone()).ok())
+                    .unwrap_or_default();
+                serde_json::from_value(v.get("error")?.clone())
+                    .ok()
+                    .map(|e| DriverResult::Failure(e, warnings))
             }
         })
 }
@@ -405,7 +412,7 @@ pub async fn build(
 
     let success = match parse_result(&stdout) {
         Some(DriverResult::Success(body)) => body,
-        Some(DriverResult::Failure(error)) => {
+        Some(DriverResult::Failure(error, driver_warnings)) => {
             // The driver's own detail already says what it wrote. The build
             // log's warnings would bury it.
             let excerpt = if error.title == "Bundle output missing" {
@@ -430,9 +437,13 @@ pub async fn build(
                     )
                 })
                 .or(error.suggestion);
+            warnings.extend(driver_warnings);
+            warnings.extend(build_repo_write_warning(&repo_writes));
+            let suggestion = with_warnings(suggestion, &warnings);
             return Err(ImportError { command: None, title: error.title, detail, suggestion, log_path: Some(log_path) });
         }
         None => {
+            warnings.extend(build_repo_write_warning(&repo_writes));
             return Err(ImportError {
                 command: None,
                 title: "Build failed".to_string(),
@@ -441,7 +452,7 @@ pub async fn build(
                     output.status.code(),
                     super::bundler::error_excerpt(&format!("{stdout}\n{stderr}")),
                 ),
-                suggestion: None,
+                suggestion: with_warnings(None, &warnings),
                 log_path: Some(log_path),
             })
         }
@@ -546,9 +557,29 @@ mod tests {
     fn parses_a_failure_line() {
         let out = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"Vite is not installed\",\"detail\":\"d\"}}";
         match parse_result(out) {
-            Some(DriverResult::Failure(error)) => assert_eq!(error.title, "Vite is not installed"),
+            Some(DriverResult::Failure(error, warnings)) => {
+                assert_eq!(error.title, "Vite is not installed");
+                assert!(warnings.is_empty());
+            }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_failed_build_keeps_its_warnings_under_the_error() {
+        // LibreChat: the build failed while `workspace_build_not_run` named the fix.
+        let out = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"Build failed\",\"detail\":\"d\"},\"warnings\":[{\"code\":\"own_runtime_missing\",\"message\":\"No React.\"}]}";
+        let Some(DriverResult::Failure(_, driver_warnings)) = parse_result(out) else { panic!("not a failure") };
+        assert_eq!(driver_warnings.len(), 1);
+        let install = BuildWarning::new(
+            "workspace_build_not_run",
+            "Statecraft did not run `pnpm -r run --if-present stub` in /repo, so that the folder stays unchanged.",
+        );
+        let shown = super::with_warnings(Some("Check the config.".into()), &[install, driver_warnings[0].clone()]).unwrap();
+        assert!(shown.starts_with("Check the config.\n\nWarnings from this build:\n- Statecraft did not run `pnpm"), "{shown}");
+        assert!(shown.ends_with("\n- No React."), "{shown}");
+        assert_eq!(super::with_warnings(None, &[]), None);
+        assert_eq!(super::with_warnings(Some("s".into()), &[]).as_deref(), Some("s"));
     }
 
     #[test]
@@ -565,6 +596,21 @@ mod tests {
         assert!(BundlerChoice::parse("parcel").is_none());
         assert!(BundlerChoice::parse("auto").is_none());
     }
+}
+
+/// The suggestion for a failed build, with the build's warnings under it. A
+/// warning can name the fix, such as `workspace_build_not_run`, which names
+/// the command that builds the workspace's own packages.
+pub(super) fn with_warnings(suggestion: Option<String>, warnings: &[BuildWarning]) -> Option<String> {
+    if warnings.is_empty() {
+        return suggestion;
+    }
+    let list = warnings.iter().map(|w| format!("- {}", w.message)).collect::<Vec<_>>().join("\n");
+    let shown = format!("Warnings from this build:\n{list}");
+    Some(match suggestion {
+        Some(s) => format!("{s}\n\n{shown}"),
+        None => shown,
+    })
 }
 
 /// The name of a package in this repo that the error `text` needs a file from,

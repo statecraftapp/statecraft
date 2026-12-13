@@ -16,6 +16,61 @@ function unresolvedStyle(message, entries) {
   }
   return null;
 }
+const TOO_OLD_SUGGESTION = "Remove `build.bundler` from statecraft.yaml to build with Statecraft's own bundler, or upgrade the bundler in your repo.";
+class DriverError extends Error {
+  constructor(title, detail, suggestion) {
+    super(`${title}: ${detail}`);
+    this.title = title;
+    this.detail = detail;
+    this.suggestion = suggestion;
+  }
+}
+const collected = [];
+function warn(warning) {
+  collected.push(warning);
+}
+function takeWarnings() {
+  return collected.splice(0);
+}
+function failingUserPlugin(err) {
+  const e = err;
+  const names = [e?.plugin, ...(e?.errors ?? []).map((x) => x?.plugin)];
+  for (const m of String(e?.message ?? "").matchAll(/\[plugin ([^\]\s]+)\]/g)) names.push(m[1]);
+  const own = (n) => n.startsWith("statecraft:") || n.startsWith("vite:") || n.startsWith("builtin:") || n.startsWith("rolldown:");
+  return names.find((n) => typeof n === "string" && !own(n)) ?? null;
+}
+function styleSuggestion(message, styles2) {
+  const name = unresolvedStyle(message, styles2);
+  if (!name) return void 0;
+  return `\`${name}\` in \`build.styles\` is not a file in the repo, so a plugin in the bundler config must supply it. Check that the config loads that plugin and that \`build.pluginFilter.exclude\` in statecraft.yaml does not list it.`;
+}
+function failureResult(err, ctx) {
+  const warnings = takeWarnings();
+  if (err instanceof DriverError) {
+    return {
+      ok: false,
+      error: {
+        title: err.title,
+        detail: err.detail,
+        suggestion: ctx.withNote(err.suggestion ?? styleSuggestion(err.detail ?? "", ctx.styles))
+      },
+      warnings
+    };
+  }
+  const message = err?.message ?? String(err);
+  const plugin = failingUserPlugin(err);
+  return {
+    ok: false,
+    error: {
+      title: plugin ? `The \`${plugin}\` plugin failed` : "Build failed",
+      detail: message,
+      suggestion: ctx.withNote(
+        styleSuggestion(message, ctx.styles) ?? (plugin ? `If this plugin is only needed for the whole app, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.` : void 0)
+      )
+    },
+    warnings
+  };
+}
 function resolveAliases(input) {
   const out = [];
   (input.aliases ?? []).forEach((a, i) => {
@@ -73,15 +128,6 @@ function esbuildAliasPlugins(aliases) {
       }
     }
   ];
-}
-const TOO_OLD_SUGGESTION = "Remove `build.bundler` from statecraft.yaml to build with Statecraft's own bundler, or upgrade the bundler in your repo.";
-class DriverError extends Error {
-  constructor(title, detail, suggestion) {
-    super(`${title}: ${detail}`);
-    this.title = title;
-    this.detail = detail;
-    this.suggestion = suggestion;
-  }
 }
 function pickConfig(value, input, describe) {
   if (typeof input.configIndex === "string") return pickConfigKey(value, input.configIndex);
@@ -1053,7 +1099,7 @@ async function buildWithVite(input, preloaded) {
     ])
   ];
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const outDir = path.join(input.scratch, "dist");
   rmSync(outDir, { recursive: true, force: true });
   const entries = { bundle: written.entryFile, "statecraft-prelude": written.preludeFile };
@@ -1214,25 +1260,50 @@ function normaliseCssName(outDir) {
   if (css.length === 1) renameSync(css[0], target2);
 }
 function lockOutput(own, usesRolldown) {
+  const key = usesRolldown ? "rolldownOptions" : "rollupOptions";
   const otherKey = usesRolldown ? "rollupOptions" : "rolldownOptions";
+  const lock = (build2) => {
+    const mine = own();
+    const locked = { ...build2 ?? {}, ...mine, [key]: lockedBundlerOptions(build2, mine[key] ?? {}, key, otherKey) };
+    delete locked[otherKey];
+    return locked;
+  };
   return {
     name: "statecraft:lock-output",
     enforce: "post",
     config(config) {
       config.base = "./";
       config.publicDir = false;
-      config.build = { ...config.build ?? {}, ...own() };
-      delete config.build[otherKey];
+      config.build = lock(config.build);
     },
     // Vite 6 and later. Frameworks such as TanStack Start give the `client`
     // environment build settings of its own, which win over `build`.
     // `vite.build()` builds only that environment.
     configEnvironment(name, config) {
       if (name !== "client") return;
-      config.build = { ...config.build ?? {}, ...own() };
-      delete config.build[otherKey];
+      config.build = lock(config.build);
     }
   };
+}
+const OWN_BUNDLER_KEYS = ["input", "output", "external", "preserveEntrySignatures"];
+function lockedBundlerOptions(build2, mine, key, otherKey) {
+  const merged = mergePlain(build2?.[otherKey] ?? {}, build2?.[key] ?? {});
+  for (const k of OWN_BUNDLER_KEYS) {
+    if (k in mine) merged[k] = mine[k];
+    else delete merged[k];
+  }
+  return merged;
+}
+const isPlainObject = (v) => !!v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype;
+function mergePlain(a, b) {
+  const out = { ...a };
+  for (const [k, v] of Object.entries(b)) {
+    const prev = out[k];
+    if (isPlainObject(prev) && isPlainObject(v)) out[k] = mergePlain(prev, v);
+    else if (Array.isArray(prev) && Array.isArray(v)) out[k] = [.../* @__PURE__ */ new Set([...prev, ...v])];
+    else out[k] = v;
+  }
+  return out;
 }
 const STYLESHEET = /\.(css|pcss|postcss|scss|sass|less|styl)$/;
 const toPosix = (p) => p.split(path.sep).join("/");
@@ -2646,7 +2717,7 @@ function prepareConfig(input, user, bundler, extraRules = [], entryLayer, opts =
   for (const [spec, file] of peers?.facades ?? []) writeFileSync(file, facadeSource(peers.targets.get(spec) ?? spec));
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = [
     .../* @__PURE__ */ new Set([
       ...input.externals,
@@ -3248,7 +3319,7 @@ function prepareRollup(input, user, frameFolders = []) {
   const peers = planPeers(input.configRoot, input.scratch, { live, framework: input.framework });
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = /* @__PURE__ */ new Set([
     ...input.externals,
     ...input.framework === "react" ? REACT_SHIM_EXTERNALS : [],
@@ -3438,9 +3509,9 @@ async function buildWithRollup(input) {
     bundle = await loaded.rollup.rollup({
       ...prepared.options,
       onLog: void 0,
-      onwarn: (w, warn) => {
+      onwarn: (w, warn2) => {
         rollupWarnings.push(w);
-        if (typeof userOnwarn === "function") userOnwarn(w, warn);
+        if (typeof userOnwarn === "function") userOnwarn(w, warn2);
       }
     });
     await writeOutput(bundle, prepared.options.output, prepared.outDir);
@@ -3644,7 +3715,7 @@ async function prepareTsup(input, user, frameFolders = []) {
   if (peers) await writeExplicitFacades(peers, input.configRoot);
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = [
     .../* @__PURE__ */ new Set([
       ...input.externals,
@@ -3919,7 +3990,7 @@ async function prepareTsdown(input, user, frameFolders = []) {
   if (peers) await writeExplicitFacades(peers, input.configRoot);
   const ownPeers = peers !== null && peers.facades.size > 0;
   const runtimeWarning = ownRuntimeWarning(peers);
-  if (runtimeWarning) warnings.push(runtimeWarning);
+  if (runtimeWarning) warn(runtimeWarning);
   const external = [
     .../* @__PURE__ */ new Set([
       ...input.externals,
@@ -4524,43 +4595,19 @@ async function build(input, bundler) {
       throw new DriverError("Unsupported bundler", `\`${bundler}\` is not supported yet.`);
   }
 }
-function failingUserPlugin(err) {
-  const e = err;
-  const names = [e?.plugin, ...(e?.errors ?? []).map((x) => x?.plugin)];
-  for (const m of String(e?.message ?? "").matchAll(/\[plugin ([^\]\s]+)\]/g)) names.push(m[1]);
-  const own = (n) => n.startsWith("statecraft:") || n.startsWith("vite:") || n.startsWith("builtin:") || n.startsWith("rolldown:");
-  return names.find((n) => typeof n === "string" && !own(n)) ?? null;
-}
 let styles = [];
-function styleSuggestion(message) {
-  const name = unresolvedStyle(message, styles);
-  if (!name) return void 0;
-  return `\`${name}\` in \`build.styles\` is not a file in the repo, so a plugin in the bundler config must supply it. Check that the config loads that plugin and that \`build.pluginFilter.exclude\` in statecraft.yaml does not list it.`;
-}
 function emit(result, code) {
   process.stdout.write(`
 ${RESULT_PREFIX}${JSON.stringify(result)}
 `, () => process.exit(code));
 }
 main().then(
-  (result) => emit(result, 0),
+  (result) => {
+    if (result.ok) result.warnings.unshift(...takeWarnings());
+    emit(result, 0);
+  },
   (err) => {
-    if (err instanceof DriverError) {
-      emit({ ok: false, error: { title: err.title, detail: err.detail, suggestion: withArgvNote(err.suggestion ?? styleSuggestion(err.detail ?? "")) } }, 1);
-    } else {
-      const e = err;
-      console.error(e?.stack ?? String(err));
-      const plugin = failingUserPlugin(err);
-      emit({
-        ok: false,
-        error: {
-          title: plugin ? `The \`${plugin}\` plugin failed` : "Build failed",
-          detail: e?.message ?? String(err),
-          suggestion: withArgvNote(
-            styleSuggestion(e?.message ?? String(err)) ?? (plugin ? `If this plugin is only needed for the whole app, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.` : void 0)
-          )
-        }
-      }, 1);
-    }
+    if (!(err instanceof DriverError)) console.error(err?.stack ?? String(err));
+    emit(failureResult(err, { styles, withNote: withArgvNote }), 1);
   }
 );
