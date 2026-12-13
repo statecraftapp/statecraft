@@ -9,7 +9,8 @@
 
 import { log } from '../log.js';
 import { githubApiUrl } from '../../../../convex/lib/providerUrls.js';
-import { gitHostBaseUrl } from '../../../../convex/lib/ssrfGuard.js';
+import { gitHostBaseUrl, gitHostOptions } from '../../../../convex/lib/ssrfGuard.js';
+import { guardedFetch, type GuardOptions } from '../gitHostRequests/guardedFetch.js';
 
 export interface PrMetadata {
   number: number;
@@ -189,9 +190,10 @@ async function fetchGitlabMrMetadata(args: {
   repoPath: string;
   prNumber: number;
   accessToken: string;
+  guard?: GuardOptions;
 }): Promise<PrMetadata> {
   const url = `${gitHostBaseUrl(args.host)}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests/${args.prNumber}`;
-  const res = await glFetch(url, args.accessToken);
+  const res = await glFetch(url, args.accessToken, args.guard);
   const json = (await res.json()) as {
     iid: number;
     title: string;
@@ -229,9 +231,10 @@ async function fetchGitlabMrDiff(args: {
   repoPath: string;
   prNumber: number;
   accessToken: string;
+  guard?: GuardOptions;
 }): Promise<string> {
   const url = `${gitHostBaseUrl(args.host)}/api/v4/projects/${encodeURIComponent(args.repoPath)}/merge_requests/${args.prNumber}/raw_diffs`;
-  const res = await glFetch(url, args.accessToken);
+  const res = await glFetch(url, args.accessToken, args.guard);
   const declared = res.headers.get('content-length');
   if (declared !== null) {
     const len = Number.parseInt(declared, 10);
@@ -254,13 +257,23 @@ async function fetchGitlabMrDiff(args: {
   return text;
 }
 
-async function glFetch(url: string, accessToken: string): Promise<Response> {
-  const res = await fetch(url, {
+/**
+ * A GitLab API request. The GitLab host is the one the user connected, so
+ * the request goes through `guardedFetch`: it checks every address the host
+ * resolves to, refuses metadata addresses and public addresses over http,
+ * and connects only to the address it checked.
+ */
+async function glFetch(
+  url: string,
+  accessToken: string,
+  guard: GuardOptions = { ssrf: gitHostOptions(process.env) },
+): Promise<Response> {
+  const res = await guardedFetch(url, {
     headers: {
       authorization: `Bearer ${accessToken}`,
       'user-agent': 'statecraft-pr-review-worker',
     },
-  });
+  }, guard);
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new PrApiError(
@@ -284,14 +297,16 @@ export interface PrSource {
   accessToken: string;
 }
 
-export function fetchPrMetadata(src: PrSource): Promise<PrMetadata> {
-  if (src.provider === 'gitlab') return fetchGitlabMrMetadata(src);
+/** `guard` replaces the address checks' options in tests. */
+export function fetchPrMetadata(src: PrSource, guard?: GuardOptions): Promise<PrMetadata> {
+  if (src.provider === 'gitlab') return fetchGitlabMrMetadata({ ...src, guard });
   const [owner, repo] = src.repoPath.split('/');
   return fetchGithubPrMetadata({ owner, repo, prNumber: src.prNumber, accessToken: src.accessToken });
 }
 
-export function fetchPrDiff(src: PrSource): Promise<string> {
-  if (src.provider === 'gitlab') return fetchGitlabMrDiff(src);
+/** `guard` replaces the address checks' options in tests. */
+export function fetchPrDiff(src: PrSource, guard?: GuardOptions): Promise<string> {
+  if (src.provider === 'gitlab') return fetchGitlabMrDiff({ ...src, guard });
   const [owner, repo] = src.repoPath.split('/');
   return fetchGithubPrDiff({ owner, repo, prNumber: src.prNumber, accessToken: src.accessToken });
 }
