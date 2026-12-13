@@ -122,8 +122,9 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
         .and_then(Value::as_str)
         .context("the server did not return a run")?
         .to_string();
+    let reused = created.get("reused").and_then(Value::as_bool).unwrap_or(false);
     if !args.json {
-        eprintln!("→ run id: {run_id}");
+        eprintln!("{}", run_id_line(&run_id, reused, args.pr, &repo, &head_sha));
     }
 
     if let Some((client_id, label)) = agent {
@@ -184,6 +185,23 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The line that names the run. A review is one run for each pull request, so
+/// a second review of the same change updates the first and keeps its id.
+/// With no `--pr`, every review of the repository is the same change.
+fn run_id_line(run_id: &str, reused: bool, pr: Option<u32>, repo: &str, head_sha: &str) -> String {
+    if !reused {
+        return format!("→ run id: {run_id}");
+    }
+    let commit = &head_sha[..head_sha.len().min(7)];
+    match pr {
+        Some(n) => format!("→ run id: {run_id}. This updates the earlier review of PR #{n}, now at commit {commit}."),
+        None => format!(
+            "→ run id: {run_id}. This updates the earlier review of {repo} with no pull request number, now at \
+             commit {commit}. Pass --pr <number> to keep reviews of different changes apart."
+        ),
+    }
 }
 
 /// The manifest's path relative to the checkout, written with `/`, or `None`
@@ -440,6 +458,17 @@ mod tests {
         assert_eq!(manifest_path_in_checkout(&checkout, &checkout.join("statecraft.yaml")).unwrap(), None);
         assert_eq!(manifest_path_in_checkout(&checkout, &checkout.join("missing.yaml")).unwrap(), None);
         assert!(manifest_path_in_checkout(&checkout, &dir.path().join("outside.yaml")).is_err());
+    }
+
+    #[test]
+    fn a_reused_run_says_it_updates_the_earlier_review() {
+        assert_eq!(run_id_line("r1", false, None, "acme/web", "abcdef123456"), "→ run id: r1");
+        let line = run_id_line("r1", true, None, "acme/web", "abcdef123456");
+        assert!(line.contains("updates the earlier review of acme/web with no pull request number"), "{line}");
+        assert!(line.contains("commit abcdef1."), "{line}");
+        assert!(line.contains("--pr <number>"), "{line}");
+        let line = run_id_line("r1", true, Some(42), "acme/web", "abcdef123456");
+        assert!(line.contains("earlier review of PR #42, now at commit abcdef1."), "{line}");
     }
 
     #[test]

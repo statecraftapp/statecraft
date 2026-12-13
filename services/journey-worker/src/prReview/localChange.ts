@@ -11,6 +11,20 @@ import { spawn } from 'node:child_process';
 import { resolveLocalFolder } from '../localFolder.js';
 import { parseDiffFiles, type PrMetadata } from './prApi.js';
 
+/**
+ * How a review names its change: "PR #42", or "Local change" for a
+ * `statecraft pr-review` run with no pull request number, which the run
+ * stores as 0.
+ */
+export function changeLabel(prNumber: number): string {
+  return prNumber > 0 ? `PR #${prNumber}` : 'Local change';
+}
+
+/** The name of a review's project for one journey, such as "PR #42: Checkout". */
+export function reviewProjectName(prNumber: number, journeyName: string): string {
+  return `${changeLabel(prNumber)}: ${journeyName}`;
+}
+
 function runGit(cwd: string, args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, {

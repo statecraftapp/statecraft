@@ -32,7 +32,7 @@ import {
   type PrMetadata,
   assessDiffCoverage,
 } from './prApi.js';
-import { readLocalChange } from './localChange.js';
+import { readLocalChange, reviewProjectName } from './localChange.js';
 import { localFolderPathFor } from '../localFolder.js';
 import { runPrSurvey } from './surveyAgent.js';
 import { buildSurveyPrompt, buildSurveyUserMessage } from './prompts.js';
@@ -687,7 +687,7 @@ export async function processPrReviewRun(args: {
     }> = [];
     for (const journey of journeys) {
       // Project name is the user-facing identifier in the workspace list.
-      const projectName = `PR #${run.prNumber}: ${journey.name}`;
+      const projectName = reviewProjectName(run.prNumber, journey.name);
       const preexistingProjectId = previousProjectBySlug.get(journey.slug);
       try {
         const { childRunId } = await client.spawnPrReviewJourneyChild(

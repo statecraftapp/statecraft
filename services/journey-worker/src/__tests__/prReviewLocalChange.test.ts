@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { readLocalChange } from '../prReview/localChange.js';
+import { changeLabel, readLocalChange, reviewProjectName } from '../prReview/localChange.js';
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
@@ -59,4 +59,10 @@ test('a base the checkout does not have is a readable error', async () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('a review with no pull request number names its change "Local change", not "PR #0"', () => {
+  assert.equal(reviewProjectName(42, 'Checkout'), 'PR #42: Checkout');
+  assert.equal(reviewProjectName(0, 'Twenty test'), 'Local change: Twenty test');
+  assert.equal(changeLabel(0), 'Local change');
 });
