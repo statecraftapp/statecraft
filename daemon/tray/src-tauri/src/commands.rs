@@ -1827,6 +1827,15 @@ async fn ask_native(app: &AppHandle, title: &str, body: String, yes: &str, no: &
     rx.await.unwrap_or(false)
 }
 
+/// The second question when the user changed some of the files the agent
+/// wants to write.
+fn overwrite_conflicts_prompt(conflicts: usize) -> String {
+    format!(
+        "You changed {conflicts} of these files after the copy was made. Overwrite {} with the agent's version?",
+        if conflicts == 1 { "it" } else { "them" },
+    )
+}
+
 /// The desktop app's approval screen for a code handoff to a local folder
 /// (`statecraft_sync_core::handoff_copy`). It lists each file and marks new
 /// files and files the user changed since the copy was made. It gives the
@@ -1849,11 +1858,7 @@ fn native_write_back_confirm(app: AppHandle) -> statecraft_sync_core::local_agen
                 && ask_native(
                     &app,
                     "Overwrite files you changed?",
-                    format!(
-                        "You changed {conflicts} of these file{} after the copy was made. Overwrite {} with the agent's version?",
-                        if conflicts == 1 { "" } else { "s" },
-                        if conflicts == 1 { "it" } else { "them" },
-                    ),
+                    overwrite_conflicts_prompt(conflicts),
                     "Overwrite",
                     "Keep my versions",
                 )
@@ -2227,16 +2232,101 @@ pub struct SetupCommandRun {
 /// Lines of output kept per run.
 const MAX_SETUP_OUTPUT_LINES: usize = 500;
 
-fn setup_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, SetupCommandRun>> {
-    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, SetupCommandRun>>> =
-        std::sync::OnceLock::new();
-    RUNS.get_or_init(Default::default)
+/// Finished runs kept for the page to read. Older ones are removed.
+const MAX_FINISHED_SETUP_RUNS: usize = 20;
+
+struct SetupRunEntry {
+    run: SetupCommandRun,
+    cwd: PathBuf,
+    /// The order the run finished in. `None` while it runs.
+    finished: Option<u64>,
 }
 
-fn update_setup_run(run_id: &str, f: impl FnOnce(&mut SetupCommandRun)) {
-    let mut runs = setup_runs().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(run) = runs.get_mut(run_id) {
-        f(run);
+/// The setup command runs this app started. One folder runs one command at
+/// a time, and only the last `MAX_FINISHED_SETUP_RUNS` finished runs are kept.
+#[derive(Default)]
+struct SetupRuns {
+    runs: std::collections::HashMap<String, SetupRunEntry>,
+    finished_count: u64,
+}
+
+impl SetupRuns {
+    /// Record a new run in `cwd`, or refuse while another runs there. Two
+    /// installs in one folder at once can corrupt `node_modules`.
+    fn begin(&mut self, run_id: &str, cwd: &std::path::Path, command: &str) -> Result<SetupCommandRun, String> {
+        if self.runs.values().any(|e| e.finished.is_none() && e.cwd == cwd) {
+            return Err(format!(
+                "A command is already running in {}. Wait for it to finish, then run `{command}`.",
+                cwd.display()
+            ));
+        }
+        let run = SetupCommandRun { run_id: run_id.to_string(), state: "running", output: Vec::new(), error: None };
+        self.runs.insert(
+            run_id.to_string(),
+            SetupRunEntry { run: run.clone(), cwd: cwd.to_path_buf(), finished: None },
+        );
+        Ok(run)
+    }
+
+    fn push_line(&mut self, run_id: &str, line: &str) {
+        if let Some(e) = self.runs.get_mut(run_id) {
+            e.run.output.push(line.to_string());
+            if e.run.output.len() > MAX_SETUP_OUTPUT_LINES {
+                let extra = e.run.output.len() - MAX_SETUP_OUTPUT_LINES;
+                e.run.output.drain(..extra);
+            }
+        }
+    }
+
+    /// Mark a run finished, then remove the oldest finished runs over the limit.
+    fn finish(&mut self, run_id: &str, state: &'static str, error: Option<String>) {
+        if let Some(e) = self.runs.get_mut(run_id) {
+            self.finished_count += 1;
+            e.finished = Some(self.finished_count);
+            e.run.state = state;
+            e.run.error = error;
+        }
+        let mut finished: Vec<(u64, String)> =
+            self.runs.iter().filter_map(|(id, e)| e.finished.map(|n| (n, id.clone()))).collect();
+        if finished.len() > MAX_FINISHED_SETUP_RUNS {
+            finished.sort();
+            for (_, id) in &finished[..finished.len() - MAX_FINISHED_SETUP_RUNS] {
+                self.runs.remove(id);
+            }
+        }
+    }
+
+    fn get(&self, run_id: &str) -> Option<SetupCommandRun> {
+        self.runs.get(run_id).map(|e| e.run.clone())
+    }
+}
+
+fn setup_runs() -> std::sync::MutexGuard<'static, SetupRuns> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<SetupRuns>> = std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What a setup command is checked against.
+#[derive(Debug, PartialEq, Eq)]
+enum SetupTarget {
+    /// A registered design system.
+    Registered { workspace_id: String, slug: String },
+    /// A folder import that is not registered yet.
+    ImportRun { run_id: String, repo_root: String },
+}
+
+/// The target from the page's arguments: a design system's workspace and
+/// slug, or an import run and its folder. Any other mix is refused.
+fn setup_target(
+    workspace_id: Option<String>,
+    slug: Option<String>,
+    import_run_id: Option<String>,
+    repo_root: Option<String>,
+) -> Result<SetupTarget, String> {
+    match (workspace_id, slug, import_run_id, repo_root) {
+        (Some(workspace_id), Some(slug), None, None) => Ok(SetupTarget::Registered { workspace_id, slug }),
+        (None, None, Some(run_id), Some(repo_root)) => Ok(SetupTarget::ImportRun { run_id, repo_root }),
+        _ => Err("Expected a design system or an import run".to_string()),
     }
 }
 
@@ -2263,12 +2353,12 @@ pub async fn start_setup_command(
 ) -> Result<SetupCommandRun, String> {
     use statecraft_sync_core::setup_command;
     let cwd_path = std::path::Path::new(&cwd);
-    let (registered, (cmd, manifest)) = match (workspace_id, slug, import_run_id, repo_root) {
-        (Some(workspace_id), Some(slug), None, None) => {
+    let (registered, (cmd, manifest)) = match setup_target(workspace_id, slug, import_run_id, repo_root)? {
+        SetupTarget::Registered { workspace_id, slug } => {
             let prepared = setup_command::prepare_registered(&workspace_id, &slug, &command, cwd_path)?;
             (Some((workspace_id, slug)), prepared)
         }
-        (None, None, Some(run_id), Some(repo_root)) => {
+        SetupTarget::ImportRun { run_id, repo_root } => {
             let cache = statecraft_sync_core::local_stack::data_dir()
                 .map_err(|e| format!("{e:#}"))?
                 .join("cache");
@@ -2281,27 +2371,16 @@ pub async fn start_setup_command(
             )?;
             (None, prepared)
         }
-        _ => return Err("Expected a design system or an import run".to_string()),
     };
     let run_id = random_token();
-    let run = SetupCommandRun { run_id: run_id.clone(), state: "running", output: Vec::new(), error: None };
-    setup_runs().lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.clone(), run.clone());
+    let run = setup_runs().begin(&run_id, &cmd.cwd, &cmd.command)?;
     tracing::info!("running `{}` in {}", cmd.command, cmd.cwd.display());
     tauri::async_runtime::spawn(async move {
         let id = run_id.clone();
-        let result = setup_command::run(&cmd, &manifest, |line| {
-            update_setup_run(&id, |r| {
-                r.output.push(line.to_string());
-                if r.output.len() > MAX_SETUP_OUTPUT_LINES {
-                    let extra = r.output.len() - MAX_SETUP_OUTPUT_LINES;
-                    r.output.drain(..extra);
-                }
-            });
-        })
-        .await;
+        let result = setup_command::run(&cmd, &manifest, |line| setup_runs().push_line(&id, line)).await;
         match result {
             Ok(true) => {
-                update_setup_run(&run_id, |r| r.state = "succeeded");
+                setup_runs().finish(&run_id, "succeeded", None);
                 if let Some((workspace_id, slug)) = registered {
                     if let Err(e) = core_manual_trigger::touch_entry_for_slug(&workspace_id, &slug) {
                         tracing::warn!("the command worked, but the build did not start again: {e:#}");
@@ -2309,11 +2388,8 @@ pub async fn start_setup_command(
                     let _ = app.emit("live-sources-changed", ());
                 }
             }
-            Ok(false) => update_setup_run(&run_id, |r| r.state = "failed"),
-            Err(e) => update_setup_run(&run_id, |r| {
-                r.state = "failed";
-                r.error = Some(format!("Could not start `{}`: {e}", cmd.command));
-            }),
+            Ok(false) => setup_runs().finish(&run_id, "failed", None),
+            Err(e) => setup_runs().finish(&run_id, "failed", Some(format!("Could not start `{}`: {e}", cmd.command))),
         }
     });
     Ok(run)
@@ -2322,7 +2398,109 @@ pub async fn start_setup_command(
 /// The progress of a run started by `start_setup_command`.
 #[tauri::command]
 pub fn get_setup_command(run_id: String) -> Option<SetupCommandRun> {
-    setup_runs().lock().unwrap_or_else(|e| e.into_inner()).get(&run_id).cloned()
+    setup_runs().get(&run_id)
+}
+
+#[cfg(test)]
+mod setup_run_tests {
+    use super::{overwrite_conflicts_prompt, read_manifest_slug, setup_target, SetupRuns, SetupTarget, MAX_FINISHED_SETUP_RUNS};
+    use std::path::Path;
+
+    #[test]
+    fn a_folder_runs_one_command_at_a_time() {
+        let mut runs = SetupRuns::default();
+        runs.begin("a", Path::new("/repo"), "pnpm install").unwrap();
+        let refused = runs.begin("b", Path::new("/repo"), "pnpm install").unwrap_err();
+        assert!(refused.starts_with("A command is already running in /repo."), "{refused}");
+        // Another folder is not held up.
+        runs.begin("c", Path::new("/other"), "npm install").unwrap();
+        // Once the first finishes, the folder is free again.
+        runs.finish("a", "succeeded", None);
+        runs.begin("d", Path::new("/repo"), "pnpm install").unwrap();
+        assert_eq!(runs.get("a").map(|r| r.state), Some("succeeded"));
+    }
+
+    #[test]
+    fn only_the_last_finished_runs_are_kept() {
+        let mut runs = SetupRuns::default();
+        runs.begin("still-running", Path::new("/busy"), "npm install").unwrap();
+        for i in 0..MAX_FINISHED_SETUP_RUNS + 5 {
+            let id = format!("run-{i}");
+            runs.begin(&id, Path::new(&format!("/r{i}")), "npm install").unwrap();
+            runs.push_line(&id, "added 1 package");
+            runs.finish(&id, "failed", Some("exit 1".into()));
+        }
+        assert!(runs.get("run-0").is_none());
+        assert!(runs.get("run-4").is_none());
+        let last = runs.get(&format!("run-{}", MAX_FINISHED_SETUP_RUNS + 4)).unwrap();
+        assert_eq!((last.state, last.output.len(), last.error.as_deref()), ("failed", 1, Some("exit 1")));
+        assert!(runs.get("run-5").is_some());
+        // A running command is never removed.
+        assert_eq!(runs.get("still-running").map(|r| r.state), Some("running"));
+    }
+
+    #[test]
+    fn output_keeps_the_last_500_lines() {
+        let mut runs = SetupRuns::default();
+        runs.begin("a", Path::new("/repo"), "npm install").unwrap();
+        for i in 0..600 {
+            runs.push_line("a", &format!("line {i}"));
+        }
+        let out = runs.get("a").unwrap().output;
+        assert_eq!((out.len(), out[0].as_str()), (500, "line 100"));
+    }
+
+    #[test]
+    fn a_setup_command_needs_a_design_system_or_an_import_run() {
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            setup_target(s("ws"), s("acme"), None, None),
+            Ok(SetupTarget::Registered { workspace_id: "ws".into(), slug: "acme".into() })
+        );
+        assert_eq!(
+            setup_target(None, None, s("run1"), s("/repo")),
+            Ok(SetupTarget::ImportRun { run_id: "run1".into(), repo_root: "/repo".into() })
+        );
+        for mixed in [
+            setup_target(s("ws"), None, None, None),
+            setup_target(s("ws"), s("acme"), s("run1"), None),
+            setup_target(None, None, s("run1"), None),
+            setup_target(None, None, None, None),
+        ] {
+            assert_eq!(mixed, Err("Expected a design system or an import run".to_string()));
+        }
+    }
+
+    #[test]
+    fn the_overwrite_prompt_counts_the_files() {
+        assert_eq!(
+            overwrite_conflicts_prompt(1),
+            "You changed 1 of these files after the copy was made. Overwrite it with the agent's version?"
+        );
+        assert_eq!(
+            overwrite_conflicts_prompt(3),
+            "You changed 3 of these files after the copy was made. Overwrite them with the agent's version?"
+        );
+    }
+
+    #[test]
+    fn the_manifest_slug_is_read_with_the_real_parser() {
+        let dir = std::env::temp_dir().join(format!("sc-tray-slug-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml = dir.join("statecraft.yaml");
+        std::fs::write(&yaml, "slug: acme-ui\nframework: react\n").unwrap();
+        assert_eq!(read_manifest_slug(yaml.display().to_string()), Ok(Some("acme-ui".to_string())));
+        std::fs::write(&yaml, "framework: react\n").unwrap();
+        assert_eq!(read_manifest_slug(yaml.display().to_string()), Ok(None));
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, "slug: x\n").unwrap();
+        assert_eq!(
+            read_manifest_slug(txt.display().to_string()),
+            Err("Choose a .yaml or .yml manifest file".to_string())
+        );
+        assert!(read_manifest_slug("statecraft.yaml".to_string()).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
 
 /// Reveal a path in Finder. Wraps `open_folder` so the panel's "Reveal

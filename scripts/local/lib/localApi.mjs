@@ -48,6 +48,8 @@ const MAX_ENTRIES = 2000;
 const MAX_HINT_INSPECTIONS = 250;
 const SERVE_START_TIMEOUT_MS = 30_000;
 const MAX_SETUP_OUTPUT_LINES = 500;
+// Finished setup command runs kept for the page to read. Older ones are removed.
+const MAX_FINISHED_SETUP_RUNS = 20;
 const SETUP_RUN_ID = /^[a-f0-9]{32}$/;
 const RUN_KINDS = new Set(['journey', 'designSystem', 'componentImport', 'designSystemPreview']);
 // Convex document ids: lowercase base32.
@@ -816,12 +818,24 @@ export function createLocalApi({
       }
       const command = validSetupCommand(body.command);
       const cwd = await check(body.cwd);
+      // Two installs in one folder at once can corrupt node_modules.
+      for (const other of setupRuns.values()) {
+        if (other.cwd === cwd && other.snapshot.state === 'running') {
+          throw new ApiError(409, `A command is already running in ${cwd}. Wait for it to finish, then run \`${command}\`.`);
+        }
+      }
       const runId = randomBytes(16).toString('hex');
       const record = {
         snapshot: { runId, state: 'running', output: [], error: null },
         child: null,
+        cwd,
       };
       setupRuns.set(runId, record);
+      // Map order is start order. Remove the oldest finished runs over the limit.
+      const finished = [...setupRuns].filter(([, r]) => r.snapshot.state !== 'running');
+      for (const [id] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED_SETUP_RUNS))) {
+        setupRuns.delete(id);
+      }
       const child = runBin([
         'local',
         'run-setup-command',

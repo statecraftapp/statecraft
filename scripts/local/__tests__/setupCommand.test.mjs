@@ -10,10 +10,13 @@ const ORIGIN = 'http://127.0.0.1:5999';
 const SECRET = 'test-secret';
 const WORKSPACE = 'k17abcdefghijklmnop';
 
-// Stands in for `statecraft`. `local serve-folder --check` prints the folder.
-// `local run-setup-command` behaves like the Rust side: it runs only
-// `npm install` and refuses anything else before running it. Every call is
-// logged, so a test can tell whether anything ran.
+// Stands in for `statecraft`, so these tests check the local API's own work:
+// what it passes to the CLI and how it reports the result. Which commands are
+// allowed is decided in Rust and tested there (`setup_command.rs`).
+// `local serve-folder --check` prints the folder. `local run-setup-command`
+// succeeds for `npm install`, fails with an error for anything else, and
+// takes 300 ms for a `--cwd` ending in `slow`. Every call is logged, so a
+// test can tell whether anything ran.
 function fakeBin(logFile) {
   return `#!${process.execPath}
 const fs = require('node:fs');
@@ -30,10 +33,15 @@ if (args[1] === 'run-setup-command') {
     process.exit(1);
   }
   console.log('out added 12 packages');
-  console.log('done ok');
-  process.exit(0);
+  const end = () => {
+    console.log('done ok');
+    process.exit(0);
+  };
+  if (arg('--cwd').endsWith('slow')) setTimeout(end, 300);
+  else end();
+} else {
+  process.exit(2);
 }
-process.exit(2);
 `;
 }
 
@@ -113,7 +121,7 @@ test('a chosen command runs in the checked folder and streams its output', async
   ]);
 });
 
-test('a command not built from the allowed sources is refused', async (t) => {
+test('the local API reports a refusal from the CLI as a failed run with its error', async (t) => {
   const { port, dir } = await setUp(t);
   const start = await call(port, '/local/machine/setup-command/start', {
     workspaceId: WORKSPACE,
@@ -186,4 +194,39 @@ test('a malformed import request is refused before anything runs', async (t) => 
     assert.equal(res.status, 400, JSON.stringify(body));
   }
   assert.ok(!calls().some((args) => args[1] === 'run-setup-command'), 'nothing ran');
+});
+
+test('a folder runs one command at a time', async (t) => {
+  const { port, dir } = await setUp(t);
+  const slow = path.join(dir, 'slow');
+  fs.mkdirSync(slow);
+  const body = { workspaceId: WORKSPACE, slug: 'acme-ui', command: 'npm install', cwd: slow };
+  const first = await call(port, '/local/machine/setup-command/start', body);
+  assert.equal(first.status, 200, JSON.stringify(first.json));
+  const second = await call(port, '/local/machine/setup-command/start', body);
+  assert.equal(second.status, 409);
+  assert.match(second.json.error, /already running/);
+  // Another folder is not held up.
+  const other = await call(port, '/local/machine/setup-command/start', { ...body, cwd: dir });
+  assert.equal(other.status, 200);
+  assert.equal((await waitForEnd(port, first.json.runId)).state, 'succeeded');
+  const again = await call(port, '/local/machine/setup-command/start', body);
+  assert.equal(again.status, 200, 'the folder is free once the first run ends');
+  await waitForEnd(port, again.json.runId);
+});
+
+test('only the last 20 finished runs are kept', async (t) => {
+  const { port, dir } = await setUp(t);
+  const ids = [];
+  for (let i = 0; i < 22; i++) {
+    const start = await call(port, '/local/machine/setup-command/start', {
+      workspaceId: WORKSPACE, slug: 'acme-ui', command: 'npm install', cwd: dir,
+    });
+    ids.push(start.json.runId);
+    await waitForEnd(port, start.json.runId);
+  }
+  const status = async (runId) => (await call(port, '/local/machine/setup-command/status', { runId })).json.run;
+  assert.equal(await status(ids[0]), null);
+  assert.equal((await status(ids[1]))?.state, 'succeeded');
+  assert.equal((await status(ids[21]))?.state, 'succeeded');
 });
