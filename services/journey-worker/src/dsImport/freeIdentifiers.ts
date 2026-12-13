@@ -22,6 +22,7 @@
 // northwind, sakai, halo, vikunja, baserow, vben), and that data does not exist
 // until this has run on real imports. It reports, and the agent decides.
 
+import { readFileSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { builtinModules } from 'node:module';
 import path from 'node:path';
@@ -29,7 +30,7 @@ import { parse } from '@babel/parser';
 import _traverse from '@babel/traverse';
 import type { NodePath } from '@babel/traverse';
 import type * as t from '@babel/types';
-import { originalPositionFor, type TraceMap } from '@jridgewell/trace-mapping';
+import { originalPositionFor, type EncodedSourceMap, type TraceMap } from '@jridgewell/trace-mapping';
 import { readSourceMap, toTraceMap } from '../moduleAttribution.js';
 import { PLATFORM_GLOBAL_NAMES } from '../realmGlobals.js';
 
@@ -385,9 +386,11 @@ export async function scanFreeIdentifiers(
         externals.set(spec, entry);
       };
 
+      let rawMap: EncodedSourceMap | null | undefined;
       let traceMap: TraceMap | null | undefined;
       const sourceOf = (loc: t.SourceLocation | null | undefined, offset: number | null | undefined) => {
-        if (traceMap === undefined) traceMap = toTraceMap(readSourceMap(file, code));
+        if (rawMap === undefined) rawMap = readSourceMap(file, code);
+        if (traceMap === undefined) traceMap = toTraceMap(rawMap);
         return importOrigin(traceMap, ast.comments ?? [], loc, offset);
       };
       const noteNodeImport = (
@@ -401,6 +404,12 @@ export async function scanFreeIdentifiers(
           source = sourceOf(site.loc, site.start);
           if (source) break;
         }
+        // A bare `import "node:http"` has no use site. Rolldown and tsdown
+        // keep one when the code that used the module was removed but the
+        // package may have side effects. The import sits above every
+        // `//#region`, where the source map has no entry, so the source
+        // files listed in the map are searched for the import instead.
+        if (!source && rawMap) source = sourceThatImports(rawMap, path.dirname(file), spec);
         nodeImports.push({
           module: spec,
           chunk: path.relative(entryDir, file).split(path.sep).join('/'),
@@ -609,6 +618,57 @@ export function importOrigin(
   }
   const region = open.at(-1);
   return region ? tidySource(region) : undefined;
+}
+
+/** How many source files without `sourcesContent` are read from disk, at most. */
+const MAX_SOURCES_READ = 2000;
+/** Source files larger than this are not read from disk. */
+const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+
+/**
+ * The first source file in a chunk's source map that imports `spec`, or
+ * `undefined`.
+ *
+ * Reads each source's text from the map's `sourcesContent`, or from disk next
+ * to the chunk when the map leaves it out. `node:http` and `http` count as the
+ * same module. A file outside `node_modules` is preferred, because that is
+ * code the design system's owners can change.
+ */
+export function sourceThatImports(
+  map: Pick<EncodedSourceMap, 'sources' | 'sourcesContent' | 'sourceRoot'>,
+  chunkDir: string,
+  spec: string,
+): string | undefined {
+  const bare = spec.startsWith('node:') ? spec.slice('node:'.length) : spec;
+  const names = [bare, `node:${bare}`].map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')).join('|');
+  // `from 'x'`, `import 'x'` and `require('x')`. Not `import('x')`, which
+  // loads only when the code runs.
+  const importRe = new RegExp(`(?:\\bfrom\\s*|\\bimport\\s*|\\brequire\\s*\\(\\s*)['"](?:${names})['"]`);
+  const sources = map.sources ?? [];
+  let inNodeModules: string | undefined;
+  let read = 0;
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i];
+    if (!source) continue;
+    let text = map.sourcesContent?.[i] ?? null;
+    if (text == null && read < MAX_SOURCES_READ) {
+      read += 1;
+      text = readSourceFile(path.resolve(chunkDir, map.sourceRoot ?? '', source));
+    }
+    if (text == null || !importRe.test(text)) continue;
+    if (!/(?:^|\/)node_modules\//.test(source)) return tidySource(source);
+    inNodeModules ??= tidySource(source);
+  }
+  return inNodeModules;
+}
+
+function readSourceFile(file: string): string | null {
+  try {
+    if (statSync(file).size > MAX_SOURCE_BYTES) return null;
+    return readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
 }
 
 function tidySource(source: string): string {

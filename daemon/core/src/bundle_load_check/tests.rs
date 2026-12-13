@@ -465,6 +465,79 @@ async fn the_source_file_comes_from_a_source_map_when_there_is_one() {
     assert_eq!(r.fatal_node_imports[0].source.as_deref(), Some("src/actions.ts"));
 }
 
+/// LibreChat's tsdown bundle. Rolldown removed the code that used `node:http`
+/// but kept a bare import, hoisted above every `//#region`, where the source
+/// map has no entry. The source file comes from the map's `sourcesContent`.
+#[tokio::test]
+async fn a_hoisted_bare_import_names_the_source_file_that_imports_it() {
+    let map = r#"{"version":3,"sources":["../node_modules/axios/index.js","../../data-provider/dist/index.es.js","../src/index.ts"],"sourcesContent":["import 'node:http';\n","import http from 'http';\nexport function other() { return 2; }\n","import { other } from 'librechat-data-provider';\nexport function Button() { return other(); }\n"],"names":[],"mappings":";;;AACA;;;ACAA"}"#;
+    let r = scan(
+        &[
+            (
+                "bundle.js",
+                "import \"node:http\";\n\
+                 \n\
+                 //#region ../../data-provider/dist/index.es.js\n\
+                 function other() { return 2; }\n\
+                 //#endregion\n\
+                 //#region src/index.ts\n\
+                 export function Button() { return other(); }\n\
+                 //#endregion\n\
+                 //# sourceMappingURL=bundle.js.map\n",
+            ),
+            ("bundle.js.map", map),
+        ],
+        &[],
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(
+        r.fatal_node_imports[0].source.as_deref(),
+        Some("data-provider/dist/index.es.js"),
+        "a file outside node_modules is named before one inside it"
+    );
+}
+
+/// The same bundle with a map that leaves out `sourcesContent`. The source
+/// files are read from disk, next to the chunk.
+#[tokio::test]
+async fn a_hoisted_bare_import_is_traced_through_source_files_on_disk() {
+    let map = r#"{"version":3,"sources":["src/index.ts","src/actions.ts"],"names":[],"mappings":";;AAAA"}"#;
+    let r = scan(
+        &[
+            (
+                "bundle.js",
+                "import \"node:https\";\nexport function Button() { return 1; }\n//# sourceMappingURL=bundle.js.map\n",
+            ),
+            ("bundle.js.map", map),
+            ("src/index.ts", "export function Button() { return 1; }\n"),
+            ("src/actions.ts", "import * as https from 'node:https';\nexport const agent = () => new https.Agent();\n"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.fatal_node_imports[0].source.as_deref(), Some("src/actions.ts"));
+}
+
+/// Named negative. A source that loads the module with `import()` did not
+/// put the static import in the bundle.
+#[tokio::test]
+async fn a_source_that_only_imports_the_module_dynamically_is_not_named() {
+    let map = r#"{"version":3,"sources":["src/lazy.ts"],"sourcesContent":["export const load = () => import('node:http');\n"],"names":[],"mappings":";AAAA"}"#;
+    let r = scan(
+        &[
+            (
+                "bundle.js",
+                "import \"node:http\";\nexport const a = 1;\n//# sourceMappingURL=bundle.js.map\n",
+            ),
+            ("bundle.js.map", map),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.fatal_node_imports[0].source, None);
+}
+
 // ---------------------------------------------------------------------------
 // The `globals` version, asserted against the shipped bytes
 //

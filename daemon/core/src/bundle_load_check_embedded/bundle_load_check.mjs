@@ -1,8 +1,8 @@
 import { argv, stderr, exit, stdout, stdin } from "node:process";
+import { readFileSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { builtinModules } from "node:module";
 import path$1, { resolve as resolve$1, dirname } from "node:path";
-import { readFileSync } from "node:fs";
 var commonjsGlobal = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : typeof global !== "undefined" ? global : typeof self !== "undefined" ? self : {};
 function getDefaultExportFromCjs(x) {
   return x && x.__esModule && Object.prototype.hasOwnProperty.call(x, "default") ? x["default"] : x;
@@ -44112,9 +44112,11 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         if (staticFromEntry) entry.loadFatal = true;
         externals.set(spec, entry);
       };
+      let rawMap;
       let traceMap;
       const sourceOf = (loc, offset) => {
-        if (traceMap === void 0) traceMap = toTraceMap(readSourceMap(file, code));
+        if (rawMap === void 0) rawMap = readSourceMap(file, code);
+        if (traceMap === void 0) traceMap = toTraceMap(rawMap);
         return importOrigin(traceMap, ast.comments ?? [], loc, offset);
       };
       const noteNodeImport = (spec, dynamic, sites) => {
@@ -44124,6 +44126,7 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
           source = sourceOf(site.loc, site.start);
           if (source) break;
         }
+        if (!source && rawMap) source = sourceThatImports(rawMap, path$1.dirname(file), spec);
         nodeImports.push({
           module: spec,
           chunk: path$1.relative(entryDir, file).split(path$1.sep).join("/"),
@@ -44288,6 +44291,37 @@ function importOrigin(map, comments2, loc, offset) {
   }
   const region = open.at(-1);
   return region ? tidySource(region) : void 0;
+}
+const MAX_SOURCES_READ = 2e3;
+const MAX_SOURCE_BYTES = 4 * 1024 * 1024;
+function sourceThatImports(map, chunkDir, spec) {
+  const bare = spec.startsWith("node:") ? spec.slice("node:".length) : spec;
+  const names = [bare, `node:${bare}`].map((n) => n.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("|");
+  const importRe = new RegExp(`(?:\\bfrom\\s*|\\bimport\\s*|\\brequire\\s*\\(\\s*)['"](?:${names})['"]`);
+  const sources = map.sources ?? [];
+  let inNodeModules;
+  let read = 0;
+  for (let i = 0; i < sources.length; i++) {
+    const source = sources[i];
+    if (!source) continue;
+    let text = map.sourcesContent?.[i] ?? null;
+    if (text == null && read < MAX_SOURCES_READ) {
+      read += 1;
+      text = readSourceFile(path$1.resolve(chunkDir, map.sourceRoot ?? "", source));
+    }
+    if (text == null || !importRe.test(text)) continue;
+    if (!/(?:^|\/)node_modules\//.test(source)) return tidySource(source);
+    inNodeModules ??= tidySource(source);
+  }
+  return inNodeModules;
+}
+function readSourceFile(file) {
+  try {
+    if (statSync(file).size > MAX_SOURCE_BYTES) return null;
+    return readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
 }
 function tidySource(source) {
   return source.replace(/^(?:\.\.?\/)+/, "");
