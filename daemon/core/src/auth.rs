@@ -21,7 +21,7 @@
 //! Signing in stays a single step: whichever file exists can silently mint the
 //! other one a session of its own (`provision_from`), with no browser.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
@@ -201,11 +201,44 @@ pub fn save_to(store: Store, auth: &StoredAuth) -> Result<()> {
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     let json = serde_json::to_string_pretty(auth)?;
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &p)
-        .with_context(|| format!("renaming {} → {}", tmp.display(), p.display()))?;
-    Ok(())
+    write_atomic(&p, json.as_bytes())
+}
+
+/// Write `contents` to `path` through a temporary file with a unique name in
+/// the same folder, then rename it over `path`. Two processes can save at the
+/// same moment: each writes its own temporary file, and the last rename wins.
+/// A reader sees the old file or a whole new one, never part of one. The
+/// temporary file is readable only by the user, since it holds tokens.
+fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no parent folder", path.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("auth");
+    // Unique across processes (the process id) and across threads and calls
+    // in one process (the counter). `create_new` refuses a name that exists.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(contents).and_then(|()| f.sync_all()))
+        .with_context(|| format!("writing {}", tmp.display()))
+        .and_then(|()| {
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("replacing {} with {}", path.display(), tmp.display()))
+        });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Sign this machine out of both stores, from whichever process asks.
@@ -433,6 +466,39 @@ mod tests {
         assert_eq!(Store::Cli.peer(), Store::Tray);
         assert_eq!(Store::Tray.peer(), Store::Cli);
         assert_eq!(Store::Cli.peer().peer(), Store::Cli);
+    }
+
+    /// Two processes can save the same store at once: `statecraft local
+    /// start` and the folder sync it starts both sign in to a new stack. Each
+    /// write must succeed and leave a whole file, with no temporary files
+    /// left behind.
+    #[test]
+    fn concurrent_saves_all_succeed_and_leave_a_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cli-auth.json");
+        std::fs::write(&path, r#"{"old":true}"#).unwrap();
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for j in 0..20 {
+                        let body = serde_json::json!({ "writer": i, "n": j }).to_string();
+                        write_atomic(&path, body.as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["n"], 19);
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["cli-auth.json".to_string()], "no temporary files left");
     }
 
     /// An unset store must resolve to the tray's file. Both binaries declare

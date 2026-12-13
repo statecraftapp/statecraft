@@ -10392,10 +10392,14 @@ async fn cmd_local_stack_start(bundle: Option<PathBuf>, no_open: bool, port: Opt
         sync: true,
     };
     let (mut child, ready) = local_stack::start(&opts, std::process::Stdio::inherit()).await?;
-    local_stack::adopt(&ready).await?;
     let editor = ready.editor_url.clone().unwrap_or_default();
+    // The stack runs as this process's child and stops when this process
+    // exits. A failed sign-in must not end this process, or it takes a
+    // working stack down with it. Every later `statecraft` command signs in
+    // to a running stack by itself, so a warning is enough.
+    let adopted = local_stack::adopt(&ready).await;
     // The launcher has already printed the address on stderr.
-    println!("Statecraft is running at {editor}. The statecraft command now uses it.");
+    println!("{}", start_message(&editor, adopted.as_ref().err()));
     mention_old_live_files();
     println!();
     println!("Next, import your components:");
@@ -10422,6 +10426,18 @@ async fn cmd_local_stack_start(bundle: Option<PathBuf>, no_open: bool, port: Opt
         bail!("local Statecraft stopped ({status})");
     }
     Ok(())
+}
+
+/// What `statecraft local start` prints once the stack is ready.
+/// `sign_in_error` is set when this command could not sign in to the stack.
+fn start_message(editor: &str, sign_in_error: Option<&anyhow::Error>) -> String {
+    match sign_in_error {
+        None => format!("Statecraft is running at {editor}. The statecraft command now uses it."),
+        Some(err) => format!(
+            "Statecraft is running at {editor}. The statecraft command could not sign in to it: {err:#}. \
+             It will try again the next time you run a statecraft command."
+        ),
+    }
 }
 
 fn cmd_local_stack_stop() -> Result<()> {
@@ -10466,6 +10482,17 @@ fn cmd_local_stack_status(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn local_start_reports_a_failed_sign_in_and_carries_on() {
+        let ok = start_message("http://127.0.0.1:5173", None);
+        assert_eq!(ok, "Statecraft is running at http://127.0.0.1:5173. The statecraft command now uses it.");
+        let err = anyhow::anyhow!("renaming cli-auth.json");
+        let warn = start_message("http://127.0.0.1:5173", Some(&err));
+        assert!(warn.starts_with("Statecraft is running at http://127.0.0.1:5173."), "{warn}");
+        assert!(warn.contains("could not sign in to it: renaming cli-auth.json."), "{warn}");
+        assert!(warn.contains("try again the next time"), "{warn}");
+    }
 
     /// `sync` takes a positional folder AND has a `status` subcommand, so the
     /// two spellings must not shadow each other. Pinned because the disambiguation
