@@ -29,14 +29,27 @@ function withoutRestartStep(reason: string): string {
  * With frames, it says some were built. With none, it says nothing was
  * built, gives the reason and one next step. When the coding agent stopped
  * (`agentStopped`), the next step is a new run. Otherwise the problem needs
- * fixing first.
+ * fixing first. When every frame failed the render check (`renderFailed`),
+ * it says the frames did not render.
  */
 export function failedBuildStatus(args: {
   frameCount: number;
   lastError: string | undefined;
   componentName: string;
   agentStopped?: boolean;
+  renderFailed?: boolean;
 }): RunStatus {
+  if (args.renderFailed) {
+    const built =
+      args.frameCount > 0
+        ? `${args.frameCount} ${args.frameCount === 1 ? 'frame was' : 'frames were'} built`
+        : 'The frames were built';
+    return {
+      tone: 'error',
+      lead: 'The frames did not render.',
+      text: `${built}, but each one failed the render check. Open the component to see the errors, or edit ${args.componentName} again.`,
+    };
+  }
   if (args.frameCount > 0) {
     return {
       tone: 'error',

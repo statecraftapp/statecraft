@@ -109,6 +109,36 @@ export interface RenderRunResult {
   ok: boolean;
   /** Set when the bundle itself couldn't be loaded: no per-state rendering attempted. */
   fatal?: { message: string; module?: string };
+  /**
+   * Why no state was checked, when the harness cannot render with the React
+   * or Vue the bundle provides. `results` is then empty. It is not a failure.
+   */
+  skipped?: string;
+}
+
+/**
+ * The bundle's own React and Vue files, beside its entry. A bundle built with
+ * the repo's own bundler ships them under `peers/`, and the canvas maps a
+ * frame's imports to them (`bundlePeerUrls` in `convex/lib/bundlePeers.ts`),
+ * so frames render with the bundle's React. The render check reads the same
+ * files, so it renders with the same React. `loadOwnReactRuntime` and
+ * `loadOwnVueRuntime` read them.
+ */
+export const OWN_PEER_FILES: Record<'react' | 'vue', string[]> = {
+  react: [
+    './peers/react.js',
+    './peers/react-dom__server.js',
+    './peers/react-router-dom.js',
+    './peers/wouter.js',
+    './peers/wouter__memory-location.js',
+  ],
+  vue: ['./peers/vue.js', './peers/vue__server-renderer.js'],
+};
+
+/** The skip reason for a bundle with its own React or Vue but no server renderer for it. */
+export function ownRuntimeWithoutServerRenderer(framework: 'react' | 'vue'): string {
+  const name = framework === 'vue' ? 'Vue' : 'React';
+  return `The design system's bundle has its own ${name} but no server renderer for it, so Statecraft did not check the frames. Rebuild the design system to check them.`;
 }
 
 /**
@@ -126,8 +156,15 @@ export async function renderStates(args: {
 
   let bundleScope: Record<string, unknown>;
   let cleanup: () => Promise<void>;
+  let runtime: ReactRuntime | undefined;
+  let ownVue: VueRuntime | undefined;
   try {
-    ({ scope: bundleScope, cleanup } = await loadBundleScope(args.parsedDs));
+    let skipped: string | undefined;
+    ({ scope: bundleScope, cleanup, runtime, vueRuntime: ownVue, skipped } = await loadBundleScope(args.parsedDs));
+    if (skipped) {
+      await cleanup();
+      return { results: [], ok: true, skipped };
+    }
   } catch (err) {
     // Bundle load failed, so the harness can't render anything. Returning
     // `ok: true` per-state with a `fatal` annotation reads as "no
@@ -154,7 +191,7 @@ export async function renderStates(args: {
   const results: StateRenderResult[] = [];
   try {
     for (const state of args.states) {
-      const outcome = await renderSnippet(args.parsedDs.framework, state.jsx, bundleScope);
+      const outcome = await renderSnippet(args.parsedDs.framework, state.jsx, bundleScope, runtime, ownVue);
       results.push(
         outcome.ok
           ? { stateId: state.stateId, name: state.name, ok: true }
@@ -479,9 +516,13 @@ function importMetaValue(baseDir: string | undefined): Record<string, unknown> {
  * named exports as a flat scope object. Throws if the bundle can't be
  * fetched or evaluated.
  */
-async function loadBundleScope(
-  parsedDs: ParsedDs,
-): Promise<{ scope: Record<string, unknown>; cleanup: () => Promise<void> }> {
+async function loadBundleScope(parsedDs: ParsedDs): Promise<{
+  scope: Record<string, unknown>;
+  cleanup: () => Promise<void>;
+  runtime?: ReactRuntime;
+  vueRuntime?: VueRuntime;
+  skipped?: string;
+}> {
   if (!parsedDs.bundleJsUrl) {
     throw new Error('Design system has no published bundle URL (bundleJsUrl is null).');
   }
@@ -499,9 +540,21 @@ async function loadBundleScope(
   const dir = await mkdtemp(join(tmpdir(), 'sc-bundle-'));
   const cleanup = () => rm(dir, { recursive: true, force: true }).catch(() => undefined);
   try {
-    const entryPath = await saveBundleTree({ entryUrl: parsedDs.bundleJsUrl, entryText: bundleJs, destDir: dir });
-    const { scope } = loadBundleScopeFromText(bundleJs, parsedDs.framework, dirname(entryPath), entryPath);
-    return { scope, cleanup };
+    const entryPath = await saveBundleTree({
+      entryUrl: parsedDs.bundleJsUrl,
+      entryText: bundleJs,
+      destDir: dir,
+      alsoFetch: OWN_PEER_FILES[parsedDs.framework],
+    });
+    const baseDir = dirname(entryPath);
+    const loaded = loadBundleScopeFromText(bundleJs, parsedDs.framework, baseDir, entryPath);
+    // Rendering with the worker's own copy would fail every frame whose
+    // components use hooks, because the components hold the bundle's copy.
+    const ownFile = parsedDs.framework === 'vue' ? 'vue.js' : 'react.js';
+    const hasOwn = existsSync(join(baseDir, 'peers', ownFile));
+    const found = parsedDs.framework === 'vue' ? loaded.vueRuntime : loaded.runtime;
+    const skipped = hasOwn && !found ? ownRuntimeWithoutServerRenderer(parsedDs.framework) : undefined;
+    return { scope: loaded.scope, cleanup, runtime: loaded.runtime, vueRuntime: loaded.vueRuntime, skipped };
   } catch (err) {
     await cleanup();
     throw err;

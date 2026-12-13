@@ -57,7 +57,7 @@ import { recordFailure } from '../failRun.js';
 import { isCancelStateError } from '../convexClient.js';
 import { cancelRequested, endCancelled, endIfCancelled, watchForCancel } from './cancel.js';
 import { folderCheckoutNote } from './folderCheckout.js';
-import { componentImportOutcome } from './outcome.js';
+import { componentImportOutcome, type RenderCheckSummary } from './outcome.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
 import {
   buildComponentInlineSystemPrompt,
@@ -333,9 +333,10 @@ export async function processComponentImportRun(
     // that references `styled`/`cva`/`clsx` passes every static check and then
     // throws as `undefined` at mount, and those frames are exactly the
     // before-and-after the export agent later reads to infer intent.
-    if (!result.cancelled && parsedDs?.bundleJsUrl) {
-      await renderCheck(client, serviceToken, runId, turnIndex, parsedDs, mutator);
-    }
+    const render =
+      !result.cancelled && parsedDs?.bundleJsUrl
+        ? await renderCheck(client, serviceToken, runId, turnIndex, parsedDs, mutator)
+        : null;
     // A cancel that landed after the agent loop, during the render check, ends
     // the run as cancelled rather than ready.
     if (!result.cancelled && (await endIfCancelled(client, serviceToken, runId, turnIndex))) return;
@@ -346,9 +347,14 @@ export async function processComponentImportRun(
       statesBefore,
       statesAfter: JSON.stringify(parseMutatorBody(mutator).states),
       agentSummary: result.summary,
+      render,
     });
     if (outcome.kind === 'failed') {
-      log.info('component-import run built nothing', { runId: run._id, iterations: result.iterations });
+      log.info('component-import run ended without a usable frame', {
+        runId: run._id,
+        iterations: result.iterations,
+        phase: outcome.phase,
+      });
       await fail(client, serviceToken, runId, turnIndex, outcome.phase, outcome.message);
       return;
     }
@@ -560,9 +566,9 @@ async function renderCheck(
   turnIndex: { next: number },
   parsedDs: ParsedDs,
   mutator: ProjectMutator,
-): Promise<void> {
+): Promise<RenderCheckSummary | null> {
   const project = parseMutatorBody(mutator);
-  if (project.states.length === 0) return;
+  if (project.states.length === 0) return null;
   const states = project.states.map((s) => ({ stateId: s.id, name: s.name, jsx: s.code }));
   try {
     const render = await renderStates({ parsedDs, states });
@@ -576,10 +582,18 @@ async function renderCheck(
         stateCount: states.length,
         failures: failures.length,
         failing: failures.map((f) => f.name ?? f.stateId),
+        ...(render.skipped ? { skipped: render.skipped } : {}),
       }),
     });
+    const first = failures[0];
+    return {
+      checked: render.results.length,
+      failed: failures.length,
+      first: first ? { name: first.name ?? first.stateId, message: first.error?.message ?? 'Unknown error' } : undefined,
+    };
   } catch (err) {
     log.error('component-import render check failed', { runId: String(runId), error: String(err) });
+    return null;
   }
 }
 

@@ -45,3 +45,11 @@ test('a failed component edit with frames says how many were built', () => {
   assert.equal(status.lead, 'Partly built.');
   assert.match(status.text ?? '', /^3 frames were built before the run stopped\./);
 });
+
+test('a run whose frames all failed the render check says they did not render', () => {
+  const status = failedBuildStatus({ frameCount: 4, lastError: 'The frames did not render.', componentName: 'Badge', renderFailed: true });
+  assert.equal(status.lead, 'The frames did not render.');
+  assert.equal(status.text, '4 frames were built, but each one failed the render check. Open the component to see the errors, or edit Badge again.');
+  const none = failedBuildStatus({ frameCount: 0, lastError: undefined, componentName: 'Badge', renderFailed: true });
+  assert.match(none.text ?? '', /^The frames were built, but each one failed the render check\./);
+});

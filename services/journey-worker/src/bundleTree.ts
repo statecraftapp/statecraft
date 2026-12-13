@@ -37,12 +37,18 @@ type FetchText = (url: string) => Promise<{ ok: boolean; status: number; text: (
  *
  * A chunk that cannot be fetched is skipped, so the harness reports the
  * missing file when the bundle asks for it.
+ *
+ * `alsoFetch` lists more files, by address relative to the entry, that the
+ * entry does not import, such as the bundle's own React under `peers/`. Each
+ * one the server has is written with the chunks it imports. One the server
+ * does not have is left out.
  */
 export async function saveBundleTree(args: {
   entryUrl: string;
   entryText: string;
   destDir: string;
   fetchText?: FetchText;
+  alsoFetch?: string[];
 }): Promise<string> {
   const fetchText: FetchText = args.fetchText ?? ((url) => fetch(url));
   const entry = new URL(args.entryUrl);
@@ -61,9 +67,14 @@ export async function saveBundleTree(args: {
   await writeFile(entryPath, args.entryText);
 
   const queue: Array<{ from: URL; text: string }> = [{ from: entry, text: args.entryText }];
+  // The extra files are read as if the entry imported them.
+  const extra = (args.alsoFetch ?? []).filter((spec) => spec.startsWith('./') || spec.startsWith('../'));
+  let first = true;
   while (queue.length > 0) {
     const { from, text } = queue.shift()!;
-    for (const spec of relativeImports(text)) {
+    const specs = first ? [...relativeImports(text), ...extra] : relativeImports(text);
+    first = false;
+    for (const spec of specs) {
       const url = new URL(spec, from);
       url.search = '';
       url.hash = '';

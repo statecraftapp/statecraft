@@ -1420,6 +1420,7 @@ async function runRenderCheckAndMaybeRefine(args: {
         pass,
         ok: renderResult.ok,
         fatal: renderResult.fatal ?? null,
+        skipped: renderResult.skipped ?? null,
         failedCount: renderResult.results.filter((r) => !r.ok).length,
         // Include the names so the run transcript shows what failed
         // without dumping the whole stack to telemetry.

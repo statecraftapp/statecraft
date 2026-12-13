@@ -465,6 +465,7 @@ async function renderCheckAndMaybeRefine(args: {
     content: JSON.stringify({
       phase: 'render_check_result',
       ok: render.ok,
+      skipped: render.skipped ?? null,
       failedCount: render.results.filter((r) => !r.ok).length,
       failed: render.results.filter((r) => !r.ok).map((r) => ({ name: r.name, category: r.error?.category, message: r.error?.message })),
     }),

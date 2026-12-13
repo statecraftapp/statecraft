@@ -228,8 +228,11 @@ function RunDetail({
       lastError: run.lastError,
       componentName: run.componentName,
       agentStopped: run.currentPhase === 'agent_stopped',
+      renderFailed: run.currentPhase === 'render_failed',
     });
-    if (run.frameCount > 0) actions = openComponent('Open the component', 'primary');
+    if (run.frameCount > 0 || run.currentPhase === 'render_failed') {
+      actions = openComponent('Open the component', 'primary');
+    }
   } else if (isReady && run.projectId) {
     cardStatus = {
       tone: 'success',

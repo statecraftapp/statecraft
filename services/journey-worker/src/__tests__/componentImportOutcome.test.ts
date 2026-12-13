@@ -46,3 +46,38 @@ test('a cancelled component import ends as cancelled even when nothing was built
     { kind: 'idle', phase: 'cancelled' },
   );
 });
+
+test('a component import whose frames all fail the render check is not ready to edit', () => {
+  const outcome = componentImportOutcome({
+    cancelled: false,
+    componentName: 'ConfirmDialog',
+    statesBefore: empty,
+    statesAfter: built,
+    render: { checked: 4, failed: 4, first: { name: 'Default', message: "Cannot read properties of null (reading 'useMemoCache')" } },
+  });
+  assert.equal(outcome.kind, 'failed');
+  if (outcome.kind !== 'failed') return;
+  assert.equal(outcome.phase, 'render_failed');
+  assert.match(outcome.message, /^The frames did not render\. The render check failed on all 4 frames of ConfirmDialog\./);
+  assert.match(outcome.message, /"Default" failed with: Cannot read properties of null/);
+});
+
+test('a component import with some frames that render is still ready to edit', () => {
+  assert.deepEqual(
+    componentImportOutcome({
+      cancelled: false,
+      componentName: 'Badge',
+      statesBefore: empty,
+      statesAfter: built,
+      render: { checked: 4, failed: 3, first: { name: 'Blue', message: 'x' } },
+    }),
+    { kind: 'idle', phase: 'inlined' },
+  );
+  // A check that did not run, or was skipped, does not fail the run.
+  for (const render of [null, { checked: 0, failed: 0 }]) {
+    assert.deepEqual(
+      componentImportOutcome({ cancelled: false, componentName: 'Badge', statesBefore: empty, statesAfter: built, render }),
+      { kind: 'idle', phase: 'inlined' },
+    );
+  }
+});
