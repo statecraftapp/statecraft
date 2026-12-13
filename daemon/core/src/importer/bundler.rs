@@ -1435,7 +1435,7 @@ where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
     for (pkg, range) in pins {
-        let output = std::process::Command::new("npm")
+        let output = std::process::Command::new(statecraft_npm())
             .args(["view", &format!("{pkg}@{range}"), "version"])
             .output()
             .map_err(|e| {
@@ -4038,46 +4038,220 @@ fn scratch_install_mutex() -> &'static Mutex<()> {
     MUTEX.get_or_init(|| Mutex::new(()))
 }
 
-/// Install the build toolchain (vite + plugin-react) into the scratch
-/// dir's own `node_modules/`. Uses npm unconditionally because the
-/// scratch is a stand-alone tree with its own package.json: we don't
-/// want to engage pnpm workspaces or yarn linking from the enclosing
-/// repo. The user's components still resolve their deps via Node's
-/// upward search into the repo's own `node_modules/`.
+/// Where Statecraft keeps its own build tools for builds in the user's own
+/// folder: `~/.statecraft/build-toolchains/<key>/`, one folder for each
+/// distinct scratch `package.json`.
+pub(crate) fn shared_toolchain_root() -> Result<PathBuf, ImportError> {
+    crate::auth::state_dir()
+        .map(|d| d.join("build-toolchains"))
+        .map_err(|e| ImportError::plain("Couldn't find Statecraft's data folder", format!("{e:#}")))
+}
+
+/// The npm that installs Statecraft's own build tools: Vite, its plugins
+/// and `build.extraPackages`. These are Statecraft's tools, not the
+/// repository's, so the repository's package manager is never used, and no
+/// npm is picked from the user's PATH when Statecraft carries its own:
 ///
-/// Skipped when vite already lives in the scratch's .bin (a previous run
-/// in the same scratch subdir, which should not happen since each run gets a
-/// fresh timestamped dir, but cheap to guard against).
+/// - inside the desktop app, the npm beside the Node the app carries;
+/// - otherwise the `npm` on PATH, which belongs to the Node Statecraft
+///   itself runs on: the team server's image, or the Node a CLI on its own
+///   was installed with.
+pub(crate) fn statecraft_npm() -> PathBuf {
+    match crate::local_stack::bundled_node_bin_dir() {
+        Some(bin) if bin.join("npm").is_file() => bin.join("npm"),
+        _ => PathBuf::from("npm"),
+    }
+}
+
+/// The Corepack beside the Node the desktop app carries, when there is one.
+fn statecraft_corepack() -> Option<PathBuf> {
+    crate::local_stack::bundled_node_bin_dir()
+        .map(|bin| bin.join("corepack"))
+        .filter(|p| p.is_file())
+}
+
+/// Where the build tools for a scratch are installed.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ToolchainHome<'a> {
+    /// In the scratch's own `node_modules`. Used for the worker's clones
+    /// and copies, which are Statecraft's own folders.
+    InScratch,
+    /// In a folder under this root, outside the user's folder. The scratch
+    /// gets a `node_modules` link to it. Used for builds in the user's own
+    /// folder, so no package is installed there.
+    Shared(&'a Path),
+}
+
+/// The folder name for a toolchain: the start of the sha256 of its
+/// `package.json`, so builds that need the same tools share one install.
+fn toolchain_key(package_json: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(package_json.as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// A shared toolchain not used for this long is deleted.
+const SHARED_TOOLCHAIN_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+/// An install folder left this long by a stopped install is deleted.
+const SHARED_TOOLCHAIN_STAGING_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Install the build toolchain (Vite, the framework plugin and
+/// `build.extraPackages`) for `scratch`, and make it resolvable from the
+/// scratch as `scratch/node_modules`.
+///
+/// Uses Statecraft's own npm ([`statecraft_npm`]) because the scratch is a
+/// stand-alone tree with its own package.json: the enclosing repo's pnpm
+/// workspaces or yarn linking must not engage. The user's components still
+/// resolve their deps via Node's upward search into the repo's own
+/// `node_modules/`.
+///
+/// With [`ToolchainHome::Shared`], the install runs in Statecraft's data
+/// folder and the scratch gets only a link, so nothing is installed in the
+/// user's folder.
 async fn ensure_scratch_toolchain(
     scratch: &Path,
     // `build.extraPackages`. These are merged into the scratch
     // `package.json`, so a failure here is not necessarily ours (issue #263).
     extra_packages: &std::collections::BTreeMap<String, String>,
     registry: Option<&Arc<BuildProcessRegistry>>,
+    home: ToolchainHome<'_>,
 ) -> Result<(), ImportError> {
-    // Short-circuit only when the toolchain matches the package.json we
-    // just synthesised. A bare "does .bin/vite exist?" check missed the
-    // case where the user flipped `tailwindMode: none → v4` via `live
-    // update`: the next build wrote a new package.json with
-    // `@tailwindcss/vite` as a devDep, but the cached node_modules from
-    // the pre-flip build was still there and the install was skipped,
-    // making the build fail with `Cannot find package '@tailwindcss/vite'`
-    // (caught smoke-testing the Plane fix, 2026-05). We compare the
-    // current package.json against a marker file written after the last
-    // successful install; equal → cached; differ → reinstall.
-    if toolchain_matches_marker(scratch) {
-        return Ok(());
+    match home {
+        ToolchainHome::InScratch => {
+            // See `install_toolchain_in` for why the marker is compared.
+            if toolchain_matches_marker(scratch) {
+                return Ok(());
+            }
+            // Hold the mutex for the full duration of `npm install`; see the
+            // doc comment on `scratch_install_mutex` for why.
+            let _guard = scratch_install_mutex().lock().await;
+            if toolchain_matches_marker(scratch) {
+                return Ok(());
+            }
+            install_toolchain_in(scratch, extra_packages, registry).await
+        }
+        ToolchainHome::Shared(root) => ensure_shared_toolchain(scratch, root, extra_packages, registry).await,
     }
-    // Hold the mutex for the full duration of `npm install`; see the
-    // doc comment on `scratch_install_mutex` for why.
-    let _guard = scratch_install_mutex().lock().await;
-    // Re-check after acquiring the lock: another build that was queued
-    // ahead of us may have just installed an identical toolchain into a
-    // sibling scratch dir, but our own scratch still needs its own
-    // node_modules. (Each scratch is its own tree.)
-    if toolchain_matches_marker(scratch) {
-        return Ok(());
+}
+
+/// [`ToolchainHome::Shared`]: install the scratch's `package.json` into
+/// `root/<key>/` unless that folder already holds it, then link
+/// `scratch/node_modules` to its `node_modules`.
+///
+/// The install runs in a new folder under `root` and is renamed into place
+/// only when it succeeds, so another build, or another Statecraft process,
+/// never sees a half-installed toolchain.
+async fn ensure_shared_toolchain(
+    scratch: &Path,
+    root: &Path,
+    extra_packages: &std::collections::BTreeMap<String, String>,
+    registry: Option<&Arc<BuildProcessRegistry>>,
+) -> Result<(), ImportError> {
+    let io_error = |what: &str, e: std::io::Error| ImportError::plain(what.to_string(), e.to_string());
+    let pkg = fs::read_to_string(scratch.join("package.json"))
+        .map_err(|e| io_error("Couldn't read the scratch package.json", e))?;
+    let dir = root.join(toolchain_key(&pkg));
+    if !toolchain_matches_marker(&dir) {
+        let _guard = scratch_install_mutex().lock().await;
+        if !toolchain_matches_marker(&dir) {
+            fs::create_dir_all(root).map_err(|e| io_error("Couldn't create Statecraft's build tools folder", e))?;
+            let staging = root.join(format!(".installing-{}", uuid::Uuid::new_v4().simple()));
+            fs::create_dir_all(&staging).map_err(|e| io_error("Couldn't create Statecraft's build tools folder", e))?;
+            fs::write(staging.join("package.json"), &pkg)
+                .map_err(|e| io_error("Couldn't write the build tools package.json", e))?;
+            install_toolchain_in(&staging, extra_packages, registry).await?;
+            if toolchain_matches_marker(&dir) {
+                // Another Statecraft process installed the same tools first.
+                let _ = fs::remove_dir_all(&staging);
+            } else {
+                let _ = fs::remove_dir_all(&dir);
+                fs::rename(&staging, &dir).map_err(|e| io_error("Couldn't move the build tools into place", e))?;
+            }
+        }
     }
+    let _ = fs::write(dir.join(".last-used"), b"");
+    prune_shared_toolchains(root, &dir);
+    link_scratch_toolchain(scratch, &dir.join("node_modules"))
+}
+
+/// Point `scratch/node_modules` at `target`. A real `node_modules` folder an
+/// older build installed in the scratch is removed first. The scratch is
+/// Statecraft's own folder, so this removes nothing of the user's.
+fn link_scratch_toolchain(scratch: &Path, target: &Path) -> Result<(), ImportError> {
+    let link = scratch.join("node_modules");
+    let failed = |e: std::io::Error| {
+        ImportError::plain(
+            "Couldn't link the build tools into the scratch",
+            format!("{} -> {}: {e}", link.display(), target.display()),
+        )
+    };
+    match fs::symlink_metadata(&link) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if fs::read_link(&link).ok().as_deref() == Some(target) {
+                return Ok(());
+            }
+            fs::remove_file(&link).map_err(failed)?;
+        }
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(&link).map_err(failed)?,
+        Ok(_) => fs::remove_file(&link).map_err(failed)?,
+        Err(_) => {}
+    }
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, &link);
+    made.map_err(failed)
+}
+
+/// Delete shared toolchains not used for [`SHARED_TOOLCHAIN_MAX_AGE`], and
+/// install folders a stopped install left behind. `keep` is never deleted.
+fn prune_shared_toolchains(root: &Path, keep: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    let older_than = |path: &Path, age: std::time::Duration| {
+        fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age)
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stale = if name.starts_with(".installing-") {
+            older_than(&path, SHARED_TOOLCHAIN_STAGING_MAX_AGE)
+        } else {
+            let used = path.join(".last-used");
+            if used.exists() {
+                older_than(&used, SHARED_TOOLCHAIN_MAX_AGE)
+            } else {
+                older_than(&path, SHARED_TOOLCHAIN_MAX_AGE)
+            }
+        };
+        if stale {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Install the toolchain from `dir/package.json` into `dir/node_modules`,
+/// with the auto-retries below, and stamp the marker when it succeeds.
+///
+/// The marker matters. A bare "does .bin/vite exist?" check missed the case
+/// where the user flipped `tailwindMode: none → v4` via `live update`: the
+/// next build wrote a new package.json with `@tailwindcss/vite` as a devDep,
+/// but the cached node_modules from the pre-flip build was still there and
+/// the install was skipped, making the build fail with `Cannot find package
+/// '@tailwindcss/vite'` (caught smoke-testing the Plane fix, 2026-05). The
+/// current package.json is compared against a marker file written after the
+/// last successful install; equal → cached; differ → reinstall.
+async fn install_toolchain_in(
+    scratch: &Path,
+    extra_packages: &std::collections::BTreeMap<String, String>,
+    registry: Option<&Arc<BuildProcessRegistry>>,
+) -> Result<(), ImportError> {
     let output = run_scratch_npm_install(scratch, registry, false).await?;
     if !output.status.success() {
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -4293,7 +4467,7 @@ async fn run_scratch_npm_install(
     } else {
         "--prefer-offline"
     };
-    let mut cmd = Command::new("npm");
+    let mut cmd = Command::new(statecraft_npm());
     cmd.args([
         "install",
         cache_pref,
@@ -4327,7 +4501,11 @@ async fn run_scratch_pnpm_install(
     scratch: &Path,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<std::process::Output, ImportError> {
-    let mut cmd = if corepack_available() {
+    let mut cmd = if let Some(corepack) = statecraft_corepack() {
+        let mut c = Command::new(corepack);
+        c.arg("pnpm");
+        c
+    } else if corepack_available() {
         let mut c = Command::new("corepack");
         c.arg("pnpm");
         c
@@ -8751,7 +8929,14 @@ async fn build_legacy_bundle(
     // (skip_install / install_command / default).
     workspace_build_phase(&spec, &install_cwd, registry).await?;
 
-    ensure_scratch_toolchain(&spec.scratch, &spec.extra_packages, registry).await?;
+    // In the user's own folder, Statecraft's build tools are installed in its
+    // own data folder, and the scratch only links to them.
+    let toolchain_root = if spec.install.leave_repo_unchanged { Some(shared_toolchain_root()?) } else { None };
+    let toolchain_home = match &toolchain_root {
+        Some(root) => ToolchainHome::Shared(root),
+        None => ToolchainHome::InScratch,
+    };
+    ensure_scratch_toolchain(&spec.scratch, &spec.extra_packages, registry, toolchain_home).await?;
 
     // Defensive re-verify of the scratch state we wrote earlier. If
     // anything touched these files between `write_local_scratch_files`
@@ -16336,5 +16521,121 @@ mod leave_repo_unchanged_tests {
         let err = install_phase(&spec, repo, false, None).await.unwrap_err();
         assert_eq!(err.title, PACKAGE_MANAGER_MISSING_TITLE);
         assert!(!repo.join("node_modules").exists(), "nothing was installed");
+    }
+}
+
+#[cfg(test)]
+mod shared_toolchain_tests {
+    use super::*;
+
+    const PKG: &str = "{\n  \"name\": \"statecraft-scratch\",\n  \"type\": \"module\",\n  \"private\": true,\n  \"devDependencies\": {\n    \"vite\": \"^7.3.6\"\n  }\n}\n";
+
+    /// A toolchain folder as a finished install leaves it.
+    fn installed(root: &Path, pkg: &str) -> PathBuf {
+        let dir = root.join(toolchain_key(pkg));
+        fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+        fs::write(dir.join("node_modules/.bin/vite"), "").unwrap();
+        fs::write(dir.join("package.json"), pkg).unwrap();
+        fs::write(dir.join(".toolchain-pkg-json.cache"), pkg).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_toolchain_key_follows_the_package_json() {
+        assert_eq!(toolchain_key(PKG), toolchain_key(PKG));
+        assert_ne!(toolchain_key(PKG), toolchain_key(&PKG.replace("^7.3.6", "^7.3.7")));
+        assert_eq!(toolchain_key(PKG).len(), 16);
+    }
+
+    /// In the user's folder, the scratch gets only a link to the tools in
+    /// Statecraft's data folder. A `node_modules` an older build installed
+    /// in the scratch is replaced by the link.
+    #[tokio::test]
+    async fn a_build_in_the_users_folder_links_the_shared_tools_and_installs_nothing_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("build-toolchains");
+        let scratch = tmp.path().join("repo/.statecraft-live-build/acme");
+        fs::create_dir_all(scratch.join("node_modules/vite")).unwrap();
+        fs::write(scratch.join("package.json"), PKG).unwrap();
+        let dir = installed(&root, PKG);
+
+        ensure_scratch_toolchain(&scratch, &Default::default(), None, ToolchainHome::Shared(&root))
+            .await
+            .unwrap();
+
+        let link = scratch.join("node_modules");
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), dir.join("node_modules"));
+        assert!(scratch.join("node_modules/.bin/vite").exists());
+        assert!(!scratch.join("package-lock.json").exists());
+        assert!(dir.join(".last-used").exists());
+
+        // A second build finds the link already there.
+        ensure_scratch_toolchain(&scratch, &Default::default(), None, ToolchainHome::Shared(&root))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), dir.join("node_modules"));
+    }
+
+    #[test]
+    fn unused_toolchains_and_stopped_installs_are_pruned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let keep = installed(root, PKG);
+        let old = installed(root, &PKG.replace("^7.3.6", "^7.0.0"));
+        let recent = installed(root, &PKG.replace("^7.3.6", "^7.1.0"));
+        let staging = root.join(".installing-abc");
+        fs::create_dir_all(&staging).unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(60 * 24 * 60 * 60);
+        for (path, file) in [(&old, ".last-used"), (&recent, ".last-used")] {
+            fs::write(path.join(file), b"").unwrap();
+        }
+        let age = |p: &Path, t: std::time::SystemTime| {
+            fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+        age(&old.join(".last-used"), long_ago);
+        fs::File::open(&staging).unwrap().set_modified(long_ago).unwrap();
+
+        prune_shared_toolchains(root, &keep);
+
+        assert!(keep.exists());
+        assert!(recent.exists());
+        assert!(!old.exists());
+        assert!(!staging.exists());
+    }
+
+    /// For real: Statecraft's npm installs Vite into the shared folder, and
+    /// the scratch in the user's folder holds only the link. Needs the npm
+    /// registry, so it runs only with `--ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn a_real_install_goes_to_the_shared_folder_and_not_the_users_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("build-toolchains");
+        let repo = tmp.path().join("repo");
+        let scratch = repo.join(".statecraft-live-build/acme");
+        fs::create_dir_all(&scratch).unwrap();
+        fs::write(scratch.join("package.json"), PKG).unwrap();
+
+        ensure_scratch_toolchain(&scratch, &Default::default(), None, ToolchainHome::Shared(&root))
+            .await
+            .unwrap();
+
+        let dir = root.join(toolchain_key(PKG));
+        assert!(dir.join("node_modules/vite/package.json").exists());
+        assert!(fs::symlink_metadata(scratch.join("node_modules")).unwrap().file_type().is_symlink());
+        assert!(scratch.join("node_modules/.bin/vite").exists());
+        let in_scratch: Vec<String> = fs::read_dir(&scratch)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut in_scratch = in_scratch;
+        in_scratch.sort();
+        assert_eq!(in_scratch, vec!["node_modules", "package.json"]);
+        let staging: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".installing-"))
+            .collect();
+        assert!(staging.is_empty());
     }
 }
