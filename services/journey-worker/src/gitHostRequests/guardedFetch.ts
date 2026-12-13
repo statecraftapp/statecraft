@@ -128,19 +128,23 @@ function requestPinned(
     else callback(null, first.address, first.family);
   };
   const mod = url.protocol === 'https:' ? https : http;
+  // `autoSelectFamily` makes Node ask `lookup` for every address and try each
+  // in turn. It is on by default from Node 20, and missing from older type
+  // definitions.
+  const options: http.RequestOptions & { autoSelectFamily: boolean } = {
+    method: init.method ?? 'GET',
+    headers: init.headers,
+    lookup: pinned,
+    // No keep-alive pool: a pooled socket could carry the next request to
+    // an address this request did not check.
+    agent: false,
+    autoSelectFamily: true,
+    timeout: timeoutMs,
+  };
   return new Promise((resolve, reject) => {
     const req = mod.request(
       url,
-      {
-        method: init.method ?? 'GET',
-        headers: init.headers,
-        lookup: pinned,
-        // No keep-alive pool: a pooled socket could carry the next request to
-        // an address this request did not check.
-        agent: false,
-        autoSelectFamily: true,
-        timeout: timeoutMs,
-      },
+      options,
       (res) => {
         const chunks: Buffer[] = [];
         let size = 0;
