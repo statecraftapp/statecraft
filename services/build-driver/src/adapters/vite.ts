@@ -397,23 +397,70 @@ function normaliseCssName(outDir: string): void {
  * is put back.
  */
 export function lockOutput(own: () => Record<string, any>, usesRolldown: boolean) {
+  const key = usesRolldown ? 'rolldownOptions' : 'rollupOptions';
   const otherKey = usesRolldown ? 'rollupOptions' : 'rolldownOptions';
+  const lock = (build: Record<string, any> | undefined): Record<string, any> => {
+    const mine = own();
+    const locked = { ...(build ?? {}), ...mine, [key]: lockedBundlerOptions(build, mine[key] ?? {}, key, otherKey) };
+    delete locked[otherKey];
+    return locked;
+  };
   return {
     name: 'statecraft:lock-output',
     enforce: 'post' as const,
     config(config: Record<string, any>) {
       config.base = './';
       config.publicDir = false;
-      config.build = { ...(config.build ?? {}), ...own() };
-      delete config.build[otherKey];
+      config.build = lock(config.build);
     },
     // Vite 6 and later. Frameworks such as TanStack Start give the `client`
     // environment build settings of its own, which win over `build`.
     // `vite.build()` builds only that environment.
     configEnvironment(name: string, config: Record<string, any>) {
       if (name !== 'client') return;
-      config.build = { ...(config.build ?? {}), ...own() };
-      delete config.build[otherKey];
+      config.build = lock(config.build);
     },
   };
+}
+
+/** The Rollup or Rolldown options that decide the output files. Statecraft sets these. */
+const OWN_BUNDLER_KEYS = ['input', 'output', 'external', 'preserveEntrySignatures'] as const;
+
+/**
+ * The bundler options other plugins set, under either name, with
+ * Statecraft's output settings put back.
+ *
+ * Plugins add build steps here from their `config` hook. On Vite 8,
+ * `vite-plugin-node-polyfills` sets `build.rollupOptions.transform.inject` so
+ * that a bare `global`, `process` or `Buffer` imports its shim. Replacing the
+ * whole object dropped that, and a frame then failed with "global is not
+ * defined".
+ */
+function lockedBundlerOptions(
+  build: Record<string, any> | undefined,
+  mine: Record<string, any>,
+  key: string,
+  otherKey: string,
+): Record<string, any> {
+  const merged = mergePlain(build?.[otherKey] ?? {}, build?.[key] ?? {});
+  for (const k of OWN_BUNDLER_KEYS) {
+    if (k in mine) merged[k] = mine[k];
+    else delete merged[k];
+  }
+  return merged;
+}
+
+const isPlainObject = (v: unknown): v is Record<string, any> =>
+  !!v && typeof v === 'object' && Object.getPrototypeOf(v) === Object.prototype;
+
+/** Merge `b` into a copy of `a`: objects key by key, lists joined without repeats. */
+function mergePlain(a: Record<string, any>, b: Record<string, any>): Record<string, any> {
+  const out: Record<string, any> = { ...a };
+  for (const [k, v] of Object.entries(b)) {
+    const prev = out[k];
+    if (isPlainObject(prev) && isPlainObject(v)) out[k] = mergePlain(prev, v);
+    else if (Array.isArray(prev) && Array.isArray(v)) out[k] = [...new Set([...prev, ...v])];
+    else out[k] = v;
+  }
+  return out;
 }
