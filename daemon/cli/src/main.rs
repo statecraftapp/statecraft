@@ -381,6 +381,12 @@ EXAMPLES:
         /// Local mode uses this to build a folder the user chose.
         #[arg(long = "leave-repo-unchanged")]
         leave_repo_unchanged: bool,
+        /// The repository is a clone or copy that Statecraft made. Statecraft
+        /// records each package install it finishes there, and installs again
+        /// when the record is missing, so an install that stopped part way is
+        /// not used. Do not pass it for your own folder.
+        #[arg(long = "statecraft-clone", conflicts_with = "leave_repo_unchanged")]
+        statecraft_clone: bool,
     },
     /// Create, list, and revoke workspace-scoped API tokens used by CI
     /// runners for headless publishing.
@@ -2332,6 +2338,7 @@ async fn run(command: Cmd) -> Result<()> {
             repo_root,
             scratch_dir,
             leave_repo_unchanged,
+            statecraft_clone,
         } => {
             cmd_publish(PublishCliArgs {
                 slug,
@@ -2350,6 +2357,7 @@ async fn run(command: Cmd) -> Result<()> {
                 repo_root,
                 scratch_dir,
                 leave_repo_unchanged,
+                statecraft_clone,
             })
             .await
         }
@@ -8536,6 +8544,8 @@ struct PublishCliArgs {
     scratch_dir: Option<PathBuf>,
     /// `--leave-repo-unchanged`: run no command that writes into the repository.
     leave_repo_unchanged: bool,
+    /// `--statecraft-clone`: the repository is a clone Statecraft made.
+    statecraft_clone: bool,
 }
 
 /// CI-mode publish. Non-interactive by design — every config field comes
@@ -8681,6 +8691,7 @@ async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
         repo_root: args.repo_root.clone(),
         scratch_dir: args.scratch_dir.clone(),
         leave_repo_unchanged: args.leave_repo_unchanged,
+        statecraft_clone: args.statecraft_clone,
     };
 
     let outcome = run_ci_publish(&client, &token, spec).await;

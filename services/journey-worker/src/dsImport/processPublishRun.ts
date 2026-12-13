@@ -34,7 +34,7 @@ import {
 } from '../repoIngest/git.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
-import { FOLDER_SETUP_NEEDED_TITLE, localFolderArgs } from './bundlerRunner.js';
+import { FOLDER_SETUP_NEEDED_TITLE, STATECRAFT_CLONE_FLAG, localFolderArgs } from './bundlerRunner.js';
 import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
 import {
   FOLDER_PATH_NOT_RECORDED_MESSAGE,
@@ -284,6 +284,9 @@ export async function processPublishRun(
       const scratch = localScratchDir(cloneDir, typeof installCwd === 'string' ? installCwd : undefined);
       await prepareLocalScratch(cloneDir, scratch);
       args.push(...localFolderArgs(cloneDir, scratch));
+    } else {
+      // The worker's own clone or materialized copy, never the user's folder.
+      args.push(STATECRAFT_CLONE_FLAG);
     }
     log.info('ds-publish: invoking statecraft publish (real)', {
       runId: run._id,

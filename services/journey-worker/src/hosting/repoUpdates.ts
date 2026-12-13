@@ -24,6 +24,7 @@ import { buildChildEnv } from '../childEnv.js';
 import { log } from '../log.js';
 import { cloneTargetFor, credentialFrom, shallowCloneRepo } from '../repoIngest/git.js';
 import { pickLastJsonLine, spawnAndCollect } from '../dsImport/processPublishRun.js';
+import { STATECRAFT_CLONE_FLAG } from '../dsImport/bundlerRunner.js';
 
 const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 const PUBLISH_TIMEOUT_MS = 30 * 60 * 1000;
@@ -199,7 +200,8 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
     }
     const published = await spawnAndCollect(
       BIN,
-      ['publish', '--slug', slug, '--manifest', manifest],
+      // The worker's own clone, so the CLI may record a finished install in it.
+      ['publish', '--slug', slug, '--manifest', manifest, STATECRAFT_CLONE_FLAG],
       cloneDir,
       minted.token,
       { timeoutMs: PUBLISH_TIMEOUT_MS },

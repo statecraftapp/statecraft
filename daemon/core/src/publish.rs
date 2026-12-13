@@ -154,6 +154,9 @@ pub struct CiPublishSpec {
     /// `--leave-repo-unchanged`: run no install, workspace build or codegen
     /// in the repository. See `InstallOverrides::leave_repo_unchanged`.
     pub leave_repo_unchanged: bool,
+    /// `--statecraft-clone`: the repository is a clone or copy Statecraft
+    /// made. See `InstallOverrides::statecraft_clone`.
+    pub statecraft_clone: bool,
 }
 
 /// Non-fatal issue surfaced alongside a successful publish. Bundle is live
@@ -501,6 +504,7 @@ pub async fn run_ci_publish(
         inputs.install.skip_install = true;
     }
     inputs.install.leave_repo_unchanged = spec.leave_repo_unchanged;
+    inputs.install.statecraft_clone = spec.statecraft_clone && !spec.leave_repo_unchanged;
     // Stamped onto the row so row-only consumers (journey import) know the
     // canvas already supplies the library's global theme context — mirrors
     // the desktop daemon's `build_loop`.

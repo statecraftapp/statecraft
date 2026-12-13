@@ -307,6 +307,9 @@ export async function runDryBuild(opts: {
     if (localScratch) {
       await prepareLocalScratch(opts.repoRoot, localScratch);
       args.push(...localFolderArgs(opts.repoRoot, localScratch));
+    } else {
+      // The worker's own clone or materialized copy, never the user's folder.
+      args.push(STATECRAFT_CLONE_FLAG);
     }
     log.info('ds: invoking statecraft publish --build-only', {
       attemptId: opts.attemptId,
@@ -1048,6 +1051,13 @@ export const FOLDER_SETUP_NEEDED_TITLE = 'Folder needs setting up';
  * resolve against the folder, the scratch is the one `localScratchDir` names,
  * and the build runs no install, workspace build or codegen in the folder.
  */
+/**
+ * Tells `statecraft publish` the repository is a clone or copy the worker
+ * made. The CLI then records each finished install there and installs again
+ * when the record is missing. Never passed for the user's own folder.
+ */
+export const STATECRAFT_CLONE_FLAG = '--statecraft-clone';
+
 export function localFolderArgs(repoRoot: string, scratch: string): string[] {
   return ['--repo-root', repoRoot, '--scratch-dir', scratch, '--leave-repo-unchanged'];
 }

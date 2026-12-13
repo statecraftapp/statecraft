@@ -2689,6 +2689,7 @@ impl Manifest {
             workspace_build_command: self.install.workspace_build_command.clone(),
             registry: self.install.registry.clone(),
             leave_repo_unchanged: false,
+            statecraft_clone: false,
         };
         ManifestBundleInputs {
             entry_abs: self.build.entry_abs.clone(),

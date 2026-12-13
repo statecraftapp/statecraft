@@ -626,6 +626,84 @@ pub struct InstallOverrides {
     /// [`FOLDER_SETUP_NEEDED_TITLE`] and the commands to run. A folder that
     /// has them builds with what is there.
     pub leave_repo_unchanged: bool,
+    /// The repository is a clone or copy that Statecraft made, such as the
+    /// worker's clone of a repository (`statecraft publish
+    /// --statecraft-clone`). Statecraft records each install it finishes there
+    /// in [`INSTALL_DONE_MARKER`], and installs again when the record is
+    /// missing, so an install that stopped part way is not used. Never set
+    /// for the user's own folder: Statecraft writes no record there.
+    pub statecraft_clone: bool,
+}
+
+/// The file in `node_modules` that records a finished install in a clone
+/// Statecraft made. See [`InstallOverrides::statecraft_clone`].
+pub const INSTALL_DONE_MARKER: &str = ".statecraft-install-done";
+
+/// Whether the packages in `install_cwd` count as installed. In a clone
+/// Statecraft made, that needs the record of a finished install too.
+fn packages_installed(install_cwd: &Path, install: &InstallOverrides) -> bool {
+    has_node_modules(install_cwd)
+        && (!install.statecraft_clone || install_cwd.join("node_modules").join(INSTALL_DONE_MARKER).is_file())
+}
+
+/// Record a finished install in a clone Statecraft made. Does nothing in any
+/// other folder.
+fn record_install_done(install_cwd: &Path, install: &InstallOverrides) {
+    if !install.statecraft_clone {
+        return;
+    }
+    let nm = install_cwd.join("node_modules");
+    if nm.is_dir() {
+        if let Err(e) = fs::write(nm.join(INSTALL_DONE_MARKER), b"") {
+            tracing::warn!("[bundler] could not record the finished install in {}: {e}", nm.display());
+        }
+    }
+}
+
+/// Remove the record before an install in a clone Statecraft made, so an
+/// install that stops part way leaves no record behind.
+fn clear_install_done(install_cwd: &Path, install: &InstallOverrides) {
+    if install.statecraft_clone {
+        let _ = fs::remove_file(install_cwd.join("node_modules").join(INSTALL_DONE_MARKER));
+    }
+}
+
+/// What to add to a failed build that used packages Statecraft did not
+/// install, such as those in the user's own folder: the install command, in
+/// case an earlier install stopped part way. `None` in a clone Statecraft
+/// made, when Statecraft installed, or when the install command is not
+/// known.
+fn packages_not_installed_by_statecraft_hint(install_cwd: &Path, install: &InstallOverrides) -> Option<String> {
+    if install.statecraft_clone || install.skip_install || !has_node_modules(install_cwd) {
+        return None;
+    }
+    if !install.leave_repo_unchanged && install_will_run(install_cwd, install) {
+        return None;
+    }
+    let cmd = install_command_for(install_cwd, install)?;
+    let dir = install_cwd.display();
+    Some(format!(
+        "Statecraft did not install the packages in {dir}. If an earlier install there stopped before \
+         it finished, run `{cmd}` in {dir}, then try again."
+    ))
+}
+
+/// Add [`packages_not_installed_by_statecraft_hint`] to a failed build. Errors
+/// about setting up the folder, Node or the package manager already say what
+/// to do, so they are left as they are.
+fn with_install_hint(mut err: ImportError, hint: Option<String>, install_cwd: &Path, install: &InstallOverrides) -> ImportError {
+    let Some(hint) = hint else { return err };
+    if [FOLDER_SETUP_NEEDED_TITLE, PACKAGE_MANAGER_MISSING_TITLE, NODE_NOT_SET_TITLE].contains(&err.title.as_str()) {
+        return err;
+    }
+    err.suggestion = Some(match err.suggestion.take() {
+        Some(s) if !s.trim().is_empty() => format!("{s}\n\n{hint}"),
+        _ => hint,
+    });
+    if err.command.is_none() && install.leave_repo_unchanged {
+        err.command = crate::setup_command::install(install_cwd, install);
+    }
+    err
 }
 
 /// Error title for a build that needs a command run in the user's folder
@@ -719,7 +797,7 @@ pub fn install_will_run(install_cwd: &Path, install: &InstallOverrides) -> bool 
     !install.skip_install
         && (install.install_command.is_some()
             || install.workspace_build_command.is_some()
-            || !has_node_modules(install_cwd))
+            || !packages_installed(install_cwd, install))
 }
 
 /// Whether `command` runs through Corepack, such as `corepack yarn install`.
@@ -8297,13 +8375,22 @@ pub async fn build_live_bundle(
     run_install_scripts: bool,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<BundleArtifacts, ImportError> {
-    if let Some(native) = spec.native.clone() {
-        use super::native_build::BundlerChoice;
-        if native.bundler != BundlerChoice::Legacy {
-            return super::native_build::build(&spec, &native, run_install_scripts, registry).await;
+    // Worked out before the build, which may install.
+    let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref()).ok();
+    let hint = install_cwd
+        .as_deref()
+        .and_then(|cwd| packages_not_installed_by_statecraft_hint(cwd, &spec.install));
+    let install = spec.install.clone();
+    let result = match spec.native.clone() {
+        Some(native) if native.bundler != super::native_build::BundlerChoice::Legacy => {
+            super::native_build::build(&spec, &native, run_install_scripts, registry).await
         }
+        _ => build_legacy_bundle(spec, run_install_scripts, registry).await,
+    };
+    match (result, install_cwd) {
+        (Err(e), Some(cwd)) => Err(with_install_hint(e, hint, &cwd, &install)),
+        (other, _) => other,
     }
-    build_legacy_bundle(spec, run_install_scripts, registry).await
 }
 
 async fn build_legacy_bundle(
@@ -9054,6 +9141,7 @@ pub(super) async fn install_phase(
         if let Some(pm) = cmd.split_whitespace().next().and_then(PackageManager::from_str_opt) {
             install_warnings.extend(registry_support_warnings(&spec.install.registry, pm));
         }
+        clear_install_done(install_cwd, &spec.install);
         run_install_command(
             &install_cwd,
             spec.repo_root,
@@ -9063,7 +9151,8 @@ pub(super) async fn install_phase(
             registry,
         )
         .await?;
-    } else if force_install_for_workspace_build || !has_node_modules(&install_cwd) {
+        record_install_done(install_cwd, &spec.install);
+    } else if force_install_for_workspace_build || !packages_installed(install_cwd, &spec.install) {
         // The package manager comes from statecraft.yaml or package.json.
         // Nothing declares one: stop and say where to declare it.
         let mut toolchain = resolve_toolchain(install_cwd, &spec.install)?;
@@ -9083,6 +9172,7 @@ pub(super) async fn install_phase(
             &spec.install.registry,
             toolchain.package_manager,
         ));
+        clear_install_done(install_cwd, &spec.install);
         install_deps(
             &install_cwd,
             spec.repo_root,
@@ -9093,6 +9183,7 @@ pub(super) async fn install_phase(
             registry,
         )
         .await?;
+        record_install_done(install_cwd, &spec.install);
     } else {
         tracing::info!(
             "[bundler] skipping install — node_modules already populated at {}",
@@ -15834,6 +15925,87 @@ mod leave_repo_unchanged_tests {
         assert!(install_will_run(dir, &ws));
         let skip = InstallOverrides { skip_install: true, ..ws };
         assert!(!install_will_run(dir, &skip));
+    }
+
+    #[test]
+    fn a_statecraft_clone_without_the_install_record_is_not_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        // An install that stopped part way left packages but no record.
+        write(dir, "node_modules/react/package.json", "{}");
+        let clone = InstallOverrides { statecraft_clone: true, ..Default::default() };
+        assert!(install_will_run(dir, &clone));
+        // The user's own folder counts what is there as installed.
+        assert!(!install_will_run(dir, &InstallOverrides::default()));
+        write(dir, &format!("node_modules/{INSTALL_DONE_MARKER}"), "");
+        assert!(!install_will_run(dir, &clone));
+    }
+
+    #[test]
+    fn the_install_record_is_written_only_in_a_statecraft_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "node_modules/react/package.json", "{}");
+        let marker = dir.join("node_modules").join(INSTALL_DONE_MARKER);
+        record_install_done(dir, &InstallOverrides::default());
+        assert!(!marker.exists(), "nothing is written into the user's folder");
+        let clone = InstallOverrides { statecraft_clone: true, ..Default::default() };
+        record_install_done(dir, &clone);
+        assert!(marker.is_file());
+        clear_install_done(dir, &InstallOverrides::default());
+        assert!(marker.is_file());
+        clear_install_done(dir, &clone);
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn a_statecraft_clone_installs_again_after_an_install_that_stopped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, "package.json", r#"{"name":"x"}"#);
+        write(repo, "src/index.ts", "export const A = 1;\n");
+        write(
+            repo,
+            "statecraft.yaml",
+            "build:\n  entry: src/index.ts\n  framework: react\ninstall:\n  installCommand: \"touch node_modules/ran\"\n",
+        );
+        // Packages from an install that stopped, with no record.
+        write(repo, "node_modules/react/package.json", "{}");
+        let manifest =
+            crate::live_source::manifest::load_manifest(&repo.join("statecraft.yaml")).unwrap();
+        let mut inputs = manifest.bundle_inputs();
+        inputs.install.statecraft_clone = true;
+        let spec = inputs.live_spec(repo, repo.join("scratch"), Vec::new(), false);
+        install_phase(&spec, repo, false, None).await.unwrap();
+        assert!(repo.join("node_modules/ran").exists(), "the install ran");
+        assert!(repo.join("node_modules").join(INSTALL_DONE_MARKER).is_file());
+    }
+
+    #[test]
+    fn a_failed_build_in_the_users_folder_names_the_install_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "package.json", r#"{"name":"x","packageManager":"yarn@4.5.0"}"#);
+        write(dir, "node_modules/react/package.json", "{}");
+        let user = InstallOverrides { leave_repo_unchanged: true, ..Default::default() };
+        let hint = packages_not_installed_by_statecraft_hint(dir, &user).expect("a hint");
+        assert!(hint.contains("`corepack yarn install`"), "{hint}");
+        assert!(hint.contains(&dir.display().to_string()), "{hint}");
+
+        let failed = ImportError::plain("Vite build failed", "Could not resolve \"react-dom\"");
+        let err = with_install_hint(failed, Some(hint.clone()), dir, &user);
+        assert!(err.suggestion.as_deref().unwrap().contains(&hint));
+        assert_eq!(err.command.map(|c| c.command).as_deref(), Some("corepack yarn install"));
+
+        // Setup errors already say what to do.
+        let setup = ImportError::plain(FOLDER_SETUP_NEEDED_TITLE, "Run this");
+        assert_eq!(with_install_hint(setup, Some(hint), dir, &user).suggestion, None);
+
+        // A clone Statecraft made, and a folder with nothing installed, get no hint.
+        let clone = InstallOverrides { statecraft_clone: true, ..Default::default() };
+        assert_eq!(packages_not_installed_by_statecraft_hint(dir, &clone), None);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(packages_not_installed_by_statecraft_hint(empty.path(), &user), None);
     }
 
     #[test]
