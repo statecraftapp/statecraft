@@ -63,3 +63,20 @@ test('a cancel that lands during the render check ends the run as cancelled, not
   assert.deepEqual(building.updates, []);
   assert.deepEqual(building.turns, []);
 });
+
+test("a cancel writes the project's frame count before it ends the run", async () => {
+  const { client, updates } = fakeClient('cancel_requested');
+  const order: string[] = [];
+  const counted = async () => {
+    order.push(`count before ${updates.length} updates`);
+  };
+  assert.equal(await endIfCancelled(client, 't', runId, { next: 0 }, counted), true);
+  assert.deepEqual(order, ['count before 0 updates']);
+  assert.deepEqual(updates, [{ status: 'idle', currentPhase: 'cancelled' }]);
+  // A failed count write does not stop the run ending as cancelled.
+  const second = fakeClient('cancel_requested');
+  await endCancelled(second.client, 't', runId, { next: 0 }, async () => {
+    throw new Error('network');
+  });
+  assert.deepEqual(second.updates, [{ status: 'idle', currentPhase: 'cancelled' }]);
+});

@@ -339,7 +339,11 @@ export async function processComponentImportRun(
         : null;
     // A cancel that landed after the agent loop, during the render check, ends
     // the run as cancelled rather than ready.
-    if (!result.cancelled && (await endIfCancelled(client, serviceToken, runId, turnIndex))) return;
+    const writeFrameCount = () => mutator.flushBody();
+    if (!result.cancelled && (await endIfCancelled(client, serviceToken, runId, turnIndex, writeFrameCount))) return;
+    // The run page counts frames from the project row. Written before the
+    // run ends, so "Cancelled" and "Partly built" give the real count.
+    await writeFrameCount();
 
     const outcome = componentImportOutcome({
       cancelled: result.cancelled,
@@ -364,7 +368,7 @@ export async function processComponentImportRun(
     // write fail with a `cancel-state-transition` CONFLICT. End the run as
     // cancelled rather than show that error.
     if (isCancelStateError(err)) {
-      await endCancelled(client, serviceToken, runId, turnIndex);
+      await endCancelled(client, serviceToken, runId, turnIndex, () => mutator.flushBody());
       return;
     }
     // `agent_stopped` tells the run page the coding agent stopped, so the
@@ -373,6 +377,10 @@ export async function processComponentImportRun(
     await fail(client, serviceToken, runId, turnIndex, phase,
       `Component inline failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
+    // The run page counts frames from the project row, which only this
+    // write updates. Without it, a run cancelled after the agent built
+    // frames says it built none.
+    await mutator.flushBody();
     mutator.destroy();
     await cleanupSource().catch(() => undefined);
   }

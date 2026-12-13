@@ -72,14 +72,21 @@ export function watchForCancel(
 /**
  * Ends the run as cancelled: status `idle`, phase `cancelled`, which the run
  * page shows as "Cancelled." with no error.
+ *
+ * `beforeEnd` runs first. The run passes the write of the project's frame
+ * count, so the page says how many frames the agent built before the cancel.
  */
 export async function endCancelled(
   client: CancelClient,
   serviceToken: string,
   runId: Id<'runs'>,
   turnIndex: { next: number },
+  beforeEnd?: () => Promise<void>,
 ): Promise<void> {
   log.info('component-import run cancelled outside the agent loop', { runId: String(runId) });
+  await beforeEnd?.().catch((err: unknown) =>
+    log.warn('component-import frame count not written before the cancel', { runId: String(runId), error: String(err) }),
+  );
   try {
     await client.updateRun(serviceToken, runId, { status: 'idle', currentPhase: 'cancelled' });
   } catch (err) {
@@ -110,9 +117,10 @@ export async function endIfCancelled(
   serviceToken: string,
   runId: Id<'runs'>,
   turnIndex: { next: number },
+  beforeEnd?: () => Promise<void>,
 ): Promise<boolean> {
   if (!(await cancelRequested(client, serviceToken, runId))) return false;
-  await endCancelled(client, serviceToken, runId, turnIndex);
+  await endCancelled(client, serviceToken, runId, turnIndex, beforeEnd);
   return true;
 }
 

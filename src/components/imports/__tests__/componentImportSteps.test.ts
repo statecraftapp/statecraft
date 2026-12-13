@@ -77,3 +77,18 @@ test('a run that failed while building frames stops at Rebuild as frames', () =>
 test('a run that could not reach the folder stops at Prepare', () => {
   assert.equal(componentImportStep('failed', 'folder_connect_failed', []), 'prepare');
 });
+
+test('the step a cancelled run stopped at says Cancelled, not failed', () => {
+  const turns = [phase('worker_claimed'), phase('cancelled')];
+  const phases = buildRunPhases({
+    order: ['prepare', 'locate', 'build', 'ready'],
+    labels: {},
+    currentKey: componentImportStep('idle', 'cancelled', turns),
+    failed: false,
+    cancelled: true,
+  });
+  assert.deepEqual(
+    phases.map((p) => [p.state, p.sublabel]),
+    [['skipped', 'Cancelled'], ['pending', undefined], ['pending', undefined], ['pending', undefined]],
+  );
+});

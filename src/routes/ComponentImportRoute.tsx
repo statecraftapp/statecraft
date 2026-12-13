@@ -127,7 +127,8 @@ function RunDetail({
     order: COMPONENT_IMPORT_STEPS,
     labels: LABELS,
     currentKey: componentImportStep(run.status, run.currentPhase, turns),
-    failed: failed || cancelled,
+    failed,
+    cancelled,
     sublabel: run.status === 'cancel_requested' ? 'cancelling' : undefined,
   });
 

@@ -17,13 +17,19 @@ export function buildRunPhases(args: {
    * Set from the run's status, never inferred from the label.
    */
   awaitingUser?: boolean;
+  /**
+   * The user cancelled the run. The step it stopped at shows "Cancelled"
+   * rather than "failed", because nothing went wrong.
+   */
+  cancelled?: boolean;
 }): ImportPhase[] {
-  const { order, labels, currentKey, failed, sublabel, awaitingUser } = args;
+  const { order, labels, currentKey, failed, sublabel, awaitingUser, cancelled } = args;
   const currentIdx = order.indexOf(currentKey);
   const lastKey = order[order.length - 1];
   return order.map((key, idx) => {
     let state: ImportPhaseState;
-    if (failed && idx === currentIdx) state = 'failed';
+    if (cancelled && idx === currentIdx) state = 'skipped';
+    else if (failed && idx === currentIdx) state = 'failed';
     else if (currentIdx < 0) state = 'pending';
     else if (idx < currentIdx) state = 'done';
     else if (idx === currentIdx) state = currentKey === lastKey ? 'done' : 'current';
@@ -32,7 +38,7 @@ export function buildRunPhases(args: {
       key,
       label: labels[key] ?? key,
       state,
-      sublabel: idx === currentIdx ? sublabel : undefined,
+      sublabel: idx === currentIdx ? (cancelled ? 'Cancelled' : sublabel) : undefined,
       awaitingUser: idx === currentIdx && awaitingUser && state === 'current' ? true : undefined,
     };
   });
