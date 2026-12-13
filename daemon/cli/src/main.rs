@@ -10581,10 +10581,15 @@ fn start_message(editor: &str, sign_in_error: Option<&anyhow::Error>) -> String 
 }
 
 fn cmd_local_stack_stop() -> Result<()> {
-    if statecraft_sync_core::local_stack::stop()? {
-        println!("Stopping local Statecraft.");
-    } else {
-        println!("Local Statecraft is not running.");
+    use statecraft_sync_core::local_stack::{stop_and_wait, Stopped, STOP_WAIT};
+    match stop_and_wait(STOP_WAIT)? {
+        Stopped::NotRunning => println!("Local Statecraft is not running."),
+        Stopped::Stopped => println!("Local Statecraft has stopped."),
+        Stopped::StillStopping { pid } => bail!(
+            "Local Statecraft is still stopping after {} seconds (process {pid}). Run `statecraft local status` \
+             to check, then start it again once it says it is not running.",
+            STOP_WAIT.as_secs()
+        ),
     }
     Ok(())
 }

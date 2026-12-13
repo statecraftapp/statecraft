@@ -225,11 +225,63 @@ pub fn running() -> Option<(i32, Ready)> {
     pid_alive(state.pid).then_some((state.pid, state.ready))
 }
 
-/// Ask a running stack to stop. Returns false when none was running.
+/// What [`stop_and_wait`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// No stack was running.
+    NotRunning,
+    /// The stack's launcher has exited, after stopping its backend, worker
+    /// and relay.
+    Stopped,
+    /// The launcher was still running when the wait ended.
+    StillStopping { pid: i32 },
+}
+
+/// The launcher stops each child with SIGTERM and gives it 10 seconds
+/// before SIGKILL, so 30 seconds covers a slow stop.
+pub const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Ask a running stack to stop, and wait until its launcher has exited. A
+/// `local start` straight after this then starts a new stack, rather than
+/// finding the old launcher and reporting it as running.
+pub fn stop_and_wait(timeout: std::time::Duration) -> Result<Stopped> {
+    let Some((pid, _)) = running() else {
+        return Ok(Stopped::NotRunning);
+    };
+    stop_pid(pid)?;
+    Ok(if wait_until_gone(pid, timeout, std::time::Duration::from_millis(100)) {
+        Stopped::Stopped
+    } else {
+        Stopped::StillStopping { pid }
+    })
+}
+
+/// Wait until the process `pid` has exited. False when it is still running
+/// after `timeout`.
+pub fn wait_until_gone(pid: i32, timeout: std::time::Duration, poll: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if !pid_alive(pid) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll);
+    }
+}
+
+/// Ask a running stack to stop. Returns false when none was running. It does
+/// not wait: see [`stop_and_wait`].
 pub fn stop() -> Result<bool> {
     let Some((pid, _)) = running() else {
         return Ok(false);
     };
+    stop_pid(pid)?;
+    Ok(true)
+}
+
+fn stop_pid(pid: i32) -> Result<()> {
     #[cfg(unix)]
     {
         use nix::sys::signal::{kill, Signal};
@@ -241,7 +293,7 @@ pub fn stop() -> Result<bool> {
         let _ = pid;
         bail!("Stopping the local stack is not supported on this platform yet.");
     }
-    Ok(true)
+    Ok(())
 }
 
 fn pid_alive(pid: i32) -> bool {
@@ -283,4 +335,29 @@ pub fn launcher_log() -> Result<std::fs::File> {
         .append(true)
         .open(dir.join("launcher.log"))
         .context("opening launcher.log")
+}
+
+#[cfg(all(test, unix))]
+mod stop_wait_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_wait_ends_when_the_process_exits() {
+        let mut child = std::process::Command::new("sleep").arg("0.3").spawn().unwrap();
+        let pid = child.id() as i32;
+        // Reap the child, so it does not stay a zombie that still has a pid.
+        let reaper = std::thread::spawn(move || child.wait());
+        assert!(wait_until_gone(pid, Duration::from_secs(10), Duration::from_millis(20)));
+        reaper.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn the_wait_gives_up_on_a_process_that_keeps_running() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = child.id() as i32;
+        assert!(!wait_until_gone(pid, Duration::from_millis(150), Duration::from_millis(20)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }
