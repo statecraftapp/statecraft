@@ -5,6 +5,7 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
+import { translateLocalError } from '../../utils/errorMessages';
 import { McpCodingAgentsCard } from '../account/McpCodingAgentsCard';
 import { LocalAgentImportRunBody } from '../firstUse/LocalAgentImportRunBody';
 import { SelectedSourceBar } from '../git/SelectedSourceBar';
@@ -59,7 +60,7 @@ export function LocalAgentDsImportForm({
   const [busyClientId, setBusyClientId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<LocalAgentRunSnapshot | null>(null);
   const [liveSnap, setLiveSnap] = useState<LocalAgentRunSnapshot | null>(null);
-  const { error, handleError, clearError } = useErrorState();
+  const { error, clearError, setError } = useErrorState();
   const [repo, setRepo] = useState(EMPTY_REPO_URL);
   const repoArg = isRepoUrl(repo.url)
     ? { url: repo.url.trim(), branch: repo.branch.trim() || undefined }
@@ -85,7 +86,7 @@ export function LocalAgentDsImportForm({
       setActiveRun(snap);
       setLiveSnap(snap);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -104,7 +105,7 @@ export function LocalAgentDsImportForm({
       setActiveRun(snap);
       setLiveSnap(snap);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
     } finally {
       setBusyClientId(null);
     }
@@ -121,7 +122,7 @@ export function LocalAgentDsImportForm({
       }
       await startWithFolder(client.id, folder);
     } catch (e) {
-      handleError(e, 'Could not start coding agent');
+      setError(translateLocalError(e, 'Could not start coding agent'));
       setBusyClientId(null);
     }
   };
@@ -210,7 +211,7 @@ export function LocalAgentDsImportForm({
             runActionLabel="Import"
             onPickAndRun={(client) => {
               if (!repoArg) {
-                handleError(new Error('Enter the repository’s address first.'), 'Could not start coding agent');
+                setError(translateLocalError(new Error('Enter the repository’s address first.'), 'Could not start coding agent'));
                 return;
               }
               void startWithRepo(client.id, repoArg);

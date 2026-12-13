@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { translateLocalError } from '../../../utils/errorMessages';
 
 test('an error from the local server shows its own text', () => {
@@ -22,4 +24,21 @@ test('an error with no text asks the user to try again', () => {
 
 test('a known error keeps its usual wording', () => {
   assert.equal(translateLocalError(new Error('Not authenticated'), 'Could not start coding agent').code, 'UNAUTHENTICATED');
+});
+
+test('every form that starts a local coding agent shows the server’s error text', () => {
+  const forms = [
+    '../AddDesignSystem.tsx',
+    '../../dsImport/LocalAgentDsImportForm.tsx',
+    '../../journeyImport/LocalAgentJourneyImportForm.tsx',
+  ];
+  for (const form of forms) {
+    const source = readFileSync(fileURLToPath(new URL(form, import.meta.url)), 'utf8');
+    assert.match(source, /translateLocalError\(/, `${form} must use translateLocalError`);
+    assert.doesNotMatch(
+      source,
+      /handleError\([^\n]*'Could not start coding agent'/,
+      `${form} hides the server's text behind a general message`,
+    );
+  }
 });
