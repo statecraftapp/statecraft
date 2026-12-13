@@ -405,6 +405,22 @@ export default defineSchema({
             message: v.string(),
             hintTitle: v.optional(v.string()),
             hintSuggestion: v.optional(v.string()),
+            // A command the user can choose to run before building again,
+            // such as the folder's install command. Written by the daemon
+            // (`daemon/core/src/setup_command.rs`). Never run without a click.
+            command: v.optional(
+              v.object({
+                command: v.string(),
+                cwd: v.string(),
+                reason: v.string(),
+                source: v.union(
+                  v.literal('installCommand'),
+                  v.literal('packageManager'),
+                  v.literal('nodeVersionManager'),
+                  v.literal('corepack'),
+                ),
+              }),
+            ),
           }),
         ),
         // Non-fatal findings (issue #256). Optional and independent of `ok`: a

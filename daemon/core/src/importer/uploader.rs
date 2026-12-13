@@ -76,6 +76,7 @@ pub fn check_bundle_size(
             ));
         }
         return Err(ImportError {
+            command: None,
             title: "Bundle too large".to_string(),
             detail,
             suggestion: Some(
@@ -145,6 +146,7 @@ pub fn check_bundle_total_size(total_len: usize, limits: &BundleLimits) -> Resul
     let total_mb = total_len as f64 / MB;
     if let Some(cap) = over(total_len, limits.total_max_bytes) {
         return Err(ImportError {
+            command: None,
             title: "Bundle too large".to_string(),
             detail: format!(
                 "The code-split bundle totals {total_mb:.1} MB across all chunks. This server's \
@@ -174,6 +176,7 @@ pub fn check_bundle_total_size(total_len: usize, limits: &BundleLimits) -> Resul
 pub fn check_bundle_asset_count(count: usize) -> Result<(), ImportError> {
     if count > BUNDLE_MAX_ASSET_COUNT {
         return Err(ImportError {
+            command: None,
             title: "Too many bundle assets".to_string(),
             detail: format!(
                 "The build emitted {count} files; the cap is {BUNDLE_MAX_ASSET_COUNT}.\n",

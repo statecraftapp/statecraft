@@ -123,6 +123,7 @@ mod tests {
     #[test]
     fn a_validator_warning_becomes_a_build_warning() {
         let w = validator_warning(&crate::convex_client::DesignSystemStatusError {
+            command: None,
             path: "tokens.colors.stuck-red".to_string(),
             message: "reads itself".to_string(),
             hint_title: Some("A token that passes itself through deletes itself.".to_string()),

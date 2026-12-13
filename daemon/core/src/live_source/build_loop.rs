@@ -700,6 +700,7 @@ async fn publish_build_status(
                     message,
                     hint_title: Some(err.title.clone()),
                     hint_suggestion: err.suggestion.clone(),
+                    command: err.command.clone(),
                 }],
                 checked_at: now,
                 source: "daemon-watcher".to_string(),

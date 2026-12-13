@@ -770,6 +770,20 @@ export const designSystemStatusValidator = v.object({
       message: v.string(),
       hintTitle: v.optional(v.string()),
       hintSuggestion: v.optional(v.string()),
+      // See the matching field in `schema.ts`.
+      command: v.optional(
+        v.object({
+          command: v.string(),
+          cwd: v.string(),
+          reason: v.string(),
+          source: v.union(
+            v.literal('installCommand'),
+            v.literal('packageManager'),
+            v.literal('nodeVersionManager'),
+            v.literal('corepack'),
+          ),
+        }),
+      ),
     }),
   ),
   // Non-fatal findings (issue #256). Optional and independent of `ok`: a

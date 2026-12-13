@@ -43,6 +43,7 @@ pub mod relay_client;
 pub mod serializer;
 pub mod session;
 pub mod settings;
+pub mod setup_command;
 pub mod deployment;
 pub mod local_agent_run;
 pub mod local_stack;

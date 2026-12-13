@@ -33,6 +33,11 @@ pub struct ImportError {
     pub suggestion: Option<String>,
     /// When set, points to `<scratch>/build.log` for the user to inspect.
     pub log_path: Option<PathBuf>,
+    /// A command the user can choose to run before building again, such as
+    /// the folder's install command. Never run without the user choosing it.
+    /// See [`crate::setup_command`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<crate::setup_command::SetupCommand>,
 }
 
 /// Non-fatal diagnostic produced while loading a manifest or building a
@@ -77,6 +82,7 @@ impl ImportError {
             detail: detail.into(),
             suggestion: None,
             log_path: None,
+            command: None,
         }
     }
 }

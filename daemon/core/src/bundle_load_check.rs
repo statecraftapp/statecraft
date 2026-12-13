@@ -443,6 +443,7 @@ fn fatal_error(report: &BundleLoadReport, build_log: &Path) -> ImportError {
     }
 
     ImportError {
+        command: None,
         title,
         detail,
         suggestion: Some(suggestion),

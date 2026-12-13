@@ -900,6 +900,15 @@ This usually clears on the next save or when someone opens the DS in the editor.
                             out.push('\n');
                         }
                     }
+                    if let Some(cmd) = &first.command {
+                        let _ = writeln!(
+                            out,
+                            "\n**Command to run:** `{}` in `{}`. {}",
+                            cmd.command,
+                            cmd.cwd.display(),
+                            cmd.reason
+                        );
+                    }
                 }
                 let _ = writeln!(out, "\n*File: `_design-systems/{}.yaml`*", slug);
             }
@@ -1667,6 +1676,7 @@ mod tests {
                 vec![]
             } else {
                 vec![DesignSystemStatusError {
+                    command: None,
                     path: "source.version".to_string(),
                     message: msg.to_string(),
                     hint_title: Some("Version is not a valid semver".to_string()),

@@ -300,6 +300,7 @@ async fn run_validator(yaml: &str, options: ValidateOptions) -> Result<Validatio
             .errors
             .into_iter()
             .map(|e| DesignSystemStatusError {
+                command: None,
                 path: e.path,
                 message: e.message,
                 hint_title: e.hint_title,
@@ -310,6 +311,7 @@ async fn run_validator(yaml: &str, options: ValidateOptions) -> Result<Validatio
             .warnings
             .into_iter()
             .map(|e| DesignSystemStatusError {
+                command: None,
                 path: e.path,
                 message: e.message,
                 hint_title: e.hint_title,
@@ -435,6 +437,7 @@ mod tests {
             ok: false,
             phase: "yaml".to_string(),
             errors: vec![DesignSystemStatusError {
+                command: None,
                 path: "source.version".to_string(),
                 message: "ranges rejected".to_string(),
                 hint_title: None,
@@ -456,6 +459,7 @@ mod tests {
             ok: false,
             phase: "resolver".to_string(),
             errors: vec![DesignSystemStatusError {
+                command: None,
                 path: "source.npm".to_string(),
                 message: "Named exports not found".to_string(),
                 hint_title: Some("esm.sh can't see named export".to_string()),

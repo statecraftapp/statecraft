@@ -646,69 +646,16 @@ pub fn choose_node_for(install_cwd: &Path) -> Result<NodeChoice, NodeProblem> {
     choose_node(declared.as_ref(), running.as_deref(), setting.as_ref(), version_installed)
 }
 
-/// Hard ceiling on the `npm install -g corepack` step.
-const PROVISION_TIMEOUT_SECS: u64 = 300;
-
-/// Ensure `corepack` is runnable under the Node [`build_command`] selects
-/// for `install_cwd`, installing it on demand when it isn't.
+/// Whether `corepack` runs under the Node [`build_command`] selects for
+/// `install_cwd`.
 ///
-/// Node bundled corepack from 16.9, but newer releases have begun
-/// unbundling it: a fresh nvm Node 26, for instance, ships only
-/// `node`/`npm`/`npx`. A repo whose package manager is yarn/pnpm/bun is
-/// then stranded, because the bare binary isn't installed and there's no
-/// corepack to bootstrap it. This is a best-effort provisioning step so the
-/// subsequent `corepack <pm> install` spawn can succeed.
-///
-/// `npm install -g corepack` targets the global prefix of the same Node
-/// the build runs under (the install is wrapped via [`build_command`]), so
-/// it lands where the later corepack spawn will look. We only reach the
-/// install when corepack is genuinely absent under that Node, so there's no
-/// EEXIST clash with a Node that already bundles it.
-///
-/// Returns whether corepack is available afterwards. Never errors: a
-/// failed provision returns `false` and the caller falls through to the
-/// existing "<pm> not installed" remediation (failure = no-op).
-pub async fn ensure_corepack(install_cwd: &Path) -> bool {
-    if corepack_runs(install_cwd).await {
-        return true;
-    }
-    tracing::info!(
-        "[node_manager] corepack not found for {}; provisioning via `npm install -g corepack`",
-        install_cwd.display(),
-    );
-    let mut cmd = build_command("npm", install_cwd);
-    cmd.args(["install", "-g", "corepack"])
-        .stdin(std::process::Stdio::null())
-        // Without kill_on_drop a slow registry fetch would keep running
-        // orphaned after the timeout fires and drops the future.
-        .kill_on_drop(true);
-    let provisioned = match tokio::time::timeout(
-        std::time::Duration::from_secs(PROVISION_TIMEOUT_SECS),
-        cmd.output(),
-    )
-    .await
-    {
-        Ok(Ok(out)) if out.status.success() => true,
-        Ok(Ok(out)) => {
-            tracing::warn!(
-                "[node_manager] `npm install -g corepack` exited with {}",
-                out.status,
-            );
-            false
-        }
-        Ok(Err(e)) => {
-            tracing::warn!("[node_manager] couldn't spawn `npm install -g corepack`: {e}");
-            false
-        }
-        Err(_) => {
-            tracing::warn!(
-                "[node_manager] `npm install -g corepack` timed out after \
-                 {PROVISION_TIMEOUT_SECS}s"
-            );
-            false
-        }
-    };
-    provisioned && corepack_runs(install_cwd).await
+/// Node bundled Corepack from 16.9, but newer releases no longer do: a fresh
+/// nvm Node 26 ships only `node`, `npm` and `npx`. Statecraft does not install
+/// Corepack. When it is missing, the build stops and offers
+/// `npm install -g corepack` for the user to choose to run (see
+/// [`crate::setup_command`]).
+pub async fn corepack_available_for(install_cwd: &Path) -> bool {
+    corepack_runs(install_cwd).await
 }
 
 /// Probe whether `corepack --version` succeeds under the Node

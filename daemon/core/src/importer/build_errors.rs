@@ -89,6 +89,7 @@ pub fn missing_exports(
     }
 
     Some(ImportError {
+        command: None,
         title: format!(
             "{total} name{} imported but not exported",
             if total == 1 { "" } else { "s" }
@@ -429,6 +430,7 @@ pub fn classify(
         && (log.contains("Could not resolve") || log.contains("failed to resolve import"))
     {
         return Some(ImportError {
+            command: None,
             title: "`lucide-react` not installed".to_string(),
             detail: "A component imports `lucide-react` but the package isn't in your dependencies.".to_string(),
             suggestion: Some("Run `npm install lucide-react` in your project and re-import.".to_string()),
@@ -446,6 +448,7 @@ pub fn classify(
     if let Some(value) = extract_between(log, "Invalid define value (must be an entity name or JS literal): ", "\n") {
         let value = value.trim();
         return Some(ImportError {
+            command: None,
             title: format!("Invalid `define` value: `{value}`"),
             detail: format!(
                 "A build-time `define` was given the value `{value}`, which esbuild refuses. \
@@ -473,6 +476,7 @@ pub fn classify(
     // daemon rather than on the user's app.
     if log.contains("JavaScript heap out of memory") {
         return Some(ImportError {
+            command: None,
             title: "Node ran out of memory during bundling".to_string(),
             detail:
                 "V8's default heap limit (~4 GiB on macOS arm64) wasn't enough to bundle this design system. \
@@ -498,6 +502,7 @@ pub fn classify(
             || log.contains("Expected 'from', got 'typeof'"))
     {
         return Some(ImportError {
+            command: None,
             title: "React-Native-Web alias missing".to_string(),
             detail:
                 "The bundler tried to parse `node_modules/react-native/index.js` as JavaScript and \
@@ -529,6 +534,7 @@ pub fn classify(
         || (log.contains("dlopen") && log.contains("Symbol not found"))
     {
         return Some(ImportError {
+            command: None,
             title: "Native binding mismatch in scratch toolchain".to_string(),
             detail:
                 "A native module in the daemon's per-slug scratch `node_modules` was compiled \
@@ -556,6 +562,7 @@ pub fn classify(
         // don't extract it, since the build excerpt shows it, so the
         // suggestion stays generic.
         return Some(ImportError {
+            command: None,
             title: format!("Subpath `{subpath}` isn't exposed by its package"),
             detail: format!(
                 "The bundler tried to import `{subpath}`, but the package's `exports` map in its \
@@ -594,6 +601,7 @@ pub fn classify(
         && (log_lower.contains("scss") || log_lower.contains("sass"))
     {
         return Some(ImportError {
+            command: None,
             title: "SCSS variable, mixin or function isn't defined".to_string(),
             detail:
                 "Your SCSS source references something that wasn't defined when the bundler \
@@ -656,6 +664,7 @@ pub fn classify(
                 || log.contains("failed to resolve import"))
         {
             return Some(ImportError {
+                command: None,
                 title: (*title).to_string(),
                 detail: format!(
                     "The bundler tried to load `{pkg}` but it isn't in the \
@@ -679,6 +688,7 @@ pub fn classify(
     // (missing preset, malformed theme, bad output dir).
     if log.contains("panda codegen") && (log.contains("Error:") || log.contains("error")) {
         return Some(ImportError {
+            command: None,
             title: "Panda codegen failed".to_string(),
             detail:
                 "The `panda codegen` step (run before `vite build` to produce the \
@@ -706,6 +716,7 @@ pub fn classify(
     // entry/alias/workspace-build flags.
     if let Some(pkg) = extract_between(log, "Failed to resolve entry for package \"", "\"") {
         return Some(ImportError {
+            command: None,
             title: format!("Couldn't resolve the entry for `{pkg}`"),
             detail: format!(
                 "The bundle entry re-exports from `{pkg}` — the design system's own package \
@@ -751,6 +762,7 @@ pub fn classify(
             .map(|(_, r)| format!(" Vite said: {}.", r.trim().trim_end_matches('.')))
             .unwrap_or_default();
         return Some(ImportError {
+            command: None,
             title: "The repo's PostCSS config could not be loaded".to_string(),
             detail: format!(
                 "Vite found {config} and failed to load it.{reason} Statecraft converts the plugin formats Next.js accepts in a root `postcss.config.mjs`, `.js` or `.cjs`. It cannot convert a `.ts` config, a config in a parent folder, a config that exports a function, or a plugin package that is not installed."
@@ -765,6 +777,7 @@ pub fn classify(
     // Tailwind/PostCSS parse error.
     if log.contains("postcss") && log.contains("CssSyntaxError") {
         return Some(ImportError {
+            command: None,
             title: "Tailwind / PostCSS parse error".to_string(),
             detail: "PostCSS couldn't parse one of your CSS files while running Tailwind.".to_string(),
             suggestion: Some(
@@ -812,6 +825,7 @@ fn unresolved_import_error(
             String::new()
         };
         return ImportError {
+            command: None,
             title: format!("`{spec}` couldn't be resolved, and it IS in `extraPackages`"),
             detail: format!(
                 "`{pkg}` is declared in `build.extraPackages`, so it was installed \
@@ -846,6 +860,7 @@ fn unresolved_import_error(
     if super::bundler::REACT_DROPPED_EXTERNALS.contains(&package_name_of(spec)) {
         let pkg = package_name_of(spec);
         return ImportError {
+            command: None,
             title: format!("`{spec}` is no longer supplied by the canvas"),
             detail: format!(
                 "The canvas used to hand every design system its own pinned copy of \
@@ -877,6 +892,7 @@ fn unresolved_import_error(
     }
     if let Some(alias_key) = looks_like_alias(spec) {
         return ImportError {
+            command: None,
             title: format!("Couldn't resolve `{spec}` (looks like a Vite alias)"),
             detail: format!(
                 "The bundler couldn't resolve `{spec}`. The first segment (`{alias_key}`) \
@@ -915,6 +931,7 @@ fn unresolved_import_error(
         // icones imports `./collections-info.json` generated by its
         // `postinstall` (`esno scripts/prepare.ts`).
         return ImportError {
+            command: None,
             title: format!("`{spec}` couldn't be resolved"),
             detail: format!(
                 "The bundler tried to import `{spec}` — a relative path, not an npm \
@@ -962,6 +979,7 @@ fn unresolved_import_error(
         ),
     };
     ImportError {
+        command: None,
         title: format!("`{spec}` couldn't be resolved"),
         detail: format!(
             "The bundler tried to import `{spec}` but it isn't in your project's \
@@ -1104,6 +1122,7 @@ fn workspace_subpath_error(
         )
     };
     ImportError {
+        command: None,
         title: format!("`{spec}` couldn't be resolved (workspace sibling)"),
         detail,
         suggestion: Some(format!(

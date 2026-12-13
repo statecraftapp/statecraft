@@ -10,6 +10,28 @@ export interface DesignSystemStatusError {
    * "Catalog deps detected" or "pnpm not installed". */
   hintTitle?: string | null
   hintSuggestion?: string | null
+  /** A command the user can choose to run before building again. */
+  command?: SetupCommand | null
+}
+
+/** A command a build needs run first (`daemon/core/src/setup_command.rs`).
+ * Its text comes only from `install.installCommand`, the declared package
+ * manager, the `node:` version manager, or `npm install -g corepack`. */
+export interface SetupCommand {
+  command: string
+  cwd: string
+  reason: string
+  source: 'installCommand' | 'packageManager' | 'nodeVersionManager' | 'corepack'
+}
+
+/** Progress of a setup command the user chose to run. */
+export interface SetupCommandRun {
+  runId: string
+  state: 'running' | 'succeeded' | 'failed'
+  /** The command's output so far, one line per entry. */
+  output: string[]
+  /** Set when the command could not start or was refused. */
+  error?: string | null
 }
 
 export interface DesignSystemStatus {

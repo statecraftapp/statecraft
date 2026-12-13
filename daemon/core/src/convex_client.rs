@@ -2852,6 +2852,10 @@ pub struct DesignSystemStatusError {
         default
     )]
     pub hint_suggestion: Option<String>,
+    /// A command the user can choose to run before building again. See
+    /// [`crate::setup_command`].
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub command: Option<crate::setup_command::SetupCommand>,
 }
 
 #[derive(Debug, Deserialize)]

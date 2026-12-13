@@ -133,6 +133,7 @@ impl FailureText<'_> {
     fn transport(&self, title: &str, detail: String, source: anyhow::Error) -> UploadFailure {
         UploadFailure {
             error: ImportError {
+                command: None,
                 title: title.to_string(),
                 detail,
                 suggestion: self.transport_suggestion(),
@@ -211,6 +212,7 @@ where
                 let ids: Vec<String> = uploaded.iter().map(|a| a.storage_id.clone()).collect();
                 delete_uploaded(client, auth, &ids).await;
                 return Err(UploadFailure::bundle(ImportError {
+                    command: None,
                     title: "Bundle entry missing".to_string(),
                     detail: "The code-split build produced no bundle.js entry.".to_string(),
                     suggestion: None,
@@ -282,6 +284,7 @@ where
         delete_uploaded(client, auth, &uploaded.storage_ids()).await;
         return Err(UploadFailure {
             error: ImportError {
+                command: None,
                 title: "Bundle publish rejected".to_string(),
                 detail: format!("{e:#}"),
                 suggestion: text.publish_suggestion(),

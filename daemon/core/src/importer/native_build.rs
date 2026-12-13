@@ -429,10 +429,11 @@ pub async fn build(
                     )
                 })
                 .or(error.suggestion);
-            return Err(ImportError { title: error.title, detail, suggestion, log_path: Some(log_path) });
+            return Err(ImportError { command: None, title: error.title, detail, suggestion, log_path: Some(log_path) });
         }
         None => {
             return Err(ImportError {
+                command: None,
                 title: "Build failed".to_string(),
                 detail: format!(
                     "The build driver exited with status {:?} and no result.\n\n{}",
@@ -468,6 +469,7 @@ pub async fn build(
     let dist = spec.scratch.join("dist");
     let js_path = dist.join("bundle.js");
     let js_bytes = fs::read(&js_path).map_err(|e| ImportError {
+        command: None,
         title: "Bundle output missing".to_string(),
         detail: format!("Expected {}: {e}", js_path.display()),
         suggestion: None,
@@ -504,6 +506,7 @@ pub async fn build(
 
     let mut assets: Vec<BundleAsset> = Vec::new();
     collect_bundle_assets(&dist, &dist, &mut assets).map_err(|e| ImportError {
+        command: None,
         title: "Could not read build output".to_string(),
         detail: format!("Failed to list {}: {e}", dist.display()),
         suggestion: None,

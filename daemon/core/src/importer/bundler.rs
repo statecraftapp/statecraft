@@ -541,7 +541,7 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
-    fn binary(self) -> &'static str {
+    pub fn binary(self) -> &'static str {
         match self {
             PackageManager::Npm => "npm",
             PackageManager::Pnpm => "pnpm",
@@ -647,6 +647,7 @@ pub const PACKAGE_MANAGER_MISSING_FIX: &str = "Add `install.packageManager: pnpm
 /// to choose one, and it does not fall back to npm.
 pub fn package_manager_missing_error(install_cwd: &Path) -> ImportError {
     ImportError {
+        command: None,
         title: PACKAGE_MANAGER_MISSING_TITLE.to_string(),
         detail: format!(
             "Statecraft does not know which package manager {} uses. It does not guess from lockfiles.",
@@ -746,7 +747,15 @@ fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides) -> ImportE
              Then install the packages in {dir} and try again."
         ),
     };
-    ImportError { title: FOLDER_SETUP_NEEDED_TITLE.to_string(), detail, suggestion: None, log_path: None }
+    ImportError {
+        title: FOLDER_SETUP_NEEDED_TITLE.to_string(),
+        detail,
+        suggestion: None,
+        log_path: None,
+        // Only the install command is offered to run. A workspace build
+        // command is shown, and the user runs it.
+        command: crate::setup_command::install(install_cwd, install),
+    }
 }
 /// The toolchain for an explicit `install.packageManager`. With a version,
 /// pnpm and Yarn run as `corepack <pm>@<version>`. Bun has no Corepack
@@ -770,6 +779,7 @@ pub(super) fn explicit_toolchain(
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
         if found.as_deref() != Some(version) {
             return Err(ImportError {
+                command: None,
                 title: "Wrong Bun version".into(),
                 detail: format!(
                     "`install.packageManager` asks for bun@{version}, but the installed Bun is {}.",
@@ -967,6 +977,7 @@ pub fn probe_node_version() -> Result<String, ImportError> {
         // against a `node` that was installed and on `PATH`. See
         // `crate::fd_limit`.
         Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(ImportError {
+            command: None,
             title: "Couldn't run `node`".to_string(),
             detail: format!(
                 "`node --version` could not be started: {err}. This is not a missing Node — \
@@ -980,6 +991,7 @@ pub fn probe_node_version() -> Result<String, ImportError> {
             log_path: None,
         }),
         _ => Err(ImportError {
+            command: None,
             title: "Node.js not found".to_string(),
             detail: "`node --version` failed. The importer spawns a local Vite build against your project's node_modules.".to_string(),
             suggestion: Some(
@@ -1037,45 +1049,63 @@ fn system_pnpm_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Error title for a build that needs Corepack, which is not installed.
+pub const COREPACK_MISSING_TITLE: &str = "Corepack is not installed";
+
+/// The error for a build whose package manager runs through Corepack when
+/// Corepack is missing. It offers `npm install -g corepack` for the user to
+/// choose to run.
+pub fn corepack_missing_error(install_cwd: &Path, pm: PackageManager) -> ImportError {
+    let bin = pm.binary();
+    ImportError {
+        title: COREPACK_MISSING_TITLE.to_string(),
+        detail: format!(
+            "{} uses {bin}. Statecraft runs {bin} through Corepack, and Corepack is not installed \
+             for the Node this build uses. Statecraft does not install it without asking.",
+            install_cwd.display(),
+        ),
+        suggestion: Some(format!(
+            "Run `{}`, then build again.",
+            crate::setup_command::COREPACK_INSTALL
+        )),
+        log_path: None,
+        command: Some(crate::setup_command::corepack(install_cwd, bin)),
+    }
+}
+
 /// Last-chance gate before [`install_deps`]: make sure the resolved
-/// package manager can actually run, provisioning Corepack on demand when
-/// it can't. npm always ships with Node, but yarn/pnpm/bun may be absent,
-/// and a newer Node may not even bundle Corepack to bootstrap them (nvm's
-/// Node 26 ships only node/npm/npx). When the bare binary won't run under
-/// the build's Node we route the install through `corepack <pm> install`
-/// (which `install_deps` already knows how to do once `corepack == true`),
-/// provisioning Corepack first if needed.
+/// package manager can actually run. npm always ships with Node, but
+/// yarn/pnpm/bun may be absent, and a newer Node may not bundle Corepack to
+/// run them (nvm's Node 26 ships only node/npm/npx). When the bare binary
+/// won't run under the build's Node, the install goes through
+/// `corepack <pm> install` (which `install_deps` already knows how to do once
+/// `corepack == true`).
 ///
-/// No-op when the manifest's `packageManager` field already put us on the
-/// Corepack path, when the manager is npm, or when the system binary is
-/// present (the latter keeps today's working Homebrew/global pnpm & yarn
-/// path untouched, since Corepack only engages on a genuine miss). Best-effort:
-/// if Corepack can't be supplied either, `toolchain` is left unchanged and
-/// `install_deps` surfaces the existing "<pm> not installed" remediation.
-async fn preflight_package_manager(toolchain: &mut ToolchainInfo, install_cwd: &Path) {
-    if toolchain.corepack {
-        return;
+/// Statecraft does not install Corepack. When the install needs it and it is
+/// missing, the build stops with [`corepack_missing_error`].
+async fn preflight_package_manager(
+    toolchain: &mut ToolchainInfo,
+    install_cwd: &Path,
+) -> Result<(), ImportError> {
+    let pm = toolchain.package_manager;
+    if pm == PackageManager::Npm {
+        return Ok(());
     }
-    let bin = match toolchain.package_manager {
-        PackageManager::Npm => return,
-        pm => pm.binary(),
-    };
-    if binary_runs(bin, install_cwd).await {
-        return;
-    }
-    tracing::info!(
-        "[bundler] `{bin}` not runnable for {}; attempting to route install through corepack",
-        install_cwd.display(),
-    );
-    if crate::node_manager::ensure_corepack(install_cwd).await {
-        tracing::info!("[bundler] corepack available — routing `{bin}` install through it");
-        toolchain.corepack = true;
-    } else {
-        tracing::warn!(
-            "[bundler] corepack unavailable; `{bin}` install will surface the \
-             not-installed remediation",
+    if !toolchain.corepack {
+        if binary_runs(pm.binary(), install_cwd).await {
+            return Ok(());
+        }
+        tracing::info!(
+            "[bundler] `{}` not runnable for {}; routing the install through corepack",
+            pm.binary(),
+            install_cwd.display(),
         );
     }
+    if !crate::node_manager::corepack_available_for(install_cwd).await {
+        return Err(corepack_missing_error(install_cwd, pm));
+    }
+    toolchain.corepack = true;
+    Ok(())
 }
 
 /// Whether `<bin> --version` runs successfully under the Node
@@ -4044,6 +4074,7 @@ fn verify_host_peer_deps(
         .collect::<Vec<_>>()
         .join("\n");
     Err(ImportError {
+        command: None,
         title: format!(
             "Your demo's install is missing {} peer{} for `--css-engine {}`",
             missing.len(),
@@ -4285,6 +4316,7 @@ fn toolchain_install_error(
             );
         }
         return ImportError {
+            command: None,
             title: "Build toolchain install hit npm's rollup-native bug".to_string(),
             detail: format!(
                 "scratch-toolchain install exited {:?}\n\n{}",
@@ -4318,6 +4350,7 @@ fn toolchain_install_error(
              is always valid). This is not a `statecraft.yaml` build-config problem.",
         );
         return ImportError {
+            command: None,
             title: "Build toolchain install hit a transient registry error".to_string(),
             detail: format!(
                 "scratch-toolchain install exited {:?} (npm ETARGET)\n\n{}",
@@ -4346,6 +4379,7 @@ fn toolchain_install_error(
             .collect::<Vec<_>>()
             .join(", ");
         return ImportError {
+            command: None,
             title: "Build toolchain install hit a dependency conflict with your `extraPackages`"
                 .to_string(),
             detail: format!(
@@ -4403,6 +4437,7 @@ fn toolchain_install_error(
         );
     }
     ImportError {
+        command: None,
         title: "Build toolchain install failed".to_string(),
         detail: format!(
             "`npm install` in the scratch dir exited {:?}\n\n{}",
@@ -4545,12 +4580,18 @@ fn write_toolchain_marker(scratch: &Path) -> std::io::Result<()> {
 pub const NODE_NOT_SET_TITLE: &str = "Node version not set";
 
 /// Turn a [`crate::node_manager::NodeProblem`] into the build error.
-pub(crate) fn node_problem_error(problem: &crate::node_manager::NodeProblem) -> ImportError {
+/// `install_cwd` is the folder the build runs in, where the offered command
+/// runs too.
+pub(crate) fn node_problem_error(
+    problem: &crate::node_manager::NodeProblem,
+    install_cwd: &Path,
+) -> ImportError {
     use crate::node_manager::NodeProblem;
     match problem {
         NodeProblem::NotInstalled(s) => {
             let install = s.manager.install_command(&s.version);
             ImportError {
+                command: Some(crate::setup_command::node(install_cwd, s)),
                 title: format!("Node {} is not installed", s.version),
                 detail: format!(
                     "statecraft.yaml asks for Node {v} through {m}. {m} does not have Node {v} \
@@ -4563,6 +4604,7 @@ pub(crate) fn node_problem_error(problem: &crate::node_manager::NodeProblem) -> 
             }
         }
         NodeProblem::ManagerUnavailable { setting, reason } => ImportError {
+            command: None,
             title: format!("Statecraft cannot run {}", setting.manager.name()),
             detail: format!(
                 "statecraft.yaml names {m} in `node.manager`, but {m} cannot be run: {reason}.",
@@ -4575,6 +4617,7 @@ pub(crate) fn node_problem_error(problem: &crate::node_manager::NodeProblem) -> 
             log_path: None,
         },
         NodeProblem::Mismatch { declared, running } => ImportError {
+            command: None,
             title: NODE_NOT_SET_TITLE.to_string(),
             detail: format!(
                 "This repo needs Node {}. Statecraft is running Node {running}. \
@@ -4598,20 +4641,32 @@ mod node_problem_error_tests {
 
     #[test]
     fn missing_version_names_the_install_command() {
-        let err = node_problem_error(&NodeProblem::NotInstalled(NodeSetting {
-            manager: VersionManager::Fnm,
-            version: "22.12.0".into(),
-        }));
+        let err = node_problem_error(
+            &NodeProblem::NotInstalled(NodeSetting {
+                manager: VersionManager::Fnm,
+                version: "22.12.0".into(),
+            }),
+            Path::new("/repo"),
+        );
         assert_eq!(err.title, "Node 22.12.0 is not installed");
         assert_eq!(err.suggestion.as_deref(), Some("Run `fnm install 22.12.0`, then build again."));
+        // The same command is offered to run, in the build's folder.
+        let offered = err.command.expect("offers the command");
+        assert_eq!(offered.command, "fnm install 22.12.0");
+        assert_eq!(offered.cwd, Path::new("/repo"));
+        assert_eq!(offered.source, crate::setup_command::SetupCommandSource::NodeVersionManager);
     }
 
     #[test]
     fn mismatch_names_the_file_and_the_node_block() {
-        let err = node_problem_error(&NodeProblem::Mismatch {
-            declared: DeclaredNode { version: ">=22".into(), source: "package.json engines.node".into() },
-            running: "20.11.1".into(),
-        });
+        let err = node_problem_error(
+            &NodeProblem::Mismatch {
+                declared: DeclaredNode { version: ">=22".into(), source: "package.json engines.node".into() },
+                running: "20.11.1".into(),
+            },
+            Path::new("/repo"),
+        );
+        assert!(err.command.is_none(), "nothing to run until the node: block is added");
         assert_eq!(err.title, NODE_NOT_SET_TITLE);
         assert_eq!(
             err.detail,
@@ -4665,7 +4720,7 @@ async fn preflight_node_pin(
     let setting = match crate::node_manager::choose_node_for(install_cwd) {
         Ok(crate::node_manager::NodeChoice::Running) => return Ok(()),
         Ok(crate::node_manager::NodeChoice::Manager(s)) => s,
-        Err(problem) => return Err(node_problem_error(&problem)),
+        Err(problem) => return Err(node_problem_error(&problem, install_cwd)),
     };
     // The `node:` version is what the build runs under. With the repo's own
     // bundler, only Statecraft's build driver has a floor of its own. The
@@ -4677,6 +4732,7 @@ async fn preflight_node_pin(
     };
     if let Err(reason) = floor {
         return Err(ImportError {
+            command: None,
             title: "Node version too old for the bundler".to_string(),
             detail: format!("{reason}.\n\nSource: statecraft.yaml `node.version`"),
             suggestion: Some(if repo_bundler {
@@ -5705,6 +5761,7 @@ async fn install_deps(
             // agent chasing the wrong thing entirely.
             if e.kind() == std::io::ErrorKind::TimedOut {
                 return ImportError {
+                    command: None,
                     title: "Dependency install timed out".to_string(),
                     detail: format!(
                         "`{bin} install` in `{}` did not finish within {} minutes and was terminated.",
@@ -5978,6 +6035,7 @@ async fn run_install_command(
         let stderr = format!("`sh -c {command:?}`: {e}");
         let log_path = write_install_log(scratch, install_cwd, command, "", &stderr, &provenance);
         ImportError {
+            command: None,
             title: "Custom install command failed to spawn".to_string(),
             detail: stderr,
             suggestion: None,
@@ -6180,6 +6238,7 @@ async fn run_workspace_build_command(
         let stderr = format!("`sh -c {command:?}`: {e}");
         let log_path = write_workspace_build_log(scratch, install_cwd, command, "", &stderr);
         ImportError {
+            command: None,
             title: "Workspace build command failed to spawn".to_string(),
             detail: stderr,
             suggestion: None,
@@ -6213,6 +6272,7 @@ async fn run_workspace_build_command(
         // error is read from both streams.
         let excerpt = error_lines_excerpt(&combined);
         return Err(ImportError {
+            command: None,
             title: "Workspace build command failed".to_string(),
             detail: format!(
                 "`{command}` exited {:?} from `{}`\n\n{}",
@@ -6267,6 +6327,7 @@ fn classify_workspace_build_error(
         .collect::<Vec<_>>()
         .join("\n");
     Some(ImportError {
+        command: None,
         title: "Workspace subpackages aren't fully installed".to_string(),
         detail: format!(
             "`{command}` exited {:?} from `{}`. pnpm reports `Local package.json exists, \
@@ -6657,6 +6718,7 @@ fn classify_install_error(
         || (lower.contains("command failed") && lower.contains("node_modules"))
     {
         return ImportError {
+            command: None,
             title: "A dependency's install script failed to build".to_string(),
             detail,
             suggestion: Some(
@@ -6669,6 +6731,7 @@ fn classify_install_error(
 
     if lower.contains(".yarn/releases/") && lower.contains("enoent") {
         return ImportError {
+            command: None,
             title: "Yarn's pinned release binary is missing".to_string(),
             detail,
             suggestion: Some(
@@ -6692,6 +6755,7 @@ fn classify_install_error(
     // agent hits after being told to "try npm".
     if lower.contains("eunsupportedprotocol") && lower.contains("workspace:") {
         return ImportError {
+            command: None,
             title: "npm can't install a workspace: dependency".to_string(),
             detail,
             suggestion: Some(
@@ -6714,6 +6778,7 @@ fn classify_install_error(
         || (lower.contains("no package.json") && lower.contains("/"))
     {
         return ImportError {
+            command: None,
             title: "No package.json at install-cwd".to_string(),
             detail,
             suggestion: Some(
@@ -6741,6 +6806,7 @@ fn classify_install_error(
         })
     {
         return ImportError {
+            command: None,
             title: "Catalog dependencies did not resolve".to_string(),
             detail,
             suggestion: Some(
@@ -6756,6 +6822,7 @@ fn classify_install_error(
     // workspace:* protocol. Same general fix as catalog: deps.
     if lower.contains("workspace:") && lower.contains("not found") {
         return ImportError {
+            command: None,
             title: "workspace:* dep didn't resolve".to_string(),
             detail,
             suggestion: Some(
@@ -6778,6 +6845,7 @@ fn classify_install_error(
     // phrase is stable across versions.
     if lower.contains("this project is configured to use") {
         return ImportError {
+            command: None,
             title: "Repo's `packageManager` field blocks the override".to_string(),
             detail,
             suggestion: Some(
@@ -6807,6 +6875,7 @@ fn classify_install_error(
         || lower.contains("no matching version found for")
     {
         return ImportError {
+            command: None,
             title: "A dependency doesn't exist on the registry".to_string(),
             detail,
             suggestion: Some(
@@ -6840,6 +6909,7 @@ fn classify_install_error(
         || (lower.contains("command not found") && lower.contains("did you mean one of"))
     {
         return ImportError {
+            command: None,
             title: "Install command isn't valid for this package manager".to_string(),
             detail,
             suggestion: Some(format!(
@@ -6865,6 +6935,7 @@ fn classify_install_error(
     // `run_install_command`.
     if is_package_manager_store_corruption(stderr) {
         return ImportError {
+            command: None,
             title: format!("{pm}'s package store is corrupt on this machine"),
             detail: install_failure_excerpt(stderr),
             suggestion: Some(format!(
@@ -6897,6 +6968,7 @@ fn classify_install_error(
             ));
         }
         return ImportError {
+            command: None,
             title: format!("`{pm}` crashed inside its own code"),
             detail,
             suggestion: Some(suggestion),
@@ -6912,6 +6984,7 @@ fn classify_install_error(
     // whose "no such file or directory" match is broad enough to swallow this.
     if lower.contains("enoexec") || lower.contains("exec format error") {
         return ImportError {
+            command: None,
             title: format!("`{pm}` could not run the version this repo pins"),
             detail,
             suggestion: Some(
@@ -6937,6 +7010,7 @@ fn classify_install_error(
         || (lower.contains("not recognized") && lower.contains("command"))
     {
         return ImportError {
+            command: None,
             title: format!("`{pm}` not installed on this machine"),
             detail,
             suggestion: Some(format!(
@@ -6954,6 +7028,7 @@ fn classify_install_error(
     if lower.contains("e401") || lower.contains("eneedauth") || lower.contains("401 unauthorized")
     {
         return ImportError {
+            command: None,
             title: "Registry auth required".to_string(),
             detail,
             suggestion: Some(format!(
@@ -6998,6 +7073,7 @@ fn classify_install_error(
     // the version mismatch.
     if lower.contains("does not satisfy the required version") {
         return ImportError {
+            command: None,
             title: "Repo pins a Node version the daemon doesn't have".to_string(),
             detail,
             suggestion: Some(
@@ -7024,6 +7100,7 @@ fn classify_install_error(
     // benign on macOS / Linux dev machines.
     if lower.contains(".yarn-tarball.tgz") && lower.contains("enoent") {
         return ImportError {
+            command: None,
             title: "Yarn 1 cache miss on a platform-optional dep".to_string(),
             detail,
             suggestion: Some(
@@ -7055,6 +7132,7 @@ fn classify_install_error(
         && lower.contains("matches")
     {
         return ImportError {
+            command: None,
             title: "npm 11 arborist bug (Link.matches null)".to_string(),
             detail,
             suggestion: Some(
@@ -7088,6 +7166,7 @@ fn classify_install_error(
     // `is_npm11_ruleset_bug`.
     if pm == "npm" && is_npm11_ruleset_bug(stderr) {
         return ImportError {
+            command: None,
             title: "npm 11 resolver bug (ruleset undefined)".to_string(),
             detail,
             suggestion: Some(
@@ -7116,6 +7195,7 @@ fn classify_install_error(
         || (lower.contains("while persisting") && lower.contains("symlink"))
     {
         return ImportError {
+            command: None,
             title: "Stale workspace symlinks in node_modules".to_string(),
             detail,
             suggestion: Some(
@@ -7135,6 +7215,7 @@ fn classify_install_error(
     // Postinstall script blew up.
     if lower.contains("elifecycle") || lower.contains("postinstall") {
         return ImportError {
+            command: None,
             title: "Postinstall script failed".to_string(),
             detail,
             suggestion: Some(
@@ -7159,6 +7240,7 @@ fn classify_install_error(
         if let Some(wanted) = pnpm_wanted_engines(&lower) {
             if let Some(version) = wanted.get("pnpm").filter(|_| !wanted.contains_key("node")) {
                 return ImportError {
+                    command: None,
                     title: "Repo pins a pnpm version".to_string(),
                     detail,
                     suggestion: Some(
@@ -7180,6 +7262,7 @@ fn classify_install_error(
             }
         }
         return ImportError {
+            command: None,
             title: "Repo pins a Node version the daemon doesn't have".to_string(),
             detail,
             suggestion: Some(
@@ -7207,6 +7290,7 @@ fn classify_install_error(
         || (lower.contains("\"packagemanager\"") && lower.contains("corepack"))
     {
         return ImportError {
+            command: None,
             title: "Repo's packageManager field needs Corepack".to_string(),
             detail,
             suggestion: Some(
@@ -7289,6 +7373,7 @@ fn classify_install_error(
             .to_string()
     };
     ImportError {
+        command: None,
         title: fallback_title.to_string(),
         detail,
         suggestion: Some(fallback_suggestion),
@@ -7387,6 +7472,7 @@ async fn run_vite_build(
     .map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
             ImportError {
+                command: None,
                 title: "Vite build timed out".to_string(),
                 detail: format!(
                     "Vite build did not finish within {VITE_BUILD_TIMEOUT:?}. \
@@ -7463,6 +7549,7 @@ async fn run_vite_build(
                 )
             };
             ImportError {
+                command: None,
                 title: "Vite build failed".to_string(),
                 detail,
                 suggestion: Some(
@@ -7635,6 +7722,7 @@ pub fn resolve_install_cwd(repo_root: &Path, rel: Option<&str>) -> Result<PathBu
         Some(rel) => {
             let abs = repo_root.join(rel);
             abs.canonicalize().map_err(|e| ImportError {
+                command: None,
                 title: "Install cwd no longer exists".to_string(),
                 detail: format!(
                     "The sidecar's `installCwd` (`{rel}`) resolved to `{}` but: {e}",
@@ -8155,6 +8243,7 @@ async fn build_legacy_bundle(
             TailwindMode::None => unreachable!(),
         };
         return Err(ImportError {
+            command: None,
             title: "Tailwind mode set but no globals CSS path configured".to_string(),
             detail: format!(
                 "The manifest's `tailwind.build.mode` is `{mode_label}` but `globalsCss` is \
@@ -8175,6 +8264,7 @@ async fn build_legacy_bundle(
     }
     if matches!(tailwind_mode, TailwindMode::V3) && tailwind_config.is_none() {
         return Err(ImportError {
+            command: None,
             title: "Tailwind v3 set but no tailwind.config.* path configured".to_string(),
             detail:
                 "The manifest's `tailwind.build.mode` is `v3` but `config` is empty. \
@@ -8204,6 +8294,7 @@ async fn build_legacy_bundle(
         Some(engine_spec) => {
             if !engine_spec.framework.permits(spec.framework) {
                 return Err(ImportError {
+                    command: None,
                     title: format!(
                         "CSS engine `{}` doesn't support {} projects",
                         engine_spec.display,
@@ -8233,6 +8324,7 @@ async fn build_legacy_bundle(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| ImportError {
+                        command: None,
                         title: "Panda CSS engine selected but no panda.config.* path configured"
                             .to_string(),
                         detail:
@@ -8252,6 +8344,7 @@ async fn build_legacy_bundle(
                     })?;
                 let abs = spec.repo_root.join(path);
                 let canonical = abs.canonicalize().map_err(|e| ImportError {
+                    command: None,
                     title: "Panda config path doesn't resolve".to_string(),
                     detail: format!(
                         "The manifest's `pandaConfig` (`{path}`) resolved to `{}` but: {e}",
@@ -8428,6 +8521,7 @@ async fn build_legacy_bundle(
     let build_log = spec.scratch.join("build.log");
 
     let js_bytes = fs::read(&js_path).map_err(|e| ImportError {
+        command: None,
         title: "Bundle output missing".to_string(),
         detail: format!(
             "Expected {} but Vite produced nothing: {e}",
@@ -8497,6 +8591,7 @@ async fn build_legacy_bundle(
                  preflight reset — an empty result means Tailwind never ran"
             };
             return Err(ImportError {
+                command: None,
                 title: "Tailwind build produced no utility CSS".to_string(),
                 detail: format!(
                     "`tailwind.build.mode` is `{mode_label}` but {why}. Usual causes: Vite \
@@ -8558,6 +8653,7 @@ async fn build_legacy_bundle(
                 )
             };
             return Err(ImportError {
+                command: None,
                 title: "CSS shipped unprocessed Tailwind directives".to_string(),
                 detail: format!(
                     "The built CSS still contains raw Tailwind directives ({list}) that the \
@@ -8698,6 +8794,7 @@ async fn build_legacy_bundle(
     let dist_dir = spec.scratch.join("dist");
     let mut assets: Vec<BundleAsset> = Vec::new();
     collect_bundle_assets(&dist_dir, &dist_dir, &mut assets).map_err(|e| ImportError {
+        command: None,
         title: "Could not read build output".to_string(),
         detail: format!("Failed to enumerate {}: {e}", dist_dir.display()),
         suggestion: Some(
@@ -8825,10 +8922,10 @@ pub(super) async fn install_phase(
         // Nothing declares one: stop and say where to declare it.
         let mut toolchain = resolve_toolchain(install_cwd, &spec.install)?;
         // Make sure the package manager can run before it is spawned,
-        // provisioning Corepack on demand when the bare binary is missing
-        // (for example a yarn repo on a machine with no yarn and a Node that
-        // no longer bundles Corepack). May flip `toolchain.corepack`.
-        preflight_package_manager(&mut toolchain, install_cwd).await;
+        // routing the install through Corepack when the bare binary is missing.
+        // Stops, offering `npm install -g corepack`, when Corepack is missing
+        // too. May flip `toolchain.corepack`.
+        preflight_package_manager(&mut toolchain, install_cwd).await?;
         tracing::info!(
             "[bundler] running {} install in {} (run_install_scripts={}; force_for_workspace_build={})",
             toolchain.package_manager.binary(),
@@ -8876,6 +8973,7 @@ pub(super) async fn workspace_build_phase(
         if spec.install.leave_repo_unchanged {
             if !spec.entry_abs.exists() && spec.entry_source.is_none() {
                 return Err(ImportError {
+                    command: None,
                     title: FOLDER_SETUP_NEEDED_TITLE.to_string(),
                     detail: format!(
                         "The build entry {} does not exist. `{cmd}` makes it, and Statecraft does not \
@@ -8908,6 +9006,7 @@ pub(super) async fn workspace_build_phase(
                 .to_string_lossy()
                 .replace('\\', "/");
             return Err(ImportError {
+                command: None,
                 title: "Build entry missing after the workspace build".to_string(),
                 detail: format!(
                     "`{cmd}` finished, but `{entry_rel}` still doesn't exist.",
@@ -8941,6 +9040,7 @@ pub(super) async fn workspace_build_phase(
             let resolved = spec.repo_root.join(alias_path);
             if !resolved.exists() {
                 return Err(ImportError {
+                    command: None,
                     title: format!("Alias `{}` points at nothing", alias.name),
                     detail: format!(
                         "`{cmd}` finished, but `{}` (from `aliases:`) still doesn't exist.",
@@ -15596,6 +15696,34 @@ mod leave_repo_unchanged_tests {
         write(repo, "node_modules/react/package.json", "{}");
         install_phase(&spec, repo, false, None).await.unwrap();
         assert!(!repo.join("node_modules/.package-lock.json").exists());
+    }
+
+    #[test]
+    fn setup_errors_offer_only_commands_from_declared_sources() {
+        use crate::setup_command::SetupCommandSource;
+        let tmp = tempfile::tempdir().unwrap();
+        let install = InstallOverrides {
+            package_manager: Some(PackageManager::Pnpm),
+            workspace_build_command: Some("pnpm -r build".into()),
+            ..Default::default()
+        };
+        let offered = folder_setup_error(tmp.path(), &install).command.expect("offers the install");
+        assert_eq!(offered.command, "pnpm install", "the workspace build is shown, not offered");
+        assert_eq!(offered.cwd, tmp.path());
+        assert_eq!(offered.source, SetupCommandSource::PackageManager);
+
+        let custom = InstallOverrides { install_command: Some("make deps".into()), ..install };
+        let offered = folder_setup_error(tmp.path(), &custom).command.unwrap();
+        assert_eq!((offered.command.as_str(), offered.source), ("make deps", SetupCommandSource::InstallCommand));
+
+        // Nothing declared: nothing to offer.
+        assert!(folder_setup_error(tmp.path(), &InstallOverrides::default()).command.is_none());
+
+        let err = corepack_missing_error(tmp.path(), PackageManager::Yarn);
+        assert_eq!(err.title, COREPACK_MISSING_TITLE);
+        let offered = err.command.unwrap();
+        assert_eq!(offered.command, "npm install -g corepack");
+        assert_eq!(offered.source, SetupCommandSource::Corepack);
     }
 
     #[tokio::test]
