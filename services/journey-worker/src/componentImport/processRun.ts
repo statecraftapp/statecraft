@@ -56,6 +56,7 @@ import { locateComponentSource } from './locate.js';
 import { recordFailure } from '../failRun.js';
 import { isCancelStateError } from '../convexClient.js';
 import { cancelRequested, endCancelled, watchForCancel } from './cancel.js';
+import { componentImportOutcome } from './outcome.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
 import {
   buildComponentInlineSystemPrompt,
@@ -298,6 +299,8 @@ export async function processComponentImportRun(
     });
 
     await client.updateRun(serviceToken, runId, { currentPhase: 'inlining' });
+    // The frames before the agent runs, to tell whether it built anything.
+    const statesBefore = JSON.stringify(parseMutatorBody(mutator).states);
     const result = await runAgent({
       anthropicApiKey: runApiKey,
       mode: 'extract',
@@ -333,10 +336,19 @@ export async function processComponentImportRun(
       await renderCheck(client, serviceToken, runId, turnIndex, parsedDs, mutator);
     }
 
-    await client.updateRun(serviceToken, runId, {
-      status: 'idle',
-      currentPhase: result.cancelled ? 'cancelled' : 'inlined',
+    const outcome = componentImportOutcome({
+      cancelled: result.cancelled,
+      componentName: run.componentName,
+      statesBefore,
+      statesAfter: JSON.stringify(parseMutatorBody(mutator).states),
+      agentSummary: result.summary,
     });
+    if (outcome.kind === 'failed') {
+      log.info('component-import run built nothing', { runId: run._id, iterations: result.iterations });
+      await fail(client, serviceToken, runId, turnIndex, outcome.phase, outcome.message);
+      return;
+    }
+    await client.updateRun(serviceToken, runId, { status: 'idle', currentPhase: outcome.phase });
   } catch (err) {
     // A cancel that landed between the checks above makes the next status
     // write fail with a `cancel-state-transition` CONFLICT. End the run as
