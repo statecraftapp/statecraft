@@ -2905,6 +2905,66 @@ fn cmd_local_resolve_folder(design_system_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether a planned file is new to the folder: the worker marked it as one,
+/// or nothing is at its path yet. The approval screen for a code handoff uses
+/// the same rule.
+fn planned_file_is_new(root: &Path, f: &statecraft_sync_core::folder_apply::PlannedFile) -> bool {
+    f.create || std::fs::symlink_metadata(root.join(&f.rel)).is_err()
+}
+
+/// "1 changed file, 2 new files", as the approval screen counts them.
+fn apply_confirm_summary(new: usize, changed: usize) -> String {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    format!("{changed} changed file{}, {new} new file{}", plural(changed), plural(new))
+}
+
+/// The `confirm {…}` frame `statecraft local apply-folder` prints before it
+/// writes. `newFiles` lists the new files again, so the prompt can mark them.
+fn apply_confirm_frame(
+    label: &str,
+    root: &Path,
+    files: &[statecraft_sync_core::folder_apply::PlannedFile],
+) -> serde_json::Value {
+    let paths: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+    let new_files: Vec<&str> = files
+        .iter()
+        .filter(|f| planned_file_is_new(root, f))
+        .map(|f| f.rel.as_str())
+        .collect();
+    let summary = apply_confirm_summary(new_files.len(), files.len() - new_files.len());
+    serde_json::json!({
+        "label": label,
+        "files": paths,
+        "newFiles": new_files,
+        "summary": summary,
+    })
+}
+
+/// The same confirmation for a person in a terminal, with each new file
+/// marked "(new)".
+fn apply_confirm_text(
+    label: &str,
+    root: &Path,
+    files: &[statecraft_sync_core::folder_apply::PlannedFile],
+) -> String {
+    let new = files.iter().filter(|f| planned_file_is_new(root, f)).count();
+    let mut out = format!(
+        "Statecraft wants to write {} file{} into {label}: {}.\n",
+        files.len(),
+        if files.len() == 1 { "" } else { "s" },
+        apply_confirm_summary(new, files.len() - new),
+    );
+    for f in files {
+        if planned_file_is_new(root, f) {
+            out.push_str(&format!("  {} (new)\n", f.rel));
+        } else {
+            out.push_str(&format!("  {}\n", f.rel));
+        }
+    }
+    out.push_str("Type approve and press Enter to write them. Anything else cancels.");
+    out
+}
+
 /// `statecraft local apply-folder`: the browser's counterpart to the desktop
 /// app's `start_component_apply`.
 ///
@@ -2954,22 +3014,21 @@ async fn cmd_local_apply_folder(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "folder".to_string());
 
+    let confirm_root = root.clone();
     let confirm: statecraft_sync_core::folder_apply::ConfirmApply = std::sync::Arc::new(
         move |files: Vec<statecraft_sync_core::folder_apply::PlannedFile>| {
             let label = folder_label.clone();
+            let root = confirm_root.clone();
             Box::pin(async move {
-                let paths: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
-                // New files are listed again on their own, so the prompt can
-                // mark them as new.
-                let new_files: Vec<String> =
-                    files.iter().filter(|f| f.create).map(|f| f.rel.clone()).collect();
-                let payload = serde_json::json!({
-                    "label": label,
-                    "files": paths,
-                    "newFiles": new_files,
-                });
+                use std::io::IsTerminal as _;
+                let payload = apply_confirm_frame(&label, &root, &files);
                 println!("confirm {payload}");
                 let _ = std::io::stdout().flush();
+                // A person running the command in a terminal reads the list
+                // with each new file marked, rather than the JSON frame.
+                if std::io::stdin().is_terminal() {
+                    eprintln!("{}", apply_confirm_text(&label, &root, &files));
+                }
                 tokio::task::spawn_blocking(|| {
                     let mut line = String::new();
                     match std::io::stdin().read_line(&mut line) {
@@ -10511,6 +10570,39 @@ fn cmd_local_stack_status(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn planned(rel: &str, create: bool) -> statecraft_sync_core::folder_apply::PlannedFile {
+        statecraft_sync_core::folder_apply::PlannedFile {
+            rel: rel.to_string(),
+            sha256_before: String::new(),
+            sha256_after: String::new(),
+            bytes: 1,
+            create,
+        }
+    }
+
+    #[test]
+    fn the_folder_apply_confirmation_marks_new_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/App.tsx"), b"app").unwrap();
+        let files = vec![
+            planned("src/App.tsx", false),
+            planned("src/assets/hero.png", true),
+            planned("src/Checkout.tsx", false),
+        ];
+        let frame = apply_confirm_frame("twenty-ui", dir.path(), &files);
+        assert_eq!(frame["files"], serde_json::json!(["src/App.tsx", "src/assets/hero.png", "src/Checkout.tsx"]));
+        assert_eq!(frame["newFiles"], serde_json::json!(["src/assets/hero.png", "src/Checkout.tsx"]));
+        assert_eq!(frame["summary"], "1 changed file, 2 new files");
+
+        let text = apply_confirm_text("twenty-ui", dir.path(), &files);
+        assert!(text.starts_with("Statecraft wants to write 3 files into twenty-ui: 1 changed file, 2 new files.\n"), "{text}");
+        assert!(text.contains("\n  src/App.tsx\n"), "{text}");
+        assert!(text.contains("\n  src/assets/hero.png (new)\n"), "{text}");
+        assert!(text.contains("\n  src/Checkout.tsx (new)\n"), "{text}");
+        assert!(text.ends_with("Type approve and press Enter to write them. Anything else cancels."), "{text}");
+    }
 
     #[test]
     fn project_check_json_says_the_render_ran_in_node() {
