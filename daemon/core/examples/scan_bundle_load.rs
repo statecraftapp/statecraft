@@ -55,7 +55,7 @@ async fn main() {
             .unwrap_or_else(|| arg.clone());
 
         let framework = Framework::from_str_or_default(std::env::var("STATECRAFT_FRAMEWORK").ok().as_deref());
-        match check_bundle(&path, &defines, &[], framework).await {
+        match check_bundle(&path, &defines, &[], framework, None).await {
             Outcome::InfraError { reason } => {
                 broken += 1;
                 println!("{label:<24} COULD NOT RUN — {reason}");
