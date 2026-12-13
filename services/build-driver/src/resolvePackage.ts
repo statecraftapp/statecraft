@@ -23,6 +23,11 @@ export function readPackageJson(dir: string): Record<string, unknown> {
 
 const NODE_CONDITIONS = ['node', 'import', 'module', 'default'];
 
+// The conditions a browser build resolves with, such as Vite's dependency
+// pre-bundling. A package can point `node` at a CommonJS file and `import` at
+// an ES module, and the two files can export different names.
+const BROWSER_CONDITIONS = ['browser', 'import', 'module', 'default'];
+
 /** Pick a target out of a package `exports` value for the given conditions. */
 function pickTarget(value: unknown, conditions: string[]): string | null {
   if (typeof value === 'string') return value;
@@ -46,6 +51,18 @@ function pickTarget(value: unknown, conditions: string[]): string | null {
 
 /** Resolve the ES module entry file of an installed package for Node. */
 export function resolveNodeEntry(pkgDir: string, subpath = '.'): string {
+  return resolveEntry(pkgDir, subpath, NODE_CONDITIONS);
+}
+
+/**
+ * Resolve the entry file a browser build uses. Vite's dev server serves this
+ * file, so its export names are the ones a frame can import.
+ */
+export function resolveBrowserEntry(pkgDir: string, subpath = '.'): string {
+  return resolveEntry(pkgDir, subpath, BROWSER_CONDITIONS);
+}
+
+function resolveEntry(pkgDir: string, subpath: string, conditions: string[]): string {
   const pkg = readPackageJson(pkgDir);
   const exportsField = pkg.exports as unknown;
   if (exportsField !== undefined) {
@@ -55,7 +72,7 @@ export function resolveNodeEntry(pkgDir: string, subpath = '.'): string {
       !Array.isArray(exportsField) &&
       Object.keys(exportsField).some((k) => k.startsWith('.'));
     const entry = isSubpathMap ? (exportsField as Record<string, unknown>)[subpath] : exportsField;
-    const target = pickTarget(entry, NODE_CONDITIONS);
+    const target = pickTarget(entry, conditions);
     if (target) return path.join(pkgDir, target);
   }
   if (subpath !== '.') return path.join(pkgDir, subpath);

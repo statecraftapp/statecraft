@@ -11,7 +11,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { DEFAULT_VUE_VERSION, HOST_PEERS } from '../../../src/adapters/hostPeers';
 import { peerFileStem } from './entry';
-import { findPackageDir, majorOf, readPackageJson, resolveNodeEntry } from './resolvePackage';
+import { findPackageDir, majorOf, readPackageJson, resolveBrowserEntry, resolveNodeEntry } from './resolvePackage';
 
 /**
  * Specifiers the bundle may provide to a React frame: every React host peer
@@ -243,6 +243,13 @@ export async function writeExplicitFacades(plan: PeerPlan, configRoot: string): 
  * of each package there, which Node cannot import to read its names. So read
  * the names from the package through Node, and leave the bare import for Vite
  * to rewrite.
+ *
+ * The names come from the file a browser build resolves, because Vite
+ * pre-bundles that file. Node's own entry can export different names.
+ * react-router-dom 7 points its `node` condition at a CommonJS file, which
+ * Node imports with a `default` export. Its `import` condition is an ES module
+ * with no default. A facade that re-exports `default` from Vite's copy is
+ * refused by the browser: "does not provide an export named 'default'".
  */
 export function devPeerFacadePlugin(plan: PeerPlan, configRoot: string) {
   const byFile = new Map<string, string>();
@@ -260,7 +267,7 @@ export function devPeerFacadePlugin(plan: PeerPlan, configRoot: string) {
       try {
         if (!pkgDir) throw new Error('not installed');
         const subpath = specifier === name ? '.' : `.${specifier.slice(name.length)}`;
-        const ns = (await import(pathToFileURL(resolveNodeEntry(pkgDir, subpath)).href)) as Record<string, unknown>;
+        const ns = (await import(pathToFileURL(resolveBrowserEntry(pkgDir, subpath)).href)) as Record<string, unknown>;
         names = Object.keys(ns).filter((k) => k !== 'default' && k !== '__esModule' && IDENT.test(k));
         hasDefault = 'default' in ns;
       } catch {

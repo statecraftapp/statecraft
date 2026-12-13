@@ -541,6 +541,7 @@ function readPackageJson(dir) {
   return JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
 }
 const NODE_CONDITIONS = ["node", "import", "module", "default"];
+const BROWSER_CONDITIONS = ["browser", "import", "module", "default"];
 function pickTarget(value, conditions) {
   if (typeof value === "string") return value;
   if (Array.isArray(value)) {
@@ -561,12 +562,18 @@ function pickTarget(value, conditions) {
   return null;
 }
 function resolveNodeEntry(pkgDir, subpath = ".") {
+  return resolveEntry(pkgDir, subpath, NODE_CONDITIONS);
+}
+function resolveBrowserEntry(pkgDir, subpath = ".") {
+  return resolveEntry(pkgDir, subpath, BROWSER_CONDITIONS);
+}
+function resolveEntry(pkgDir, subpath, conditions) {
   const pkg = readPackageJson(pkgDir);
   const exportsField = pkg.exports;
   if (exportsField !== void 0) {
     const isSubpathMap = exportsField !== null && typeof exportsField === "object" && !Array.isArray(exportsField) && Object.keys(exportsField).some((k) => k.startsWith("."));
     const entry = isSubpathMap ? exportsField[subpath] : exportsField;
-    const target2 = pickTarget(entry, NODE_CONDITIONS);
+    const target2 = pickTarget(entry, conditions);
     if (target2) return path.join(pkgDir, target2);
   }
   if (subpath !== ".") return path.join(pkgDir, subpath);
@@ -738,7 +745,7 @@ function devPeerFacadePlugin(plan, configRoot) {
       try {
         if (!pkgDir) throw new Error("not installed");
         const subpath = specifier === name ? "." : `.${specifier.slice(name.length)}`;
-        const ns = await import(pathToFileURL(resolveNodeEntry(pkgDir, subpath)).href);
+        const ns = await import(pathToFileURL(resolveBrowserEntry(pkgDir, subpath)).href);
         names = Object.keys(ns).filter((k) => k !== "default" && k !== "__esModule" && IDENT.test(k));
         hasDefault = "default" in ns;
       } catch {
