@@ -183,6 +183,13 @@ export interface OutboundProcessorDescriptor<Run> {
    */
   getRepoRef: (run: Run) => RepoRef | null;
   /**
+   * True when this run only reads the repository, such as a plan for
+   * Markdown, Linear or Notion. Such a run clones with no token first and
+   * asks for a credential only when the host refuses the read. Omitted means
+   * the run writes, so it needs a credential before it clones.
+   */
+  readsOnly?: (run: Run) => boolean;
+  /**
    * Overrides the default "read the project out of its Y.Doc" step.
    *
    * Every other outbound family is one run, one project. The preview build is
@@ -241,6 +248,15 @@ export interface OutboundProcessorDescriptor<Run> {
     run: Run,
   ) => Promise<{ ok: false; phase: string; message: string } | { ok: true; extras: unknown }>;
   convex: OutboundRunConvex;
+}
+
+/**
+ * True when a clone failed because the host wants a sign-in: it hid the
+ * repository, refused the request or rejected the credential. A read-only run
+ * then retries with the user's credential.
+ */
+export function isSignInCloneError(err: unknown): boolean {
+  return err instanceof RepoCloneError && (err.kind === 'not_found' || err.kind === 'auth_failed' || err.kind === 'forbidden');
 }
 
 export async function runOutboundProcessor<Run extends { _id: string; attemptId?: string }>(
@@ -388,9 +404,6 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
         return;
       }
     } else {
-    // Resolve the repo credential. Mandatory for the outbound families:
-    // publishing the issue / opening the PR needs it, so unlike the import
-    // families there is no anonymous fallback.
     const repoRef = desc.getRepoRef(run);
     repoRefForTools = repoRef;
     const target = cloneTargetFor(repoRef);
@@ -398,72 +411,96 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
       await fail('bad_repo_spec', 'This run has no repository to clone.');
       return;
     }
-    const credentialResult = await convex.getRepoCredential();
-    if (!credentialResult) {
-      await fail(
-        'repo_not_connected',
-        target.host === githubHost()
-          ? noGithubCredentialMessage(await convex.githubAppConfigured())
-          : `You have not connected ${target.host}. Add a credential under Account → Integrations. Then try again.`,
-      );
-      return;
-    }
-    if (credentialResult.requiresReconnect || !credentialResult.accessToken) {
-      const reason = 'reason' in credentialResult && credentialResult.reason
-        ? credentialResult.reason
-        : 'suspended';
-      // When Convex could introspect the token it tells us exactly which
-      // permissions are missing, unlike every family's generic
-      // GitHub-App-worded message, which sends a GitLab user to a page that
-      // doesn't exist for them.
-      const missing =
-        'missingPermissions' in credentialResult ? credentialResult.missingPermissions : undefined;
-      const message =
-        reason === 'needs_write'
-          ? missing?.length
-            ? `Your ${target.host} token is missing ${describeGitlabPermissions(missing)}. Re-mint it with those permissions on this project, reconnect it under Account → Integrations, then retry.`
-            : target.host === githubHost() && credentialResult.scope === 'connection'
-              ? 'Your GitHub token can only read this repository. Replace it under Account → Integrations → GitHub access with a token that can write, then retry.'
-              : desc.needsWriteMessage
-          : reason === 'repo_not_in_install'
-            ? 'This repository isn\'t included in the Statecraft GitHub App installation. Add it under Account → Integrations → "Manage on GitHub", then retry.'
-            : reason === 'reconnect'
-              ? `Your ${target.host} credential stopped working. Reconnect it under Account → Integrations, then retry.`
-              : reason === 'insecure_http'
-                ? `${insecureHttpTokenMessage(gitHostName(target.host))} Change the host under Account → Integrations, then retry.`
-                : "Statecraft's GitHub App installation is suspended. Re-enable it on GitHub and retry.";
-      await fail(`repo_${reason}`, message);
-      return;
-    }
-    accessToken = credentialResult.accessToken;
-    credentialScope = credentialResult.scope;
+    const refs = desc.resolveCloneRefs(run);
+    // Clone `refs.primary`, falling back to `refs.fallback` when the primary
+    // ref is missing (export's work-branch to base degrade).
+    const cloneWith = async (credential: ReturnType<typeof credentialFrom>): Promise<ClonedRepo> => {
+      const clone = (ref: string | undefined) =>
+        shallowCloneRepo({ ...target, ref, credential, runId: `${prefix}-${runId}` });
+      try {
+        return await clone(refs.primary);
+      } catch (err) {
+        const branchMissing =
+          err instanceof RepoCloneError && (err.kind === 'ref_not_found' || err.kind === 'not_found');
+        if (refs.fallback === undefined || refs.fallback === refs.primary || !branchMissing) throw err;
+        log.warn(`${prefix}: primary-ref clone failed, falling back`, { runId, primary: refs.primary });
+        return clone(refs.fallback);
+      }
+    };
     const pre = desc.precheck(run);
     if (pre) {
       await fail(pre.phase, pre.message);
       return;
     }
-    // Clone read-only (proposal) / clone the work branch with a base fallback
-    // (export).
-    await updateRun({ status: 'cloning_repo', currentPhase: 'cloning_repo' });
-    const refs = desc.resolveCloneRefs(run);
-    const credential = credentialFrom(credentialResult);
-    const clone = (ref: string | undefined) =>
-      shallowCloneRepo({ ...target, ref, credential, runId: `${prefix}-${runId}` });
-    try {
-      cloned = await clone(refs.primary);
-    } catch (err) {
-      const branchMissing =
-        err instanceof RepoCloneError && (err.kind === 'ref_not_found' || err.kind === 'not_found');
-      if (refs.fallback !== undefined && refs.fallback !== refs.primary && branchMissing) {
-        log.warn(`${prefix}: primary-ref clone failed, falling back`, { runId, primary: refs.primary });
-        try {
-          cloned = await clone(refs.fallback);
-        } catch (err2) {
-          const message = err2 instanceof RepoCloneError ? err2.message : `Clone failed: ${String(err2)}`;
-          await fail('clone_failed', message);
+    // A run that only reads tries the clone with no token first, so a public
+    // repository needs no credential.
+    let anonymous: ClonedRepo | null = null;
+    const readsOnly = desc.readsOnly?.(run) ?? false;
+    if (readsOnly) {
+      await updateRun({ status: 'cloning_repo', currentPhase: 'cloning_repo' });
+      try {
+        anonymous = await cloneWith(null);
+      } catch (err) {
+        if (!isSignInCloneError(err)) {
+          await fail('clone_failed', err instanceof RepoCloneError ? err.message : `Clone failed: ${String(err)}`);
           return;
         }
-      } else {
+        log.info(`${prefix}: clone with no token was refused; using the credential`, { runId });
+      }
+    }
+    if (anonymous) {
+      cloned = anonymous;
+    } else {
+      // Resolve the repo credential. A run that writes needs it to publish
+      // the issue or open the PR. A run that only reads needs it when the
+      // host refused the read with no token.
+      const credentialResult = await convex.getRepoCredential();
+      if (!credentialResult) {
+        const refused = readsOnly ? `${target.host} would not let Statecraft read this repository without signing in. ` : '';
+        await fail(
+          'repo_not_connected',
+          refused +
+            (target.host === githubHost()
+              ? noGithubCredentialMessage(await convex.githubAppConfigured())
+              : `You have not connected ${target.host}. Add a credential under Account → Integrations. Then try again.`),
+        );
+        return;
+      }
+      if (credentialResult.requiresReconnect || !credentialResult.accessToken) {
+        const reason = 'reason' in credentialResult && credentialResult.reason
+          ? credentialResult.reason
+          : 'suspended';
+        // When Convex could introspect the token it tells us exactly which
+        // permissions are missing, unlike every family's generic
+        // GitHub-App-worded message, which sends a GitLab user to a page that
+        // doesn't exist for them.
+        const missing =
+          'missingPermissions' in credentialResult ? credentialResult.missingPermissions : undefined;
+        const message =
+          reason === 'needs_write'
+            ? missing?.length
+              ? `Your ${target.host} token is missing ${describeGitlabPermissions(missing)}. Re-mint it with those permissions on this project, reconnect it under Account → Integrations, then retry.`
+              : target.host === githubHost() && credentialResult.scope === 'connection'
+                ? 'Your GitHub token can only read this repository. Replace it under Account → Integrations → GitHub access with a token that can write, then retry.'
+                : desc.needsWriteMessage
+            : reason === 'repo_not_in_install'
+              ? 'This repository isn\'t included in the Statecraft GitHub App installation. Add it under Account → Integrations → "Manage on GitHub", then retry.'
+              : reason === 'reconnect'
+                ? `Your ${target.host} credential stopped working. Reconnect it under Account → Integrations, then retry.`
+                : reason === 'insecure_http'
+                  ? `${insecureHttpTokenMessage(gitHostName(target.host))} Change the host under Account → Integrations, then retry.`
+                  : "Statecraft's GitHub App installation is suspended. Re-enable it on GitHub and retry.";
+        await fail(`repo_${reason}`, message);
+        return;
+      }
+      accessToken = credentialResult.accessToken;
+      credentialScope = credentialResult.scope;
+      // Clone read-only (proposal) / clone the work branch with a base fallback
+      // (export).
+      await updateRun({ status: 'cloning_repo', currentPhase: 'cloning_repo' });
+      try {
+        cloned = await cloneWith(credentialFrom(credentialResult));
+      } catch (err) {
         const message = err instanceof RepoCloneError ? err.message : `Clone failed: ${String(err)}`;
         await fail('clone_failed', message);
         return;

@@ -157,15 +157,11 @@ export async function assertGithubInstall(
  * object to store (issue #207). The one create-time gate for both outbound
  * families and both arms.
  *
- * GitHub keeps its mandatory-install gate — publishing an issue or opening a PR
- * needs an installation token, so there is no point queueing a run without one.
- * The `git` arm's equivalent gate lives in `assertGitRepoSource`, which checks
- * the host is safe and the credential exists.
- *
- * This runs for every destination, including the ones that do not write, because
- * the repo is always cloned to ground the plan. That is what made Linear, Notion
- * and Markdown unreachable for a GitLab user before this: nothing about those
- * destinations needed GitHub, only the grounding clone did.
+ * A GitHub run that writes needs GitHub access before it is queued: publishing
+ * an issue or opening a PR needs a token. A GitHub run that only reads the repo
+ * does not, because a public repository clones with no token. The `git` arm's
+ * gate lives in `assertGitRepoSource`, which checks the host is safe and the
+ * credential exists.
  */
 export async function resolveOutboundRepoSource(
   ctx: MutationCtx,
@@ -214,8 +210,20 @@ export async function resolveOutboundRepoSource(
   if (!parsed) {
     throwAppError('VALIDATION', { resource: opts.resource, hint: 'bad-repo-spec' });
   }
-  await assertGithubInstall(ctx, userId, parsed!.owner, opts);
+  if (requiresGithubAccessAtCreate(opts)) {
+    await assertGithubInstall(ctx, userId, parsed!.owner, opts);
+  }
   return { kind: 'github', repo: `${parsed!.owner}/${parsed!.repo}`, ref };
+}
+
+/**
+ * Whether a GitHub run needs GitHub access before it is queued. Only a run
+ * that writes to the repository does. A run that only reads it, such as a
+ * Markdown plan, clones with no token first, and the worker asks for a token
+ * only when GitHub refuses the read (`runOutboundProcessor.ts`).
+ */
+export function requiresGithubAccessAtCreate(opts: { writes: boolean }): boolean {
+  return opts.writes;
 }
 
 // The DS scope projection returned by both modules' `getDsForRun`. It lets the

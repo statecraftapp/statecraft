@@ -91,6 +91,9 @@ export async function processProposalRun(
     isRefinement: (r) => r.issueNumber !== undefined || r.planMarkdown !== undefined,
     precheck: () => null,
     getRepoRef: (r) => toRepoRef(r.repoSource),
+    // Only a GitHub issue writes to the repository. Markdown, Linear and
+    // Notion plans read it, so a public repository needs no token.
+    readsOnly: (r) => (r.destination?.kind ?? 'github-issue') !== 'github-issue',
     resolveCloneRefs: (r) => ({ primary: r.repoSource.ref }),
     // A collective component handoff (issue #164) reads N component projects
     // into one design; anything else keeps the envelope's single-project
