@@ -33,7 +33,10 @@
 //! `statecraft.yaml` declares in the copy ([`run_build_check`]). On macOS it
 //! runs under `sandbox-exec`, which refuses writes outside the copy and the
 //! check's own temporary folder, including writes through the
-//! `node_modules` links. Where no such sandbox is available, the command
+//! `node_modules` links. The sandbox also refuses network access and the
+//! tools that start processes outside it, and the command gets no
+//! credentials from Statecraft's environment ([`BUILD_CHECK_PROFILE`]).
+//! Where no such sandbox is available, the command
 //! does not run and the user is shown it to run after approval.
 
 use std::collections::{BTreeMap, HashSet};
@@ -483,11 +486,22 @@ pub enum BuildCheckOutcome {
 #[cfg(target_os = "macos")]
 const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
-/// The sandbox profile for the build check. It allows everything except
-/// file writes, then allows writes only inside the copy, the check's own
-/// temporary folder and `/dev`. Seatbelt matches a write against the real
-/// path of the file, so a write through a `node_modules` link in the copy
-/// is matched against the user's folder and refused.
+/// The sandbox profile for the build check. The command runs code the agent
+/// may have changed, such as `package.json` scripts and bundler configs, so
+/// the profile refuses each way it could reach outside the copy:
+///
+/// - file writes, except inside the copy, the check's own temporary folder
+///   and `/dev`. Seatbelt matches a write against the real path of the file,
+///   so a write through a `node_modules` link in the copy is matched against
+///   the user's folder and refused. It also refuses `ln` of a file outside
+///   those folders;
+/// - starting `launchctl`, `open`, `osascript` and the other tools that ask
+///   macOS to start a process outside the sandbox;
+/// - Apple Events, and the Launch Services and Apple Events services that
+///   `open` and `osascript` use;
+/// - all network access, including connections to localhost. This covers
+///   the local editor server and the local API. A Vite or `tsc` build does
+///   not need the network.
 #[cfg(target_os = "macos")]
 const BUILD_CHECK_PROFILE: &str = r#"(version 1)
 (allow default)
@@ -496,7 +510,65 @@ const BUILD_CHECK_PROFILE: &str = r#"(version 1)
   (subpath (param "COPY"))
   (subpath (param "CHECK_TMP"))
   (subpath "/dev"))
+(deny process-exec
+  (literal "/bin/launchctl")
+  (literal "/usr/bin/open")
+  (literal "/usr/bin/osascript")
+  (literal "/usr/bin/osacompile")
+  (literal "/usr/bin/automator")
+  (literal "/usr/bin/shortcuts"))
+(deny appleevent-send)
+(deny mach-lookup
+  (global-name "com.apple.coreservices.launchservicesd")
+  (global-name "com.apple.coreservices.appleevents"))
+(deny network*)
 "#;
+
+/// The only variables the build check inherits from Statecraft's own
+/// environment. Statecraft may hold `GH_TOKEN`, `GITLAB_TOKEN`, API keys or
+/// an `SSH_AUTH_SOCK` socket, and the check runs code the agent may have
+/// changed, so nothing else is passed on. The version manager variables let
+/// a `node:` setting in `statecraft.yaml` find its Node.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const BUILD_CHECK_ENV_ALLOWED: &[&str] = &[
+    "PATH", "HOME", "SHELL", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+    "NODE_PATH", "COREPACK_HOME", "FNM_DIR", "NVM_DIR", "VOLTA_HOME",
+];
+
+/// Variable names that look like a credential. The build check never gets
+/// one, even when Statecraft sets it for the check.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn looks_like_credential(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["TOKEN", "KEY", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH"].iter().any(|w| upper.contains(w))
+}
+
+/// The build check's environment: the allowed variables from `inherited`,
+/// then the values Statecraft sets for the check in `set`. A credential-like
+/// name is left out of both.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn build_check_env<'a>(
+    inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    set: impl IntoIterator<Item = (&'a std::ffi::OsStr, Option<&'a std::ffi::OsStr>)>,
+) -> BTreeMap<std::ffi::OsString, std::ffi::OsString> {
+    let mut env = BTreeMap::new();
+    for (key, value) in inherited {
+        let name = key.to_string_lossy();
+        if BUILD_CHECK_ENV_ALLOWED.contains(&name.as_ref()) && !looks_like_credential(&name) {
+            env.insert(key, value);
+        }
+    }
+    for (key, value) in set {
+        if looks_like_credential(&key.to_string_lossy()) {
+            continue;
+        }
+        match value {
+            Some(v) => env.insert(key.to_os_string(), v.to_os_string()),
+            None => env.remove(key),
+        };
+    }
+    env
+}
 
 /// Why Statecraft cannot confine the build check's writes on this
 /// computer, or `None` when it can.
@@ -568,7 +640,8 @@ impl Drop for CheckTmp {
 }
 
 /// `cmd` wrapped in `sandbox-exec`, so that it can write only inside `copy`
-/// and `tmp`. Both must be real paths, with no links.
+/// and `tmp`. Both must be real paths, with no links. The command gets only
+/// the environment that [`build_check_env`] allows.
 #[cfg(target_os = "macos")]
 fn confine_writes(cmd: tokio::process::Command, copy: &Path, tmp: &Path) -> tokio::process::Command {
     let inner = cmd.as_std();
@@ -580,13 +653,9 @@ fn confine_writes(cmd: tokio::process::Command, copy: &Path, tmp: &Path) -> toki
         .arg("-p")
         .arg(BUILD_CHECK_PROFILE)
         .arg(inner.get_program())
-        .args(inner.get_args());
-    for (key, value) in inner.get_envs() {
-        match value {
-            Some(v) => out.env(key, v),
-            None => out.env_remove(key),
-        };
-    }
+        .args(inner.get_args())
+        .env_clear()
+        .envs(build_check_env(std::env::vars_os(), inner.get_envs()));
     if let Some(dir) = inner.get_current_dir() {
         out.current_dir(dir);
     }
@@ -1387,6 +1456,124 @@ mod tests {
         let found = copy.hard_links();
         assert_eq!(found, vec![HardLinkFinding { copy_rel: None, original: Some("src/Other.tsx".to_string()) }]);
         assert_eq!(found[0].line(), "src/Other.tsx: this file in your folder gained a second name while the agent worked");
+    }
+
+    /// The build check never inherits a credential: only the allowed
+    /// variables pass, and a credential-like name is dropped even when
+    /// Statecraft sets it for the check.
+    #[test]
+    fn the_build_check_environment_has_no_credentials() {
+        use std::ffi::{OsStr, OsString};
+        let inherited = [
+            "PATH", "HOME", "GH_TOKEN", "GITLAB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_TOKEN",
+            "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "NPM_TOKEN", "CONVEX_URL",
+        ]
+        .map(|k| (OsString::from(k), OsString::from("value")));
+        let set = [
+            (OsStr::new("TMPDIR"), Some(OsStr::new("/tmp/check"))),
+            (OsStr::new("NODE_AUTH_TOKEN"), Some(OsStr::new("secret"))),
+        ];
+        let env = build_check_env(inherited, set);
+        let keys: Vec<String> = env.keys().map(|k| k.to_string_lossy().into_owned()).collect();
+        assert_eq!(keys, vec!["HOME", "PATH", "TMPDIR"]);
+    }
+
+    /// Run for real: the check's whole environment is the allowed list,
+    /// the values Statecraft sets, and what `sh` adds itself.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_build_check_runs_with_only_the_allowed_environment() {
+        let fx = fixture();
+        yaml_command(&fx, "env > env.txt");
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-env").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(run.passed, "{:?}", run.output);
+        let text = String::from_utf8(read(&copy.root().join("env.txt"))).unwrap();
+        let set_by_statecraft = ["TMPDIR", "TMP", "TEMP", "COREPACK_ENABLE_DOWNLOAD_PROMPT"];
+        let set_by_sh = ["PWD", "OLDPWD", "SHLVL", "_"];
+        for line in text.lines() {
+            let key = line.split('=').next().unwrap();
+            assert!(
+                BUILD_CHECK_ENV_ALLOWED.contains(&key) || set_by_statecraft.contains(&key) || set_by_sh.contains(&key),
+                "unexpected variable {key}"
+            );
+        }
+        assert!(text.lines().any(|l| l.starts_with("PATH=")));
+    }
+
+    /// The check cannot start a process outside its sandbox through
+    /// `launchctl`, `open` or `osascript`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_build_check_cannot_start_launchctl_open_or_osascript() {
+        let fx = fixture();
+        yaml_command(&fx, "for t in /bin/launchctl /usr/bin/open /usr/bin/osascript; do $t -h >/dev/null 2>&1; echo \"$t=$?\"; done; exit 1");
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-exec").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let output = ran(&plan).await.output.unwrap();
+        for tool in ["/bin/launchctl", "/usr/bin/open", "/usr/bin/osascript"] {
+            assert!(output.contains(&format!("{tool}=126")), "{output}");
+        }
+    }
+
+    /// The check has no network access, including to a server on
+    /// localhost such as the local editor server.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_build_check_cannot_connect_to_a_local_server() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fx = fixture();
+        yaml_command(&fx, &format!("/usr/bin/curl -sS -m 5 http://127.0.0.1:{port}/ -o /dev/null"));
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-net").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(!run.passed);
+        assert!(run.output.unwrap().contains("Failed to connect"));
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err(), "the check reached the server");
+    }
+
+    /// A real Vite build and a real `tsc` check pass under the sandbox.
+    /// Needs a `node_modules` folder with `vite`, `typescript`, `react` and
+    /// `react-dom`: set `STATECRAFT_TEST_NODE_MODULES` to its path and run
+    /// with `--ignored`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore]
+    async fn a_real_vite_and_tsc_build_runs_under_the_sandbox() {
+        let node_modules = PathBuf::from(std::env::var("STATECRAFT_TEST_NODE_MODULES").expect("STATECRAFT_TEST_NODE_MODULES"));
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        // The copy links only a real `node_modules` folder, so build one of
+        // links to the given packages.
+        fs::create_dir_all(repo.join("node_modules")).unwrap();
+        for entry in fs::read_dir(&node_modules).unwrap().flatten() {
+            std::os::unix::fs::symlink(entry.path(), repo.join("node_modules").join(entry.file_name())).unwrap();
+        }
+        fs::write(repo.join("package.json"), br#"{"name":"t","private":true,"type":"module"}"#).unwrap();
+        fs::write(repo.join("index.html"), br#"<!doctype html><div id="root"></div><script type="module" src="/src/main.tsx"></script>"#).unwrap();
+        fs::write(
+            repo.join("src/main.tsx"),
+            b"import { createRoot } from 'react-dom/client';\nconst App = () => <p>Hello</p>;\ncreateRoot(document.getElementById('root')!).render(<App />);\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("tsconfig.json"),
+            br#"{"compilerOptions":{"jsx":"react-jsx","strict":true,"noEmit":true,"module":"esnext","moduleResolution":"bundler","target":"es2022","lib":["dom","es2022"],"skipLibCheck":true,"types":[]},"include":["src"]}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: tsc -p . && vite build\n").unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, "agent-vite").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(run.passed, "{:?}", run.output);
+        assert!(copy.root().join("dist/index.html").exists());
+        assert!(!repo.join("dist").exists());
     }
 
     /// The build check's sandbox refuses `ln` of a file it cannot write, so
