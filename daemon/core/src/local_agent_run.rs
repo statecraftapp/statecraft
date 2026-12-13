@@ -1190,9 +1190,12 @@ pub fn start(
             Vec::new()
         };
         let after_agent = git_by_statecraft.then(|| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
+        let worker_run = is_worker_task(task_kind)
+            .then(|| task.statecraft_run_id.as_deref().map(str::trim).unwrap_or_default().to_string());
         let out = run_cli_subprocess(
             &client_id,
             task_kind,
+            worker_run.as_deref(),
             is_scratch,
             git_by_statecraft,
             cli_bin.as_deref().expect("CLI agents have a binary"),
@@ -1472,6 +1475,9 @@ fn open_external(
 async fn run_cli_subprocess(
     client_id: &str,
     task_kind: LocalAgentTaskKind,
+    // The Statecraft run of a worker task. Statecraft is told when the agent
+    // ends (`report_worker_agent_ended`).
+    worker_run: Option<&str>,
     is_scratch: bool,
     // Statecraft has more steps after the agent (see `finish_change_request`),
     // so a successful agent leaves the run `Running` rather than `Succeeded`.
@@ -1560,15 +1566,20 @@ async fn run_cli_subprocess(
             changed = cancel_rx.changed() => {
                 if changed.is_ok() && *cancel_rx.borrow() {
                     stop_agent(&mut child, own_process_group).await;
-                    let mut snap = lock_recover(&snapshot);
-                    snap.state = LocalAgentRunState::Cancelled;
-                    snap.headline = "Cancelled.".to_string();
-                    snap.detail = None;
-                    snap.updated_at_ms = now_ms();
-                    let out = snap.clone();
-                    drop(snap);
+                    let out = {
+                        let mut snap = lock_recover(&snapshot);
+                        snap.state = LocalAgentRunState::Cancelled;
+                        snap.headline = "Cancelled.".to_string();
+                        snap.detail = None;
+                        snap.updated_at_ms = now_ms();
+                        snap.clone()
+                    };
                     if let Some(cb) = on_update.as_ref() {
                         cb(&out);
+                    }
+                    if let Some(run) = worker_run {
+                        let msg = format!("{} was stopped on this computer. Start the run again.", out.client_label);
+                        let _ = report_worker_agent_ended(run, Some(&msg)).await;
                     }
                     return out;
                 }
@@ -1607,7 +1618,8 @@ async fn run_cli_subprocess(
     let exit_status = child.wait().await.ok();
     let stderr_text = stderr_task.await.unwrap_or_default();
 
-    let final_snap = {
+    let exit_clean;
+    let mut final_snap = {
         let mut snap = lock_recover(&snapshot);
         if snap.state == LocalAgentRunState::Cancelled {
             return snap.clone();
@@ -1621,6 +1633,7 @@ async fn run_cli_subprocess(
         }
 
         let exit_ok = exit_status.is_some_and(|s| s.success());
+        exit_clean = exit_ok && parser_state.explicit_error.is_none();
 
         if let Some(err_msg) = parser_state.explicit_error.take() {
             snap.state = LocalAgentRunState::Failed;
@@ -1629,17 +1642,13 @@ async fn run_cli_subprocess(
         } else if !exit_ok {
             snap.state = LocalAgentRunState::Failed;
             snap.headline = "Agent exited with an error.".to_string();
-            let fallback = parser_state
-                .last_agent_text
-                .filter(|s| !s.is_empty())
+            // A signal says more than the agent's last words: those were
+            // written before it was stopped.
+            let by_signal = exit_status.and_then(|s| exit_signal_message(&snap.client_label, s));
+            let fallback = by_signal
+                .or_else(|| parser_state.last_agent_text.clone().filter(|s| !s.is_empty()))
                 .or_else(|| (!stderr_text.trim().is_empty()).then(|| stderr_text.trim().to_string()))
-                .unwrap_or_else(|| {
-                    format!(
-                        "{} exited with status {:?}",
-                        snap.client_label,
-                        exit_status.and_then(|s| s.code())
-                    )
-                });
+                .unwrap_or_else(|| exit_message(&snap.client_label, exit_status));
             snap.error = Some(fallback);
         } else {
             finalize_task_verdict(&mut snap, &parser_state, task_kind);
@@ -1650,10 +1659,120 @@ async fn run_cli_subprocess(
         snap.clone()
     };
 
+    // Ask Statecraft whether the run still has work for the agent, rather
+    // than reading the agent's output. The same call tells the worker, so an
+    // open task fails at once even with no Statecraft page open.
+    if let Some(run) = worker_run {
+        let reason = final_snap.error.clone().or_else(|| parser_state.last_agent_text.clone());
+        let work_open = report_worker_agent_ended(run, reason.as_deref()).await;
+        let mut snap = lock_recover(&snapshot);
+        if snap.state != LocalAgentRunState::Cancelled {
+            settle_worker_verdict(&mut snap, exit_clean, work_open, parser_state.last_agent_text.clone());
+            snap.updated_at_ms = now_ms();
+        }
+        final_snap = snap.clone();
+    }
+
     if let Some(cb) = on_update.as_ref() {
         cb(&final_snap);
     }
     final_snap
+}
+
+/// How long the app waits for Statecraft when it reports that a worker
+/// run's agent ended.
+const REPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Tell Statecraft that the coding agent on a worker run has ended
+/// (`localAgentTasks:reportAgentStopped`). When the run still has work for
+/// the agent, the worker fails it with `reason` straight away. Returns
+/// whether work was open, or `None` when Statecraft could not be asked.
+async fn report_worker_agent_ended(run_id: &str, reason: Option<&str>) -> Option<bool> {
+    if run_id.is_empty() {
+        return None;
+    }
+    let stored = auth::load().ok().flatten()?;
+    let client = crate::convex_client::ConvexHttpClient::new(stored.deployment_url)
+        .with_token(&stored.token)
+        .with_refresh_token(stored.refresh_token)
+        .with_persist_callback(auth::persist_refresh_callback())
+        .with_load_callback(auth::load_callback());
+    let mut args = json!({ "runId": run_id });
+    if let Some(r) = reason.map(str::trim).filter(|r| !r.is_empty()) {
+        args["error"] = json!(r);
+    }
+    let call = client.mutation("localAgentTasks:reportAgentStopped", args);
+    match tokio::time::timeout(REPORT_TIMEOUT, call).await {
+        Ok(Ok(value)) => value.get("workOpen").and_then(Value::as_bool),
+        Ok(Err(err)) => {
+            tracing::warn!("telling Statecraft the coding agent ended failed: {err:#}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("telling Statecraft the coding agent ended timed out");
+            None
+        }
+    }
+}
+
+/// The final state of a worker run's agent. An agent that exited cleanly
+/// succeeded when Statecraft has no more work for it, and failed when it left
+/// work open. When Statecraft could not be asked, the verdict from the
+/// agent's output stands (`finalize_task_verdict`). An agent that crashed or
+/// was stopped has already failed.
+fn settle_worker_verdict(
+    snap: &mut LocalAgentRunSnapshot,
+    exit_clean: bool,
+    work_open: Option<bool>,
+    last_agent_text: Option<String>,
+) {
+    if !exit_clean {
+        return;
+    }
+    match work_open {
+        Some(false) => {
+            snap.state = LocalAgentRunState::Succeeded;
+            snap.phase = LocalAgentPhase::Publish;
+            snap.headline = "Finished its part of the run.".to_string();
+            snap.detail = None;
+            snap.error = None;
+        }
+        Some(true) => {
+            snap.state = LocalAgentRunState::Failed;
+            snap.headline = "The coding agent ended before its task was done.".to_string();
+            snap.error = Some(last_agent_text.unwrap_or_else(|| {
+                "The coding agent ended without finishing its task.".to_string()
+            }));
+        }
+        None => {}
+    }
+}
+
+/// What to say when the agent was stopped by a signal, or `None` when it
+/// exited by itself.
+#[cfg(unix)]
+fn exit_signal_message(label: &str, status: std::process::ExitStatus) -> Option<String> {
+    use std::os::unix::process::ExitStatusExt;
+    let sig = status.signal()?;
+    let name = nix::sys::signal::Signal::try_from(sig)
+        .map(|s| s.as_str().to_string())
+        .unwrap_or_else(|_| format!("signal {sig}"));
+    Some(format!(
+        "{label} was stopped by {name} (signal {sig}) before it finished. Start the run again."
+    ))
+}
+
+#[cfg(not(unix))]
+fn exit_signal_message(_label: &str, _status: std::process::ExitStatus) -> Option<String> {
+    None
+}
+
+/// What to say when the agent exited with an error and gave no reason.
+fn exit_message(label: &str, status: Option<std::process::ExitStatus>) -> String {
+    match status.and_then(|s| s.code()) {
+        Some(code) => format!("{label} exited with code {code}. Start the run again."),
+        None => format!("{label} ended without an exit code. Start the run again."),
+    }
 }
 
 /// Set the run's final state, tell the listener, and return the snapshot.
@@ -1943,11 +2062,11 @@ fn finalize_task_verdict(
                 snap.error = Some("The coding agent returned an empty reply.".to_string());
             }
         }
-        // The run's own page shows what was built. The agent's part is done
-        // only when `read_run_task` last told it to stop. An agent that ends
-        // any other way leaves its task open, so the run fails with the
-        // agent's last message. The app passes that on to Statecraft
-        // (`reportAgentStopped`), and the worker fails the run at once.
+        // The run's own page shows what was built. This verdict from the
+        // agent's output is the fallback: when the agent exits, Statecraft is
+        // asked whether work is still open (`settle_worker_verdict`). From
+        // the output, the agent's part is done only when `read_run_task`
+        // last told it to stop.
         LocalAgentTaskKind::ComponentImport
         | LocalAgentTaskKind::Trace
         | LocalAgentTaskKind::FigmaImport
@@ -3327,6 +3446,49 @@ mod tests {
         assert!(!run_task_said_stop(Some(&json!({"state":"task"})), "Stop."));
         assert!(run_task_said_stop(None, "The user cancelled the run. Stop.\n"));
         assert!(!run_task_said_stop(None, "Call read_run_task again."));
+    }
+
+    #[test]
+    fn statecraft_decides_whether_a_cleanly_exited_agent_finished() {
+        // Claude Code's stream gave no stop reply, so the output alone fails
+        // the run. Statecraft says no work is left, so it succeeded.
+        let (mut snap, _) = worker_run_stream("{\"state\":\"stop\"}", false, "All done.");
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+        settle_worker_verdict(&mut snap, true, Some(false), Some("All done.".into()));
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+        assert_eq!(snap.error, None);
+
+        // The output said stop, but the worker has posted another task.
+        let (mut snap, _) = worker_run_stream("The run has ended. Stop.", false, "Bye.");
+        settle_worker_verdict(&mut snap, true, Some(true), Some("Bye.".into()));
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+        assert_eq!(snap.error.as_deref(), Some("Bye."));
+
+        // Statecraft could not be asked: the output decides.
+        let (mut snap, _) = worker_run_stream("The run has ended. Stop.", false, "Bye.");
+        settle_worker_verdict(&mut snap, true, None, None);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+    }
+
+    #[test]
+    fn an_agent_that_crashed_stays_failed_whatever_statecraft_says() {
+        let mut snap = blank_snapshot(LocalAgentTaskKind::Trace);
+        snap.state = LocalAgentRunState::Failed;
+        snap.error = Some("Claude Code was stopped by SIGKILL (signal 9) before it finished.".into());
+        settle_worker_verdict(&mut snap, false, Some(false), None);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_killed_agent_names_the_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        let killed = std::process::ExitStatus::from_raw(9);
+        let msg = exit_signal_message("Claude Code", killed).expect("stopped by a signal");
+        assert!(msg.starts_with("Claude Code was stopped by SIGKILL (signal 9)"), "{msg}");
+        let exited = std::process::ExitStatus::from_raw(2 << 8);
+        assert_eq!(exit_signal_message("Claude Code", exited), None);
+        assert_eq!(exit_message("Claude Code", Some(exited)), "Claude Code exited with code 2. Start the run again.");
     }
 
     fn code_handoff(change_request: serde_json::Value) -> LocalAgentTaskOptions {

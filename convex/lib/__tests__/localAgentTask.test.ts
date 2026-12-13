@@ -5,6 +5,7 @@ import {
   chooseAgentRoute,
   decideAgentTask,
   agentTaskReply,
+  agentWorkOpen,
   parseTaskTools,
   pickRunAgent,
 } from '../localAgentTask';
@@ -72,6 +73,25 @@ test('the task text names the task, the worker prompt and every tool', () => {
   assert.match(text, /Task t1: Build the states/);
   assert.match(text, /You build states\./);
   assert.match(text, /### commit_state/);
+});
+
+test('an agent that exits leaves work open unless the run told it to stop', () => {
+  assert.equal(agentWorkOpen({ status: 'building' }, task), true);
+  assert.equal(agentWorkOpen({ status: 'building' }, null), true);
+  assert.equal(agentWorkOpen({ status: 'idle' }, null), false);
+  assert.equal(agentWorkOpen({ status: 'done' }, task), false);
+  assert.equal(agentWorkOpen({ status: 'cancel_requested' }, task), false);
+  assert.equal(agentWorkOpen(null, null), false);
+});
+
+test('the task reply has no structured part, so Claude Code shows the agent the whole task', () => {
+  const view = decideAgentTask({ status: 'building' }, task);
+  if (view.state !== 'task') return assert.fail('expected a task');
+  const reply = agentTaskReply(view);
+  assert.deepEqual(Object.keys(reply), ['content']);
+  const text = String(reply.content[0].text);
+  assert.match(text, /## Request\nBuild the sign-in page\./);
+  assert.match(text, /Input schema: \{"type":"object"\}/);
 });
 
 test('a follow-up goes to the agent the run started with, with or without a key', () => {

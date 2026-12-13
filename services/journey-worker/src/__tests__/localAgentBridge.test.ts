@@ -210,7 +210,9 @@ test('tool schemas with $schema, $ref and $defs reach the agent through read_run
 
   const reply = agentTaskReply(view);
   assert.doesNotThrow(() => convexToJson(reply as unknown as Value));
-  assert.deepEqual(reply.structuredContent.tools, ['commit_tree']);
+  // Claude Code shows the model only the structured part of a result that
+  // has one, so the reply must carry the whole task as text.
+  assert.equal('structuredContent' in reply, false);
   const text = String(reply.content[0].text);
   assert.match(text, /### commit_tree/);
   assert.ok(text.includes(`Input schema: ${JSON.stringify(schema)}`));

@@ -28,7 +28,7 @@ import { requireMembership } from './workspaces';
 import { auth } from './auth';
 import { normalizeBearer, peekServiceToken, resolveServiceToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
-import { decideAgentTask, parseTaskTools, type AgentTaskView } from './lib/localAgentTask';
+import { agentWorkOpen, decideAgentTask, parseTaskTools, type AgentTaskView } from './lib/localAgentTask';
 
 const MAX_AGENT_NAME = 60;
 const MAX_SUMMARY = 2_000;
@@ -379,19 +379,27 @@ export const attachAgent = mutation({
 });
 
 /**
- * The desktop app reports that the coding agent session ended. The worker
- * fails any open task with `error`, instead of waiting for an agent that is
- * no longer there.
+ * The desktop app reports that the coding agent session ended. When the run
+ * still has work for the agent, the worker fails it with `error`, instead of
+ * waiting for an agent that is no longer there.
+ *
+ * Returns whether the agent left work open, so the app can tell an agent
+ * that ended cleanly from one that stopped part way. Null when this user has
+ * no coding agent on the run.
  */
 export const reportAgentStopped = mutation({
   args: { runId: v.id('runs'), error: v.optional(v.string()) },
-  handler: async (ctx, { runId, error }) => {
+  handler: async (ctx, { runId, error }): Promise<{ workOpen: boolean } | null> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     const handoff = await handoffForRun(ctx, runId);
-    if (!handoff || handoff.userId !== userId) return;
+    if (!handoff || handoff.userId !== userId) return null;
+    const run = await ctx.db.get(handoff.runId);
+    const task = await oldestOpenTask(ctx, handoff._id);
+    if (!agentWorkOpen(run, task)) return { workOpen: false };
     const message =
       error?.trim().slice(0, MAX_ERROR_CHARS) || 'The coding agent stopped before it finished the task.';
     await ctx.db.patch(handoff._id, { agentError: message });
+    return { workOpen: true };
   },
 });

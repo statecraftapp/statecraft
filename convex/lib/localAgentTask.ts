@@ -134,6 +134,18 @@ export function decideAgentTask<TaskId extends string>(
   };
 }
 
+/**
+ * Does the run still have work for its coding agent? False only when
+ * `read_run_task` would tell the agent to stop. An agent that exits while
+ * this is true left its task open, or left before the next task came.
+ */
+export function agentWorkOpen(
+  run: { status: string } | null,
+  openTask: Parameters<typeof decideAgentTask>[1],
+): boolean {
+  return decideAgentTask(run, openTask).state !== 'stop';
+}
+
 export function parseTaskTools(raw: string): AgentTaskTool[] {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -171,18 +183,18 @@ export function formatAgentTask(
 }
 
 /**
- * The `read_run_task` reply for a task. The tool schemas appear only inside
- * the text, never as object fields. The reply leaves Convex as an action's
- * return value, and Convex rejects a field such as `$schema` or `$ref`.
+ * The `read_run_task` reply for a task: text only, with the tool schemas
+ * inside the text.
+ *
+ * The reply has no `structuredContent`. Claude Code passes the model only
+ * the structured part of a result that has one, so the agent would never
+ * see the instructions or the schemas. The schemas also stay out of object
+ * fields because the reply leaves Convex as an action's return value, and
+ * Convex rejects a field such as `$schema` or `$ref`.
  */
 export function agentTaskReply(task: Extract<AgentTaskView, { state: 'task' }>): {
   content: Array<Record<string, unknown>>;
-  structuredContent: { state: 'task'; taskId: string; title: string; tools: string[] };
 } {
   const { toolsJson, ...rest } = task;
-  const tools = parseTaskTools(toolsJson);
-  return {
-    content: [{ type: 'text', text: formatAgentTask(rest, tools) }],
-    structuredContent: { state: 'task', taskId: task.taskId, title: task.title, tools: tools.map((t) => t.name) },
-  };
+  return { content: [{ type: 'text', text: formatAgentTask(rest, parseTaskTools(toolsJson)) }] };
 }

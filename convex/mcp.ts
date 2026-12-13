@@ -1101,9 +1101,9 @@ async function readRunTask(ctx: ActionCtx, access: Access, runId: string) {
     const view = await ctx.runMutation(internal.localAgentTasks._agentTask, { userId: access.userId, runId });
     if ('ok' in view) return toolError(view.error);
     if (view.state !== 'waiting' || Date.now() + WAIT_POLL_MS > deadline) {
-      if (view.state !== 'task') return { content: text(view.message), structuredContent: view };
-      // The tools arrive as JSON text and are parsed only here, into the
-      // text the agent reads. See `agentTaskReply`.
+      // Text only, in every state. Claude Code shows the model only the
+      // `structuredContent` of a result that has one. See `agentTaskReply`.
+      if (view.state !== 'task') return { content: text(view.message) };
       const reply = agentTaskReply(view);
       const image = view.imageUrl ? await fetchTaskImage(view.imageUrl) : null;
       if (image) reply.content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
@@ -1142,8 +1142,8 @@ async function waitRunTool(ctx: ActionCtx, access: Access, callId: string) {
     if (r.done) return { content: text(r.result), isError: r.isError };
     if (Date.now() + RUN_TOOL_POLL_MS > deadline) {
       return {
+        // Text only, so Claude Code shows the model the instruction.
         content: text(`The tool is still running. Call wait_run_tool with callId "${callId}".`),
-        structuredContent: { pending: true, callId },
       };
     }
     await new Promise((resolve) => setTimeout(resolve, RUN_TOOL_POLL_MS));
