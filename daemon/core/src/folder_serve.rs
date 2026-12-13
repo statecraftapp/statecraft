@@ -627,13 +627,33 @@ pub struct FolderManifest {
     allowed: HashSet<String>,
 }
 
+/// Every file the serve walk lets an agent see in `root`, as relative paths.
+/// A coding-agent handoff copies exactly these files
+/// (see [`crate::handoff_copy`]).
+pub fn visible_files(root: &Path) -> HashSet<String> {
+    build_manifest(root).allowed
+}
+
+/// As [`visible_files`], for a folder with no `.git` of its own, such as a
+/// handoff copy. Its `.gitignore` files still apply, so files that the
+/// agent's build makes and the repository ignores are not offered for
+/// write-back.
+pub fn visible_files_without_git(root: &Path) -> HashSet<String> {
+    build_manifest_with(root, false).allowed
+}
+
 /// Walk the root through the filter and build the manifest.
 fn build_manifest(root: &Path) -> FolderManifest {
+    build_manifest_with(root, true)
+}
+
+fn build_manifest_with(root: &Path, require_git: bool) -> FolderManifest {
     let mut out: Vec<(String, u64)> = Vec::new();
     let mut allowed: HashSet<String> = HashSet::new();
 
     let walk = WalkBuilder::new(root)
         // Respect .gitignore / .ignore / global gitignore: the default prune.
+        .require_git(require_git)
         .git_ignore(true)
         .git_exclude(true)
         .ignore(true)
@@ -994,7 +1014,7 @@ pub fn normalize_rel_pub(rel: &str) -> Option<String> {
 /// Port of `services/journey-worker/src/untrusted.ts:isSensitivePath`
 /// (keep the two in lockstep). Operates on a forward-slashed relative path.
 /// Case-insensitive.
-fn is_sensitive_rel(rel: &str) -> bool {
+pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
     let lower = rel.replace('\\', "/").to_lowercase();
     // Precise: Terraform state routinely carries live credentials and is
     // commonly gitignored in a working tree. Always applied.
@@ -1102,7 +1122,7 @@ const NX_PRUNED_SUBDIRS: &[&str] = &["cache", "workspace-data", "installation"];
 /// `.nx` for the same reason — see [`NX_PRUNED_SUBDIRS`]). It takes the whole
 /// relative path rather than a single name, which makes "prune `.yarn/cache`
 /// but serve `.yarn/releases`" expressible.
-fn is_pruned_rel(rel: &Path) -> bool {
+pub(crate) fn is_pruned_rel(rel: &Path) -> bool {
     let segs: Vec<&str> = rel
         .components()
         .filter_map(|c| match c {

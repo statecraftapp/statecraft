@@ -27,7 +27,9 @@
 //!    daemon already agreed to expose. The one exception is a new image the
 //!    worker copied from the design ([`PlannedFile::create`]): it must be an
 //!    image type, must not exist yet, and all of them must sit in one folder.
-//!    The user sees each one in the confirmation.
+//!    The user sees each one in the confirmation. A coding-agent handoff
+//!    ([`crate::handoff_copy`]) may also add new code files; see
+//!    [`vet_handoff_plan`] and [`new_handoff_file_reject_reason`].
 //! 3. No deletes, ever.
 //! 4. Not execution-capable (`.git/**`, `.github/**`, `*.config.ts`, …).
 //! 5. Extension on the writable allow-list.
@@ -133,7 +135,7 @@ pub struct PlannedFile {
 
 /// Why a planned file was refused. Returned per-path so the UI can say which
 /// file and why, rather than "the apply failed".
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectedPath {
     pub rel: String,
     pub reason: String,
@@ -303,6 +305,72 @@ pub fn new_file_reject_reason(rel: &str, bytes: usize, max_file_bytes: Option<us
     None
 }
 
+/// Vet one new file that a coding agent made in a handoff copy
+/// (see [`crate::handoff_copy`]). Unlike [`new_file_reject_reason`], code is
+/// allowed as well as images, because the agent implements the design in new
+/// files. Every other rule still applies: a plain path inside the folder,
+/// nothing a toolchain runs, nothing that looks like a secret, nothing in a
+/// folder the serve walk hides, and a writable file type.
+pub fn new_handoff_file_reject_reason(rel: &str, bytes: usize, max_file_bytes: Option<usize>) -> Option<String> {
+    let norm = match crate::folder_serve::normalize_rel_pub(rel) {
+        Some(n) => n,
+        None => return Some("path is absolute or escapes the folder".to_string()),
+    };
+    if norm != rel {
+        return Some("a new file needs a plain path inside the folder".to_string());
+    }
+    if is_execution_capable_rel(&norm) {
+        return Some("runs as code on your machine (git hooks, CI, build config)".to_string());
+    }
+    if crate::folder_serve::is_sensitive_rel(&norm) || crate::folder_serve::is_pruned_rel(Path::new(&norm)) {
+        return Some("Statecraft does not write files of this kind".to_string());
+    }
+    let lower = normalized(&norm);
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let is_image = matches!(base.rsplit_once('.'),
+        Some((stem, ext)) if !stem.is_empty() && NEW_FILE_EXTENSIONS.contains(&ext));
+    if !is_image && !has_writable_extension(&norm) {
+        return Some("file type is not writable".to_string());
+    }
+    if max_file_bytes.is_some_and(|max| bytes > max) {
+        return Some("file is too large to write".to_string());
+    }
+    None
+}
+
+/// Vet a coding-agent handoff's write-back plan. `copied` is the set of files
+/// copied from the user's folder: a changed file must be one of them. The
+/// scope is the whole folder, because a handoff implements screens in the
+/// app rather than in the design system's source tree. Every other rule in
+/// [`reject_reason_with_limit`] applies.
+pub fn vet_handoff_plan(plan: &[PlannedFile], copied: &HashSet<String>, limits: ApplyLimits) -> Vec<RejectedPath> {
+    let mut out = Vec::new();
+    if plan.len() > limits.max_files {
+        out.push(RejectedPath {
+            rel: String::new(),
+            reason: format!("too many files in one change ({} > {})", plan.len(), limits.max_files),
+        });
+        return out;
+    }
+    let total: usize = plan.iter().map(|f| f.bytes).sum();
+    if total > limits.max_total_bytes {
+        out.push(RejectedPath { rel: String::new(), reason: "the change is too large to apply".to_string() });
+        return out;
+    }
+    let whole_folder = [String::new()];
+    for f in plan {
+        let reason = if f.create {
+            new_handoff_file_reject_reason(&f.rel, f.bytes, Some(limits.max_file_bytes))
+        } else {
+            reject_reason_with_limit(&f.rel, copied, Some(&whole_folder), f.bytes, Some(limits.max_file_bytes))
+        };
+        if let Some(reason) = reason {
+            out.push(RejectedPath { rel: f.rel.clone(), reason });
+        }
+    }
+    out
+}
+
 /// Size caps for one apply. The relay path uses [`ApplyLimits::RELAY`],
 /// because every body crosses the relay as a frame. The Local-mode mailbox
 /// passes no limits: the bodies are already on this machine's disk.
@@ -318,6 +386,14 @@ impl ApplyLimits {
         max_files: MAX_APPLY_FILES,
         max_file_bytes: MAX_APPLY_FILE_BYTES,
         max_total_bytes: MAX_APPLY_TOTAL_BYTES,
+    };
+
+    /// A coding-agent handoff: the files are already on this machine, and a
+    /// handoff writes whole screens and their images.
+    pub const HANDOFF: ApplyLimits = ApplyLimits {
+        max_files: 500,
+        max_file_bytes: 10 * 1024 * 1024,
+        max_total_bytes: 64 * 1024 * 1024,
     };
 }
 
@@ -924,6 +1000,34 @@ mod tests {
 
         let two_folders = vec![new_image("public/a.png", b"a"), new_image("assets/b.png", b"b")];
         assert!(!vet_plan(&two_folders, &allowed, Some(&prefixes)).is_empty());
+    }
+
+    #[test]
+    fn a_handoff_may_add_code_but_keeps_every_other_rule() {
+        let copied = set(&["src/App.tsx", "vite.config.ts"]);
+        let plan = vec![
+            PlannedFile { create: true, ..new_image("src/screens/Checkout.tsx", b"x") },
+            new_image("public/images/hero.png", b"png"),
+            PlannedFile { create: false, ..new_image("src/App.tsx", b"x") },
+        ];
+        assert!(vet_handoff_plan(&plan, &copied, ApplyLimits::HANDOFF).is_empty());
+
+        for (rel, create) in [
+            ("vite.config.ts", false),
+            ("src/Unknown.tsx", false),
+            (".github/workflows/x.yml", true),
+            ("scripts/run.sh", true),
+            ("../outside.tsx", true),
+            ("/etc/x.tsx", true),
+            ("node_modules/x/index.js", true),
+            (".env.local", true),
+        ] {
+            let plan = vec![PlannedFile { create, ..new_image(rel, b"x") }];
+            assert!(!vet_handoff_plan(&plan, &copied, ApplyLimits::HANDOFF).is_empty(), "expected refusal: {rel}");
+        }
+
+        let big = PlannedFile { create: true, ..new_image("src/Big.tsx", &[0u8; 11 * 1024 * 1024]) };
+        assert!(!vet_handoff_plan(&[big], &copied, ApplyLimits::HANDOFF).is_empty());
     }
 
     #[test]

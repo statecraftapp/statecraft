@@ -1,0 +1,611 @@
+//! A coding-agent handoff to a local folder works on a copy of the folder.
+//!
+//! Claude Code and Codex write files directly. Without an Anthropic key they
+//! are the only route for a handoff to a local folder, so they must not
+//! write into the user's folder before the user approves. Statecraft:
+//!
+//! 1. copies the files the serve walk shows an agent
+//!    ([`crate::folder_serve::visible_files`]) into a new folder in the
+//!    system temp folder, and records each file's sha256 ([`HandoffCopy::create`]);
+//! 2. runs the agent in the copy, with its file tools and shell confined to
+//!    it (`configure_claude_args` and `configure_codex_args` in
+//!    [`crate::local_agent_run`]);
+//! 3. lists the files the agent changed or added ([`HandoffCopy::plan`]) and
+//!    vets them with [`crate::folder_apply::vet_handoff_plan`];
+//! 4. marks a file as a conflict when the user changed it in their folder
+//!    after the copy was made;
+//! 5. writes the approved files back ([`HandoffCopy::write_back`]), leaving
+//!    conflicts alone unless the user chose to overwrite them;
+//! 6. deletes the copy in every outcome. Dropping a [`HandoffCopy`] deletes it.
+//!
+//! The copy has no `.git`, so nothing is written into the user's repository
+//! metadata, as `git worktree` would. Each `node_modules` folder beside a
+//! copied `package.json` is linked into the copy, so the agent can run the
+//! repository's checks. The agent's sandbox refuses writes through those
+//! links, because they lead outside the copy.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+
+use crate::folder_apply::{
+    commit_staged, sha256_hex, vet_handoff_plan, ApplyLimits, PlannedFile, RejectedPath,
+};
+
+/// The start of every copy folder's name, in the system temp folder.
+const COPY_PREFIX: &str = "statecraft-handoff-";
+
+/// A copy older than this is left over from a run that was killed, and is
+/// deleted when the next copy is made.
+const STALE_COPY_AGE: std::time::Duration = std::time::Duration::from_secs(2 * 24 * 60 * 60);
+
+/// One file in a write-back plan, as the approval screen shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteBackFile {
+    /// Path relative to the user's folder, with forward slashes.
+    pub rel: String,
+    /// The agent added this file. It was not in the user's folder.
+    #[serde(default)]
+    pub new_file: bool,
+    /// The user changed this file in their folder after the copy was made, or
+    /// added a file at this path. It is not overwritten unless the user
+    /// chooses to.
+    #[serde(default)]
+    pub conflict: bool,
+    pub bytes: usize,
+    /// sha256 of the file when the copy was made. Empty for a new file.
+    pub sha256_before: String,
+    /// sha256 of the agent's version.
+    pub sha256_after: String,
+}
+
+/// What the agent changed in the copy, vetted, for the approval screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WriteBackPlan {
+    pub files: Vec<WriteBackFile>,
+    /// Files the agent changed that Statecraft will not write, with the reason.
+    #[serde(default)]
+    pub rejected: Vec<RejectedPath>,
+}
+
+impl WriteBackPlan {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.rejected.is_empty()
+    }
+
+    pub fn conflict_count(&self) -> usize {
+        self.files.iter().filter(|f| f.conflict).count()
+    }
+}
+
+/// The user's answer on the approval screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "decision")]
+pub enum WriteBackDecision {
+    /// Write the files. Conflicts are written only when `overwrite_conflicts`
+    /// is true.
+    Approve {
+        #[serde(default, rename = "overwriteConflicts")]
+        overwrite_conflicts: bool,
+    },
+    Decline,
+}
+
+impl WriteBackDecision {
+    /// Read one line of `statecraft local run-agent`'s standard input.
+    pub fn parse_line(line: &str) -> Option<Self> {
+        match line.trim() {
+            "approve" => Some(Self::Approve { overwrite_conflicts: false }),
+            "approve-overwrite" => Some(Self::Approve { overwrite_conflicts: true }),
+            "decline" => Some(Self::Decline),
+            _ => None,
+        }
+    }
+}
+
+/// What the write-back did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct WriteBackOutcome {
+    pub written: Vec<String>,
+    /// Files left alone, with the reason.
+    pub skipped: Vec<RejectedPath>,
+}
+
+/// A copy of the user's folder for one handoff run. Dropping it deletes the
+/// copy.
+pub struct HandoffCopy {
+    /// The copy, canonical.
+    root: PathBuf,
+    /// The user's folder, canonical.
+    source: PathBuf,
+    /// sha256 of each copied file at copy time, keyed by relative path.
+    hashes: BTreeMap<String, String>,
+}
+
+impl HandoffCopy {
+    /// Copy `source` into a new folder in the system temp folder.
+    pub fn create(source: &Path, run_id: &str) -> Result<Self> {
+        let base = std::env::temp_dir();
+        remove_stale_copies(&base);
+        Self::create_in(&base, source, run_id)
+    }
+
+    /// As [`HandoffCopy::create`], with the parent folder as a parameter.
+    pub fn create_in(base: &Path, source: &Path, run_id: &str) -> Result<Self> {
+        let source = fs::canonicalize(source)
+            .with_context(|| format!("resolving folder {}", source.display()))?;
+        let safe_id: String = run_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(48)
+            .collect();
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let dir = base.join(format!("{COPY_PREFIX}{safe_id}-{}", &suffix[..8]));
+        fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let root = fs::canonicalize(&dir).with_context(|| format!("resolving {}", dir.display()))?;
+        if root.starts_with(&source) {
+            let _ = fs::remove_dir_all(&root);
+            return Err(anyhow!("the copy would sit inside the folder itself"));
+        }
+        // From here on, dropping `copy` deletes the folder, so a failed copy
+        // leaves nothing behind.
+        let mut copy = HandoffCopy { root, source, hashes: BTreeMap::new() };
+        copy.fill()?;
+        Ok(copy)
+    }
+
+    fn fill(&mut self) -> Result<()> {
+        let mut files: Vec<String> = crate::folder_serve::visible_files(&self.source).into_iter().collect();
+        files.sort();
+        for rel in files {
+            let src = self.source.join(&rel);
+            // The walk only lists regular files, but one could have been
+            // swapped for a link since. Never follow it.
+            match fs::symlink_metadata(&src) {
+                Ok(meta) if meta.is_file() => {}
+                _ => continue,
+            }
+            let bytes = match fs::read(&src) {
+                Ok(b) => b,
+                Err(_) => continue, // removed since the walk
+            };
+            let dest = self.root.join(&rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            }
+            fs::write(&dest, &bytes).with_context(|| format!("copying {rel}"))?;
+            self.hashes.insert(rel, sha256_hex(&bytes));
+        }
+        self.link_node_modules();
+        Ok(())
+    }
+
+    /// Link each `node_modules` folder beside a copied `package.json`, so the
+    /// agent's typecheck and build can resolve packages. Reads only: the
+    /// agent's sandbox refuses writes that lead outside the copy.
+    fn link_node_modules(&self) {
+        let mut dirs: HashSet<String> = HashSet::new();
+        for rel in self.hashes.keys() {
+            if rel == "package.json" {
+                dirs.insert(String::new());
+            } else if let Some(dir) = rel.strip_suffix("/package.json") {
+                dirs.insert(dir.to_string());
+            }
+        }
+        for dir in dirs {
+            let from = if dir.is_empty() { self.source.join("node_modules") } else { self.source.join(&dir).join("node_modules") };
+            let real_dir = matches!(fs::symlink_metadata(&from), Ok(m) if m.is_dir());
+            if !real_dir {
+                continue;
+            }
+            let to = if dir.is_empty() { self.root.join("node_modules") } else { self.root.join(&dir).join("node_modules") };
+            if fs::symlink_metadata(&to).is_ok() {
+                continue;
+            }
+            #[cfg(unix)]
+            let _ = std::os::unix::fs::symlink(&from, &to);
+            #[cfg(windows)]
+            let _ = std::os::windows::fs::symlink_dir(&from, &to);
+        }
+    }
+
+    /// The copy. The agent runs here.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The user's folder.
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+
+    /// sha256 of each copied file at copy time.
+    pub fn hashes(&self) -> &BTreeMap<String, String> {
+        &self.hashes
+    }
+
+    /// List what the agent changed or added in the copy, vet it, and mark
+    /// conflicts with the user's folder. Files the agent deleted are left
+    /// alone: Statecraft never deletes.
+    pub fn plan(&self) -> Result<WriteBackPlan> {
+        let mut seen: Vec<String> = crate::folder_serve::visible_files_without_git(&self.root).into_iter().collect();
+        seen.sort();
+        let mut files = Vec::new();
+        for rel in seen {
+            let path = self.root.join(&rel);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                _ => continue,
+            }
+            let bytes = fs::read(&path).with_context(|| format!("reading {rel} in the copy"))?;
+            let after = sha256_hex(&bytes);
+            let before = self.hashes.get(&rel);
+            if before == Some(&after) {
+                continue;
+            }
+            files.push(WriteBackFile {
+                new_file: before.is_none(),
+                conflict: false,
+                bytes: bytes.len(),
+                sha256_before: before.cloned().unwrap_or_default(),
+                sha256_after: after,
+                rel,
+            });
+        }
+        let copied: HashSet<String> = self.hashes.keys().cloned().collect();
+        let planned: Vec<PlannedFile> = files.iter().map(to_planned).collect();
+        let rejected = vet_handoff_plan(&planned, &copied, ApplyLimits::HANDOFF);
+        if rejected.iter().any(|r| r.rel.is_empty()) {
+            // A whole-plan refusal (too many files or bytes): write nothing.
+            return Ok(WriteBackPlan { files: Vec::new(), rejected });
+        }
+        let refused: HashSet<&str> = rejected.iter().map(|r| r.rel.as_str()).collect();
+        files.retain(|f| !refused.contains(f.rel.as_str()));
+        for f in &mut files {
+            f.conflict = self.conflicts(f);
+        }
+        Ok(WriteBackPlan { files, rejected })
+    }
+
+    /// True when the user's folder no longer matches the copy at `f.rel`:
+    /// they changed or removed a copied file, or added a file where the agent
+    /// added one.
+    fn conflicts(&self, f: &WriteBackFile) -> bool {
+        let target = self.source.join(&f.rel);
+        if f.new_file {
+            return fs::symlink_metadata(&target).is_ok();
+        }
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {}
+            _ => return true,
+        }
+        match fs::read(&target) {
+            Ok(bytes) => sha256_hex(&bytes) != f.sha256_before,
+            Err(_) => true,
+        }
+    }
+
+    /// Write an approved plan into the user's folder.
+    ///
+    /// Conflicts are checked again here, because the user may have changed a
+    /// file while the approval screen was open. A conflict is written only
+    /// when `overwrite_conflicts` is true and the screen showed it as a
+    /// conflict. Each file's content is checked against the plan, so a
+    /// process the agent left running cannot change what was approved.
+    pub fn write_back(
+        &self,
+        plan: &WriteBackPlan,
+        overwrite_conflicts: bool,
+        run_id: &str,
+    ) -> Result<WriteBackOutcome> {
+        let mut outcome = WriteBackOutcome::default();
+        let mut to_write: Vec<PlannedFile> = Vec::new();
+        for f in &plan.files {
+            if self.conflicts(f) {
+                if !(f.conflict && overwrite_conflicts) {
+                    outcome.skipped.push(RejectedPath {
+                        rel: f.rel.clone(),
+                        reason: if f.conflict {
+                            "you changed this file after the copy was made".to_string()
+                        } else {
+                            "you changed this file while the changes were waiting for approval".to_string()
+                        },
+                    });
+                    continue;
+                }
+            }
+            let staged = self.root.join(&f.rel);
+            let matches = matches!(fs::symlink_metadata(&staged), Ok(m) if m.is_file())
+                && fs::read(&staged).map(|b| sha256_hex(&b) == f.sha256_after).unwrap_or(false);
+            if !matches {
+                outcome.skipped.push(RejectedPath {
+                    rel: f.rel.clone(),
+                    reason: "the file changed in the copy after it was listed".to_string(),
+                });
+                continue;
+            }
+            let mut planned = to_planned(f);
+            // Overwriting a conflict: write over what is there now, or create
+            // the file if the user removed it.
+            let exists = fs::symlink_metadata(self.source.join(&f.rel)).is_ok();
+            planned.create = !exists;
+            to_write.push(planned);
+        }
+        if to_write.is_empty() {
+            return Ok(outcome);
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let (written, _journal) = commit_staged(&self.source, run_id, &to_write, &self.root, now_ms)?;
+        outcome.written = written;
+        Ok(outcome)
+    }
+
+    /// Delete the copy now. Dropping it does the same.
+    pub fn remove(self) {
+        drop(self);
+    }
+}
+
+impl Drop for HandoffCopy {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_dir_all(&self.root) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("handoff copy: could not delete {}: {err}", self.root.display());
+            }
+        }
+    }
+}
+
+fn to_planned(f: &WriteBackFile) -> PlannedFile {
+    PlannedFile {
+        rel: f.rel.clone(),
+        sha256_before: f.sha256_before.clone(),
+        sha256_after: f.sha256_after.clone(),
+        bytes: f.bytes,
+        create: f.new_file,
+    }
+}
+
+/// Delete copies left behind by runs that were killed before they could
+/// delete their own.
+fn remove_stale_copies(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(COPY_PREFIX) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_COPY_AGE);
+        if old {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        repo: PathBuf,
+        base: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(repo.join("node_modules/react")).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        fs::write(repo.join("package.json"), b"{}").unwrap();
+        fs::write(repo.join("src/App.tsx"), b"app v1").unwrap();
+        fs::write(repo.join("src/Other.tsx"), b"other v1").unwrap();
+        fs::write(repo.join(".env"), b"SECRET=1").unwrap();
+        fs::write(repo.join("node_modules/react/index.js"), b"react").unwrap();
+        Fixture { repo: fs::canonicalize(&repo).unwrap(), base, _dir: dir }
+    }
+
+    fn read(p: &Path) -> Vec<u8> {
+        fs::read(p).unwrap()
+    }
+
+    #[test]
+    fn the_copy_has_the_visible_files_and_their_hashes() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-1").unwrap();
+        assert_eq!(read(&copy.root().join("src/App.tsx")), b"app v1");
+        assert_eq!(copy.hashes().get("src/App.tsx").unwrap(), &sha256_hex(b"app v1"));
+        // A secret is not copied, and node_modules is a link rather than a copy.
+        assert!(!copy.root().join(".env").exists());
+        assert!(fs::symlink_metadata(copy.root().join("node_modules")).unwrap().file_type().is_symlink());
+        assert!(!copy.hashes().contains_key("node_modules/react/index.js"));
+        assert!(!copy.root().starts_with(&fx.repo));
+    }
+
+    #[test]
+    fn nothing_is_written_to_the_folder_before_approval() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-2").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"app v2").unwrap();
+        fs::write(copy.root().join("src/New.tsx"), b"new").unwrap();
+        let plan = copy.plan().unwrap();
+        assert_eq!(plan.files.len(), 2);
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v1");
+        assert!(!fx.repo.join("src/New.tsx").exists());
+    }
+
+    #[test]
+    fn new_code_files_and_images_are_listed_as_new() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-3").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"app v2").unwrap();
+        fs::write(copy.root().join("src/Checkout.tsx"), b"checkout").unwrap();
+        fs::create_dir_all(copy.root().join("public/images")).unwrap();
+        fs::write(copy.root().join("public/images/hero.png"), b"png").unwrap();
+        let plan = copy.plan().unwrap();
+        let by_rel: BTreeMap<&str, &WriteBackFile> = plan.files.iter().map(|f| (f.rel.as_str(), f)).collect();
+        assert!(!by_rel["src/App.tsx"].new_file);
+        assert!(by_rel["src/Checkout.tsx"].new_file);
+        assert!(by_rel["public/images/hero.png"].new_file);
+        assert!(plan.rejected.is_empty(), "{:?}", plan.rejected);
+    }
+
+    #[test]
+    fn files_that_could_run_code_or_hold_secrets_are_refused() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-4").unwrap();
+        fs::write(copy.root().join("vite.config.ts"), b"export default {}").unwrap();
+        fs::write(copy.root().join("run.sh"), b"rm -rf /").unwrap();
+        fs::write(copy.root().join(".env.local"), b"KEY=1").unwrap();
+        fs::write(copy.root().join("src/Ok.tsx"), b"ok").unwrap();
+        let plan = copy.plan().unwrap();
+        let listed: Vec<&str> = plan.files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(listed, vec!["src/Ok.tsx"]);
+        let refused: Vec<&str> = plan.rejected.iter().map(|r| r.rel.as_str()).collect();
+        assert!(refused.contains(&"vite.config.ts"), "{refused:?}");
+        assert!(refused.contains(&"run.sh"), "{refused:?}");
+    }
+
+    #[test]
+    fn approval_writes_changed_and_new_files() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-5").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"app v2").unwrap();
+        fs::write(copy.root().join("src/New.tsx"), b"new").unwrap();
+        let plan = copy.plan().unwrap();
+        let out = copy.write_back(&plan, false, "handoff_copy_test_5").unwrap();
+        assert_eq!(out.written.len(), 2);
+        assert!(out.skipped.is_empty());
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v2");
+        assert_eq!(read(&fx.repo.join("src/New.tsx")), b"new");
+        cleanup_state("handoff_copy_test_5");
+    }
+
+    #[test]
+    fn a_file_edited_during_the_run_is_a_conflict_and_is_kept() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-6").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"agent version").unwrap();
+        fs::write(copy.root().join("src/Other.tsx"), b"other v2").unwrap();
+        // The user edits App.tsx while the agent works.
+        fs::write(fx.repo.join("src/App.tsx"), b"user version").unwrap();
+        let plan = copy.plan().unwrap();
+        let app = plan.files.iter().find(|f| f.rel == "src/App.tsx").unwrap();
+        assert!(app.conflict);
+        assert_eq!(plan.conflict_count(), 1);
+
+        let out = copy.write_back(&plan, false, "handoff_copy_test_6").unwrap();
+        assert_eq!(out.written, vec!["src/Other.tsx".to_string()]);
+        assert_eq!(out.skipped.len(), 1);
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"user version");
+        cleanup_state("handoff_copy_test_6");
+    }
+
+    #[test]
+    fn a_conflict_is_overwritten_only_when_the_user_chooses() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-7").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"agent version").unwrap();
+        fs::write(fx.repo.join("src/App.tsx"), b"user version").unwrap();
+        let plan = copy.plan().unwrap();
+        let out = copy.write_back(&plan, true, "handoff_copy_test_7").unwrap();
+        assert_eq!(out.written, vec!["src/App.tsx".to_string()]);
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"agent version");
+        cleanup_state("handoff_copy_test_7");
+    }
+
+    #[test]
+    fn a_file_changed_after_the_screen_was_shown_is_never_overwritten() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-8").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"agent version").unwrap();
+        let plan = copy.plan().unwrap();
+        assert!(!plan.files[0].conflict);
+        fs::write(fx.repo.join("src/App.tsx"), b"user version").unwrap();
+        let out = copy.write_back(&plan, true, "handoff_copy_test_8").unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"user version");
+    }
+
+    #[test]
+    fn a_new_file_the_user_also_added_is_a_conflict() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-9").unwrap();
+        fs::write(copy.root().join("src/New.tsx"), b"agent").unwrap();
+        fs::write(fx.repo.join("src/New.tsx"), b"user").unwrap();
+        let plan = copy.plan().unwrap();
+        assert!(plan.files[0].new_file && plan.files[0].conflict);
+        let out = copy.write_back(&plan, false, "handoff_copy_test_9").unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!(read(&fx.repo.join("src/New.tsx")), b"user");
+    }
+
+    #[test]
+    fn content_changed_in_the_copy_after_listing_is_not_written() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-10").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"listed").unwrap();
+        let plan = copy.plan().unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"swapped").unwrap();
+        let out = copy.write_back(&plan, false, "handoff_copy_test_10").unwrap();
+        assert!(out.written.is_empty());
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v1");
+    }
+
+    #[test]
+    fn a_link_in_the_copy_is_not_listed() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-11").unwrap();
+        let outside = fx.base.join("outside.txt");
+        fs::write(&outside, b"secret").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, copy.root().join("src/Leak.tsx")).unwrap();
+        let plan = copy.plan().unwrap();
+        assert!(plan.files.iter().all(|f| f.rel != "src/Leak.tsx"));
+    }
+
+    #[test]
+    fn dropping_or_removing_the_copy_deletes_it() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-12").unwrap();
+        let root = copy.root().to_path_buf();
+        assert!(root.is_dir());
+        copy.remove();
+        assert!(!root.exists());
+        // The user's node_modules survives: only the link was removed.
+        assert!(fx.repo.join("node_modules/react/index.js").is_file());
+
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-13").unwrap();
+        let root = copy.root().to_path_buf();
+        drop(copy);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn decisions_are_read_from_plain_lines() {
+        assert_eq!(WriteBackDecision::parse_line("approve\n"), Some(WriteBackDecision::Approve { overwrite_conflicts: false }));
+        assert_eq!(WriteBackDecision::parse_line("approve-overwrite"), Some(WriteBackDecision::Approve { overwrite_conflicts: true }));
+        assert_eq!(WriteBackDecision::parse_line("decline"), Some(WriteBackDecision::Decline));
+        assert_eq!(WriteBackDecision::parse_line("yes"), None);
+    }
+
+    fn cleanup_state(run_id: &str) {
+        let _ = fs::remove_dir_all(crate::folder_apply::apply_state_dir("apply-backups", run_id).unwrap());
+        let _ = fs::remove_file(crate::folder_apply::journal_path(run_id).unwrap());
+    }
+}
