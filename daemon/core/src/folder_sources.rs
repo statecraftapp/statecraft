@@ -125,6 +125,47 @@ pub fn upsert(entry: FolderSourceEntry) -> Result<()> {
     write(&entries)
 }
 
+/// Display name for a folder: its basename, or a safe fallback. Never a path,
+/// because the label crosses to the server and the path does not.
+pub fn folder_label(root: &Path) -> String {
+    root.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "local folder".to_string())
+}
+
+/// Whether `entries` lacks a binding of `design_system_id` to `root` with
+/// `manifest_path`, so one must be written.
+pub fn needs_binding(entries: &[FolderSourceEntry], design_system_id: &str, root: &Path, manifest_path: &str) -> bool {
+    !entries
+        .iter()
+        .any(|e| e.design_system_id == design_system_id && e.root == root && e.manifest_path == manifest_path)
+}
+
+/// Bind a design system to the folder a live build on this machine built it
+/// from, unless that binding is already recorded. The user registered the
+/// folder with Statecraft, which is the authorization a binding needs. Best
+/// effort: a failure costs a later "Locate folder…" prompt.
+pub fn ensure_bound(workspace_id: &str, design_system_id: &str, root: &Path, manifest_path: &str, label: &str) {
+    let entries = read().unwrap_or_default();
+    if !needs_binding(&entries, design_system_id, root, manifest_path) {
+        return;
+    }
+    let entry = FolderSourceEntry {
+        workspace_id: workspace_id.to_string(),
+        design_system_id: design_system_id.to_string(),
+        root: root.to_path_buf(),
+        manifest_path: manifest_path.to_string(),
+        label: label.to_string(),
+        recorded_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0),
+    };
+    if let Err(err) = upsert(entry) {
+        tracing::warn!(error = %err, design_system_id, "folder-sources: could not record the folder binding");
+    }
+}
+
 /// Look up the binding for a design system, if this machine has one.
 ///
 /// Returns `None`, meaning "ask the user to locate it", when the design system
@@ -211,5 +252,23 @@ mod tests {
         let root = dir.path();
         fs::create_dir(root.join("statecraft.yaml")).unwrap();
         assert!(!manifest_exists(root, "statecraft.yaml"));
+    }
+
+    #[test]
+    fn a_live_build_binds_its_folder_only_when_the_binding_is_missing_or_different() {
+        let entry = FolderSourceEntry {
+            workspace_id: "w".into(),
+            design_system_id: "ds1".into(),
+            root: PathBuf::from("/Users/a/vben/packages/ui"),
+            manifest_path: "statecraft.yaml".into(),
+            label: "ui".into(),
+            recorded_at: 0,
+        };
+        let root = Path::new("/Users/a/vben/packages/ui");
+        assert!(needs_binding(&[], "ds1", root, "statecraft.yaml"));
+        assert!(!needs_binding(std::slice::from_ref(&entry), "ds1", root, "statecraft.yaml"));
+        assert!(needs_binding(std::slice::from_ref(&entry), "ds1", Path::new("/Users/a/other"), "statecraft.yaml"));
+        assert!(needs_binding(std::slice::from_ref(&entry), "ds2", root, "statecraft.yaml"));
+        assert_eq!(folder_label(root), "ui");
     }
 }

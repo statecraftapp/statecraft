@@ -38,6 +38,8 @@ import { auth } from './auth';
 import { DEV_SERVER_SHAPE, orderDevServers } from './lib/devServerAccess';
 import { queueRepoUpdate } from './lib/repoUpdate';
 import { repoSourceFromUrl } from './lib/repoUrl';
+import { connectedFolderSource } from './lib/connectedFolder';
+import { localSingleUserEnabled } from './localUser';
 import {
   BUNDLE_MAX_ASSET_COUNT,
   bundleByteLimits,
@@ -3020,18 +3022,31 @@ async function applyManifestRepo(
   if (changed) await queueRepoUpdate(ctx, row._id, userId);
 }
 
-/** Save the manifest's `repo:` block. Called by the desktop app after a publish. */
+/**
+ * Save the manifest's `repo:` block. Called by the desktop app after a publish.
+ *
+ * `folderLabel` is the name of the folder on this machine that the design
+ * system was built from. In Local mode, with no `repo:` block, that folder
+ * becomes the design system's source, so component import reads the user's
+ * checkout instead of a repository stored by an earlier import.
+ */
 export const setRepoFromManifest = mutation({
   args: {
     designSystemId: v.id('designSystems'),
     repo: v.union(MANIFEST_REPO, v.null()),
     manifestPath: v.optional(v.string()),
+    folderLabel: v.optional(v.string()),
   },
-  handler: async (ctx, { designSystemId, repo, manifestPath }) => {
+  handler: async (ctx, { designSystemId, repo, manifestPath, folderLabel }) => {
     const row = await ctx.db.get(designSystemId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const member = await requireMembership(ctx, row!.workspaceId, 'editor');
     await applyManifestRepo(ctx, row!, member.userId, repo, manifestPath);
+    const folder = connectedFolderSource(row!, folderLabel, {
+      localMode: localSingleUserEnabled(),
+      manifestHasRepo: repo !== null,
+    });
+    if (folder) await ctx.db.patch(row!._id, { repoSource: folder });
   },
 });
 

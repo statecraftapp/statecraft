@@ -468,7 +468,7 @@ pub async fn run_live_build(
                 engine.workspace_id
             );
         }
-        save_repo(engine, &known.id, &manifest).await;
+        save_repo(engine, &known.id, &manifest, &repo_root, &manifest_path).await;
         // No-op is still a successful build outcome: the engineer's
         // current source tree compiles cleanly. Publish ok so a prior
         // FAIL status (e.g. they just reverted a broken edit by Cmd-Z)
@@ -569,7 +569,7 @@ pub async fn run_live_build(
     }
 
     engine.clear_build_phase(slug);
-    save_repo(engine, &known.id, &manifest).await;
+    save_repo(engine, &known.id, &manifest, &repo_root, &manifest_path).await;
 
     // Optimistic update of `known.published_bundle` so a follow-up build
     // within the next poll window sees the new hash and short-circuits.
@@ -1080,10 +1080,30 @@ mod tests {
 /// Save the manifest's `repo:` block with the design system, so the team
 /// server fetches that repository and runs its dev server. Best effort: a
 /// failure is logged and the next build tries again.
-async fn save_repo(engine: &WorkspaceSyncEngine, design_system_id: &str, manifest: &crate::live_source::manifest::Manifest) {
+///
+/// The folder the design system was built from is sent too. In Local mode,
+/// with no `repo:` block, the server makes that folder the design system's
+/// source, and this machine records the folder for the design system, so
+/// component import reads the checkout instead of an old repository.
+async fn save_repo(
+    engine: &WorkspaceSyncEngine,
+    design_system_id: &str,
+    manifest: &crate::live_source::manifest::Manifest,
+    repo_root: &Path,
+    manifest_path: &str,
+) {
+    let label = crate::folder_sources::folder_label(repo_root);
+    if manifest.repo.is_none() {
+        crate::folder_sources::ensure_bound(&engine.workspace_id, design_system_id, repo_root, manifest_path, &label);
+    }
     if let Err(err) = engine
         .client()
-        .set_repo_from_manifest(design_system_id, manifest.repo.as_ref(), manifest.path_in_repo().as_deref())
+        .set_repo_from_manifest(
+            design_system_id,
+            manifest.repo.as_ref(),
+            manifest.path_in_repo().as_deref(),
+            Some(label.as_str()),
+        )
         .await
     {
         if manifest.repo.is_none() {

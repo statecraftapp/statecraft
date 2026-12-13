@@ -2047,15 +2047,22 @@ impl ConvexHttpClient {
 
     /// Save the manifest's `repo:` block as the design system's repository.
     /// `manifest_path` is where the manifest sits in that repository.
+    /// `folder_label` is the name of the folder on this machine the design
+    /// system was built from. In Local mode, with no `repo:` block, the server
+    /// makes that folder the design system's source.
     pub async fn set_repo_from_manifest(
         &self,
         design_system_id: &str,
         repo: Option<&crate::live_source::manifest::ManifestRepo>,
         manifest_path: Option<&str>,
+        folder_label: Option<&str>,
     ) -> Result<()> {
         let mut args = json!({ "designSystemId": design_system_id, "repo": repo });
         if let Some(p) = manifest_path {
             args["manifestPath"] = json!(p);
+        }
+        if let Some(label) = folder_label {
+            args["folderLabel"] = json!(label);
         }
         self.mutation("designSystems:setRepoFromManifest", args).await?;
         Ok(())

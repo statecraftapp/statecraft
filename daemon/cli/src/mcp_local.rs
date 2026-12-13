@@ -1648,7 +1648,12 @@ async fn run_publish_tool(
     // The manifest's `repo:` block becomes the design system's repository, so
     // the team server fetches it and runs its dev server.
     let saved = client
-        .set_repo_from_manifest(&ds_id, checked.manifest.repo.as_ref(), checked.manifest.path_in_repo().as_deref())
+        .set_repo_from_manifest(
+            &ds_id,
+            checked.manifest.repo.as_ref(),
+            checked.manifest.path_in_repo().as_deref(),
+            Some(folder_sources::folder_label(&repo_root).as_str()),
+        )
         .await;
     if checked.manifest.repo.is_some() {
         saved.context("saving the repository from statecraft.yaml")?;
