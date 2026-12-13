@@ -34,8 +34,13 @@ export function parseGitHost(rawHost) {
   } catch {
     return null;
   }
-  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  let hostname = url.hostname.toLowerCase().replace(/\.$/, '');
   if (!hostname) return null;
+  if (transport === 'ssh') {
+    const numeric = sshNumericHost(hostname);
+    if (numeric === null) return null;
+    if (numeric) hostname = numeric;
+  }
   const port = url.port && url.port !== DEFAULT_PORT[transport] ? url.port : '';
   let user = '';
   if (transport === 'ssh' && url.username) {
@@ -47,6 +52,31 @@ export function parseGitHost(rawHost) {
     if (!/^[A-Za-z0-9._-]+$/.test(user)) return null;
   }
   return { transport, hostname, port, user };
+}
+
+// `ssh` reads a host made only of numbers the way `inet_aton` does: 1 to 4
+// parts, each decimal, octal (a leading 0) or hex (a leading 0x). `new URL`
+// keeps such a host as typed for `ssh://`. Returns the dotted address the
+// host means, `undefined` for a name, and `null` for a number that is not a
+// valid address.
+function sshNumericHost(h) {
+  const parts = h.split('.');
+  if (parts.length > 4 || !parts.every((p) => /^(0x[0-9a-f]*|[0-9]+)$/.test(p))) return undefined;
+  const nums = [];
+  for (const p of parts) {
+    if (p.length > 12) return null;
+    if (/^0x[0-9a-f]+$/.test(p)) nums.push(parseInt(p.slice(2), 16));
+    else if (/^0[0-7]*$/.test(p)) nums.push(parseInt(p, 8));
+    else if (/^[1-9][0-9]*$/.test(p)) nums.push(parseInt(p, 10));
+    else return null;
+  }
+  const last = nums.length - 1;
+  if (nums.slice(0, last).some((n) => n > 255)) return null;
+  const lastBytes = 4 - last;
+  if (nums[last] >= 2 ** (8 * lastBytes)) return null;
+  const bytes = nums.slice(0, last);
+  for (let i = lastBytes - 1; i >= 0; i--) bytes.push(Math.floor(nums[last] / 2 ** (8 * i)) % 256);
+  return bytes.join('.');
 }
 
 /** The URL a git host's repositories sit under, such as `https://gitlab.com`. */
@@ -205,7 +235,7 @@ export function isPrivateHost(host) {
   if (h === '169.254.169.254' || h === 'metadata.google.internal' || h === 'metadata') return true;
   const v4 = parseIpv4(h);
   if (v4) {
-    const [a, b] = v4;
+    const [a, b, c] = v4;
     return (
       a === 0 ||
       a === 10 ||
@@ -213,6 +243,7 @@ export function isPrivateHost(host) {
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
       (a === 192 && b === 168) ||
+      (a === 192 && b === 0 && c === 0) ||
       (a === 100 && b >= 64 && b <= 127) ||
       a >= 224
     );
@@ -238,12 +269,13 @@ export function isMetadataHost(host) {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (h === 'metadata.google.internal' || h === 'metadata' || h.endsWith('.metadata.google.internal')) return true;
   const v4 = parseIpv4(h);
-  if (v4) return v4[0] === 169 && v4[1] === 254;
+  if (v4) return (v4[0] === 169 && v4[1] === 254) || h === '100.100.100.200' || h === '192.0.0.192';
   if (h.includes(':')) {
     const g = parseIpv6(h);
     if (!g) return true;
     if ((g[0] & 0xffc0) === 0xfe80) return true;
     if (g[0] === 0xfd00 && g[1] === 0x0ec2) return true;
+    if (g[0] === 0xfd20 && g[1] === 0x00ce) return true;
     const embeddedV4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
       return isMetadataHost(embeddedV4);

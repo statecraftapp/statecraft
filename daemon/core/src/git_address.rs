@@ -146,9 +146,16 @@ pub fn parse_git_host(raw: &str) -> Option<GitHostParts> {
     };
     let url = Url::parse(&format!("{}://{rest}", transport.as_str())).ok()?;
     let host = url.host_str()?.to_lowercase();
-    let hostname = host.strip_suffix('.').unwrap_or(&host).to_string();
+    let mut hostname = host.strip_suffix('.').unwrap_or(&host).to_string();
     if hostname.is_empty() {
         return None;
+    }
+    if transport == GitTransport::Ssh {
+        match ssh_numeric_host(&hostname) {
+            NumericHost::Name => {}
+            NumericHost::Address(dotted) => hostname = dotted,
+            NumericHost::Invalid => return None,
+        }
     }
     let port = match url.port() {
         Some(p) if p != transport.default_port() => p.to_string(),
@@ -162,6 +169,65 @@ pub fn parse_git_host(raw: &str) -> Option<GitHostParts> {
         }
     }
     Some(GitHostParts { transport, hostname, port, user })
+}
+
+/// What an SSH host made only of numbers means.
+enum NumericHost {
+    /// Not made only of numbers: a host name.
+    Name,
+    /// The dotted IPv4 address it means.
+    Address(String),
+    /// Made of numbers, but not a valid address.
+    Invalid,
+}
+
+/// `ssh` reads a host made only of numbers the way `inet_aton` does: 1 to 4
+/// parts, each decimal, octal (a leading 0) or hex (a leading 0x). The `url`
+/// crate keeps such a host as typed for `ssh://`, so `0251.0376.0251.0376`
+/// would reach the address checks as a name while `ssh` connects to
+/// 169.254.169.254.
+fn ssh_numeric_host(h: &str) -> NumericHost {
+    let parts: Vec<&str> = h.split('.').collect();
+    let looks_numeric = |p: &&str| {
+        if let Some(hex) = p.strip_prefix("0x") {
+            hex.bytes().all(|b| b.is_ascii_hexdigit())
+        } else {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    if parts.len() > 4 || !parts.iter().all(looks_numeric) {
+        return NumericHost::Name;
+    }
+    let mut nums: Vec<u64> = Vec::with_capacity(parts.len());
+    for p in &parts {
+        if p.len() > 12 {
+            return NumericHost::Invalid;
+        }
+        let n = if let Some(hex) = p.strip_prefix("0x") {
+            u64::from_str_radix(hex, 16).ok()
+        } else if p.starts_with('0') {
+            u64::from_str_radix(p, 8).ok()
+        } else {
+            p.parse::<u64>().ok()
+        };
+        match n {
+            Some(n) => nums.push(n),
+            None => return NumericHost::Invalid,
+        }
+    }
+    let last = nums.len() - 1;
+    if nums[..last].iter().any(|n| *n > 255) {
+        return NumericHost::Invalid;
+    }
+    let last_bytes = (4 - last) as u32;
+    if nums[last] >= 1u64 << (8 * last_bytes) {
+        return NumericHost::Invalid;
+    }
+    let mut bytes: Vec<u64> = nums[..last].to_vec();
+    for i in (0..last_bytes).rev() {
+        bytes.push((nums[last] >> (8 * i)) & 0xff);
+    }
+    NumericHost::Address(bytes.iter().map(|b| b.to_string()).collect::<Vec<_>>().join("."))
 }
 
 /// The URL a git host's repositories sit under, with no trailing slash. For
@@ -421,13 +487,14 @@ pub fn is_private_host(host: &str) -> bool {
     if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata" {
         return true;
     }
-    if let Some([a, b, _, _]) = parse_ipv4(&h) {
+    if let Some([a, b, c, _]) = parse_ipv4(&h) {
         return a == 0
             || a == 10
             || a == 127
             || (a == 169 && b == 254)
             || (a == 172 && (16..=31).contains(&b))
             || (a == 192 && b == 168)
+            || (a == 192 && b == 0 && c == 0)
             || (a == 100 && (64..=127).contains(&b))
             || a >= 224;
     }
@@ -451,7 +518,10 @@ pub fn is_private_host(host: &str) -> bool {
 }
 
 /// True when `host` is a cloud metadata endpoint or a link-local address.
-/// These are refused even where private hosts are allowed.
+/// These are refused even where private hosts are allowed. Besides
+/// link-local, the metadata addresses are Alibaba Cloud's 100.100.100.200,
+/// Oracle Cloud's 192.0.0.192, AWS's fd00:ec2::254 and Google Cloud's
+/// fd20:ce::254.
 pub fn is_metadata_host(host: &str) -> bool {
     let stripped = strip_brackets(host);
     let h = stripped.strip_suffix('.').unwrap_or(&stripped);
@@ -459,7 +529,7 @@ pub fn is_metadata_host(host: &str) -> bool {
         return true;
     }
     if let Some([a, b, _, _]) = parse_ipv4(h) {
-        return a == 169 && b == 254;
+        return (a == 169 && b == 254) || h == "100.100.100.200" || h == "192.0.0.192";
     }
     if h.contains(':') {
         let Some(g) = parse_ipv6(h) else { return true };
@@ -467,6 +537,9 @@ pub fn is_metadata_host(host: &str) -> bool {
             return true;
         }
         if g[0] == 0xfd00 && g[1] == 0x0ec2 {
+            return true;
+        }
+        if g[0] == 0xfd20 && g[1] == 0x00ce {
             return true;
         }
         if g[..5].iter().all(|x| *x == 0) && (g[5] == 0xffff || g[5] == 0) {

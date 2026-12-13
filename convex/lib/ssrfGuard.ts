@@ -244,8 +244,13 @@ export function parseGitHost(rawHost: string): GitHostParts | null {
   } catch {
     return null;
   }
-  const hostname = url.hostname.toLowerCase().replace(/\.$/, '');
+  let hostname = url.hostname.toLowerCase().replace(/\.$/, '');
   if (!hostname) return null;
+  if (transport === 'ssh') {
+    const numeric = sshNumericHost(hostname);
+    if (numeric === null) return null;
+    if (numeric) hostname = numeric;
+  }
   const port = url.port && url.port !== DEFAULT_PORT[transport] ? url.port : '';
   let user = '';
   if (transport === 'ssh' && url.username) {
@@ -257,6 +262,32 @@ export function parseGitHost(rawHost: string): GitHostParts | null {
     if (!/^[A-Za-z0-9._-]+$/.test(user)) return null;
   }
   return { transport, hostname, port, user };
+}
+
+// `ssh` reads a host made only of numbers the way `inet_aton` does: 1 to 4
+// parts, each decimal, octal (a leading 0) or hex (a leading 0x). `new URL`
+// keeps such a host as typed for `ssh://`, so `0251.0376.0251.0376` would
+// reach the address checks as a name while `ssh` connects to 169.254.169.254.
+// Returns the dotted address the host means, `undefined` for a name, and
+// `null` for a number that is not a valid address.
+function sshNumericHost(h: string): string | null | undefined {
+  const parts = h.split('.');
+  if (parts.length > 4 || !parts.every((p) => /^(0x[0-9a-f]*|[0-9]+)$/.test(p))) return undefined;
+  const nums: number[] = [];
+  for (const p of parts) {
+    if (p.length > 12) return null;
+    if (/^0x[0-9a-f]+$/.test(p)) nums.push(parseInt(p.slice(2), 16));
+    else if (/^0[0-7]*$/.test(p)) nums.push(parseInt(p, 8));
+    else if (/^[1-9][0-9]*$/.test(p)) nums.push(parseInt(p, 10));
+    else return null;
+  }
+  const last = nums.length - 1;
+  if (nums.slice(0, last).some((n) => n > 255)) return null;
+  const lastBytes = 4 - last;
+  if (nums[last] >= 2 ** (8 * lastBytes)) return null;
+  const bytes = nums.slice(0, last);
+  for (let i = lastBytes - 1; i >= 0; i--) bytes.push(Math.floor(nums[last] / 2 ** (8 * i)) % 256);
+  return bytes.join('.');
 }
 
 // Normalize a git host to the canonical form we store and compare on:
@@ -396,13 +427,14 @@ export function isPrivateHost(host: string): boolean {
   // IPv4 literal ranges.
   const v4 = parseIpv4(h);
   if (v4) {
-    const [a, b] = v4;
+    const [a, b, c] = v4;
     if (a === 0) return true; // 0.0.0.0/8
     if (a === 10) return true; // 10.0.0.0/8
     if (a === 127) return true; // loopback
     if (a === 169 && b === 254) return true; // link-local (incl. metadata)
     if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
     if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 (incl. Oracle Cloud metadata)
     if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
     if (a >= 224) return true; // multicast / reserved
     return false;
@@ -439,19 +471,22 @@ export function isPrivateHost(host: string): boolean {
 
 // True when `host` is a cloud metadata endpoint or a link-local address
 // (169.254.0.0/16, fe80::/10), including IPv4-mapped forms. Blocked even where
-// private hosts are allowed.
+// private hosts are allowed. Besides link-local, the metadata addresses are
+// Alibaba Cloud's 100.100.100.200, Oracle Cloud's 192.0.0.192, AWS's
+// fd00:ec2::254 and Google Cloud's fd20:ce::254.
 export function isMetadataHost(host: string): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (h === 'metadata.google.internal' || h === 'metadata' || h.endsWith('.metadata.google.internal')) {
     return true;
   }
   const v4 = parseIpv4(h);
-  if (v4) return v4[0] === 169 && v4[1] === 254;
+  if (v4) return (v4[0] === 169 && v4[1] === 254) || h === '100.100.100.200' || h === '192.0.0.192';
   if (h.includes(':')) {
     const g = parseIpv6(h);
     if (!g) return true; // unparseable: fail closed
     if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local
     if (g[0] === 0xfd00 && g[1] === 0x0ec2) return true; // AWS IPv6 metadata fd00:ec2::254
+    if (g[0] === 0xfd20 && g[1] === 0x00ce) return true; // Google Cloud IPv6 metadata fd20:ce::254
     const embeddedV4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
       return isMetadataHost(embeddedV4);

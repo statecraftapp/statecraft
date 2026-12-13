@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { test } from 'node:test';
-import { checkTarget, guardedFetch, GuardedFetchError, type GuardOptions } from '../gitHostRequests/guardedFetch';
+import { checkTarget, guardedFetch, GuardedFetchError, redirectRefusal, type GuardOptions } from '../gitHostRequests/guardedFetch';
 import { handleGitHostJob } from '../gitHostRequests/processor';
 
 const TOKEN = 'glpat-test-token-1234';
@@ -180,6 +180,34 @@ test('a redirect to another host is refused, so the token stays with its host', 
   );
   assert.equal(err.reason, 'redirect');
   assert.equal(srv.seen.length, 1);
+});
+
+test('a redirect to another port on the same host is refused', async (t) => {
+  const srv = await server({
+    '/start': (_req, res) => {
+      res.statusCode = 302;
+      res.setHeader('location', `http://git.corp:${srv.port + 1}/other`);
+      res.end();
+    },
+  });
+  t.after(srv.close);
+  const { resolve } = resolver({ 'git.corp': ['127.0.0.1'] });
+  const err = await refusal(
+    guardedFetch(`http://git.corp:${srv.port}/start`, { headers: { authorization: TOKEN } }, { ssrf: PRIVATE_ALLOWED, resolve }),
+  );
+  assert.equal(err.reason, 'redirect');
+  assert.equal(srv.seen.length, 1);
+});
+
+test('a redirect from https to http, or to another port, is refused on the same host', () => {
+  const from = new URL('https://git.corp/start');
+  assert.match(redirectRefusal(from, new URL('http://git.corp/moved')) ?? '', /http:\/\/git\.corp/);
+  assert.ok(redirectRefusal(from, new URL('https://git.corp:8443/moved')));
+  assert.ok(redirectRefusal(new URL('http://git.corp:8080/a'), new URL('http://git.corp:8081/b')));
+  assert.ok(redirectRefusal(from, new URL('https://other.corp/moved')));
+  // Allowed: the same address, and http to https on the default ports.
+  assert.equal(redirectRefusal(from, new URL('https://git.corp/moved')), null);
+  assert.equal(redirectRefusal(new URL('http://git.corp/a'), new URL('https://git.corp/b')), null);
 });
 
 test('a redirect on the same host is followed and checked again', async (t) => {

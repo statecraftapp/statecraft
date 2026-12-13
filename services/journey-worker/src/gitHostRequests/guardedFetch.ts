@@ -15,7 +15,8 @@
 //
 // Redirects are followed by hand, up to 3, and each one is checked the same
 // way. A redirect to another host is refused, so the token never goes
-// anywhere but the host it was given for.
+// anywhere but the host it was given for. So is a redirect from https to
+// http, or to another port on the same host.
 //
 // Each call has a deadline that covers every lookup, connection, header and
 // body, redirects included, and a cap on the size of the reply. A host that
@@ -253,6 +254,22 @@ function requestPinned(
   });
 }
 
+/**
+ * Why a redirect from `from` to `to` is refused, or null when it may be
+ * followed. The token goes only to the same host. On that host, a move from
+ * https to http would send it in clear text, and another port may be another
+ * service. A move from http to https on the default ports is allowed.
+ */
+export function redirectRefusal(from: URL, to: URL): string | null {
+  if (to.hostname !== from.hostname) {
+    return `${from.hostname} sent Statecraft to ${to.hostname}. Statecraft does not send your access token to another host.`;
+  }
+  if ((from.protocol === 'https:' && to.protocol !== 'https:') || to.port !== from.port) {
+    return `${from.hostname} sent Statecraft to ${to.protocol}//${to.host}. Statecraft sends your access token only to the same address, or from http to https.`;
+  }
+  return null;
+}
+
 /** A `fetch` that applies the checks above to every connection it makes. */
 export async function guardedFetch(
   rawUrl: string,
@@ -275,12 +292,8 @@ export async function guardedFetch(
       throw new GuardedFetchError(`${url.hostname} redirected too many times.`, 'redirect');
     }
     const next = new URL(location, url);
-    if (next.hostname !== url.hostname) {
-      throw new GuardedFetchError(
-        `${url.hostname} sent Statecraft to ${next.hostname}. Statecraft does not send your access token to another host.`,
-        'redirect',
-      );
-    }
+    const refused = redirectRefusal(url, next);
+    if (refused) throw new GuardedFetchError(refused, 'redirect');
     // A 303, or a 301 or 302 after a POST, becomes a GET with no body.
     if (res.status === 303 || ((res.status === 301 || res.status === 302) && (request.method ?? 'GET') !== 'GET')) {
       request = { headers: request.headers, method: 'GET' };

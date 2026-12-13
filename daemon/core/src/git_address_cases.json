@@ -200,6 +200,103 @@
         "port": "",
         "user": ""
       }
+    },
+    {
+      "input": "ssh://git@0251.0376.0251.0376",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "169.254.169.254",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@0xA9FEA9FE",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "169.254.169.254",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@2130706433",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "127.0.0.1",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@0x7f.1",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "127.0.0.1",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@127.1",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "127.0.0.1",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@10.0.1",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "10.0.0.1",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@08.1.1.1",
+      "expect": null
+    },
+    {
+      "input": "ssh://git@256.1.1.1",
+      "expect": null
+    },
+    {
+      "input": "ssh://git@4294967296",
+      "expect": null
+    },
+    {
+      "input": "ssh://git@0x",
+      "expect": null
+    },
+    {
+      "input": "ssh://git@1password.example",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "1password.example",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "ssh://git@0xcafe.example",
+      "expect": {
+        "transport": "ssh",
+        "hostname": "0xcafe.example",
+        "port": "",
+        "user": "git"
+      }
+    },
+    {
+      "input": "https://0251.0376.0251.0376",
+      "expect": {
+        "transport": "https",
+        "hostname": "169.254.169.254",
+        "port": "",
+        "user": ""
+      }
     }
   ],
   "normalizeGitHost": [
@@ -736,6 +833,73 @@
         "allowSsh": true
       },
       "ok": true
+    },
+    {
+      "input": "ssh://git@0251.0376.0251.0376",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "ssh://git@0xA9FEA9FE",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "ssh://git@2130706433",
+      "opts": {
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "ssh://git@2130706433",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": true
+    },
+    {
+      "input": "ssh://git@08.1.1.1",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "ok": false,
+      "reason": "not_a_url"
+    },
+    {
+      "input": "https://100.100.100.200",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://192.0.0.192",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "private_host"
+    },
+    {
+      "input": "https://[fd20:ce::254]",
+      "opts": {
+        "allowPrivate": true
+      },
+      "ok": false,
+      "reason": "private_host"
     }
   ],
   "hostClass": [
@@ -937,6 +1101,41 @@
     {
       "host": "GITHUB.COM",
       "private": false,
+      "metadata": false
+    },
+    {
+      "host": "100.100.100.200",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "100.100.100.1",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "192.0.0.192",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "192.0.0.8",
+      "private": true,
+      "metadata": false
+    },
+    {
+      "host": "fd20:ce::254",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "[fd20:ce::254]",
+      "private": true,
+      "metadata": true
+    },
+    {
+      "host": "fd20:cf::254",
+      "private": true,
       "metadata": false
     }
   ],
@@ -1755,6 +1954,41 @@
         "port": "",
         "user": "",
         "host": "github.com",
+        "path": "acme/ui"
+      }
+    },
+    {
+      "input": "ssh://git@0251.0376.0251.0376/acme/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "git@0251.0376.0251.0376:acme/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "error": "private_host"
+      }
+    },
+    {
+      "input": "git@2130706433:acme/ui.git",
+      "opts": {
+        "allowPrivate": true,
+        "allowSsh": true
+      },
+      "expect": {
+        "transport": "ssh",
+        "hostname": "127.0.0.1",
+        "port": "",
+        "user": "git",
+        "host": "ssh://git@127.0.0.1",
         "path": "acme/ui"
       }
     }
