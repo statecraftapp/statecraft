@@ -354,3 +354,36 @@ test('a credential check against a private http git server signs in the way a cl
   assert.equal(srv.seen[0].authorization, expected);
   assert.ok(!JSON.stringify(result).includes(TOKEN));
 });
+
+test('a job ends at its own deadline, even when each request is within its limit', async (t) => {
+  const srv = await server({
+    '/acme/ui.git/info/refs': (_req, res) => setTimeout(() => res.end('001e# service=git-upload-pack\n0000'), 400),
+  });
+  t.after(async () => {
+    srv.closeAll();
+    await srv.close();
+  });
+  const { resolve } = resolver({ gitea: ['127.0.0.1'] });
+  const started = Date.now();
+  const result = await handleGitHostJob(
+    { kind: 'refs', target: `http://gitea:${srv.port}`, repoPath: 'acme/ui', scheme: 'oauth2', token: TOKEN },
+    { ssrf: PRIVATE_ALLOWED, resolve },
+    150,
+  );
+  // The ref listing reports a host it could not reach as its own result.
+  assert.deepEqual(result, { ok: true, kind: 'refs', refs: { ok: false, error: 'unreachable' } });
+  assert.ok(Date.now() - started < 380, 'the job stopped before the host answered');
+});
+
+test('a call never passes the deadline it is given as a time', async (t) => {
+  const srv = await server({ '/slow': (_req, res) => setTimeout(() => res.end('late'), 400) });
+  t.after(async () => {
+    srv.closeAll();
+    await srv.close();
+  });
+  const { resolve } = resolver({ 'git.corp': ['127.0.0.1'] });
+  const err = await refusal(
+    guardedFetch(`http://git.corp:${srv.port}/slow`, {}, { ssrf: PRIVATE_ALLOWED, resolve, deadlineAt: Date.now() + 100 }),
+  );
+  assert.match(err.message, /did not answer in time/);
+});

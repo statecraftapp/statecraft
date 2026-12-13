@@ -20,6 +20,11 @@
 // The browser never sees a token: the actions that call this return only the
 // result. A row lives for one request. A row left behind by an action that
 // died is deleted by the next `_enqueue`.
+//
+// A claim is a lease (`GIT_HOST_LEASE_MS`). When the worker that claimed a row
+// restarts before it answers, the lease runs out and the next claim takes the
+// row again. The worker ends every job within `GIT_HOST_JOB_DEADLINE_MS`, and
+// the action waits long enough for a second claim to finish.
 
 import { v } from 'convex/values';
 import { action, internalMutation, internalQuery, mutation, query, type ActionCtx } from './_generated/server';
@@ -29,6 +34,7 @@ import { normalizeBearer, peekServiceToken, requireServiceToken } from './servic
 import { throwAppError } from './lib/appErrors';
 import { decryptConnectionToken, encryptConnectionSecret } from './lib/gitConnectionSecrets';
 import type { GitHostJob, GitHostJobResult } from './lib/gitHostProbes';
+import { GIT_HOST_WAIT_MS, leaseExpired, noAnswerError } from './lib/gitHostLease';
 
 const KIND = v.union(
   v.literal('verify'),
@@ -39,8 +45,8 @@ const KIND = v.union(
 );
 const SCHEME = v.union(v.literal('x-access-token'), v.literal('oauth2'), v.literal('basic'), v.literal('bearer'));
 
-/** How long an action waits for the worker. Each request has its own 20-second limit in the worker. */
-const WAIT_MS = 90_000;
+/** How long an action waits for the worker. See `convex/lib/gitHostLease.ts`. */
+const WAIT_MS = GIT_HOST_WAIT_MS;
 /** Rows older than this are left over from an action that died. */
 const STALE_MS = 10 * 60_000;
 
@@ -62,12 +68,23 @@ export const _claim = internalMutation({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }): Promise<Doc<'gitHostRequests'> | null> => {
     await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
-    const row = await ctx.db
+    const now = Date.now();
+    const queued = await ctx.db
       .query('gitHostRequests')
       .withIndex('by_status', (q) => q.eq('status', 'queued'))
       .first();
+    // A running row whose lease ran out belongs to a worker that restarted.
+    const row =
+      queued ??
+      (
+        await ctx.db
+          .query('gitHostRequests')
+          .withIndex('by_status', (q) => q.eq('status', 'running'))
+          .take(20)
+      ).find((r) => leaseExpired(r, now)) ??
+      null;
     if (!row) return null;
-    await ctx.db.patch(row._id, { status: 'running', claimedAt: Date.now() });
+    await ctx.db.patch(row._id, { status: 'running', claimedAt: now });
     return row;
   },
 });
@@ -156,9 +173,12 @@ export const _enqueue = internalMutation({
 
 export const _get = internalQuery({
   args: { id: v.id('gitHostRequests') },
-  handler: async (ctx, { id }): Promise<{ status: Doc<'gitHostRequests'>['status']; result: unknown } | null> => {
+  handler: async (
+    ctx,
+    { id },
+  ): Promise<{ status: Doc<'gitHostRequests'>['status']; claimedAt?: number; result: unknown } | null> => {
     const row = await ctx.db.get(id);
-    return row ? { status: row.status, result: row.result } : null;
+    return row ? { status: row.status, claimedAt: row.claimedAt, result: row.result } : null;
   },
 });
 
@@ -171,8 +191,10 @@ export const _remove = internalMutation({
 
 /**
  * Have the worker send `job`, and wait for what it found. Throws when the
- * worker does not answer in time. A failure the worker reports, such as a
- * host it refused, comes back as `{ ok: false, reason, message }`.
+ * worker does not answer in time, with a message that says whether a worker
+ * picked the request up. A failure the worker reports, such as a host it
+ * refused or one that did not answer within the job deadline, comes back as
+ * `{ ok: false, reason, message }`.
  */
 export async function runOnWorker(ctx: ActionCtx, job: GitHostJob): Promise<GitHostJobResult> {
   const { token, ...rest } = job;
@@ -184,21 +206,19 @@ export async function runOnWorker(ctx: ActionCtx, job: GitHostJob): Promise<GitH
   });
   const deadline = Date.now() + WAIT_MS;
   let delay = 100;
+  let last: { status: 'queued' | 'running' | 'done'; claimedAt?: number; result: unknown } | null = null;
   try {
     while (Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, delay));
       delay = Math.min(delay * 2, 1000);
-      const row: { status: string; result: unknown } | null = await ctx.runQuery(internal.gitHostRequests._get, { id });
-      if (row?.status === 'done') return row.result as GitHostJobResult;
+      last = await ctx.runQuery(internal.gitHostRequests._get, { id });
+      if (last?.status === 'done') return last.result as GitHostJobResult;
     }
   } finally {
     await ctx.runMutation(internal.gitHostRequests._remove, { id });
   }
-  return throwAppError('EXTERNAL_SERVICE', {
-    resource: 'git-connection',
-    hint: 'worker-no-answer',
-    message: 'The Statecraft worker did not answer, so Statecraft could not reach the git host. Check the worker is running, then try again.',
-  });
+  const { hint, message } = noAnswerError(last);
+  return throwAppError('EXTERNAL_SERVICE', { resource: 'git-connection', hint, message });
 }
 
 /** Throw the failure the worker reported, as an error the page can show. */

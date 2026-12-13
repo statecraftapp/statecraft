@@ -16,22 +16,32 @@ import {
   type GitHostJobResult,
 } from '../../../../convex/lib/gitHostProbes.js';
 import { gitHostOptions } from '../../../../convex/lib/ssrfGuard.js';
+import { GIT_HOST_JOB_DEADLINE_MS } from '../../../../convex/lib/gitHostLease.js';
 import { Wakeup } from '../claimSignal.js';
 import { describeError } from '../errors.js';
 import { log } from '../log.js';
 import { checkTarget, GuardedFetchError, guardedFetcher, type GuardOptions } from './guardedFetch.js';
 
-/** Run one request. Never throws, and the result never holds the token. */
-export async function handleGitHostJob(job: GitHostJob, opts: GuardOptions): Promise<GitHostJobResult> {
+/**
+ * Run one request. Never throws, and the result never holds the token. Every
+ * request in the job shares one deadline, `jobDeadlineMs` from now, so the
+ * job answers before Convex stops waiting (`convex/lib/gitHostLease.ts`).
+ */
+export async function handleGitHostJob(
+  job: GitHostJob,
+  opts: GuardOptions,
+  jobDeadlineMs = GIT_HOST_JOB_DEADLINE_MS,
+): Promise<GitHostJobResult> {
   let host = job.target;
+  const jobOpts: GuardOptions = { ...opts, deadlineAt: Math.min(opts.deadlineAt ?? Infinity, Date.now() + jobDeadlineMs) };
   try {
     const base = new URL(jobBaseUrl(job));
     host = base.hostname;
     // Check the starting address first, so a refused host gets its own
     // message rather than a general "could not reach". Every connection is
     // checked again as it is made.
-    await checkTarget(base, opts);
-    return await runGitHostJob(job, guardedFetcher(opts));
+    await checkTarget(base, jobOpts);
+    return await runGitHostJob(job, guardedFetcher(jobOpts));
   } catch (err) {
     if (err instanceof GuardedFetchError) return { ok: false, reason: err.reason, message: err.message };
     // An unexpected error's text could name anything, so it is not passed on.

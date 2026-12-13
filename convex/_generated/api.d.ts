@@ -94,6 +94,7 @@ import type * as lib_folderRelay from "../lib/folderRelay.js";
 import type * as lib_galleryMeta from "../lib/galleryMeta.js";
 import type * as lib_gitConnectionSecrets from "../lib/gitConnectionSecrets.js";
 import type * as lib_gitCredential from "../lib/gitCredential.js";
+import type * as lib_gitHostLease from "../lib/gitHostLease.js";
 import type * as lib_gitHostProbes from "../lib/gitHostProbes.js";
 import type * as lib_githubApp from "../lib/githubApp.js";
 import type * as lib_localAgentTask from "../lib/localAgentTask.js";
@@ -248,6 +249,7 @@ declare const fullApi: ApiFromModules<{
   "lib/galleryMeta": typeof lib_galleryMeta;
   "lib/gitConnectionSecrets": typeof lib_gitConnectionSecrets;
   "lib/gitCredential": typeof lib_gitCredential;
+  "lib/gitHostLease": typeof lib_gitHostLease;
   "lib/gitHostProbes": typeof lib_gitHostProbes;
   "lib/githubApp": typeof lib_githubApp;
   "lib/localAgentTask": typeof lib_localAgentTask;

@@ -66,6 +66,11 @@ export interface GuardOptions {
    * header and body, redirects included.
    */
   deadlineMs?: number;
+  /**
+   * A `Date.now()` time no call may pass, whatever `deadlineMs` allows. Set
+   * for a job of several calls, so the job as a whole ends on time.
+   */
+  deadlineAt?: number;
   /** The largest reply body Statecraft reads, in bytes. */
   maxBodyBytes?: number;
 }
@@ -280,7 +285,7 @@ export async function guardedFetch(
   let request = init;
   const limits = {
     idleMs: opts.timeoutMs ?? IDLE_TIMEOUT_MS,
-    deadline: Date.now() + (opts.deadlineMs ?? DEADLINE_MS),
+    deadline: Math.min(Date.now() + (opts.deadlineMs ?? DEADLINE_MS), opts.deadlineAt ?? Infinity),
     maxBodyBytes: opts.maxBodyBytes ?? MAX_BODY_BYTES,
   };
   for (let hop = 0; ; hop++) {
