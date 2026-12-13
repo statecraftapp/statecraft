@@ -747,6 +747,21 @@ enum LocalCmd {
         #[arg(long)]
         slug: String,
     },
+    /// Run a command a build offered, such as the folder's install command,
+    /// after checking it was built from what the repo declares. Prints
+    /// `out <line>` for each line of output, then `done ok` or `done failed`.
+    /// Starts a rebuild when it succeeds. For `/local/machine/setup-command/*`.
+    #[command(hide = true)]
+    RunSetupCommand {
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        slug: String,
+        #[arg(long = "command")]
+        run: String,
+        #[arg(long)]
+        cwd: PathBuf,
+    },
     /// Print, as JSON, whether `gh` (`--host github`) or `glab`
     /// (`--host gitlab`) is installed and signed in, for
     /// `/local/machine/change-request-cli`.
@@ -2537,6 +2552,9 @@ async fn run(command: Cmd) -> Result<()> {
                 workspace,
                 slug,
             } => cmd_local_live_unregister(&workspace, &slug),
+            LocalCmd::RunSetupCommand { workspace, slug, run, cwd } => {
+                cmd_local_run_setup_command(&workspace, &slug, &run, &cwd).await
+            }
             LocalCmd::ChangeRequestCli { host } => cmd_local_change_request_cli(&host).await,
             LocalCmd::CheckOpenPath { path } => cmd_local_check_open_path(&path),
             LocalCmd::RunAgent {
@@ -3396,6 +3414,32 @@ fn cmd_local_live_build(workspace_id: &str, slug: &str) -> Result<()> {
         "touchedPath": touched.display().to_string(),
     });
     println!("{}", serde_json::to_string(&out)?);
+    Ok(())
+}
+
+/// Run an offered setup command for a registered design system. Nothing runs
+/// unless `setup_command::prepare_registered` rebuilds the same command from
+/// the repo's declared fields.
+async fn cmd_local_run_setup_command(
+    workspace_id: &str,
+    slug: &str,
+    command: &str,
+    cwd: &Path,
+) -> Result<()> {
+    use statecraft_sync_core::setup_command;
+    let (cmd, manifest) = setup_command::prepare_registered(workspace_id, slug, command, cwd)
+        .map_err(anyhow::Error::msg)?;
+    let ok = setup_command::run(&cmd, &manifest, |line| println!("out {line}"))
+        .await
+        .with_context(|| format!("starting `{}` in {}", cmd.command, cmd.cwd.display()))?;
+    if !ok {
+        println!("done failed");
+        std::process::exit(1);
+    }
+    println!("done ok");
+    if let Err(err) = manual_trigger::touch_entry_for_slug(workspace_id, slug) {
+        eprintln!("The command worked, but the build did not start again: {err:#}");
+    }
     Ok(())
 }
 

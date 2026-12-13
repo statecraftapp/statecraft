@@ -146,6 +146,43 @@ pub fn find_allowed(manifest: &Manifest, command: &str, cwd: &Path) -> Result<Se
         .ok_or_else(|| format!("`{command}` was not run in {}. {NOT_ALLOWED}", cwd.display()))
 }
 
+/// Why nothing runs on a computer joined to a team server.
+pub const TEAM_SERVER_REFUSAL: &str =
+    "This computer is joined to a team server, so Statecraft does not run commands for it. \
+     Run the command yourself in that folder.";
+
+/// Check a request to run `command` in `cwd` for the design system registered
+/// as `(workspace_id, slug)` on this computer. Returns the command and its
+/// manifest when the request may run. Refuses on a team server, for a folder
+/// too broad to be a project, and for any command [`find_allowed`] does not
+/// rebuild from the manifest.
+pub fn prepare_registered(
+    workspace_id: &str,
+    slug: &str,
+    command: &str,
+    cwd: &Path,
+) -> Result<(SetupCommand, Manifest), String> {
+    if crate::deployment::team_server().is_some() {
+        return Err(TEAM_SERVER_REFUSAL.to_string());
+    }
+    let canonical = cwd
+        .canonicalize()
+        .map_err(|e| format!("Statecraft cannot open {}: {e}", cwd.display()))?;
+    if crate::folder_serve::is_dangerous_import_root(&canonical) {
+        return Err(format!("Statecraft does not run commands in {}.", canonical.display()));
+    }
+    let entry = crate::live_source::registry::find(workspace_id, slug)
+        .map_err(|e| format!("{e:#}"))?
+        .ok_or_else(|| format!("`{slug}` is not registered on this computer."))?;
+    let manifest_abs = entry
+        .manifest_abs()
+        .ok_or_else(|| format!("The registration for `{slug}` does not say where its statecraft.yaml is."))?;
+    let manifest = crate::live_source::manifest::load_manifest(&manifest_abs)
+        .map_err(|e| format!("{e:#}"))?;
+    let cmd = find_allowed(&manifest, command, cwd)?;
+    Ok((cmd, manifest))
+}
+
 /// The process for `cmd`. Node version manager commands run outside any
 /// version manager wrap, since the version they install is not there yet.
 /// The rest run under the Node the build uses, with the manifest's `env:`.

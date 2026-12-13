@@ -140,6 +140,8 @@ fn main() {
             commands::list_live_design_systems,
             commands::unregister_live_source,
             commands::trigger_live_build,
+            commands::start_setup_command,
+            commands::get_setup_command,
             commands::reveal_in_finder,
             commands::open_external_url,
             commands::restart_tray,

@@ -34,7 +34,7 @@
 //
 // Never mounted in `--server` mode: there the server is not the user's machine.
 import { spawn } from 'node:child_process';
-import { timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -44,6 +44,8 @@ const MAX_BODY_BYTES = 16 * 1024;
 const MAX_ENTRIES = 2000;
 const MAX_HINT_INSPECTIONS = 250;
 const SERVE_START_TIMEOUT_MS = 30_000;
+const MAX_SETUP_OUTPUT_LINES = 500;
+const SETUP_RUN_ID = /^[a-f0-9]{32}$/;
 const RUN_KINDS = new Set(['journey', 'designSystem', 'componentImport', 'designSystemPreview']);
 // Convex document ids: lowercase base32.
 const RUN_ID = /^[a-z0-9]{16,64}$/;
@@ -430,6 +432,9 @@ export function createLocalApi({
   // runId → { snapshot, child, stopping } for an in-app local coding-agent
   // import run. `stopping` is set once a cancel or shutdown starts stopping it.
   const agentRuns = new Map();
+  // runId → { snapshot, child } for a setup command the user chose to run
+  // from a build error, such as the folder's install command.
+  const setupRuns = new Map();
 
   const runBin = (args, extraEnv = {}, stdio = ['ignore', 'pipe', 'pipe'], options = {}) =>
     spawn(bin, args, {
@@ -765,6 +770,74 @@ export function createLocalApi({
       const out = await runShort(['local', 'live-unregister', '--workspace', workspaceId, '--slug', slug]);
       return JSON.parse(out);
     },
+    // Run a command a build offered, after the user clicked its button. The
+    // Rust side rebuilds the command from statecraft.yaml and package.json
+    // and refuses anything else, so the text sent here only selects one of
+    // those. The folder goes through the same check as a folder import.
+    '/local/machine/setup-command/start': async (body) => {
+      const workspaceId = validId(body.workspaceId, 'workspace');
+      const slug = validLiveSlug(body.slug);
+      const command = validSetupCommand(body.command);
+      const cwd = await check(body.cwd);
+      const runId = randomBytes(16).toString('hex');
+      const record = {
+        snapshot: { runId, state: 'running', output: [], error: null },
+        child: null,
+      };
+      setupRuns.set(runId, record);
+      const child = runBin([
+        'local',
+        'run-setup-command',
+        '--workspace',
+        workspaceId,
+        '--slug',
+        slug,
+        '--command',
+        command,
+        '--cwd',
+        cwd,
+      ]);
+      record.child = child;
+      log(`Running \`${command}\` in ${cwd}.`);
+      let buf = '';
+      let stderr = '';
+      let result = null;
+      const push = (line) => {
+        const output = record.snapshot.output;
+        output.push(line);
+        if (output.length > MAX_SETUP_OUTPUT_LINES) output.splice(0, output.length - MAX_SETUP_OUTPUT_LINES);
+      };
+      child.stdout.on('data', (c) => {
+        buf += String(c);
+        const lines = buf.split('\n');
+        buf = lines.pop() ?? '';
+        for (const line of lines) {
+          if (line.startsWith('out ')) push(line.slice('out '.length));
+          else if (line === 'done ok' || line === 'done failed') result = line;
+        }
+      });
+      child.stderr.on('data', (c) => (stderr += c));
+      child.on('error', (e) => {
+        record.child = null;
+        record.snapshot = { ...record.snapshot, state: 'failed', error: `Could not run ${bin}: ${e.message}` };
+      });
+      child.on('exit', (code) => {
+        record.child = null;
+        const ok = code === 0 && result === 'done ok';
+        record.snapshot = {
+          ...record.snapshot,
+          state: ok ? 'succeeded' : 'failed',
+          error: ok || result === 'done failed' ? null : rustError(stderr),
+        };
+      });
+      return record.snapshot;
+    },
+    '/local/machine/setup-command/status': async (body) => {
+      if (typeof body.runId !== 'string' || !SETUP_RUN_ID.test(body.runId)) {
+        throw new ApiError(400, 'Unknown run');
+      }
+      return { run: setupRuns.get(body.runId)?.snapshot ?? null };
+    },
     '/local/machine/mcp-status': async () => {
       const out = await runShort(['mcp', 'status', '--json']);
       return JSON.parse(out);
@@ -957,6 +1030,8 @@ export function createLocalApi({
 
   const close = async () => {
     pendingApplies.clear();
+    for (const record of setupRuns.values()) record.child?.kill('SIGTERM');
+    setupRuns.clear();
     for (const child of serving.values()) child.kill('SIGTERM');
     serving.clear();
     // Agent runs are in process groups of their own, so stopping the stack
@@ -979,6 +1054,16 @@ function validLiveSlug(slug) {
     throw new ApiError(400, 'Invalid design-system slug (3–32 lowercase letters, digits or dashes)');
   }
   return slug;
+}
+
+// The command the user clicked. Only its shape is checked here: one line, a
+// sane length. Whether it may run is decided in Rust, which rebuilds the
+// allowed commands from the repo's declared fields.
+function validSetupCommand(command) {
+  if (typeof command !== 'string' || !command.trim() || command.length > 1000 || /[\r\n\0]/.test(command)) {
+    throw new ApiError(400, 'Expected the command to run');
+  }
+  return command;
 }
 
 function validRun(body) {

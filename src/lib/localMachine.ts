@@ -25,7 +25,9 @@ import type {
   LocalUnregisterResult,
   McpClientStatus,
   McpSetupStatus,
+  SetupCommandRun,
 } from './desktopTypes'
+import { runtimeConfig } from './runtimeConfig'
 import {
   isBrowserLocal,
   localApiPost,
@@ -145,6 +147,34 @@ export async function triggerLiveBuild(
     slug,
   })
   return touchedPath
+}
+
+/** Whether this editor may offer to run a build's setup command: the desktop
+ * app or a browser in Local mode, and never on a team server. On a team
+ * server the command is shown for the user to run. */
+export function canRunSetupCommands(): boolean {
+  return canManageLocalMachine() && runtimeConfig().localMode
+}
+
+/** Run a command a build offered, after the user clicked its button. */
+export function startSetupCommand(args: {
+  workspaceId: string
+  slug: string
+  command: string
+  cwd: string
+}): Promise<SetupCommandRun> {
+  if (isDesktop()) return desktop.startSetupCommand(args)
+  return localApiPost<SetupCommandRun>('machine/setup-command/start', args)
+}
+
+/** The progress of a run from `startSetupCommand`. */
+export async function getSetupCommand(runId: string): Promise<SetupCommandRun | null> {
+  if (isDesktop()) return desktop.getSetupCommand(runId)
+  const { run } = await localApiPost<{ run: SetupCommandRun | null }>(
+    'machine/setup-command/status',
+    { runId },
+  )
+  return run
 }
 
 export function unregisterLiveSource(

@@ -18,6 +18,7 @@ import type {
   LocalAgentRunSnapshot,
   LocalUnregisterResult,
   McpSetupStatus,
+  SetupCommandRun,
 } from './desktopTypes'
 
 async function tauriInvoke<T>(
@@ -433,6 +434,23 @@ export function triggerLiveBuild(
   slug: string,
 ): Promise<string> {
   return tauriInvoke<string>('trigger_live_build', { workspaceId, slug })
+}
+
+/** Run a command a build offered, after the user clicked its button. The
+ * daemon checks the command against what the repo declares and refuses on a
+ * team server. */
+export function startSetupCommand(args: {
+  workspaceId: string
+  slug: string
+  command: string
+  cwd: string
+}): Promise<SetupCommandRun> {
+  return tauriInvoke<SetupCommandRun>('start_setup_command', args)
+}
+
+/** The progress of a run from `startSetupCommand`. */
+export function getSetupCommand(runId: string): Promise<SetupCommandRun | null> {
+  return tauriInvoke<SetupCommandRun | null>('get_setup_command', { runId })
 }
 
 export function unregisterLiveSource(

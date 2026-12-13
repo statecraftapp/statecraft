@@ -45,6 +45,8 @@ fn main() {
                 "list_live_design_systems",
                 "unregister_live_source",
                 "trigger_live_build",
+                "start_setup_command",
+                "get_setup_command",
                 "reveal_in_finder",
                 "open_external_url",
                 "restart_tray",

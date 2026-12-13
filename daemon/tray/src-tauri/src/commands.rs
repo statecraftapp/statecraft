@@ -2126,6 +2126,91 @@ pub fn trigger_live_build(
         .map_err(|e| format!("{e:#}"))
 }
 
+/// Progress of a setup command the user chose to run. Mirrors the local API's
+/// `/local/machine/setup-command/*` snapshot.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupCommandRun {
+    pub run_id: String,
+    /// `running`, `succeeded` or `failed`.
+    pub state: &'static str,
+    /// The command's output so far, one line per entry.
+    pub output: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Lines of output kept per run.
+const MAX_SETUP_OUTPUT_LINES: usize = 500;
+
+fn setup_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, SetupCommandRun>> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, SetupCommandRun>>> =
+        std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+fn update_setup_run(run_id: &str, f: impl FnOnce(&mut SetupCommandRun)) {
+    let mut runs = setup_runs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(run) = runs.get_mut(run_id) {
+        f(run);
+    }
+}
+
+/// Run a command a build offered, such as the folder's install command, after
+/// the user clicked its button. Core rebuilds the command from statecraft.yaml
+/// and package.json and refuses anything else, refuses a folder too broad to
+/// be a project, and refuses on a team server. Output streams into the run,
+/// which `get_setup_command` returns. On success the build starts again.
+#[tauri::command]
+pub async fn start_setup_command(
+    app: AppHandle,
+    workspace_id: String,
+    slug: String,
+    command: String,
+    cwd: String,
+) -> Result<SetupCommandRun, String> {
+    use statecraft_sync_core::setup_command;
+    let (cmd, manifest) =
+        setup_command::prepare_registered(&workspace_id, &slug, &command, std::path::Path::new(&cwd))?;
+    let run_id = random_token();
+    let run = SetupCommandRun { run_id: run_id.clone(), state: "running", output: Vec::new(), error: None };
+    setup_runs().lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.clone(), run.clone());
+    tracing::info!("running `{}` in {}", cmd.command, cmd.cwd.display());
+    tauri::async_runtime::spawn(async move {
+        let id = run_id.clone();
+        let result = setup_command::run(&cmd, &manifest, |line| {
+            update_setup_run(&id, |r| {
+                r.output.push(line.to_string());
+                if r.output.len() > MAX_SETUP_OUTPUT_LINES {
+                    let extra = r.output.len() - MAX_SETUP_OUTPUT_LINES;
+                    r.output.drain(..extra);
+                }
+            });
+        })
+        .await;
+        match result {
+            Ok(true) => {
+                update_setup_run(&run_id, |r| r.state = "succeeded");
+                if let Err(e) = core_manual_trigger::touch_entry_for_slug(&workspace_id, &slug) {
+                    tracing::warn!("the command worked, but the build did not start again: {e:#}");
+                }
+                let _ = app.emit("live-sources-changed", ());
+            }
+            Ok(false) => update_setup_run(&run_id, |r| r.state = "failed"),
+            Err(e) => update_setup_run(&run_id, |r| {
+                r.state = "failed";
+                r.error = Some(format!("Could not start `{}`: {e}", cmd.command));
+            }),
+        }
+    });
+    Ok(run)
+}
+
+/// The progress of a run started by `start_setup_command`.
+#[tauri::command]
+pub fn get_setup_command(run_id: String) -> Option<SetupCommandRun> {
+    setup_runs().lock().unwrap_or_else(|e| e.into_inner()).get(&run_id).cloned()
+}
+
 /// Reveal a path in Finder. Wraps `open_folder` so the panel's "Reveal
 /// status.md" / "Reveal yaml" / "Reveal manifest" buttons can stay typed
 /// without each duplicating the opener boilerplate.

@@ -615,6 +615,12 @@
           "markdownDescription": "Enables the get_mode command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_setup_command command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-setup-command",
+          "markdownDescription": "Enables the get_setup_command command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_status command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-status",
@@ -783,6 +789,12 @@
           "markdownDescription": "Enables the start_local_agent_import command without any pre-configured scope."
         },
         {
+          "description": "Enables the start_setup_command command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-start-setup-command",
+          "markdownDescription": "Enables the start_setup_command command without any pre-configured scope."
+        },
+        {
           "description": "Enables the suggest_panda_config_paths command without any pre-configured scope.",
           "type": "string",
           "const": "allow-suggest-panda-config-paths",
@@ -895,6 +907,12 @@
           "type": "string",
           "const": "deny-get-mode",
           "markdownDescription": "Denies the get_mode command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_setup_command command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-setup-command",
+          "markdownDescription": "Denies the get_setup_command command without any pre-configured scope."
         },
         {
           "description": "Denies the get_status command without any pre-configured scope.",
@@ -1063,6 +1081,12 @@
           "type": "string",
           "const": "deny-start-local-agent-import",
           "markdownDescription": "Denies the start_local_agent_import command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the start_setup_command command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-start-setup-command",
+          "markdownDescription": "Denies the start_setup_command command without any pre-configured scope."
         },
         {
           "description": "Denies the suggest_panda_config_paths command without any pre-configured scope.",

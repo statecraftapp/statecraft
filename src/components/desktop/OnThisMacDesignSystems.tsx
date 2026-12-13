@@ -35,6 +35,7 @@ import {
   RowMenuItem,
 } from '../DesignSystemRowMenu'
 import { DsPaletteChip } from '../DesignSystemListRow'
+import { SetupCommandPanel } from './SetupCommandPanel'
 import {
   Badge, Button, Card, Field, IconTile, Input, ListRow, Row, Stack, StatusDot, Text,
 } from '../../ui'
@@ -463,6 +464,7 @@ export function OnThisMacDesignSystems({
               }
               onRebuild={() => void onRebuild(row)}
               onUnregister={() => void onUnregister(row)}
+              onRefresh={() => void refetch()}
             />
           )
         })}
@@ -483,6 +485,7 @@ function OnThisMacRow({
   onOpen,
   onRebuild,
   onUnregister,
+  onRefresh,
 }: {
   row: LiveDsRow
   palette: PaletteState
@@ -490,6 +493,7 @@ function OnThisMacRow({
   onOpen?: () => void
   onRebuild: () => void
   onUnregister: () => void
+  onRefresh: () => void
 }) {
   const status = computeRowStatus(row)
   const rebuildDisabled =
@@ -550,6 +554,15 @@ function OnThisMacRow({
             <Text as="div" size="xs" tone="secondary">
               {row.status.errors[0].hintSuggestion}
             </Text>
+          ) : null}
+
+          {status.variant === 'failed' && row.status?.errors?.[0]?.command ? (
+            <SetupCommandPanel
+              command={row.status.errors[0].command}
+              workspaceId={row.workspaceId}
+              slug={row.slug}
+              onFinished={onRefresh}
+            />
           ) : null}
         </Stack>
       </Stack>

@@ -36,6 +36,8 @@
     "allow-register-live-manifest",
     "allow-unregister-live-source",
     "allow-trigger-live-build",
+    "allow-start-setup-command",
+    "allow-get-setup-command",
     "allow-suggest-tailwind-paths",
     "allow-suggest-panda-config-paths",
     "allow-reveal-in-finder",
