@@ -3,7 +3,8 @@ import { query } from './_generated/server';
 import { hasMembership } from './workspaces';
 import { resolveImageUrl } from './users';
 import { isDsImportAwaitingReview } from './lib/dsImportPublish';
-import { listWorkspaceRuns, type RunOf } from './lib/runs';
+import { listWorkspaceRuns, type RunDoc, type RunOf } from './lib/runs';
+import { runWasCancelled } from './lib/runCancel';
 import type { Doc, Id } from './_generated/dataModel';
 import type { QueryCtx } from './_generated/server';
 
@@ -867,65 +868,46 @@ export const listWorkspaceActivity = query({
 
     const items: ActivityItem[] = [];
     const push = (
-      id: string,
-      createdAt: number,
-      userId: Id<'users'>,
+      run: Pick<RunDoc, '_id' | 'createdAt' | 'userId' | 'status' | 'currentPhase'>,
       fields: Omit<ActivityItem, 'id' | 'createdAt' | 'authorName' | 'authorEmail' | 'authorImageUrl'>,
     ) => {
-      const author = authors.get(userId) ?? null;
+      const author = authors.get(run.userId) ?? null;
       items.push({
-        id,
-        createdAt,
+        id: run._id,
+        createdAt: run.createdAt,
         authorName: author?.name ?? null,
         authorEmail: author?.email ?? null,
         authorImageUrl: author?.imageUrl ?? null,
         ...fields,
+        // Every kind reads a cancel the same way, including one a worker
+        // ended as `idle`.
+        ...(runWasCancelled(run) ? { bucket: 'cancelled' as const, statusLabel: 'Cancelled', cta: '' } : {}),
       });
     };
 
     for (const r of journeys) {
-      push(
-        r._id,
-        r.createdAt,
-        r.userId,
-        normalizeJourney(r, r.projectId ? projects.get(r.projectId) ?? null : null),
-      );
+      push(r, normalizeJourney(r, r.projectId ? projects.get(r.projectId) ?? null : null));
     }
     for (const r of dsImports) {
-      push(r._id, r.createdAt, r.userId, normalizeDsImport(r));
+      push(r, normalizeDsImport(r));
     }
     for (const r of figmaImports) {
-      push(r._id, r.createdAt, r.userId, normalizeFigmaImport(r));
+      push(r, normalizeFigmaImport(r));
     }
     for (const r of traces) {
-      push(
-        r._id,
-        r.createdAt,
-        r.userId,
-        normalizeTrace(r, r.projectId ? projects.get(r.projectId) ?? null : null),
-      );
+      push(r, normalizeTrace(r, r.projectId ? projects.get(r.projectId) ?? null : null));
     }
     for (const r of proposals) {
-      push(
-        r._id,
-        r.createdAt,
-        r.userId,
-        normalizeProposal(r, (r.sourceProjectId && projects.get(r.sourceProjectId)) || null),
-      );
+      push(r, normalizeProposal(r, (r.sourceProjectId && projects.get(r.sourceProjectId)) || null));
     }
     for (const r of exports) {
-      push(
-        r._id,
-        r.createdAt,
-        r.userId,
-        normalizeExport(r, (r.projectId && projects.get(r.projectId)) || null),
-      );
+      push(r, normalizeExport(r, (r.projectId && projects.get(r.projectId)) || null));
     }
     for (const r of componentImports) {
-      push(r._id, r.createdAt, r.userId, normalizeComponentImport(r));
+      push(r, normalizeComponentImport(r));
     }
     for (const r of previewBuilds) {
-      push(r._id, r.createdAt, r.userId, normalizePreviewBuild(r));
+      push(r, normalizePreviewBuild(r));
     }
 
     items.sort((a, b) => b.createdAt - a.createdAt);

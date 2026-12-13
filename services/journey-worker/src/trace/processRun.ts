@@ -27,6 +27,7 @@ import { renderStates, type StateRenderResult } from '../renderHarness.js';
 import { log } from '../log.js';
 import { capturePage, CaptureError, MAX_MODEL_IMAGE_BASE64 } from './capture.js';
 import { buildTracePrompt, buildTraceRefinementPrompt } from './prompts.js';
+import { traceOutcome } from './outcome.js';
 import { recordFailure } from '../failRun.js';
 
 export async function processTraceRun(
@@ -266,6 +267,8 @@ export async function processTraceRun(
   // at an empty scratch dir (list/read/grep return nothing — the prompt tells
   // the agent everything is in the digest).
   const repoRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'trace-'));
+  // The frames before the agent runs, to tell whether it built anything.
+  const statesBefore = JSON.stringify(parseMutatorBody(mutator).states);
 
   try {
     const result = await runAgent({
@@ -303,10 +306,18 @@ export async function processTraceRun(
       });
     }
 
-    await client.updateRun(serviceToken, runId, {
-      status: 'idle',
-      currentPhase: result.cancelled ? 'cancelled' : 'agent_complete',
+    const outcome = traceOutcome({
+      cancelled: result.cancelled,
+      statesBefore,
+      statesAfter: JSON.stringify(parseMutatorBody(mutator).states),
+      agentSummary: result.summary,
     });
+    if (outcome.kind === 'failed') {
+      log.info('trace run built nothing', { runId: run._id, iterations: result.iterations });
+      await fail(client, serviceToken, runId, turnIndex, outcome.phase, outcome.message);
+      return;
+    }
+    await client.updateRun(serviceToken, runId, { status: 'idle', currentPhase: outcome.phase });
     log.info('trace run idle', { runId: run._id, iterations: result.iterations, cancelled: result.cancelled });
   } catch (err) {
     log.errorWithCause('trace agent loop error', err, { runId: run._id });
@@ -404,7 +415,7 @@ async function processRefinement(
     });
     await client.updateRun(serviceToken, runId, {
       status: 'idle',
-      currentPhase: result.cancelled ? 'cancelled' : 'agent_complete',
+      currentPhase: result.cancelled ? 'refinement_cancelled' : 'agent_complete',
     });
   } catch (err) {
     log.error('trace refinement error', { runId: run._id, error: String(err) });

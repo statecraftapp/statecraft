@@ -323,7 +323,10 @@ export const getById = query({
     if (!run) return null;
     const member = await requireMembership(ctx, run.workspaceId);
     if (!member) return null;
-    return run;
+    // How many frames the component's project has, so a run that failed
+    // can say whether it built anything.
+    const project = run.projectId ? await ctx.db.get(run.projectId) : null;
+    return { ...run, frameCount: project?.statesCount ?? 0 };
   },
 });
 

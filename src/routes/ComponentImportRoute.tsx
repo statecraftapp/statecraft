@@ -19,7 +19,8 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
-import { errorBeyondStatus, firstLine } from '../components/imports/runStatus';
+import { errorBeyondStatus, failedBuildStatus, firstLine } from '../components/imports/runStatus';
+import { runWasCancelled } from '../../convex/lib/runCancel';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
 import { Button, Icon, IconTile, Notice, Page, Row, Stack, Text, TextLink, type RunFact } from '../ui';
@@ -54,7 +55,7 @@ const LABELS: Record<string, string> = {
  * the ribbon to one dot for the whole run.
  */
 function phaseKeyFor(status: string, currentPhase?: string): string {
-  if (status === 'idle' || status === 'done') return 'ready';
+  if ((status === 'idle' || status === 'done') && currentPhase !== 'cancelled') return 'ready';
   if (currentPhase && FOLDER_CONNECTION_PHASES.has(currentPhase)) return 'prepare';
   switch (currentPhase) {
     case 'connecting_folder':
@@ -142,9 +143,10 @@ function RunDetail({
 
   const running = run.status === 'queued' || run.status === 'building';
   const isLive = !(run.status === 'idle' || run.status === 'done' || run.status === 'failed');
-  const isReady = run.status === 'idle' || run.status === 'done';
+  const cancelled = runWasCancelled(run);
+  const isReady = (run.status === 'idle' || run.status === 'done') && !cancelled;
   const isFolder = run.repoSource.kind === 'folder';
-  const failed = run.status === 'failed';
+  const failed = run.status === 'failed' && !cancelled;
   const folderProblem =
     failed && !!run.currentPhase && FOLDER_CONNECTION_PHASES.has(run.currentPhase);
 
@@ -152,7 +154,7 @@ function RunDetail({
     order: ORDER,
     labels: LABELS,
     currentKey: phaseKeyFor(run.status, run.currentPhase),
-    failed,
+    failed: failed || cancelled,
     sublabel: run.status === 'cancel_requested' ? 'cancelling' : undefined,
   });
 
@@ -212,7 +214,17 @@ function RunDetail({
           : ((run.currentPhase && PHASE_LABEL[run.currentPhase]) ?? 'Working…'),
   });
   let actions: ReactNode = undefined;
-  if (folderProblem) {
+  if (cancelled) {
+    cardStatus = {
+      tone: 'neutral',
+      lead: 'Cancelled.',
+      text:
+        run.frameCount > 0
+          ? `You cancelled this run. ${run.frameCount} ${run.frameCount === 1 ? 'frame was' : 'frames were'} built first.`
+          : 'You cancelled this run before it built any frames.',
+    };
+    if (run.frameCount > 0) actions = openComponent('Open the component', 'secondary');
+  } else if (folderProblem) {
     // The one failure the user can act on from here, and the action is the
     // point: Reconnect when this editor can serve local folders, or where to
     // go when on a team server.
@@ -238,12 +250,8 @@ function RunDetail({
       </Row>
     );
   } else if (failed && run.projectId) {
-    cardStatus = {
-      tone: 'error',
-      lead: 'Partly built.',
-      text: 'Some frames were committed before the run stopped. Open it to see what landed.',
-    };
-    actions = openComponent('Open the component', 'primary');
+    cardStatus = failedBuildStatus({ frameCount: run.frameCount, lastError: run.lastError, componentName: run.componentName });
+    if (run.frameCount > 0) actions = openComponent('Open the component', 'primary');
   } else if (isReady && run.projectId) {
     cardStatus = {
       tone: 'success',
@@ -264,7 +272,7 @@ function RunDetail({
   // built run's status is about the frames, so it always shows the reason here.
   const errorDetail = !failed
     ? undefined
-    : run.projectId && !folderProblem
+    : run.projectId && run.frameCount > 0 && !folderProblem
       ? run.lastError
       : errorBeyondStatus(run.lastError);
 

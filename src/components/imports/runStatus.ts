@@ -16,6 +16,31 @@ export function firstLine(text: string | undefined, cap = 160): string | undefin
 }
 
 /**
+ * The status of a component edit that failed after its project was made.
+ * With frames, it says some were built. With none, it says nothing was
+ * built and gives the reason.
+ */
+export function failedBuildStatus(args: {
+  frameCount: number;
+  lastError: string | undefined;
+  componentName: string;
+}): RunStatus {
+  if (args.frameCount > 0) {
+    return {
+      tone: 'error',
+      lead: 'Partly built.',
+      text: `${args.frameCount} ${args.frameCount === 1 ? 'frame was' : 'frames were'} built before the run stopped. Open it to see them.`,
+    };
+  }
+  const reason = firstLine(args.lastError) ?? 'The run stopped before it built any frames.';
+  return {
+    tone: 'error',
+    lead: 'Nothing was built.',
+    text: `${reason} Fix the problem, then edit ${args.componentName} again.`,
+  };
+}
+
+/**
  * The error's full text when the status line could not hold all of it, else
  * undefined. Pass the status text the card shows.
  */

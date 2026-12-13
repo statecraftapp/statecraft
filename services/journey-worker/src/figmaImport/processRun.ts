@@ -326,6 +326,7 @@ async function buildPhase(
 
     let order = 0;
     let built = 0;
+    let cancelled = false;
     // `idx` counts frames attempted (for progress the user reads); `order`
     // counts frames placed (canvas z-order, so a skipped frame must not leave
     // a hole). They diverge the moment a node goes missing at build time.
@@ -338,6 +339,7 @@ async function buildPhase(
       if (status?.status === 'cancel_requested') {
         log.info('figma build cancelled', { runId: run._id, built });
         await turns.phase('cancelled', `${built} of ${build.length} frames built`);
+        cancelled = true;
         break;
       }
       const raw = nodes[frame.nodeId];
@@ -390,17 +392,20 @@ async function buildPhase(
       );
       if (result.cancelled) {
         await turns.phase('cancelled', `${built} of ${build.length} frames built`);
+        cancelled = true;
         break;
       }
       order++;
     }
 
     await mutator.flushBody();
-    await turns.phase('done', `${built} of ${build.length} frames built`);
+    if (!cancelled) await turns.phase('done', `${built} of ${build.length} frames built`);
+    // A cancelled run keeps phase `cancelled`, so every page reads it as
+    // cancelled rather than ready (`runWasCancelled`).
     await client.raw.mutation(client.api.figmaImports.update, {
       serviceToken,
       runId: run._id,
-      patch: { status: 'idle', currentPhase: 'done' },
+      patch: { status: 'idle', currentPhase: cancelled ? 'cancelled' : 'done' },
     });
     log.info('figma build complete', { runId: run._id, built, requested: build.length });
   } catch (err) {

@@ -9,6 +9,7 @@ import { useFollowUpWithAgent } from '../components/runs/useCodingAgentRoute';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { Button, Callout, Card, CodeBlock, Disclosure, ErrorBlock, Eyebrow, Page, Row, RunHeader, Stack, Text, TextLink, Textarea } from '../ui';
 import { useErrorState } from '../hooks/useErrorState';
+import { runWasCancelled } from '../../convex/lib/runCancel';
 
 // The source of a capture as one short line — the host for a real address,
 // since the full URL is unbounded. Mirrors `captureLabel` in convex/activity.ts
@@ -97,7 +98,8 @@ function RunDetail({
   const isTerminal = run.status === 'idle' || run.status === 'done' || run.status === 'failed';
   // The run landed a frame. `projectId` is read off the row (not the flag) at
   // the use site so TS narrows it without an assertion.
-  const isSettled = run.status === 'idle' || run.status === 'done';
+  const cancelled = runWasCancelled(run);
+  const isSettled = (run.status === 'idle' || run.status === 'done') && !cancelled;
 
   // The header has room for the whole address; only pasted HTML has none.
   const sourceLabel = run.capture.kind === 'html' ? 'Pasted HTML' : run.capture.url ?? 'a page';
@@ -161,9 +163,9 @@ function RunDetail({
 
         <TranscriptList turns={turns} />
 
-        {run.status === 'idle' && run.projectId ? <RefinementInput runId={run._id} /> : null}
+        {isSettled && run.status === 'idle' && run.projectId ? <RefinementInput runId={run._id} /> : null}
 
-        {isTerminal && run.lastError ? (
+        {isTerminal && !cancelled && run.lastError ? (
           <ErrorBlock message={run.lastError} />
         ) : null}
       </Stack>
@@ -186,7 +188,9 @@ function TraceResultIcon() {
 }
 
 function StatusBanner({ run, workspaceId }: { run: TraceRunView; workspaceId: Id<'workspaces'> }) {
+  const cancelled = runWasCancelled(run);
   const description = (() => {
+    if (cancelled) return 'Cancelled. Anything the agent built before you cancelled stays in the project.';
     switch (run.status) {
       case 'queued':
         return 'Queued — waiting for a worker';
@@ -208,7 +212,7 @@ function StatusBanner({ run, workspaceId }: { run: TraceRunView; workspaceId: Id
         return run.status;
     }
   })();
-  const tone = run.status === 'failed' ? 'error' : run.status === 'idle' ? 'accent' : 'secondary';
+  const tone = cancelled ? 'secondary' : run.status === 'failed' ? 'error' : run.status === 'idle' ? 'accent' : 'secondary';
 
   return (
     <Card tone="quiet" paddingY={4} paddingX={5}>

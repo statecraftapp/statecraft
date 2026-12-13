@@ -254,7 +254,16 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
   const convex = desc.convex;
   const turnIndex = { next: 0 };
 
-  const updateRun = (patch: Record<string, unknown>) => convex.updateRun(patch);
+  // A cancelled refinement leaves the earlier result usable, so it ends with
+  // phase `refinement_cancelled`. A cancelled first run ends `cancelled`, and
+  // every page shows it as cancelled (`convex/lib/runCancel.ts`).
+  const refining = desc.isRefinement(run);
+  const updateRun = (patch: Record<string, unknown>) =>
+    convex.updateRun(
+      refining && patch.currentPhase === 'cancelled'
+        ? { ...patch, currentPhase: 'refinement_cancelled' }
+        : patch,
+    );
   const appendTurn = async (turn: {
     role: 'user' | 'assistant' | 'system';
     kind: 'message' | 'phase';

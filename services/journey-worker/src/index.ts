@@ -1049,7 +1049,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
 
       await client.updateRun(config.serviceToken, run._id, {
         status: 'idle',
-        currentPhase: result.cancelled ? 'cancelled' : 'agent_complete',
+        currentPhase: result.cancelled ? 'refinement_cancelled' : 'agent_complete',
       });
       log.info('refinement complete', {
         runId: run._id,

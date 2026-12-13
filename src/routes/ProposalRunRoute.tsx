@@ -12,6 +12,7 @@ import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runS
 import { errorBeyondStatus, firstLine } from '../components/imports/runStatus';
 import { RepoMark } from '../components/runs/RepoMark';
 import { repoSourceHostLabel, repoSourceLabel } from '../utils/repoSourceLabel';
+import { runWasCancelled } from '../../convex/lib/runCancel';
 
 const ORDER = ['prepare', 'read', 'plan', 'publish', 'ready'];
 const LABELS: Record<string, string> = {
@@ -35,7 +36,7 @@ function phaseKeyFor(status: string, currentPhase?: string): string {
       return 'publish';
     case 'idle':
     case 'done':
-      return 'ready';
+      return currentPhase === 'cancelled' ? 'plan' : 'ready';
     case 'cancel_requested':
     case 'failed':
       // Anchor the failed/cancelled marker to wherever it was.
@@ -122,14 +123,15 @@ function Detail({
     (covered?.length ? covered.map((c) => c.componentName).join(', ') : undefined) ??
     repoSourceLabel(run.repoSource);
 
-  const failed = run.status === 'failed';
+  const cancelled = runWasCancelled(run);
+  const failed = run.status === 'failed' && !cancelled;
   const isLive = !(run.status === 'idle' || run.status === 'done' || run.status === 'failed');
   const currentKey = phaseKeyFor(run.status, run.currentPhase);
   const phases = buildRunPhases({
     order: ORDER,
     labels: LABELS,
     currentKey,
-    failed,
+    failed: failed || cancelled,
     sublabel: run.status === 'cancel_requested' ? 'cancelling' : undefined,
   });
 
@@ -138,7 +140,7 @@ function Detail({
   // name — since issue #207 it means "the repo's own issue tracker", and this
   // page is where that stops being a GitHub-only claim.
   const issueHostLabel = repoSourceHostLabel(run.repoSource);
-  const isDone = run.status === 'idle' || run.status === 'done';
+  const isDone = (run.status === 'idle' || run.status === 'done') && !cancelled;
 
   // The external record link, per destination (none for markdown).
   const externalLink: { label: string; href: string } | null =
@@ -177,7 +179,9 @@ function Detail({
             : 'It is reading your repo and drafting a plan. This updates live.',
   });
   let actions: ReactNode = undefined;
-  if (isDone && externalLink) {
+  if (cancelled) {
+    cardStatus = { tone: 'neutral', lead: 'Proposal cancelled.', text: 'You cancelled this run before it finished the plan.' };
+  } else if (isDone && externalLink) {
     cardStatus = {
       tone: 'success',
       lead: `${result.title}.`,

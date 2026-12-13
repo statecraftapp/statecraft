@@ -23,6 +23,7 @@ import {
   watchBrowserApplyConfirm,
 } from '../lib/folderImport';
 import { repoSourceHostLabel } from '../utils/repoSourceLabel';
+import { runWasCancelled } from '../../convex/lib/runCancel';
 
 /**
  * The repo root a folder-served handoff (#244) wrote into, so the result can
@@ -101,7 +102,7 @@ function phaseKeyFor(status: string, currentPhase?: string): string {
       return 'pr';
     case 'idle':
     case 'done':
-      return 'ready';
+      return currentPhase === 'cancelled' ? 'write' : 'ready';
     case 'cancel_requested':
     case 'failed':
       if (currentPhase === 'cloning_repo') return 'prepare';
@@ -199,7 +200,8 @@ function Detail({
     (covered?.length ? covered.map((c) => c.componentName).join(', ') : undefined) ??
     run.targetRepo;
 
-  const failed = run.status === 'failed';
+  const cancelled = runWasCancelled(run);
+  const failed = run.status === 'failed' && !cancelled;
   const isLive = !(run.status === 'idle' || run.status === 'done' || run.status === 'failed');
   // A run cancelled before its PR opened lands idle with no prNumber — it did
   // NOT open a PR, so the "PR opened" copy + refine affordance must not show.
@@ -235,7 +237,7 @@ function Detail({
     // called "Write code", and two adjacent "write" steps read as a stutter.
     labels: isLocalWrite ? { ...LABELS, pr: 'Apply to disk' } : LABELS,
     currentKey,
-    failed,
+    failed: failed || cancelled,
     sublabel: run.status === 'cancel_requested' ? 'cancelling' : undefined,
   });
 
@@ -303,7 +305,7 @@ function Detail({
         ) : null}
       </Row>
     );
-  } else if (terminal) {
+  } else if (terminal || cancelled) {
     cardStatus = { tone: 'neutral', lead: 'Export cancelled.' };
   }
 

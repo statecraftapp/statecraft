@@ -52,6 +52,9 @@ export interface AgentRunResult {
   // `cancel_requested`. Worker uses this to land in `idle` (cooperative
   // cancel) rather than `done` / `failed`.
   cancelled: boolean;
+  // The one-line summary the user's coding agent gave when it finished its
+  // task (`finish_run_task`). Absent when the server ran the model.
+  summary?: string | null;
 }
 
 interface ToolDef {
@@ -177,6 +180,7 @@ export async function runAgent(opts: {
       model: MODEL,
       usage: emptyUsage(),
       cancelled: done.cancelled,
+      summary: done.summary,
     };
   }
 

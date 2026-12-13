@@ -7,6 +7,7 @@ import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { RunOf } from '../../convex/lib/runs';
+import { runWasCancelled } from '../../convex/lib/runCancel';
 import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
@@ -150,7 +151,7 @@ function RunDetail({
 
         {hasChildren ? <ChildRunDashboard run={run} workspaceId={workspaceId} /> : null}
 
-        {run.status === 'idle' && run.projectId ? <RefinementInput runId={run._id} /> : null}
+        {run.status === 'idle' && run.projectId && !runWasCancelled(run) ? <RefinementInput runId={run._id} /> : null}
 
         <RunActivity
           turns={turns}
@@ -213,8 +214,16 @@ function journeyStepperState(run: Run): {
   let statusText: string | undefined;
 
   const inflightDefault: JourneyPhaseKey = order[0];
+  const cancelled = runWasCancelled(run);
 
-  if (run.status === 'queued') {
+  if (cancelled) {
+    // Mark the step the run had reached when it was cancelled.
+    currentKey = run.projectId && order.includes('build') ? 'build' : inflightDefault;
+    failedKey = currentKey;
+    description = run.projectId
+      ? 'You cancelled this run. Anything it built stays in the project.'
+      : 'You cancelled this run before it built anything.';
+  } else if (run.status === 'queued') {
     currentKey = inflightDefault;
     isLive = true;
     description = 'Queued — waiting for a worker';
@@ -307,7 +316,7 @@ function journeyStepperState(run: Run): {
         : awaitingUser
           ? 'turn'
           : 'neutral';
-  const lead = descriptionTone === 'error' ? 'Failed' : labels[currentKey];
+  const lead = cancelled ? 'Cancelled' : descriptionTone === 'error' ? 'Failed' : labels[currentKey];
   const status: RunStatus = { tone, lead: `${lead}.`, text: statusText ?? description };
 
   return { phases, description, descriptionTone, isLive, status };
@@ -375,7 +384,8 @@ function JourneyRunCard({
   // The imported result folds into the card: its status line and Open project.
   let status = derived.status;
   let actions: ReactNode = undefined;
-  if ((run.status === 'idle' || run.status === 'done') && run.projectId) {
+  const cancelled = runWasCancelled(run);
+  if ((run.status === 'idle' || run.status === 'done') && run.projectId && !cancelled) {
     status = {
       tone: 'success',
       lead: 'Journey imported.',
@@ -388,8 +398,8 @@ function JourneyRunCard({
         </Link>
       </Button>
     );
-  } else if (run.status === 'failed' && run.projectId) {
-    // A failed refinement still leaves the project there to open.
+  } else if ((run.status === 'failed' || cancelled) && run.projectId) {
+    // A failed refinement or a cancelled run still leaves the project there to open.
     actions = (
       <Button asChild variant="primary">
         <Link to="/w/$workspaceId/p/$projectId" params={{ workspaceId, projectId: run.projectId }}>
@@ -562,6 +572,7 @@ function childStripView(child: Run | null | undefined): {
 } {
   if (child === undefined) return { tone: 'neutral', subline: 'Loading…', pill: 'Loading' };
   if (child === null) return { tone: 'neutral', subline: 'Run not found', pill: 'Missing' };
+  if (runWasCancelled(child)) return { tone: 'neutral', subline: 'You cancelled this build', pill: 'Cancelled' };
   switch (child.status) {
     case 'queued':
       return { tone: 'accent', subline: 'Queued for a build', pill: 'Queued' };

@@ -37,6 +37,7 @@ import {
 } from '../components/figmaImport/figmaPhases';
 import { useFigmaAccess } from '../components/figmaImport/useFigmaAccess';
 import { useCodingAgentRoute } from '../components/runs/useCodingAgentRoute';
+import { runWasCancelled } from '../../convex/lib/runCancel';
 
 type FigmaRun = RunOf<'figmaImport'>;
 
@@ -54,6 +55,7 @@ const LABELS: Record<string, string> = {
 // `ready` rather than journey's "refine or open" reading: an idle Figma run has
 // nothing further to do here.
 function phaseKeyFor(run: FigmaRun): string {
+  if (runWasCancelled(run)) return run.projectId ? 'build' : 'survey';
   switch (run.status) {
     case 'queued':
     case 'surveying':
@@ -147,8 +149,9 @@ function RunDetail({
 }) {
   const cancel = useMutation(api.figmaImports.cancel);
 
-  const failed = run.status === 'failed';
-  const done = run.status === 'idle' || run.status === 'done';
+  const cancelled = runWasCancelled(run);
+  const failed = run.status === 'failed' && !cancelled;
+  const done = (run.status === 'idle' || run.status === 'done') && !cancelled;
   const building = run.status === 'building';
   const awaitingPick = run.status === 'awaiting_pick';
   // NOT `awaiting_pick`: nothing is running then, and a live ribbon would run an
@@ -166,7 +169,7 @@ function RunDetail({
     order: ORDER,
     labels: LABELS,
     currentKey: phaseKeyFor(run),
-    failed,
+    failed: failed || cancelled,
     sublabel: run.status === 'cancel_requested' ? 'cancelling' : undefined,
     awaitingUser: awaitingPick,
   });
@@ -201,7 +204,16 @@ function RunDetail({
   let actions: ReactNode = undefined;
   // The worker's own error, when the verdict in the status line is ours.
   let errorDetail = failed ? run.lastError : undefined;
-  if (failure) {
+  if (cancelled) {
+    cardStatus = {
+      tone: 'neutral',
+      lead: 'Cancelled.',
+      text: run.projectId
+        ? 'You cancelled this run. Frames built before then stay in the project.'
+        : 'You cancelled this run before it built any frames.',
+    };
+    actions = openProject('Open project →', 'secondary');
+  } else if (failure) {
     cardStatus = run.projectId
       ? {
           tone: 'error',
