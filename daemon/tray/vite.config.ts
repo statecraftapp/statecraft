@@ -10,6 +10,10 @@ const repoRoot = path.resolve(here, '../..')
 export default defineConfig({
   plugins: [react()],
   clearScreen: false,
+  // The shared interface stylesheet (`src/ui/Root/global.css`) imports
+  // `/fonts/fonts.css`, and the fonts it names are served from `/fonts/`.
+  // Both live in the repo's root `public/` folder.
+  publicDir: path.resolve(repoRoot, 'public'),
   resolve: {
     dedupe: ['react', 'react-dom'],
     alias: {
