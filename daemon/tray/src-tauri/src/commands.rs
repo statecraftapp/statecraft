@@ -1829,41 +1829,18 @@ async fn ask_native(app: &AppHandle, title: &str, body: String, yes: &str, no: &
 
 /// The desktop app's approval screen for a code handoff to a local folder
 /// (`statecraft_sync_core::handoff_copy`). It lists each file and marks new
-/// files and files the user changed since the copy was made. Those conflicts
-/// are kept unless the user chooses to overwrite them in a second dialog.
+/// files and files the user changed since the copy was made. It gives the
+/// build check's result and the reason for each file Statecraft will not
+/// write, as the browser does. Conflicts are kept unless the user chooses to
+/// overwrite them in a second dialog.
 fn native_write_back_confirm(app: AppHandle) -> statecraft_sync_core::local_agent_run::ConfirmWriteBack {
-    use statecraft_sync_core::handoff_copy::{WriteBackDecision, WriteBackPlan};
-    Arc::new(move |label: String, plan: WriteBackPlan| {
+    use statecraft_sync_core::handoff_copy::WriteBackDecision;
+    use statecraft_sync_core::local_agent_run::{write_back_dialog_body, WriteBackReview};
+    Arc::new(move |review: WriteBackReview| {
         let app = app.clone();
         Box::pin(async move {
-            const SHOWN: usize = 15;
-            let mut lines: Vec<String> = plan
-                .files
-                .iter()
-                .take(SHOWN)
-                .map(|f| match (f.new_file, f.conflict) {
-                    (_, true) => format!("  {} (you changed this file since the copy was made)", f.rel),
-                    (true, false) => format!("  {} (new)", f.rel),
-                    (false, false) => format!("  {}", f.rel),
-                })
-                .collect();
-            if plan.files.len() > SHOWN {
-                lines.push(format!("  and {} more", plan.files.len() - SHOWN));
-            }
-            let n = plan.files.len();
-            let mut body = format!(
-                "The coding agent changed {n} file{} in a copy of {label}. Statecraft writes them to {label} only if you approve:\n\n{}",
-                if n == 1 { "" } else { "s" },
-                lines.join("\n"),
-            );
-            if !plan.rejected.is_empty() {
-                body.push_str(&format!(
-                    "\n\nStatecraft will not write {} other file{}, such as build settings or scripts.",
-                    plan.rejected.len(),
-                    if plan.rejected.len() == 1 { "" } else { "s" },
-                ));
-            }
-            body.push_str("\n\nYour existing files are backed up first, and nothing is committed.");
+            let body = write_back_dialog_body(&review);
+            let plan = review.plan;
             if !ask_native(&app, "Write the agent's changes to your folder?", body, "Write changes", "Decline").await {
                 return WriteBackDecision::Decline;
             }

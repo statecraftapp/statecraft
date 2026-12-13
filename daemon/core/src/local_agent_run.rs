@@ -583,10 +583,93 @@ pub struct StartAgentImportSpec {
 /// Shows the user a code handoff's changes and returns their answer. A
 /// dialog that cannot be shown must return [`WriteBackDecision::Decline`].
 pub type ConfirmWriteBack = Arc<
-    dyn Fn(String, WriteBackPlan) -> std::pin::Pin<Box<dyn std::future::Future<Output = WriteBackDecision> + Send>>
+    dyn Fn(WriteBackReview) -> std::pin::Pin<Box<dyn std::future::Future<Output = WriteBackDecision> + Send>>
         + Send
         + Sync,
 >;
+
+/// What the approval dialog shows: the files Statecraft would write, the
+/// files it refused with their reasons, and the build check's result. The
+/// browser shows the same from the run's snapshot.
+#[derive(Debug, Clone)]
+pub struct WriteBackReview {
+    /// The folder's name, for messages.
+    pub label: String,
+    pub plan: WriteBackPlan,
+    /// The build check, when it ran.
+    pub build_check: Option<BuildCheckRun>,
+    /// Why the build check did not run, when it did not.
+    pub build_check_skipped: Option<BuildCheckSkip>,
+}
+
+/// The most files the approval dialog lists by name, in each list.
+const DIALOG_FILES_SHOWN: usize = 15;
+/// The most lines of a failed build check's output the dialog shows.
+const DIALOG_OUTPUT_LINES: usize = 10;
+
+/// The text of the desktop app's approval dialog for `review`.
+pub fn write_back_dialog_body(review: &WriteBackReview) -> String {
+    let label = &review.label;
+    let plan = &review.plan;
+    let mut lines: Vec<String> = plan
+        .files
+        .iter()
+        .take(DIALOG_FILES_SHOWN)
+        .map(|f| match (f.new_file, f.conflict) {
+            (_, true) => format!("  {} (you changed this file since the copy was made)", f.rel),
+            (true, false) => format!("  {} (new)", f.rel),
+            (false, false) => format!("  {}", f.rel),
+        })
+        .collect();
+    if plan.files.len() > DIALOG_FILES_SHOWN {
+        lines.push(format!("  and {} more", plan.files.len() - DIALOG_FILES_SHOWN));
+    }
+    let n = plan.files.len();
+    let mut body = format!(
+        "The coding agent changed {n} file{} in a copy of {label}. Statecraft writes them to {label} only if you approve:\n\n{}",
+        if n == 1 { "" } else { "s" },
+        lines.join("\n"),
+    );
+    if let Some(check) = &review.build_check {
+        if check.passed {
+            body.push_str(&format!("\n\nThe build check `{}` passed in the agent's copy.", check.command));
+        } else {
+            body.push_str(&format!(
+                "\n\nThe build check `{}` failed in the agent's copy of {}. Read its output before you approve the changes.",
+                check.command, check.cwd,
+            ));
+            if let Some(output) = check.output.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+                let all: Vec<&str> = output.lines().collect();
+                let tail = &all[all.len().saturating_sub(DIALOG_OUTPUT_LINES)..];
+                body.push_str(&format!("\n\nThe end of its output:\n{}", tail.join("\n")));
+            }
+        }
+    } else if let Some(skip) = &review.build_check_skipped {
+        body.push_str(&format!("\n\nThe build check did not run: {}.", skip.reason.trim_end_matches('.')));
+        if let (true, Some(command)) = (skip.after_approval, skip.command.as_deref()) {
+            body.push_str(&format!(" Run `{command}` in {} after you approve.", skip.cwd));
+        }
+    }
+    if !plan.rejected.is_empty() {
+        let r = plan.rejected.len();
+        let mut refused: Vec<String> = plan
+            .rejected
+            .iter()
+            .take(DIALOG_FILES_SHOWN)
+            .map(|p| if p.rel.is_empty() { format!("  {}", p.reason) } else { format!("  {}: {}", p.rel, p.reason) })
+            .collect();
+        if r > DIALOG_FILES_SHOWN {
+            refused.push(format!("  and {} more", r - DIALOG_FILES_SHOWN));
+        }
+        body.push_str(&format!(
+            "\n\nStatecraft will not write {r} other file{}:\n{}",
+            if r == 1 { "" } else { "s" },
+            refused.join("\n"),
+        ));
+    }
+    body.push_str("\n\nYour existing files are backed up first, and nothing is committed.");
+    body
+}
 
 /// How long a cancelled agent's group has to exit after SIGTERM before it gets
 /// SIGKILL. With the 1 second check for a cancel in Statecraft
@@ -1599,7 +1682,16 @@ async fn finish_handoff_copy(
         }
     }
 
-    let decision = wait_for_decision(&plan, &repo_name, &mut cancel_rx, &mut decision_rx, confirm).await;
+    let review = {
+        let snap = lock_recover(&snapshot);
+        WriteBackReview {
+            label: repo_name.clone(),
+            plan: plan.clone(),
+            build_check: snap.build_check.clone(),
+            build_check_skipped: snap.build_check_skipped.clone(),
+        }
+    };
+    let decision = wait_for_decision(review, &mut cancel_rx, &mut decision_rx, confirm).await;
     lock_recover(&snapshot).write_back = None;
     let overwrite = match decision {
         None => {
@@ -1653,8 +1745,7 @@ async fn finish_handoff_copy(
 /// Wait for the user's answer. `None` means the run was cancelled, which also
 /// declines. An approval sent before the plan was listed is ignored.
 async fn wait_for_decision(
-    plan: &WriteBackPlan,
-    repo_name: &str,
+    review: WriteBackReview,
     cancel_rx: &mut watch::Receiver<bool>,
     decision_rx: &mut watch::Receiver<Option<WriteBackDecision>>,
     confirm: Option<ConfirmWriteBack>,
@@ -1667,7 +1758,7 @@ async fn wait_for_decision(
     }
     let dialog = async {
         match confirm {
-            Some(confirm) => Some(confirm(repo_name.to_string(), plan.clone()).await),
+            Some(confirm) => Some(confirm(review).await),
             None => std::future::pending().await,
         }
     };
@@ -5127,11 +5218,101 @@ mod tests {
         assert!(!run.copy_root.exists());
     }
 
+    fn review_with(
+        build_check: Option<BuildCheckRun>,
+        build_check_skipped: Option<BuildCheckSkip>,
+        rejected: Vec<crate::folder_apply::RejectedPath>,
+    ) -> WriteBackReview {
+        WriteBackReview {
+            label: "acme-ui".to_string(),
+            plan: WriteBackPlan {
+                files: vec![crate::handoff_copy::WriteBackFile {
+                    rel: "src/App.tsx".to_string(),
+                    new_file: false,
+                    conflict: false,
+                    bytes: 2,
+                    sha256_before: String::new(),
+                    sha256_after: String::new(),
+                }],
+                rejected,
+            },
+            build_check,
+            build_check_skipped,
+        }
+    }
+
+    #[test]
+    fn the_dialog_says_the_build_check_failed_and_shows_its_output() {
+        let output = (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let body = write_back_dialog_body(&review_with(
+            Some(BuildCheckRun {
+                passed: false,
+                command: "pnpm build".to_string(),
+                cwd: "acme-ui".to_string(),
+                output: Some(output),
+            }),
+            None,
+            vec![],
+        ));
+        assert!(
+            body.contains("The build check `pnpm build` failed in the agent's copy of acme-ui. Read its output before you approve the changes."),
+            "{body}"
+        );
+        assert!(body.contains("line 30") && body.contains("line 21"), "{body}");
+        assert!(!body.contains("line 20\n"), "only the end of the output is shown: {body}");
+    }
+
+    #[test]
+    fn the_dialog_says_when_the_build_check_passed_or_did_not_run() {
+        let passed = write_back_dialog_body(&review_with(
+            Some(BuildCheckRun { passed: true, command: "pnpm build".to_string(), cwd: "acme-ui".to_string(), output: None }),
+            None,
+            vec![],
+        ));
+        assert!(passed.contains("The build check `pnpm build` passed"), "{passed}");
+        let skipped = write_back_dialog_body(&review_with(
+            None,
+            Some(BuildCheckSkip {
+                reason: "the sandbox is not available".to_string(),
+                command: Some("pnpm build".to_string()),
+                cwd: "/Users/sam/acme-ui".to_string(),
+                after_approval: true,
+            }),
+            vec![],
+        ));
+        assert!(
+            skipped.contains("The build check did not run: the sandbox is not available. Run `pnpm build` in /Users/sam/acme-ui after you approve."),
+            "{skipped}"
+        );
+    }
+
+    #[test]
+    fn the_dialog_gives_the_reason_for_each_refused_file() {
+        let body = write_back_dialog_body(&review_with(
+            None,
+            None,
+            vec![
+                crate::folder_apply::RejectedPath {
+                    rel: "package.json".to_string(),
+                    reason: "it can run code on install".to_string(),
+                },
+                crate::folder_apply::RejectedPath {
+                    rel: ".github/workflows/ci.yml".to_string(),
+                    reason: "it runs in CI".to_string(),
+                },
+            ],
+        ));
+        assert!(body.contains("Statecraft will not write 2 other files:"), "{body}");
+        assert!(body.contains("  package.json: it can run code on install"), "{body}");
+        assert!(body.contains("  .github/workflows/ci.yml: it runs in CI"), "{body}");
+        assert!(body.ends_with("Your existing files are backed up first, and nothing is committed."));
+    }
+
     #[tokio::test]
     async fn the_desktop_dialog_can_decline() {
-        let confirm: ConfirmWriteBack = Arc::new(|_label, plan| {
+        let confirm: ConfirmWriteBack = Arc::new(|review| {
             Box::pin(async move {
-                assert!(plan.files.iter().any(|f| f.new_file));
+                assert!(review.plan.files.iter().any(|f| f.new_file));
                 WriteBackDecision::Decline
             })
         });
