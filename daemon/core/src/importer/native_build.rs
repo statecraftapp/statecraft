@@ -349,6 +349,7 @@ pub async fn build(
 ) -> Result<BundleArtifacts, ImportError> {
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref())?;
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
+    crate::node_manager::register_manifest_node(&install_cwd, spec.install.node.as_ref());
     probe_node_version()?;
     ensure_local_scratch_dir(&spec.scratch).map_err(|e| {
         ImportError::plain(

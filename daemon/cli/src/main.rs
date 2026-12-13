@@ -6805,53 +6805,6 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
             non_interactive: args.non_interactive,
         })?;
 
-        // Node-pin consent (issue #167). The daemon auto-installs a
-        // repo-pinned Node through the user's version manager
-        // (fnm/volta/nvm); headless contexts (tray rebuilds, CI
-        // publish) just do it, but in the interactive import flow we
-        // ask first — it's a toolchain download onto their machine.
-        // Declining aborts before anything is registered. Off-TTY /
-        // --non-interactive skips the prompt and behaves like the
-        // daemon (auto-install at build time).
-        if can_prompt() {
-            use statecraft_sync_core::node_manager;
-            let install_root = install
-                .install_cwd
-                .as_deref()
-                .map(|p| repo_root.join(p))
-                .unwrap_or_else(|| repo_root.clone());
-            if let (Some((required, source)), Some(actual)) = (
-                node_manager::effective_node_pin(&install_root),
-                node_manager::current_node_version(),
-            ) {
-                if !node_manager::node_versions_match(&required, &actual) {
-                    if let Some(mgr) = node_manager::detect_version_manager() {
-                        let confirmed = Confirm::with_theme(&ColorfulTheme::default())
-                            .with_prompt(format!(
-                                "This repo pins Node {required} ({source}); you're running \
-                                 Node {actual}. Download Node {required} via {} so builds \
-                                 match the pin?",
-                                mgr.name(),
-                            ))
-                            .default(true)
-                            .interact()
-                            .unwrap_or(false);
-                        if !confirmed {
-                            bail!(
-                                "Import cancelled: the build needs Node {required} ({source}). \
-                                 Install it yourself (`{} install {required}`), or loosen the \
-                                 pin in `{source}`, then re-run `statecraft live register`.",
-                                mgr.name(),
-                            );
-                        }
-                    }
-                    // No version manager: don't prompt — the build's
-                    // preflight bails with the install-a-manager hint,
-                    // which carries more context than we have here.
-                }
-            }
-        }
-
         let tailwind = resolve_tailwind(
             &repo_root,
             args.tailwind,

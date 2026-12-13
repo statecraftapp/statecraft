@@ -806,6 +806,15 @@ export const DesignSystemYamlZ = z.object({
   // a config that throws without `DATABASE_URL`. The file is committed, so
   // use placeholder values, not secrets.
   env: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string()).optional(),
+  // The version manager and exact Node version to build with when the running
+  // Node does not satisfy the repo. Statecraft uses the version only when the
+  // manager already has it installed.
+  node: z
+    .object({
+      manager: z.enum(['nvm', 'fnm', 'volta']),
+      version: z.string().regex(/^\d+\.\d+\.\d+$/),
+    })
+    .optional(),
   defines: z
     .array(z.object({ key: z.string(), value: z.string() }))
     .optional(),

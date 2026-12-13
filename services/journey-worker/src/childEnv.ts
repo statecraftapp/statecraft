@@ -9,8 +9,8 @@
 //
 // Toolchain variables matter, not just incidentally. `pnpm`/`yarn` are corepack
 // shims whose versions are pinned through COREPACK_HOME, and a repository that
-// pins Node is provisioned through fnm / nvm / volta, which find their installs
-// through FNM_DIR / NVM_DIR / VOLTA_HOME. Proxy and CA variables let installs
+// names a version manager in `node:` runs through fnm / nvm / volta, which find
+// their installs through FNM_DIR / NVM_DIR / VOLTA_HOME. Proxy and CA variables let installs
 // work behind a corporate proxy.
 
 const ALLOWLIST = [

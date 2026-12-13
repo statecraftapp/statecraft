@@ -335,6 +335,10 @@ pub struct ManifestInstall {
     /// Top-level `env:`. Set on every process the build starts: install,
     /// workspace build, bundler and dev server.
     pub env: std::collections::BTreeMap<String, String>,
+    /// Top-level `node:`. The version manager and exact Node version to build
+    /// with when the running Node does not satisfy the repo. Statecraft only
+    /// uses a version that is already installed.
+    pub node: Option<crate::node_manager::NodeSetting>,
     pub skip_install: bool,
     pub run_install_scripts: bool,
     /// Shell command run after install, before `vite build` (monorepos).
@@ -426,6 +430,12 @@ pub enum ManifestError {
     BadRepoUrl { path: PathBuf, got: String },
     #[error("manifest at {path}: `env` names must use letters, digits and `_`, and must not start with a digit. Got `{got}`.")]
     BadEnvName { path: PathBuf, got: String },
+    #[error("manifest at {path}: `node.manager` must be nvm, fnm or volta. Got `{got}`.")]
+    BadNodeManager { path: PathBuf, got: String },
+    #[error("manifest at {path}: `node.version` must be an exact version such as `22.12.0`. Got `{got}`.")]
+    BadNodeVersion { path: PathBuf, got: String },
+    #[error("manifest at {path}: `node:` needs both `manager` and `version`, for example `node: {{ manager: fnm, version: 22.12.0 }}`.")]
+    IncompleteNode { path: PathBuf },
     #[error("manifest at {path}: `build.classScanner` must be `tailwind4`, `tailwind3`, `unocss`, `panda` or `none`. Got `{got}`.")]
     BadClassScanner { path: PathBuf, got: String },
     #[error("manifest at {path}: `build.devServerMemoryMb` must be a whole number of megabytes, 256 or more. Got `{got}`.")]
@@ -671,6 +681,8 @@ const KNOWN_BUILD_KEYS: &[&str] = &[
     "install.registry",
     "install.workspaceBuildCommand",
     "name",
+    "node.manager",
+    "node.version",
     "pandaConfig",
     "peers",
     "resolveConditions",
@@ -1491,6 +1503,10 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         }
     }
     install.env = parsed.env;
+    install.node = match parsed.node {
+        Some(raw) => Some(parse_node(&abs, raw)?),
+        None => None,
+    };
 
     // Aliases — validate each name (shared with the import-flow validator)
     // and confirm the path resolves to an existing file/dir against the
@@ -1892,6 +1908,27 @@ fn native_build_options(
     }))
 }
 
+/// Parse + validate the manifest's `node:` block. Both keys are required, the
+/// manager must be one of the three supported, and the version must be exact.
+fn parse_node(abs: &Path, raw: NodeRaw) -> Result<crate::node_manager::NodeSetting, ManifestError> {
+    let manager_raw = raw.manager.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let version_raw = raw.version.and_then(|v| match v {
+        serde_yaml::Value::String(s) => Some(s.trim().to_string()),
+        serde_yaml::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    });
+    let (Some(manager_raw), Some(version)) = (manager_raw, version_raw.filter(|s| !s.is_empty())) else {
+        return Err(ManifestError::IncompleteNode { path: abs.to_path_buf() });
+    };
+    let manager = crate::node_manager::VersionManager::parse(&manager_raw).ok_or_else(|| {
+        ManifestError::BadNodeManager { path: abs.to_path_buf(), got: manager_raw.clone() }
+    })?;
+    if !crate::node_manager::is_full_version(&version) {
+        return Err(ManifestError::BadNodeVersion { path: abs.to_path_buf(), got: version });
+    }
+    Ok(crate::node_manager::NodeSetting { manager, version })
+}
+
 /// Parse + validate the manifest's `install:` block. Mirrors the
 /// normalisation `statecraft import`'s old `validate_install_config` did
 /// against the sidecar: trim strings, lowercase + enum-check the package
@@ -1989,6 +2026,7 @@ fn parse_install(
             package_manager: None,
             package_manager_version: None,
             env: Default::default(),
+            node: None,
             skip_install: false,
             run_install_scripts: raw.run_install_scripts,
             workspace_build_command,
@@ -2008,6 +2046,7 @@ fn parse_install(
         package_manager,
         package_manager_version,
         env: Default::default(),
+        node: None,
         skip_install: raw.skip_install,
         run_install_scripts: raw.run_install_scripts,
         workspace_build_command,
@@ -2592,6 +2631,7 @@ impl Manifest {
                 .and_then(PackageManager::from_str_opt),
             package_manager_version: self.install.package_manager_version.clone(),
             env: self.install.env.clone(),
+            node: self.install.node.clone(),
             skip_install: self.install.skip_install,
             run_install_scripts: self.install.run_install_scripts,
             workspace_build_command: self.install.workspace_build_command.clone(),
@@ -3109,6 +3149,9 @@ struct ManifestRaw {
     /// Top-level `env:` map, set on every process the build starts.
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
+    /// Top-level `node:` block: version manager and exact Node version.
+    #[serde(default)]
+    node: Option<NodeRaw>,
     /// Top-level `aliases:` list — Vite resolve.alias entries.
     #[serde(default)]
     aliases: Vec<AliasRaw>,
@@ -3187,6 +3230,16 @@ struct InstallRaw {
     /// Scope → registry URL. `default` (or `*`) sets the base registry.
     #[serde(default)]
     registry: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeRaw {
+    #[serde(default)]
+    manager: Option<String>,
+    /// A value rather than a string, so `version: 22` reaches validation and
+    /// gets the "must be exact" message instead of a type error.
+    #[serde(default)]
+    version: Option<serde_yaml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4060,6 +4113,36 @@ mod tests {
         );
         let err = load_manifest(&path).unwrap_err();
         assert!(matches!(err, ManifestError::BadPackageManager { .. }));
+    }
+
+    #[test]
+    fn parses_and_validates_node_block() {
+        use crate::node_manager::{NodeSetting, VersionManager};
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("entry.tsx"), "").unwrap();
+        let base = "build:\n  entry: ./entry.tsx\n  framework: react\n";
+        let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: fnm\n  version: 22.12.0\n"));
+        let m = load_manifest(&path).unwrap();
+        let want = NodeSetting { manager: VersionManager::Fnm, version: "22.12.0".into() };
+        assert_eq!(m.install.node.as_ref(), Some(&want));
+        assert_eq!(m.bundle_inputs().install.node, Some(want));
+
+        let path = write_manifest(tmp.path(), base);
+        assert!(load_manifest(&path).unwrap().install.node.is_none());
+
+        let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: asdf\n  version: 22.12.0\n"));
+        assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::BadNodeManager { .. }));
+
+        for bad in ["22", "22.12", "\">=22\"", "v22.12.0"] {
+            let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: nvm\n  version: {bad}\n"));
+            assert!(
+                matches!(load_manifest(&path).unwrap_err(), ManifestError::BadNodeVersion { .. }),
+                "{bad}"
+            );
+        }
+
+        let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: volta\n"));
+        assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::IncompleteNode { .. }));
     }
 
     #[test]

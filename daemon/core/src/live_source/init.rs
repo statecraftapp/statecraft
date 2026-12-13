@@ -477,6 +477,7 @@ fn resolve_manifest(
                 registry: Default::default(),
                 package_manager_version: None,
                 env: Default::default(),
+                node: None,
             };
             let m_aliases: Vec<ManifestAlias> = bundle
                 .aliases

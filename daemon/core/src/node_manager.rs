@@ -1,42 +1,26 @@
-//! Node version pin discovery, version-manager shell-out, and
-//! on-demand Node provisioning.
+//! Node version checks and version-manager wrapping for builds.
 //!
-//! The daemon's bundler spawns `npm` / `pnpm` / `yarn` / `vite` /
-//! user-supplied install commands. Many repos pin a specific Node version
-//! (`.nvmrc`, `volta.node`, exact `engines.node`) or constrain it with an
-//! `engines.node` range. When the daemon's own Node disagrees we want to
-//! transparently install the pinned version through whatever version
-//! manager the engineer has on disk (`fnm`, `volta`, or `nvm`) and
-//! route every subprocess through it, instead of bailing and asking the
-//! engineer to run `nvm install` + bounce the tray (issue #167).
+//! The daemon's bundler spawns `npm` / `pnpm` / `yarn` / `vite` and
+//! user-supplied install commands. A repo can declare the Node it needs in
+//! `.nvmrc`, `.node-version`, `package.json` `volta.node` or `engines.node`.
+//! `statecraft.yaml` can name a version manager and an exact version in its
+//! `node:` block.
 //!
-//! Three surfaces:
-//!   1. [`effective_node_pin`] / [`node_versions_match`] — pin discovery.
-//!      Exact pins are returned verbatim; a non-exact `engines.node`
-//!      range that the running Node does not satisfy resolves to a
-//!      target major via [`resolve_engines_range`]. Used by the
-//!      `preflight_node_pin` gate in `bundler.rs` and by
-//!      [`build_command`] below, so the version the preflight installs
-//!      is exactly the version the spawn sites wrap with.
-//!   2. [`ensure_pinned_node`] — the provisioning step: `fnm install` /
-//!      `nvm install` / a `volta run` pre-warm. Idempotent (installing
-//!      an already-present version is a fast no-op for all three).
-//!   3. [`build_command`] — single entrypoint for spawn sites. Given a
-//!      binary name and an `install_cwd`, returns a `Command` that is
-//!      either:
-//!        - `Command::new(bin)` when no pin exists or the pin matches the
-//!          running Node (the happy path, with no manager involvement).
-//!        - A version-manager-wrapped command when the pin mismatches
-//!          and a manager is detected on PATH (or on disk for nvm).
-//!        - `Command::new(bin)` when the pin mismatches but no manager
-//!          is available. The existing bail-with-hint path in
-//!          `preflight_node_pin` then surfaces the user-facing error
-//!          before the spawn would have run.
+//! Statecraft never installs Node and never searches for a version manager.
 //!
-//! Manager detection is cached for the lifetime of the daemon process via
-//! `OnceLock`. fnm/volta probe by spawning `<bin> --version`; nvm probes
-//! by checking `$NVM_DIR/nvm.sh` exists (nvm ships as a shell function,
-//! not a binary, so PATH lookups would always miss).
+//!   1. [`declared_node`] reads what the repo declares. `node.version` from
+//!      `statecraft.yaml` wins when it is set.
+//!   2. [`choose_node`] decides. The running Node is used when it satisfies
+//!      the declaration. Otherwise the `node:` block's manager runs the exact
+//!      version, but only when that version is already installed. A range is
+//!      checked against the running Node and is never used to pick a version.
+//!   3. [`build_command`] / [`build_sh_command`] wrap each spawn with the
+//!      manager named in `node:` when the running Node is not that version.
+//!
+//! None of the commands used here download Node: `fnm exec --using`,
+//! `nvm use`, `nvm which` and `fnm list` fail or report when a version is
+//! missing. `volta run` would download a missing version, so it is only used
+//! after `volta list` shows the version is already there.
 
 use std::path::Path;
 use std::collections::{BTreeMap, HashMap};
@@ -45,16 +29,11 @@ use std::sync::{Mutex, OnceLock};
 
 // `Command` returned to callers is `tokio::process::Command`, which the
 // bundler's spawn helpers (`output_grouped`, `output_grouped_with_timeout`)
-// require. Internal synchronous probes (`binary_exists`,
-// `current_node_version`) reach for `std::process::Command` explicitly
-// since we don't have a runtime context yet at probe time.
+// require. Internal synchronous probes (`current_node_version`,
+// `version_installed`) use `std::process::Command` explicitly.
 use tokio::process::Command;
 
-/// A detected user-side Node version manager. Preference order:
-/// fnm (fast, binary-on-PATH) → volta (binary, but slower toolchain
-/// dispatch) → nvm (shell function, requires bash + source). The first
-/// one detected wins; if engineers have multiple installed we don't try
-/// to figure out which "owns" the user's current Node.
+/// A Node version manager named in `statecraft.yaml` `node.manager`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VersionManager {
     Fnm,
@@ -63,7 +42,17 @@ pub enum VersionManager {
 }
 
 impl VersionManager {
-    /// Display name suitable for log lines.
+    /// Parse the `node.manager` value. Only the three supported names.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fnm" => Some(VersionManager::Fnm),
+            "volta" => Some(VersionManager::Volta),
+            "nvm" => Some(VersionManager::Nvm),
+            _ => None,
+        }
+    }
+
+    /// Display name suitable for messages.
     pub fn name(self) -> &'static str {
         match self {
             VersionManager::Fnm => "fnm",
@@ -71,39 +60,50 @@ impl VersionManager {
             VersionManager::Nvm => "nvm",
         }
     }
+
+    /// The command the user runs to install `version` with this manager.
+    /// `volta fetch` downloads without changing the user's default Node,
+    /// which `volta install` would.
+    pub fn install_command(self, version: &str) -> String {
+        match self {
+            VersionManager::Fnm => format!("fnm install {version}"),
+            VersionManager::Volta => format!("volta fetch node@{version}"),
+            VersionManager::Nvm => format!("nvm install {version}"),
+        }
+    }
 }
 
-static DETECTED: OnceLock<Option<VersionManager>> = OnceLock::new();
-
-/// Return the first version manager available on this machine, or
-/// `None` if none of the three are. Cached after first call; the
-/// answer cannot change without a daemon restart (a fresh install
-/// of fnm wouldn't be on the daemon's PATH).
-pub fn detect_version_manager() -> Option<VersionManager> {
-    *DETECTED.get_or_init(probe_version_manager)
+/// The `node:` block of `statecraft.yaml`: a version manager and an exact
+/// Node version such as `22.12.0`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeSetting {
+    pub manager: VersionManager,
+    pub version: String,
 }
 
-fn probe_version_manager() -> Option<VersionManager> {
-    if binary_exists("fnm") {
-        return Some(VersionManager::Fnm);
+/// The `node:` block for each install folder, registered once per build in
+/// the same way as the manifest's `env:`.
+static MANIFEST_NODE: OnceLock<Mutex<HashMap<PathBuf, NodeSetting>>> = OnceLock::new();
+
+/// Record the manifest's `node:` block for commands run from `install_cwd`.
+/// `None` clears it.
+pub fn register_manifest_node(install_cwd: &Path, node: Option<&NodeSetting>) {
+    let mut map = MANIFEST_NODE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    match node {
+        Some(n) => {
+            map.insert(env_key(install_cwd), n.clone());
+        }
+        None => {
+            map.remove(&env_key(install_cwd));
+        }
     }
-    if binary_exists("volta") {
-        return Some(VersionManager::Volta);
-    }
-    if nvm_script_exists() {
-        return Some(VersionManager::Nvm);
-    }
-    None
 }
 
-fn binary_exists(bin: &str) -> bool {
-    std::process::Command::new(bin)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+/// The `node:` block registered for `install_cwd`, if any.
+pub fn manifest_node(install_cwd: &Path) -> Option<NodeSetting> {
+    let lock = MANIFEST_NODE.get()?;
+    let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&env_key(install_cwd)).cloned()
 }
 
 fn nvm_script_exists() -> bool {
@@ -118,6 +118,69 @@ fn nvm_script_exists() -> bool {
         }
     }
     false
+}
+
+/// Is `setting.version` already installed in `setting.manager`? Uses only
+/// commands that do not download. `Err` means the manager could not be run.
+pub fn version_installed(setting: &NodeSetting) -> Result<bool, String> {
+    let v = &setting.version;
+    match setting.manager {
+        VersionManager::Fnm => {
+            let out = std::process::Command::new("fnm")
+                .arg("list")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("`fnm list` could not start: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("`fnm list` exited with {}", out.status));
+            }
+            Ok(fnm_list_has(&String::from_utf8_lossy(&out.stdout), v))
+        }
+        VersionManager::Volta => {
+            let out = std::process::Command::new("volta")
+                .args(["list", "node", "--format", "plain"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("`volta list` could not start: {e}"))?;
+            if !out.status.success() {
+                return Err(format!("`volta list` exited with {}", out.status));
+            }
+            Ok(volta_list_has(&String::from_utf8_lossy(&out.stdout), v))
+        }
+        VersionManager::Nvm => {
+            if !nvm_script_exists() {
+                return Err("nvm.sh is not in $NVM_DIR or ~/.nvm".to_string());
+            }
+            // `nvm which` prints the path of an installed version and fails
+            // for a missing one. It never downloads.
+            let script = format!(
+                "export NVM_DIR=\"${{NVM_DIR:-$HOME/.nvm}}\"; \
+                 . \"$NVM_DIR/nvm.sh\" >/dev/null; \
+                 nvm which {v} >/dev/null 2>&1",
+                v = shell_quote(v),
+            );
+            let status = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .map_err(|e| format!("bash could not start: {e}"))?;
+            Ok(status.success())
+        }
+    }
+}
+
+/// `fnm list` prints one installed version per line, such as
+/// `* v22.12.0 default`.
+fn fnm_list_has(output: &str, version: &str) -> bool {
+    let want = format!("v{}", version.trim_start_matches('v'));
+    output.lines().any(|l| l.split_whitespace().any(|t| t == want))
+}
+
+/// `volta list node --format plain` prints lines such as
+/// `runtime node@22.12.0 (default)`.
+fn volta_list_has(output: &str, version: &str) -> bool {
+    let want = format!("node@{}", version.trim_start_matches('v'));
+    output.lines().any(|l| l.split_whitespace().any(|t| t == want))
 }
 
 /// `node --version` returns e.g. `v25.7.0\n`. Strip the leading `v`
@@ -139,8 +202,9 @@ pub fn current_node_version() -> Option<String> {
 /// Look for a Node version pin in this repo. Precedence:
 ///   1. `.nvmrc` (most explicit user intent) — **unless an `engines.node`
 ///      range excludes it**, see below
-///   2. `package.json` `volta.node` (project-locked)
-///   3. `package.json` `engines.node` (only when an exact pin — semver
+///   2. `.node-version`, on the same terms as `.nvmrc`
+///   3. `package.json` `volta.node` (project-locked)
+///   4. `package.json` `engines.node` (only when an exact pin — semver
 ///      ranges fall through)
 ///
 /// Returns `(version, source)` where `source` is a human-readable
@@ -161,11 +225,14 @@ pub fn current_node_version() -> Option<String> {
 /// been noticed. A `.nvmrc` is the one nothing reads. Both are reported by
 /// [`node_pin_contradiction`]; only the `.nvmrc` is overridden.
 pub fn required_node_pin(install_cwd: &Path) -> Option<(String, String)> {
-    if let Some(pin) = read_nvmrc(install_cwd) {
+    for pin in [read_nvmrc(install_cwd), read_node_version_file(install_cwd)]
+        .into_iter()
+        .flatten()
+    {
         if !pin_excluded_by_engines_range(install_cwd, &pin.0) {
             return Some(pin);
         }
-        // Fall through, so `effective_node_pin` resolves the range instead.
+        // Fall through, so the range becomes the requirement instead.
     }
     if let Some(pin) = read_volta_node(install_cwd) {
         return Some(pin);
@@ -199,8 +266,8 @@ pub struct NodePinContradiction {
     pub pin_source: String,
     /// The `engines.node` range that excludes it.
     pub range: String,
-    /// The version actually provisioned, once precedence has been applied.
-    /// `None` when nothing could be resolved and the running Node is used.
+    /// The version or range the build checks the running Node against, once
+    /// precedence has been applied.
     pub resolved: Option<String>,
 }
 
@@ -230,9 +297,13 @@ impl NodePinContradiction {
 /// the defect even when the version we now choose is the right one.
 pub fn node_pin_contradiction(install_cwd: &Path) -> Option<NodePinContradiction> {
     let (range, _) = read_engines_node_range(install_cwd)?;
-    for (pin, source) in [read_nvmrc(install_cwd), read_volta_node(install_cwd)]
-        .into_iter()
-        .flatten()
+    for (pin, source) in [
+        read_nvmrc(install_cwd),
+        read_node_version_file(install_cwd),
+        read_volta_node(install_cwd),
+    ]
+    .into_iter()
+    .flatten()
     {
         let Some(parsed) = parse_loose_version(&pin) else {
             continue;
@@ -242,7 +313,7 @@ pub fn node_pin_contradiction(install_cwd: &Path) -> Option<NodePinContradiction
                 pin,
                 pin_source: source,
                 range,
-                resolved: effective_node_pin(install_cwd).map(|(v, _)| v),
+                resolved: repo_node_requirement(install_cwd).map(|d| d.version),
             });
         }
     }
@@ -254,6 +325,13 @@ fn read_nvmrc(install_cwd: &Path) -> Option<(String, String)> {
     let raw = std::fs::read_to_string(&path).ok()?;
     let version = resolve_nvmrc_pin(raw.trim())?;
     Some((version, ".nvmrc".to_string()))
+}
+
+/// `.node-version` holds a bare version, read the same way as `.nvmrc`.
+fn read_node_version_file(install_cwd: &Path) -> Option<(String, String)> {
+    let raw = std::fs::read_to_string(install_cwd.join(".node-version")).ok()?;
+    let version = resolve_nvmrc_pin(raw.trim())?;
+    Some((version, ".node-version".to_string()))
 }
 
 /// LTS codenames, from `nodejs/Release`'s `schedule.json`. Only the
@@ -276,12 +354,8 @@ const LTS_CODENAMES: &[(&str, u64)] = &[
 /// Turn a `.nvmrc` line into a version pin, or `None` when it isn't one.
 ///
 /// nvm accepts aliases as well as versions, and an alias is not a pin.
-/// Passing one through reaches [`check_pin_major`], which parses a major
-/// out of the string and fails on anything non-numeric. elk's `.nvmrc`
-/// holds `lts/*`, and every design-system import of it died at the
-/// pre-install check with "couldn't parse a Node major version out of
-/// `lts/*`", before any field the import config controls had run, so no
-/// retry could have helped.
+/// elk's `.nvmrc` holds `lts/*`, which names no version to compare the
+/// running Node against.
 ///
 /// `lts/<codename>` names one specific LTS line, so it is a pin and
 /// resolves to that major. Everything else non-numeric (the floating
@@ -325,8 +399,8 @@ fn read_volta_node(install_cwd: &Path) -> Option<(String, String)> {
 }
 
 /// Return `engines.node` only when it is an exact version pin: no
-/// caret, tilde, range operators, or `||`. The loose cases route
-/// through [`resolve_engines_range`] instead.
+/// caret, tilde, range operators, or `||`. Ranges are read by
+/// [`read_engines_node_range`] and only checked against the running Node.
 fn read_engines_node_if_exact(install_cwd: &Path) -> Option<(String, String)> {
     let pkg = install_cwd.join("package.json");
     let raw = std::fs::read_to_string(&pkg).ok()?;
@@ -357,22 +431,6 @@ fn read_engines_node_range(install_cwd: &Path) -> Option<(String, String)> {
     Some((node.to_string(), "package.json engines.node".to_string()))
 }
 
-/// Majors we'll auto-download. The cap exists because the pin/range
-/// comes from an arbitrary (possibly untrusted) repo. We'll fetch an
-/// official Node release on its say-so, but not an ancient EOL line or
-/// a nonsense future major. Bump `MAX_SUPPORTED_MAJOR` as new Node
-/// majors ship.
-pub const MIN_SUPPORTED_MAJOR: u64 = 16;
-pub const MAX_SUPPORTED_MAJOR: u64 = 28;
-
-/// The newest major we prefer when resolving a range: the latest
-/// LTS line known to exist when this binary was built. Range
-/// resolution picks the highest satisfying even (LTS) major up to this
-/// bound, and only reaches above it when the range forces it (e.g.
-/// `>=26`): majors above this may not have shipped yet, and asking fnm
-/// to install one that hasn't would fail the build.
-const PREFERRED_MAX_MAJOR: u64 = 24;
-
 /// Node floor for the scratch Vite build, mirroring Vite 7's own
 /// `engines.node`: `^20.19.0 || >=22.12.0`. That excludes all of 21.x
 /// and 22.0–22.11, which is Vite's rule rather than ours.
@@ -389,7 +447,7 @@ const PREFERRED_MAX_MAJOR: u64 = 24;
 pub fn check_pin_runs_vite(required: &str) -> Result<(), String> {
     let mut parts = required.split('.');
     let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
-        return Ok(()); // unparseable — `check_pin_major` is the one that rejects
+        return Ok(()); // unparseable, so nothing to prove
     };
     let minor = parts.next().and_then(|p| p.parse::<u64>().ok());
     let below = match (major, minor) {
@@ -421,80 +479,6 @@ pub fn check_pin_runs_driver(required: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Parse the leading major out of a pin (`24`, `24.1.0`) and reject
-/// out-of-range majors with a human-readable reason suitable for an
-/// ImportError detail line.
-pub fn check_pin_major(required: &str) -> Result<u64, String> {
-    let major_str = required.split('.').next().unwrap_or("");
-    let major: u64 = major_str.parse().map_err(|_| {
-        format!("couldn't parse a Node major version out of `{required}`")
-    })?;
-    if !(MIN_SUPPORTED_MAJOR..=MAX_SUPPORTED_MAJOR).contains(&major) {
-        return Err(format!(
-            "Node {required} is outside the supported auto-install range \
-             {MIN_SUPPORTED_MAJOR}–{MAX_SUPPORTED_MAJOR}"
-        ));
-    }
-    Ok(major)
-}
-
-/// Outcome of evaluating a loose `engines.node` range against the
-/// running Node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RangeResolution {
-    /// The running Node satisfies the range, so there is nothing to do.
-    Satisfied,
-    /// The running Node does not satisfy the range; install + use this
-    /// major instead (latest release of the line, e.g. `fnm install 24`).
-    Resolved(u64),
-    /// Couldn't parse the range, couldn't read the running version, or
-    /// no supported major satisfies it. Caller falls back to today's
-    /// behaviour: build on the current Node and let the post-failure
-    /// classifiers catch real breakage.
-    Unresolvable,
-}
-
-/// Evaluate a node-semver range (`>=20`, `^22.4`, `20 || 22`,
-/// `>=14.17 <15`) against the running Node and, if unsatisfied, pick a
-/// target major to provision. Preference order: highest satisfying
-/// even (LTS) major ≤ [`PREFERRED_MAX_MAJOR`], then the lowest
-/// satisfying even major above it, then the same two passes over odd
-/// majors. So `>=20` resolves to 24 (newest LTS), `>=26` to 26, `<19`
-/// to 18.
-pub fn resolve_engines_range(range: &str, current: Option<&str>) -> RangeResolution {
-    let Some(cur) = current.and_then(parse_loose_version) else {
-        // Without knowing what we're running, skip the check rather than
-        // guess (mirrors `current_node_version`'s contract).
-        return RangeResolution::Unresolvable;
-    };
-    match node_range_satisfied(range, &cur) {
-        Some(true) => return RangeResolution::Satisfied,
-        Some(false) => {}
-        None => return RangeResolution::Unresolvable,
-    }
-    // Probe each candidate major with a high fake patch release. We
-    // install "latest of the line", so `20.99.99` is the right proxy
-    // for "some 20.x" against ranges like `>=20.5`.
-    let satisfies = |major: u64| {
-        node_range_satisfied(range, &semver::Version::new(major, 99, 99)) == Some(true)
-    };
-    let even_pref = (MIN_SUPPORTED_MAJOR..=PREFERRED_MAX_MAJOR)
-        .rev()
-        .filter(|m| m % 2 == 0);
-    let even_above = ((PREFERRED_MAX_MAJOR + 1)..=MAX_SUPPORTED_MAJOR).filter(|m| m % 2 == 0);
-    let odd_pref = (MIN_SUPPORTED_MAJOR..=PREFERRED_MAX_MAJOR)
-        .rev()
-        .filter(|m| m % 2 == 1);
-    let odd_above = ((PREFERRED_MAX_MAJOR + 1)..=MAX_SUPPORTED_MAJOR).filter(|m| m % 2 == 1);
-    even_pref
-        .chain(even_above)
-        .chain(odd_pref)
-        .chain(odd_above)
-        .find(|&m| satisfies(m))
-        .map(RangeResolution::Resolved)
-        .unwrap_or(RangeResolution::Unresolvable)
 }
 
 /// `25` → `25.0.0`, `25.7` → `25.7.0`, `25.7.0` → itself. Node version
@@ -541,131 +525,129 @@ fn node_range_satisfied(range: &str, version: &semver::Version) -> Option<bool> 
     Some(any)
 }
 
-/// The version every consumer should provision/wrap with, plus a
-/// human-readable pin source for error messages. Exact pins
-/// (`.nvmrc` > `volta.node` > exact `engines.node`) win and are
-/// returned verbatim; otherwise an unsatisfied `engines.node` range
-/// resolves to a bare target major. Returns `None` when there's no
-/// pin, the running Node already satisfies it, or the range can't be
-/// resolved (today's silent fall-through).
-///
-/// Shared by the bundler preflight (which installs the version) and
-/// [`build_command`] / [`build_sh_command`] (which wrap with it) so the
-/// two can never disagree about which Node a build targets.
-pub fn effective_node_pin(install_cwd: &Path) -> Option<(String, String)> {
-    if let Some(pin) = required_node_pin(install_cwd) {
-        return Some(pin);
-    }
-    let (range, source) = read_engines_node_range(install_cwd)?;
-    let current = current_node_version();
-    match resolve_engines_range(&range, current.as_deref()) {
-        RangeResolution::Resolved(major) => {
-            Some((major.to_string(), format!("{source} (range `{range}`)")))
+/// The Node a build needs, and the file that says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredNode {
+    /// An exact version (`22.12.0`), a version prefix (`22`) or an
+    /// `engines.node` range (`>=20`), as written.
+    pub version: String,
+    /// Where it came from, for messages (`.nvmrc`, `package.json engines.node`).
+    pub source: String,
+}
+
+impl DeclaredNode {
+    /// Does `actual` satisfy this declaration? A range is checked as a range.
+    /// A range that cannot be read is treated as satisfied: it gives no
+    /// version to compare against, and blocking on it would stop builds that
+    /// work.
+    pub fn satisfied_by(&self, actual: &str) -> bool {
+        if is_exact_version(&self.version) {
+            return node_versions_match(self.version.trim_start_matches('v'), actual);
         }
-        RangeResolution::Satisfied | RangeResolution::Unresolvable => None,
+        match parse_loose_version(actual) {
+            Some(v) => node_range_satisfied(&self.version, &v) != Some(false),
+            None => true,
+        }
     }
 }
 
-/// Why a provisioning attempt failed, for ImportError construction.
-#[derive(Debug)]
-pub struct ProvisionError {
-    /// One-line cause ("timed out…", "`fnm install 24` exited with…").
-    pub detail: String,
-    /// Last ~2 KB of the manager's combined stdout+stderr, for the
-    /// node-provision.log file. Empty on timeout/spawn failure.
-    pub output_tail: String,
+/// `22`, `22.12` or `22.12.0`, with an optional `v`. Anything else is a range.
+fn is_exact_version(s: &str) -> bool {
+    let bare = s.trim().trim_start_matches('v');
+    !bare.is_empty()
+        && bare.split('.').count() <= 3
+        && bare.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Hard ceiling on a Node download+install. Generous, since a release
-/// tarball is ~50 MB, but bounded so a dead mirror cannot hang a
-/// build forever.
+/// Is `s` an exact `major.minor.patch` version? `node.version` must be one.
+pub fn is_full_version(s: &str) -> bool {
+    let bare = s.trim();
+    is_exact_version(bare) && !bare.starts_with('v') && bare.split('.').count() == 3
+}
+
+/// What the repo's own files declare: an exact pin from
+/// [`required_node_pin`], else an `engines.node` range.
+pub fn repo_node_requirement(install_cwd: &Path) -> Option<DeclaredNode> {
+    if let Some((version, source)) = required_node_pin(install_cwd) {
+        return Some(DeclaredNode { version, source });
+    }
+    let (version, source) = read_engines_node_range(install_cwd)?;
+    Some(DeclaredNode { version, source })
+}
+
+/// The Node the build for `install_cwd` needs. `node.version` from
+/// `statecraft.yaml` wins over the repo's files when it is set.
+pub fn declared_node(install_cwd: &Path) -> Option<DeclaredNode> {
+    if let Some(setting) = manifest_node(install_cwd) {
+        return Some(DeclaredNode {
+            version: setting.version,
+            source: "statecraft.yaml `node.version`".to_string(),
+        });
+    }
+    repo_node_requirement(install_cwd)
+}
+
+/// Which Node a build runs under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeChoice {
+    /// The Node Statecraft is running.
+    Running,
+    /// The version named in `node:`, run through its manager.
+    Manager(NodeSetting),
+}
+
+/// Why a build cannot run under the Node it needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NodeProblem {
+    /// `node:` names a version its manager does not have.
+    NotInstalled(NodeSetting),
+    /// `node:` names a manager that cannot be run.
+    ManagerUnavailable { setting: NodeSetting, reason: String },
+    /// The running Node does not satisfy the repo and `node:` is not set.
+    Mismatch { declared: DeclaredNode, running: String },
+}
+
+/// Decide which Node to build with.
+///
+/// `installed` asks the manager whether a version is present. It is only
+/// called when the running Node does not satisfy `declared` and `node:` is
+/// set. Nothing here installs Node.
+pub fn choose_node(
+    declared: Option<&DeclaredNode>,
+    running: Option<&str>,
+    setting: Option<&NodeSetting>,
+    installed: impl FnOnce(&NodeSetting) -> Result<bool, String>,
+) -> Result<NodeChoice, NodeProblem> {
+    let Some(declared) = declared else {
+        return Ok(NodeChoice::Running);
+    };
+    if running.is_some_and(|r| declared.satisfied_by(r)) {
+        return Ok(NodeChoice::Running);
+    }
+    match setting {
+        Some(s) => match installed(s) {
+            Ok(true) => Ok(NodeChoice::Manager(s.clone())),
+            Ok(false) => Err(NodeProblem::NotInstalled(s.clone())),
+            Err(reason) => Err(NodeProblem::ManagerUnavailable { setting: s.clone(), reason }),
+        },
+        None => Err(NodeProblem::Mismatch {
+            declared: declared.clone(),
+            running: running.unwrap_or("unknown").to_string(),
+        }),
+    }
+}
+
+/// [`choose_node`] for `install_cwd`, with the registered `node:` block, the
+/// running Node and the real manager probe.
+pub fn choose_node_for(install_cwd: &Path) -> Result<NodeChoice, NodeProblem> {
+    let setting = manifest_node(install_cwd);
+    let declared = declared_node(install_cwd);
+    let running = current_node_version();
+    choose_node(declared.as_ref(), running.as_deref(), setting.as_ref(), version_installed)
+}
+
+/// Hard ceiling on the `npm install -g corepack` step.
 const PROVISION_TIMEOUT_SECS: u64 = 300;
-
-/// Install the pinned Node via the given manager so the subsequent
-/// [`build_command`] wraps can switch to it. Idempotent:
-/// `fnm install` / `nvm install` of an already-present version is a
-/// fast no-op, and the volta pre-warm just runs `node --version`.
-///
-/// volta has no separate step that fetches without also changing the
-/// user's default toolchain (`volta install node@X` repoints the
-/// default), so we pre-warm with a throwaway `volta run`, which
-/// auto-fetches missing versions. Doing it here, rather than
-/// letting the first wrapped `npm install` pay the download, means a
-/// network failure surfaces as a clean provisioning error instead of
-/// mid-install noise.
-pub async fn ensure_pinned_node(
-    mgr: VersionManager,
-    required: &str,
-) -> Result<(), ProvisionError> {
-    let (mut cmd, label) = match mgr {
-        VersionManager::Fnm => {
-            let mut c = Command::new("fnm");
-            c.args(["install", required]);
-            (c, format!("fnm install {required}"))
-        }
-        VersionManager::Volta => {
-            let mut c = Command::new("volta");
-            c.args(["run", "--node", required, "--", "node", "--version"]);
-            (c, format!("volta run --node {required} -- node --version"))
-        }
-        VersionManager::Nvm => {
-            // Same source-the-shell-function dance as `wrap_with_nvm`.
-            let script = format!(
-                "set -e; export NVM_DIR=\"${{NVM_DIR:-$HOME/.nvm}}\"; \
-                 . \"$NVM_DIR/nvm.sh\" >/dev/null; \
-                 nvm install {v}",
-                v = shell_quote(required),
-            );
-            let mut c = Command::new("bash");
-            c.args(["-lc", &script]);
-            (c, format!("nvm install {required}"))
-        }
-    };
-    cmd.stdin(std::process::Stdio::null());
-    // Without kill_on_drop the download would keep running orphaned
-    // after the timeout fires and drops the future.
-    cmd.kill_on_drop(true);
-    let out = match tokio::time::timeout(
-        std::time::Duration::from_secs(PROVISION_TIMEOUT_SECS),
-        cmd.output(),
-    )
-    .await
-    {
-        Err(_) => {
-            return Err(ProvisionError {
-                detail: format!(
-                    "`{label}` timed out after {PROVISION_TIMEOUT_SECS}s \
-                     downloading Node {required}"
-                ),
-                output_tail: String::new(),
-            })
-        }
-        Ok(Err(e)) => {
-            return Err(ProvisionError {
-                detail: format!("couldn't spawn `{label}`: {e}"),
-                output_tail: String::new(),
-            })
-        }
-        Ok(Ok(o)) => o,
-    };
-    if out.status.success() {
-        return Ok(());
-    }
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    combined.push_str(&String::from_utf8_lossy(&out.stderr));
-    let tail_start = combined
-        .len()
-        .saturating_sub(2048)
-        .min(combined.len());
-    // Don't slice mid-UTF-8-codepoint.
-    let tail_start = (tail_start..combined.len())
-        .find(|&i| combined.is_char_boundary(i))
-        .unwrap_or(combined.len());
-    Err(ProvisionError {
-        detail: format!("`{label}` exited with {}", out.status),
-        output_tail: combined[tail_start..].to_string(),
-    })
-}
 
 /// Ensure `corepack` is runnable under the Node [`build_command`] selects
 /// for `install_cwd`, installing it on demand when it isn't.
@@ -674,8 +656,7 @@ pub async fn ensure_pinned_node(
 /// unbundling it: a fresh nvm Node 26, for instance, ships only
 /// `node`/`npm`/`npx`. A repo whose package manager is yarn/pnpm/bun is
 /// then stranded, because the bare binary isn't installed and there's no
-/// corepack to bootstrap it. This is the package-manager analogue of
-/// [`ensure_pinned_node`]: a best-effort provisioning step so the
+/// corepack to bootstrap it. This is a best-effort provisioning step so the
 /// subsequent `corepack <pm> install` spawn can succeed.
 ///
 /// `npm install -g corepack` targets the global prefix of the same Node
@@ -766,41 +747,38 @@ pub fn node_versions_match(required: &str, actual: &str) -> bool {
 }
 
 /// Single entrypoint for spawn sites. Returns a `Command` for running
-/// `bin` with version-manager-aware Node, based on the repo's pin at
-/// `install_cwd`. Caller chains `.current_dir(...)`, `.args(...)`,
-/// `.env(...)` etc. as usual.
+/// `bin` under the Node the build needs. Caller chains
+/// `.current_dir(...)`, `.args(...)`, `.env(...)` etc. as usual.
 ///
-/// The wrap is a no-op when:
-///   - the repo has no pin
-///   - the pin matches the daemon's running Node
-///   - no version manager is detected on this machine
-///
-/// In the third case (mismatch + no manager) the existing bail path in
-/// `preflight_node_pin` already errors with a clear hint before the
-/// spawn would have happened, so returning an un-wrapped Command here
-/// is safe.
+/// The command is wrapped with the manager from `statecraft.yaml` `node:`
+/// only when that block is set and the running Node is not its version.
+/// Otherwise `bin` runs as it is. `preflight_node_pin` in the bundler has
+/// already stopped the build when the running Node does not satisfy the
+/// repo, or when the `node:` version is not installed.
 pub fn build_command(bin: &str, install_cwd: &Path) -> Command {
     let mut cmd = build_command_inner(bin, install_cwd);
     apply_manifest_env(&mut cmd, install_cwd);
     cmd
 }
 
-fn build_command_inner(bin: &str, install_cwd: &Path) -> Command {
-    let pin = match effective_node_pin(install_cwd) {
-        Some(p) => p,
-        None => return Command::new(bin),
-    };
-    let (required, _source) = pin;
-    if let Some(actual) = current_node_version() {
-        if node_versions_match(&required, &actual) {
-            return Command::new(bin);
-        }
+/// The `node:` block to wrap with, or `None` to use the running Node.
+fn wrap_setting(install_cwd: &Path) -> Option<NodeSetting> {
+    let setting = manifest_node(install_cwd)?;
+    match current_node_version() {
+        Some(actual) if node_versions_match(&setting.version, &actual) => None,
+        _ => Some(setting),
     }
-    match detect_version_manager() {
-        Some(VersionManager::Fnm) => wrap_with_fnm(bin, &required),
-        Some(VersionManager::Volta) => wrap_with_volta(bin, &required),
-        Some(VersionManager::Nvm) => wrap_with_nvm(bin, &required),
-        None => Command::new(bin),
+}
+
+fn build_command_inner(bin: &str, install_cwd: &Path) -> Command {
+    let Some(setting) = wrap_setting(install_cwd) else {
+        return Command::new(bin);
+    };
+    let required = setting.version.as_str();
+    match setting.manager {
+        VersionManager::Fnm => wrap_with_fnm(bin, required),
+        VersionManager::Volta => wrap_with_volta(bin, required),
+        VersionManager::Nvm => wrap_with_nvm(bin, required),
     }
 }
 
@@ -818,47 +796,43 @@ pub fn build_sh_command(script: &str, install_cwd: &Path) -> Command {
 }
 
 fn build_sh_command_inner(script: &str, install_cwd: &Path) -> Command {
-    let pin = match effective_node_pin(install_cwd) {
-        Some(p) => p,
-        None => return plain_sh(script),
+    let Some(setting) = wrap_setting(install_cwd) else {
+        return plain_sh(script);
     };
-    let (required, _source) = pin;
-    if let Some(actual) = current_node_version() {
-        if node_versions_match(&required, &actual) {
-            return plain_sh(script);
-        }
-    }
-    match detect_version_manager() {
-        Some(VersionManager::Fnm) => {
+    let required = setting.version.as_str();
+    match setting.manager {
+        VersionManager::Fnm => {
             // `fnm exec --using <v> -- sh -c "<script>"` puts the
             // version's bin dir at the front of $PATH for the
-            // subprocess, which is what we want.
+            // subprocess. It fails rather than downloads when the
+            // version is missing.
             let mut c = Command::new("fnm");
-            c.args(["exec", "--using", &required, "--", "sh", "-c", script]);
+            c.args(["exec", "--using", required, "--", "sh", "-c", script]);
             c
         }
-        Some(VersionManager::Volta) => {
+        VersionManager::Volta => {
+            // `volta run` downloads a missing version. The preflight has
+            // already checked that `volta list` shows this one.
             let mut c = Command::new("volta");
-            c.args(["run", "--node", &required, "--", "sh", "-c", script]);
+            c.args(["run", "--node", required, "--", "sh", "-c", script]);
             c
         }
-        Some(VersionManager::Nvm) => {
-            // Source nvm, switch Node, then exec the user's script. We
-            // use `bash -lc` so the user's `.bashrc` Node-related setup
-            // also applies if their `nvm use` is configured there.
+        VersionManager::Nvm => {
+            // Source nvm, switch Node, then exec the user's script.
+            // `nvm use` fails rather than downloads when the version is
+            // missing. `bash -lc` applies the user's login setup too.
             let wrapper = format!(
                 "set -e; export NVM_DIR=\"${{NVM_DIR:-$HOME/.nvm}}\"; \
                  . \"$NVM_DIR/nvm.sh\" >/dev/null; \
                  nvm use {req} >/dev/null; \
                  {script}",
-                req = required,
+                req = shell_quote(required),
                 script = script,
             );
             let mut c = Command::new("bash");
             c.args(["-lc", &wrapper]);
             c
         }
-        None => plain_sh(script),
     }
 }
 
@@ -892,7 +866,7 @@ fn wrap_with_nvm(bin: &str, version: &str) -> Command {
          . \"$NVM_DIR/nvm.sh\" >/dev/null; \
          nvm use {v} >/dev/null; \
          exec {bin_q} \"$@\"",
-        v = version,
+        v = shell_quote(version),
         bin_q = shell_quote(bin),
     );
     let mut c = Command::new("bash");
@@ -943,7 +917,7 @@ mod tests {
         assert!(check_pin_runs_driver("18.20.4").is_err());
         assert!(check_pin_runs_driver("20.5.1").is_ok());
         assert!(check_pin_runs_driver("24").is_ok());
-        // Unparseable is check_pin_major's business, not ours.
+        // Unparseable proves nothing, so it is not rejected.
         assert!(check_pin_runs_vite("lts/*").is_ok());
     }
 
@@ -1190,19 +1164,6 @@ mod tests {
     }
 
     #[test]
-    fn check_pin_major_parses_and_caps() {
-        assert_eq!(check_pin_major("24"), Ok(24));
-        assert_eq!(check_pin_major("24.1.0"), Ok(24));
-        assert_eq!(check_pin_major("16"), Ok(16));
-        assert_eq!(check_pin_major("28"), Ok(28));
-        assert!(check_pin_major("abc").is_err());
-        assert!(check_pin_major("").is_err());
-        assert!(check_pin_major("15").is_err());
-        assert!(check_pin_major("15.9.0").is_err());
-        assert!(check_pin_major("99").is_err());
-    }
-
-    #[test]
     fn node_range_satisfied_translates_node_semver() {
         let v = |s: &str| parse_loose_version(s).unwrap();
         assert_eq!(node_range_satisfied(">=20", &v("22.1.0")), Some(true));
@@ -1227,49 +1188,143 @@ mod tests {
         assert_eq!(node_range_satisfied("", &v("20.0.0")), None);
     }
 
+    // ---- choosing a Node without installing one ----------------------------
+
+    fn fnm_22() -> NodeSetting {
+        NodeSetting { manager: VersionManager::Fnm, version: "22.12.0".to_string() }
+    }
+
+    fn declared(version: &str, source: &str) -> DeclaredNode {
+        DeclaredNode { version: version.to_string(), source: source.to_string() }
+    }
+
+    fn never_probed(_: &NodeSetting) -> Result<bool, String> {
+        panic!("the manager must not be asked when the running Node is used")
+    }
+
     #[test]
-    fn resolve_engines_range_prefers_newest_lts_within_known_majors() {
-        // Current satisfies → nothing to do.
+    fn running_node_that_satisfies_the_repo_is_used() {
+        let nvmrc = declared("22", ".nvmrc");
         assert_eq!(
-            resolve_engines_range(">=20", Some("22.1.0")),
-            RangeResolution::Satisfied
+            choose_node(Some(&nvmrc), Some("22.14.0"), None, never_probed),
+            Ok(NodeChoice::Running)
         );
-        // Unsatisfied open range → newest known LTS, not an unshipped
-        // major above PREFERRED_MAX_MAJOR.
+        // A range is checked against the running Node, even with `node:` set.
+        let range = declared(">=20", "package.json engines.node");
         assert_eq!(
-            resolve_engines_range(">=20", Some("18.0.0")),
-            RangeResolution::Resolved(24)
+            choose_node(Some(&range), Some("26.15.0"), Some(&fnm_22()), never_probed),
+            Ok(NodeChoice::Running)
         );
-        // Range forcing past the preferred bound → lowest satisfying
-        // even major above it.
+        // Nothing declared.
+        assert_eq!(choose_node(None, Some("26.15.0"), None, never_probed), Ok(NodeChoice::Running));
+    }
+
+    #[test]
+    fn node_block_with_installed_version_uses_the_manager() {
+        let d = declared("22.12.0", "statecraft.yaml `node.version`");
+        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22()), |s| {
+            assert_eq!(s, &fnm_22());
+            Ok(true)
+        });
+        assert_eq!(got, Ok(NodeChoice::Manager(fnm_22())));
+    }
+
+    #[test]
+    fn node_block_with_missing_version_stops_and_names_the_install_command() {
+        let d = declared("22.12.0", "statecraft.yaml `node.version`");
+        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22()), |_| Ok(false));
+        assert_eq!(got, Err(NodeProblem::NotInstalled(fnm_22())));
+        assert_eq!(VersionManager::Fnm.install_command("22.12.0"), "fnm install 22.12.0");
+        assert_eq!(VersionManager::Nvm.install_command("22.12.0"), "nvm install 22.12.0");
+        assert_eq!(VersionManager::Volta.install_command("22.12.0"), "volta fetch node@22.12.0");
+    }
+
+    #[test]
+    fn node_block_with_unrunnable_manager_stops() {
+        let d = declared("22.12.0", "statecraft.yaml `node.version`");
+        let got = choose_node(Some(&d), Some("26.15.0"), Some(&fnm_22()), |_| {
+            Err("`fnm list` could not start".to_string())
+        });
+        assert!(matches!(got, Err(NodeProblem::ManagerUnavailable { .. })), "{got:?}");
+    }
+
+    #[test]
+    fn mismatch_without_node_block_stops() {
+        let d = declared("22.12.0", ".nvmrc");
+        let got = choose_node(Some(&d), Some("26.15.0"), None, never_probed);
         assert_eq!(
-            resolve_engines_range(">=26", Some("24.1.0")),
-            RangeResolution::Resolved(26)
+            got,
+            Err(NodeProblem::Mismatch { declared: d, running: "26.15.0".to_string() })
         );
-        // Bounded-above range → highest satisfying even major.
+    }
+
+    /// An unsatisfied `engines.node` range is reported as the range. No major
+    /// is picked from it.
+    #[test]
+    fn engines_range_is_not_used_to_pick_a_version() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(
+            tmp.path().join("package.json"),
+            r#"{"engines": {"node": ">=20.19 <21 || >=22.12"}}"#,
+        )
+        .unwrap();
+        let d = repo_node_requirement(tmp.path()).unwrap();
+        assert_eq!(d.version, ">=20.19 <21 || >=22.12");
+        assert_eq!(d.source, "package.json engines.node");
+        assert!(!d.satisfied_by("18.20.0"));
+        assert!(d.satisfied_by("22.12.0"));
+        let got = choose_node(Some(&d), Some("18.20.0"), None, never_probed);
         assert_eq!(
-            resolve_engines_range("<19", Some("22.0.0")),
-            RangeResolution::Resolved(18)
+            got,
+            Err(NodeProblem::Mismatch { declared: d, running: "18.20.0".to_string() })
         );
-        // OR alternatives pick the newest satisfying LTS.
+    }
+
+    #[test]
+    fn node_version_file_is_read() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join(".node-version"), "v22.12.0\n").unwrap();
+        let d = repo_node_requirement(tmp.path()).unwrap();
+        assert_eq!(d, declared("22.12.0", ".node-version"));
+    }
+
+    #[test]
+    fn registered_node_block_wins_and_wraps_commands() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::write(tmp.path().join(".nvmrc"), "20").unwrap();
+        // A version no running Node will match, so the wrap always applies.
+        let setting = NodeSetting { manager: VersionManager::Fnm, version: "16.0.0".to_string() };
+        register_manifest_node(tmp.path(), Some(&setting));
         assert_eq!(
-            resolve_engines_range("18 || 20", Some("22.0.0")),
-            RangeResolution::Resolved(20)
+            declared_node(tmp.path()),
+            Some(declared("16.0.0", "statecraft.yaml `node.version`"))
         );
-        // Unparseable range / unknown current → leave it alone.
-        assert_eq!(
-            resolve_engines_range("garbage", Some("22.0.0")),
-            RangeResolution::Unresolvable
-        );
-        assert_eq!(
-            resolve_engines_range(">=20", None),
-            RangeResolution::Unresolvable
-        );
-        // Nothing in the supported window satisfies.
-        assert_eq!(
-            resolve_engines_range(">=99", Some("22.0.0")),
-            RangeResolution::Unresolvable
-        );
+        let cmd = build_command("npm", tmp.path());
+        let args: Vec<_> = cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(cmd.as_std().get_program(), "fnm");
+        assert_eq!(args, ["exec", "--using", "16.0.0", "--", "npm"]);
+        register_manifest_node(tmp.path(), None);
+        assert_eq!(declared_node(tmp.path()), Some(declared("20", ".nvmrc")));
+        // Without `node:` nothing is wrapped, whatever the repo declares.
+        assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+    }
+
+    #[test]
+    fn manager_list_output_is_matched_exactly() {
+        let fnm = "* v20.11.1\n* v22.12.0 default\n* system\n";
+        assert!(fnm_list_has(fnm, "22.12.0"));
+        assert!(!fnm_list_has(fnm, "22.1.0"));
+        let volta = "runtime node@20.11.1\nruntime node@22.12.0 (default)\n";
+        assert!(volta_list_has(volta, "22.12.0"));
+        assert!(!volta_list_has(volta, "22.12"));
+    }
+
+    #[test]
+    fn full_version_check() {
+        assert!(is_full_version("22.12.0"));
+        for bad in ["22", "22.12", "v22.12.0", ">=22", "22.x.0", "lts/jod", ""] {
+            assert!(!is_full_version(bad), "{bad}");
+        }
     }
 
     #[test]

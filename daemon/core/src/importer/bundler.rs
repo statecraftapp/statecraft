@@ -616,6 +616,10 @@ pub struct InstallOverrides {
     /// Top-level `env:` from the manifest, set on every process the build
     /// starts (see [`crate::node_manager::register_manifest_env`]).
     pub env: std::collections::BTreeMap<String, String>,
+    /// Top-level `node:` from the manifest: the version manager and exact
+    /// Node version to build with (see
+    /// [`crate::node_manager::register_manifest_node`]).
+    pub node: Option<crate::node_manager::NodeSetting>,
     /// Run no command that writes into the repository: no install, no
     /// workspace build and no CSS-engine codegen. Set by `statecraft publish
     /// --leave-repo-unchanged`, which Local mode uses to build the user's own
@@ -4535,81 +4539,112 @@ fn write_toolchain_marker(scratch: &Path) -> std::io::Result<()> {
     fs::write(scratch.join(".toolchain-pkg-json.cache"), pkg)
 }
 
-/// Outcome of a confident pre-install Node-version mismatch check.
-/// Only populated when the repo pins a specific version (`.nvmrc`,
-/// `volta.node`, exact `engines.node`) or carries an `engines.node`
-/// range the running Node does not satisfy (resolved to a target major
-/// by `node_manager::resolve_engines_range`).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct NodeVersionMismatch {
-    /// Major-only (`22`) or major-minor-patch (`22.22.2`) as written
-    /// in the pin source, or the resolved target major for a range.
-    /// Surfaced verbatim in the error message.
-    pub(crate) required: String,
-    /// The Node version `node --version` reported (stripped of the
-    /// leading `v`).
-    pub(crate) actual: String,
-    /// Human-readable description of where the pin came from
-    /// (`package.json engines.node`, `.nvmrc`, etc.), used in the
-    /// error detail so the user knows which file to edit.
-    pub(crate) source: String,
+/// Error title for a build whose running Node does not satisfy the repo and
+/// whose `statecraft.yaml` has no `node:` block.
+pub const NODE_NOT_SET_TITLE: &str = "Node version not set";
+
+/// Turn a [`crate::node_manager::NodeProblem`] into the build error.
+pub(crate) fn node_problem_error(problem: &crate::node_manager::NodeProblem) -> ImportError {
+    use crate::node_manager::NodeProblem;
+    match problem {
+        NodeProblem::NotInstalled(s) => {
+            let install = s.manager.install_command(&s.version);
+            ImportError {
+                title: format!("Node {} is not installed", s.version),
+                detail: format!(
+                    "statecraft.yaml asks for Node {v} through {m}. {m} does not have Node {v} \
+                     installed, and Statecraft does not install Node without asking.",
+                    v = s.version,
+                    m = s.manager.name(),
+                ),
+                suggestion: Some(format!("Run `{install}`, then build again.")),
+                log_path: None,
+            }
+        }
+        NodeProblem::ManagerUnavailable { setting, reason } => ImportError {
+            title: format!("Statecraft cannot run {}", setting.manager.name()),
+            detail: format!(
+                "statecraft.yaml names {m} in `node.manager`, but {m} cannot be run: {reason}.",
+                m = setting.manager.name(),
+            ),
+            suggestion: Some(format!(
+                "Install {m}, or change `node.manager` in statecraft.yaml to the version manager you use.",
+                m = setting.manager.name(),
+            )),
+            log_path: None,
+        },
+        NodeProblem::Mismatch { declared, running } => ImportError {
+            title: NODE_NOT_SET_TITLE.to_string(),
+            detail: format!(
+                "This repo needs Node {}. Statecraft is running Node {running}. \
+                 The requirement comes from `{}`.",
+                declared.version, declared.source,
+            ),
+            suggestion: Some(
+                "Add a `node:` block to statecraft.yaml naming your version manager and the exact \
+                 version, for example `node: { manager: fnm, version: 22.12.0 }`."
+                    .to_string(),
+            ),
+            log_path: None,
+        },
+    }
 }
 
-/// Look for an effective Node pin in the repo (exact pin or resolved
-/// `engines.node` range, see `node_manager::effective_node_pin`) and
-/// compare it to the daemon's running Node. Returns `None` when no pin
-/// exists, the pin/range is satisfied, the range can't be resolved, or
-/// `node --version` itself fails: we'd rather miss a mismatch than
-/// false-positive on a happy build.
-///
-/// Pin discovery + version comparison live in `crate::node_manager`;
-/// this wrapper just adds the `actual` Node version for the error
-/// detail.
-pub(crate) fn detect_node_version_mismatch(install_cwd: &Path) -> Option<NodeVersionMismatch> {
-    let actual = crate::node_manager::current_node_version()?;
-    let (required, source) = crate::node_manager::effective_node_pin(install_cwd)?;
-    if crate::node_manager::node_versions_match(&required, &actual) {
-        return None;
+#[cfg(test)]
+mod node_problem_error_tests {
+    use super::*;
+    use crate::node_manager::{DeclaredNode, NodeProblem, NodeSetting, VersionManager};
+
+    #[test]
+    fn missing_version_names_the_install_command() {
+        let err = node_problem_error(&NodeProblem::NotInstalled(NodeSetting {
+            manager: VersionManager::Fnm,
+            version: "22.12.0".into(),
+        }));
+        assert_eq!(err.title, "Node 22.12.0 is not installed");
+        assert_eq!(err.suggestion.as_deref(), Some("Run `fnm install 22.12.0`, then build again."));
     }
-    Some(NodeVersionMismatch { required, actual, source })
+
+    #[test]
+    fn mismatch_names_the_file_and_the_node_block() {
+        let err = node_problem_error(&NodeProblem::Mismatch {
+            declared: DeclaredNode { version: ">=22".into(), source: "package.json engines.node".into() },
+            running: "20.11.1".into(),
+        });
+        assert_eq!(err.title, NODE_NOT_SET_TITLE);
+        assert_eq!(
+            err.detail,
+            "This repo needs Node >=22. Statecraft is running Node 20.11.1. \
+             The requirement comes from `package.json engines.node`."
+        );
+        assert!(err.suggestion.unwrap().contains("`node: { manager: fnm, version: 22.12.0 }`"));
+    }
 }
 
 /// Pre-flight Node-version gate, run once per build before the install
 /// dispatch, so it covers every install mode: default install, custom
 /// `installCommand`, `--skip-install`, and the shortcut for an already
 /// populated `node_modules`. The wrapped `vite build` and workspace-build
-/// spawns downstream need the pinned Node in all of those branches.
+/// spawns downstream need the right Node in all of those branches.
 ///
-/// On a mismatch:
-///   - no version manager on disk: bail with the install-a-manager hint. The
-///     spawn-site wraps would be no-ops, so the build would otherwise fail
-///     later with a worse error.
-///   - manager present: install the pinned version through it
-///     (`node_manager::ensure_pinned_node`), after capping the major to the
-///     supported auto-download window. Once installed, the existing
-///     `build_command` / `build_sh_command` wraps route every subprocess
-///     through it. A failed download is a clean error with a
-///     `node-provision.log` rather than a half-configured build.
+/// See [`crate::node_manager::choose_node`]. The running Node is used when it
+/// satisfies the repo. Otherwise the `node:` block's manager runs its exact
+/// version, if that version is installed. Every other case stops the build
+/// with a message naming what to do. Nothing here installs Node.
 async fn preflight_node_pin(
     install_cwd: &Path,
-    scratch: &Path,
     repo_bundler: bool,
     warnings: &mut Vec<BuildWarning>,
 ) -> Result<(), ImportError> {
-    // Report a stale pin before deciding anything with it. This fires whichever
-    // version we end up provisioning: issue #300's defect was that a `.nvmrc`
-    // and an `engines.node` range disagreeing was resolved silently, in favour
-    // of the file no tooling checks.
+    // Report a stale pin before deciding anything with it: a `.nvmrc` and an
+    // `engines.node` range that disagree are not resolved silently (#300).
     if let Some(c) = crate::node_manager::node_pin_contradiction(install_cwd) {
         let chosen = match &c.resolved {
-            Some(v) => format!("Building with Node {v}."),
-            None => "Building with the Node the daemon is running.".to_string(),
+            Some(v) => format!("The build checks Node against `{v}`."),
+            None => "The build uses the Node Statecraft is running.".to_string(),
         };
-        // Which of the two won is not a detail, it is the sentence. Only the
-        // `.nvmrc` arm drops the pin; `volta.node` is reported and still wins
-        // (see `required_node_pin`), and telling that author "so the pin is not
-        // used" immediately before "Building with Node 18.0.0" says the
-        // opposite of what just happened.
+        // Only the `.nvmrc` arm drops the pin. `volta.node` is reported and
+        // still wins (see `required_node_pin`).
         let outcome = if c.pin_was_used() {
             format!(
                 "The pin is still used, because `{}` is enforced on every command the repo's own developers run",
@@ -4626,130 +4661,39 @@ async fn preflight_node_pin(
             ),
         ));
     }
-    let Some(mismatch) = detect_node_version_mismatch(install_cwd) else {
-        return Ok(());
+    let setting = match crate::node_manager::choose_node_for(install_cwd) {
+        Ok(crate::node_manager::NodeChoice::Running) => return Ok(()),
+        Ok(crate::node_manager::NodeChoice::Manager(s)) => s,
+        Err(problem) => return Err(node_problem_error(&problem)),
     };
-    let Some(mgr) = crate::node_manager::detect_version_manager() else {
-        return Err(ImportError {
-            title: "Node version mismatch (pre-install check)".to_string(),
-            detail: format!(
-                "Repo requires Node {}; daemon is running Node {}.\n\n\
-                 Source: {}",
-                mismatch.required, mismatch.actual, mismatch.source,
-            ),
-            suggestion: Some(format!(
-                "Install a Node version manager (fnm, volta, or nvm) and \
-                 Statecraft will download Node {} automatically on the next \
-                 build — no manual install or tray restart needed. \
-                 If the pin is over-strict for your use (your repo works fine \
-                 on the daemon's version), edit `{}` to a looser range. \
-                 (If you already have fnm/volta/nvm installed, the daemon \
-                 couldn't find it — make sure the binary is on PATH or, for \
-                 nvm, that `~/.nvm/nvm.sh` exists.)",
-                mismatch.required, mismatch.source,
-            )),
-            log_path: None,
-        });
-    };
-    if let Err(reason) = crate::node_manager::check_pin_major(&mismatch.required) {
-        return Err(ImportError {
-            title: "Unsupported Node version pin".to_string(),
-            detail: format!("{reason}.\n\nSource: {}", mismatch.source),
-            suggestion: Some(format!(
-                "Edit `{}` to a Node major between {} and {}, or install \
-                 Node {} manually (`{} install {}`) and restart the tray.",
-                mismatch.source,
-                crate::node_manager::MIN_SUPPORTED_MAJOR,
-                crate::node_manager::MAX_SUPPORTED_MAJOR,
-                mismatch.required,
-                mgr.name(),
-                mismatch.required,
-            )),
-            log_path: None,
-        });
-    }
-    // The pinned Node is what the build runs under. With the repo's own
-    // bundler, only Statecraft's build driver has a floor of its own: the
-    // repo's bundler reports its own limit. The built-in bundler uses Vite 7,
-    // which has a higher floor. Refuse before provisioning rather than after.
+    // The `node:` version is what the build runs under. With the repo's own
+    // bundler, only Statecraft's build driver has a floor of its own. The
+    // built-in bundler uses Vite 7, which has a higher floor.
     let floor = if repo_bundler {
-        crate::node_manager::check_pin_runs_driver(&mismatch.required)
+        crate::node_manager::check_pin_runs_driver(&setting.version)
     } else {
-        crate::node_manager::check_pin_runs_vite(&mismatch.required)
+        crate::node_manager::check_pin_runs_vite(&setting.version)
     };
     if let Err(reason) = floor {
         return Err(ImportError {
             title: "Node version too old for the bundler".to_string(),
-            detail: format!("{reason}.\n\nSource: {}", mismatch.source),
+            detail: format!("{reason}.\n\nSource: statecraft.yaml `node.version`"),
             suggestion: Some(if repo_bundler {
-                format!("Raise the pin in `{}` to Node 20 or later.", mismatch.source)
+                "Set `node.version` in statecraft.yaml to Node 20 or later.".to_string()
             } else {
-                format!(
-                    "Raise the pin in `{}` to Node 20.19+ or 22.12+. The repo's own \
-                     build may well be fine on {}, but Statecraft's bundler runs \
-                     under the same pinned Node and cannot be.",
-                    mismatch.source, mismatch.required,
-                )
+                "Set `node.version` in statecraft.yaml to Node 20.19 or later, or 22.12 or later. \
+                 Statecraft's bundler runs under the same Node."
+                    .to_string()
             }),
             log_path: None,
         });
     }
     tracing::info!(
-        "Node pin mismatch ({} vs daemon's {} — source: {}); installing Node {} \
-         via `{}`, then routing every subprocess through it for this build.",
-        mismatch.required,
-        mismatch.actual,
-        mismatch.source,
-        mismatch.required,
-        mgr.name(),
+        "Building with Node {} through {}, from statecraft.yaml `node:`.",
+        setting.version,
+        setting.manager.name(),
     );
-    if let Err(err) = crate::node_manager::ensure_pinned_node(mgr, &mismatch.required).await {
-        let log_path = write_node_provision_log(scratch, mgr.name(), &mismatch.required, &err);
-        return Err(ImportError {
-            title: format!(
-                "Couldn't install Node {} via {}",
-                mismatch.required,
-                mgr.name()
-            ),
-            detail: format!(
-                "{}\n\nThe repo pins Node {} ({}); the daemon is running Node {}.",
-                err.detail, mismatch.required, mismatch.source, mismatch.actual,
-            ),
-            suggestion: Some(format!(
-                "Run `{} install {}` manually to see the full error (network \
-                 problem? registry mirror?), or edit `{}` if the pin is \
-                 over-strict for your use.",
-                mgr.name(),
-                mismatch.required,
-                mismatch.source,
-            )),
-            log_path,
-        });
-    }
     Ok(())
-}
-
-/// Persist a failed Node-provisioning attempt's output to
-/// `<scratch>/node-provision.log`. Same best-effort contract as
-/// `write_install_log`.
-fn write_node_provision_log(
-    scratch: &Path,
-    manager: &str,
-    required: &str,
-    err: &crate::node_manager::ProvisionError,
-) -> Option<PathBuf> {
-    if fs::create_dir_all(scratch).is_err() {
-        return None;
-    }
-    let log_path = scratch.join("node-provision.log");
-    let mut log = String::new();
-    log.push_str(&format!(
-        "=== node provisioning ===\nmanager: {manager}\nrequested: Node {required}\n"
-    ));
-    log.push_str(&format!("\n=== error ===\n{}\n", err.detail));
-    log.push_str("\n=== output tail ===\n");
-    log.push_str(&err.output_tail);
-    fs::write(&log_path, &log).ok().map(|_| log_path)
 }
 
 /// Parse the major version from `yarn --version` stdout (`"1.22.19"` → `1`,
@@ -5555,9 +5499,9 @@ async fn install_deps(
     // Node-version pin handling happens in `preflight_node_pin`,
     // called once per build in `build_live_bundle` (so it also covers
     // the custom-install / skip-install / cached-node_modules branches
-    // that never reach this function). By the time we're here, any
-    // pinned Node is installed and `node_manager::build_command` wraps
-    // the spawns below with it.
+    // that never reach this function). By the time this runs, the Node
+    // from `node:` (if one is needed) is installed and
+    // `node_manager::build_command` wraps the spawns below with it.
     let bin = toolchain.package_manager.binary();
     // When the project pins a `packageManager` and Corepack is on PATH
     // we invoke `corepack <pm> install ...`. This bypasses the
@@ -5568,10 +5512,9 @@ async fn install_deps(
     // `<pm>` (not `corepack <pm>`) since that's what the user thinks
     // of their package manager as.
     //
-    // `node_manager::build_command` wraps the binary with the user's
-    // version manager (fnm / volta / nvm) when the repo's Node pin
-    // doesn't match the daemon's running Node. No-op when the pin
-    // matches or there's no pin.
+    // `node_manager::build_command` wraps the binary with the version
+    // manager named in statecraft.yaml `node:` when the running Node is
+    // not that version. No-op otherwise.
     // Record which build of `<pm>` is about to run before running it; see
     // `probe_toolchain_provenance`. Cheap, bounded, and the only thing that
     // names the cause when the package manager itself is the problem.
@@ -8161,6 +8104,7 @@ async fn build_legacy_bundle(
     let install_cwd: PathBuf =
         resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref())?;
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
+    crate::node_manager::register_manifest_node(&install_cwd, spec.install.node.as_ref());
 
     // Node first, so a missing Node is the first thing reported. The package
     // manager is resolved by `install_phase`, and only when it installs.
@@ -8812,10 +8756,10 @@ pub(super) async fn install_phase(
     let mut install_warnings: Vec<BuildWarning> = Vec::new();
     // Node pin gate before any install branch (including skip-install
     // and cached-node_modules, whose later vite/workspace-build spawns
-    // still wrap with the pinned Node): install the pinned version via
-    // the user's version manager, or bail cleanly.
+    // still wrap with the chosen Node): use the running Node or the
+    // installed `node:` version, or stop with a message.
     let repo_bundler = spec.native.as_ref().is_some_and(|o| o.bundler.is_repo_bundler());
-    preflight_node_pin(&install_cwd, &spec.scratch, repo_bundler, &mut install_warnings).await?;
+    preflight_node_pin(&install_cwd, repo_bundler, &mut install_warnings).await?;
     // A build that must leave the repo unchanged installs nothing. It stops
     // when there is nothing installed, and otherwise uses what is there.
     if spec.install.leave_repo_unchanged && !spec.install.skip_install {

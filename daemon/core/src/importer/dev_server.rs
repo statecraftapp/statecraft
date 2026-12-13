@@ -128,6 +128,7 @@ pub fn plan_with_base(
     }
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref()).ok()?;
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
+    crate::node_manager::register_manifest_node(&install_cwd, spec.install.node.as_ref());
     let scratch = spec.scratch.join("serve");
     let mut input = serde_json::to_value(driver_input(spec, opts, &scratch)).ok()?;
     input["frameFolders"] = serde_json::json!(frame_folders
@@ -139,6 +140,10 @@ pub fn plan_with_base(
     // reach the process through `register_manifest_env`.
     if !spec.install.env.is_empty() {
         input["env"] = serde_json::json!(spec.install.env);
+    }
+    // Part of the key too, so changing `node:` restarts the server.
+    if let Some(node) = &spec.install.node {
+        input["node"] = serde_json::json!({ "manager": node.manager.name(), "version": node.version });
     }
     // Read by `start`, and part of the key, so changing it restarts the server.
     if let Some(mb) = opts.dev_server_memory_mb {
