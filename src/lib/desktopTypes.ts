@@ -285,6 +285,11 @@ export interface LocalAgentRunSnapshot {
   /** The user declined a code handoff's changes. Set with state `cancelled`. */
   declined?: boolean
   /**
+   * A code handoff ended because the agent changed no files, so nothing was
+   * written or committed. Set with state `failed`.
+   */
+  noChanges?: boolean
+  /**
    * A code handoff's build check did not run, and `reason` says why.
    * `command` is the build command the folder's statecraft.yaml declares, run
    * in `cwd`. Without one, `cwd` is the user's folder.

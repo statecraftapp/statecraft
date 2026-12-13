@@ -508,6 +508,11 @@ pub struct LocalAgentRunSnapshot {
     /// than "Cancelled".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
+    /// A code handoff ended because the agent changed no files, so nothing
+    /// was written or committed. Set with state `failed`, so the editor does
+    /// not show the code or apply steps as done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_changes: bool,
     /// A code handoff's build check did not run, and why. Holds the build
     /// command statecraft.yaml declares, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1204,6 +1209,7 @@ pub fn start(
         import_run_url: None,
         write_back: None,
         declined: false,
+        no_changes: false,
         build_check_skipped: None,
         build_check: None,
         activities: vec![LocalAgentActivity {
@@ -1507,15 +1513,21 @@ async fn finish_handoff_copy(
         }
     };
     if plan.files.is_empty() {
-        let error = (!plan.rejected.is_empty()).then(|| rejected_lines(&plan.rejected));
-        let headline = if plan.rejected.is_empty() {
-            format!("The agent made no changes. {repo_name} has not changed.")
+        let no_changes = plan.rejected.is_empty();
+        let error = (!no_changes).then(|| rejected_lines(&plan.rejected));
+        // Nothing to apply, so the run does not succeed. The pull request
+        // path ends the same way when there is nothing to commit.
+        let headline = if no_changes {
+            "No changes. The agent did not change any files.".to_string()
         } else {
             format!("Statecraft cannot write the agent's changes. {repo_name} has not changed.")
         };
-        let state = if plan.rejected.is_empty() { LocalAgentRunState::Succeeded } else { LocalAgentRunState::Failed };
         {
             let mut snap = lock_recover(&snapshot);
+            snap.no_changes = no_changes;
+            if no_changes {
+                snap.detail = Some(format!("{repo_name} has not changed."));
+            }
             if snap.build_check_skipped.is_none() {
                 snap.build_check_skipped = Some(BuildCheckSkip {
                     reason: "the agent made no changes".to_string(),
@@ -1525,7 +1537,7 @@ async fn finish_handoff_copy(
                 });
             }
         }
-        return finish_snapshot(&snapshot, on_update, state, headline, error);
+        return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Failed, headline, error);
     }
 
     // The declared build check runs after the changes are listed, so files
@@ -2644,12 +2656,17 @@ async fn finish_change_request(
     match change_request_git::commit_changes(folder, untracked_before, &title, &body).await {
         Ok(true) => {}
         Ok(false) => {
+            {
+                let mut snap = lock_recover(&snapshot);
+                snap.no_changes = true;
+                snap.detail = Some(format!("The branch `{branch}` has no new commits and was not pushed."));
+            }
             return finish_snapshot(
                 &snapshot,
                 on_update,
                 LocalAgentRunState::Failed,
                 format!("{label} made no changes, so nothing was committed."),
-                Some(format!("The branch `{branch}` has no new commits and was not pushed.")),
+                None,
             );
         }
         Err(err) => {
@@ -4104,6 +4121,7 @@ mod tests {
             import_run_url: None,
             write_back: None,
             declined: false,
+            no_changes: false,
             build_check_skipped: None,
             build_check: None,
             activities: Vec::new(),
@@ -4966,6 +4984,30 @@ mod tests {
         assert!(!repo.join("node_modules/.cache").exists());
         decision_tx.send(Some(WriteBackDecision::Decline)).unwrap();
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_copy_where_the_agent_changed_nothing_ends_with_no_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, "agent-none").unwrap();
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (_decision_tx, decision_rx) = watch::channel(None);
+        let out = finish_handoff_copy(copy, "agent-none", Arc::clone(&snapshot), None, cancel_rx, decision_rx, None).await;
+        assert_eq!(out.state, LocalAgentRunState::Failed);
+        assert!(out.no_changes);
+        assert_eq!(out.headline, "No changes. The agent did not change any files.");
+        assert!(out.detail.as_deref().unwrap().contains("has not changed"));
+        assert!(out.error.is_none());
+        assert!(out.write_back.is_none());
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["noChanges"], true);
+        assert_eq!(std::fs::read(repo.join("src/App.tsx")).unwrap(), b"v1");
     }
 
     #[test]

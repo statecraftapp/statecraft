@@ -42,6 +42,58 @@ test('a declined handoff says so once, with no failed step', () => {
   assert.equal(phases[phases.length - 2].state, 'done');
 });
 
+const NO_CHANGE_SKIP = { reason: 'the agent made no changes', cwd: '/Users/a/twenty-ui' };
+
+test('a handoff where the agent changed nothing says so and does not show the code as applied', () => {
+  const snap = handoff({
+    state: 'failed',
+    phase: 'manifest',
+    noChanges: true,
+    headline: 'No changes. The agent did not change any files.',
+    detail: 'twenty-ui has not changed.',
+    buildCheckSkipped: NO_CHANGE_SKIP,
+  });
+  assert.deepEqual(deriveRunStatus(snap, 'Check the changes in your editor or with git diff.'), {
+    tone: 'neutral',
+    lead: 'No changes. The agent did not change any files.',
+    text: 'twenty-ui has not changed.',
+  });
+  const phases = derivePhases(snap);
+  const state = (key: string) => phases.find((p) => p.key === key)?.state;
+  assert.equal(state('survey'), 'done');
+  assert.equal(state('manifest'), 'pending');
+  assert.equal(state('check'), 'skipped');
+  assert.equal(state('publish'), 'pending');
+  assert.ok(phases.every((p) => p.state !== 'failed'), JSON.stringify(phases));
+});
+
+test('a no-change snapshot never reads as applied, whatever its state', () => {
+  const snap = handoff({
+    state: 'succeeded',
+    phase: 'publish',
+    noChanges: true,
+    headline: 'No changes. The agent did not change any files.',
+  });
+  const status = deriveRunStatus(snap, 'Check the changes in your editor or with git diff.');
+  assert.notEqual(status?.lead, 'Applied.');
+  const phases = derivePhases(snap);
+  assert.equal(phases.find((p) => p.key === 'manifest')?.state, 'pending');
+  assert.equal(phases.find((p) => p.key === 'publish')?.state, 'pending');
+});
+
+test('a pull request with nothing to commit reads the same way', () => {
+  const snap = handoff({
+    state: 'failed',
+    phase: 'publish',
+    noChanges: true,
+    headline: 'Claude Code made no changes, so nothing was committed.',
+    detail: 'The branch `statecraft/checkout` has no new commits and was not pushed.',
+    buildCheckSkipped: { reason: 'not run for pull requests', cwd: '/Users/a/twenty-ui' },
+  });
+  assert.equal(deriveRunStatus(snap, 'unused')?.tone, 'neutral');
+  assert.equal(derivePhases(snap).find((p) => p.key === 'publish')?.state, 'pending');
+});
+
 test('a cancelled handoff still reads as cancelled', () => {
   const snap = handoff({ headline: 'Cancelled.' });
   const status = deriveRunStatus(snap, 'unused');

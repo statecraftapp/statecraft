@@ -156,6 +156,15 @@ export function derivePhases(snap: LocalAgentRunSnapshot): ImportPhase[] {
 function derivePhasesBeforeSkip(snap: LocalAgentRunSnapshot): ImportPhase[] {
   const order = phaseOrderFor(snap.taskKind, Boolean(snap.repoUrl));
   const activeIdx = order.findIndex((p) => p.key === snap.phase);
+  // The agent read the design and changed nothing. No code was written and
+  // nothing was applied, so only reading the design is done.
+  if (snap.noChanges) {
+    return order.map((item) => ({
+      key: item.key,
+      label: item.label,
+      state: item.key === 'survey' ? 'done' : 'pending',
+    }));
+  }
   return order.map((item, idx) => {
     if (snap.state === 'succeeded') {
       return { key: item.key, label: item.label, state: 'done' };
@@ -193,6 +202,14 @@ export function deriveRunStatus(
   snap: LocalAgentRunSnapshot,
   succeededText: string,
 ): RunCardProps['status'] {
+  // Checked first, so a run with nothing to apply never reads as "Applied."
+  if (snap.noChanges) {
+    return {
+      tone: 'neutral',
+      lead: snap.headline,
+      text: snap.detail,
+    };
+  }
   if (snap.state === 'succeeded') {
     return {
       tone: 'success',
