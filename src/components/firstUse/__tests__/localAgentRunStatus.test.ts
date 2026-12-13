@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { LocalAgentRunSnapshot } from '../../../lib/desktopTypes';
-import { derivePhases, deriveRunStatus, errorTitleFor } from '../localAgentRunStatus';
+import {
+  buildCheckSkipNotice,
+  derivePhases,
+  deriveRunStatus,
+  errorTitleFor,
+} from '../localAgentRunStatus';
 
 function handoff(extra: Partial<LocalAgentRunSnapshot>): LocalAgentRunSnapshot {
   return {
@@ -63,4 +68,33 @@ test('a failed fetch shows the headline with no detail after it', () => {
     lead: 'Could not fetch the repository.',
     text: undefined,
   });
+});
+
+const SKIP = { reason: 'no installed packages', command: 'npm run typecheck', cwd: '/Users/a/twenty-ui' };
+
+test('a handoff with no installed packages shows the build check as skipped, not done', () => {
+  const snap = handoff({ state: 'succeeded', phase: 'publish', buildCheckSkipped: SKIP });
+  const check = derivePhases(snap).find((p) => p.key === 'check');
+  assert.deepEqual(check, {
+    key: 'check',
+    label: 'Verify build',
+    state: 'skipped',
+    sublabel: 'Skipped: no installed packages',
+  });
+  const notice = buildCheckSkipNotice(SKIP);
+  assert.equal(notice.title, 'The build was not checked');
+  assert.equal(notice.command, 'npm run typecheck');
+  assert.match(notice.text, /no installed packages/);
+  assert.match(notice.text, /run this in \/Users\/a\/twenty-ui:$/);
+});
+
+test('a skipped build check with no declared command names the folder', () => {
+  const notice = buildCheckSkipNotice({ reason: 'no installed packages', cwd: '/Users/a/ui' });
+  assert.equal(notice.command, undefined);
+  assert.match(notice.text, /run your build or typecheck in \/Users\/a\/ui\.$/);
+});
+
+test('a handoff that ran its build check still shows it as done', () => {
+  const snap = handoff({ state: 'succeeded', phase: 'publish' });
+  assert.equal(derivePhases(snap).find((p) => p.key === 'check')?.state, 'done');
 });

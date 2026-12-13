@@ -27,6 +27,8 @@ type Segment = 'done' | 'ok' | 'fail' | 'now' | 'turn' | 'idle'
  * person (or a stopped run) holds still.
  */
 function segmentFor(phase: ImportPhase, allDone: boolean, isLive: boolean): Segment {
+  // A skipped step did not happen, so it never draws as done.
+  if (phase.state === 'skipped') return 'idle'
   if (allDone) return 'ok'
   switch (phase.state) {
     case 'done': return 'done'
@@ -58,7 +60,7 @@ export function RunProgress({ phases, isLive = false }: { phases: ImportPhase[];
               {seg === 'done' || seg === 'ok' ? <Icon name="check" size={12} strokeWidth={3} /> : null}
               {seg === 'fail' ? <Icon name="x" size={12} strokeWidth={3} /> : null}
               <span className={s.name}>{phase.label}</span>
-              <span className={s.srOnly}>{`, ${spoken[seg]}`}</span>
+              <span className={s.srOnly}>{`, ${phase.state === 'skipped' ? 'skipped' : spoken[seg]}`}</span>
             </span>
             {phase.sublabel ? <span className={s.sublabel}>{phase.sublabel}</span> : null}
           </li>

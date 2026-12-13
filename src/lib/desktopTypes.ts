@@ -279,7 +279,18 @@ export interface LocalAgentRunSnapshot {
   writeBack?: LocalAgentWriteBack
   /** The user declined a code handoff's changes. Set with state `cancelled`. */
   declined?: boolean
+  /**
+   * A code handoff's build check did not run, because the agent's copy has no
+   * installed packages. `command` runs the check in `cwd`, the user's folder.
+   */
+  buildCheckSkipped?: LocalAgentBuildCheckSkip
   activities: LocalAgentActivity[]
+}
+
+export interface LocalAgentBuildCheckSkip {
+  reason: string
+  command?: string
+  cwd: string
 }
 
 export interface LocalAgentWriteBackFile {

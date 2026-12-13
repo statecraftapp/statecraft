@@ -2,6 +2,7 @@
 // tested without rendering.
 
 import type {
+  LocalAgentBuildCheckSkip,
   LocalAgentPhase,
   LocalAgentRunSnapshot,
   LocalAgentTaskKind,
@@ -99,7 +100,40 @@ function succeededLeadFor(taskKind?: LocalAgentTaskKind): string {
   }
 }
 
+/** The label under a build check that did not run, such as "Skipped: no installed packages". */
+export function skippedCheckLabel(skip: LocalAgentBuildCheckSkip): string {
+  return `Skipped: ${skip.reason}`;
+}
+
+/** The notice under a code handoff whose build check did not run. */
+export function buildCheckSkipNotice(skip: LocalAgentBuildCheckSkip): {
+  title: string;
+  text: string;
+  command?: string;
+} {
+  return {
+    title: 'The build was not checked',
+    text: skip.command
+      ? `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run this in ${skip.cwd}:`
+      : `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run your build or typecheck in ${skip.cwd}.`,
+    command: skip.command,
+  };
+}
+
 export function derivePhases(snap: LocalAgentRunSnapshot): ImportPhase[] {
+  const phases = derivePhasesBeforeSkip(snap);
+  const skip = snap.taskKind === 'handoff_code' ? snap.buildCheckSkipped : undefined;
+  if (!skip) return phases;
+  // The check never runs, so it shows as skipped rather than done. A run
+  // that stopped at it still shows the failure.
+  return phases.map((p) =>
+    p.key === 'check' && p.state !== 'failed'
+      ? { ...p, state: 'skipped', sublabel: skippedCheckLabel(skip) }
+      : p,
+  );
+}
+
+function derivePhasesBeforeSkip(snap: LocalAgentRunSnapshot): ImportPhase[] {
   const order = phaseOrderFor(snap.taskKind, Boolean(snap.repoUrl));
   const activeIdx = order.findIndex((p) => p.key === snap.phase);
   return order.map((item, idx) => {

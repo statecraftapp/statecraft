@@ -16,7 +16,12 @@ import {
   type ActivityEntry,
   type IconName,
 } from '../../ui';
-import { derivePhases, deriveRunStatus, errorTitleFor } from './localAgentRunStatus';
+import {
+  buildCheckSkipNotice,
+  derivePhases,
+  deriveRunStatus,
+  errorTitleFor,
+} from './localAgentRunStatus';
 
 const VALID_ICONS = new Set<string>([
   'check',
@@ -244,6 +249,10 @@ export function LocalAgentImportRunBody({
         </Notice>
       ) : null}
 
+      {snap.taskKind === 'handoff_code' && snap.buildCheckSkipped && snap.state !== 'failed' ? (
+        <BuildCheckSkipped skip={snap.buildCheckSkipped} />
+      ) : null}
+
       {snap.error ? (
         <Notice tone="error" title={errorTitleFor(snap.taskKind)}>
           {snap.error}
@@ -258,5 +267,20 @@ export function LocalAgentImportRunBody({
         emptyText={`Waiting for ${snap.clientLabel}…`}
       />
     </Stack>
+  );
+}
+
+function BuildCheckSkipped({ skip }: { skip: NonNullable<LocalAgentRunSnapshot['buildCheckSkipped']> }) {
+  const notice = buildCheckSkipNotice(skip);
+  return (
+    <Notice tone="warning" title={notice.title}>
+      {notice.text}
+      {notice.command ? (
+        <>
+          {' '}
+          <code>{notice.command}</code>
+        </>
+      ) : null}
+    </Notice>
   );
 }

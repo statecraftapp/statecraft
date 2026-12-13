@@ -229,6 +229,63 @@ impl HandoffCopy {
         &self.hashes
     }
 
+    /// Whether the agent can run the repository's build check in the copy.
+    /// It can only when a `node_modules` folder was linked beside the copy's
+    /// top `package.json`. A design system folder inside a monorepo usually
+    /// has none, because its packages are installed at the repository root.
+    pub fn has_installed_packages(&self) -> bool {
+        fs::symlink_metadata(self.root.join("node_modules")).is_ok()
+    }
+
+    /// Why the build check cannot run in the copy, and the command that runs
+    /// it in the user's folder. `None` when the copy has installed packages.
+    pub fn build_check_skip(&self) -> Option<BuildCheckSkip> {
+        if self.has_installed_packages() {
+            return None;
+        }
+        Some(BuildCheckSkip {
+            reason: "no installed packages".to_string(),
+            command: build_check_command(&self.source),
+            cwd: self.source.display().to_string(),
+        })
+    }
+}
+
+/// A code handoff's build check that did not run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildCheckSkip {
+    /// Why it did not run, for "Skipped: <reason>".
+    pub reason: String,
+    /// The command that runs the check in the user's folder, when the folder
+    /// declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The user's folder, where the command runs.
+    pub cwd: String,
+}
+
+/// The command that checks the build in `folder`, from the scripts its
+/// `package.json` declares: `typecheck`, then `build`. Without either, a
+/// folder with a `tsconfig.json` gets `npx tsc --noEmit`.
+pub fn build_check_command(folder: &Path) -> Option<String> {
+    let scripts = fs::read_to_string(folder.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|pkg| pkg.get("scripts").cloned());
+    let pm = crate::importer::bundler::read_package_manager_field(folder)
+        .map(|pm| pm.binary())
+        .unwrap_or("npm");
+    for name in ["typecheck", "build"] {
+        if scripts.as_ref().and_then(|s| s.get(name)).is_some_and(|v| v.is_string()) {
+            return Some(format!("{pm} run {name}"));
+        }
+    }
+    folder.join("tsconfig.json").is_file().then(|| "npx tsc --noEmit".to_string())
+}
+
+impl HandoffCopy {
+
     /// List what the agent changed or added in the copy, vet it, and mark
     /// conflicts with the user's folder. Files the agent deleted are left
     /// alone: Statecraft never deletes.
@@ -435,6 +492,42 @@ mod tests {
         assert!(fs::symlink_metadata(copy.root().join("node_modules")).unwrap().file_type().is_symlink());
         assert!(!copy.hashes().contains_key("node_modules/react/index.js"));
         assert!(!copy.root().starts_with(&fx.repo));
+    }
+
+    #[test]
+    fn a_copy_with_installed_packages_runs_the_build_check() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc1").unwrap();
+        assert!(copy.has_installed_packages());
+        assert_eq!(copy.build_check_skip(), None);
+    }
+
+    #[test]
+    fn a_copy_without_installed_packages_skips_the_build_check_and_names_the_command() {
+        let fx = fixture();
+        fs::remove_dir_all(fx.repo.join("node_modules")).unwrap();
+        fs::write(fx.repo.join("package.json"), br#"{"scripts":{"build":"vite build","typecheck":"tsc -b"}}"#).unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc2").unwrap();
+        assert!(!copy.has_installed_packages());
+        assert_eq!(
+            copy.build_check_skip(),
+            Some(BuildCheckSkip {
+                reason: "no installed packages".to_string(),
+                command: Some("npm run typecheck".to_string()),
+                cwd: fx.repo.display().to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_build_check_command_comes_from_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        assert_eq!(build_check_command(folder), None);
+        fs::write(folder.join("tsconfig.json"), b"{}").unwrap();
+        assert_eq!(build_check_command(folder).as_deref(), Some("npx tsc --noEmit"));
+        fs::write(folder.join("package.json"), br#"{"packageManager":"pnpm@9.0.0","scripts":{"build":"vite build"}}"#).unwrap();
+        assert_eq!(build_check_command(folder).as_deref(), Some("pnpm run build"));
     }
 
     #[test]

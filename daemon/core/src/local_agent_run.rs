@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use crate::auth;
 use crate::change_request_cli::{self, ChangeRequestHost};
 use crate::change_request_git;
-use crate::handoff_copy::{HandoffCopy, WriteBackDecision, WriteBackPlan};
+use crate::handoff_copy::{BuildCheckSkip, HandoffCopy, WriteBackDecision, WriteBackPlan};
 use crate::locks::lock_recover;
 use crate::mcp_config;
 
@@ -499,6 +499,10 @@ pub struct LocalAgentRunSnapshot {
     /// than "Cancelled".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
+    /// A code handoff's build check did not run, because the copy has no
+    /// installed packages. Holds the command that runs it in the user's folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_check_skipped: Option<BuildCheckSkip>,
     pub activities: Vec<LocalAgentActivity>,
 }
 
@@ -1143,6 +1147,7 @@ pub fn start(
         import_run_url: None,
         write_back: None,
         declined: false,
+        build_check_skipped: None,
         activities: vec![LocalAgentActivity {
             id: "act-0".to_string(),
             kind: "phase".to_string(),
@@ -1289,7 +1294,10 @@ pub fn start(
             None
         };
         let (agent_folder, prompt) = match copy.as_ref() {
-            Some(copy) => (copy.root().to_path_buf(), copy_prompt(&prompt, copy.root())),
+            Some(copy) => (
+                copy.root().to_path_buf(),
+                copy_prompt(&prompt, copy.root(), copy.has_installed_packages()),
+            ),
             None => (folder.clone(), prompt),
         };
         let after_agent = git_by_statecraft.then(|| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
@@ -1363,6 +1371,7 @@ async fn make_handoff_copy(
             snap.detail = Some(format!(
                 "The agent works on a copy. Statecraft asks you before it writes anything to {repo_name}."
             ));
+            snap.build_check_skipped = copy.build_check_skip();
             Ok(copy)
         }
         Err(err) => Err(finish_snapshot(
@@ -1376,10 +1385,18 @@ async fn make_handoff_copy(
 }
 
 /// The task prompt for an agent that works on a copy of the folder.
-fn copy_prompt(prompt: &str, copy: &Path) -> String {
+/// Without installed packages in the copy, the build check cannot run, so the
+/// prompt tells the agent not to try.
+fn copy_prompt(prompt: &str, copy: &Path, has_installed_packages: bool) -> String {
+    let no_check = if has_installed_packages {
+        ""
+    } else {
+        " The copy has no installed packages, so do not run the typecheck, build or tests, and do not install packages. \
+         Statecraft tells the user the check was skipped."
+    };
     format!(
         "{prompt}\n\nThe repository is a copy at `{}`. Work only inside it, and pass that path as `repoRoot`. \
-         Statecraft shows the user your changes and writes them to their folder only if they approve.",
+         Statecraft shows the user your changes and writes them to their folder only if they approve.{no_check}",
         copy.display()
     )
 }
@@ -3819,6 +3836,7 @@ mod tests {
             import_run_url: None,
             write_back: None,
             declined: false,
+            build_check_skipped: None,
             activities: Vec::new(),
         }
     }
@@ -4520,8 +4538,15 @@ mod tests {
 
     #[test]
     fn a_local_folder_handoff_prompt_names_the_copy() {
-        let prompt = copy_prompt("Implement it.", Path::new("/tmp/copy"));
+        let prompt = copy_prompt("Implement it.", Path::new("/tmp/copy"), true);
         assert!(prompt.contains("`/tmp/copy`") && prompt.contains("`repoRoot`"), "{prompt}");
+        assert!(!prompt.contains("no installed packages"), "{prompt}");
+    }
+
+    #[test]
+    fn a_copy_without_packages_tells_the_agent_not_to_run_the_check() {
+        let prompt = copy_prompt("Implement it.", Path::new("/tmp/copy"), false);
+        assert!(prompt.contains("no installed packages") && prompt.contains("do not run the typecheck"), "{prompt}");
     }
 
     type RunFuture = std::pin::Pin<Box<dyn std::future::Future<Output = LocalAgentRunSnapshot> + Send>>;
