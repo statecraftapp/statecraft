@@ -32,12 +32,14 @@ export const INITIAL_PLAY_STATUS: PlayFrameStatus = {
   error: null,
 };
 
-/** Call `onStatus` and `onNavigate` for each message from the Play surface. */
+/** Call the matching handler for each message from the Play surface. */
 export function listenToPlaySurface(
   port: MessagePort,
   handlers: {
     onStatus: (status: PlayFrameStatus) => void;
     onNavigate: (toStateId: string) => void;
+    /** Escape was pressed with focus inside the Play frame. */
+    onEscape?: () => void;
   },
 ): () => void {
   return onPortMessage<PlaySurfaceToEditorMessage>(port, (msg) => {
@@ -51,6 +53,8 @@ export function listenToPlaySurface(
       });
     } else if (msg.kind === 'play:navigate' && typeof msg.toStateId === 'string') {
       handlers.onNavigate(msg.toStateId);
+    } else if (msg.kind === 'play:escape') {
+      handlers.onEscape?.();
     }
   });
 }

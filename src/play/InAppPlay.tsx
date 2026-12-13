@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AdapterStatusCard } from '../components/AdapterStatusCard';
 import { CanvasSurfaceFrame } from '../components/frameHost/CanvasSurfaceFrame';
 import { RuntimeErrorCard } from '../components/RuntimeErrorCard';
@@ -52,13 +52,21 @@ export function InAppPlay({
 
   const [port, setPort] = useState<MessagePort | null>(null);
   const [status, setStatus] = useState<PlayFrameStatus>(INITIAL_PLAY_STATUS);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     if (!port) {
       setStatus(INITIAL_PLAY_STATUS);
       return;
     }
-    return listenToPlaySurface(port, { onStatus: setStatus, onNavigate: setStateId });
+    // The modal closes on Escape in the editor window. With focus inside the
+    // frame, the key press reaches only the frame, so it sends `play:escape`.
+    return listenToPlaySurface(port, {
+      onStatus: setStatus,
+      onNavigate: setStateId,
+      onEscape: () => onCloseRef.current(),
+    });
   }, [port]);
 
   const adapterReady =

@@ -68,7 +68,7 @@ export function PublicPlayRoute() {
   // frameworks: the Vue bootstrap posts `sc:vue-*` and the React realm posts
   // `sc:react-*`. Until this was shared, Play listened for the Vue pair only,
   // so a React design system that threw was a silent blank page here.
-  const { stage: frameStage, error: frameError } = useFrameMountStatus(framePayload);
+  const { stage: frameStage, error: frameError } = useFrameMountStatus(framePayload, `${stateId}\n${playCode}`);
 
   useEffect(() => {
     if (!framePayload) {

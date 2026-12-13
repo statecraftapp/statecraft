@@ -67,7 +67,12 @@ export const CanvasPlaySurface: React.FC = () => {
   const [renderState, setRenderState] = useState<PlayRenderState | null>(null)
   const [framePayload, setFramePayload] = useState<IframeReadyPayload | null>(null)
   const [fontsReady, setFontsReady] = useState(false)
-  const { stage, error } = useFrameMountStatus(framePayload)
+  // A Play transition renders a new state in the same frame. Its error, if
+  // any, replaces the last one.
+  const { stage, error } = useFrameMountStatus(
+    framePayload,
+    renderState ? `${renderState.stateId}\n${renderState.codeToRender}` : undefined,
+  )
 
   useEffect(() => {
     if (!conn) return
@@ -144,6 +149,20 @@ export const CanvasPlaySurface: React.FC = () => {
     doc.addEventListener('click', onClick, true)
     return () => doc.removeEventListener('click', onClick, true)
   }, [conn, framePayload, renderState])
+
+  // The editor closes Play on Escape, but cannot see key presses in this
+  // frame, which is on another origin. Tell it over the port. Key presses in
+  // the state frame reach this window through `IframeStateFrame`, which does
+  // not pass them on while the user types in a field.
+  useEffect(() => {
+    if (!conn) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      postOnPort<PlaySurfaceToEditorMessage>(conn.port, { kind: 'play:escape' })
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [conn])
 
   if (!adapter || !renderState) return null
 

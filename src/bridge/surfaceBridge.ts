@@ -66,6 +66,11 @@ export type PlaySurfaceToEditorMessage =
       kind: 'play:navigate'
       toStateId: string
     }
+  | {
+      // Escape pressed in the Play frame. The editor cannot see key presses
+      // inside a frame on another origin, so the frame tells it.
+      kind: 'play:escape'
+    }
 
 // ---------------------------------------------------------------------------
 // Tile / detail viewer surface (`surface=tile`)

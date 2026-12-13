@@ -47,7 +47,11 @@ export function readFrameMessage(
             return { stage: 'rendering' };
         case 'sc:vue-mounted':
         case 'sc:react-mounted':
-            return { stage: 'mounted', error: null };
+            // Mounted does not clear an error. A Vue render error does not
+            // throw out of `mount`, so the frame posts the error first and
+            // "mounted" after it. The error stays until the frame reloads
+            // or the state changes (`renderKey` in `useFrameMountStatus`).
+            return { stage: 'mounted' };
         case 'sc:vue-error':
             return { error: typeof msg.message === 'string' ? msg.message : 'Vue runtime error' };
         case 'sc:react-error':
@@ -94,9 +98,22 @@ export function readFrameMessage(
  */
 export function useFrameMountStatus(
     framePayload: IframeReadyPayload | null,
+    /**
+     * Changes when the frame is given a different state to render, such as
+     * on a Play transition. A reported error is cleared then, and kept
+     * until then.
+     */
+    renderKey?: string,
 ): FrameMountStatus {
     const [stage, setStage] = useState<FrameStage>('booting');
     const [error, setError] = useState<string | null>(null);
+
+    // A new state starts with no error. This runs after the frame component
+    // has handed the frame its new source, and before the frame's messages
+    // about that source arrive, since those are delivered as later tasks.
+    useEffect(() => {
+        setError(null);
+    }, [renderKey]);
 
     useEffect(() => {
         if (!framePayload) {

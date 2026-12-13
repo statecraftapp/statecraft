@@ -126,12 +126,32 @@ test('receives Vue ready and mounted messages from the state frame', () => {
   });
   assert.deepEqual(readFrameMessage({ source: inner, data: { type: 'sc:vue-mounted' } }, inner), {
     stage: 'mounted',
-    error: null,
   });
   assert.deepEqual(
     readFrameMessage({ source: inner, data: { type: 'sc:vue-error', message: 'Boom' } }, inner),
     { error: 'Boom' },
   );
+});
+
+test('a Vue render error stays shown after the frame reports mounted', () => {
+  const inner = fakeWindow();
+  let error: string | null = null;
+  for (const data of [
+    { type: 'sc:vue-ready' },
+    { type: 'sc:vue-error', message: "Cannot read properties of undefined (reading 'forced')" },
+    { type: 'sc:vue-mounted' },
+  ]) {
+    const update = readFrameMessage({ source: inner, data }, inner);
+    if (update && update.error !== undefined) error = update.error;
+  }
+  assert.equal(error, "Cannot read properties of undefined (reading 'forced')");
+});
+
+test('a clean React render still clears an earlier React error', () => {
+  const inner = fakeWindow();
+  assert.deepEqual(readFrameMessage({ source: inner, data: { type: 'sc:react-render', error: null } }, inner), {
+    error: null,
+  });
 });
 
 test('ignores state-frame messages from another source', () => {
@@ -161,6 +181,24 @@ test('relays status and transitions from the Play surface port', async () => {
   channel.port2.close();
   assert.deepEqual(statuses, [mounted]);
   assert.deepEqual(navigations, ['state-2']);
+});
+
+test('passes on Escape from the Play surface port', async () => {
+  const channel = new MessageChannel();
+  let escapes = 0;
+  const stop = listenToPlaySurface(channel.port1, {
+    onStatus: () => undefined,
+    onNavigate: () => undefined,
+    onEscape: () => {
+      escapes++;
+    },
+  });
+  channel.port2.postMessage({ kind: 'play:escape' });
+  await new Promise((r) => setTimeout(r, 20));
+  stop();
+  channel.port1.close();
+  channel.port2.close();
+  assert.equal(escapes, 1);
 });
 
 test('sends the state to render over the port', async () => {
