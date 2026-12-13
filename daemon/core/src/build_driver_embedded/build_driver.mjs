@@ -413,6 +413,123 @@ function repoRelative(repoRoot, id) {
   if (!path.isAbsolute(file)) return file;
   return path.relative(repoRoot, file).split(path.sep).join("/");
 }
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function decodeLine(line) {
+  const segments = [];
+  for (const text of line.split(",")) {
+    if (!text) continue;
+    const values = [];
+    let value = 0;
+    let shift = 0;
+    for (const ch of text) {
+      const digit = BASE64.indexOf(ch);
+      if (digit < 0) return segments;
+      value += (digit & 31) << shift;
+      if (digit & 32) {
+        shift += 5;
+        continue;
+      }
+      values.push(value & 1 ? -(value >>> 1) : value >>> 1);
+      value = 0;
+      shift = 0;
+    }
+    segments.push(values);
+  }
+  return segments;
+}
+function mapToSource(map, line, column) {
+  if (typeof map.mappings !== "string" || !Array.isArray(map.sources)) return void 0;
+  const lines = map.mappings.split(";");
+  let src = 0;
+  let origLine = 0;
+  let best;
+  for (let i = 0; i <= line && i < lines.length; i++) {
+    let genCol = 0;
+    for (const seg of decodeLine(lines[i])) {
+      genCol += seg[0];
+      if (seg.length < 4) continue;
+      src += seg[1];
+      origLine += seg[2];
+      if (i === line && (genCol <= column || !best)) best = { src, line: origLine };
+    }
+  }
+  if (!best) return void 0;
+  const source = map.sources[best.src];
+  if (typeof source !== "string") return void 0;
+  return { source: (map.sourceRoot ?? "") + source, line: best.line + 1 };
+}
+function findBuiltinImport(code, name) {
+  const quoted = `["'\`](?:node:)?${name.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}["'\`]`;
+  const pattern = new RegExp(`(?:\\bfrom\\s*|\\bimport\\s*\\(?\\s*|\\brequire\\s*\\(\\s*)${quoted}`);
+  const lines = code.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const m = pattern.exec(lines[i]);
+    if (m) return { line: i, column: m.index };
+  }
+  return void 0;
+}
+function readSourceMap(file, code) {
+  const named = /\/\/[#@]\s*sourceMappingURL=(\S+)\s*$/m.exec(code)?.[1];
+  const candidates = [];
+  if (named?.startsWith("data:")) {
+    const comma = named.indexOf(",");
+    try {
+      const body = named.slice(comma + 1);
+      const text = /;base64,/.test(named.slice(0, comma + 1)) ? Buffer.from(body, "base64").toString("utf8") : decodeURIComponent(body);
+      return { map: JSON.parse(text), dir: path.dirname(file) };
+    } catch {
+      return void 0;
+    }
+  }
+  if (named) candidates.push(path.resolve(path.dirname(file), decodeURIComponent(named.split("?")[0])));
+  candidates.push(`${file}.map`);
+  for (const candidate of candidates) {
+    try {
+      return { map: JSON.parse(readFileSync(candidate, "utf8")), dir: path.dirname(candidate) };
+    } catch {
+      continue;
+    }
+  }
+  return void 0;
+}
+function packageOf(file) {
+  let dir = path.dirname(file);
+  for (; ; ) {
+    const manifest = path.join(dir, "package.json");
+    if (existsSync(manifest)) {
+      try {
+        const name = JSON.parse(readFileSync(manifest, "utf8")).name;
+        return typeof name === "string" && name ? { name, dir } : void 0;
+      } catch {
+        return void 0;
+      }
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return void 0;
+    dir = up;
+  }
+}
+function describeImporter(repoRoot, importer, name) {
+  const file = (importer.startsWith("\0") ? importer.slice(1) : importer).split("?")[0] ?? importer;
+  const shown = repoRelative(repoRoot, importer);
+  if (!path.isAbsolute(file)) return shown;
+  let code;
+  try {
+    code = readFileSync(file, "utf8");
+  } catch {
+    return shown;
+  }
+  const at = findBuiltinImport(code, name);
+  const sourceMap = at ? readSourceMap(file, code) : void 0;
+  const mapped = at && sourceMap ? mapToSource(sourceMap.map, at.line, at.column) : void 0;
+  if (mapped) {
+    return { source: `${repoRelative(repoRoot, path.resolve(sourceMap.dir, mapped.source))}:${mapped.line}`, from: shown };
+  }
+  const pkg = packageOf(file);
+  const own = packageOf(path.join(repoRoot, "package.json"));
+  if (pkg && pkg.dir !== own?.dir) return { source: shown, package: pkg.name };
+  return shown;
+}
 function pickImporter(importers) {
   return importers.find((i) => !i.split(/[\\/]/).includes("node_modules")) ?? importers[0];
 }
@@ -447,7 +564,7 @@ function nodeImportsPlugin(scratch, repoRoot) {
       const out = {};
       for (const [name, importers] of seen) {
         const pick = pickImporter(importers);
-        if (pick) out[name] = repoRelative(repoRoot, pick);
+        if (pick) out[name] = describeImporter(repoRoot, pick, name);
       }
       try {
         writeFileSync(file, `${JSON.stringify(out)}

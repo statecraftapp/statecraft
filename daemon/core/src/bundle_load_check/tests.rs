@@ -387,6 +387,7 @@ async fn a_static_node_import_is_fatal_and_names_the_source_file() {
             module: "node:http".to_string(),
             chunk: "bundle.js".to_string(),
             source: Some("packages/data-provider/src/actions.ts".to_string()),
+            package: None,
         }]
     );
 }
@@ -797,6 +798,7 @@ fn a_static_node_import_stops_the_build_and_names_the_file() {
             module: "node:http".to_string(),
             chunk: "bundle.js".to_string(),
             source: Some("packages/data-provider/src/actions.ts".to_string()),
+            package: None,
         }],
         // A Node import is reported ahead of an undefined name in the same bundle.
         ..report_with(vec!["__DEV__"])
@@ -814,6 +816,7 @@ fn an_unknown_source_names_the_built_file_instead() {
             module: "fs".to_string(),
             chunk: "assets/index.js".to_string(),
             source: None,
+            package: None,
         }],
         ..Default::default()
     };
@@ -829,6 +832,7 @@ fn a_lazy_node_import_becomes_a_warning() {
             module: "node:http".to_string(),
             chunk: "assets/c.js".to_string(),
             source: None,
+            package: None,
         }],
         ..Default::default()
     };
@@ -849,6 +853,7 @@ fn a_bare_node_import_is_named_from_the_build_drivers_record() {
         module: module.to_string(),
         chunk: "bundle.js".to_string(),
         source: source.map(str::to_string),
+        package: None,
     };
     let mut report = BundleLoadReport {
         fatal_node_imports: vec![import("node:http", None), import("node:https", None)],
@@ -874,6 +879,87 @@ fn a_bare_node_import_is_named_from_the_build_drivers_record() {
     let mut report = BundleLoadReport { fatal_node_imports: vec![import("node:http", None)], ..Default::default() };
     fill_node_import_sources(&mut report, empty.path());
     assert_eq!(report.fatal_node_imports[0].source, None);
+}
+
+/// LibreChat, reduced. The build driver names the package of a built file
+/// that has no source map, and a source file and line when it has one. The
+/// title names it too, because the editor's row shows only the title.
+#[test]
+fn the_title_names_the_file_or_package_that_imports_a_built_in() {
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(
+        scratch.path().join("node-imports.json"),
+        r#"{"http":{"source":"../data-provider/dist/index.mjs","package":"librechat-data-provider"},"fs":"../data-provider/src/files.ts:12"}"#,
+    )
+    .unwrap();
+    let import = |module: &str| NodeImport { module: module.to_string(), chunk: "bundle.js".to_string(), ..Default::default() };
+    let mut report = BundleLoadReport { fatal_node_imports: vec![import("node:http")], ..Default::default() };
+    fill_node_import_sources(&mut report, scratch.path());
+    assert_eq!(report.fatal_node_imports[0].package.as_deref(), Some("librechat-data-provider"));
+    let err = classify(&report, log_path()).unwrap_err();
+    assert_eq!(err.title, "The package `librechat-data-provider` imports the Node built-in module `node:http`");
+    assert!(
+        err.detail.contains("`node:http`, from `../data-provider/dist/index.mjs` in the package `librechat-data-provider`"),
+        "{}",
+        err.detail
+    );
+
+    let mut report = BundleLoadReport { fatal_node_imports: vec![import("fs")], ..Default::default() };
+    fill_node_import_sources(&mut report, scratch.path());
+    let err = classify(&report, log_path()).unwrap_err();
+    assert_eq!(err.title, "`../data-provider/src/files.ts:12` imports the Node built-in module `fs`");
+}
+
+/// tsdown, as in LibreChat: the bundle's `//#region` comment names the built
+/// file, so the bundle check already has a source. The build driver's record
+/// of the same file, mapped through its source map, replaces it.
+#[test]
+fn the_build_drivers_record_replaces_a_built_file_named_by_the_bundle() {
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::write(
+        scratch.path().join("node-imports.json"),
+        r#"{"http":{"source":"../data-provider/src/request.ts:3","from":"../data-provider/dist/index.mjs"},"fs":{"source":"../x/dist/a.js","package":"x"}}"#,
+    )
+    .unwrap();
+    let import = |module: &str, source: &str| NodeImport {
+        module: module.to_string(),
+        chunk: "bundle.js".to_string(),
+        source: Some(source.to_string()),
+        package: None,
+    };
+    let mut report = BundleLoadReport {
+        fatal_node_imports: vec![
+            import("node:http", "../data-provider/dist/index.mjs"),
+            import("node:fs", "../x/dist/a.js"),
+        ],
+        warn_node_imports: vec![import("node:http", "src/other.ts")],
+        ..Default::default()
+    };
+    fill_node_import_sources(&mut report, scratch.path());
+    assert_eq!(report.fatal_node_imports[0].source.as_deref(), Some("../data-provider/src/request.ts:3"));
+    assert_eq!(report.fatal_node_imports[1].package.as_deref(), Some("x"));
+    // Named negative: a different file the bundle named is kept.
+    assert_eq!(report.warn_node_imports[0].source.as_deref(), Some("src/other.ts"));
+}
+
+#[test]
+fn the_title_names_the_file_with_a_bare_import() {
+    let report = BundleLoadReport {
+        fatal_unprovided_imports: vec![UnprovidedImport {
+            module: "@lobehub/icons".to_string(),
+            chunk: "bundle.js".to_string(),
+            source: Some("src/icons/provider/registry.ts".to_string()),
+        }],
+        ..Default::default()
+    };
+    let err = classify(&report, log_path()).unwrap_err();
+    assert_eq!(err.title, "`src/icons/provider/registry.ts` imports `@lobehub/icons`, which the canvas cannot find");
+    // With no known source, the title says "Bundle".
+    let report = BundleLoadReport {
+        fatal_unprovided_imports: vec![UnprovidedImport { module: "x".to_string(), chunk: "bundle.js".to_string(), source: None }],
+        ..Default::default()
+    };
+    assert_eq!(classify(&report, log_path()).unwrap_err().title, "Bundle imports `x`, which the canvas cannot find");
 }
 
 #[test]

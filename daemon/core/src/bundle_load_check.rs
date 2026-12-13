@@ -123,16 +123,49 @@ pub struct NodeImport {
     /// The source file that brought the import in, when the bundle says.
     #[serde(default)]
     pub source: Option<String>,
+    /// The package `source` belongs to, when it is a built file of another
+    /// package with no source map to name its own source file.
+    #[serde(default)]
+    pub package: Option<String>,
 }
 
 impl NodeImport {
     /// "`node:http`, from `src/actions.ts`", or the chunk when the source is unknown.
     fn describe(&self) -> String {
-        match &self.source {
-            Some(source) => format!("`{}`, from `{}`", self.module, source),
-            None => format!("`{}`, in the built file `{}`", self.module, self.chunk),
+        match (&self.source, &self.package) {
+            (Some(source), Some(package)) => {
+                format!("`{}`, from `{}` in the package `{}`", self.module, source, package)
+            }
+            (Some(source), None) => format!("`{}`, from `{}`", self.module, source),
+            (None, _) => format!("`{}`, in the built file `{}`", self.module, self.chunk),
         }
     }
+
+    /// Where the import comes from, for a title: the source file, or the
+    /// package when the source is one of its built files.
+    fn origin(&self) -> Option<String> {
+        match (&self.source, &self.package) {
+            (Some(_), Some(package)) => Some(format!("the package `{package}`")),
+            (Some(source), None) => Some(format!("`{source}`")),
+            (None, _) => None,
+        }
+    }
+}
+
+/// The origins of a list of imports for a title, such as "`src/a.ts`" or
+/// "`src/a.ts` and `src/b.ts`". `None` when any import has no known origin.
+fn origins_for_title(origins: Vec<Option<String>>) -> Option<String> {
+    let mut known: Vec<String> = Vec::new();
+    for origin in origins {
+        let origin = origin?;
+        if !known.contains(&origin) {
+            known.push(origin);
+        }
+    }
+    if known.is_empty() || known.len() > 3 {
+        return None;
+    }
+    Some(join_names(&known))
 }
 
 /// A static import of a bare package that the frame cannot resolve.
@@ -450,17 +483,52 @@ pub fn fill_node_import_sources(report: &mut BundleLoadReport, scratch: &Path) {
     let Ok(text) = std::fs::read_to_string(scratch.join("node-imports.json")) else {
         return;
     };
-    let Ok(sources) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) else {
+    /// A record is the file, or the file with the built file a source map
+    /// mapped it from (`from`) or the package of a built file (`package`).
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Recorded {
+        File(String),
+        Detailed {
+            source: String,
+            #[serde(default)]
+            package: Option<String>,
+            #[serde(default)]
+            from: Option<String>,
+        },
+    }
+    let Ok(sources) = serde_json::from_str::<std::collections::BTreeMap<String, Recorded>>(&text) else {
         return;
     };
     for import in report.fatal_node_imports.iter_mut().chain(report.warn_node_imports.iter_mut()) {
-        if import.source.is_some() {
-            continue;
-        }
         let key = import.module.strip_prefix("node:").unwrap_or(&import.module);
-        if let Some(source) = sources.get(key).filter(|s| !s.is_empty()) {
-            import.source = Some(source.clone());
+        match sources.get(key) {
+            Some(Recorded::File(source)) if import.source.is_none() && !source.is_empty() => {
+                import.source = Some(source.clone());
+            }
+            Some(Recorded::Detailed { source, package, from }) if !source.is_empty() => {
+                // The bundle's `//#region` comments name a built file. The
+                // record says more about that same file, so it replaces it.
+                let same_file = import.source.is_none()
+                    || import.source.as_deref() == Some(source.as_str())
+                    || (from.is_some() && import.source.as_deref() == from.as_deref());
+                if same_file {
+                    import.source = Some(source.clone());
+                    import.package = package.clone().filter(|p| !p.is_empty());
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+/// `text` with its first letter in upper case, as a title starting "the
+/// package" needs.
+fn capitalise_first(text: String) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_lowercase() => first.to_uppercase().chain(chars).collect(),
+        _ => text,
     }
 }
 
@@ -485,11 +553,15 @@ pub fn scan_unavailable_warning(reason: &str) -> BuildWarning {
 fn node_import_error(report: &BundleLoadReport, build_log: &Path) -> ImportError {
     let imports = &report.fatal_node_imports;
     let list: Vec<String> = imports.iter().map(NodeImport::describe).collect();
-    let title = if imports.len() == 1 {
-        format!("Bundle imports the Node built-in module `{}`", imports[0].module)
-    } else {
-        format!("Bundle imports {} Node built-in modules", imports.len())
+    // The editor's row shows the title, so it names where the import is.
+    let origin = origins_for_title(imports.iter().map(NodeImport::origin).collect());
+    let title = match (imports.len(), origin) {
+        (1, Some(origin)) => format!("{origin} imports the Node built-in module `{}`", imports[0].module),
+        (1, None) => format!("Bundle imports the Node built-in module `{}`", imports[0].module),
+        (n, Some(origin)) => format!("{origin} import {n} Node built-in modules"),
+        (n, None) => format!("Bundle imports {n} Node built-in modules"),
     };
+    let title = capitalise_first(title);
     let detail = format!(
         "The bundle imports {}. Browsers cannot load Node built-in modules, so the canvas \
          cannot load the bundle and no component renders. `statecraft project check` renders \
@@ -516,10 +588,13 @@ fn node_import_error(report: &BundleLoadReport, build_log: &Path) -> ImportError
 fn unprovided_import_error(report: &BundleLoadReport, build_log: &Path) -> ImportError {
     let imports = &report.fatal_unprovided_imports;
     let list: Vec<String> = imports.iter().map(UnprovidedImport::describe).collect();
-    let title = if imports.len() == 1 {
-        format!("Bundle imports `{}`, which the canvas cannot find", imports[0].module)
-    } else {
-        format!("Bundle imports {} packages the canvas cannot find", imports.len())
+    // The editor's row shows the title, so it names where the import is.
+    let origin = origins_for_title(imports.iter().map(|i| i.source.as_ref().map(|s| format!("`{s}`"))).collect());
+    let title = match (imports.len(), origin) {
+        (1, Some(origin)) => format!("{origin} imports `{}`, which the canvas cannot find", imports[0].module),
+        (1, None) => format!("Bundle imports `{}`, which the canvas cannot find", imports[0].module),
+        (n, Some(origin)) => format!("{origin} import {n} packages the canvas cannot find"),
+        (n, None) => format!("Bundle imports {n} packages the canvas cannot find"),
     };
     let detail = format!(
         "The bundle imports {}. The build left the import in place instead of including the \
