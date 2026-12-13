@@ -230,6 +230,18 @@ export type RefFetchResult =
  */
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
+/**
+ * The `fetch` a request uses. Convex passes the global one for a request with
+ * no token. The worker passes one that checks the host's addresses first
+ * (`services/journey-worker/src/gitHostRequests/guardedFetch.ts`).
+ */
+export type FetchLike = (
+  url: string,
+  init: { method?: string; headers?: Record<string, string>; body?: string },
+) => Promise<Response>;
+
+const globalFetch: FetchLike = (url, init) => fetch(url, init);
+
 export interface RefFetchCredential {
   accessToken: string;
   scheme: CredentialScheme;
@@ -275,18 +287,21 @@ async function readCapped(res: Response): Promise<Uint8Array | null> {
  * connect-time credential probe wants: it reads only the status code, so negotiating a
  * protocol would produce an answer it discards.
  */
-export async function fetchRefAdvertisement(args: {
-  host: string;
-  repoPath: string;
-  credential?: RefFetchCredential | null;
-  protocolV2?: boolean;
-}): Promise<RefFetchResult> {
+export async function fetchRefAdvertisement(
+  args: {
+    host: string;
+    repoPath: string;
+    credential?: RefFetchCredential | null;
+    protocolV2?: boolean;
+  },
+  fetchImpl: FetchLike = globalFetch,
+): Promise<RefFetchResult> {
   const headers = authHeaders(args.credential);
   if (args.protocolV2) headers['git-protocol'] = 'version=2';
 
   let res: Response;
   try {
-    res = await fetch(
+    res = await fetchImpl(
       `${gitHostBaseUrl(args.host)}/${args.repoPath}.git/info/refs?service=git-upload-pack`,
       { headers },
     );
@@ -401,12 +416,15 @@ export type RefsResult =
  * List a repo's branches and tags, over whichever protocol version the host
  * speaks. This is what the pickers call.
  */
-export async function fetchRefs(args: {
-  host: string;
-  repoPath: string;
-  credential?: RefFetchCredential | null;
-}): Promise<RefsResult> {
-  const probe = await fetchRefAdvertisement({ ...args, protocolV2: true });
+export async function fetchRefs(
+  args: {
+    host: string;
+    repoPath: string;
+    credential?: RefFetchCredential | null;
+  },
+  fetchImpl: FetchLike = globalFetch,
+): Promise<RefsResult> {
+  const probe = await fetchRefAdvertisement({ ...args, protocolV2: true }, fetchImpl);
   if (!probe.ok) return probe;
 
   if (!speaksV2(probe.body)) {
@@ -430,7 +448,7 @@ export async function fetchRefs(args: {
 
   let res: Response;
   try {
-    res = await fetch(`${gitHostBaseUrl(args.host)}/${args.repoPath}.git/git-upload-pack`, {
+    res = await fetchImpl(`${gitHostBaseUrl(args.host)}/${args.repoPath}.git/git-upload-pack`, {
       method: 'POST',
       headers: {
         ...authHeaders(args.credential),

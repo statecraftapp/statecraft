@@ -15,11 +15,12 @@
 import { v } from 'convex/values';
 import { action } from './_generated/server';
 import { internal } from './_generated/api';
-import { fetchRefs, type AdvertisedRef, type RefFetchError } from './lib/refAdvertisement';
+import { fetchRefs, type AdvertisedRef, type RefFetchError, type RefsResult } from './lib/refAdvertisement';
 import { resolveRepoCredential } from './lib/gitCredential';
 import { hostOfRepoRef, pathOfRepoRef, type RepoRef } from './lib/repoCredential';
 import { parseRepoPath } from './lib/repoPath';
 import { checkGitHostForSsrf, gitHostOptions, isSshGitHost } from './lib/ssrfGuard';
+import { runOnWorker } from './gitHostRequests';
 
 export const listGitRefs = action({
   args: {
@@ -79,18 +80,27 @@ export const listGitRefs = action({
     // import forms deliberately accept a public repo with nothing connected.
     // Falling through anonymously lets the branch picker work before you've
     // installed the App.
-    const result = await fetchRefs({
-      host,
-      repoPath: parsed.path,
-      credential:
-        credential && credential.accessToken !== null
-          ? {
-              accessToken: credential.accessToken,
-              scheme: credential.scheme,
-              username: credential.username,
-            }
-          : null,
-    });
+    //
+    // With a token, the worker sends the request (`gitHostRequests.ts`). It
+    // checks the addresses the host resolves to, which Convex cannot do.
+    // Without one, Convex asks the host itself.
+    let result: RefsResult;
+    if (credential && credential.accessToken !== null) {
+      // A picker shows a shorter list rather than an error, so a worker that
+      // does not answer counts as an unreachable host.
+      const answer = await runOnWorker(ctx, {
+        kind: 'refs',
+        target: host,
+        repoPath: parsed.path,
+        scheme: credential.scheme,
+        username: credential.username,
+        token: credential.accessToken,
+      }).catch(() => null);
+      if (!answer?.ok || answer.kind !== 'refs') return { ...empty, error: 'unreachable' };
+      result = answer.refs;
+    } else {
+      result = await fetchRefs({ host, repoPath: parsed.path, credential: null });
+    }
     if (!result.ok) return { ...empty, error: result.error };
     return { ...result.advertisement, error: null };
   },

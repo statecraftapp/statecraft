@@ -7,7 +7,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { FULL_CLONE_NOTE, runGitShallow, updateCachedCheckout } from '../repoIngest/git';
+import { checkHttpTokenHost, FULL_CLONE_NOTE, runGitShallow, updateCachedCheckout } from '../repoIngest/git';
 
 function tempDir(prefix: string): string {
   return mkdtempSync(path.join(tmpdir(), prefix));
@@ -71,6 +71,34 @@ test('a clone from a dumb-http server runs again without --depth and says so', a
   await updateCachedCheckout(dir, { cloneUrl: url, canonicalUrl: url, ref: 'main', tokenOpts: [], notes: again });
   assert.equal(readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'two');
   assert.deepEqual(again, [FULL_CLONE_NOTE]);
+  rmSync(path.dirname(dir), { recursive: true, force: true });
+});
+
+test('a clone that carries a token over http connects to the address that was checked', async (t) => {
+  const work = tempDir('sc-pin-work-');
+  const served = tempDir('sc-pin-served-');
+  execFileSync('git', ['-C', work, 'init', '--quiet', '-b', 'main']);
+  writeFileSync(path.join(work, 'a.txt'), 'pinned');
+  execFileSync('git', ['-C', work, 'add', '.']);
+  execFileSync('git', ['-C', work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'one']);
+  const bare = path.join(served, 'repo.git');
+  execFileSync('git', ['clone', '--quiet', '--bare', work, bare]);
+  execFileSync('git', ['-C', bare, 'update-server-info']);
+  const server = await serveFiles(served);
+  t.after(async () => {
+    await server.close();
+    for (const d of [work, served]) rmSync(d, { recursive: true, force: true });
+  });
+  // `git.pin.invalid` has no DNS entry, so the clone works only if git uses
+  // the address the check found.
+  const port = new URL(server.url).port;
+  const host = `http://git.pin.invalid:${port}`;
+  const checked = await checkHttpTokenHost(host, async () => ['127.0.0.1']);
+  assert.equal(checked.refusal, null);
+  const dir = path.join(tempDir('sc-pin-clone-'), 'checkout');
+  const url = `${host}/repo.git`;
+  await updateCachedCheckout(dir, { cloneUrl: url, canonicalUrl: url, ref: 'main', tokenOpts: checked.gitOpts });
+  assert.equal(readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'pinned');
   rmSync(path.dirname(dir), { recursive: true, force: true });
 });
 

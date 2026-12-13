@@ -15,7 +15,15 @@
 // dispatches between the two.
 
 import { v } from 'convex/values';
-import { action, internalAction, internalMutation, internalQuery, mutation, query } from './_generated/server';
+import {
+  action,
+  internalAction,
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+  type ActionCtx,
+} from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { auth } from './auth';
@@ -25,21 +33,15 @@ import { encryptConnectionSecret } from './lib/gitConnectionSecrets';
 import {
   checkGitHostForSsrf,
   checkGitHostTokenTransport,
-  gitHostBaseUrl,
   gitHostOptions,
   normalizeGitHost,
 } from './lib/ssrfGuard';
 import { githubApiUrl, githubHost, gitlabHost, gitlabUrl } from './lib/providerUrls';
 import { parseRepoPath } from './lib/repoPath';
 import { generateOAuthState } from './lib/oauthState';
-import {
-  parseGitlabTokenSelf,
-  type CredentialScheme,
-} from './lib/repoCredential';
-import { fetchRefAdvertisement } from './lib/refAdvertisement';
+import { probeGitlabIdentity, type StoredAuthScheme } from './lib/gitHostProbes';
 import { findGithubTokenConnection, resolveConnectionAccessToken } from './lib/gitCredential';
-
-type StoredAuthScheme = Extract<CredentialScheme, 'oauth2' | 'basic' | 'bearer'>;
+import { runOnWorker, throwWorkerFailure } from './gitHostRequests';
 
 const PROVIDER = v.union(v.literal('gitlab'), v.literal('generic'));
 const AUTH_SCHEME = v.union(v.literal('oauth2'), v.literal('basic'), v.literal('bearer'));
@@ -57,8 +59,11 @@ export type GitProvider = 'gitlab' | 'generic';
 // -----------------------------------------------------------------------------
 
 function requireSafeHost(rawHost: string): string {
-  // A stored credential is a token, which an SSH address cannot carry, and
-  // which goes over http only to a loopback or private address.
+  // A stored credential is a token, which an SSH address cannot carry. Over
+  // http it goes only to a private address. This string check refuses an http
+  // host that is a public IP address. A name such as `http://git.corp:3000`
+  // passes, because the worker sends every request that carries the token and
+  // refuses the host unless all its addresses are private.
   const ssrf = checkGitHostForSsrf(rawHost, { ...gitHostOptions(process.env), allowSsh: false });
   const check = ssrf.ok ? checkGitHostTokenTransport(rawHost) : ssrf;
   if (!check.ok) {
@@ -113,6 +118,9 @@ function requireRepoPath(raw: string, field: string): string {
 //     needs only `download_code`, which is the floor for any useful token here.
 //   What may the token do: `personal_access_tokens/self`, best-effort. See
 //     `introspectGitlabToken`.
+//
+// The worker sends all 3 requests, because they carry the token
+// (`lib/gitHostProbes.checkGitCredential`, queued by `gitHostRequests.ts`).
 // -----------------------------------------------------------------------------
 
 interface VerifiedCredential {
@@ -126,163 +134,16 @@ interface VerifiedCredential {
   externalUsername?: string;
 }
 
-async function safeFetch(host: string, url: string, init: RequestInit): Promise<Response> {
-  try {
-    return await fetch(url, init);
-  } catch {
-    return throwAppError('EXTERNAL_SERVICE', {
-      resource: 'git-connection',
-      hint: 'host-unreachable',
-      message: `Couldn't reach ${host}. Check the host is right and that the Statecraft server can reach it.`,
-    });
-  }
-}
-
-// For the two enrichment probes only. A network failure there means "don't
-// know" rather than a reason to refuse a credential we have already proved
-// works, so they cannot use `safeFetch`, which throws. That behaviour is right
-// for verification and wrong here.
-async function tryFetch(url: string, init: RequestInit): Promise<Response | null> {
-  try {
-    return await fetch(url, init);
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Who does this token belong to? Best-effort; nothing depends on the answer.
- *
- * `/api/v4/user` answers for legacy PATs (`PRIVATE-TOKEN`), OAuth access tokens
- * (`Bearer`), and any fine-grained token carrying `read_user`. It gives a nicer
- * connection label than the bare host, and confirms the host is a GitLab.
- *
- * It does not verify the credential: a fine-grained token scoped to one project
- * can clone perfectly while 403ing here. Null means there is no identity to
- * show, never that the token is bad.
- */
-async function probeGitlabIdentity(
-  host: string,
-  token: string,
-): Promise<{ label: string; externalUserId?: string; externalUsername?: string } | null> {
-  const attempts: Array<Record<string, string>> = [
-    { 'private-token': token },
-    { authorization: `Bearer ${token}` },
-  ];
-  for (const headers of attempts) {
-    const res = await tryFetch(`${gitHostBaseUrl(host)}/api/v4/user`, { headers });
-    if (!res?.ok) continue;
-    const json = (await res.json().catch(() => null)) as {
-      id?: number;
-      username?: string;
-      name?: string;
-    } | null;
-    if (!json?.username) continue;
-    return {
-      label: json.username,
-      externalUserId: json.id != null ? String(json.id) : undefined,
-      externalUsername: json.username,
-    };
-  }
-  return null;
-}
-
-/**
- * What is this token allowed to do?
- *
- * `GET /personal_access_tokens/self` reports `scopes[]` for a legacy token and
- * `granular_scopes[].permissions` for a fine-grained one (the latter added in
- * GitLab 19.2). We ask rather than assume: the previous code stored every PAT
- * as write-capable because "we can't introspect that portably", which is no
- * longer true, and which since fine-grained tokens exist would let a genuinely
- * read-only token sail through the write gate and 403 mid-run.
- *
- * Returning null is the normal case, not an error. Introspection is itself
- * permission-gated (`Personal Access Token: Read` on the User boundary), absent
- * before 19.2, and meaningless off GitLab. Callers must read null as "unknown"
- * and fall back, never as "this token has no permissions".
- */
-async function introspectGitlabToken(
-  host: string,
-  token: string,
-): Promise<{ scope: 'read' | 'write'; permissions: string[] } | null> {
-  const attempts: Array<Record<string, string>> = [
-    { 'private-token': token },
-    { authorization: `Bearer ${token}` },
-  ];
-  for (const headers of attempts) {
-    const res = await tryFetch(`${gitHostBaseUrl(host)}/api/v4/personal_access_tokens/self`, {
-      headers: { ...headers, accept: 'application/json' },
-    });
-    if (!res?.ok) continue;
-    const self = (await res.json().catch(() => null)) as { id?: number } | null;
-
-    // `/self` answers "which token is this" but not "what may it do".
-    // Measured on gitlab.com 2026-07-22: for a fine-grained token it returns
-    // `scopes: ['granular'], granular: true` and omits `granular_scopes`
-    // altogether, while `GET /personal_access_tokens/:id` returns the same row
-    // with the permission list. Reading the grant off `/self` alone learns
-    // nothing about permissions on the exact tokens this exists to serve. One
-    // extra request, at connect only, and only when `/self` answered.
-    let body: unknown = self;
-    if (typeof self?.id === 'number') {
-      const byId = await tryFetch(`${gitHostBaseUrl(host)}/api/v4/personal_access_tokens/${self.id}`, {
-        headers: { ...headers, accept: 'application/json' },
-      });
-      if (byId?.ok) body = (await byId.json().catch(() => null)) ?? self;
-    }
-
-    const parsed = parseGitlabTokenSelf(body);
-    if (parsed) return parsed;
-  }
-  return null;
-}
-
-// Any git host: the smart-HTTP ref-discovery endpoint every server implements.
-// We send the same Basic credentials git would derive from the URL userinfo.
-// `fetchRefAdvertisement` derives them via the shared `userinfoUserFor`, so the
-// two cannot drift, which makes this a true dress rehearsal for the clone
-// rather than a plausible-looking check.
-//
-// This is the only thing that verifies a credential, on every host including
-// GitLab. On a fine-grained token it needs exactly `Code: Download`, which is
-// the floor for any token that's any use to us at all.
-//
-// The request itself now lives in `lib/refAdvertisement.ts`, shared with the
-// branch pickers (`gitRefs.listGitRefs`): same endpoint, same auth derivation,
-// one copy. What stays here is the connect-time reaction to a network failure:
-// unreachable has to throw and name the host, because this call decides whether
-// to store a credential at all. A picker, asking the same question, just shows a
-// shorter list.
-async function probeGitSmartHttp(
-  host: string,
-  repoPath: string,
-  scheme: StoredAuthScheme,
-  username: string | undefined,
-  token: string,
-): Promise<boolean> {
-  const res = await fetchRefAdvertisement({
-    host,
-    repoPath,
-    credential: { accessToken: token, scheme, username },
-  });
-  if (!res.ok && res.error === 'unreachable') {
-    return throwAppError('EXTERNAL_SERVICE', {
-      resource: 'git-connection',
-      hint: 'host-unreachable',
-      message: `Couldn't reach ${host}. Check the host is right and that the Statecraft server can reach it.`,
-    });
-  }
-  return res.ok;
-}
-
-async function verifyCredential(args: {
-  host: string;
-  token: string;
-  provider: GitProvider;
-  tokenUsername?: string;
-  repoPath: string;
-}): Promise<VerifiedCredential & { grantedScope: 'read' | 'write'; grantedPermissions?: string[] }> {
+async function verifyCredential(
+  ctx: ActionCtx,
+  args: {
+    host: string;
+    token: string;
+    provider: GitProvider;
+    tokenUsername?: string;
+    repoPath: string;
+  },
+): Promise<VerifiedCredential & { grantedScope: 'read' | 'write'; grantedPermissions?: string[] }> {
   // The scheme follows from the provider, and decides the clone URL's userinfo
   // user, so it has to be settled before the probe, which must authenticate
   // identically.
@@ -290,15 +151,22 @@ async function verifyCredential(args: {
   const authScheme: StoredAuthScheme =
     args.provider === 'gitlab' ? 'oauth2' : tokenUsername ? 'basic' : 'bearer';
 
-  const ok = await probeGitSmartHttp(
-    args.host,
-    args.repoPath,
-    authScheme,
-    tokenUsername,
-    args.token,
-  );
-  if (!ok) {
-    throwAppError('VALIDATION', {
+  const result = await runOnWorker(ctx, {
+    kind: 'verify',
+    target: args.host,
+    repoPath: args.repoPath,
+    scheme: authScheme,
+    username: tokenUsername,
+    provider: args.provider,
+    token: args.token,
+  });
+  if (!result.ok) throwWorkerFailure(result, args.host);
+  const check = result.kind === 'verify' ? result.check : null;
+  if (check && !check.ok && check.error === 'unreachable') {
+    throwWorkerFailure({ ok: false, reason: 'unreachable', message: '' }, args.host);
+  }
+  if (!check?.ok) {
+    return throwAppError('VALIDATION', {
       resource: 'git-connection',
       hint: 'token-invalid',
       message:
@@ -309,35 +177,24 @@ async function verifyCredential(args: {
     });
   }
 
-  // Everything below is enrichment. None of it can fail the connect.
-  //
-  // The identity probe runs on every host rather than only the ones the user
-  // called GitLab, because it is the one direction detection may move in: a
-  // host answering `/api/v4/user` with a GitLab user object is a GitLab, and
-  // recording that unlocks merge requests. That covers a self-hosted instance at
-  // `git.acme.com`, which the form defaults to "another git server" because of
-  // its name. The reverse does not hold: a silent `/user` is the expected shape
-  // of a well-scoped fine-grained token rather than evidence against the user's
-  // own answer.
-  const identity = await probeGitlabIdentity(args.host, args.token);
+  // A host that answers GitLab's `/user` is a GitLab, which unlocks merge
+  // requests. The reverse does not hold: a silent `/user` is the expected
+  // shape of a well-scoped fine-grained token.
+  const identity = check.identity;
   const provider: GitProvider = identity ? 'gitlab' : args.provider;
-  const introspected = provider === 'gitlab' ? await introspectGitlabToken(args.host, args.token) : null;
+  const introspected = provider === 'gitlab' ? check.grant : null;
 
   return {
     provider,
     // Whatever the provider turns out to be, the scheme stays the one the probe
-    // just succeeded with. It is what was proved to work; deriving it from an
-    // upgraded provider afterwards would hand the clone a userinfo user nothing
-    // ever tested.
+    // just succeeded with. It is what was proved to work.
     authScheme,
     label: identity?.label ?? args.host,
     externalUserId: identity?.externalUserId,
     externalUsername: identity?.externalUsername,
-    // Unknown means 'write', which is what this stored before introspection
-    // existed. An over-granted token still fails visibly at the API with
-    // `forbidden_needs_write`, while a wrongly-inferred 'read' blocks a
-    // working token at create time with nothing the user can do about it, so
-    // defaulting to 'write' when unknown avoids the costlier failure.
+    // Unknown means 'write'. An over-granted token still fails visibly at the
+    // API with `forbidden_needs_write`, while a wrongly-inferred 'read' blocks
+    // a working token with nothing the user can do about it.
     grantedScope: introspected?.scope ?? 'write',
     grantedPermissions: introspected?.permissions.length ? introspected.permissions : undefined,
   };
@@ -382,7 +239,7 @@ export const addPatConnection = action({
     const host = requireSafeHost(args.host);
     const repoPath = requireRepoPath(args.repoPath, 'Repository');
 
-    const verified = await verifyCredential({
+    const verified = await verifyCredential(ctx, {
       host,
       token,
       provider: args.provider,
@@ -967,7 +824,9 @@ export const _completeGitlabConnect = internalAction({
     // tiers include `read_api`, which covers `/user`. A silent identity endpoint
     // here means the exchange returned something we cannot use rather than a
     // narrowly-scoped token.
-    const identity = await probeGitlabIdentity(gitlabHost(), accessToken);
+    // The operator's own GitLab (`GITLAB_URL`), as part of the OAuth sign-in,
+    // so this request stays in Convex with the code exchange.
+    const identity = await probeGitlabIdentity(gitlabHost(), accessToken, (url, init) => fetch(url, init));
     if (!identity) {
       throwAppError('EXTERNAL_SERVICE', {
         resource: 'git-connection',
@@ -1041,42 +900,13 @@ export const listGitlabProjects = action({
     }
     const token = await resolveConnectionAccessToken(ctx, connection);
     if (!token) return { connected: false, projects: [] };
-
-    const projects: Array<{ fullName: string; private: boolean; language: string | null }> = [];
-    for (let page = 1; page <= GITLAB_PROJECT_PAGE_CAP; page++) {
-      const u = new URL(`${gitHostBaseUrl(host)}/api/v4/projects`);
-      u.searchParams.set('membership', 'true');
-      u.searchParams.set('simple', 'true');
-      u.searchParams.set('order_by', 'last_activity_at');
-      u.searchParams.set('per_page', '100');
-      u.searchParams.set('page', String(page));
-      const res = await safeFetch(host, u.toString(), {
-        headers: { authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) break;
-      const rows = (await res.json().catch(() => null)) as Array<{
-        path_with_namespace?: string;
-        visibility?: string;
-      }> | null;
-      if (!rows?.length) break;
-      for (const r of rows) {
-        if (!r.path_with_namespace) continue;
-        projects.push({
-          fullName: r.path_with_namespace,
-          // The combobox's only visual distinction. GitLab's `internal`
-          // visibility is neither public nor private; grouping it with private
-          // is the honest read, since it isn't world-readable.
-          private: r.visibility !== 'public',
-          language: null,
-        });
-      }
-      if (rows.length < 100) break;
-    }
-    return { connected: true, projects };
+    // The worker sends the request, because it carries the token.
+    const result = await runOnWorker(ctx, { kind: 'gitlabProjects', target: host, token });
+    if (!result.ok) throwWorkerFailure(result, host);
+    return { connected: true, projects: result.kind === 'gitlabProjects' ? result.projects : [] };
   },
 });
 
-const GITLAB_PROJECT_PAGE_CAP = 5;
 
 // -----------------------------------------------------------------------------
 // GitHub personal access token.
@@ -1094,15 +924,6 @@ const GITLAB_PROJECT_PAGE_CAP = 5;
 // permission fails at the API with `forbidden_needs_write`.
 // -----------------------------------------------------------------------------
 
-function githubHeaders(token: string): Record<string, string> {
-  return {
-    authorization: `Bearer ${token}`,
-    accept: 'application/vnd.github+json',
-    'x-github-api-version': '2022-11-28',
-    'user-agent': 'statecraft',
-  };
-}
-
 export const addGithubTokenConnection = action({
   args: { token: v.string() },
   handler: async (ctx, args): Promise<{ id: Id<'gitConnections'>; label: string }> => {
@@ -1115,23 +936,25 @@ export const addGithubTokenConnection = action({
       });
     }
     const { userId } = await ctx.runQuery(internal.users.requireAuthedUser, {});
-    const res = await safeFetch(githubHost(), `${githubApiUrl()}/user`, { headers: githubHeaders(token) });
-    if (res.status === 401 || res.status === 403) {
+    // The worker sends the request, because it carries the token.
+    const result = await runOnWorker(ctx, { kind: 'githubUser', target: githubApiUrl(), token });
+    if (!result.ok) throwWorkerFailure(result, githubHost());
+    const user = result.kind === 'githubUser' ? result.user : { status: 0 };
+    if (user.status === 401 || user.status === 403) {
       throwAppError('VALIDATION', {
         resource: 'git-connection',
         hint: 'token-invalid',
         message: 'GitHub did not accept that token. Check it has not expired, then paste it again.',
       });
     }
-    if (!res.ok) {
+    if (user.status < 200 || user.status >= 300) {
       throwAppError('EXTERNAL_SERVICE', {
         resource: 'git-connection',
         hint: 'github-unavailable',
-        message: `GitHub returned an error (HTTP ${res.status}). Try again in a minute.`,
+        message: `GitHub returned an error (HTTP ${user.status}). Try again in a minute.`,
       });
     }
-    const json = (await res.json().catch(() => null)) as { id?: number; login?: string } | null;
-    const login = json?.login;
+    const login = user.login;
     if (!login) {
       throwAppError('EXTERNAL_SERVICE', {
         resource: 'git-connection',
@@ -1145,7 +968,7 @@ export const addGithubTokenConnection = action({
       {
         userId,
         label: login,
-        externalUserId: json?.id != null ? String(json.id) : undefined,
+        externalUserId: user.id != null ? String(user.id) : undefined,
         externalUsername: login,
         ciphertext,
         iv,
@@ -1256,32 +1079,12 @@ export const listGithubTokenRepos = action({
     if (!row || row.requiresReconnect) return [];
     const token = await resolveConnectionAccessToken(ctx, row);
     if (!token) return [];
-    const repos: Array<{ fullName: string; private: boolean; language: string | null }> = [];
-    for (let page = 1; page <= GITHUB_REPO_PAGE_CAP; page++) {
-      const u = new URL(`${githubApiUrl()}/user/repos`);
-      u.searchParams.set('per_page', '100');
-      u.searchParams.set('sort', 'pushed');
-      u.searchParams.set('page', String(page));
-      const res = await safeFetch(githubHost(), u.toString(), { headers: githubHeaders(token) });
-      if (res.status === 401) {
-        await ctx.runMutation(internal.gitConnections._markRequiresReconnect, { id: row._id });
-        break;
-      }
-      if (!res.ok) break;
-      const rows = (await res.json().catch(() => null)) as Array<{
-        full_name?: string;
-        private?: boolean;
-        language?: string | null;
-      }> | null;
-      if (!rows?.length) break;
-      for (const r of rows) {
-        if (!r.full_name) continue;
-        repos.push({ fullName: r.full_name, private: !!r.private, language: r.language ?? null });
-      }
-      if (rows.length < 100) break;
+    // The worker sends the request, because it carries the token.
+    const result = await runOnWorker(ctx, { kind: 'githubRepos', target: githubApiUrl(), token });
+    if (!result.ok || result.kind !== 'githubRepos') return [];
+    if (result.listing.unauthorized) {
+      await ctx.runMutation(internal.gitConnections._markRequiresReconnect, { id: row._id });
     }
-    return repos;
+    return result.listing.repos;
   },
 });
-
-const GITHUB_REPO_PAGE_CAP = 5;

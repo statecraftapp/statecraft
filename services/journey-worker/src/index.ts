@@ -54,6 +54,7 @@ import { recordFailure } from './failRun.js';
 import { removeLeftoverClones, runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
 import { subscribeToQueue, Wakeup } from './claimSignal.js';
 import { runDsHealthChecks } from './dsHealth.js';
+import { runGitHostRequests } from './gitHostRequests/processor.js';
 
 // How long the claim has to keep failing before it is worth an alert.
 const CLAIM_ESCALATE_AFTER_MS = 5 * 60_000;
@@ -167,6 +168,15 @@ async function main() {
           serviceToken: config.serviceToken,
           isShuttingDown: () => shutdown,
         });
+
+  // Requests that carry a git access token, which Convex queues for the
+  // worker because only the worker can check a host's addresses first.
+  const gitHostRequests = runGitHostRequests({
+    convexUrl: config.convexUrl,
+    raw: convex.raw,
+    serviceToken: config.serviceToken,
+    isShuttingDown: () => shutdown,
+  }).catch((err) => log.errorWithCause('git host requests stopped', err));
 
   // Wake the claim loop when the queue changes, a run finishes, or a shutdown
   // signal arrives. `claimFallbackMs` bounds the wait if none of these fire.
@@ -460,7 +470,7 @@ async function main() {
     );
   }
   stopAllDevServers();
-  await Promise.race([Promise.all([hosting, dsHealth]), sleep(1000)]);
+  await Promise.race([Promise.all([hosting, dsHealth, gitHostRequests]), sleep(1000)]);
   log.info('exit');
   process.exit(0);
 }

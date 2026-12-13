@@ -183,14 +183,27 @@ export function checkGitHostForSsrf(rawHost: string, opts: SsrfOptions = {}): Ss
 /**
  * May Statecraft send an access token to this git host? Over https, yes. Over
  * http the token can be read on the way, so only to a loopback or private
- * address (`isPrivateHost`). This is a string check: a hostname that is not
- * obviously private is refused. The worker re-checks the addresses an http host
- * resolves to before git runs (`services/journey-worker/src/repoIngest/git.ts`).
+ * address (`isPrivateHost`).
+ *
+ * This is a string check, so it can only refuse an http host that is a public
+ * IP address, such as `http://203.0.113.5`. A name, such as
+ * `http://git.corp:3000`, passes. Only the worker sends a token, and it refuses
+ * an http host unless every address the name resolves to is private: for a
+ * clone in `services/journey-worker/src/repoIngest/git.ts`, and for every
+ * other request in `services/journey-worker/src/gitHostRequests/`.
  */
 export function checkGitHostTokenTransport(rawHost: string): SsrfCheck {
   const parts = parseGitHost(rawHost);
-  if (!parts || parts.transport !== 'http' || isPrivateHost(parts.hostname)) return { ok: true };
+  if (!parts || parts.transport !== 'http' || !isIpLiteral(parts.hostname) || isPrivateHost(parts.hostname)) {
+    return { ok: true };
+  }
   return { ok: false, reason: 'insecure_http', message: insecureHttpTokenMessage(parts.hostname) };
+}
+
+/** True for an IPv4 address or a bracketed or bare IPv6 address. */
+export function isIpLiteral(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, '');
+  return parseIpv4(h) !== null || h.includes(':');
 }
 
 /** Why a token is not sent to an http host with a public address. */

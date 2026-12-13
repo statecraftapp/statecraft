@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { httpTokenRefusal } from '../repoIngest/git.js';
+import { checkHttpTokenHost, httpTokenRefusal } from '../repoIngest/git.js';
 
 const resolvesTo = (addresses: string[]) => async () => addresses;
 const fails = async (): Promise<string[]> => {
@@ -31,4 +31,20 @@ test('a token never goes over http to a public address', async () => {
     const refusal = await httpTokenRefusal(host, resolve);
     assert.match(refusal ?? '', /uses http, so Statecraft will not send your access token/, host);
   }
+});
+
+test('git connects to the checked address and follows no redirect when a token goes over http', async () => {
+  assert.deepEqual(await checkHttpTokenHost('http://gitea:3000', resolvesTo(['192.168.1.20'])), {
+    refusal: null,
+    gitOpts: ['-c', 'http.followRedirects=false', '-c', 'http.curloptResolve=gitea:3000:192.168.1.20'],
+  });
+  assert.deepEqual((await checkHttpTokenHost('http://git.corp', resolvesTo(['fd00::5']))).gitOpts, [
+    '-c',
+    'http.followRedirects=false',
+    '-c',
+    'http.curloptResolve=git.corp:80:[fd00::5]',
+  ]);
+  // An address needs no pin, and https needs neither option.
+  assert.deepEqual((await checkHttpTokenHost('http://10.0.0.5:8080', fails)).gitOpts, ['-c', 'http.followRedirects=false']);
+  assert.deepEqual(await checkHttpTokenHost('https://git.example.com', fails), { refusal: null, gitOpts: [] });
 });

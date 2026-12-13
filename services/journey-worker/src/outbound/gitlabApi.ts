@@ -25,7 +25,11 @@
 // `.claude/docs/git-hosts.md`.
 
 import type { WriteEntry, PrRef, IssueRef } from './githubApi.js';
-import { gitHostBaseUrl } from '../../../../convex/lib/ssrfGuard.js';
+import { gitHostBaseUrl, gitHostOptions } from '../../../../convex/lib/ssrfGuard.js';
+import { guardedFetch as guarded } from '../gitHostRequests/guardedFetch.js';
+
+const guardedFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) =>
+  guarded(url, init, { ssrf: gitHostOptions(process.env) });
 
 export class GitlabApiError extends Error {
   constructor(
@@ -49,7 +53,9 @@ async function glFetch(
   accessToken: string,
   body?: unknown,
 ): Promise<unknown> {
-  const res = await fetch(url, {
+  // The token goes only to an address the guard checked: over http, a private
+  // one. See `gitHostRequests/guardedFetch.ts`.
+  const res = await guardedFetch(url, {
     method,
     headers: {
       authorization: `Bearer ${accessToken}`,

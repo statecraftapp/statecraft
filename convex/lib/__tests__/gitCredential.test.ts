@@ -98,19 +98,19 @@ test('a suspended server installation is not used', async () => {
 test('a stored token is never handed out for an http host with a public address', async () => {
   const connection = {
     _id: 'conn:1',
-    host: 'http://git.example.com',
+    host: 'http://203.0.113.5',
     provider: 'generic',
     authScheme: 'basic',
     requiresReconnect: false,
   };
   const { ctx } = fakeActionCtx({ 'gitConnections:_findForUser': connection });
-  const ref = { kind: 'git' as const, host: 'http://git.example.com', repoPath: 'acme/ui' };
+  const ref = { kind: 'git' as const, host: 'http://203.0.113.5', repoPath: 'acme/ui' };
   const cred = await resolveRepoCredential(ctx, ME, ref, READ);
   assert.equal(cred?.requiresReconnect, true);
   assert.equal(cred && 'reason' in cred ? cred.reason : null, 'insecure_http');
 });
 
-test('http hosts on loopback and private addresses may carry a token, public ones may not', () => {
+test('http hosts on private addresses may carry a token, public addresses may not', () => {
   const allowed = [
     'http://localhost:3000',
     'http://127.0.0.1',
@@ -119,9 +119,14 @@ test('http hosts on loopback and private addresses may carry a token, public one
     'http://git.corp.internal',
     'https://git.example.com',
     'gitlab.com',
+    // A name passes this string check. The worker resolves it and refuses it
+    // unless every address is private.
+    'http://gitea:3000',
+    'http://git.corp:8080',
+    'http://git.example.com',
   ];
   for (const host of allowed) assert.equal(checkGitHostTokenTransport(host).ok, true, host);
-  for (const host of ['http://git.example.com', 'http://8.8.8.8', 'http://gitea:3000']) {
+  for (const host of ['http://8.8.8.8', 'http://203.0.113.5:3000', 'http://[2606:4700::1111]']) {
     const check = checkGitHostTokenTransport(host);
     assert.equal(check.ok, false, host);
     assert.equal(check.reason, 'insecure_http');

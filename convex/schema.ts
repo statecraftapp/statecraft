@@ -1309,6 +1309,36 @@ export default defineSchema({
     createdAt: v.number(),
   }).index('by_state', ['state']),
 
+  // Requests that send a git access token to a git host, waiting for the
+  // worker to run them (`convex/gitHostRequests.ts`). Convex cannot look up a
+  // host's address before it connects, so the worker sends these. A row lives
+  // for the length of one request. The token is encrypted with the
+  // `gitConnections` key and is never in `result`.
+  gitHostRequests: defineTable({
+    kind: v.union(
+      v.literal('verify'),
+      v.literal('gitlabProjects'),
+      v.literal('githubUser'),
+      v.literal('githubRepos'),
+      v.literal('refs'),
+    ),
+    /** The git host or GitHub API address the request goes to. No token. */
+    target: v.string(),
+    repoPath: v.optional(v.string()),
+    scheme: v.optional(v.union(v.literal('x-access-token'), v.literal('oauth2'), v.literal('basic'), v.literal('bearer'))),
+    username: v.optional(v.string()),
+    provider: v.optional(v.union(v.literal('gitlab'), v.literal('generic'))),
+    ciphertext: v.string(),
+    iv: v.string(),
+    status: v.union(v.literal('queued'), v.literal('running'), v.literal('done')),
+    /** What the worker found. Never holds the token. */
+    result: v.optional(v.any()),
+    createdAt: v.number(),
+    claimedAt: v.optional(v.number()),
+  })
+    .index('by_status', ['status', 'createdAt'])
+    .index('by_created', ['createdAt']),
+
   // Credentials for git hosts other than GitHub (issue #207): gitlab.com,
   // self-hosted GitLab, Gitea, Bitbucket, any HTTPS remote.
   //

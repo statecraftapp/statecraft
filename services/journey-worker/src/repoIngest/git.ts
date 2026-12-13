@@ -206,28 +206,44 @@ export async function hostResolvesPrivate(
   }
 }
 
+type Resolve = (hostname: string) => Promise<string[]>;
+const systemResolve: Resolve = async (h) => (await lookup(h, { all: true })).map((a) => a.address);
+
 /**
  * Why an access token must not go to this host, or null when it may. Over
  * http a token can be read on the way, so it goes only to a host whose every
  * address, resolved now, is loopback or private (`isPrivateHost`). https and
  * SSH hosts return null. A host that does not resolve is refused.
  */
-export async function httpTokenRefusal(
+export async function httpTokenRefusal(host: string, resolve: Resolve = systemResolve): Promise<string | null> {
+  return (await checkHttpTokenHost(host, resolve)).refusal;
+}
+
+/**
+ * `httpTokenRefusal`, plus the git options that make git connect to the
+ * address that was checked (`http.curloptResolve`) and not follow a redirect
+ * elsewhere (`http.followRedirects`). Without them, git would look the name up
+ * again, and a name that changed in between could take the token to a public
+ * address. The options are empty for https and SSH hosts. Exported for tests.
+ */
+export async function checkHttpTokenHost(
   host: string,
-  resolve: (hostname: string) => Promise<string[]> = async (h) =>
-    (await lookup(h, { all: true })).map((a) => a.address),
-): Promise<string | null> {
+  resolve: Resolve = systemResolve,
+): Promise<{ refusal: string | null; gitOpts: string[] }> {
   const parts = parseGitHost(host);
-  if (!parts || parts.transport !== 'http') return null;
+  if (!parts || parts.transport !== 'http') return { refusal: null, gitOpts: [] };
   const h = parts.hostname.replace(/^\[|\]$/g, '');
-  let addresses: string[];
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) {
-    addresses = [h];
-  } else {
-    addresses = await resolve(h).catch(() => []);
+  const literal = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':');
+  const addresses = literal ? [h] : await resolve(h).catch(() => []);
+  if (addresses.length === 0 || !addresses.every((a) => isPrivateHost(a))) {
+    return { refusal: insecureHttpTokenMessage(parts.hostname), gitOpts: [] };
   }
-  if (addresses.length > 0 && addresses.every((a) => isPrivateHost(a))) return null;
-  return insecureHttpTokenMessage(parts.hostname);
+  const gitOpts = ['-c', 'http.followRedirects=false'];
+  if (!literal) {
+    const address = addresses[0].includes(':') ? `[${addresses[0]}]` : addresses[0];
+    gitOpts.push('-c', `http.curloptResolve=${h}:${parts.port || '80'}:${address}`);
+  }
+  return { refusal: null, gitOpts };
 }
 
 export async function shallowCloneRepo(args: {
@@ -276,16 +292,18 @@ export async function shallowCloneRepo(args: {
   }
   // A token goes over http only to loopback and private addresses. Checked on
   // the addresses the host resolves to now, right before git runs.
+  let pinOpts: string[] = [];
   if (hadToken) {
-    const refusal = await httpTokenRefusal(host);
-    if (refusal) throw new RepoCloneError(refusal, 'blocked_host');
+    const checked = await checkHttpTokenHost(host);
+    if (checked.refusal) throw new RepoCloneError(checked.refusal, 'blocked_host');
+    pinOpts = checked.gitOpts;
   }
 
   const canonicalUrl = canonicalCloneUrl(host, repoPath);
   const cloneUrl = buildCloneUrl({ host, repoPath, credential });
   // With a credential in the URL, keep the user's credential helpers out of it
   // (Local mode), so a helper never stores the token.
-  const tokenOpts = hadToken ? ['-c', 'credential.helper='] : [];
+  const tokenOpts = hadToken ? ['-c', 'credential.helper=', ...pinOpts] : [];
 
   // The kept clone for this repository, when no other run holds it.
   const cached = useCache ? await acquireRepoCheckout(host, repoPath).catch(() => null) : null;
