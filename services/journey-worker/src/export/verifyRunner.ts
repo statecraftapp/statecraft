@@ -3,7 +3,13 @@
 // lifecycle scripts by default since they are arbitrary code, then the verify
 // commands the repo or the handoff declares, returning the first failure
 // classified. With no declared command it skips, and installs nothing. It runs
-// only in a temporary clone or copy, never in the user's own folder. `spawnAndCollect` /
+// only in a temporary clone or copy, never in the user's own folder.
+//
+// The package manager and the Node follow the daemon's rules: Corepack only
+// when it is needed and installed, and the `node:` block's version, run
+// through its manager when one is named. A missing tool stops verify with a
+// message, and with the command that installs it when there is one. Verify
+// never installs Corepack or Node itself. `spawnAndCollect` /
 // `stripAnsi` / `tailLines` are copied from dsImport/bundlerRunner.ts.
 
 import { spawn } from 'node:child_process';
@@ -128,6 +134,11 @@ export interface VerifyResult {
   classifiedError?: string;
   hint?: string;
   stderrTail?: string;
+  /**
+   * A command that fixes a missing tool, for the person to run on the machine
+   * that runs the Statecraft worker. Verify never runs it.
+   */
+  setupCommand?: { command: string; reason: string };
 }
 
 export type PackageManagerName = 'npm' | 'pnpm' | 'yarn' | 'bun';
@@ -155,6 +166,8 @@ export interface DeclaredPackageManager {
   installCommand?: string;
   /** Where the install runs: the repository root joined with `install.installCwd`. */
   installCwd: string;
+  /** Which declaration named the package manager. */
+  source: 'statecraft.yaml' | 'package.json' | 'installCommand';
 }
 
 export type PackageManagerResolution =
@@ -174,7 +187,7 @@ function parsePmSpec(raw: unknown): { pm: PackageManagerName; version?: string }
     : undefined;
 }
 
-async function readManifestInstall(repoRoot: string): Promise<Record<string, unknown>> {
+async function readManifestBlock(repoRoot: string, key: 'install' | 'node'): Promise<Record<string, unknown> | undefined> {
   for (const name of ['statecraft.yaml', 'statecraft.yml']) {
     let text: string;
     try {
@@ -183,14 +196,18 @@ async function readManifestInstall(repoRoot: string): Promise<Record<string, unk
       continue;
     }
     try {
-      const doc = parseYaml(text) as { install?: unknown } | null;
-      const install = doc?.install;
-      return install && typeof install === 'object' ? (install as Record<string, unknown>) : {};
+      const doc = parseYaml(text) as Record<string, unknown> | null;
+      const block = doc?.[key];
+      return block && typeof block === 'object' ? (block as Record<string, unknown>) : undefined;
     } catch {
-      return {};
+      return undefined;
     }
   }
-  return {};
+  return undefined;
+}
+
+async function readManifestInstall(repoRoot: string): Promise<Record<string, unknown>> {
+  return (await readManifestBlock(repoRoot, 'install')) ?? {};
 }
 
 /** Read the declared package manager for `repoRoot`. Fails with a message that names the folder. */
@@ -212,7 +229,7 @@ export async function resolveDeclaredPackageManager(repoRoot: string): Promise<P
       : undefined;
 
   const fromYaml = parsePmSpec(install.packageManager);
-  if (fromYaml) return { ok: true, declared: { ...fromYaml, installCommand, installCwd } };
+  if (fromYaml) return { ok: true, declared: { ...fromYaml, installCommand, installCwd, source: 'statecraft.yaml' } };
 
   let fromPackageJson: ReturnType<typeof parsePmSpec>;
   try {
@@ -223,14 +240,16 @@ export async function resolveDeclaredPackageManager(repoRoot: string): Promise<P
   } catch {
     fromPackageJson = undefined;
   }
-  if (fromPackageJson) return { ok: true, declared: { ...fromPackageJson, installCommand, installCwd } };
+  if (fromPackageJson) {
+    return { ok: true, declared: { ...fromPackageJson, installCommand, installCwd, source: 'package.json' } };
+  }
 
   if (installCommand) {
     // The command names the package manager the scripts run with, for
     // example `yarn install --immutable` or `corepack pnpm install`.
     const words = installCommand.split(/\s+/);
     const first = words[0] === 'corepack' ? words[1] : words[0];
-    return { ok: true, declared: { ...parsePmSpec(first), installCommand, installCwd } };
+    return { ok: true, declared: { ...parsePmSpec(first), installCommand, installCwd, source: 'installCommand' } };
   }
 
   return {
@@ -239,20 +258,252 @@ export async function resolveDeclaredPackageManager(repoRoot: string): Promise<P
   };
 }
 
+/** The command that installs Corepack. The same as `COREPACK_INSTALL` in `daemon/core/src/setup_command.rs`. */
+export const COREPACK_INSTALL = 'npm install -g corepack';
+
+export type PackageManagerRunner =
+  | { ok: true; bin: string; prefix: string[] }
+  | { ok: false; result: VerifyResult };
+
 /**
- * How to run the declared package manager. pnpm and Yarn run through
- * Corepack, so a version pinned in package.json or statecraft.yaml is the one
- * that runs, and a repo that runs Yarn through `yarnPath` works with no
- * global `yarn`. npm ships with Node. Bun has no Corepack support.
+ * How to run the declared package manager. The rules match the daemon's
+ * `resolve_toolchain` and `preflight_package_manager`:
+ *
+ * - `install.packageManager` with a version runs `corepack <pm>@<version>`.
+ *   Bun has no Corepack support, so it runs `bun`.
+ * - `install.packageManager` with no version runs the binary itself.
+ * - The `packageManager` field in package.json runs through Corepack when
+ *   Corepack runs, so the pinned version runs. Otherwise it runs the binary.
+ * - pnpm or Yarn whose binary does not run goes through Corepack.
+ * - npm ships with Node, so it runs as it is unless a version is declared.
+ *
+ * When Corepack is needed and does not run, verify stops and offers
+ * `npm install -g corepack`. It never installs Corepack itself.
+ *
+ * `runs(bin)` reports whether `<bin> --version` succeeds under the Node the
+ * build uses. It is only called when the answer changes the choice.
  */
-export function packageManagerCommand(declared: DeclaredPackageManager & { pm: PackageManagerName }): {
-  bin: string;
-  prefix: string[];
-} {
-  if (declared.pm === 'pnpm' || declared.pm === 'yarn') {
-    return { bin: 'corepack', prefix: [declared.version ? `${declared.pm}@${declared.version}` : declared.pm] };
+export async function choosePackageManagerRunner(
+  declared: DeclaredPackageManager & { pm: PackageManagerName },
+  runs: (bin: string) => Promise<boolean>,
+): Promise<PackageManagerRunner> {
+  const { pm, version, installCwd } = declared;
+  const corepack = (): { ok: true; bin: string; prefix: string[] } => ({
+    ok: true,
+    bin: 'corepack',
+    prefix: [version ? `${pm}@${version}` : pm],
+  });
+  const corepackMissing = (why: string): PackageManagerRunner => ({
+    ok: false,
+    result: {
+      ok: false,
+      phase: 'install',
+      classifiedError: 'corepack_missing',
+      hint: `${installCwd} uses ${pm}. ${why} Corepack is not installed for the Node this check uses, and Statecraft does not install it without asking. Run \`${COREPACK_INSTALL}\` on the machine that runs the Statecraft worker, then verify again.`,
+      setupCommand: { command: COREPACK_INSTALL, reason: `${pm} runs through Corepack, and Corepack is not installed.` },
+    },
+  });
+  const bare = { ok: true as const, bin: pm, prefix: [] };
+
+  if (pm === 'bun') {
+    if (await runs('bun')) return bare;
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        phase: 'install',
+        classifiedError: 'pm_missing',
+        hint: `${installCwd} uses Bun, and \`bun\` does not run on the machine that runs the Statecraft worker. Install Bun there, then verify again.`,
+      },
+    };
   }
-  return { bin: declared.pm, prefix: [] };
+
+  if (declared.source === 'statecraft.yaml' && version) {
+    if (await runs('corepack')) return corepack();
+    return corepackMissing(`statecraft.yaml asks for ${pm}@${version}, which runs through Corepack.`);
+  }
+  if (pm === 'npm') return bare;
+  if (declared.source === 'package.json' && (await runs('corepack'))) return corepack();
+  if (await runs(pm)) return bare;
+  if (await runs('corepack')) return corepack();
+  return corepackMissing(`\`${pm}\` does not run, so Statecraft would run it through Corepack.`);
+}
+
+// -- Node ---------------------------------------------------------------------
+
+export type VersionManagerName = 'nvm' | 'fnm' | 'volta';
+
+/** The `node:` block of statecraft.yaml. See `NodeBlock` in `daemon/core/src/node_manager.rs`. */
+export interface NodeBlock {
+  manager?: VersionManagerName;
+  version: string;
+}
+
+/**
+ * Read and check the `node:` block, with the daemon's rules. `version` is
+ * required. `manager` is optional. With a manager the version must be exact
+ * (`22.12.0`). Without one, `22` or `22.12` is accepted too.
+ */
+export async function readNodeBlock(
+  repoRoot: string,
+): Promise<{ ok: true; node?: NodeBlock } | { ok: false; message: string }> {
+  const raw = await readManifestBlock(repoRoot, 'node');
+  if (!raw) return { ok: true };
+  const version =
+    typeof raw.version === 'number' ? String(raw.version) : typeof raw.version === 'string' ? raw.version.trim() : '';
+  const managerRaw = typeof raw.manager === 'string' ? raw.manager.trim().toLowerCase() : '';
+  if (!version) {
+    return { ok: false, message: 'The `node:` block in statecraft.yaml needs `version`, for example `node: { version: 22.12.0 }`.' };
+  }
+  if (managerRaw && !['nvm', 'fnm', 'volta'].includes(managerRaw)) {
+    return { ok: false, message: `\`node.manager\` in statecraft.yaml must be nvm, fnm or volta. It is "${managerRaw}".` };
+  }
+  const exact = managerRaw ? /^\d+\.\d+\.\d+$/ : /^\d+(\.\d+){0,2}$/;
+  if (!exact.test(version)) {
+    return {
+      ok: false,
+      message: `\`node.version\` in statecraft.yaml must be a version such as 22.12.0${managerRaw ? '' : ', 22.12 or 22'}. It is "${version}".`,
+    };
+  }
+  return { ok: true, node: { version, ...(managerRaw ? { manager: managerRaw as VersionManagerName } : {}) } };
+}
+
+/** `22.12.0` matches `22.12.0`, `22.12` and `22`. The same as the daemon's `node_versions_match`. */
+export function nodeVersionsMatch(required: string, actual: string): boolean {
+  const req = required.replace(/^v/, '').split('.');
+  const act = actual.replace(/^v/, '').split('.');
+  return req.length <= act.length && req.every((part, i) => part === act[i]);
+}
+
+/** The command that installs `version` with `manager`. The same as the daemon's `install_command`. */
+export function nodeInstallCommand(manager: VersionManagerName, version: string): string {
+  switch (manager) {
+    case 'fnm':
+      return `fnm install ${version}`;
+    case 'volta':
+      return `volta fetch node@${version}`;
+    case 'nvm':
+      return `nvm install ${version}`;
+  }
+}
+
+export type NodeChoice =
+  | { ok: true; manager?: VersionManagerName; version?: string }
+  | { ok: false; result: VerifyResult };
+
+/**
+ * Which Node verify runs under, with the daemon's `choose_node` rules for the
+ * `node:` block. The Node on PATH is used when it is the block's version, or
+ * when there is no block. Otherwise the block's manager runs the version, but
+ * only when it is already installed. Statecraft never installs Node.
+ *
+ * `installed()` asks the manager. It is only called when the manager is used.
+ * It returns an error message when the manager cannot be run.
+ */
+export async function chooseVerifyNode(
+  node: NodeBlock | undefined,
+  running: string | undefined,
+  installed: (manager: VersionManagerName, version: string) => Promise<boolean | { error: string }>,
+): Promise<NodeChoice> {
+  if (!node) return { ok: true };
+  if (running && nodeVersionsMatch(node.version, running)) return { ok: true };
+  const runningText = running ? `Node ${running}` : 'not found';
+  if (!node.manager) {
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        phase: 'install',
+        classifiedError: 'node_version_mismatch',
+        hint: `statecraft.yaml \`node.version\` asks for Node ${node.version}. The \`node\` on PATH on the machine that runs the Statecraft worker is ${runningText}. With no \`node.manager\`, verify uses the Node on PATH and does not switch or install Node. Make Node ${node.version} the \`node\` on PATH, change \`node.version\`, or add \`manager: nvm\`, \`fnm\` or \`volta\` to the \`node:\` block.`,
+      },
+    };
+  }
+  const answer = await installed(node.manager, node.version);
+  if (answer === true) return { ok: true, manager: node.manager, version: node.version };
+  if (answer === false) {
+    const command = nodeInstallCommand(node.manager, node.version);
+    return {
+      ok: false,
+      result: {
+        ok: false,
+        phase: 'install',
+        classifiedError: 'node_not_installed',
+        hint: `statecraft.yaml asks for Node ${node.version} through ${node.manager}. ${node.manager} does not have it installed, and Statecraft does not install Node without asking. Run \`${command}\` on the machine that runs the Statecraft worker, then verify again.`,
+        setupCommand: { command, reason: `statecraft.yaml asks for Node ${node.version} through ${node.manager}, and it is not installed.` },
+      },
+    };
+  }
+  return {
+    ok: false,
+    result: {
+      ok: false,
+      phase: 'install',
+      classifiedError: 'node_manager_missing',
+      hint: `statecraft.yaml names ${node.manager} in \`node.manager\`, but ${node.manager} cannot be run: ${answer.error}. Install ${node.manager}, or change \`node.manager\` to the version manager you use.`,
+    },
+  };
+}
+
+function shellQuote(s: string): string {
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+const NVM_LOAD = 'export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"; . "$NVM_DIR/nvm.sh" >/dev/null';
+
+/**
+ * Run `bin args` under the Node `choice` names. With no manager it runs as it
+ * is. None of these commands download Node: `fnm exec` and `nvm use` fail on
+ * a missing version, and `volta run` is only reached after `volta list`
+ * showed the version is installed.
+ */
+export function wrapForNode(choice: { manager?: VersionManagerName; version?: string }, bin: string, args: string[]): {
+  bin: string;
+  args: string[];
+} {
+  const { manager, version } = choice;
+  if (!manager || !version) return { bin, args };
+  switch (manager) {
+    case 'fnm':
+      return { bin: 'fnm', args: ['exec', '--using', version, '--', bin, ...args] };
+    case 'volta':
+      return { bin: 'volta', args: ['run', '--node', version, '--', bin, ...args] };
+    case 'nvm':
+      return {
+        bin: 'bash',
+        args: ['-lc', `set -e; ${NVM_LOAD}; nvm use ${shellQuote(version)} >/dev/null; exec "$@"`, 'statecraft-node-wrap', bin, ...args],
+      };
+  }
+}
+
+/** Ask a version manager whether it has `version`, with commands that never download. */
+async function managerHasVersion(manager: VersionManagerName, version: string, cwd: string): Promise<boolean | { error: string }> {
+  const listed = (out: string, token: string) => out.split('\n').some((l) => l.trim().split(/\s+/).includes(token));
+  if (manager === 'fnm') {
+    const res = await spawnAndCollect('fnm', ['list'], cwd, 30_000);
+    if (res.kind === 'spawn_failed') return { error: `\`fnm list\` could not start: ${res.message}` };
+    if (res.kind !== 'ok' || res.exitCode !== 0) return { error: '`fnm list` failed' };
+    return listed(res.stdout, `v${version}`);
+  }
+  if (manager === 'volta') {
+    const res = await spawnAndCollect('volta', ['list', 'node', '--format', 'plain'], cwd, 30_000);
+    if (res.kind === 'spawn_failed') return { error: `\`volta list\` could not start: ${res.message}` };
+    if (res.kind !== 'ok' || res.exitCode !== 0) return { error: '`volta list` failed' };
+    return listed(res.stdout, `node@${version}`);
+  }
+  const script = `${NVM_LOAD} || exit 3; nvm which ${shellQuote(version)} >/dev/null 2>&1`;
+  const res = await spawnAndCollect('bash', ['-c', script], cwd, 30_000);
+  if (res.kind === 'spawn_failed') return { error: `bash could not start: ${res.message}` };
+  if (res.kind !== 'ok') return { error: '`nvm which` did not finish' };
+  if (res.exitCode === 3) return { error: 'nvm.sh is not in $NVM_DIR or ~/.nvm' };
+  return res.exitCode === 0;
+}
+
+/** `node --version` in `cwd`, so a Volta pin in the folder's package.json applies. */
+async function runningNodeVersion(cwd: string): Promise<string | undefined> {
+  const res = await spawnAndCollect('node', ['--version'], cwd, 30_000);
+  if (res.kind !== 'ok' || res.exitCode !== 0) return undefined;
+  return res.stdout.trim().replace(/^v/, '') || undefined;
 }
 
 /**
@@ -290,14 +541,18 @@ export async function isTemporaryCopy(dir: string): Promise<boolean> {
 // so when a bad release crashed inside its own code the only trace of which
 // version had run was a path in a stack frame. Best-effort: a failure to probe
 // must never block the install that follows.
-async function probePackageManagerVersion(bin: string, prefix: string[], cwd: string): Promise<string | undefined> {
+async function probePackageManagerVersion(
+  run: { bin: string; args: string[] },
+  label: string,
+  cwd: string,
+): Promise<string | undefined> {
   try {
-    const res = await spawnAndCollect(bin, [...prefix, '--version'], cwd, 30_000);
+    const res = await spawnAndCollect(run.bin, [...run.args, '--version'], cwd, 30_000);
     const v = res.kind === 'ok' && res.exitCode === 0 ? res.stdout.trim().split('\n').pop() : undefined;
-    log.info(`[verify] package manager: ${[bin, ...prefix].join(' ')} ${v ?? '(version unknown)'}`);
+    log.info(`[verify] package manager: ${label} ${v ?? '(version unknown)'}`);
     return v;
   } catch {
-    log.info(`[verify] package manager: ${[bin, ...prefix].join(' ')} (version probe failed)`);
+    log.info(`[verify] package manager: ${label} (version probe failed)`);
     return undefined;
   }
 }
@@ -376,7 +631,19 @@ export async function runVerify(args: {
     };
   }
   const pm = declared.pm;
-  const runner = pm ? packageManagerCommand({ ...declared, pm }) : undefined;
+
+  // The Node every command runs under, from the `node:` block.
+  const nodeBlock = await readNodeBlock(repoRoot);
+  if (!nodeBlock.ok) {
+    return { ok: false, phase: 'install', classifiedError: 'node_block_invalid', hint: nodeBlock.message };
+  }
+  const nodeChoice = await chooseVerifyNode(
+    nodeBlock.node,
+    nodeBlock.node ? await runningNodeVersion(declared.installCwd) : undefined,
+    (manager, version) => managerHasVersion(manager, version, declared.installCwd),
+  );
+  if (!nodeChoice.ok) return nodeChoice.result;
+  const underNode = (bin: string, args: string[]) => wrapForNode(nodeChoice, bin, args);
 
   // 1. Install. Needed because the clone has no node_modules. A declared
   //    `install.installCommand` runs as written. Otherwise the package
@@ -390,14 +657,21 @@ export async function runVerify(args: {
     installLabel = declared.installCommand;
   } else {
     // `resolveDeclaredPackageManager` sets `pm` whenever there is no install command.
-    const { bin, prefix } = runner!;
-    const probed = await probePackageManagerVersion(bin, prefix, declared.installCwd);
+    const runner = await choosePackageManagerRunner({ ...declared, pm: pm! }, async (bin) => {
+      const probe = underNode(bin, ['--version']);
+      const res = await spawnAndCollect(probe.bin, probe.args, declared.installCwd, 30_000);
+      return res.kind === 'ok' && res.exitCode === 0;
+    });
+    if (!runner.ok) return runner.result;
+    const { bin, prefix } = runner;
+    const probed = await probePackageManagerVersion(underNode(bin, prefix), [bin, ...prefix].join(' '), declared.installCwd);
     const yarnMajor = pm === 'yarn' ? majorOf(declared.version) ?? majorOf(probed) : undefined;
     installBin = bin;
     installArgs = [...prefix, ...installArgsFor(pm!, yarnMajor)];
     installLabel = [bin, ...installArgs].join(' ');
   }
-  const install = await spawnAndCollect(installBin, installArgs, declared.installCwd, INSTALL_TIMEOUT_MS, signal);
+  const wrappedInstall = underNode(installBin, installArgs);
+  const install = await spawnAndCollect(wrappedInstall.bin, wrappedInstall.args, declared.installCwd, INSTALL_TIMEOUT_MS, signal);
   if (install.kind === 'cancelled') return { ok: false, phase: 'install', classifiedError: 'cancelled' };
   if (install.kind === 'timeout') {
     return { ok: false, phase: 'install', classifiedError: 'install_timeout', hint: 'Dependency install exceeded the time budget.' };
@@ -416,7 +690,10 @@ export async function runVerify(args: {
   }
 
   // 2. Build the command list from the declared commands only.
-  const commands = verifyCommands.map((cmd) => ({ phase: 'command' as const, ...shellArgv(cmd), label: cmd }));
+  const commands = verifyCommands.map((cmd) => {
+    const { bin, args } = shellArgv(cmd);
+    return { phase: 'command' as const, ...underNode(bin, args), label: cmd };
+  });
 
   // 3. Run in order; first failure wins.
   for (const c of commands) {
