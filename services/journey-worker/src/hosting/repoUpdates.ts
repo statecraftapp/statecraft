@@ -26,6 +26,7 @@ import { log } from '../log.js';
 import { cloneTargetFor, credentialFrom, shallowCloneRepo } from '../repoIngest/git.js';
 import { pickLastJsonLine, spawnAndCollect } from '../dsImport/processPublishRun.js';
 import { STATECRAFT_CLONE_FLAG } from '../dsImport/bundlerRunner.js';
+import { resolveInside } from '../pathInside.js';
 
 const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 const PUBLISH_TIMEOUT_MS = 30 * 60 * 1000;
@@ -134,9 +135,16 @@ async function reconcile(deps: HostingDeps): Promise<void> {
     lastStartAt.set(ds.designSystemId, Date.now());
     // A design system with no `build.bundler` has no dev server. That is not
     // an error, and frames use the published bundle.
-    if (!(await manifestHasDevServer(path.join(cloneDir, ds.manifestPath)))) continue;
+    // The manifest path comes from the design system's row. A path that
+    // leads outside the clone is never used.
+    const manifest = resolveInside(cloneDir, ds.manifestPath);
+    if (!manifest) {
+      log.warn('hosting: manifest path is outside the clone', { designSystemId: ds.designSystemId });
+      continue;
+    }
+    if (!(await manifestHasDevServer(manifest))) continue;
     try {
-      await startDevServer(deps, ds.designSystemId, ds.slug, path.join(cloneDir, ds.manifestPath));
+      await startDevServer(deps, ds.designSystemId, ds.slug, manifest);
       log.info('hosting: dev server started', { designSystemId: ds.designSystemId });
     } catch (err) {
       log.errorWithCause('hosting: dev server did not start', err, { designSystemId: ds.designSystemId });

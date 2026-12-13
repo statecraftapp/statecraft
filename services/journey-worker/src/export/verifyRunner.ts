@@ -15,6 +15,7 @@ import { parse as parseYaml } from 'yaml';
 import { buildChildEnv } from '../childEnv.js';
 import { log } from '../log.js';
 import { isWorkerCopy } from '../workerCopies.js';
+import { resolveInside } from '../pathInside.js';
 
 const SIGTERM_GRACE_MS = 5_000;
 const INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -158,7 +159,8 @@ export interface DeclaredPackageManager {
 
 export type PackageManagerResolution =
   | { ok: true; declared: DeclaredPackageManager }
-  | { ok: false; message: string };
+  /** `outside` is true when `install.installCwd` leads outside the repository. */
+  | { ok: false; message: string; outside?: true };
 
 function parsePmSpec(raw: unknown): { pm: PackageManagerName; version?: string } | undefined {
   if (typeof raw !== 'string') return undefined;
@@ -195,7 +197,15 @@ async function readManifestInstall(repoRoot: string): Promise<Record<string, unk
 export async function resolveDeclaredPackageManager(repoRoot: string): Promise<PackageManagerResolution> {
   const install = await readManifestInstall(repoRoot);
   const cwdRel = typeof install.installCwd === 'string' && install.installCwd.trim() ? install.installCwd.trim() : '.';
-  const installCwd = path.resolve(repoRoot, cwdRel);
+  // The install writes into this folder, so it must be inside the copy.
+  const installCwd = resolveInside(repoRoot, cwdRel);
+  if (!installCwd) {
+    return {
+      ok: false,
+      outside: true,
+      message: `install.installCwd in statecraft.yaml is "${cwdRel}", which is not a folder inside ${repoRoot}. Verify installs packages only inside the copy, so nothing was installed.`,
+    };
+  }
   const installCommand =
     typeof install.installCommand === 'string' && install.installCommand.trim()
       ? install.installCommand.trim()
@@ -349,9 +359,22 @@ export async function runVerify(args: {
 
   const resolved = await resolveDeclaredPackageManager(repoRoot);
   if (!resolved.ok) {
-    return { ok: false, phase: 'install', classifiedError: 'package_manager_not_set', hint: resolved.message };
+    return {
+      ok: false,
+      phase: 'install',
+      classifiedError: resolved.outside ? 'not_a_copy' : 'package_manager_not_set',
+      hint: resolved.message,
+    };
   }
   const { declared } = resolved;
+  if (!(await isTemporaryCopy(declared.installCwd))) {
+    return {
+      ok: false,
+      phase: 'install',
+      classifiedError: 'not_a_copy',
+      hint: `Verify installs packages only in a clone or copy of the repository that Statecraft made. ${declared.installCwd} is not one, so nothing was installed.`,
+    };
+  }
   const pm = declared.pm;
   const runner = pm ? packageManagerCommand({ ...declared, pm }) : undefined;
 

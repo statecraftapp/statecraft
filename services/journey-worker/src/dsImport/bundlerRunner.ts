@@ -28,6 +28,7 @@ import {
 } from './freeIdentifiers.js';
 import { componentInsertSnippet, renderCiBuildBlocks } from './manifest.js';
 import { localScratchDir, prepareLocalScratch } from '../localFolder.js';
+import { resolveInside } from '../pathInside.js';
 import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
 import type {
   BuildAttemptInput,
@@ -1034,7 +1035,9 @@ const SCRATCH_LOGS = ['install.log', 'workspace-build.log', 'build.log'] as cons
 async function readScratchLogs(repoRoot: string, installCwd?: string): Promise<string> {
   const bases = [path.join(repoRoot, CI_SCRATCH_DIR)];
   if (installCwd && installCwd !== '.' && installCwd !== '') {
-    bases.push(path.join(repoRoot, installCwd, CI_SCRATCH_DIR));
+    // Never read logs from outside the repository.
+    const inside = resolveInside(repoRoot, installCwd);
+    if (inside) bases.push(path.join(inside, CI_SCRATCH_DIR));
   }
   return readScratchLogsIn(bases);
 }

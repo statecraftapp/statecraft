@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
@@ -139,5 +139,34 @@ test('with no verify command declared, verify skips, installs nothing and says h
   assert.equal(res.ok, true);
   assert.equal(res.phase, 'none');
   assert.ok(res.hint?.includes(VERIFY_COMMAND_MISSING_FIX), res.hint);
+  unmarkWorkerCopy(dir);
+});
+
+test('verify never installs outside its copy through install.installCwd', async () => {
+  const outside = mkdtempSync(path.join(tmpdir(), 'verify-outside-'));
+  tempDirs.push(outside);
+  for (const cwd of ['..', outside, 'linked', 'linked/deeper']) {
+    const dir = repo({ 'statecraft.yaml': `install:\n  installCwd: ${JSON.stringify(cwd)}\n  installCommand: touch ran-here\n` });
+    symlinkSync(outside, path.join(dir, 'linked'));
+    await markWorkerCopy(dir);
+    const res = await runVerify({ repoRoot: dir, overrideCommands: ['true'], allowDependencyChanges: false });
+    assert.equal(res.ok, false, cwd);
+    assert.equal(res.classifiedError, 'not_a_copy', cwd);
+    assert.match(res.hint ?? '', /not a folder inside/, cwd);
+    assert.ok(!existsSync(path.join(outside, 'ran-here')), cwd);
+    assert.ok(!existsSync(path.join(path.dirname(dir), 'ran-here')), cwd);
+    unmarkWorkerCopy(dir);
+  }
+});
+
+test('verify installs in an install.installCwd inside its copy', async () => {
+  const dir = repo({
+    'statecraft.yaml': 'install:\n  installCwd: apps/web\n  installCommand: touch ran-here\n',
+    'apps/web/package.json': '{"name":"web"}',
+  });
+  await markWorkerCopy(dir);
+  const res = await runVerify({ repoRoot: dir, overrideCommands: ['true'], allowDependencyChanges: false });
+  assert.equal(res.ok, true, res.hint);
+  assert.ok(existsSync(path.join(dir, 'apps/web/ran-here')));
   unmarkWorkerCopy(dir);
 });

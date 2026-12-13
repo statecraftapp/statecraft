@@ -41,6 +41,7 @@ import { IMPORT_SETUP_MANIFEST } from './dsImport/setupCommand.js';
 import { isPrunedRel, isSensitiveRel, normalizeRel } from './folderFilter.js';
 import { wrapUntrusted } from './untrusted.js';
 import { markWorkerCopy, unmarkWorkerCopy } from './workerCopies.js';
+import { resolveInside } from './pathInside.js';
 
 /** A text read of a file bigger than this is refused, as the daemon does. */
 const MAX_TEXT_READ_BYTES = 2_000_000;
@@ -512,8 +513,10 @@ const IMPORT_SCRATCH_NAME = '_ds-import';
 export function localScratchDir(root: string, installCwd?: string): string {
   let anchor = root;
   if (installCwd && installCwd.trim() && installCwd.trim() !== '.') {
-    const joined = path.resolve(root, installCwd.trim());
-    if (joined !== root && joined.startsWith(root + path.sep)) anchor = joined;
+    // Only a folder inside `root`, after following links. `..`, an absolute
+    // path or a link that leads out keeps the scratch at the root.
+    const joined = resolveInside(root, installCwd);
+    if (joined && joined !== path.resolve(root)) anchor = joined;
   }
   return path.join(anchor, LIVE_SCRATCH_DIR, IMPORT_SCRATCH_NAME);
 }
