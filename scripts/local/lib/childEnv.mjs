@@ -14,6 +14,8 @@ export const INHERITED_ENV = [
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
   // Where the Docker image keeps Chromium when built with WITH_CHROMIUM=1.
   'PLAYWRIGHT_BROWSERS_PATH',
+  // Set by the Docker image, so messages can name its build arguments.
+  'STATECRAFT_DOCKER_IMAGE',
   // Set by a parent that already enriched PATH, so `statecraft sync` skips
   // the login-shell probe on every restart.
   'STATECRAFT_PATH_ENRICHED',

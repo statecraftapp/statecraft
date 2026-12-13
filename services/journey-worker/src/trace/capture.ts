@@ -296,21 +296,34 @@ function serializeStaticDom(doc: Document): string {
 /**
  * How to launch the browser for a URL capture. Local mode uses the Google
  * Chrome installed on the Mac, so the desktop app ships no browser. A team
- * server uses Playwright's own Chromium, which the Docker image installs only
+ * server uses Playwright's own Chromium. The Docker image installs it only
  * when built with `WITH_CHROMIUM=1`.
  */
 export function browserLaunchOptions(localMode: boolean): { headless: true; channel?: "chrome" } {
   return localMode ? { headless: true, channel: "chrome" } : { headless: true };
 }
 
-/** What to tell the user when there is no browser to capture with. */
-export function noBrowserMessage(localMode: boolean): string {
-  return localMode
-    ? "Tracing a web address needs Google Chrome on this Mac. Install Chrome, then try again. " +
-        "Pasting the page HTML works without it."
-    : "Tracing a web address needs Chromium, which this server does not have. " +
-        "Ask your server admin to rebuild the image with WITH_CHROMIUM=1. " +
-        "Pasting the page HTML works without it.";
+/** True when the worker runs in Statecraft's Docker image, which sets `STATECRAFT_DOCKER_IMAGE=1`. */
+export function runsInDockerImage(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.STATECRAFT_DOCKER_IMAGE === "1";
+}
+
+/**
+ * What to tell the user when there is no browser to capture with. The
+ * `WITH_CHROMIUM` build argument is named only in the Docker image, because
+ * a team server run outside Docker has no image to rebuild.
+ */
+export function noBrowserMessage(localMode: boolean, inDockerImage: boolean = runsInDockerImage()): string {
+  if (localMode) {
+    return (
+      "Tracing a web address needs Google Chrome on this Mac. Install Chrome, then try again. " +
+      "Pasting the page HTML works without it."
+    );
+  }
+  const fix = inDockerImage
+    ? "Ask your server admin to rebuild the image with WITH_CHROMIUM=1. "
+    : "Ask your server admin to install Chromium for Playwright with `npx playwright install --with-deps chromium`. ";
+  return "Tracing a web address needs Chromium, which this server does not have. " + fix + "Pasting the page HTML works without it.";
 }
 
 /** Did the launch fail because the browser is not installed? */

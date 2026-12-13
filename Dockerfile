@@ -79,7 +79,10 @@ COPY --from=bundle /bundle /app
 # keep the image small. Build with `--build-arg WITH_CHROMIUM=1` to include it.
 # Without it, Trace says Chromium is missing, and pasting HTML still works.
 ARG WITH_CHROMIUM=0
-ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+# STATECRAFT_DOCKER_IMAGE tells the worker it runs in this image, so the
+# missing-Chromium message can name the WITH_CHROMIUM build argument.
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    STATECRAFT_DOCKER_IMAGE=1
 RUN if [ "$WITH_CHROMIUM" = "1" ]; then \
       node /app/node_modules/playwright/cli.js install --with-deps chromium \
       && rm -rf /var/lib/apt/lists/*; \
