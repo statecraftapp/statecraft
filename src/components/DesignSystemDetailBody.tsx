@@ -1,6 +1,7 @@
 import type React from 'react';
 import { useCallback, useMemo, useRef, useState } from 'react';
 import type { DesignSystemAdapter } from '../types/designSystem';
+import { componentTarget, type ComponentTarget } from './componentEditing/componentTarget';
 import { LazyPaletteTilePreview } from './palette/PaletteTilePreview';
 import { Card, Divider, Row, SectionHeader, Select, Stack, Tag, Text } from '../ui';
 import { resolveTextStyles, type TextStyle } from '../utils/textRoles';
@@ -40,9 +41,10 @@ export function DesignSystemDetailBody({
   /**
    * Per-component trailing control. Supplied by the workspace detail page to
    * add component editing (issue #164); omitted by the gallery template
-   * preview, whose components have no reachable source to edit.
+   * preview, whose components have no reachable source to edit. Gets the
+   * component's name in the code and its catalog label.
    */
-  renderComponentAction?: (componentName: string) => React.ReactNode;
+  renderComponentAction?: (component: ComponentTarget) => React.ReactNode;
 }) {
   const tokens = adapter?.tokens;
   const colors = tokens?.colors ?? [];
@@ -269,7 +271,7 @@ export function DesignSystemDetailBody({
                       <Text as="div" size="xs" tone="secondary">
                         {c.category}
                       </Text>
-                      {renderComponentAction?.(c.label)}
+                      {renderComponentAction?.(componentTarget(c))}
                     </Row>
                   </Row>
                   <Divider />

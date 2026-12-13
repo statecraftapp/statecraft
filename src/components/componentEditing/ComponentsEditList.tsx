@@ -30,12 +30,16 @@ export function ComponentEditControl({
   workspaceId,
   designSystemId,
   componentName,
+  componentLabel,
   repoSourceKind,
   editable,
 }: {
   workspaceId: Id<'workspaces'>
   designSystemId: Id<'designSystems'>
+  /** The component's name in the code. The source search uses it. */
   componentName: string
+  /** The catalog label, shown in the confirmation. Defaults to the name. */
+  componentLabel?: string
   repoSourceKind: RepoSourceKind | undefined
   /** False for built-in / gallery systems, which have no reachable source. */
   editable: boolean
@@ -111,7 +115,7 @@ export function ComponentEditControl({
       </Button>
       {confirming && (
         <ComponentEditConfirm
-          componentName={componentName}
+          componentName={componentLabel ?? componentName}
           repoSourceKind={repoSourceKind}
           folderLabel={readiness?.kind === 'ready' ? readiness.label : undefined}
           needsFolder={readiness?.kind === 'needs-folder'}

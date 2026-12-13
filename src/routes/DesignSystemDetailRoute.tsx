@@ -203,11 +203,12 @@ export function DesignSystemDetailRoute() {
           resolveError={!!resolveError}
           resolvePending={!!resolvePending}
           resolveErrorMessage={resolveError?.message}
-          renderComponentAction={(componentName) => (
+          renderComponentAction={(component) => (
             <ComponentEditControl
               workspaceId={wsId}
               designSystemId={dsId as Id<'designSystems'>}
-              componentName={componentName}
+              componentName={component.name}
+              componentLabel={component.label}
               repoSourceKind={row?.repoSource?.kind}
               // Built-in and gallery systems have no reachable source: their
               // components live in Statecraft, not in a repository.
