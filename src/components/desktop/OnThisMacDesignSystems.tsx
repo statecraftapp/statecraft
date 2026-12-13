@@ -21,6 +21,7 @@ import {
   localMachineShelfTitle,
   onLiveSourcesChanged,
   pickManifestFile,
+  readManifestSlug,
   registerLiveManifest,
   revealInFinder,
   triggerLiveBuild,
@@ -36,6 +37,7 @@ import {
 } from '../DesignSystemRowMenu'
 import { DsPaletteChip } from '../DesignSystemListRow'
 import { SetupCommandPanel } from './SetupCommandPanel'
+import { initialSlug } from './manifestSlug'
 import {
   Badge, Button, Card, Field, IconTile, Input, ListRow, Row, Stack, StatusDot, Text,
 } from '../../ui'
@@ -61,17 +63,6 @@ function validateSlug(slug: string): string | null {
 // --- path helpers (macOS, `/` separators) ----------------------------------
 const dirname = (p: string) =>
   p.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/'
-const basename = (p: string) =>
-  p.replace(/\/+$/, '').split('/').filter(Boolean).pop() ?? ''
-
-function suggestSlug(folder: string): string {
-  const guess = basename(folder)
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 32)
-  return validateSlug(guess) === null ? guess : ''
-}
 
 // --- time formatting -------------------------------------------------------
 function formatRelative(ms: number): string {
@@ -295,7 +286,8 @@ export function OnThisMacDesignSystems({
     const manifestPath = await pickManifestFile()
     if (!manifestPath) return
     const repoRoot = dirname(manifestPath)
-    setRegister({ manifestPath, repoRoot, slug: suggestSlug(repoRoot) })
+    const slug = await initialSlug(manifestPath, readManifestSlug)
+    setRegister({ manifestPath, repoRoot, slug })
   }
 
   const onSubmitRegister = async () => {
@@ -395,10 +387,22 @@ export function OnThisMacDesignSystems({
               <Text as="code" mono tone="primary">{register.repoRoot}</Text>
             </Text>
             <Stack maxWidth={320}>
-              <Field label="Slug" id="ds-slug" error={registerError ?? undefined}>
+              <Field
+                label="Slug"
+                id="ds-slug"
+                hint={
+                  register.slug ? undefined : (
+                    <>
+                      Enter a name, or add <code>slug:</code> to statecraft.yaml
+                    </>
+                  )
+                }
+                error={registerError ?? undefined}
+              >
                 <Input
                   value={register.slug}
                   autoFocus
+                  required
                   onChange={(e) => setRegister({ ...register, slug: e.target.value })}
                   placeholder="acme-ui"
                 />

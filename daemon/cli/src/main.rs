@@ -770,6 +770,14 @@ enum LocalCmd {
         #[arg(long)]
         host: String,
     },
+    /// Print the `slug:` declared in a statecraft.yaml as `{"slug": ...}`,
+    /// with `null` when it has none. For `/local/machine/manifest-slug`, which
+    /// fills the connect dialog's name field.
+    #[command(hide = true)]
+    ManifestSlug {
+        #[arg(long)]
+        manifest: PathBuf,
+    },
     /// Verify a filesystem path lies inside the configured sync folder or a
     /// registered local repository before `/local/open-path` reveals it.
     #[command(hide = true)]
@@ -2557,6 +2565,7 @@ async fn run(command: Cmd) -> Result<()> {
             }
             LocalCmd::ChangeRequestCli { host } => cmd_local_change_request_cli(&host).await,
             LocalCmd::CheckOpenPath { path } => cmd_local_check_open_path(&path),
+            LocalCmd::ManifestSlug { manifest } => cmd_local_manifest_slug(&manifest),
             LocalCmd::RunAgent {
                 run_id,
                 client,
@@ -3459,6 +3468,12 @@ async fn cmd_local_change_request_cli(host: &str) -> Result<()> {
     let host = ChangeRequestHost::parse(host)
         .ok_or_else(|| anyhow::anyhow!("Expected --host github or --host gitlab"))?;
     println!("{}", serde_json::to_string(&check(host).await)?);
+    Ok(())
+}
+
+fn cmd_local_manifest_slug(manifest: &Path) -> Result<()> {
+    let slug = statecraft_sync_core::live_source::manifest::read_slug(manifest)?;
+    println!("{}", serde_json::json!({ "slug": slug }));
     Ok(())
 }
 

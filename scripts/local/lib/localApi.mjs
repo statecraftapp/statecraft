@@ -751,6 +751,14 @@ export function createLocalApi({
       );
       return JSON.parse(out);
     },
+    // The `slug:` a statecraft.yaml declares, to fill the connect dialog's
+    // name field. `null` when it declares none, and the user types a name.
+    '/local/machine/manifest-slug': async (body) => {
+      const manifest = await checkManifestFile(body.manifestPath);
+      const out = await runShort(['local', 'manifest-slug', '--manifest', manifest]);
+      const { slug } = JSON.parse(out);
+      return { slug: typeof slug === 'string' && slug ? slug : null };
+    },
     '/local/machine/live-build': async (body) => {
       const workspaceId = validId(body.workspaceId, 'workspace');
       const slug = validLiveSlug(body.slug);

@@ -993,6 +993,26 @@ pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     load_manifest_with_root(path, None)
 }
 
+/// The top-level `slug:` of the manifest at `path`, trimmed, or `None` when it
+/// is missing or blank. Parses the YAML the same way as [`load_manifest`] but
+/// skips its path checks, so a manifest whose entry file is not built yet
+/// still gives its slug. The editor's connect dialog uses it to fill the
+/// design system's name.
+pub fn read_slug(path: &Path) -> Result<Option<String>, ManifestError> {
+    let yaml = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => ManifestError::NotFound(path.to_path_buf()),
+        _ => ManifestError::Read {
+            path: path.to_path_buf(),
+            source: e,
+        },
+    })?;
+    let parsed: ManifestRaw = serde_yaml::from_str(&yaml).map_err(|e| ManifestError::Yaml {
+        path: path.to_path_buf(),
+        source: e,
+    })?;
+    Ok(parsed.slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
 /// As [`load_manifest`], but relative paths resolve against `root` when it is
 /// given, rather than against the manifest's own directory. This lets the
 /// manifest live outside the repository it describes, so a build can read a
@@ -3970,6 +3990,29 @@ mod tests {
              build:\n  entry: ./entry.tsx\n  framework: react\n",
         );
         assert!(load_manifest(&blank).unwrap().slug.is_none());
+    }
+
+    #[test]
+    fn read_slug_gives_the_declared_slug_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The entry file does not exist yet, which `load_manifest` refuses.
+        let declared = write_manifest(
+            tmp.path(),
+            "slug: vben-shadcn-ui \nsource:\n  live: true\nbuild:\n  entry: ./dist/index.js\n  framework: vue\n",
+        );
+        assert_eq!(read_slug(&declared).unwrap().as_deref(), Some("vben-shadcn-ui"));
+
+        let bare = write_manifest(tmp.path(), "name: Acme\nsource:\n  live: true\n");
+        assert_eq!(read_slug(&bare).unwrap(), None);
+        let blank = write_manifest(tmp.path(), "slug: \"  \"\n");
+        assert_eq!(read_slug(&blank).unwrap(), None);
+
+        assert!(matches!(
+            read_slug(&tmp.path().join("missing.yaml")),
+            Err(ManifestError::NotFound(_))
+        ));
+        let broken = write_manifest(tmp.path(), "slug: [unclosed\n");
+        assert!(matches!(read_slug(&broken), Err(ManifestError::Yaml { .. })));
     }
 
     #[test]

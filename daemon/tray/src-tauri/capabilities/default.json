@@ -38,6 +38,7 @@
     "allow-list-workspaces",
     "allow-init-live",
     "allow-register-live-manifest",
+    "allow-read-manifest-slug",
     "allow-list-live-design-systems",
     "allow-unregister-live-source",
     "allow-trigger-live-build",

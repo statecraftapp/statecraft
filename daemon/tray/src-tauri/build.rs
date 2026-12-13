@@ -42,6 +42,7 @@ fn main() {
                 "list_workspaces",
                 "init_live",
                 "register_live_manifest",
+                "read_manifest_slug",
                 "list_live_design_systems",
                 "unregister_live_source",
                 "trigger_live_build",

@@ -34,6 +34,7 @@
     "allow-list-live-design-systems",
     "allow-init-live",
     "allow-register-live-manifest",
+    "allow-read-manifest-slug",
     "allow-unregister-live-source",
     "allow-trigger-live-build",
     "allow-start-setup-command",

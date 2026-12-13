@@ -419,6 +419,11 @@ export function listLiveDesignSystems(): Promise<LiveDsRow[]> {
  * no build config, because the manifest is the source of truth (#49) and the
  * daemon reads entry/framework/tailwind from it. `repoRoot` is the manifest's
  * directory (the core validates the manifest resolves inside it). */
+/** The `slug:` the statecraft.yaml at `manifestPath` declares, or null. */
+export function readManifestSlug(manifestPath: string): Promise<string | null> {
+  return tauriInvoke<string | null>('read_manifest_slug', { manifestPath })
+}
+
 export function registerLiveManifest(args: {
   repoRoot: string
   workspaceId: string

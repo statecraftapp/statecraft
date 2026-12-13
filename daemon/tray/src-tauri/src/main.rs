@@ -137,6 +137,7 @@ fn main() {
             commands::list_workspaces,
             commands::init_live,
             commands::register_live_manifest,
+            commands::read_manifest_slug,
             commands::list_live_design_systems,
             commands::unregister_live_source,
             commands::trigger_live_build,

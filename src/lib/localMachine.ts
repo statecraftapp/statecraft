@@ -127,6 +127,16 @@ export function pickManifestFile(): Promise<string | null> {
   return pickBrowserLocalPath('manifest-file')
 }
 
+/** The `slug:` the statecraft.yaml at `manifestPath` declares, or null when
+ * it declares none. The page cannot read YAML, so the daemon reads it. */
+export async function readManifestSlug(manifestPath: string): Promise<string | null> {
+  if (isDesktop()) return desktop.readManifestSlug(manifestPath)
+  const { slug } = await localApiPost<{ slug: string | null }>('machine/manifest-slug', {
+    manifestPath,
+  })
+  return slug
+}
+
 export function registerLiveManifest(args: {
   repoRoot: string
   workspaceId: string

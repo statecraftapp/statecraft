@@ -1560,6 +1560,28 @@ pub async fn register_live_manifest(
     Ok(outcome.into())
 }
 
+/// The `slug:` declared in the statecraft.yaml at `manifest_path`, to fill the
+/// connect dialog's name field. `None` when it declares none, and the user
+/// types a name. Only reads `.yaml` and `.yml` files, as the local API does.
+#[tauri::command]
+pub fn read_manifest_slug(manifest_path: String) -> Result<Option<String>, String> {
+    let path = PathBuf::from(&manifest_path);
+    if !path.is_absolute() {
+        return Err("Expected a full path to a statecraft.yaml file".to_string());
+    }
+    let real = path
+        .canonicalize()
+        .map_err(|e| format!("Statecraft cannot open {manifest_path}: {e}"))?;
+    let is_yaml = real
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("yaml") || e.eq_ignore_ascii_case("yml"));
+    if !real.is_file() || !is_yaml {
+        return Err("Choose a .yaml or .yml manifest file".to_string());
+    }
+    statecraft_sync_core::live_source::manifest::read_slug(&real).map_err(|e| e.to_string())
+}
+
 // --- CLI install --------------------------------------------------------
 
 /// Where we install the CLI symlink on macOS. `/usr/local/bin` is the

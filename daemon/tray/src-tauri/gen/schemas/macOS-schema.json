@@ -723,6 +723,12 @@
           "markdownDescription": "Enables the pick_import_folder command without any pre-configured scope."
         },
         {
+          "description": "Enables the read_manifest_slug command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-manifest-slug",
+          "markdownDescription": "Enables the read_manifest_slug command without any pre-configured scope."
+        },
+        {
           "description": "Enables the register_live_manifest command without any pre-configured scope.",
           "type": "string",
           "const": "allow-register-live-manifest",
@@ -1015,6 +1021,12 @@
           "type": "string",
           "const": "deny-pick-import-folder",
           "markdownDescription": "Denies the pick_import_folder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the read_manifest_slug command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-manifest-slug",
+          "markdownDescription": "Denies the read_manifest_slug command without any pre-configured scope."
         },
         {
           "description": "Denies the register_live_manifest command without any pre-configured scope.",
