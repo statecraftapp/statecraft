@@ -287,8 +287,9 @@ export function OnThisMacDesignSystems({
     const manifestPath = await pickManifestFile()
     if (!manifestPath) return
     const repoRoot = dirname(manifestPath)
-    const slug = await initialSlug(manifestPath, readManifestSlug)
+    const { slug, error } = await initialSlug(manifestPath, readManifestSlug)
     setRegister({ manifestPath, repoRoot, slug })
+    setRegisterError(error)
   }
 
   const onSubmitRegister = async () => {
@@ -394,7 +395,7 @@ export function OnThisMacDesignSystems({
                 hint={
                   register.slug ? undefined : (
                     <>
-                      Enter a name, or add <code>slug:</code> to statecraft.yaml
+                      Enter a slug, such as acme-ui, or add <code>slug:</code> to statecraft.yaml
                     </>
                   )
                 }

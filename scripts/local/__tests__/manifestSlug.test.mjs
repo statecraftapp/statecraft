@@ -9,8 +9,10 @@ import { createLocalApi } from '../lib/localApi.mjs';
 const ORIGIN = 'http://127.0.0.1:5999';
 const SECRET = 'test-secret';
 
-// Stands in for `statecraft`. `local manifest-slug` reads `slug:` from the
-// file the way the Rust parser does for these simple cases. Every call is
+// Stands in for `statecraft`, so these tests check the local API's own work:
+// which file it passes to the CLI and that it returns the CLI's answer.
+// Reading `slug:` is done in Rust and tested there (`manifest::read_slug`).
+// `local manifest-slug` prints the answer in FAKE_SLUG_ANSWER. Every call is
 // logged.
 function fakeBin(logFile) {
   return `#!${process.execPath}
@@ -18,9 +20,7 @@ const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
 if (args[1] === 'manifest-slug') {
-  const text = fs.readFileSync(args[args.indexOf('--manifest') + 1], 'utf8');
-  const m = text.match(/^slug:\\s*(\\S+)\\s*$/m);
-  console.log(JSON.stringify({ slug: m ? m[1] : null }));
+  console.log(process.env.FAKE_SLUG_ANSWER);
   process.exit(0);
 }
 process.exit(2);
@@ -36,7 +36,7 @@ async function call(port, body) {
   return { status: res.status, json: await res.json() };
 }
 
-async function setUp(t) {
+async function setUp(t, answer = { slug: null }) {
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-manifest-slug-')));
   const bin = path.join(dir, 'fake-statecraft');
   const logFile = path.join(dir, 'calls.log');
@@ -47,7 +47,7 @@ async function setUp(t) {
     signInSecret: SECRET,
     convexUrl: 'http://127.0.0.1:1',
     bin,
-    env: process.env,
+    env: { ...process.env, FAKE_SLUG_ANSWER: JSON.stringify(answer) },
     logsDir: dir,
     log: () => {},
   });
@@ -72,8 +72,8 @@ async function setUp(t) {
   return { port: server.address().port, dir, calls };
 }
 
-test('the slug comes from the manifest, not the folder name', async (t) => {
-  const { port, dir, calls } = await setUp(t);
+test('the local API asks the CLI about the chosen manifest and returns its slug', async (t) => {
+  const { port, dir, calls } = await setUp(t, { slug: 'vben-shadcn-ui' });
   const repo = path.join(dir, 'shadcn-ui');
   fs.mkdirSync(repo);
   const manifest = path.join(repo, 'statecraft.yaml');
@@ -84,15 +84,15 @@ test('the slug comes from the manifest, not the folder name', async (t) => {
   assert.deepEqual(calls(), [['local', 'manifest-slug', '--manifest', manifest]]);
 });
 
-test('a manifest with no slug gives null', async (t) => {
-  const { port, dir } = await setUp(t);
+test('a folder resolves to the statecraft.yaml inside it, and a null slug is passed on', async (t) => {
+  const { port, dir, calls } = await setUp(t, { slug: null });
   const repo = path.join(dir, 'client');
   fs.mkdirSync(repo);
   fs.writeFileSync(path.join(repo, 'statecraft.yaml'), 'name: LibreChat\n');
-  // A folder resolves to the statecraft.yaml inside it.
   const res = await call(port, { manifestPath: repo });
   assert.equal(res.status, 200, JSON.stringify(res.json));
   assert.deepEqual(res.json, { slug: null });
+  assert.deepEqual(calls(), [['local', 'manifest-slug', '--manifest', path.join(repo, 'statecraft.yaml')]]);
 });
 
 test('paths that are not a manifest are refused before anything runs', async (t) => {
