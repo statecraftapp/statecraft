@@ -1,6 +1,8 @@
 import { argv, stderr, exit, stdout, stdin } from "node:process";
 import { readFile } from "node:fs/promises";
-import path$1 from "node:path";
+import { builtinModules } from "node:module";
+import path$1, { resolve as resolve$1, dirname } from "node:path";
+import { readFileSync } from "node:fs";
 var commonjsGlobal = typeof globalThis !== "undefined" ? globalThis : typeof window !== "undefined" ? window : typeof global !== "undefined" ? global : typeof self !== "undefined" ? self : {};
 function getDefaultExportFromCjs(x) {
   return x && x.__esModule && Object.prototype.hasOwnProperty.call(x, "default") ? x["default"] : x;
@@ -31439,7 +31441,7 @@ function requireSourcemapCodec_umd() {
       var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
       var sourcemap_codec_exports = {};
       __export(sourcemap_codec_exports, {
-        decode: () => decode,
+        decode: () => decode2,
         decodeGeneratedRanges: () => decodeGeneratedRanges,
         decodeOriginalScopes: () => decodeOriginalScopes,
         encode: () => encode,
@@ -31447,23 +31449,23 @@ function requireSourcemapCodec_umd() {
         encodeOriginalScopes: () => encodeOriginalScopes
       });
       module2.exports = __toCommonJS(sourcemap_codec_exports);
-      var comma = ",".charCodeAt(0);
+      var comma2 = ",".charCodeAt(0);
       var semicolon = ";".charCodeAt(0);
-      var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-      var intToChar = new Uint8Array(64);
-      var charToInt = new Uint8Array(128);
-      for (let i = 0; i < chars.length; i++) {
-        const c = chars.charCodeAt(i);
-        intToChar[i] = c;
-        charToInt[c] = i;
+      var chars2 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+      var intToChar2 = new Uint8Array(64);
+      var charToInt2 = new Uint8Array(128);
+      for (let i = 0; i < chars2.length; i++) {
+        const c = chars2.charCodeAt(i);
+        intToChar2[i] = c;
+        charToInt2[c] = i;
       }
-      function decodeInteger(reader, relative) {
+      function decodeInteger2(reader, relative) {
         let value = 0;
         let shift = 0;
         let integer = 0;
         do {
           const c = reader.next();
-          integer = charToInt[c];
+          integer = charToInt2[c];
           value |= (integer & 31) << shift;
           shift += 5;
         } while (integer & 32);
@@ -31481,13 +31483,13 @@ function requireSourcemapCodec_umd() {
           let clamped = delta & 31;
           delta >>>= 5;
           if (delta > 0) clamped |= 32;
-          builder2.write(intToChar[clamped]);
+          builder2.write(intToChar2[clamped]);
         } while (delta > 0);
         return num;
       }
-      function hasMoreVlq(reader, max) {
+      function hasMoreVlq2(reader, max) {
         if (reader.pos >= max) return false;
-        return reader.peek() !== comma;
+        return reader.peek() !== comma2;
       }
       var bufLength = 1024 * 16;
       var td = typeof TextDecoder !== "undefined" ? /* @__PURE__ */ new TextDecoder() : typeof Buffer !== "undefined" ? {
@@ -31523,7 +31525,7 @@ function requireSourcemapCodec_umd() {
           return pos > 0 ? out + td.decode(buffer2.subarray(0, pos)) : out;
         }
       };
-      var StringReader = class {
+      var StringReader2 = class {
         constructor(buffer2) {
           this.pos = 0;
           this.buffer = buffer2;
@@ -31543,30 +31545,30 @@ function requireSourcemapCodec_umd() {
       var EMPTY = [];
       function decodeOriginalScopes(input) {
         const { length } = input;
-        const reader = new StringReader(input);
+        const reader = new StringReader2(input);
         const scopes = [];
         const stack = [];
         let line = 0;
         for (; reader.pos < length; reader.pos++) {
-          line = decodeInteger(reader, line);
-          const column = decodeInteger(reader, 0);
-          if (!hasMoreVlq(reader, length)) {
+          line = decodeInteger2(reader, line);
+          const column = decodeInteger2(reader, 0);
+          if (!hasMoreVlq2(reader, length)) {
             const last = stack.pop();
             last[2] = line;
             last[3] = column;
             continue;
           }
-          const kind = decodeInteger(reader, 0);
-          const fields = decodeInteger(reader, 0);
+          const kind = decodeInteger2(reader, 0);
+          const fields = decodeInteger2(reader, 0);
           const hasName = fields & 1;
-          const scope2 = hasName ? [line, column, 0, 0, kind, decodeInteger(reader, 0)] : [line, column, 0, 0, kind];
+          const scope2 = hasName ? [line, column, 0, 0, kind, decodeInteger2(reader, 0)] : [line, column, 0, 0, kind];
           let vars = EMPTY;
-          if (hasMoreVlq(reader, length)) {
+          if (hasMoreVlq2(reader, length)) {
             vars = [];
             do {
-              const varsIndex = decodeInteger(reader, 0);
+              const varsIndex = decodeInteger2(reader, 0);
               vars.push(varsIndex);
-            } while (hasMoreVlq(reader, length));
+            } while (hasMoreVlq2(reader, length));
           }
           scope2.vars = vars;
           scopes.push(scope2);
@@ -31584,7 +31586,7 @@ function requireSourcemapCodec_umd() {
       function _encodeOriginalScopes(scopes, index, writer, state) {
         const scope2 = scopes[index];
         const { 0: startLine, 1: startColumn, 2: endLine, 3: endColumn, 4: kind, vars } = scope2;
-        if (index > 0) writer.write(comma);
+        if (index > 0) writer.write(comma2);
         state[0] = encodeInteger(writer, startLine, state[0]);
         encodeInteger(writer, startColumn, 0);
         encodeInteger(writer, kind, 0);
@@ -31602,14 +31604,14 @@ function requireSourcemapCodec_umd() {
           }
           index = _encodeOriginalScopes(scopes, index, writer, state);
         }
-        writer.write(comma);
+        writer.write(comma2);
         state[0] = encodeInteger(writer, endLine, state[0]);
         encodeInteger(writer, endColumn, 0);
         return index;
       }
       function decodeGeneratedRanges(input) {
         const { length } = input;
-        const reader = new StringReader(input);
+        const reader = new StringReader2(input);
         const ranges = [];
         const stack = [];
         let genLine = 0;
@@ -31624,14 +31626,14 @@ function requireSourcemapCodec_umd() {
           const semi = reader.indexOf(";");
           let genColumn = 0;
           for (; reader.pos < semi; reader.pos++) {
-            genColumn = decodeInteger(reader, genColumn);
-            if (!hasMoreVlq(reader, semi)) {
+            genColumn = decodeInteger2(reader, genColumn);
+            if (!hasMoreVlq2(reader, semi)) {
               const last = stack.pop();
               last[2] = genLine;
               last[3] = genColumn;
               continue;
             }
-            const fields = decodeInteger(reader, 0);
+            const fields = decodeInteger2(reader, 0);
             const hasDefinition = fields & 1;
             const hasCallsite = fields & 2;
             const hasScope = fields & 4;
@@ -31639,8 +31641,8 @@ function requireSourcemapCodec_umd() {
             let bindings = EMPTY;
             let range;
             if (hasDefinition) {
-              const defSourcesIndex = decodeInteger(reader, definitionSourcesIndex);
-              definitionScopeIndex = decodeInteger(
+              const defSourcesIndex = decodeInteger2(reader, definitionSourcesIndex);
+              definitionScopeIndex = decodeInteger2(
                 reader,
                 definitionSourcesIndex === defSourcesIndex ? definitionScopeIndex : 0
               );
@@ -31653,37 +31655,37 @@ function requireSourcemapCodec_umd() {
             if (hasCallsite) {
               const prevCsi = callsiteSourcesIndex;
               const prevLine = callsiteLine;
-              callsiteSourcesIndex = decodeInteger(reader, callsiteSourcesIndex);
+              callsiteSourcesIndex = decodeInteger2(reader, callsiteSourcesIndex);
               const sameSource = prevCsi === callsiteSourcesIndex;
-              callsiteLine = decodeInteger(reader, sameSource ? callsiteLine : 0);
-              callsiteColumn = decodeInteger(
+              callsiteLine = decodeInteger2(reader, sameSource ? callsiteLine : 0);
+              callsiteColumn = decodeInteger2(
                 reader,
                 sameSource && prevLine === callsiteLine ? callsiteColumn : 0
               );
               callsite = [callsiteSourcesIndex, callsiteLine, callsiteColumn];
             }
             range.callsite = callsite;
-            if (hasMoreVlq(reader, semi)) {
+            if (hasMoreVlq2(reader, semi)) {
               bindings = [];
               do {
                 bindingLine = genLine;
                 bindingColumn = genColumn;
-                const expressionsCount = decodeInteger(reader, 0);
+                const expressionsCount = decodeInteger2(reader, 0);
                 let expressionRanges;
                 if (expressionsCount < -1) {
-                  expressionRanges = [[decodeInteger(reader, 0)]];
+                  expressionRanges = [[decodeInteger2(reader, 0)]];
                   for (let i = -1; i > expressionsCount; i--) {
                     const prevBl = bindingLine;
-                    bindingLine = decodeInteger(reader, bindingLine);
-                    bindingColumn = decodeInteger(reader, bindingLine === prevBl ? bindingColumn : 0);
-                    const expression = decodeInteger(reader, 0);
+                    bindingLine = decodeInteger2(reader, bindingLine);
+                    bindingColumn = decodeInteger2(reader, bindingLine === prevBl ? bindingColumn : 0);
+                    const expression = decodeInteger2(reader, 0);
                     expressionRanges.push([expression, bindingLine, bindingColumn]);
                   }
                 } else {
                   expressionRanges = [[expressionsCount]];
                 }
                 bindings.push(expressionRanges);
-              } while (hasMoreVlq(reader, semi));
+              } while (hasMoreVlq2(reader, semi));
             }
             range.bindings = bindings;
             ranges.push(range);
@@ -31718,7 +31720,7 @@ function requireSourcemapCodec_umd() {
           state[0] = startLine;
           state[1] = 0;
         } else if (index > 0) {
-          writer.write(comma);
+          writer.write(comma2);
         }
         state[1] = encodeInteger(writer, range[1], state[1]);
         const fields = (range.length === 6 ? 1 : 0) | (callsite ? 2 : 0) | (isScope2 ? 4 : 0);
@@ -31771,7 +31773,7 @@ function requireSourcemapCodec_umd() {
           state[0] = endLine;
           state[1] = 0;
         } else {
-          writer.write(comma);
+          writer.write(comma2);
         }
         state[1] = encodeInteger(writer, endColumn, state[1]);
         return index;
@@ -31781,9 +31783,9 @@ function requireSourcemapCodec_umd() {
           writer.write(semicolon);
         } while (++lastLine < line);
       }
-      function decode(mappings) {
+      function decode2(mappings) {
         const { length } = mappings;
-        const reader = new StringReader(mappings);
+        const reader = new StringReader2(mappings);
         const decoded = [];
         let genColumn = 0;
         let sourcesIndex = 0;
@@ -31798,15 +31800,15 @@ function requireSourcemapCodec_umd() {
           genColumn = 0;
           while (reader.pos < semi) {
             let seg;
-            genColumn = decodeInteger(reader, genColumn);
+            genColumn = decodeInteger2(reader, genColumn);
             if (genColumn < lastCol) sorted = false;
             lastCol = genColumn;
-            if (hasMoreVlq(reader, semi)) {
-              sourcesIndex = decodeInteger(reader, sourcesIndex);
-              sourceLine = decodeInteger(reader, sourceLine);
-              sourceColumn = decodeInteger(reader, sourceColumn);
-              if (hasMoreVlq(reader, semi)) {
-                namesIndex = decodeInteger(reader, namesIndex);
+            if (hasMoreVlq2(reader, semi)) {
+              sourcesIndex = decodeInteger2(reader, sourcesIndex);
+              sourceLine = decodeInteger2(reader, sourceLine);
+              sourceColumn = decodeInteger2(reader, sourceColumn);
+              if (hasMoreVlq2(reader, semi)) {
+                namesIndex = decodeInteger2(reader, namesIndex);
                 seg = [genColumn, sourcesIndex, sourceLine, sourceColumn, namesIndex];
               } else {
                 seg = [genColumn, sourcesIndex, sourceLine, sourceColumn];
@@ -31817,16 +31819,16 @@ function requireSourcemapCodec_umd() {
             line.push(seg);
             reader.pos++;
           }
-          if (!sorted) sort(line);
+          if (!sorted) sort2(line);
           decoded.push(line);
           reader.pos = semi + 1;
         } while (reader.pos <= length);
         return decoded;
       }
-      function sort(line) {
-        line.sort(sortComparator);
+      function sort2(line) {
+        line.sort(sortComparator2);
       }
-      function sortComparator(a, b) {
+      function sortComparator2(a, b) {
         return a[0] - b[0];
       }
       function encode(decoded) {
@@ -31842,7 +31844,7 @@ function requireSourcemapCodec_umd() {
           let genColumn = 0;
           for (let j = 0; j < line.length; j++) {
             const segment = line[j];
-            if (j > 0) writer.write(comma);
+            if (j > 0) writer.write(comma2);
             genColumn = encodeInteger(writer, segment[0], genColumn);
             if (segment.length === 1) continue;
             sourcesIndex = encodeInteger(writer, segment[1], sourcesIndex);
@@ -31869,34 +31871,34 @@ function requireResolveUri_umd() {
     (function(global2, factory) {
       module.exports = factory();
     })(resolveUri_umd, (function() {
-      const schemeRegex = /^[\w+.-]+:\/\//;
-      const urlRegex = /^([\w+.-]+:)\/\/([^@/#?]*@)?([^:/#?]*)(:\d+)?(\/[^#?]*)?(\?[^#]*)?(#.*)?/;
-      const fileRegex = /^file:(?:\/\/((?![a-z]:)[^/#?]*)?)?(\/?[^#?]*)(\?[^#]*)?(#.*)?/i;
-      function isAbsoluteUrl(input) {
-        return schemeRegex.test(input);
+      const schemeRegex2 = /^[\w+.-]+:\/\//;
+      const urlRegex2 = /^([\w+.-]+:)\/\/([^@/#?]*@)?([^:/#?]*)(:\d+)?(\/[^#?]*)?(\?[^#]*)?(#.*)?/;
+      const fileRegex2 = /^file:(?:\/\/((?![a-z]:)[^/#?]*)?)?(\/?[^#?]*)(\?[^#]*)?(#.*)?/i;
+      function isAbsoluteUrl2(input) {
+        return schemeRegex2.test(input);
       }
-      function isSchemeRelativeUrl(input) {
+      function isSchemeRelativeUrl2(input) {
         return input.startsWith("//");
       }
-      function isAbsolutePath(input) {
+      function isAbsolutePath2(input) {
         return input.startsWith("/");
       }
-      function isFileUrl(input) {
+      function isFileUrl2(input) {
         return input.startsWith("file:");
       }
-      function isRelative(input) {
+      function isRelative2(input) {
         return /^[.?#]/.test(input);
       }
-      function parseAbsoluteUrl(input) {
-        const match = urlRegex.exec(input);
-        return makeUrl(match[1], match[2] || "", match[3], match[4] || "", match[5] || "/", match[6] || "", match[7] || "");
+      function parseAbsoluteUrl2(input) {
+        const match = urlRegex2.exec(input);
+        return makeUrl2(match[1], match[2] || "", match[3], match[4] || "", match[5] || "/", match[6] || "", match[7] || "");
       }
-      function parseFileUrl(input) {
-        const match = fileRegex.exec(input);
+      function parseFileUrl2(input) {
+        const match = fileRegex2.exec(input);
         const path2 = match[2];
-        return makeUrl("file:", "", match[1] || "", "", isAbsolutePath(path2) ? path2 : "/" + path2, match[3] || "", match[4] || "");
+        return makeUrl2("file:", "", match[1] || "", "", isAbsolutePath2(path2) ? path2 : "/" + path2, match[3] || "", match[4] || "");
       }
-      function makeUrl(scheme, user, host, port, path2, query, hash) {
+      function makeUrl2(scheme, user, host, port, path2, query, hash) {
         return {
           scheme,
           user,
@@ -31908,45 +31910,45 @@ function requireResolveUri_umd() {
           type: 7
         };
       }
-      function parseUrl(input) {
-        if (isSchemeRelativeUrl(input)) {
-          const url2 = parseAbsoluteUrl("http:" + input);
+      function parseUrl2(input) {
+        if (isSchemeRelativeUrl2(input)) {
+          const url2 = parseAbsoluteUrl2("http:" + input);
           url2.scheme = "";
           url2.type = 6;
           return url2;
         }
-        if (isAbsolutePath(input)) {
-          const url2 = parseAbsoluteUrl("http://foo.com" + input);
+        if (isAbsolutePath2(input)) {
+          const url2 = parseAbsoluteUrl2("http://foo.com" + input);
           url2.scheme = "";
           url2.host = "";
           url2.type = 5;
           return url2;
         }
-        if (isFileUrl(input))
-          return parseFileUrl(input);
-        if (isAbsoluteUrl(input))
-          return parseAbsoluteUrl(input);
-        const url = parseAbsoluteUrl("http://foo.com/" + input);
+        if (isFileUrl2(input))
+          return parseFileUrl2(input);
+        if (isAbsoluteUrl2(input))
+          return parseAbsoluteUrl2(input);
+        const url = parseAbsoluteUrl2("http://foo.com/" + input);
         url.scheme = "";
         url.host = "";
         url.type = input ? input.startsWith("?") ? 3 : input.startsWith("#") ? 2 : 4 : 1;
         return url;
       }
-      function stripPathFilename(path2) {
+      function stripPathFilename2(path2) {
         if (path2.endsWith("/.."))
           return path2;
         const index = path2.lastIndexOf("/");
         return path2.slice(0, index + 1);
       }
-      function mergePaths(url, base2) {
-        normalizePath(base2, base2.type);
+      function mergePaths2(url, base2) {
+        normalizePath2(base2, base2.type);
         if (url.path === "/") {
           url.path = base2.path;
         } else {
-          url.path = stripPathFilename(base2.path) + url.path;
+          url.path = stripPathFilename2(base2.path) + url.path;
         }
       }
-      function normalizePath(url, type) {
+      function normalizePath2(url, type) {
         const rel = type <= 4;
         const pieces = url.path.split("/");
         let pointer = 1;
@@ -31983,13 +31985,13 @@ function requireResolveUri_umd() {
         }
         url.path = path2;
       }
-      function resolve(input, base2) {
+      function resolve2(input, base2) {
         if (!input && !base2)
           return "";
-        const url = parseUrl(input);
+        const url = parseUrl2(input);
         let inputType = url.type;
         if (base2 && inputType !== 7) {
-          const baseUrl = parseUrl(base2);
+          const baseUrl = parseUrl2(base2);
           const baseType = baseUrl.type;
           switch (inputType) {
             case 1:
@@ -32000,7 +32002,7 @@ function requireResolveUri_umd() {
             // fall through
             case 3:
             case 4:
-              mergePaths(url, baseUrl);
+              mergePaths2(url, baseUrl);
             // fall through
             case 5:
               url.user = baseUrl.user;
@@ -32013,7 +32015,7 @@ function requireResolveUri_umd() {
           if (baseType > inputType)
             inputType = baseType;
         }
-        normalizePath(url, inputType);
+        normalizePath2(url, inputType);
         const queryHash = url.query + url.hash;
         switch (inputType) {
           // This is impossible, because of the empty checks at the start of the function.
@@ -32025,7 +32027,7 @@ function requireResolveUri_umd() {
             const path2 = url.path.slice(1);
             if (!path2)
               return queryHash || ".";
-            if (isRelative(base2 || input) && !isRelative(path2)) {
+            if (isRelative2(base2 || input) && !isRelative2(path2)) {
               return "./" + path2 + queryHash;
             }
             return path2 + queryHash;
@@ -32036,7 +32038,7 @@ function requireResolveUri_umd() {
             return url.scheme + "//" + url.user + url.host + url.port + url.path + queryHash;
         }
       }
-      return resolve;
+      return resolve2;
     }));
   })(resolveUri_umd$1);
   return resolveUri_umd$1.exports;
@@ -32100,18 +32102,18 @@ function requireTraceMapping_umd() {
       __export(trace_mapping_exports, {
         AnyMap: () => FlattenMap,
         FlattenMap: () => FlattenMap,
-        GREATEST_LOWER_BOUND: () => GREATEST_LOWER_BOUND,
-        LEAST_UPPER_BOUND: () => LEAST_UPPER_BOUND,
-        TraceMap: () => TraceMap,
+        GREATEST_LOWER_BOUND: () => GREATEST_LOWER_BOUND2,
+        LEAST_UPPER_BOUND: () => LEAST_UPPER_BOUND2,
+        TraceMap: () => TraceMap2,
         allGeneratedPositionsFor: () => allGeneratedPositionsFor,
         decodedMap: () => decodedMap,
-        decodedMappings: () => decodedMappings,
+        decodedMappings: () => decodedMappings2,
         eachMapping: () => eachMapping,
         encodedMap: () => encodedMap,
         encodedMappings: () => encodedMappings,
         generatedPositionFor: () => generatedPositionFor,
         isIgnored: () => isIgnored,
-        originalPositionFor: () => originalPositionFor,
+        originalPositionFor: () => originalPositionFor2,
         presortedDecodedMap: () => presortedDecodedMap,
         sourceContentFor: () => sourceContentFor,
         traceSegment: () => traceSegment
@@ -32119,52 +32121,52 @@ function requireTraceMapping_umd() {
       module2.exports = __toCommonJS(trace_mapping_exports);
       var import_sourcemap_codec = __toESM(require_sourcemap_codec());
       var import_resolve_uri = __toESM(require_resolve_uri());
-      function stripFilename(path2) {
+      function stripFilename2(path2) {
         if (!path2) return "";
         const index = path2.lastIndexOf("/");
         return path2.slice(0, index + 1);
       }
-      function resolver(mapUrl, sourceRoot) {
-        const from = stripFilename(mapUrl);
+      function resolver2(mapUrl, sourceRoot) {
+        const from = stripFilename2(mapUrl);
         const prefix = sourceRoot ? sourceRoot + "/" : "";
         return (source) => (0, import_resolve_uri.default)(prefix + (source || ""), from);
       }
-      var COLUMN = 0;
-      var SOURCES_INDEX = 1;
-      var SOURCE_LINE = 2;
-      var SOURCE_COLUMN = 3;
-      var NAMES_INDEX = 4;
+      var COLUMN2 = 0;
+      var SOURCES_INDEX2 = 1;
+      var SOURCE_LINE2 = 2;
+      var SOURCE_COLUMN2 = 3;
+      var NAMES_INDEX2 = 4;
       var REV_GENERATED_LINE = 1;
       var REV_GENERATED_COLUMN = 2;
-      function maybeSort(mappings, owned) {
-        const unsortedIndex = nextUnsortedSegmentLine(mappings, 0);
+      function maybeSort2(mappings, owned) {
+        const unsortedIndex = nextUnsortedSegmentLine2(mappings, 0);
         if (unsortedIndex === mappings.length) return mappings;
         if (!owned) mappings = mappings.slice();
-        for (let i = unsortedIndex; i < mappings.length; i = nextUnsortedSegmentLine(mappings, i + 1)) {
-          mappings[i] = sortSegments(mappings[i], owned);
+        for (let i = unsortedIndex; i < mappings.length; i = nextUnsortedSegmentLine2(mappings, i + 1)) {
+          mappings[i] = sortSegments2(mappings[i], owned);
         }
         return mappings;
       }
-      function nextUnsortedSegmentLine(mappings, start) {
+      function nextUnsortedSegmentLine2(mappings, start) {
         for (let i = start; i < mappings.length; i++) {
-          if (!isSorted(mappings[i])) return i;
+          if (!isSorted2(mappings[i])) return i;
         }
         return mappings.length;
       }
-      function isSorted(line) {
+      function isSorted2(line) {
         for (let j = 1; j < line.length; j++) {
-          if (line[j][COLUMN] < line[j - 1][COLUMN]) {
+          if (line[j][COLUMN2] < line[j - 1][COLUMN2]) {
             return false;
           }
         }
         return true;
       }
-      function sortSegments(line, owned) {
+      function sortSegments2(line, owned) {
         if (!owned) line = line.slice();
-        return line.sort(sortComparator);
+        return line.sort(sortComparator2);
       }
-      function sortComparator(a, b) {
-        return a[COLUMN] - b[COLUMN];
+      function sortComparator2(a, b) {
+        return a[COLUMN2] - b[COLUMN2];
       }
       function buildBySources(decoded, memos) {
         const sources = memos.map(() => []);
@@ -32173,30 +32175,30 @@ function requireTraceMapping_umd() {
           for (let j = 0; j < line.length; j++) {
             const seg = line[j];
             if (seg.length === 1) continue;
-            const sourceIndex2 = seg[SOURCES_INDEX];
-            const sourceLine = seg[SOURCE_LINE];
-            const sourceColumn = seg[SOURCE_COLUMN];
+            const sourceIndex2 = seg[SOURCES_INDEX2];
+            const sourceLine = seg[SOURCE_LINE2];
+            const sourceColumn = seg[SOURCE_COLUMN2];
             const source = sources[sourceIndex2];
             const segs = source[sourceLine] || (source[sourceLine] = []);
-            segs.push([sourceColumn, i, seg[COLUMN]]);
+            segs.push([sourceColumn, i, seg[COLUMN2]]);
           }
         }
         for (let i = 0; i < sources.length; i++) {
           const source = sources[i];
           for (let j = 0; j < source.length; j++) {
             const line = source[j];
-            if (line) line.sort(sortComparator);
+            if (line) line.sort(sortComparator2);
           }
         }
         return sources;
       }
-      var found = false;
-      function binarySearch(haystack, needle, low, high) {
+      var found2 = false;
+      function binarySearch2(haystack, needle, low, high) {
         while (low <= high) {
           const mid = low + (high - low >> 1);
-          const cmp = haystack[mid][COLUMN] - needle;
+          const cmp = haystack[mid][COLUMN2] - needle;
           if (cmp === 0) {
-            found = true;
+            found2 = true;
             return mid;
           }
           if (cmp < 0) {
@@ -32205,35 +32207,35 @@ function requireTraceMapping_umd() {
             high = mid - 1;
           }
         }
-        found = false;
+        found2 = false;
         return low - 1;
       }
-      function upperBound(haystack, needle, index) {
+      function upperBound2(haystack, needle, index) {
         for (let i = index + 1; i < haystack.length; index = i++) {
-          if (haystack[i][COLUMN] !== needle) break;
+          if (haystack[i][COLUMN2] !== needle) break;
         }
         return index;
       }
-      function lowerBound(haystack, needle, index) {
+      function lowerBound2(haystack, needle, index) {
         for (let i = index - 1; i >= 0; index = i--) {
-          if (haystack[i][COLUMN] !== needle) break;
+          if (haystack[i][COLUMN2] !== needle) break;
         }
         return index;
       }
-      function memoizedState() {
+      function memoizedState2() {
         return {
           lastKey: -1,
           lastNeedle: -1,
           lastIndex: -1
         };
       }
-      function memoizedBinarySearch(haystack, needle, state, key) {
+      function memoizedBinarySearch2(haystack, needle, state, key) {
         const { lastKey, lastNeedle, lastIndex } = state;
         let low = 0;
         let high = haystack.length - 1;
         if (key === lastKey) {
           if (needle === lastNeedle) {
-            found = lastIndex !== -1 && haystack[lastIndex][COLUMN] === needle;
+            found2 = lastIndex !== -1 && haystack[lastIndex][COLUMN2] === needle;
             return lastIndex;
           }
           if (needle >= lastNeedle) {
@@ -32244,7 +32246,7 @@ function requireTraceMapping_umd() {
         }
         state.lastKey = key;
         state.lastNeedle = needle;
-        return state.lastIndex = binarySearch(haystack, needle, low, high);
+        return state.lastIndex = binarySearch2(haystack, needle, low, high);
       }
       function parse2(map) {
         return typeof map === "string" ? JSON.parse(map) : map;
@@ -32252,7 +32254,7 @@ function requireTraceMapping_umd() {
       var FlattenMap = function(map, mapUrl) {
         const parsed = parse2(map);
         if (!("sections" in parsed)) {
-          return new TraceMap(parsed, mapUrl);
+          return new TraceMap2(parsed, mapUrl);
         }
         const mappings = [];
         const sources = [];
@@ -32316,10 +32318,10 @@ function requireTraceMapping_umd() {
       function addSection(input, mapUrl, mappings, sources, sourcesContent, names, ignoreList, lineOffset, columnOffset, stopLine, stopColumn) {
         const parsed = parse2(input);
         if ("sections" in parsed) return recurse(...arguments);
-        const map = new TraceMap(parsed, mapUrl);
+        const map = new TraceMap2(parsed, mapUrl);
         const sourcesOffset = sources.length;
         const namesOffset = names.length;
-        const decoded = decodedMappings(map);
+        const decoded = decodedMappings2(map);
         const { resolvedSources, sourcesContent: contents, ignoreList: ignores } = map;
         append(sources, resolvedSources);
         append(names, map.names);
@@ -32334,17 +32336,17 @@ function requireTraceMapping_umd() {
           const line = decoded[i];
           for (let j = 0; j < line.length; j++) {
             const seg = line[j];
-            const column = cOffset + seg[COLUMN];
+            const column = cOffset + seg[COLUMN2];
             if (lineI === stopLine && column >= stopColumn) return;
             if (seg.length === 1) {
               out.push([column]);
               continue;
             }
-            const sourcesIndex = sourcesOffset + seg[SOURCES_INDEX];
-            const sourceLine = seg[SOURCE_LINE];
-            const sourceColumn = seg[SOURCE_COLUMN];
+            const sourcesIndex = sourcesOffset + seg[SOURCES_INDEX2];
+            const sourceLine = seg[SOURCE_LINE2];
+            const sourceColumn = seg[SOURCE_COLUMN2];
             out.push(
-              seg.length === 4 ? [column, sourcesIndex, sourceLine, sourceColumn] : [column, sourcesIndex, sourceLine, sourceColumn, namesOffset + seg[NAMES_INDEX]]
+              seg.length === 4 ? [column, sourcesIndex, sourceLine, sourceColumn] : [column, sourcesIndex, sourceLine, sourceColumn, namesOffset + seg[NAMES_INDEX2]]
             );
           }
         }
@@ -32356,11 +32358,11 @@ function requireTraceMapping_umd() {
         for (let i = arr.length; i <= index; i++) arr[i] = [];
         return arr[index];
       }
-      var LINE_GTR_ZERO = "`line` must be greater than 0 (lines start at line 1)";
-      var COL_GTR_EQ_ZERO = "`column` must be greater than or equal to 0 (columns start at column 0)";
-      var LEAST_UPPER_BOUND = -1;
-      var GREATEST_LOWER_BOUND = 1;
-      var TraceMap = class {
+      var LINE_GTR_ZERO2 = "`line` must be greater than 0 (lines start at line 1)";
+      var COL_GTR_EQ_ZERO2 = "`column` must be greater than or equal to 0 (columns start at column 0)";
+      var LEAST_UPPER_BOUND2 = -1;
+      var GREATEST_LOWER_BOUND2 = 1;
+      var TraceMap2 = class {
         constructor(map, mapUrl) {
           const isString = typeof map === "string";
           if (!isString && map._decodedMemo) return map;
@@ -32373,85 +32375,85 @@ function requireTraceMapping_umd() {
           this.sources = sources;
           this.sourcesContent = sourcesContent;
           this.ignoreList = parsed.ignoreList || parsed.x_google_ignoreList || void 0;
-          const resolve = resolver(mapUrl, sourceRoot);
-          this.resolvedSources = sources.map(resolve);
+          const resolve2 = resolver2(mapUrl, sourceRoot);
+          this.resolvedSources = sources.map(resolve2);
           const { mappings } = parsed;
           if (typeof mappings === "string") {
             this._encoded = mappings;
             this._decoded = void 0;
           } else if (Array.isArray(mappings)) {
             this._encoded = void 0;
-            this._decoded = maybeSort(mappings, isString);
+            this._decoded = maybeSort2(mappings, isString);
           } else if (parsed.sections) {
             throw new Error(`TraceMap passed sectioned source map, please use FlattenMap export instead`);
           } else {
             throw new Error(`invalid source map: ${JSON.stringify(parsed)}`);
           }
-          this._decodedMemo = memoizedState();
+          this._decodedMemo = memoizedState2();
           this._bySources = void 0;
           this._bySourceMemos = void 0;
         }
       };
-      function cast(map) {
+      function cast2(map) {
         return map;
       }
       function encodedMappings(map) {
         var _a, _b;
-        return (_b = (_a = cast(map))._encoded) != null ? _b : _a._encoded = (0, import_sourcemap_codec.encode)(cast(map)._decoded);
+        return (_b = (_a = cast2(map))._encoded) != null ? _b : _a._encoded = (0, import_sourcemap_codec.encode)(cast2(map)._decoded);
       }
-      function decodedMappings(map) {
+      function decodedMappings2(map) {
         var _a;
-        return (_a = cast(map))._decoded || (_a._decoded = (0, import_sourcemap_codec.decode)(cast(map)._encoded));
+        return (_a = cast2(map))._decoded || (_a._decoded = (0, import_sourcemap_codec.decode)(cast2(map)._encoded));
       }
       function traceSegment(map, line, column) {
-        const decoded = decodedMappings(map);
+        const decoded = decodedMappings2(map);
         if (line >= decoded.length) return null;
         const segments = decoded[line];
-        const index = traceSegmentInternal(
+        const index = traceSegmentInternal2(
           segments,
-          cast(map)._decodedMemo,
+          cast2(map)._decodedMemo,
           line,
           column,
-          GREATEST_LOWER_BOUND
+          GREATEST_LOWER_BOUND2
         );
         return index === -1 ? null : segments[index];
       }
-      function originalPositionFor(map, needle) {
+      function originalPositionFor2(map, needle) {
         let { line, column, bias } = needle;
         line--;
-        if (line < 0) throw new Error(LINE_GTR_ZERO);
-        if (column < 0) throw new Error(COL_GTR_EQ_ZERO);
-        const decoded = decodedMappings(map);
-        if (line >= decoded.length) return OMapping(null, null, null, null);
+        if (line < 0) throw new Error(LINE_GTR_ZERO2);
+        if (column < 0) throw new Error(COL_GTR_EQ_ZERO2);
+        const decoded = decodedMappings2(map);
+        if (line >= decoded.length) return OMapping2(null, null, null, null);
         const segments = decoded[line];
-        const index = traceSegmentInternal(
+        const index = traceSegmentInternal2(
           segments,
-          cast(map)._decodedMemo,
+          cast2(map)._decodedMemo,
           line,
           column,
-          bias || GREATEST_LOWER_BOUND
+          bias || GREATEST_LOWER_BOUND2
         );
-        if (index === -1) return OMapping(null, null, null, null);
+        if (index === -1) return OMapping2(null, null, null, null);
         const segment = segments[index];
-        if (segment.length === 1) return OMapping(null, null, null, null);
+        if (segment.length === 1) return OMapping2(null, null, null, null);
         const { names, resolvedSources } = map;
-        return OMapping(
-          resolvedSources[segment[SOURCES_INDEX]],
-          segment[SOURCE_LINE] + 1,
-          segment[SOURCE_COLUMN],
-          segment.length === 5 ? names[segment[NAMES_INDEX]] : null
+        return OMapping2(
+          resolvedSources[segment[SOURCES_INDEX2]],
+          segment[SOURCE_LINE2] + 1,
+          segment[SOURCE_COLUMN2],
+          segment.length === 5 ? names[segment[NAMES_INDEX2]] : null
         );
       }
       function generatedPositionFor(map, needle) {
         const { source, line, column, bias } = needle;
-        return generatedPosition(map, source, line, column, bias || GREATEST_LOWER_BOUND, false);
+        return generatedPosition(map, source, line, column, bias || GREATEST_LOWER_BOUND2, false);
       }
       function allGeneratedPositionsFor(map, needle) {
         const { source, line, column, bias } = needle;
-        return generatedPosition(map, source, line, column, bias || LEAST_UPPER_BOUND, true);
+        return generatedPosition(map, source, line, column, bias || LEAST_UPPER_BOUND2, true);
       }
       function eachMapping(map, cb) {
-        const decoded = decodedMappings(map);
+        const decoded = decodedMappings2(map);
         const { names, resolvedSources } = map;
         for (let i = 0; i < decoded.length; i++) {
           const line = decoded[i];
@@ -32499,12 +32501,12 @@ function requireTraceMapping_umd() {
         return index === -1 ? false : ignoreList.includes(index);
       }
       function presortedDecodedMap(map, mapUrl) {
-        const tracer = new TraceMap(clone2(map, []), mapUrl);
-        cast(tracer)._decoded = map.mappings;
+        const tracer = new TraceMap2(clone2(map, []), mapUrl);
+        cast2(tracer)._decoded = map.mappings;
         return tracer;
       }
       function decodedMap(map) {
-        return clone2(map, decodedMappings(map));
+        return clone2(map, decodedMappings2(map));
       }
       function encodedMap(map) {
         return clone2(map, encodedMappings(map));
@@ -32521,27 +32523,27 @@ function requireTraceMapping_umd() {
           ignoreList: map.ignoreList || map.x_google_ignoreList
         };
       }
-      function OMapping(source, line, column, name) {
+      function OMapping2(source, line, column, name) {
         return { source, line, column, name };
       }
       function GMapping(line, column) {
         return { line, column };
       }
-      function traceSegmentInternal(segments, memo, line, column, bias) {
-        let index = memoizedBinarySearch(segments, column, memo, line);
-        if (found) {
-          index = (bias === LEAST_UPPER_BOUND ? upperBound : lowerBound)(segments, column, index);
-        } else if (bias === LEAST_UPPER_BOUND) index++;
+      function traceSegmentInternal2(segments, memo, line, column, bias) {
+        let index = memoizedBinarySearch2(segments, column, memo, line);
+        if (found2) {
+          index = (bias === LEAST_UPPER_BOUND2 ? upperBound2 : lowerBound2)(segments, column, index);
+        } else if (bias === LEAST_UPPER_BOUND2) index++;
         if (index === -1 || index === segments.length) return -1;
         return index;
       }
       function sliceGeneratedPositions(segments, memo, line, column, bias) {
-        let min = traceSegmentInternal(segments, memo, line, column, GREATEST_LOWER_BOUND);
-        if (!found && bias === LEAST_UPPER_BOUND) min++;
+        let min = traceSegmentInternal2(segments, memo, line, column, GREATEST_LOWER_BOUND2);
+        if (!found2 && bias === LEAST_UPPER_BOUND2) min++;
         if (min === -1 || min === segments.length) return [];
-        const matchedColumn = found ? column : segments[min][COLUMN];
-        if (!found) min = lowerBound(segments, matchedColumn, min);
-        const max = upperBound(segments, matchedColumn, min);
+        const matchedColumn = found2 ? column : segments[min][COLUMN2];
+        if (!found2) min = lowerBound2(segments, matchedColumn, min);
+        const max = upperBound2(segments, matchedColumn, min);
         const result = [];
         for (; min <= max; min++) {
           const segment = segments[min];
@@ -32552,19 +32554,19 @@ function requireTraceMapping_umd() {
       function generatedPosition(map, source, line, column, bias, all) {
         var _a, _b;
         line--;
-        if (line < 0) throw new Error(LINE_GTR_ZERO);
-        if (column < 0) throw new Error(COL_GTR_EQ_ZERO);
+        if (line < 0) throw new Error(LINE_GTR_ZERO2);
+        if (column < 0) throw new Error(COL_GTR_EQ_ZERO2);
         const { sources, resolvedSources } = map;
         let sourceIndex2 = sources.indexOf(source);
         if (sourceIndex2 === -1) sourceIndex2 = resolvedSources.indexOf(source);
         if (sourceIndex2 === -1) return all ? [] : GMapping(null, null);
-        const bySourceMemos = (_a = cast(map))._bySourceMemos || (_a._bySourceMemos = sources.map(memoizedState));
-        const generated2 = (_b = cast(map))._bySources || (_b._bySources = buildBySources(decodedMappings(map), bySourceMemos));
+        const bySourceMemos = (_a = cast2(map))._bySourceMemos || (_a._bySourceMemos = sources.map(memoizedState2));
+        const generated2 = (_b = cast2(map))._bySources || (_b._bySources = buildBySources(decodedMappings2(map), bySourceMemos));
         const segments = generated2[sourceIndex2][line];
         if (segments == null) return all ? [] : GMapping(null, null);
         const memo = bySourceMemos[sourceIndex2];
         if (all) return sliceGeneratedPositions(segments, memo, line, column, bias);
-        const index = traceSegmentInternal(segments, memo, line, column, bias);
+        const index = traceSegmentInternal2(segments, memo, line, column, bias);
         if (index === -1) return GMapping(null, null);
         const segment = segments[index];
         return GMapping(segment[REV_GENERATED_LINE] + 1, segment[REV_GENERATED_COLUMN]);
@@ -32649,23 +32651,23 @@ function requireGenMapping_umd() {
           this.array = [];
         }
       };
-      function cast(set) {
+      function cast2(set) {
         return set;
       }
       function get(setarr, key) {
-        return cast(setarr)._indexes[key];
+        return cast2(setarr)._indexes[key];
       }
       function put(setarr, key) {
         const index = get(setarr, key);
         if (index !== void 0) return index;
-        const { array, _indexes: indexes } = cast(setarr);
+        const { array, _indexes: indexes } = cast2(setarr);
         const length = array.push(key);
         return indexes[key] = length - 1;
       }
       function remove(setarr, key) {
         const index = get(setarr, key);
         if (index === void 0) return;
-        const { array, _indexes: indexes } = cast(setarr);
+        const { array, _indexes: indexes } = cast2(setarr);
         for (let i = index + 1; i < array.length; i++) {
           const k = array[i];
           array[i - 1] = k;
@@ -32676,11 +32678,11 @@ function requireGenMapping_umd() {
       }
       var import_sourcemap_codec = __toESM(require_sourcemap_codec());
       var import_trace_mapping = __toESM(require_trace_mapping());
-      var COLUMN = 0;
-      var SOURCES_INDEX = 1;
-      var SOURCE_LINE = 2;
-      var SOURCE_COLUMN = 3;
-      var NAMES_INDEX = 4;
+      var COLUMN2 = 0;
+      var SOURCES_INDEX2 = 1;
+      var SOURCE_LINE2 = 2;
+      var SOURCE_COLUMN2 = 3;
+      var NAMES_INDEX2 = 4;
       var NO_NAME = -1;
       var GenMapping = class {
         constructor({ file, sourceRoot } = {}) {
@@ -32693,7 +32695,7 @@ function requireGenMapping_umd() {
           this._ignoreList = new SetArray();
         }
       };
-      function cast2(map) {
+      function cast22(map) {
         return map;
       }
       function addSegment(map, genLine, genColumn, source, sourceLine, sourceColumn, name, content) {
@@ -32733,7 +32735,7 @@ function requireGenMapping_umd() {
           _sources: sources,
           _sourcesContent: sourcesContent
           // _originalScopes: originalScopes,
-        } = cast2(map);
+        } = cast22(map);
         const index = put(sources, source);
         sourcesContent[index] = content;
       }
@@ -32743,7 +32745,7 @@ function requireGenMapping_umd() {
           _sourcesContent: sourcesContent,
           _ignoreList: ignoreList
           // _originalScopes: originalScopes,
-        } = cast2(map);
+        } = cast22(map);
         const index = put(sources, source);
         if (index === sourcesContent.length) sourcesContent[index] = null;
         if (ignore) put(ignoreList, index);
@@ -32758,7 +32760,7 @@ function requireGenMapping_umd() {
           _ignoreList: ignoreList
           // _originalScopes: originalScopes,
           // _generatedRanges: generatedRanges,
-        } = cast2(map);
+        } = cast22(map);
         removeEmptyFinalLines(mappings);
         return {
           version: 3,
@@ -32784,28 +32786,28 @@ function requireGenMapping_umd() {
       function fromMap(input) {
         const map = new import_trace_mapping.TraceMap(input);
         const gen = new GenMapping({ file: map.file, sourceRoot: map.sourceRoot });
-        putAll(cast2(gen)._names, map.names);
-        putAll(cast2(gen)._sources, map.sources);
-        cast2(gen)._sourcesContent = map.sourcesContent || map.sources.map(() => null);
-        cast2(gen)._mappings = (0, import_trace_mapping.decodedMappings)(map);
-        if (map.ignoreList) putAll(cast2(gen)._ignoreList, map.ignoreList);
+        putAll(cast22(gen)._names, map.names);
+        putAll(cast22(gen)._sources, map.sources);
+        cast22(gen)._sourcesContent = map.sourcesContent || map.sources.map(() => null);
+        cast22(gen)._mappings = (0, import_trace_mapping.decodedMappings)(map);
+        if (map.ignoreList) putAll(cast22(gen)._ignoreList, map.ignoreList);
         return gen;
       }
       function allMappings(map) {
         const out = [];
-        const { _mappings: mappings, _sources: sources, _names: names } = cast2(map);
+        const { _mappings: mappings, _sources: sources, _names: names } = cast22(map);
         for (let i = 0; i < mappings.length; i++) {
           const line = mappings[i];
           for (let j = 0; j < line.length; j++) {
             const seg = line[j];
-            const generated2 = { line: i + 1, column: seg[COLUMN] };
+            const generated2 = { line: i + 1, column: seg[COLUMN2] };
             let source = void 0;
             let original = void 0;
             let name = void 0;
             if (seg.length !== 1) {
-              source = sources.array[seg[SOURCES_INDEX]];
-              original = { line: seg[SOURCE_LINE] + 1, column: seg[SOURCE_COLUMN] };
-              if (seg.length === 5) name = names.array[seg[NAMES_INDEX]];
+              source = sources.array[seg[SOURCES_INDEX2]];
+              original = { line: seg[SOURCE_LINE2] + 1, column: seg[SOURCE_COLUMN2] };
+              if (seg.length === 5) name = names.array[seg[NAMES_INDEX2]];
             }
             out.push({ generated: generated2, source, original, name });
           }
@@ -32819,7 +32821,7 @@ function requireGenMapping_umd() {
           _sourcesContent: sourcesContent,
           _names: names
           // _originalScopes: originalScopes,
-        } = cast2(map);
+        } = cast22(map);
         const line = getIndex(mappings, genLine);
         const index = getColumnIndex(line, genColumn);
         if (!source) {
@@ -32848,7 +32850,7 @@ function requireGenMapping_umd() {
         let index = line.length;
         for (let i = index - 1; i >= 0; index = i--) {
           const current = line[i];
-          if (genColumn >= current[COLUMN]) break;
+          if (genColumn >= current[COLUMN2]) break;
         }
         return index;
       }
@@ -32878,7 +32880,7 @@ function requireGenMapping_umd() {
         if (index === 0) return false;
         const prev = line[index - 1];
         if (prev.length === 1) return false;
-        return sourcesIndex === prev[SOURCES_INDEX] && sourceLine === prev[SOURCE_LINE] && sourceColumn === prev[SOURCE_COLUMN] && namesIndex === (prev.length === 5 ? prev[NAMES_INDEX] : NO_NAME);
+        return sourcesIndex === prev[SOURCES_INDEX2] && sourceLine === prev[SOURCE_LINE2] && sourceColumn === prev[SOURCE_COLUMN2] && namesIndex === (prev.length === 5 ? prev[NAMES_INDEX2] : NO_NAME);
       }
       function addMappingInternal(skipable, map, mapping) {
         const { generated: generated2, source, original, name, content } = mapping;
@@ -40679,15 +40681,15 @@ function requireOptions() {
   return options;
 }
 var string = {};
-var parse = {};
+var parse$1 = {};
 var hasRequiredParse;
 function requireParse() {
-  if (hasRequiredParse) return parse;
+  if (hasRequiredParse) return parse$1;
   hasRequiredParse = 1;
-  Object.defineProperty(parse, "__esModule", {
+  Object.defineProperty(parse$1, "__esModule", {
     value: true
   });
-  parse.default = parseAndBuildMetadata;
+  parse$1.default = parseAndBuildMetadata;
   var _t = requireLib$4();
   var _parser = requireLib$7();
   var _codeFrame = requireLib$2();
@@ -40843,7 +40845,7 @@ function requireParse() {
       throw err;
     }
   }
-  return parse;
+  return parse$1;
 }
 var populate = {};
 var hasRequiredPopulate;
@@ -41810,7 +41812,7 @@ function requireIntrospection() {
     exports$1.isStatic = isStatic;
     exports$1.matchesPattern = matchesPattern2;
     exports$1.referencesImport = referencesImport;
-    exports$1.resolve = resolve;
+    exports$1.resolve = resolve2;
     exports$1.willIMaybeExecuteBefore = willIMaybeExecuteBefore;
     var _t = requireLib$4();
     const {
@@ -42068,7 +42070,7 @@ function requireIntrospection() {
       nodeMap.set(target.node, result);
       return result;
     }
-    function resolve(dangerous, resolved) {
+    function resolve2(dangerous, resolved) {
       return _resolve.call(this, dangerous, resolved) || this;
     }
     function _resolve(dangerous, resolved) {
@@ -43418,6 +43420,480 @@ function requireLib() {
 }
 var libExports = requireLib();
 const _traverse = /* @__PURE__ */ getDefaultExportFromCjs(libExports);
+var comma = ",".charCodeAt(0);
+var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+var intToChar = new Uint8Array(64);
+var charToInt = new Uint8Array(128);
+for (let i = 0; i < chars.length; i++) {
+  const c = chars.charCodeAt(i);
+  intToChar[i] = c;
+  charToInt[c] = i;
+}
+function decodeInteger(reader, relative) {
+  let value = 0;
+  let shift = 0;
+  let integer = 0;
+  do {
+    const c = reader.next();
+    integer = charToInt[c];
+    value |= (integer & 31) << shift;
+    shift += 5;
+  } while (integer & 32);
+  const shouldNegate = value & 1;
+  value >>>= 1;
+  if (shouldNegate) {
+    value = -2147483648 | -value;
+  }
+  return relative + value;
+}
+function hasMoreVlq(reader, max) {
+  if (reader.pos >= max) return false;
+  return reader.peek() !== comma;
+}
+var StringReader = class {
+  constructor(buffer2) {
+    this.pos = 0;
+    this.buffer = buffer2;
+  }
+  next() {
+    return this.buffer.charCodeAt(this.pos++);
+  }
+  peek() {
+    return this.buffer.charCodeAt(this.pos);
+  }
+  indexOf(char) {
+    const { buffer: buffer2, pos } = this;
+    const idx = buffer2.indexOf(char, pos);
+    return idx === -1 ? buffer2.length : idx;
+  }
+};
+function decode(mappings) {
+  const { length } = mappings;
+  const reader = new StringReader(mappings);
+  const decoded = [];
+  let genColumn = 0;
+  let sourcesIndex = 0;
+  let sourceLine = 0;
+  let sourceColumn = 0;
+  let namesIndex = 0;
+  do {
+    const semi = reader.indexOf(";");
+    const line = [];
+    let sorted = true;
+    let lastCol = 0;
+    genColumn = 0;
+    while (reader.pos < semi) {
+      let seg;
+      genColumn = decodeInteger(reader, genColumn);
+      if (genColumn < lastCol) sorted = false;
+      lastCol = genColumn;
+      if (hasMoreVlq(reader, semi)) {
+        sourcesIndex = decodeInteger(reader, sourcesIndex);
+        sourceLine = decodeInteger(reader, sourceLine);
+        sourceColumn = decodeInteger(reader, sourceColumn);
+        if (hasMoreVlq(reader, semi)) {
+          namesIndex = decodeInteger(reader, namesIndex);
+          seg = [genColumn, sourcesIndex, sourceLine, sourceColumn, namesIndex];
+        } else {
+          seg = [genColumn, sourcesIndex, sourceLine, sourceColumn];
+        }
+      } else {
+        seg = [genColumn];
+      }
+      line.push(seg);
+      reader.pos++;
+    }
+    if (!sorted) sort(line);
+    decoded.push(line);
+    reader.pos = semi + 1;
+  } while (reader.pos <= length);
+  return decoded;
+}
+function sort(line) {
+  line.sort(sortComparator$1);
+}
+function sortComparator$1(a, b) {
+  return a[0] - b[0];
+}
+const schemeRegex = /^[\w+.-]+:\/\//;
+const urlRegex = /^([\w+.-]+:)\/\/([^@/#?]*@)?([^:/#?]*)(:\d+)?(\/[^#?]*)?(\?[^#]*)?(#.*)?/;
+const fileRegex = /^file:(?:\/\/((?![a-z]:)[^/#?]*)?)?(\/?[^#?]*)(\?[^#]*)?(#.*)?/i;
+function isAbsoluteUrl(input) {
+  return schemeRegex.test(input);
+}
+function isSchemeRelativeUrl(input) {
+  return input.startsWith("//");
+}
+function isAbsolutePath(input) {
+  return input.startsWith("/");
+}
+function isFileUrl(input) {
+  return input.startsWith("file:");
+}
+function isRelative(input) {
+  return /^[.?#]/.test(input);
+}
+function parseAbsoluteUrl(input) {
+  const match = urlRegex.exec(input);
+  return makeUrl(match[1], match[2] || "", match[3], match[4] || "", match[5] || "/", match[6] || "", match[7] || "");
+}
+function parseFileUrl(input) {
+  const match = fileRegex.exec(input);
+  const path2 = match[2];
+  return makeUrl("file:", "", match[1] || "", "", isAbsolutePath(path2) ? path2 : "/" + path2, match[3] || "", match[4] || "");
+}
+function makeUrl(scheme, user, host, port, path2, query, hash) {
+  return {
+    scheme,
+    user,
+    host,
+    port,
+    path: path2,
+    query,
+    hash,
+    type: 7
+  };
+}
+function parseUrl(input) {
+  if (isSchemeRelativeUrl(input)) {
+    const url2 = parseAbsoluteUrl("http:" + input);
+    url2.scheme = "";
+    url2.type = 6;
+    return url2;
+  }
+  if (isAbsolutePath(input)) {
+    const url2 = parseAbsoluteUrl("http://foo.com" + input);
+    url2.scheme = "";
+    url2.host = "";
+    url2.type = 5;
+    return url2;
+  }
+  if (isFileUrl(input))
+    return parseFileUrl(input);
+  if (isAbsoluteUrl(input))
+    return parseAbsoluteUrl(input);
+  const url = parseAbsoluteUrl("http://foo.com/" + input);
+  url.scheme = "";
+  url.host = "";
+  url.type = input ? input.startsWith("?") ? 3 : input.startsWith("#") ? 2 : 4 : 1;
+  return url;
+}
+function stripPathFilename(path2) {
+  if (path2.endsWith("/.."))
+    return path2;
+  const index = path2.lastIndexOf("/");
+  return path2.slice(0, index + 1);
+}
+function mergePaths(url, base2) {
+  normalizePath(base2, base2.type);
+  if (url.path === "/") {
+    url.path = base2.path;
+  } else {
+    url.path = stripPathFilename(base2.path) + url.path;
+  }
+}
+function normalizePath(url, type) {
+  const rel = type <= 4;
+  const pieces = url.path.split("/");
+  let pointer = 1;
+  let positive = 0;
+  let addTrailingSlash = false;
+  for (let i = 1; i < pieces.length; i++) {
+    const piece = pieces[i];
+    if (!piece) {
+      addTrailingSlash = true;
+      continue;
+    }
+    addTrailingSlash = false;
+    if (piece === ".")
+      continue;
+    if (piece === "..") {
+      if (positive) {
+        addTrailingSlash = true;
+        positive--;
+        pointer--;
+      } else if (rel) {
+        pieces[pointer++] = piece;
+      }
+      continue;
+    }
+    pieces[pointer++] = piece;
+    positive++;
+  }
+  let path2 = "";
+  for (let i = 1; i < pointer; i++) {
+    path2 += "/" + pieces[i];
+  }
+  if (!path2 || addTrailingSlash && !path2.endsWith("/..")) {
+    path2 += "/";
+  }
+  url.path = path2;
+}
+function resolve(input, base2) {
+  if (!input && !base2)
+    return "";
+  const url = parseUrl(input);
+  let inputType = url.type;
+  if (base2 && inputType !== 7) {
+    const baseUrl = parseUrl(base2);
+    const baseType = baseUrl.type;
+    switch (inputType) {
+      case 1:
+        url.hash = baseUrl.hash;
+      // fall through
+      case 2:
+        url.query = baseUrl.query;
+      // fall through
+      case 3:
+      case 4:
+        mergePaths(url, baseUrl);
+      // fall through
+      case 5:
+        url.user = baseUrl.user;
+        url.host = baseUrl.host;
+        url.port = baseUrl.port;
+      // fall through
+      case 6:
+        url.scheme = baseUrl.scheme;
+    }
+    if (baseType > inputType)
+      inputType = baseType;
+  }
+  normalizePath(url, inputType);
+  const queryHash = url.query + url.hash;
+  switch (inputType) {
+    // This is impossible, because of the empty checks at the start of the function.
+    // case UrlType.Empty:
+    case 2:
+    case 3:
+      return queryHash;
+    case 4: {
+      const path2 = url.path.slice(1);
+      if (!path2)
+        return queryHash || ".";
+      if (isRelative(base2 || input) && !isRelative(path2)) {
+        return "./" + path2 + queryHash;
+      }
+      return path2 + queryHash;
+    }
+    case 5:
+      return url.path + queryHash;
+    default:
+      return url.scheme + "//" + url.user + url.host + url.port + url.path + queryHash;
+  }
+}
+function stripFilename(path2) {
+  if (!path2) return "";
+  const index = path2.lastIndexOf("/");
+  return path2.slice(0, index + 1);
+}
+function resolver(mapUrl, sourceRoot) {
+  const from = stripFilename(mapUrl);
+  const prefix = sourceRoot ? sourceRoot + "/" : "";
+  return (source) => resolve(prefix + (source || ""), from);
+}
+var COLUMN = 0;
+var SOURCES_INDEX = 1;
+var SOURCE_LINE = 2;
+var SOURCE_COLUMN = 3;
+var NAMES_INDEX = 4;
+function maybeSort(mappings, owned) {
+  const unsortedIndex = nextUnsortedSegmentLine(mappings, 0);
+  if (unsortedIndex === mappings.length) return mappings;
+  if (!owned) mappings = mappings.slice();
+  for (let i = unsortedIndex; i < mappings.length; i = nextUnsortedSegmentLine(mappings, i + 1)) {
+    mappings[i] = sortSegments(mappings[i], owned);
+  }
+  return mappings;
+}
+function nextUnsortedSegmentLine(mappings, start) {
+  for (let i = start; i < mappings.length; i++) {
+    if (!isSorted(mappings[i])) return i;
+  }
+  return mappings.length;
+}
+function isSorted(line) {
+  for (let j = 1; j < line.length; j++) {
+    if (line[j][COLUMN] < line[j - 1][COLUMN]) {
+      return false;
+    }
+  }
+  return true;
+}
+function sortSegments(line, owned) {
+  if (!owned) line = line.slice();
+  return line.sort(sortComparator);
+}
+function sortComparator(a, b) {
+  return a[COLUMN] - b[COLUMN];
+}
+var found = false;
+function binarySearch(haystack, needle, low, high) {
+  while (low <= high) {
+    const mid = low + (high - low >> 1);
+    const cmp = haystack[mid][COLUMN] - needle;
+    if (cmp === 0) {
+      found = true;
+      return mid;
+    }
+    if (cmp < 0) {
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  found = false;
+  return low - 1;
+}
+function upperBound(haystack, needle, index) {
+  for (let i = index + 1; i < haystack.length; index = i++) {
+    if (haystack[i][COLUMN] !== needle) break;
+  }
+  return index;
+}
+function lowerBound(haystack, needle, index) {
+  for (let i = index - 1; i >= 0; index = i--) {
+    if (haystack[i][COLUMN] !== needle) break;
+  }
+  return index;
+}
+function memoizedState() {
+  return {
+    lastKey: -1,
+    lastNeedle: -1,
+    lastIndex: -1
+  };
+}
+function memoizedBinarySearch(haystack, needle, state, key) {
+  const { lastKey, lastNeedle, lastIndex } = state;
+  let low = 0;
+  let high = haystack.length - 1;
+  if (key === lastKey) {
+    if (needle === lastNeedle) {
+      found = lastIndex !== -1 && haystack[lastIndex][COLUMN] === needle;
+      return lastIndex;
+    }
+    if (needle >= lastNeedle) {
+      low = lastIndex === -1 ? 0 : lastIndex;
+    } else {
+      high = lastIndex;
+    }
+  }
+  state.lastKey = key;
+  state.lastNeedle = needle;
+  return state.lastIndex = binarySearch(haystack, needle, low, high);
+}
+function parse(map) {
+  return typeof map === "string" ? JSON.parse(map) : map;
+}
+var LINE_GTR_ZERO = "`line` must be greater than 0 (lines start at line 1)";
+var COL_GTR_EQ_ZERO = "`column` must be greater than or equal to 0 (columns start at column 0)";
+var LEAST_UPPER_BOUND = -1;
+var GREATEST_LOWER_BOUND = 1;
+var TraceMap = class {
+  constructor(map, mapUrl) {
+    const isString = typeof map === "string";
+    if (!isString && map._decodedMemo) return map;
+    const parsed = parse(map);
+    const { version, file, names, sourceRoot, sources, sourcesContent } = parsed;
+    this.version = version;
+    this.file = file;
+    this.names = names || [];
+    this.sourceRoot = sourceRoot;
+    this.sources = sources;
+    this.sourcesContent = sourcesContent;
+    this.ignoreList = parsed.ignoreList || parsed.x_google_ignoreList || void 0;
+    const resolve2 = resolver(mapUrl, sourceRoot);
+    this.resolvedSources = sources.map(resolve2);
+    const { mappings } = parsed;
+    if (typeof mappings === "string") {
+      this._encoded = mappings;
+      this._decoded = void 0;
+    } else if (Array.isArray(mappings)) {
+      this._encoded = void 0;
+      this._decoded = maybeSort(mappings, isString);
+    } else if (parsed.sections) {
+      throw new Error(`TraceMap passed sectioned source map, please use FlattenMap export instead`);
+    } else {
+      throw new Error(`invalid source map: ${JSON.stringify(parsed)}`);
+    }
+    this._decodedMemo = memoizedState();
+    this._bySources = void 0;
+    this._bySourceMemos = void 0;
+  }
+};
+function cast(map) {
+  return map;
+}
+function decodedMappings(map) {
+  var _a;
+  return (_a = cast(map))._decoded || (_a._decoded = decode(cast(map)._encoded));
+}
+function originalPositionFor(map, needle) {
+  let { line, column, bias } = needle;
+  line--;
+  if (line < 0) throw new Error(LINE_GTR_ZERO);
+  if (column < 0) throw new Error(COL_GTR_EQ_ZERO);
+  const decoded = decodedMappings(map);
+  if (line >= decoded.length) return OMapping(null, null, null, null);
+  const segments = decoded[line];
+  const index = traceSegmentInternal(
+    segments,
+    cast(map)._decodedMemo,
+    line,
+    column,
+    bias || GREATEST_LOWER_BOUND
+  );
+  if (index === -1) return OMapping(null, null, null, null);
+  const segment = segments[index];
+  if (segment.length === 1) return OMapping(null, null, null, null);
+  const { names, resolvedSources } = map;
+  return OMapping(
+    resolvedSources[segment[SOURCES_INDEX]],
+    segment[SOURCE_LINE] + 1,
+    segment[SOURCE_COLUMN],
+    segment.length === 5 ? names[segment[NAMES_INDEX]] : null
+  );
+}
+function OMapping(source, line, column, name) {
+  return { source, line, column, name };
+}
+function traceSegmentInternal(segments, memo, line, column, bias) {
+  let index = memoizedBinarySearch(segments, column, memo, line);
+  if (found) {
+    index = (bias === LEAST_UPPER_BOUND ? upperBound : lowerBound)(segments, column, index);
+  } else if (bias === LEAST_UPPER_BOUND) index++;
+  if (index === -1 || index === segments.length) return -1;
+  return index;
+}
+const SOURCE_MAPPING_URL_RE = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)\s*$/gm;
+function readSourceMap(filePath, code) {
+  let url;
+  for (const m of code.matchAll(SOURCE_MAPPING_URL_RE)) url = m[1];
+  if (!url) return null;
+  try {
+    if (url.startsWith("data:")) {
+      const comma2 = url.indexOf(",");
+      if (comma2 < 0) return null;
+      const payload = url.slice(comma2 + 1);
+      const json = url.slice(0, comma2).includes(";base64") ? Buffer.from(payload, "base64").toString("utf8") : decodeURIComponent(payload);
+      return JSON.parse(json);
+    }
+    return JSON.parse(
+      readFileSync(resolve$1(dirname(filePath), url), "utf8")
+    );
+  } catch {
+    return null;
+  }
+}
+function toTraceMap(map) {
+  if (!map) return null;
+  try {
+    return new TraceMap(map);
+  } catch {
+    return null;
+  }
+}
 const amd = { "define": false, "require": false };
 const applescript = { "$": false, "Application": false, "Automation": false, "console": false, "delay": false, "Library": false, "ObjC": false, "ObjectSpecifier": false, "Path": false, "Progress": false, "Ref": false };
 const astro = { "Astro": false };
@@ -43582,6 +44058,7 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
     free: [],
     guardedOnly: [],
     externalImports: [],
+    nodeImports: [],
     chunksScanned: 0,
     missingChunks: 0,
     durationMs: Date.now() - startedAt,
@@ -43592,6 +44069,8 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
   const externals = /* @__PURE__ */ new Map();
   const selfAssigned = /* @__PURE__ */ new Set();
   const visited = /* @__PURE__ */ new Set();
+  const nodeImports = [];
+  const entryDir = path$1.dirname(entryJsAbs);
   const staticQueue = [entryJsAbs];
   const dynamicQueue = [];
   let bytesRead = 0;
@@ -43632,6 +44111,26 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         for (const n of names) entry.names.add(n);
         if (staticFromEntry) entry.loadFatal = true;
         externals.set(spec, entry);
+      };
+      let traceMap;
+      const sourceOf = (loc, offset) => {
+        if (traceMap === void 0) traceMap = toTraceMap(readSourceMap(file, code));
+        return importOrigin(traceMap, ast.comments ?? [], loc, offset);
+      };
+      const noteNodeImport = (spec, dynamic, sites) => {
+        if (!isNodeBuiltin(spec)) return;
+        let source;
+        for (const site of sites) {
+          source = sourceOf(site.loc, site.start);
+          if (source) break;
+        }
+        nodeImports.push({
+          module: spec,
+          chunk: path$1.relative(entryDir, file).split(path$1.sep).join("/"),
+          ...source ? { source } : {},
+          dynamic,
+          loadFatal: staticFromEntry && !dynamic
+        });
       };
       traverse(ast, {
         // Babel's virtual type: identifiers in value position. Excludes
@@ -43686,6 +44185,10 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         ImportDeclaration(p) {
           const spec = p.node.source.value;
           enqueueRelative(spec, file, followStatic);
+          noteNodeImport(spec, false, [
+            p.node,
+            ...p.node.specifiers.map((sp) => p.scope.getBinding(sp.local.name)?.referencePaths[0]?.node ?? {})
+          ]);
           noteExternal(
             spec,
             p.node.specifiers.map(
@@ -43696,6 +44199,7 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         ExportNamedDeclaration(p) {
           if (!p.node.source) return;
           enqueueRelative(p.node.source.value, file, followStatic);
+          noteNodeImport(p.node.source.value, false, [p.node]);
           noteExternal(
             p.node.source.value,
             p.node.specifiers.flatMap(
@@ -43709,6 +44213,7 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
         },
         ExportAllDeclaration(p) {
           enqueueRelative(p.node.source.value, file, followStatic);
+          noteNodeImport(p.node.source.value, false, [p.node]);
           noteExternal(p.node.source.value, ["*"]);
         },
         // …and `import('./chunk.js')`, which is how most of a code-split
@@ -43719,6 +44224,7 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
           const arg = call.node.arguments[0];
           if (arg && arg.type === "StringLiteral") {
             enqueueRelative(arg.value, file, dynamicQueue);
+            noteNodeImport(arg.value, true, [call.node]);
             noteExternal(arg.value, ["*"]);
           }
         }
@@ -43754,7 +44260,37 @@ async function scanFreeIdentifiers(entryJsAbs, opts = {}) {
     names: [...e.names].sort(),
     loadFatal: e.loadFatal
   })).sort((a, b) => a.module.localeCompare(b.module));
-  return done({ free, guardedOnly, externalImports, chunksScanned, missingChunks });
+  return done({ free, guardedOnly, externalImports, nodeImports, chunksScanned, missingChunks });
+}
+const NODE_BUILTINS = new Set(builtinModules);
+function isNodeBuiltin(spec) {
+  return spec.startsWith("node:") || NODE_BUILTINS.has(spec);
+}
+const REGION_START_RE = /^#region\s+(\S.*?)\s*$/;
+const REGION_END_RE = /^#endregion\b/;
+function importOrigin(map, comments2, loc, offset) {
+  if (map && loc) {
+    try {
+      const pos = originalPositionFor(map, { line: loc.start.line, column: loc.start.column });
+      if (pos.source) return tidySource(pos.source);
+    } catch {
+    }
+  }
+  if (typeof offset !== "number") return void 0;
+  const open = [];
+  for (const c of comments2) {
+    if (c.start == null || c.start > offset) break;
+    if (c.type !== "CommentLine") continue;
+    const text = c.value.trim();
+    const start = REGION_START_RE.exec(text);
+    if (start) open.push(start[1]);
+    else if (REGION_END_RE.test(text)) open.pop();
+  }
+  const region = open.at(-1);
+  return region ? tidySource(region) : void 0;
+}
+function tidySource(source) {
+  return source.replace(/^(?:\.\.?\/)+/, "");
 }
 function isModuleScopeEvaluated(p) {
   let child = p;
@@ -43960,12 +44496,17 @@ async function main() {
   );
   const fatalMissingExports = missingExports(scan.externalImports, true, overridden);
   const warnMissingExports = missingExports(scan.externalImports, false, overridden);
+  const staticNodeImports = scan.nodeImports.filter((n) => !n.dynamic && !overridden.has(n.module));
+  const fatalNodeImports = staticNodeImports.filter((n) => n.loadFatal);
+  const warnNodeImports = staticNodeImports.filter((n) => !n.loadFatal);
   const result = {
-    ok: fatalIdentifiers.length === 0 && fatalMissingExports.length === 0,
+    ok: fatalIdentifiers.length === 0 && fatalMissingExports.length === 0 && fatalNodeImports.length === 0,
     fatalIdentifiers,
     fatalMissingExports,
     warnIdentifiers,
     warnMissingExports,
+    fatalNodeImports,
+    warnNodeImports,
     otherFree,
     guardedOnly: scan.guardedOnly,
     externalImports: scan.externalImports,

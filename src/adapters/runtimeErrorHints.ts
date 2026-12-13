@@ -50,6 +50,16 @@ const RUNTIME_HINTS: Array<{
     build: (match: RegExpExecArray, scope?: Record<string, unknown>) => ResolveErrorHint;
 }> = [
     {
+        // The frame's bundle failed to load. The frame puts this first, ahead
+        // of any render error it caused, so "Label is not defined" never reads
+        // as a scope problem when the real problem is the bundle.
+        pattern: /^Failed to load design-system bundle: (.*)/,
+        build: (m) => ({
+            title: "The design system's bundle did not load.",
+            suggestion: `The browser said: ${m[1].trim()} No component from the bundle can render until the bundle loads.`,
+        }),
+    },
+    {
         pattern: NOT_DEFINED_RE,
         build: (m, scope) => {
             const name = m[1];

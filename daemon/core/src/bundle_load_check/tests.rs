@@ -353,6 +353,119 @@ async fn an_override_does_not_silence_a_different_module() {
 }
 
 // ---------------------------------------------------------------------------
+// Imports of Node built-in modules, which a browser cannot load
+
+fn modules(list: &[NodeImport]) -> Vec<&str> {
+    list.iter().map(|n| n.module.as_str()).collect()
+}
+
+/// LibreChat, reduced: tsdown leaves `node:http` as an import at the top of
+/// the bundle and wraps each source file's code in `//#region` comments.
+#[tokio::test]
+async fn a_static_node_import_is_fatal_and_names_the_source_file() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "import http from 'node:http';\n\
+             //#region ../../packages/data-provider/src/actions.ts\n\
+             export const agent = new http.Agent();\n\
+             //#endregion\n",
+        )],
+        &[],
+    )
+    .await;
+    assert!(!r.ok);
+    assert_eq!(
+        r.fatal_node_imports,
+        vec![NodeImport {
+            module: "node:http".to_string(),
+            chunk: "bundle.js".to_string(),
+            source: Some("packages/data-provider/src/actions.ts".to_string()),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn a_bare_built_in_name_in_a_static_chunk_is_fatal_too() {
+    let r = scan(
+        &[
+            ("bundle.js", "import './assets/c.js';\nexport const a = 1;"),
+            (
+                "assets/c.js",
+                "import { readFile } from 'fs/promises';\nexport const r = readFile;",
+            ),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(modules(&r.fatal_node_imports), vec!["fs/promises"]);
+    assert_eq!(r.fatal_node_imports[0].chunk, "assets/c.js");
+    assert_eq!(r.fatal_node_imports[0].source, None, "this chunk has no region comments");
+}
+
+/// Named negative. Code that loads a built-in with `import()` inside a
+/// function runs only when called, and is often guarded by a check for Node.
+#[tokio::test]
+async fn a_dynamic_import_of_a_built_in_is_allowed() {
+    let r = scan(
+        &[(
+            "bundle.js",
+            "export const load = () => import('node:fs');\nexport const a = 1;",
+        )],
+        &[],
+    )
+    .await;
+    assert!(r.ok, "{:?}", r.fatal_node_imports);
+    assert!(r.fatal_node_imports.is_empty() && r.warn_node_imports.is_empty());
+}
+
+#[tokio::test]
+async fn a_built_in_in_a_lazily_loaded_chunk_warns() {
+    let r = scan(
+        &[
+            ("bundle.js", "export const go = () => import('./c.js');"),
+            ("c.js", "import http from 'node:http';\nexport const h = http;"),
+        ],
+        &[],
+    )
+    .await;
+    assert!(r.ok);
+    assert_eq!(modules(&r.warn_node_imports), vec!["node:http"]);
+}
+
+#[tokio::test]
+async fn a_built_in_the_manifest_maps_with_peers_is_not_reported() {
+    let r = scan_with_peers(
+        &[(
+            "bundle.js",
+            "import { EventEmitter } from 'events';\nexport const e = EventEmitter;",
+        )],
+        &[],
+        &["events".to_string()],
+    )
+    .await;
+    assert!(r.ok, "{:?}", r.fatal_node_imports);
+}
+
+#[tokio::test]
+async fn the_source_file_comes_from_a_source_map_when_there_is_one() {
+    // Line 1, column 0 of the chunk maps to line 1, column 0 of `../src/actions.ts`.
+    let map = r#"{"version":3,"sources":["../src/actions.ts"],"names":[],"mappings":"AAAA"}"#;
+    let r = scan(
+        &[
+            (
+                "bundle.js",
+                "import http from 'node:http';\nexport const h = http;\n//# sourceMappingURL=bundle.js.map\n",
+            ),
+            ("bundle.js.map", map),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(r.fatal_node_imports[0].source.as_deref(), Some("src/actions.ts"));
+}
+
+// ---------------------------------------------------------------------------
 // The `globals` version, asserted against the shipped bytes
 //
 // `realmGlobals.ts` reads `globals.es2026` and falls back to `es2021`. The repo
@@ -481,6 +594,53 @@ fn a_lazy_finding_becomes_a_warning_not_an_error() {
     let warnings = classify(&lazy, log_path()).unwrap();
     assert_eq!(warnings[0].code, "bundle_load_risk");
     assert!(warnings[0].message.contains("__INTLIFY_PROD_DEVTOOLS__"));
+}
+
+#[test]
+fn a_static_node_import_stops_the_build_and_names_the_file() {
+    let report = BundleLoadReport {
+        fatal_node_imports: vec![NodeImport {
+            module: "node:http".to_string(),
+            chunk: "bundle.js".to_string(),
+            source: Some("packages/data-provider/src/actions.ts".to_string()),
+        }],
+        // A Node import is reported ahead of an undefined name in the same bundle.
+        ..report_with(vec!["__DEV__"])
+    };
+    let err = classify(&report, log_path()).unwrap_err();
+    assert!(err.title.contains("`node:http`"), "{}", err.title);
+    assert!(err.detail.contains("packages/data-provider/src/actions.ts"), "{}", err.detail);
+    assert!(err.detail.contains("project check"), "{}", err.detail);
+}
+
+#[test]
+fn an_unknown_source_names_the_built_file_instead() {
+    let report = BundleLoadReport {
+        fatal_node_imports: vec![NodeImport {
+            module: "fs".to_string(),
+            chunk: "assets/index.js".to_string(),
+            source: None,
+        }],
+        ..Default::default()
+    };
+    let err = classify(&report, log_path()).unwrap_err();
+    assert!(err.detail.contains("in the built file `assets/index.js`"), "{}", err.detail);
+}
+
+#[test]
+fn a_lazy_node_import_becomes_a_warning() {
+    let report = BundleLoadReport {
+        ok: true,
+        warn_node_imports: vec![NodeImport {
+            module: "node:http".to_string(),
+            chunk: "assets/c.js".to_string(),
+            source: None,
+        }],
+        ..Default::default()
+    };
+    let warnings = classify(&report, log_path()).unwrap();
+    assert_eq!(warnings[0].code, "bundle_node_import");
+    assert!(warnings[0].message.contains("`node:http`"));
 }
 
 #[test]

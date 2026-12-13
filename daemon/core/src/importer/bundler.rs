@@ -8746,8 +8746,12 @@ async fn build_legacy_bundle(
                 load_check_entry.display(),
                 report.chunks_scanned,
                 define_keys.len(),
-                report.fatal_identifiers.len() + report.fatal_missing_exports.len(),
-                report.warn_identifiers.len() + report.warn_missing_exports.len(),
+                report.fatal_identifiers.len()
+                    + report.fatal_missing_exports.len()
+                    + report.fatal_node_imports.len(),
+                report.warn_identifiers.len()
+                    + report.warn_missing_exports.len()
+                    + report.warn_node_imports.len(),
                 report.other_free.len(),
                 report.missing_chunks,
                 report

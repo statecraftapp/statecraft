@@ -176,6 +176,11 @@ try {
 // all) are held here and folded into every render report, so a frame whose DS
 // never arrived stays flagged even if the JSX itself happens to transpile.
 let bootError = null;
+// The browser's own message when the bundle failed to load, such as a refused
+// import of a Node built-in. While it is set, every name the bundle exports is
+// missing, so the frame shows this rather than blaming the design system's
+// scope.
+let bundleLoadError = null;
 
 // severity 'error'  -> the frame can't render; the parent flags the state.
 // severity 'warning' -> worth a console line, but the frame may still be fine
@@ -342,6 +347,14 @@ function editDistance(a, b) {
 // uses that the YAML scope never declared. We have the REAL scope object right
 // here, so the near-match and the sample are exact rather than guessed.
 function diagnose(message) {
+    if (bundleLoadError) {
+        return {
+            name: null,
+            title: 'The design system\u2019s bundle did not load.',
+            suggestion: 'The browser said: ' + bundleLoadError + ' '
+                + 'No component from the bundle can render until the bundle loads.',
+        };
+    }
     // A frame is about:srcdoc, whose origin is the STRING "null", so a URL
     // built against it throws (issue #299). opaqueOriginGuard repairs the two
     // bases we own; a base assembled by string concatenation cannot be
@@ -404,7 +417,7 @@ function ErrorCard(props) {
             },
         },
         React.createElement('div', { style: { fontWeight: 600 } },
-            d ? '<' + d.name + '> can\\u2019t render' : 'This state can\\u2019t render'),
+            d && d.name ? '<' + d.name + '> can\\u2019t render' : 'This state can\\u2019t render'),
         d ? React.createElement('div', { style: { opacity: 0.92 } },
             React.createElement('div', { style: { fontWeight: 500, marginBottom: 4 } }, d.title),
             React.createElement('div', { style: { opacity: 0.85 } }, d.suggestion),
@@ -434,7 +447,9 @@ let lastRenderError = null;
 function PreviewOrError() {
     const ctx = React.useContext(LiveContext);
     const err = (ctx && ctx.error) || null;
-    const reported = err || bootError || null;
+    // A failed bundle comes first. The render error that follows it, such as
+    // "Label is not defined", is only a result of the bundle being missing.
+    const reported = bootError ? (err ? bootError + '\\n\\n' + err : bootError) : (err || null);
     React.useEffect(function () {
         lastRenderError = reported;
         try { window.parent.postMessage({ type: 'sc:react-render', error: reported }, '*'); } catch (e) {}
@@ -476,7 +491,8 @@ if (cfg.bundleJsUrl) {
         }
         if (bundleMod.frameComponent) scope.frameComponent = bundleMod.frameComponent;
     } catch (bundleErr) {
-        bootError = 'Failed to load design-system bundle: ' + (bundleErr && bundleErr.message || bundleErr);
+        bundleLoadError = String(bundleErr && bundleErr.message || bundleErr);
+        bootError = 'Failed to load design-system bundle: ' + bundleLoadError;
         report(bootError);
     }
 }

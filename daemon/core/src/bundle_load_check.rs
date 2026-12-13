@@ -40,6 +40,10 @@
 //!   a chunk reachable from the entry by static import. It throws before a
 //!   component exists. Likewise a named import of a pinned peer that the peer
 //!   does not export. The build is refused.
+//!   A static import of a Node built-in module (`node:http`, `fs`) in that
+//!   closure is fatal too: a browser cannot load one, although Node, where
+//!   `project check` renders, can. An `import()` of a built-in is allowed,
+//!   because it runs only when the code calls it.
 //! - **Warn** — the same, but only reachable through a dynamic `import()`. It
 //!   throws when that route is opened, which may be never.
 //! - **Neither** — a free name inside a function body. Reported in the build
@@ -102,6 +106,32 @@ pub struct MissingExport {
     pub name: String,
 }
 
+/// An import of a Node built-in module, such as `node:http`.
+///
+/// A browser cannot load a Node built-in. A static import of one in a chunk the
+/// entry loads stops the whole bundle loading on the canvas, while a check that
+/// renders in Node still passes.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeImport {
+    pub module: String,
+    /// The chunk that holds the import, relative to the entry's folder.
+    pub chunk: String,
+    /// The source file that brought the import in, when the bundle says.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl NodeImport {
+    /// "`node:http`, from `src/actions.ts`", or the chunk when the source is unknown.
+    fn describe(&self) -> String {
+        match &self.source {
+            Some(source) => format!("`{}`, from `{}`", self.module, source),
+            None => format!("`{}`, in the built file `{}`", self.module, self.chunk),
+        }
+    }
+}
+
 /// What the Node side reports. Field names match `bundleLoadCheck.ts`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +146,10 @@ pub struct BundleLoadReport {
     pub warn_identifiers: Vec<FreeIdentifier>,
     #[serde(default)]
     pub warn_missing_exports: Vec<MissingExport>,
+    #[serde(default)]
+    pub fatal_node_imports: Vec<NodeImport>,
+    #[serde(default)]
+    pub warn_node_imports: Vec<NodeImport>,
     #[serde(default)]
     pub other_free: Vec<FreeIdentifier>,
     #[serde(default)]
@@ -265,11 +299,28 @@ pub fn classify(
     report: &BundleLoadReport,
     build_log: &Path,
 ) -> std::result::Result<Vec<BuildWarning>, Box<ImportError>> {
+    if !report.fatal_node_imports.is_empty() {
+        return Err(Box::new(node_import_error(report, build_log)));
+    }
     if !report.fatal_identifiers.is_empty() || !report.fatal_missing_exports.is_empty() {
         return Err(Box::new(fatal_error(report, build_log)));
     }
 
     let mut warnings = Vec::new();
+
+    if !report.warn_node_imports.is_empty() {
+        let list: Vec<String> = report.warn_node_imports.iter().map(NodeImport::describe).collect();
+        warnings.push(BuildWarning::new(
+            "bundle_node_import",
+            format!(
+                "A part of the bundle that loads later imports a Node built-in module: {}. \
+                 Browsers cannot load Node built-ins, so that part fails to load on the canvas \
+                 when something opens it, such as a route or a tab. Stop importing the module \
+                 in code the design system's components use.",
+                join_names(&list)
+            ),
+        ));
+    }
 
     if !report.warn_identifiers.is_empty() || !report.warn_missing_exports.is_empty() {
         let mut parts = Vec::new();
@@ -338,6 +389,39 @@ pub fn scan_unavailable_warning(reason: &str) -> BuildWarning {
              that passed."
         ),
     )
+}
+
+/// A static import of a Node built-in in a chunk the entry loads.
+///
+/// Reported on its own, ahead of any other finding: the browser refuses the
+/// bundle before any other problem in it can show.
+fn node_import_error(report: &BundleLoadReport, build_log: &Path) -> ImportError {
+    let imports = &report.fatal_node_imports;
+    let list: Vec<String> = imports.iter().map(NodeImport::describe).collect();
+    let title = if imports.len() == 1 {
+        format!("Bundle imports the Node built-in module `{}`", imports[0].module)
+    } else {
+        format!("Bundle imports {} Node built-in modules", imports.len())
+    };
+    let detail = format!(
+        "The bundle imports {}. Browsers cannot load Node built-in modules, so the canvas \
+         cannot load the bundle and no component renders. `statecraft project check` renders \
+         in Node, which has these modules, so it does not show this problem.",
+        join_names(&list)
+    );
+    let suggestion = "Stop importing the module in code the design system's components use. \
+         It often comes from a shared package that mixes browser code with server code, such as \
+         an API client. Import only the browser part of that package, or move the server code \
+         into its own file. Code that loads the module with `await import('node:…')` inside a \
+         function is allowed, because it runs only when the function is called."
+        .to_string();
+    ImportError {
+        command: None,
+        title,
+        detail,
+        suggestion: Some(suggestion),
+        log_path: Some(build_log.to_path_buf()),
+    }
 }
 
 fn fatal_error(report: &BundleLoadReport, build_log: &Path) -> ImportError {

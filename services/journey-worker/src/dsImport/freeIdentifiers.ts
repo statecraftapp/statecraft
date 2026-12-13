@@ -23,11 +23,14 @@
 // until this has run on real imports. It reports, and the agent decides.
 
 import { readFile } from 'node:fs/promises';
+import { builtinModules } from 'node:module';
 import path from 'node:path';
 import { parse } from '@babel/parser';
 import _traverse from '@babel/traverse';
 import type { NodePath } from '@babel/traverse';
 import type * as t from '@babel/types';
+import { originalPositionFor, type TraceMap } from '@jridgewell/trace-mapping';
+import { readSourceMap, toTraceMap } from '../moduleAttribution.js';
 import { PLATFORM_GLOBAL_NAMES } from '../realmGlobals.js';
 
 // `@babel/traverse` is CommonJS; under Node ESM the namespace lands on
@@ -103,6 +106,33 @@ export interface ExternalImport {
   loadFatal: boolean;
 }
 
+/**
+ * One import of a Node built-in module, such as `node:http` or `fs`.
+ *
+ * A browser cannot load a Node built-in. A static import of one at the top of
+ * a chunk the entry loads makes the browser refuse the whole bundle, so no
+ * component renders. Node can load it, so a check that renders in Node passes.
+ */
+export interface NodeBuiltinImport {
+  /** The specifier as the bundle wrote it, for example `node:http`. */
+  module: string;
+  /** The chunk that holds the import, relative to the entry's folder. */
+  chunk: string;
+  /**
+   * The source file that brought the import in, when the bundle says. Read
+   * from the chunk's source map, or from the `//#region <file>` comments that
+   * Rolldown and tsdown write. Unset when neither is there.
+   */
+  source?: string;
+  /** True for an `import()` call, which loads only when the code runs. */
+  dynamic: boolean;
+  /**
+   * True for a static import in a chunk the entry reaches through static
+   * imports. The bundle cannot load in a browser.
+   */
+  loadFatal: boolean;
+}
+
 export interface FreeIdentifierScan {
   /**
    * Names referenced outright, and the actionable ones: the code runs
@@ -122,6 +152,8 @@ export interface FreeIdentifierScan {
    * Sorted by specifier. Empty for a bundle that externalises nothing.
    */
   externalImports: ExternalImport[];
+  /** Every import of a Node built-in module. See `NodeBuiltinImport`. */
+  nodeImports: NodeBuiltinImport[];
   /** How many chunks were parsed (a code-split build has many). */
   chunksScanned: number;
   /**
@@ -258,6 +290,7 @@ export async function scanFreeIdentifiers(
     free: [],
     guardedOnly: [],
     externalImports: [],
+    nodeImports: [],
     chunksScanned: 0,
     missingChunks: 0,
     durationMs: Date.now() - startedAt,
@@ -280,6 +313,8 @@ export async function scanFreeIdentifiers(
   // `Eo().__INTLIFY_PROD_DEVTOOLS__ = !1`. See `selfAssigned` below.
   const selfAssigned = new Set<string>();
   const visited = new Set<string>();
+  const nodeImports: NodeBuiltinImport[] = [];
+  const entryDir = path.dirname(entryJsAbs);
 
   // Two queues rather than one, and the static queue is drained completely
   // first.
@@ -350,6 +385,31 @@ export async function scanFreeIdentifiers(
         externals.set(spec, entry);
       };
 
+      let traceMap: TraceMap | null | undefined;
+      const sourceOf = (loc: t.SourceLocation | null | undefined, offset: number | null | undefined) => {
+        if (traceMap === undefined) traceMap = toTraceMap(readSourceMap(file, code));
+        return importOrigin(traceMap, ast.comments ?? [], loc, offset);
+      };
+      const noteNodeImport = (
+        spec: string,
+        dynamic: boolean,
+        sites: Array<{ loc?: t.SourceLocation | null; start?: number | null }>,
+      ): void => {
+        if (!isNodeBuiltin(spec)) return;
+        let source: string | undefined;
+        for (const site of sites) {
+          source = sourceOf(site.loc, site.start);
+          if (source) break;
+        }
+        nodeImports.push({
+          module: spec,
+          chunk: path.relative(entryDir, file).split(path.sep).join('/'),
+          ...(source ? { source } : {}),
+          dynamic,
+          loadFatal: staticFromEntry && !dynamic,
+        });
+      };
+
       traverse(ast, {
         // Babel's virtual type: identifiers in value position. Excludes
         // property keys, member-expression properties, and declaration names,
@@ -407,6 +467,13 @@ export async function scanFreeIdentifiers(
         ImportDeclaration(p: NodePath<t.ImportDeclaration>) {
           const spec = p.node.source.value;
           enqueueRelative(spec, file, followStatic);
+          // A bundler moves every import to the top of the chunk, outside the
+          // code of the file that wrote it. The first use of an imported name
+          // is still inside that file's code, so it is tried after the import.
+          noteNodeImport(spec, false, [
+            p.node,
+            ...p.node.specifiers.map((sp) => p.scope.getBinding(sp.local.name)?.referencePaths[0]?.node ?? {}),
+          ]);
           noteExternal(
             spec,
             p.node.specifiers.map((sp) =>
@@ -423,6 +490,7 @@ export async function scanFreeIdentifiers(
         ExportNamedDeclaration(p: NodePath<t.ExportNamedDeclaration>) {
           if (!p.node.source) return;
           enqueueRelative(p.node.source.value, file, followStatic);
+          noteNodeImport(p.node.source.value, false, [p.node]);
           noteExternal(
             p.node.source.value,
             p.node.specifiers.flatMap((sp) =>
@@ -434,6 +502,7 @@ export async function scanFreeIdentifiers(
         },
         ExportAllDeclaration(p: NodePath<t.ExportAllDeclaration>) {
           enqueueRelative(p.node.source.value, file, followStatic);
+          noteNodeImport(p.node.source.value, false, [p.node]);
           // `export * from 'vue'` asks for no name in particular, so there is
           // nothing here that a module can fail to provide.
           noteExternal(p.node.source.value, ['*']);
@@ -446,6 +515,7 @@ export async function scanFreeIdentifiers(
           const arg = call.node.arguments[0];
           if (arg && arg.type === 'StringLiteral') {
             enqueueRelative(arg.value, file, dynamicQueue);
+            noteNodeImport(arg.value, true, [call.node]);
             // A dynamic import binds no names at parse time. Whatever the
             // caller destructures off the namespace is an ordinary property
             // read, which the browser does not refuse. Recorded as `*`.
@@ -493,7 +563,56 @@ export async function scanFreeIdentifiers(
     }))
     .sort((a, b) => a.module.localeCompare(b.module));
 
-  return done({ free, guardedOnly, externalImports, chunksScanned, missingChunks });
+  return done({ free, guardedOnly, externalImports, nodeImports, chunksScanned, missingChunks });
+}
+
+const NODE_BUILTINS = new Set(builtinModules);
+
+/** Whether a specifier names a Node built-in module: `node:http`, `fs`, `fs/promises`. */
+export function isNodeBuiltin(spec: string): boolean {
+  return spec.startsWith('node:') || NODE_BUILTINS.has(spec);
+}
+
+const REGION_START_RE = /^#region\s+(\S.*?)\s*$/;
+const REGION_END_RE = /^#endregion\b/;
+
+/**
+ * The source file a position in a built chunk came from, or `undefined`.
+ *
+ * Tries the chunk's source map first, then the `//#region <file>` comments
+ * Rolldown writes around each module's code. Leading `./` and `../` are
+ * dropped, because they are relative to a build folder the reader never sees.
+ */
+export function importOrigin(
+  map: TraceMap | null,
+  comments: readonly t.Comment[],
+  loc: t.SourceLocation | null | undefined,
+  offset: number | null | undefined,
+): string | undefined {
+  if (map && loc) {
+    try {
+      const pos = originalPositionFor(map, { line: loc.start.line, column: loc.start.column });
+      if (pos.source) return tidySource(pos.source);
+    } catch {
+      // A malformed map gives no answer. The region comments may still.
+    }
+  }
+  if (typeof offset !== 'number') return undefined;
+  const open: string[] = [];
+  for (const c of comments) {
+    if (c.start == null || c.start > offset) break;
+    if (c.type !== 'CommentLine') continue;
+    const text = c.value.trim();
+    const start = REGION_START_RE.exec(text);
+    if (start) open.push(start[1]);
+    else if (REGION_END_RE.test(text)) open.pop();
+  }
+  const region = open.at(-1);
+  return region ? tidySource(region) : undefined;
+}
+
+function tidySource(source: string): string {
+  return source.replace(/^(?:\.\.?\/)+/, '');
 }
 
 /**

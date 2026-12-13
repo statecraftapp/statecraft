@@ -41,6 +41,7 @@ import {
   scanFreeIdentifiers,
   type ExternalImport,
   type FreeIdentifier,
+  type NodeBuiltinImport,
   type ScanLogger,
 } from '../src/dsImport/freeIdentifiers.js';
 import peerExports from '../../../src/adapters/peerExports.json' with { type: 'json' };
@@ -61,6 +62,13 @@ interface Result {
   /** The same, but only reachable through a dynamic `import()`. */
   warnIdentifiers: FreeIdentifier[];
   warnMissingExports: MissingExport[];
+  /**
+   * Static imports of a Node built-in, such as `node:http`, in a chunk the
+   * entry loads. A browser cannot load these, so the bundle never loads.
+   */
+  fatalNodeImports: NodeBuiltinImport[];
+  /** The same, in a chunk that only an `import()` reaches. */
+  warnNodeImports: NodeBuiltinImport[];
   /** Everything else the scan found. Diagnostic only — see the tier note. */
   otherFree: FreeIdentifier[];
   guardedOnly: string[];
@@ -178,13 +186,21 @@ async function main(): Promise<void> {
   );
   const fatalMissingExports = missingExports(scan.externalImports, true, overridden);
   const warnMissingExports = missingExports(scan.externalImports, false, overridden);
+  // An `import()` of a Node built-in is allowed. It runs only when the code
+  // calls it, and code that checks where it runs before calling it is common.
+  // A built-in the manifest's `peers:` maps to a URL is not Node's any more.
+  const staticNodeImports = scan.nodeImports.filter((n) => !n.dynamic && !overridden.has(n.module));
+  const fatalNodeImports = staticNodeImports.filter((n) => n.loadFatal);
+  const warnNodeImports = staticNodeImports.filter((n) => !n.loadFatal);
 
   const result: Result = {
-    ok: fatalIdentifiers.length === 0 && fatalMissingExports.length === 0,
+    ok: fatalIdentifiers.length === 0 && fatalMissingExports.length === 0 && fatalNodeImports.length === 0,
     fatalIdentifiers,
     fatalMissingExports,
     warnIdentifiers,
     warnMissingExports,
+    fatalNodeImports,
+    warnNodeImports,
     otherFree,
     guardedOnly: scan.guardedOnly,
     externalImports: scan.externalImports,

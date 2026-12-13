@@ -1364,10 +1364,12 @@ enum ProjectCmd {
     /// sees nothing wrong and the runtime check needs a human with the canvas
     /// open in a browser, so for an agent there was no signal at all.
     ///
-    /// Runs locally in a fake browser, with no network and no canvas. It
-    /// catches anything that throws while rendering; it cannot see effects,
-    /// layout, or a component that quietly renders the wrong thing without
-    /// throwing.
+    /// Runs locally in Node, with a stand-in for the browser, no network and
+    /// no canvas. It catches anything that throws while rendering. It cannot
+    /// see effects, layout, a component that quietly renders the wrong thing
+    /// without throwing, or a bundle that a browser cannot load, such as one
+    /// that imports a Node built-in module like `node:http`. The output says
+    /// so each time.
     ///
     /// Needs the design system built on this machine — the bundle's chunks are
     /// read from disk beside it. Run `statecraft live build --wait` first if
@@ -5122,6 +5124,46 @@ async fn cmd_project_status(
 /// project not found. Every non-zero path emits the documented `--json`
 /// shape, because a consumer that gets a bare anyhow message for one class of
 /// failure and JSON for another has to parse both.
+/// Said with every `project check` result. The check renders in Node, which can
+/// load things a browser cannot, so a pass here does not prove the canvas
+/// renders.
+const PROJECT_CHECK_NODE_ONLY: &str = "This check renders in Node, not a browser. It does not \
+     show effects, layout, or a bundle that a browser cannot load, such as one that imports a \
+     Node built-in module like `node:http`.";
+
+/// The `project check --json` record. `renderedIn` and `note` say the render
+/// ran in Node, so a reader does not take `ok` as proof the canvas renders.
+fn project_check_record(
+    project_ref: &str,
+    project_id: &str,
+    design_system: &str,
+    report: &statecraft_sync_core::render_check::RenderReport,
+) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "projectId": project_id,
+        "outcome": if report.ok { "ok" } else { "failed" },
+        "renderedIn": "node",
+        "note": PROJECT_CHECK_NODE_ONLY,
+        "designSystem": design_system,
+        "durationMs": report.duration_ms,
+        "fatal": report.fatal.as_ref().map(|f| serde_json::json!({
+            "message": f.message,
+            "module": f.module,
+        })),
+        "states": report.results.iter().map(|r| serde_json::json!({
+            "stateId": r.state_id,
+            "name": r.name,
+            "ok": r.ok,
+            "error": r.error.as_ref().map(|e| serde_json::json!({
+                "message": e.message,
+                "category": e.category,
+                "module": e.module,
+            })),
+        })).collect::<Vec<_>>(),
+    })
+}
+
 async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
     use statecraft_sync_core::render_check::{self, Outcome, StateToCheck};
 
@@ -5232,7 +5274,7 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
 
     if !json {
         eprintln!(
-            "→ rendering {} state(s) against {}…",
+            "→ rendering {} state(s) in Node against {}…",
             states.len(),
             bundle.bundle_js.display()
         );
@@ -5246,27 +5288,7 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
     if json {
         println!(
             "{}",
-            serde_json::json!({
-                "project": project_ref,
-                "projectId": project.id,
-                "outcome": if report.ok { "ok" } else { "failed" },
-                "designSystem": bundle.slug,
-                "durationMs": report.duration_ms,
-                "fatal": report.fatal.as_ref().map(|f| serde_json::json!({
-                    "message": f.message,
-                    "module": f.module,
-                })),
-                "states": report.results.iter().map(|r| serde_json::json!({
-                    "stateId": r.state_id,
-                    "name": r.name,
-                    "ok": r.ok,
-                    "error": r.error.as_ref().map(|e| serde_json::json!({
-                        "message": e.message,
-                        "category": e.category,
-                        "module": e.module,
-                    })),
-                })).collect::<Vec<_>>(),
-            })
+            project_check_record(project_ref, &project.id, &bundle.slug, &report)
         );
     } else {
         // A bundle that will not load fans one cause out to every state, so it
@@ -5295,14 +5317,11 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
         }
         let failed = report.results.iter().filter(|r| !r.ok).count();
         if failed == 0 {
-            println!(
-                "\n{} state(s) rendered. Effects and layout are not covered — this is a \
-                 server-side render, not a browser.",
-                report.results.len()
-            );
+            println!("\n{} state(s) rendered in Node.", report.results.len());
         } else {
-            println!("\n{failed} of {} state(s) failed to render.", report.results.len());
+            println!("\n{failed} of {} state(s) failed to render in Node.", report.results.len());
         }
+        println!("{PROJECT_CHECK_NODE_ONLY}");
     }
 
     if report.ok {
@@ -10492,6 +10511,20 @@ fn cmd_local_stack_status(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn project_check_json_says_the_render_ran_in_node() {
+        let report = statecraft_sync_core::render_check::RenderReport {
+            ok: true,
+            ..Default::default()
+        };
+        let record = project_check_record("acme/app", "p1", "ui", &report);
+        assert_eq!(record["outcome"], "ok");
+        assert_eq!(record["renderedIn"], "node");
+        let note = record["note"].as_str().unwrap();
+        assert!(note.contains("not a browser"), "{note}");
+        assert!(note.contains("`node:http`"), "{note}");
+    }
 
     #[test]
     fn local_start_reports_a_failed_sign_in_and_carries_on() {
