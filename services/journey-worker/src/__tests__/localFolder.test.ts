@@ -20,6 +20,7 @@ import {
   listFolderFiles,
   localFolderPathFor,
   localBuildDir,
+  localPublishRoot,
   localScratchDir,
   ignoreLocalScratch,
   removeLocalBuildDirIfEnded,
@@ -156,6 +157,21 @@ test('the build scratch sits in the folder, under installCwd when it is inside',
     '/s',
     '--leave-repo-unchanged',
   ]);
+});
+
+test('a manifest in a package folder resolves its paths from that folder', () => {
+  const checkout = '/Users/a/twenty';
+  const manifest = path.join(checkout, 'packages/twenty-ui/statecraft.yaml');
+  const root = localPublishRoot(checkout, manifest);
+  assert.equal(root, '/Users/a/twenty/packages/twenty-ui');
+  // `build.entry: ./src/index.ts` is then found in the package, not the checkout root.
+  assert.equal(path.resolve(root, './src/index.ts'), '/Users/a/twenty/packages/twenty-ui/src/index.ts');
+  assert.equal(localScratchDir(root), '/Users/a/twenty/packages/twenty-ui/.statecraft-live-build/_ds-import');
+  assert.deepEqual(localFolderArgs(root, localScratchDir(root)).slice(0, 2), ['--repo-root', root]);
+  // A root manifest resolves from the checkout.
+  assert.equal(localPublishRoot(checkout, path.join(checkout, 'statecraft.yaml')), checkout);
+  // A manifest Statecraft wrote outside the folder resolves from the checkout.
+  assert.equal(localPublishRoot(checkout), checkout);
 });
 
 test('the build scratch is ignored by git without changing .gitignore', async () => {

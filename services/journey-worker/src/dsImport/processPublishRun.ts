@@ -45,6 +45,7 @@ import {
   dsRunStatusReader,
   removeLocalBuildDirIfEnded,
   localFolderPathFor,
+  localPublishRoot,
   localScratchDir,
   ignoreLocalScratch,
   resolveLocalFolder,
@@ -289,8 +290,11 @@ export async function processPublishRun(
       const installCwd = run.proposedConfig?.installCwd;
       // The CLI creates the scratch, and only after its check for a folder
       // that needs setting up. Nothing is written to the folder before that.
-      localScratch = localScratchDir(cloneDir, typeof installCwd === 'string' ? installCwd : undefined);
-      args.push(...localFolderArgs(cloneDir, localScratch));
+      // A PR review's manifest is in the checkout, often in a package folder.
+      // Its paths resolve from that folder, as in the daemon's live build.
+      const publishRoot = localPublishRoot(cloneDir, run.prReviewParentId ? manifestPath : undefined);
+      localScratch = localScratchDir(publishRoot, typeof installCwd === 'string' ? installCwd : undefined);
+      args.push(...localFolderArgs(publishRoot, localScratch));
     } else {
       // The worker's own clone or materialized copy, never the user's folder.
       args.push(STATECRAFT_CLONE_FLAG);

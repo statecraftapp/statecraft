@@ -539,6 +539,20 @@ export function localScratchDir(root: string, installCwd?: string): string {
 }
 
 /**
+ * The folder `statecraft publish` treats as the repository for a run in a
+ * local folder. The manifest's relative paths, such as `build.entry` and
+ * `install.cwd`, resolve from it.
+ *
+ * - A manifest checked into the folder, as in a PR review, resolves from its
+ *   own folder. This is what the daemon's live build does. For
+ *   `packages/ui/statecraft.yaml` the root is `<checkout>/packages/ui`.
+ * - A manifest Statecraft wrote outside the folder resolves from the checkout.
+ */
+export function localPublishRoot(checkoutRoot: string, repoManifestPath?: string): string {
+  return repoManifestPath === undefined ? checkoutRoot : path.dirname(repoManifestPath);
+}
+
+/**
  * Make sure git ignores the scratch that `statecraft publish` created.
  *
  * The CLI creates the scratch only after its check for a folder that needs
