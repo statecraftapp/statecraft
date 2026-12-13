@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, renameSync, readdirSync, statSync, watch } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync, realpathSync, readFileSync, rmSync, renameSync, readdirSync, statSync, watch } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { spawnSync, spawn } from "node:child_process";
@@ -274,6 +274,47 @@ function writeInline(scratch, base, part, defaultExt, inlineFiles) {
 `);
   inlineFiles.add(file);
   return file;
+}
+function realDir(dir) {
+  const abs = path.resolve(dir);
+  const missing = [];
+  let cursor = abs;
+  for (; ; ) {
+    try {
+      return path.join(realpathSync(cursor), ...missing.reverse());
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      missing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+function withRealFolders(input) {
+  const roots = [input.repoRoot, input.configRoot, input.installRoot, input.scratch].filter((r) => !!r).map((r) => ({ from: path.resolve(r), to: realDir(r) })).filter((r) => r.from !== r.to).sort((a, b) => b.from.length - a.from.length);
+  const move = (p) => {
+    if (!path.isAbsolute(p)) return p;
+    for (const r of roots) {
+      if (p === r.from) return r.to;
+      if (p.startsWith(r.from + path.sep)) return r.to + p.slice(r.from.length);
+    }
+    return p;
+  };
+  const part = (v) => v.path ? { ...v, path: move(v.path) } : v;
+  return {
+    ...input,
+    repoRoot: move(input.repoRoot),
+    configRoot: move(input.configRoot),
+    scratch: move(input.scratch),
+    ...input.installRoot ? { installRoot: move(input.installRoot) } : {},
+    ...input.configFile ? { configFile: move(input.configFile) } : {},
+    entry: part(input.entry),
+    ...input.frame ? { frame: part(input.frame) } : {},
+    ...input.frameInstall ? { frameInstall: part(input.frameInstall) } : {},
+    styles: (input.styles ?? []).map(move),
+    ...input.aliases ? { aliases: input.aliases.map((a) => a.path ? { ...a, path: move(a.path) } : a) } : {},
+    ...input.classScanner?.config ? { classScanner: { ...input.classScanner, config: move(input.classScanner.config) } } : {}
+  };
 }
 function relativeSpecifier(scratch, file) {
   if (!path.isAbsolute(file)) return JSON.stringify(file);
@@ -4601,7 +4642,7 @@ ${warning.message}` : warning.message;
 }
 async function main() {
   const inputPath = process.argv[2];
-  const input = JSON.parse(readFileSync(inputPath ?? 0, "utf8"));
+  const input = withRealFolders(JSON.parse(readFileSync(inputPath ?? 0, "utf8")));
   styles = input.styles ?? [];
   console.log = console.error;
   console.info = console.error;

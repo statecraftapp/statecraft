@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { writeEntry } from '../entry';
+import { withRealFolders, writeEntry } from '../entry';
 import type { DriverInput } from '../types';
 
 test('the entry imports repo files by relative path, so Vite scans their dependencies', (t) => {
@@ -23,6 +23,33 @@ test('the entry imports repo files by relative path, so Vite scans their depende
   assert.match(text, /export \* from "\.\.\/\.\.\/\.\.\/src\/index\.ts";/);
   assert.match(text, /export \{ default as frameComponent \} from "\.\.\/\.\.\/\.\.\/src\/Frame\.tsx";/);
   assert.doesNotMatch(text, new RegExp(repo.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+});
+
+test('a symlinked repo root gives the entry an import inside the repo', (t) => {
+  // `--repo-root /tmp/app` on macOS, where `/tmp` links to `/private/tmp`. The
+  // manifest's paths come resolved, the repo root and scratch did not.
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'sc-entry-link-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const real = path.join(dir, 'real');
+  mkdirSync(path.join(real, 'src'), { recursive: true });
+  writeFileSync(path.join(real, 'src', 'index.ts'), 'export const a = 1;\n');
+  const link = path.join(dir, 'link');
+  symlinkSync(real, link);
+  const realRepo = realpathSync(real);
+  const input = withRealFolders({
+    repoRoot: link,
+    configRoot: link,
+    scratch: path.join(link, '.statecraft-live-build', 'ui'),
+    framework: 'react',
+    entry: { path: path.join(realRepo, 'src', 'index.ts') },
+    styles: [path.join(link, 'src', 'index.css'), '@fontsource/inter'],
+  } as unknown as DriverInput);
+  assert.equal(input.repoRoot, realRepo);
+  assert.equal(input.scratch, path.join(realRepo, '.statecraft-live-build', 'ui'));
+  assert.deepEqual(input.styles, [path.join(realRepo, 'src', 'index.css'), '@fontsource/inter']);
+  const text = readFileSync(writeEntry(input, input.styles).entryFile, 'utf8');
+  assert.match(text, /export \* from "\.\.\/\.\.\/src\/index\.ts";/);
+  assert.match(text, /import "\.\.\/\.\.\/src\/index\.css";/);
 });
 
 test('only the live entry accepts hot updates', (t) => {

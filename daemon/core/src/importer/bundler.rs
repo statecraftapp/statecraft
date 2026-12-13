@@ -8375,11 +8375,44 @@ impl UnocssBuildSpec {
 /// Continuous-build entry point used by `daemon/core/src/live_source/build_loop.rs`.
 /// Mirrors [`build_bundle`] but driven by an explicit entry rather than a
 /// scanned components dir, and with a warm scratch dir.
+/// `p` with every symlink resolved, such as `/tmp/app` to `/private/tmp/app`
+/// on macOS. Works for a path that does not exist yet, such as a scratch
+/// folder: the longest part that exists is resolved and the rest is added
+/// back. A relative path is taken from the current folder. Returns `p`
+/// unchanged when no part of it can be resolved.
+pub fn real_path(p: &Path) -> PathBuf {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    loop {
+        if let Ok(real) = cursor.canonicalize() {
+            return missing.iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (cursor.file_name().map(|n| n.to_os_string()), cursor.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                cursor = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
 pub async fn build_live_bundle(
     spec: LiveBundleSpec<'_>,
     run_install_scripts: bool,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<BundleArtifacts, ImportError> {
+    // Imports in the scratch are paths relative to it. With a symlink in one
+    // path and not the other, such as `/tmp` and `/private/tmp` on macOS, the
+    // relative path climbs through the symlink and Vite, which resolves real
+    // paths, finds nothing there. Every path is made real first.
+    let repo_root = real_path(spec.repo_root);
+    let spec = LiveBundleSpec {
+        repo_root: &repo_root,
+        scratch: real_path(&spec.scratch),
+        entry_abs: real_path(&spec.entry_abs),
+        ..spec
+    };
     // Worked out before the build, which may install.
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref()).ok();
     let hint = install_cwd
@@ -14051,6 +14084,31 @@ mod tests {
         let s = scratch_dir_for(repo, Some("client"), "acme", LIVE_SCRATCH_DIR);
         assert!(s.starts_with(repo), "scratch {s:?} must stay under the repo root as held");
         assert_eq!(s, repo.join("client").join(LIVE_SCRATCH_DIR).join("acme"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_path_resolves_a_symlinked_folder_even_below_a_missing_part() {
+        // `/tmp` on macOS is a symlink to `/private/tmp`. The scratch may not
+        // exist yet, so the part that does exist is resolved.
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.canonicalize().unwrap();
+        assert_eq!(real_path(&link), real);
+        assert_eq!(real_path(&link.join("src")), real.join("src"));
+        assert_eq!(
+            real_path(&link.join(".statecraft-live-build/acme")),
+            real.join(".statecraft-live-build/acme")
+        );
+        // The scratch and the entry now share a prefix, so the import
+        // climbs only out of the scratch.
+        assert_eq!(
+            pathdiff_from(&real_path(&link.join(".statecraft-live-build/acme")), &real.join("src/index.ts")),
+            PathBuf::from("../../src/index.ts")
+        );
     }
 
     #[test]

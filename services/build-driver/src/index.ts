@@ -25,6 +25,7 @@ import { checkClassScanner, classScannerNotes } from './frameSources';
 import { bundlerCommand, commandLineWarning, setCommandLine, type CommandLine } from './commandLine';
 import { DriverError, type BundlerId, type DriverInput, type DriverResult, type DriverSuccess } from './types';
 import { EXCLUDED_SETTINGS_MODE, printExcludedSettings } from './excludedSettings';
+import { withRealFolders } from './entry';
 
 const RESULT_PREFIX = 'STATECRAFT_BUILD_RESULT ';
 
@@ -40,7 +41,7 @@ function withArgvNote(suggestion: string | undefined): string | undefined {
 async function main(): Promise<DriverResult> {
   // The daemon passes the path of a JSON file. Without one, read stdin.
   const inputPath = process.argv[2];
-  const input = JSON.parse(readFileSync(inputPath ?? 0, 'utf8')) as DriverInput;
+  const input = withRealFolders(JSON.parse(readFileSync(inputPath ?? 0, 'utf8')) as DriverInput);
   styles = input.styles ?? [];
   // Logs from the user's bundler must not mix with the result line.
   console.log = console.error;

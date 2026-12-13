@@ -7990,6 +7990,14 @@ async fn resolve_project_summary(
 /// suggested default; off-TTY we error out so scripts can't accidentally
 /// register the wrong directory. Past detection has rabbit-holed (per the
 /// "ask, don't detect" memo), so we never silently fall back to cwd.
+/// `--repo-root` and `--scratch-dir` with every symlink resolved, so every
+/// path the build computes from them uses the same real folders.
+fn resolve_publish_paths(args: &mut PublishCliArgs) {
+    use statecraft_sync_core::importer::bundler::real_path;
+    args.repo_root = args.repo_root.as_deref().map(real_path);
+    args.scratch_dir = args.scratch_dir.as_deref().map(real_path);
+}
+
 fn resolve_repo_root(flag: Option<PathBuf>, cwd: &Path) -> Result<PathBuf> {
     let path = match flag {
         Some(p) => p,
@@ -8516,6 +8524,7 @@ fn print_tailwind_path_hint(label: &str, found: &[&'static str], conventions: &[
     }
 }
 
+#[derive(Default)]
 struct PublishCliArgs {
     slug: Option<String>,
     manifest: PathBuf,
@@ -8555,12 +8564,16 @@ struct PublishCliArgs {
 /// single-line JSON object to stdout describing the outcome (always, even
 /// on failure) plus optionally a copy to `--status-file`. Exit code is
 /// 0 for `published` / `nochange` and 1 for `failed`.
-async fn cmd_publish(args: PublishCliArgs) -> Result<()> {
+async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
     use serde_json::json;
     use statecraft_sync_core::convex_client::ConvexHttpClient;
     use statecraft_sync_core::publish::{
         run_ci_publish, CiPublishError, CiPublishSpec, PublishMode, PublishOutcome,
     };
+
+    // A symlinked `--repo-root` or `--scratch-dir`, such as `/tmp` on macOS,
+    // made the scratch import the entry through a path Vite could not follow.
+    resolve_publish_paths(&mut args);
 
     // Derive the mode once so every downstream branch reads the same
     // value. clap's `conflicts_with` guarantees at most one of dry_run /
@@ -10583,6 +10596,25 @@ fn cmd_local_stack_status(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_resolves_a_symlinked_repo_root_and_scratch_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.canonicalize().unwrap();
+        let mut args = PublishCliArgs {
+            repo_root: Some(link.clone()),
+            scratch_dir: Some(link.join(".statecraft-live-build/acme")),
+            ..Default::default()
+        };
+        resolve_publish_paths(&mut args);
+        assert_eq!(args.repo_root.as_deref(), Some(real.as_path()));
+        assert_eq!(args.scratch_dir, Some(real.join(".statecraft-live-build/acme")));
+    }
 
     fn planned(rel: &str, create: bool) -> statecraft_sync_core::folder_apply::PlannedFile {
         statecraft_sync_core::folder_apply::PlannedFile {

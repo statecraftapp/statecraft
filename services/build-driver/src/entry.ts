@@ -66,6 +66,68 @@ function writeInline(
 }
 
 /**
+ * Folder `dir` with every symlink resolved, such as `/tmp` to `/private/tmp`
+ * on macOS. For a folder that does not exist yet, the longest part that
+ * exists is resolved and the rest is added back.
+ */
+export function realDir(dir: string): string {
+  const abs = path.resolve(dir);
+  const missing: string[] = [];
+  let cursor = abs;
+  for (;;) {
+    try {
+      return path.join(realpathSync(cursor), ...missing.reverse());
+    } catch {
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return abs;
+      missing.push(path.basename(cursor));
+      cursor = parent;
+    }
+  }
+}
+
+/**
+ * `input` with its folders resolved to real paths. A path under one of them
+ * moves with it, so the entry and the scratch always share a prefix. A
+ * symlinked `--repo-root`, such as `/tmp` on macOS, otherwise gave the entry
+ * an import that climbed through the symlink, and Vite, which resolves real
+ * paths, found nothing there. Only the folder part named in the input
+ * changes: a path that goes through a symlink inside the repo, such as a
+ * package under `node_modules`, is left as it is.
+ */
+export function withRealFolders<T extends DriverInput>(input: T): T {
+  const roots = [input.repoRoot, input.configRoot, input.installRoot, input.scratch]
+    .filter((r): r is string => !!r)
+    .map((r) => ({ from: path.resolve(r), to: realDir(r) }))
+    .filter((r) => r.from !== r.to)
+    // The longest folder first, so a scratch inside the repo uses its own.
+    .sort((a, b) => b.from.length - a.from.length);
+  const move = (p: string): string => {
+    if (!path.isAbsolute(p)) return p;
+    for (const r of roots) {
+      if (p === r.from) return r.to;
+      if (p.startsWith(r.from + path.sep)) return r.to + p.slice(r.from.length);
+    }
+    return p;
+  };
+  const part = (v: InlineOrPath): InlineOrPath => (v.path ? { ...v, path: move(v.path) } : v);
+  return {
+    ...input,
+    repoRoot: move(input.repoRoot),
+    configRoot: move(input.configRoot),
+    scratch: move(input.scratch),
+    ...(input.installRoot ? { installRoot: move(input.installRoot) } : {}),
+    ...(input.configFile ? { configFile: move(input.configFile) } : {}),
+    entry: part(input.entry),
+    ...(input.frame ? { frame: part(input.frame) } : {}),
+    ...(input.frameInstall ? { frameInstall: part(input.frameInstall) } : {}),
+    styles: (input.styles ?? []).map(move),
+    ...(input.aliases ? { aliases: input.aliases.map((a) => (a.path ? { ...a, path: move(a.path) } : a)) } : {}),
+    ...(input.classScanner?.config ? { classScanner: { ...input.classScanner, config: move(input.classScanner.config) } } : {}),
+  };
+}
+
+/**
  * An import specifier for `file`, relative to the entry. Vite's dependency
  * scanner does not follow imports written as absolute paths, so an absolute
  * specifier would hide the repo's dependencies until a frame loads them. A
