@@ -87,6 +87,8 @@ export interface DriverSuccess {
   /** What the build changed or added, in a sentence each, for the build log. */
   notes: string[];
   warnings: DriverWarning[];
+  /** Names of the plugins from the user's config that the build ran, when the adapter lists them. */
+  plugins?: string[];
 }
 
 export interface DriverFailure {
@@ -94,6 +96,8 @@ export interface DriverFailure {
   error: { title: string; detail: string; suggestion?: string };
   /** Warnings found before the build failed. One may name the fix. */
   warnings: DriverWarning[];
+  /** Names of the plugins from the user's config, when the adapter read them before the failure. */
+  plugins?: string[];
 }
 
 export type DriverResult = DriverSuccess | DriverFailure;

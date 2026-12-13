@@ -9,7 +9,7 @@
 // Exit codes: 0 when the build succeeds, 1 when it fails.
 
 import { readFileSync } from 'node:fs';
-import { failureResult, takeWarnings } from './failure';
+import { failureResult, takeWarnings, userPluginNames } from './failure';
 import { buildWithVite } from './adapters/vite';
 import { buildWithWebpack } from './adapters/webpack';
 import { buildWithAstro, serveWithAstro } from './adapters/astro';
@@ -106,7 +106,10 @@ function emit(result: DriverResult, code: number): void {
 
 main().then(
   (result) => {
-    if (result.ok) result.warnings.unshift(...takeWarnings());
+    if (result.ok) {
+      result.warnings.unshift(...takeWarnings());
+      result.plugins ??= userPluginNames();
+    }
     emit(result, 0);
   },
   (err: unknown) => {

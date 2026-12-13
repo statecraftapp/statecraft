@@ -32,6 +32,11 @@ export function setUserPlugins(names: string[]): void {
   userPlugins = new Set(names);
 }
 
+/** The plugins from the user's config, if the adapter recorded them. */
+export function userPluginNames(): string[] | undefined {
+  return userPlugins ? [...userPlugins] : undefined;
+}
+
 /**
  * The user's plugin that threw, if the error names one. Rollup sets `plugin`
  * on the error. Rolldown collects errors in `errors` and writes
@@ -95,6 +100,7 @@ export function failureResult(err: unknown, ctx: FailureContext): DriverFailure 
         suggestion: ctx.withNote(err.suggestion ?? styleSuggestion(err.detail ?? '', ctx.styles)),
       },
       warnings,
+      plugins: userPluginNames(),
     };
   }
   const message = (err as Error)?.message ?? String(err);
@@ -110,5 +116,6 @@ export function failureResult(err: unknown, ctx: FailureContext): DriverFailure 
       ),
     },
     warnings,
+    plugins: userPluginNames(),
   };
 }

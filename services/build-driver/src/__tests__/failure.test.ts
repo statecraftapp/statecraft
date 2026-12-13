@@ -29,6 +29,8 @@ test('only a plugin from the user config is blamed once the adapter has listed t
   assert.equal(failingUserPlugin({ plugin: 'vite:css' }), null);
   assert.equal(failingUserPlugin({ message: '[plugin externalize-deps] Failed to resolve entry' }), null);
   assert.equal(failingUserPlugin({ errors: [{ plugin: 'vue' }] }), 'vue');
+  // The daemon names these plugins when the build wrote into the repo.
+  assert.deepEqual(failureResult(new Error('x'), ctx).plugins, ['vite:archiver', 'vue']);
 });
 
 test('the first error line leaves out the heading, the position and the plugin tag', () => {

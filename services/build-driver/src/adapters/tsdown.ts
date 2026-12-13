@@ -28,7 +28,7 @@ import { ownRuntimeWarning, planPeers, REACT_SHIM_EXTERNALS, writeExplicitFacade
 import { pickConfig } from '../pickConfig';
 import type { ServeInput } from '../serve';
 import { DriverError, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
-import { warn } from '../failure';
+import { setUserPlugins, warn } from '../failure';
 import { frameStyleWrappers } from './tsup';
 import { vueFlagDefaults } from '../vueFlags';
 
@@ -147,6 +147,7 @@ async function prepareTsdown(input: DriverInput, user: any, frameFolders: string
     if (input.pluginExclude.includes(pluginName(p))) dropped.push(pluginName(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName));
 
   // Relative imports in inline sources from the manifest resolve against the
   // repo root, as if the file were there.

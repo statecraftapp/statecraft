@@ -36,6 +36,9 @@ let userPlugins = null;
 function setUserPlugins(names) {
   userPlugins = new Set(names);
 }
+function userPluginNames() {
+  return userPlugins ? [...userPlugins] : void 0;
+}
 function failingUserPlugin(err) {
   const e = err;
   const names = [e?.plugin, ...(e?.errors ?? []).map((x) => x?.plugin)];
@@ -68,7 +71,8 @@ function failureResult(err, ctx) {
         detail: err.detail,
         suggestion: ctx.withNote(err.suggestion ?? styleSuggestion(err.detail ?? "", ctx.styles))
       },
-      warnings
+      warnings,
+      plugins: userPluginNames()
     };
   }
   const message = err?.message ?? String(err);
@@ -82,7 +86,8 @@ function failureResult(err, ctx) {
         styleSuggestion(message, ctx.styles) ?? (plugin ? `If this plugin is only needed for the whole app, add \`${plugin}\` to \`build.pluginFilter.exclude\` in statecraft.yaml.` : void 0)
       )
     },
-    warnings
+    warnings,
+    plugins: userPluginNames()
   };
 }
 function resolveAliases(input) {
@@ -4033,6 +4038,7 @@ async function prepareTsdown(input, user, frameFolders = []) {
     if (input.pluginExclude.includes(pluginName(p))) dropped.push(pluginName(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName));
   const inlineFiles = written.inlineFiles;
   const inlineSources = {
     name: "statecraft:inline-sources",
@@ -4640,7 +4646,10 @@ ${RESULT_PREFIX}${JSON.stringify(result)}
 }
 main().then(
   (result) => {
-    if (result.ok) result.warnings.unshift(...takeWarnings());
+    if (result.ok) {
+      result.warnings.unshift(...takeWarnings());
+      result.plugins ??= userPluginNames();
+    }
     emit(result, 0);
   },
   (err) => {

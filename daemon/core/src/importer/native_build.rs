@@ -247,13 +247,24 @@ pub struct DriverSuccess {
     pub notes: Vec<String>,
     #[serde(default)]
     pub warnings: Vec<BuildWarning>,
+    /// Names of the plugins from the user's config that the build ran.
+    #[serde(default)]
+    pub plugins: Vec<String>,
+}
+
+/// What the driver reports with a failed build, besides the error.
+#[derive(Debug, Default)]
+struct FailureExtras {
+    /// Warnings the driver found before the build failed.
+    warnings: Vec<BuildWarning>,
+    /// Names of the plugins from the user's config, when the driver read them.
+    plugins: Vec<String>,
 }
 
 #[derive(Debug)]
 enum DriverResult {
     Success(DriverSuccess),
-    /// The error, and the warnings the driver found before the build failed.
-    Failure(DriverErrorBody, Vec<BuildWarning>),
+    Failure(DriverErrorBody, FailureExtras),
 }
 
 /// Find the line the driver printed its result on.
@@ -267,13 +278,14 @@ fn parse_result(stdout: &str) -> Option<DriverResult> {
             if v.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
                 serde_json::from_value(v).ok().map(DriverResult::Success)
             } else {
-                let warnings = v
-                    .get("warnings")
-                    .and_then(|w| serde_json::from_value(w.clone()).ok())
-                    .unwrap_or_default();
+                let field = |name: &str| v.get(name).cloned().unwrap_or_default();
+                let extras = FailureExtras {
+                    warnings: serde_json::from_value(field("warnings")).unwrap_or_default(),
+                    plugins: serde_json::from_value(field("plugins")).unwrap_or_default(),
+                };
                 serde_json::from_value(v.get("error")?.clone())
                     .ok()
-                    .map(|e| DriverResult::Failure(e, warnings))
+                    .map(|e| DriverResult::Failure(e, extras))
             }
         })
 }
@@ -412,7 +424,7 @@ pub async fn build(
 
     let success = match parse_result(&stdout) {
         Some(DriverResult::Success(body)) => body,
-        Some(DriverResult::Failure(error, driver_warnings)) => {
+        Some(DriverResult::Failure(error, extras)) => {
             // The driver's own detail already says what it wrote. The build
             // log's warnings would bury it.
             let excerpt = if error.title == "Bundle output missing" {
@@ -437,13 +449,13 @@ pub async fn build(
                     )
                 })
                 .or(error.suggestion);
-            warnings.extend(driver_warnings);
-            warnings.extend(build_repo_write_warning(&repo_writes));
+            warnings.extend(extras.warnings);
+            warnings.extend(build_repo_write_warning(&repo_writes, &extras.plugins));
             let suggestion = with_warnings(suggestion, &warnings);
             return Err(ImportError { command: None, title: error.title, detail, suggestion, log_path: Some(log_path) });
         }
         None => {
-            warnings.extend(build_repo_write_warning(&repo_writes));
+            warnings.extend(build_repo_write_warning(&repo_writes, &[]));
             return Err(ImportError {
                 command: None,
                 title: "Build failed".to_string(),
@@ -476,7 +488,7 @@ pub async fn build(
         }
     }
     warnings.extend(success.warnings.iter().cloned());
-    warnings.extend(build_repo_write_warning(&repo_writes));
+    warnings.extend(build_repo_write_warning(&repo_writes, &success.plugins));
 
     let dist = spec.scratch.join("dist");
     let js_path = dist.join("bundle.js");
@@ -557,9 +569,10 @@ mod tests {
     fn parses_a_failure_line() {
         let out = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"Vite is not installed\",\"detail\":\"d\"}}";
         match parse_result(out) {
-            Some(DriverResult::Failure(error, warnings)) => {
+            Some(DriverResult::Failure(error, extras)) => {
                 assert_eq!(error.title, "Vite is not installed");
-                assert!(warnings.is_empty());
+                assert!(extras.warnings.is_empty());
+                assert!(extras.plugins.is_empty());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -568,8 +581,10 @@ mod tests {
     #[test]
     fn a_failed_build_keeps_its_warnings_under_the_error() {
         // LibreChat: the build failed while `workspace_build_not_run` named the fix.
-        let out = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"Build failed\",\"detail\":\"d\"},\"warnings\":[{\"code\":\"own_runtime_missing\",\"message\":\"No React.\"}]}";
-        let Some(DriverResult::Failure(_, driver_warnings)) = parse_result(out) else { panic!("not a failure") };
+        let out = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"Build failed\",\"detail\":\"d\"},\"warnings\":[{\"code\":\"own_runtime_missing\",\"message\":\"No React.\"}],\"plugins\":[\"vite:archiver\"]}";
+        let Some(DriverResult::Failure(_, extras)) = parse_result(out) else { panic!("not a failure") };
+        assert_eq!(extras.plugins, vec!["vite:archiver".to_string()]);
+        let driver_warnings = extras.warnings;
         assert_eq!(driver_warnings.len(), 1);
         let install = BuildWarning::new(
             "workspace_build_not_run",

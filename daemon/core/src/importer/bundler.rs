@@ -5108,6 +5108,9 @@ pub(crate) struct RepoWriteProbe {
     /// `None` when this is not a git checkout, or `git` is not on PATH. Both
     /// are ordinary and both mean the probe stays quiet.
     before: Option<std::collections::BTreeSet<String>>,
+    /// When the probe started. A file changed after this was written while
+    /// the probe ran.
+    started: std::time::SystemTime,
 }
 
 impl RepoWriteProbe {
@@ -5115,7 +5118,23 @@ impl RepoWriteProbe {
         Self {
             repo_root: repo_root.to_path_buf(),
             before: git_dirty_paths(repo_root),
+            started: std::time::SystemTime::now(),
         }
+    }
+
+    /// Files new or changed since the probe started, sorted, as paths from
+    /// the top of the git checkout, or from the repo root outside one.
+    /// Includes files that git ignores, which `git status` does not show,
+    /// such as the `dist.zip` an archiver plugin writes. Also includes paths
+    /// git now calls dirty, which covers deleted files.
+    ///
+    /// Leaves out `node_modules`, `.git` and Statecraft's own `.statecraft*`
+    /// folders, which hold the build folder.
+    fn written_since_start(&self) -> Vec<String> {
+        let top = git_top_level(&self.repo_root).unwrap_or_else(|| self.repo_root.clone());
+        let mut out: BTreeSet<String> = files_changed_since(&top, self.started).into_iter().collect();
+        out.extend(self.newly_dirty());
+        out.into_iter().collect()
     }
 
     /// Paths dirty now that were clean before, sorted. Empty when the probe
@@ -5126,6 +5145,62 @@ impl RepoWriteProbe {
         };
         after.difference(before).cloned().collect()
     }
+}
+
+/// At most this many files are looked at when listing what a build wrote,
+/// so a very large checkout cannot slow every build down.
+const REPO_WALK_MAX_FILES: usize = 200_000;
+
+/// The top folder of the git checkout that holds `dir`.
+fn git_top_level(dir: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!top.is_empty()).then(|| PathBuf::from(top))
+}
+
+/// Files under `root` changed at or after `since`, as `/`-separated paths
+/// from `root`. Does not follow links. Skips `node_modules`, `.git` and
+/// folders whose names start with `.statecraft`.
+fn files_changed_since(root: &Path, since: std::time::SystemTime) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > REPO_WALK_MAX_FILES {
+                return out;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
+                if name != "node_modules" && name != ".git" && !name.starts_with(".statecraft") {
+                    stack.push(entry.path());
+                }
+                continue;
+            }
+            let changed = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t >= since);
+            if changed {
+                if let Ok(rel) = entry.path().strip_prefix(root) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// At most this many paths in one warning message. Enough to name the fault
@@ -5210,19 +5285,30 @@ fn repo_write_list(paths: &[String]) -> String {
 
 /// A warning when the build wrote into the repo. Statecraft writes only to
 /// its scratch folder, so the repo's own plugins wrote these files, such as a
-/// plugin that generates `.d.ts` files or a component list.
-pub(crate) fn build_repo_write_warning(probe: &RepoWriteProbe) -> Option<BuildWarning> {
-    let paths = probe.newly_dirty();
+/// plugin that generates `.d.ts` files or one that zips the build output.
+/// `plugins` are the names of the plugins from the user's config that the
+/// build ran, as the build driver reported them.
+pub(crate) fn build_repo_write_warning(probe: &RepoWriteProbe, plugins: &[String]) -> Option<BuildWarning> {
+    let paths = probe.written_since_start();
     if paths.is_empty() {
         return None;
     }
+    let which = if plugins.is_empty() {
+        "If that plugin is only needed by the app, add its name to `build.pluginFilter.exclude` in \
+         statecraft.yaml."
+            .to_string()
+    } else {
+        format!(
+            "The build ran these plugins from your config: {}. Add the one that wrote the files to \
+             `build.pluginFilter.exclude` in statecraft.yaml.",
+            plugins.join(", "),
+        )
+    };
     Some(BuildWarning::new(
         "repo_modified_by_build",
         format!(
             "The build wrote {} path(s) into your repo: {}. Statecraft writes only to its \
-             own build folder, so one of the repo's plugins wrote them. If that plugin is \
-             only needed by the app, add its name to `build.pluginFilter.exclude` in \
-             statecraft.yaml.",
+             own build folder, so one of the repo's plugins wrote them. {which}",
             paths.len(),
             repo_write_list(&paths),
         ),
@@ -13562,15 +13648,53 @@ mod tests {
             let _ = std::process::Command::new("git").arg("-C").arg(repo).args(args).output();
         }
         let probe = RepoWriteProbe::capture(repo);
-        assert!(build_repo_write_warning(&probe).is_none());
+        assert!(build_repo_write_warning(&probe, &[]).is_none());
         // A plugin rewrites a generated file and adds a new one.
         std::fs::write(repo.join("src/components.d.ts"), "export { A }\n").unwrap();
         std::fs::write(repo.join("src/Button.module.scss.d.ts"), "export {}\n").unwrap();
-        let w = build_repo_write_warning(&probe).expect("a warning");
+        let w = build_repo_write_warning(&probe, &[]).expect("a warning");
         assert_eq!(w.code, "repo_modified_by_build");
         assert!(w.message.contains("src/components.d.ts"), "{}", w.message);
         assert!(w.message.contains("src/Button.module.scss.d.ts"), "{}", w.message);
         assert!(w.message.contains("build.pluginFilter.exclude"), "{}", w.message);
+    }
+
+    #[test]
+    fn a_build_that_writes_an_ignored_file_names_it_and_the_plugins() {
+        // Vben: the playground's `vite:archiver` plugin wrote
+        // `playground/dist.zip`, which git ignores.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        std::fs::create_dir_all(repo.join("playground/dist")).unwrap();
+        std::fs::create_dir_all(repo.join("packages/ui")).unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.zip\ndist/\nnode_modules/\n").unwrap();
+        std::fs::write(repo.join("playground/dist/tokens.css"), "a\n").unwrap();
+        if !git_init(repo) {
+            return; // no git on this machine
+        }
+        for args in [&["add", "-A"][..], &["commit", "-qm", "x"][..]] {
+            let _ = std::process::Command::new("git").arg("-C").arg(repo).args(args).output();
+        }
+        // The probe runs from the folder that holds statecraft.yaml.
+        let probe = RepoWriteProbe::capture(&repo.join("packages/ui"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(repo.join("playground/dist.zip"), "zip").unwrap();
+        std::fs::write(repo.join("playground/dist/tokens.css"), "b\n").unwrap();
+        // Writes that belong to the install or to Statecraft are not reported.
+        std::fs::create_dir_all(repo.join("node_modules/.vite")).unwrap();
+        std::fs::write(repo.join("node_modules/.vite/x.json"), "{}").unwrap();
+        std::fs::create_dir_all(repo.join("packages/ui/.statecraft-ci-build/ui/dist")).unwrap();
+        std::fs::write(repo.join("packages/ui/.statecraft-ci-build/ui/dist/bundle.js"), "").unwrap();
+
+        let plugins = vec!["vite:archiver".to_string(), "vue".to_string()];
+        let w = build_repo_write_warning(&probe, &plugins).expect("a warning");
+        assert!(w.message.contains("playground/dist.zip"), "{}", w.message);
+        assert!(w.message.contains("playground/dist/tokens.css"), "{}", w.message);
+        assert!(w.message.contains("vite:archiver, vue"), "{}", w.message);
+        assert!(w.message.contains("build.pluginFilter.exclude"), "{}", w.message);
+        assert!(!w.message.contains("node_modules"), "{}", w.message);
+        assert!(!w.message.contains(".statecraft-ci-build"), "{}", w.message);
+        assert!(!w.message.contains(".gitignore"), "{}", w.message);
     }
 
     #[test]
