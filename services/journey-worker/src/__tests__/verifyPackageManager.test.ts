@@ -17,6 +17,7 @@ import {
   readNodeBlock,
   resolveDeclaredPackageManager,
   runVerify,
+  withSetupFolder,
   wrapForNode,
 } from '../export/verifyRunner';
 import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies';
@@ -193,7 +194,18 @@ test('a node: block with a manager runs an installed version and offers the inst
   if (!missing.ok) {
     assert.equal(missing.result.classifiedError, 'node_not_installed');
     assert.equal(missing.result.setupCommand?.command, 'fnm install 22.12.0');
+    // The run page names the install folder relative to the repository,
+    // because the copy verify ran in is gone by then.
+    const root = path.join(tmpdir(), 'clone');
+    assert.equal(withSetupFolder(missing.result, root, root).setupCommand?.folder, '.');
+    assert.equal(
+      withSetupFolder(missing.result, root, path.join(root, 'apps', 'web')).setupCommand?.folder,
+      'apps/web',
+    );
   }
+  // A result with no command is left as it is.
+  const plain = { ok: false, phase: 'install' as const };
+  assert.equal(withSetupFolder(plain, '/a', '/a/b'), plain);
 
   const broken = await chooseVerifyNode(fnm, '20.11.1', async () => ({ error: '`fnm list` could not start' }));
   assert.equal(broken.ok, false);

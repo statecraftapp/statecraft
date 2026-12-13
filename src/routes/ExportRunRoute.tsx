@@ -7,7 +7,8 @@ import type { RunOf } from '../../convex/lib/runs';
 import { AppShell } from '../components/AppShell';
 import { useFollowUpWithAgent } from '../components/runs/useCodingAgentRoute';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
-import { Button, Card, List, ListItem, Page, Row, Stack, Text, TextLink, type RunFact } from '../ui';
+import { Button, Card, CodeBlock, List, ListItem, Page, Row, Stack, Text, TextLink, type RunFact } from '../ui';
+import { verifySetupCommandText } from '../components/desktop/setupCommandButton';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
 import { errorBeyondStatus, firstLine } from '../components/imports/runStatus';
 import { RepoMark } from '../components/runs/RepoMark';
@@ -68,6 +69,24 @@ function WrittenFilesCard({ files }: { files: string[] }) {
           </ListItem>
         ) : null}
       </List>
+    </Card>
+  );
+}
+
+/**
+ * A command the last verify needs run first, such as `npm install -g corepack`.
+ * Shown as text: verify runs in a temporary copy that no allow-list on this
+ * computer covers, so there is no Run button.
+ */
+function VerifySetupCommandCard({ command }: { command: { command: string; reason: string; folder?: string } }) {
+  return (
+    <Card as="section" tone="raised" title="Command needed before verify" padding={4} paddingX={5}>
+      <Stack gap={1.5}>
+        <Text as="p" size="xs" tone="secondary">
+          {verifySetupCommandText(command)}
+        </Text>
+        <CodeBlock size="sm">{command.command}</CodeBlock>
+      </Stack>
     </Card>
   );
 }
@@ -331,7 +350,14 @@ function Detail({
       brief={run.brief}
       queuedUserPrompts={run.queuedUserPrompts}
       turns={turns}
-      afterStepper={wrote ? <WrittenFilesCard files={writtenFiles} /> : undefined}
+      afterStepper={
+        wrote || run.verifySetupCommand ? (
+          <>
+            {run.verifySetupCommand && !succeeded ? <VerifySetupCommandCard command={run.verifySetupCommand} /> : null}
+            {wrote ? <WrittenFilesCard files={writtenFiles} /> : null}
+          </>
+        ) : undefined
+      }
       onCancel={async () => {
         await onCancel();
       }}

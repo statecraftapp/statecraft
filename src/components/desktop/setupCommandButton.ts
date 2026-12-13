@@ -45,3 +45,17 @@ export function setupCommandPanelKey(command: Pick<SetupCommand, 'command' | 'cw
 
 /** Shown when a run was lost to a restart. */
 export const RUN_LOST_MESSAGE = 'Statecraft restarted before the command finished. Run it again.'
+
+/**
+ * The text shown with a command export verify needs run first. Verify runs in
+ * a temporary copy of the repository, which no allow-list on this computer
+ * covers, so the run page shows the command as text and has no Run button.
+ * `folder` is the install folder relative to the repository root.
+ */
+export function verifySetupCommandText(command: { reason: string; folder?: string }): string {
+  const where =
+    !command.folder || command.folder === '.'
+      ? "in the repository's root folder"
+      : `in the folder ${command.folder} of the repository`
+  return `${command.reason} Statecraft does not run it. Run it on the computer that runs the Statecraft worker, ${where}. Then ask the agent to verify again.`
+}

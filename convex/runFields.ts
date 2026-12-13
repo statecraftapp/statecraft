@@ -32,6 +32,17 @@ export const setupCommandValidator = v.object({
   ),
 });
 
+// A command export verify needs run before it can check the change, such as
+// `npm install -g corepack`. `folder` is the install folder relative to the
+// repository root. Verify never runs it, and nor does the editor: verify runs
+// in a temporary copy that no allow-list on this computer covers, so the page
+// shows the command as text.
+export const verifySetupCommandValidator = v.object({
+  command: v.string(),
+  reason: v.string(),
+  folder: v.optional(v.string()),
+});
+
 // Fields every run kind carries.
 export const runSharedFields = {
   workspaceId: v.id('workspaces'),
@@ -418,6 +429,9 @@ export const exportRunValidator = v.object({
   prNumber: v.optional(v.number()),
   prUrl: v.optional(v.string()),
   writtenFiles: v.optional(v.array(v.string())),
+  // Set while the last verify needs a command run first. Cleared by the next
+  // verify that does not.
+  verifySetupCommand: v.optional(verifySetupCommandValidator),
   queuedUserPrompts: v.array(queuedUserPromptValidator),
 });
 

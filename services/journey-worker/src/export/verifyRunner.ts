@@ -138,7 +138,25 @@ export interface VerifyResult {
    * A command that fixes a missing tool, for the person to run on the machine
    * that runs the Statecraft worker. Verify never runs it.
    */
-  setupCommand?: { command: string; reason: string };
+  setupCommand?: VerifySetupCommand;
+}
+
+/**
+ * A command verify needs run first. `folder` is the install folder, relative
+ * to the repository root (`.` for the root). It is relative because verify
+ * runs in a temporary copy that is gone by the time the person reads it.
+ */
+export interface VerifySetupCommand {
+  command: string;
+  reason: string;
+  folder?: string;
+}
+
+/** Add the install folder to a result's setup command, relative to the repository root. */
+export function withSetupFolder(result: VerifyResult, repoRoot: string, installCwd: string): VerifyResult {
+  if (!result.setupCommand) return result;
+  const folder = path.relative(repoRoot, installCwd).split(path.sep).join('/') || '.';
+  return { ...result, setupCommand: { ...result.setupCommand, folder } };
 }
 
 export type PackageManagerName = 'npm' | 'pnpm' | 'yarn' | 'bun';
@@ -648,7 +666,7 @@ export async function runVerify(args: {
     nodeBlock.node ? await runningNodeVersion(declared.installCwd) : undefined,
     (manager, version) => managerHasVersion(manager, version, declared.installCwd),
   );
-  if (!nodeChoice.ok) return nodeChoice.result;
+  if (!nodeChoice.ok) return withSetupFolder(nodeChoice.result, repoRoot, declared.installCwd);
   const underNode = (bin: string, args: string[]) => wrapForNode(nodeChoice, bin, args);
 
   // 1. Install. Needed because the clone has no node_modules. A declared
@@ -668,7 +686,7 @@ export async function runVerify(args: {
       const res = await spawnAndCollect(probe.bin, probe.args, declared.installCwd, 30_000);
       return res.kind === 'ok' && res.exitCode === 0;
     });
-    if (!runner.ok) return runner.result;
+    if (!runner.ok) return withSetupFolder(runner.result, repoRoot, declared.installCwd);
     const { bin, prefix } = runner;
     const probed = await probePackageManagerVersion(underNode(bin, prefix), [bin, ...prefix].join(' '), declared.installCwd);
     const yarnMajor = pm === 'yarn' ? majorOf(declared.version) ?? majorOf(probed) : undefined;

@@ -13,7 +13,7 @@ import type { OutboundToolDef } from '../outbound/agentLoop.js';
 import type { ProjectReadout } from '../outbound/readProject.js';
 import type { ParsedDs } from '../yamlScope.js';
 import { checkWritablePath, canonicalizeRel } from './writeGuard.js';
-import { runVerify } from './verifyRunner.js';
+import { runVerify, type VerifySetupCommand } from './verifyRunner.js';
 import type { PrRef, WriteEntry } from '../outbound/githubApi.js';
 import type { GitWriteApi } from '../outbound/gitWriteApi.js';
 import { buildStatecraftBanner, prependStatecraftBanner } from '../outbound/appUrl.js';
@@ -70,6 +70,11 @@ export interface ExportToolContext {
   setStatus: (status: string, phase: string) => Promise<void>;
   outcome: { pr?: PrRef; fatalError?: string };
   recordPr: (pr: PrRef, files: string[]) => Promise<void>;
+  /**
+   * Record the command the last verify needs run first, or `null` when it
+   * needs none, so the run page can show it. Best-effort.
+   */
+  recordVerifySetupCommand?: (command: VerifySetupCommand | null) => Promise<void>;
   /**
    * The design's images, copied into the repository before the agent started
    * (`handoffImages.ts`). `open_pr` commits them with the agent's files. They
@@ -247,6 +252,7 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
           signal: cancelController.signal,
         });
         ctx.lastVerifyOk.value = result.ok;
+        await ctx.recordVerifySetupCommand?.(result.setupCommand ?? null).catch(() => {});
         // The streak guard tracks consecutive failure causes only. A passing
         // verify clears the streak; pushing a success sentinel would let three
         // passes read as a same-cause streak and spuriously block open_pr.

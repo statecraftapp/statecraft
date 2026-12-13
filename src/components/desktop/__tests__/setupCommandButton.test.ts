@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { RUN_LOST_MESSAGE, afterPoll, runButtonState, setupCommandPanelKey } from '../setupCommandButton'
+import {
+  RUN_LOST_MESSAGE,
+  afterPoll,
+  runButtonState,
+  setupCommandPanelKey,
+  verifySetupCommandText,
+} from '../setupCommandButton'
 
 const run = (state: 'running' | 'succeeded' | 'failed') => ({ runId: 'r1', state, output: [] })
 
@@ -46,4 +52,14 @@ test('a poll follows a run until it ends', () => {
   assert.deepEqual(afterPoll(run('running')), { kind: 'running', run: run('running') })
   assert.deepEqual(afterPoll(run('succeeded')), { kind: 'finished', run: run('succeeded') })
   assert.deepEqual(afterPoll(run('failed')), { kind: 'finished', run: run('failed') })
+})
+
+test('a command export verify needs names the folder in the repository', () => {
+  const reason = 'pnpm runs through Corepack, and Corepack is not installed.'
+  assert.equal(
+    verifySetupCommandText({ reason, folder: '.' }),
+    `${reason} Statecraft does not run it. Run it on the computer that runs the Statecraft worker, in the repository's root folder. Then ask the agent to verify again.`,
+  )
+  assert.match(verifySetupCommandText({ reason }), /in the repository's root folder\./)
+  assert.match(verifySetupCommandText({ reason, folder: 'packages/app' }), /in the folder packages\/app of the repository\./)
 })

@@ -60,7 +60,7 @@ import {
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
-import { queuedUserPromptValidator } from './runFields';
+import { queuedUserPromptValidator, verifySetupCommandValidator } from './runFields';
 import { storedImagesForWorkspace } from './projectImages';
 import { normaliseAssetsFolder } from './lib/handoffImages';
 
@@ -506,6 +506,8 @@ export const update = mutation({
       prUrl: v.optional(v.string()),
       writtenFiles: v.optional(v.array(v.string())),
       queuedUserPrompts: v.optional(v.array(queuedUserPromptValidator)),
+      // `null` clears it.
+      verifySetupCommand: v.optional(v.union(v.null(), verifySetupCommandValidator)),
     }),
   },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId, patch }) => {
@@ -523,6 +525,7 @@ export const update = mutation({
     if (patch.prUrl !== undefined) merged.prUrl = patch.prUrl;
     if (patch.writtenFiles !== undefined) merged.writtenFiles = patch.writtenFiles;
     if (patch.queuedUserPrompts !== undefined) merged.queuedUserPrompts = patch.queuedUserPrompts;
+    if (patch.verifySetupCommand !== undefined) merged.verifySetupCommand = patch.verifySetupCommand ?? undefined;
     await patchRun(ctx, runId, KIND, merged);
   },
 });

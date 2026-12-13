@@ -289,6 +289,13 @@ export async function processExportRun(
         recordPr: async (pr, files) => {
           await updateRun({ prNumber: pr.number, prUrl: pr.url, writtenFiles: files });
         },
+        recordVerifySetupCommand: async (command) => {
+          try {
+            await updateRun({ verifySetupCommand: command });
+          } catch (err) {
+            if (!isStaleAttemptError(err)) log.warn('export verify setup command not recorded', { runId: rid, error: String(err) });
+          }
+        },
         images,
       };
       // Stop-after-verify (issue #164): withhold `open_pr` entirely rather than
