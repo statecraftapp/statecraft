@@ -12,6 +12,8 @@
 //!         ~/vue-batch/run-20260905/*/bundle.js
 //!
 //! `STATECRAFT_DEFINES=a,b` supplies manifest `defines:` keys.
+//! `STATECRAFT_FRAMEWORK=vue` checks bare imports against a Vue frame's
+//! import map. The default is React.
 //!
 //! The bar this has to clear, per issue #256's rule: 0 fatal across every
 //! bundle that builds and renders today. Six of those 35 report free
@@ -23,6 +25,7 @@
 use std::path::PathBuf;
 
 use statecraft_sync_core::bundle_load_check::{check_bundle, Outcome};
+use statecraft_sync_core::importer::bundler::Framework;
 
 #[tokio::main]
 async fn main() {
@@ -51,7 +54,8 @@ async fn main() {
             .find(|n| n != "dist" && !n.starts_with(".statecraft"))
             .unwrap_or_else(|| arg.clone());
 
-        match check_bundle(&path, &defines, &[]).await {
+        let framework = Framework::from_str_or_default(std::env::var("STATECRAFT_FRAMEWORK").ok().as_deref());
+        match check_bundle(&path, &defines, &[], framework).await {
             Outcome::InfraError { reason } => {
                 broken += 1;
                 println!("{label:<24} COULD NOT RUN — {reason}");
@@ -62,6 +66,7 @@ async fn main() {
                 fatals.extend(
                     r.fatal_missing_exports.iter().map(|m| format!("{}.{}", m.module, m.name)),
                 );
+                fatals.extend(r.fatal_unprovided_imports.iter().map(|u| format!("import:{}", u.module)));
                 let mut warns: Vec<String> =
                     r.warn_identifiers.iter().map(|f| format!("{}({})", f.name, f.count)).collect();
                 warns.extend(
