@@ -37,6 +37,7 @@ import {
   MAX_LIST_RESULTS,
   globToRegex,
 } from './fileSource.js';
+import { IMPORT_SETUP_MANIFEST } from './dsImport/setupCommand.js';
 import { isPrunedRel, isSensitiveRel, normalizeRel } from './folderFilter.js';
 import { wrapUntrusted } from './untrusted.js';
 import { markWorkerCopy, unmarkWorkerCopy } from './workerCopies.js';
@@ -399,15 +400,23 @@ export async function copyFolderToTemp(opts: {
 
 // ---- build output for a design system in a local folder -----------------------
 
-/** Build directories untouched for longer than this are removed. */
+/**
+ * Build directories untouched for longer than this are removed. This covers
+ * runs that never end, such as an analysis left waiting for the user to
+ * publish. A run that ends removes its own directory: see
+ * `removeLocalBuildDir`.
+ */
 const BUILD_DIR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** The file a failed run keeps in its build directory. See `setupCommand.ts`. */
+const KEPT_ON_FAILURE = IMPORT_SETUP_MANIFEST;
 
 /**
  * A Statecraft-owned directory for one design-system run's manifest and built
  * bundle, kept between the analysis and the publish of the same run. Never
- * inside the user's folder. Directories for runs untouched for 7 days are
- * removed on the way in. The build scratch is not here: see
- * `localScratchDir`.
+ * inside the user's folder. The run removes it when it ends. Directories for
+ * runs untouched for 7 days are removed on the way in. The build scratch is
+ * not here: see `localScratchDir`.
  */
 export async function localBuildDir(cacheDir: string, runId: string): Promise<string> {
   const base = path.join(cacheDir, 'ds-build');
@@ -426,6 +435,61 @@ export async function localBuildDir(cacheDir: string, runId: string): Promise<st
   // Touch it, so an active run's directory is never the oldest.
   await fs.utimes(dir, new Date(), new Date()).catch(() => undefined);
   return dir;
+}
+
+/** Run statuses after which a design-system run does nothing more. */
+const ENDED_STATUSES = new Set(['done', 'failed']);
+
+/** Whether a design-system run with this status has ended. */
+export function runHasEnded(status: string | null | undefined): boolean {
+  return !!status && ENDED_STATUSES.has(status);
+}
+
+/**
+ * Remove a run's build directory when the run ends, whatever the outcome.
+ * A failed run keeps only its setup manifest, because the daemon checks the
+ * command the failure offers against it before running it (see
+ * `setupCommand.ts`). The 7-day rule in `localBuildDir` removes that file
+ * later. Nothing is removed when the worker starts, because a run can span
+ * a restart.
+ */
+export async function removeLocalBuildDir(
+  cacheDir: string,
+  runId: string,
+  opts: { failed: boolean },
+): Promise<void> {
+  // A run id is a plain id. Anything else could point outside the cache.
+  if (!/^[A-Za-z0-9_-]+$/.test(runId)) return;
+  const dir = path.join(cacheDir, 'ds-build', runId);
+  if (!opts.failed) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    return;
+  }
+  const names = await fs.readdir(dir).catch(() => null);
+  if (!names) return;
+  if (!names.includes(KEPT_ON_FAILURE)) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    return;
+  }
+  for (const name of names) {
+    if (name === KEPT_ON_FAILURE) continue;
+    await fs.rm(path.join(dir, name), { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Remove a run's build directory if the run has ended. `readStatus` reads the
+ * run's status after the worker's last write. A run that has not ended, such
+ * as one waiting for the user to publish, keeps its directory.
+ */
+export async function removeLocalBuildDirIfEnded(
+  cacheDir: string,
+  runId: string,
+  readStatus: () => Promise<string | null | undefined>,
+): Promise<void> {
+  const status = await readStatus().catch(() => null);
+  if (!runHasEnded(status)) return;
+  await removeLocalBuildDir(cacheDir, runId, { failed: status === 'failed' });
 }
 
 // ---- build scratch for a design system in a local folder -------------------

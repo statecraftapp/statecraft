@@ -41,6 +41,7 @@ import {
   LocalFolderMissingError,
   folderPathNotRecorded,
   localBuildDir,
+  removeLocalBuildDirIfEnded,
   localFolderPathFor,
   localScratchDir,
   prepareLocalScratch,
@@ -383,6 +384,13 @@ export async function processPublishRun(
         cloneDir,
         error: String(e),
       });
+    }
+    // Local mode: the run has ended, whatever the outcome, so its build
+    // directory goes too.
+    if (buildDir) {
+      await removeLocalBuildDirIfEnded(workerCacheDir(), run._id, async () =>
+        (await client.getDsRunStatus(serviceToken, run._id))?.status,
+      );
     }
   }
 }

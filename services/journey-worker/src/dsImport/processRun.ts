@@ -34,6 +34,7 @@ import {
   folderPathNotRecorded,
   listFolderFiles,
   localBuildDir,
+  removeLocalBuildDirIfEnded,
   localFolderPathFor,
   resolveLocalFolder,
 } from '../localFolder.js';
@@ -598,6 +599,13 @@ export async function processDsRun(
       await cloned.cleanup();
     } catch (err) {
       log.error('ds: repo cleanup failed', { runId: run._id, error: String(err) });
+    }
+    // Local mode: a run that failed here has ended, so its build directory
+    // goes. A run waiting for the user to publish keeps it.
+    if (localFolder) {
+      await removeLocalBuildDirIfEnded(workerCacheDir(), run._id, async () =>
+        (await client.getDsRunStatus(serviceToken, run._id))?.status,
+      );
     }
   }
 }
