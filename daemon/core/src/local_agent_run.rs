@@ -27,6 +27,7 @@ use tokio::sync::watch;
 use crate::auth;
 use crate::change_request_cli::{self, ChangeRequestHost};
 use crate::change_request_git;
+use crate::handoff_copy::{HandoffCopy, WriteBackDecision, WriteBackPlan};
 use crate::locks::lock_recover;
 use crate::mcp_config;
 
@@ -469,17 +470,30 @@ pub struct LocalAgentRunSnapshot {
     pub import_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_run_url: Option<String>,
+    /// A code handoff to a local folder: what the agent changed in its copy,
+    /// waiting for the user to approve or decline. Present only while the
+    /// run waits. See [`crate::handoff_copy`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_back: Option<WriteBackPlan>,
     pub activities: Vec<LocalAgentActivity>,
 }
 
 pub struct RunningAgentHandle {
     snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
     cancel_tx: watch::Sender<bool>,
+    decision_tx: watch::Sender<Option<WriteBackDecision>>,
 }
 
 impl RunningAgentHandle {
     pub fn snapshot(&self) -> LocalAgentRunSnapshot {
         lock_recover(&self.snapshot).clone()
+    }
+
+    /// Answer the approval screen of a code handoff to a local folder. An
+    /// approval sent before the run lists its changes is ignored. A decline
+    /// counts at any time.
+    pub fn respond(&self, decision: WriteBackDecision) {
+        let _ = self.decision_tx.send(Some(decision));
     }
 
     pub fn cancel(&self) {
@@ -492,6 +506,7 @@ impl RunningAgentHandle {
             snap.state = LocalAgentRunState::Cancelled;
             snap.headline = "Cancelled.".to_string();
             snap.detail = None;
+            snap.write_back = None;
             snap.updated_at_ms = now_ms();
         }
     }
@@ -511,7 +526,19 @@ pub struct StartAgentImportSpec {
     /// `statecraft local run-agent` leaves it off: whoever starts that command
     /// gives it a new group, and the agent shares it.
     pub own_process_group: bool,
+    /// Asks the user to approve a code handoff's changes before they are
+    /// written to their folder. The desktop app shows a native dialog.
+    /// `None` waits for [`RunningAgentHandle::respond`] instead.
+    pub confirm_write_back: Option<ConfirmWriteBack>,
 }
+
+/// Shows the user a code handoff's changes and returns their answer. A
+/// dialog that cannot be shown must return [`WriteBackDecision::Decline`].
+pub type ConfirmWriteBack = Arc<
+    dyn Fn(String, WriteBackPlan) -> std::pin::Pin<Box<dyn std::future::Future<Output = WriteBackDecision> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// How long a cancelled agent's group has to exit after SIGTERM before it gets
 /// SIGKILL. With the 1 second check for a cancel in Statecraft
@@ -1090,6 +1117,7 @@ pub fn start(
         repo_url: fetch.as_ref().map(|(url, _)| url.clone()),
         import_run_id: None,
         import_run_url: None,
+        write_back: None,
         activities: vec![LocalAgentActivity {
             id: "act-0".to_string(),
             kind: "phase".to_string(),
@@ -1107,9 +1135,11 @@ pub fn start(
 
     let snapshot = Arc::new(Mutex::new(initial.clone()));
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let (decision_tx, decision_rx) = watch::channel(None);
     let handle = RunningAgentHandle {
         snapshot: Arc::clone(&snapshot),
         cancel_tx,
+        decision_tx,
     };
 
     if let Some(cb) = spec.on_update.as_ref() {
@@ -1122,6 +1152,11 @@ pub fn start(
     let workspace_ref = spec.workspace_ref;
     let task = spec.task;
     let client_id = spec.client_id;
+    let confirm_write_back = spec.confirm_write_back;
+    // A code handoff to a local folder works on a copy, and writes back only
+    // what the user approves. A pull request or merge request works in the
+    // checkout, because it writes to a new branch.
+    let uses_copy = task_kind == LocalAgentTaskKind::HandoffCode && task.change_request.is_none() && !is_scratch;
 
     if external && fetch.is_none() {
         let done = open_external(
@@ -1232,7 +1267,20 @@ pub fn start(
         } else {
             Vec::new()
         };
+        let copy = if uses_copy {
+            match make_handoff_copy(&folder, &run_id, &repo_name, &snap_for_task, on_update.as_ref()).await {
+                Ok(copy) => Some(copy),
+                Err(out) => return out,
+            }
+        } else {
+            None
+        };
+        let (agent_folder, prompt) = match copy.as_ref() {
+            Some(copy) => (copy.root().to_path_buf(), copy_prompt(&prompt, copy.root())),
+            None => (folder.clone(), prompt),
+        };
         let after_agent = git_by_statecraft.then(|| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
+        let after_copy = copy.as_ref().map(|_| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
         let worker_run = is_worker_task(task_kind)
             .then(|| task.statecraft_run_id.as_deref().map(str::trim).unwrap_or_default().to_string());
         let out = run_cli_subprocess(
@@ -1240,10 +1288,11 @@ pub fn start(
             task_kind,
             worker_run.as_deref(),
             is_scratch,
-            git_by_statecraft,
+            git_by_statecraft || copy.is_some(),
+            copy.as_ref().map(|c| c.root()),
             cli_bin.as_deref().expect("CLI agents have a binary"),
             &statecraft_cmd,
-            &folder,
+            &agent_folder,
             &prompt,
             snap_for_task,
             cancel_rx,
@@ -1251,6 +1300,22 @@ pub fn start(
             own_process_group,
         )
         .await;
+        if let (Some(copy), Some((snapshot, on_update, cancel_rx))) = (copy, after_copy) {
+            // The copy is deleted when this returns, whatever the outcome.
+            if out.state != LocalAgentRunState::Running {
+                return out;
+            }
+            return finish_handoff_copy(
+                copy,
+                &run_id,
+                snapshot,
+                on_update,
+                cancel_rx,
+                decision_rx,
+                confirm_write_back,
+            )
+            .await;
+        }
         match (after_agent, task.change_request.as_ref()) {
             (Some((snapshot, on_update, cancel_rx)), Some(cr)) if out.state == LocalAgentRunState::Running => {
                 finish_change_request(cr, &folder, &untracked_before, snapshot, on_update, cancel_rx).await
@@ -1262,10 +1327,233 @@ pub fn start(
     Ok((handle, fut))
 }
 
+type OnUpdate = Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>;
+
+/// Copy the user's folder for a code handoff. On failure, returns the failed
+/// run to end with.
+async fn make_handoff_copy(
+    folder: &Path,
+    run_id: &str,
+    repo_name: &str,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&OnUpdate>,
+) -> std::result::Result<HandoffCopy, LocalAgentRunSnapshot> {
+    note_step_with_icon(snapshot, on_update, "copy", format!("Copying {repo_name} for the agent to work on"), "folder");
+    let (source, id) = (folder.to_path_buf(), run_id.to_string());
+    let made = tokio::task::spawn_blocking(move || HandoffCopy::create(&source, &id))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|r| r);
+    match made {
+        Ok(copy) => {
+            let mut snap = lock_recover(snapshot);
+            snap.detail = Some(format!(
+                "The agent works on a copy. Statecraft asks you before it writes anything to {repo_name}."
+            ));
+            Ok(copy)
+        }
+        Err(err) => Err(finish_snapshot(
+            snapshot,
+            on_update,
+            LocalAgentRunState::Failed,
+            format!("Could not copy {repo_name}."),
+            Some(format!("{err:#}")),
+        )),
+    }
+}
+
+/// The task prompt for an agent that works on a copy of the folder.
+fn copy_prompt(prompt: &str, copy: &Path) -> String {
+    format!(
+        "{prompt}\n\nThe repository is a copy at `{}`. Work only inside it, and pass that path as `repoRoot`. \
+         Statecraft shows the user your changes and writes them to their folder only if they approve.",
+        copy.display()
+    )
+}
+
+/// After the agent has finished in its copy: list its changes, wait for the
+/// user to approve or decline, and write back what they approved. The copy
+/// is deleted when this returns.
+async fn finish_handoff_copy(
+    copy: HandoffCopy,
+    run_id: &str,
+    snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<OnUpdate>,
+    mut cancel_rx: watch::Receiver<bool>,
+    mut decision_rx: watch::Receiver<Option<WriteBackDecision>>,
+    confirm: Option<ConfirmWriteBack>,
+) -> LocalAgentRunSnapshot {
+    let on_update = on_update.as_ref();
+    let repo_name = lock_recover(&snapshot).repo_name.clone();
+    note_step_with_icon(&snapshot, on_update, "plan", "Listing the agent's changes".to_string(), "fileCode");
+    let copy = Arc::new(copy);
+    let lister = Arc::clone(&copy);
+    let plan = match tokio::task::spawn_blocking(move || lister.plan()).await {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(err)) => {
+            return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Failed,
+                "Could not list the agent's changes.".to_string(), Some(format!("{err:#}")));
+        }
+        Err(err) => {
+            return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Failed,
+                "Could not list the agent's changes.".to_string(), Some(err.to_string()));
+        }
+    };
+    if plan.files.is_empty() {
+        let error = (!plan.rejected.is_empty()).then(|| rejected_lines(&plan.rejected));
+        let headline = if plan.rejected.is_empty() {
+            format!("The agent made no changes. {repo_name} has not changed.")
+        } else {
+            format!("Statecraft cannot write the agent's changes. {repo_name} has not changed.")
+        };
+        let state = if plan.rejected.is_empty() { LocalAgentRunState::Succeeded } else { LocalAgentRunState::Failed };
+        return finish_snapshot(&snapshot, on_update, state, headline, error);
+    }
+
+    {
+        let mut snap = lock_recover(&snapshot);
+        snap.headline = format!("Check the changes before Statecraft writes them to {repo_name}");
+        snap.detail = Some(write_back_summary(&plan));
+        snap.write_back = Some(plan.clone());
+        snap.updated_at_ms = now_ms();
+        let out = snap.clone();
+        drop(snap);
+        if let Some(cb) = on_update {
+            cb(&out);
+        }
+    }
+
+    let decision = wait_for_decision(&plan, &repo_name, &mut cancel_rx, &mut decision_rx, confirm).await;
+    lock_recover(&snapshot).write_back = None;
+    let overwrite = match decision {
+        None => {
+            return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Cancelled, "Cancelled.".to_string(), None);
+        }
+        Some(WriteBackDecision::Decline) => {
+            return finish_snapshot(
+                &snapshot,
+                on_update,
+                LocalAgentRunState::Cancelled,
+                format!("You declined the changes. {repo_name} has not changed."),
+                None,
+            );
+        }
+        Some(WriteBackDecision::Approve { overwrite_conflicts }) => overwrite_conflicts,
+    };
+
+    note_step_with_icon(&snapshot, on_update, "write", format!("Writing the changes to {repo_name}"), "fileCode");
+    let writer = Arc::clone(&copy);
+    let id = run_id.to_string();
+    let approved = plan.clone();
+    let written = tokio::task::spawn_blocking(move || writer.write_back(&approved, overwrite, &id))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
+        .and_then(|r| r);
+    match written {
+        Ok(outcome) => {
+            let n = outcome.written.len();
+            let mut headline = format!("Wrote {n} file{} to {repo_name}.", if n == 1 { "" } else { "s" });
+            if !outcome.skipped.is_empty() {
+                headline.push_str(&format!(" Left {} unchanged.", outcome.skipped.len()));
+            }
+            let mut snap = lock_recover(&snapshot);
+            snap.detail = (!outcome.skipped.is_empty()).then(|| rejected_lines(&outcome.skipped));
+            drop(snap);
+            finish_snapshot(&snapshot, on_update, LocalAgentRunState::Succeeded, headline, None)
+        }
+        Err(err) => finish_snapshot(
+            &snapshot,
+            on_update,
+            LocalAgentRunState::Failed,
+            format!("Could not write all the changes to {repo_name}."),
+            Some(format!(
+                "{err:#}\n\nFiles written before the error are backed up in Statecraft's apply-backups folder."
+            )),
+        ),
+    }
+}
+
+/// Wait for the user's answer. `None` means the run was cancelled, which also
+/// declines. An approval sent before the plan was listed is ignored.
+async fn wait_for_decision(
+    plan: &WriteBackPlan,
+    repo_name: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+    decision_rx: &mut watch::Receiver<Option<WriteBackDecision>>,
+    confirm: Option<ConfirmWriteBack>,
+) -> Option<WriteBackDecision> {
+    if *cancel_rx.borrow() {
+        return None;
+    }
+    if *decision_rx.borrow_and_update() == Some(WriteBackDecision::Decline) {
+        return Some(WriteBackDecision::Decline);
+    }
+    let dialog = async {
+        match confirm {
+            Some(confirm) => Some(confirm(repo_name.to_string(), plan.clone()).await),
+            None => std::future::pending().await,
+        }
+    };
+    let answer = async {
+        loop {
+            if decision_rx.changed().await.is_err() {
+                // Nobody can answer any more.
+                return Some(WriteBackDecision::Decline);
+            }
+            if let Some(d) = *decision_rx.borrow_and_update() {
+                return Some(d);
+            }
+        }
+    };
+    let cancelled = async {
+        loop {
+            if cancel_rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            if *cancel_rx.borrow() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        d = dialog => d,
+        d = answer => d,
+        _ = cancelled => None,
+    }
+}
+
+/// One line for the run's detail: how many files are new, changed and in
+/// conflict.
+fn write_back_summary(plan: &WriteBackPlan) -> String {
+    let new = plan.files.iter().filter(|f| f.new_file).count();
+    let changed = plan.files.len() - new;
+    let mut parts = vec![
+        format!("{changed} changed file{}", if changed == 1 { "" } else { "s" }),
+        format!("{new} new file{}", if new == 1 { "" } else { "s" }),
+    ];
+    let conflicts = plan.conflict_count();
+    if conflicts > 0 {
+        parts.push(format!("{conflicts} you changed since the copy was made"));
+    }
+    if !plan.rejected.is_empty() {
+        parts.push(format!("{} Statecraft will not write", plan.rejected.len()));
+    }
+    parts.join(", ")
+}
+
+fn rejected_lines(rejected: &[crate::folder_apply::RejectedPath]) -> String {
+    rejected
+        .iter()
+        .map(|r| if r.rel.is_empty() { r.reason.clone() } else { format!("{}: {}", r.rel, r.reason) })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn configure_claude_args(
     cmd: &mut Command,
     task_kind: LocalAgentTaskKind,
     is_scratch: bool,
+    confine: Option<&Path>,
     inline_mcp: &str,
     prompt: &str,
 ) {
@@ -1324,20 +1612,27 @@ fn configure_claude_args(
                 ]);
             }
         }
-        LocalAgentTaskKind::HandoffCode => {
-            cmd.args([
-                "--tools",
-                "Read,Glob,Grep,Write,Edit,Bash",
-                "--allowedTools",
-                "Read",
-                "Glob",
-                "Grep",
-                "Write",
-                "Edit",
-                "Bash",
-                "mcp__statecraft__*",
-            ]);
-        }
+        LocalAgentTaskKind::HandoffCode => match confine {
+            Some(copy) => {
+                cmd.args(claude_copy_args(copy));
+            }
+            // A pull request or merge request: the agent works in the
+            // checkout on a new branch.
+            None => {
+                cmd.args([
+                    "--tools",
+                    "Read,Glob,Grep,Write,Edit,Bash",
+                    "--allowedTools",
+                    "Read",
+                    "Glob",
+                    "Grep",
+                    "Write",
+                    "Edit",
+                    "Bash",
+                    "mcp__statecraft__*",
+                ]);
+            }
+        },
         LocalAgentTaskKind::ComponentEdits => {
             cmd.args([
                 "--tools",
@@ -1388,12 +1683,77 @@ fn configure_claude_args(
     cmd.args(["--", prompt]);
 }
 
+/// The environment variable that confines `statecraft mcp`'s
+/// `save_handoff_images` to a handoff's copy of the folder. The MCP server
+/// runs outside the agent's sandbox, so it checks this itself.
+pub const MCP_WRITE_ROOT_ENV: &str = "STATECRAFT_MCP_WRITE_ROOT";
+
+/// The `--mcp-config` for Claude Code. In a handoff copy, the MCP server is
+/// told which folder it may write images into.
+fn inline_mcp_config(statecraft_cmd: &str, confine: Option<&Path>) -> String {
+    let mut server = json!({
+        "type": "stdio",
+        "command": statecraft_cmd,
+        "args": ["mcp"],
+    });
+    if let Some(copy) = confine {
+        server["env"] = json!({ MCP_WRITE_ROOT_ENV: copy.display().to_string() });
+    }
+    json!({ "mcpServers": { "statecraft": server } }).to_string()
+}
+
+/// Claude Code arguments for a code handoff that works on a copy of the
+/// folder ([`crate::handoff_copy`]). The agent may write only inside the copy:
+///
+/// - `--restricted` ignores the user's and the repository's settings files,
+///   which could allow writes elsewhere, and confines the file tools to the
+///   working folder.
+/// - `Edit(//<copy>/**)` is the only write rule. It covers `Write` too.
+///   Writes through the `node_modules` links are refused.
+/// - Bash runs in Claude Code's sandbox, which can write only to the working
+///   folder and temporary folders. `failIfUnavailable` stops the run rather
+///   than run Bash without the sandbox, and `allowUnsandboxedCommands: false`
+///   removes the way out of it.
+fn claude_copy_args(copy: &Path) -> Vec<String> {
+    // `//` starts an absolute path in a permission rule.
+    let abs = format!("/{}", copy.display());
+    let settings = json!({
+        "sandbox": {
+            "enabled": true,
+            "autoAllowBashIfSandboxed": true,
+            "allowUnsandboxedCommands": false,
+            "failIfUnavailable": true,
+        }
+    })
+    .to_string();
+    vec![
+        "--restricted".to_string(),
+        "--settings".to_string(),
+        settings,
+        "--tools".to_string(),
+        "Read,Glob,Grep,Write,Edit,Bash".to_string(),
+        "--allowedTools".to_string(),
+        "Read".to_string(),
+        "Glob".to_string(),
+        "Grep".to_string(),
+        format!("Edit({abs}/**)"),
+        "Bash".to_string(),
+        "mcp__statecraft__*".to_string(),
+        "--disallowedTools".to_string(),
+        format!("Edit({abs}/node_modules/**)"),
+        format!("Edit({abs}/**/node_modules/**)"),
+    ]
+}
+
 /// Codex arguments. A code handoff that ends in a pull request or merge
-/// request keeps `workspace-write`: Statecraft does its git steps.
+/// request keeps `workspace-write`: Statecraft does its git steps. A code
+/// handoff to a local folder runs in the copy (`-C`), and `workspace-write`
+/// lets it write only there and in temporary folders.
 fn configure_codex_args(
     cmd: &mut Command,
     task_kind: LocalAgentTaskKind,
     folder: &Path,
+    confine: Option<&Path>,
     prompt: &str,
 ) {
     let sandbox = match task_kind {
@@ -1413,6 +1773,17 @@ fn configure_codex_args(
     cmd.args(["exec", "--json", "--sandbox", sandbox]);
     if !folder.join(".git").exists() {
         cmd.arg("--skip-git-repo-check");
+    }
+    if let Some(copy) = confine {
+        let copy = copy.display().to_string();
+        // Drop any extra writable folders from the user's Codex settings, and
+        // confine `save_handoff_images` to the copy.
+        cmd.args([
+            "-c".to_string(),
+            "sandbox_workspace_write.writable_roots=[]".to_string(),
+            "-c".to_string(),
+            format!("mcp_servers.statecraft.env.{MCP_WRITE_ROOT_ENV}={}", json_quote(&copy)),
+        ]);
     }
     cmd.args(["-C", &folder.display().to_string(), prompt]);
 }
@@ -1525,6 +1896,9 @@ async fn run_cli_subprocess(
     // Statecraft has more steps after the agent (see `finish_change_request`),
     // so a successful agent leaves the run `Running` rather than `Succeeded`.
     more_steps: bool,
+    // A code handoff's copy of the folder. The agent's file tools, shell and
+    // `save_handoff_images` may write only inside it.
+    confine: Option<&Path>,
     cli_bin: &Path,
     statecraft_cmd: &str,
     folder: &Path,
@@ -1543,26 +1917,21 @@ async fn run_cli_subprocess(
         // Clear nested-session markers so launching `claude` from a terminal that
         // itself ran inside Claude Code works cleanly.
         .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT");
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .env_remove(MCP_WRITE_ROOT_ENV);
+    if let Some(copy) = confine {
+        cmd.env(MCP_WRITE_ROOT_ENV, copy);
+    }
     #[cfg(unix)]
     if own_process_group {
         cmd.process_group(0);
     }
 
     if client_id == "claude-code" {
-        let inline_mcp = json!({
-            "mcpServers": {
-                "statecraft": {
-                    "type": "stdio",
-                    "command": statecraft_cmd,
-                    "args": ["mcp"],
-                }
-            }
-        })
-        .to_string();
-        configure_claude_args(&mut cmd, task_kind, is_scratch, &inline_mcp, prompt);
+        let inline_mcp = inline_mcp_config(statecraft_cmd, confine);
+        configure_claude_args(&mut cmd, task_kind, is_scratch, confine, &inline_mcp, prompt);
     } else {
-        configure_codex_args(&mut cmd, task_kind, folder, prompt);
+        configure_codex_args(&mut cmd, task_kind, folder, confine, prompt);
     }
 
     let mut child = match cmd.spawn() {
@@ -1987,6 +2356,18 @@ fn note_step(
     id: &str,
     text: String,
 ) {
+    note_step_with_icon(snapshot, on_update, id, text, "gitBranch");
+}
+
+/// Show a step Statecraft does around the agent in the run's headline and
+/// activity log.
+fn note_step_with_icon(
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>>,
+    id: &str,
+    text: String,
+    icon: &str,
+) {
     let mut snap = lock_recover(snapshot);
     let at = now_ms();
     snap.state = LocalAgentRunState::Running;
@@ -1999,7 +2380,7 @@ fn note_step(
         at,
         text,
         detail: None,
-        icon: Some("gitBranch".to_string()),
+        icon: Some(icon.to_string()),
     });
     let out = snap.clone();
     drop(snap);
@@ -3377,6 +3758,7 @@ mod tests {
             repo_url: None,
             import_run_id: None,
             import_run_url: None,
+            write_back: None,
             activities: Vec::new(),
         }
     }
@@ -3991,7 +4373,7 @@ mod tests {
     fn codex_keeps_workspace_write_for_a_code_handoff() {
         let sandbox = |kind| {
             let mut cmd = Command::new("codex");
-            configure_codex_args(&mut cmd, kind, Path::new("/nonexistent"), "go");
+            configure_codex_args(&mut cmd, kind, Path::new("/nonexistent"), None, "go");
             let args: Vec<String> =
                 cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
             let at = args.iter().position(|a| a == "--sandbox").unwrap();
@@ -4012,5 +4394,206 @@ mod tests {
         assert!(!prompt.contains("git switch"), "{prompt}");
         assert!(!prompt.contains("git push"), "{prompt}");
         assert!(!prompt.contains("gh pr create"), "{prompt}");
+    }
+
+    fn args_of(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn claude_in_a_handoff_copy_may_write_only_inside_the_copy() {
+        let copy = Path::new("/tmp/statecraft-handoff-x");
+        let mut cmd = Command::new("claude");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, Some(copy), "{}", "go");
+        let args = args_of(&cmd);
+        assert!(args.contains(&"--restricted".to_string()), "{args:?}");
+        assert!(args.contains(&"Edit(//tmp/statecraft-handoff-x/**)".to_string()), "{args:?}");
+        // No rule that allows writes anywhere else.
+        for open in ["Edit", "Write"] {
+            assert!(!args.iter().any(|a| a == open), "unscoped {open} in {args:?}");
+        }
+        assert!(!args.iter().any(|a| a.starts_with("Write(")), "{args:?}");
+        let at = args.iter().position(|a| a == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&args[at + 1]).unwrap();
+        assert_eq!(settings["sandbox"]["enabled"], true);
+        assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
+        assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+        let deny = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        assert!(args[deny..].contains(&"Edit(//tmp/statecraft-handoff-x/**/node_modules/**)".to_string()));
+        assert_eq!(args.last().unwrap(), "go");
+    }
+
+    #[test]
+    fn claude_in_a_change_request_keeps_working_in_the_checkout() {
+        let mut cmd = Command::new("claude");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, None, "{}", "go");
+        let args = args_of(&cmd);
+        assert!(!args.contains(&"--restricted".to_string()));
+        assert!(args.contains(&"Write".to_string()) && args.contains(&"Bash".to_string()));
+    }
+
+    #[test]
+    fn the_mcp_server_is_confined_to_the_copy() {
+        let config: Value =
+            serde_json::from_str(&inline_mcp_config("statecraft", Some(Path::new("/tmp/copy")))).unwrap();
+        assert_eq!(config["mcpServers"]["statecraft"]["env"][MCP_WRITE_ROOT_ENV], "/tmp/copy");
+        let open: Value = serde_json::from_str(&inline_mcp_config("statecraft", None)).unwrap();
+        assert!(open["mcpServers"]["statecraft"].get("env").is_none());
+    }
+
+    #[test]
+    fn codex_in_a_handoff_copy_runs_there_with_no_extra_writable_folders() {
+        let copy = Path::new("/tmp/statecraft-handoff-x");
+        let mut cmd = Command::new("codex");
+        configure_codex_args(&mut cmd, LocalAgentTaskKind::HandoffCode, copy, Some(copy), "go");
+        let args = args_of(&cmd);
+        let at = args.iter().position(|a| a == "--sandbox").unwrap();
+        assert_eq!(args[at + 1], "workspace-write");
+        let cd = args.iter().position(|a| a == "-C").unwrap();
+        assert_eq!(args[cd + 1], "/tmp/statecraft-handoff-x");
+        assert!(args.contains(&"sandbox_workspace_write.writable_roots=[]".to_string()), "{args:?}");
+        assert!(
+            args.contains(&format!("mcp_servers.statecraft.env.{MCP_WRITE_ROOT_ENV}=\"/tmp/statecraft-handoff-x\"")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_local_folder_handoff_prompt_names_the_copy() {
+        let prompt = copy_prompt("Implement it.", Path::new("/tmp/copy"));
+        assert!(prompt.contains("`/tmp/copy`") && prompt.contains("`repoRoot`"), "{prompt}");
+    }
+
+    type RunFuture = std::pin::Pin<Box<dyn std::future::Future<Output = LocalAgentRunSnapshot> + Send>>;
+
+    struct CopyRun {
+        _dir: tempfile::TempDir,
+        repo: PathBuf,
+        copy_root: PathBuf,
+        snapshot: Arc<Mutex<LocalAgentRunSnapshot>>,
+        cancel_tx: watch::Sender<bool>,
+        decision_tx: watch::Sender<Option<WriteBackDecision>>,
+    }
+
+    /// A finished agent run in a copy where the agent changed App.tsx and
+    /// added Checkout.tsx and an image, ready for `finish_handoff_copy`.
+    fn copy_run(run_id: &str, confirm: Option<ConfirmWriteBack>) -> (CopyRun, RunFuture) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, run_id).unwrap();
+        std::fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
+        std::fs::write(copy.root().join("src/Checkout.tsx"), b"checkout").unwrap();
+        std::fs::create_dir_all(copy.root().join("public")).unwrap();
+        std::fs::write(copy.root().join("public/hero.png"), b"png").unwrap();
+        let copy_root = copy.root().to_path_buf();
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (decision_tx, decision_rx) = watch::channel(None);
+        let id = run_id.to_string();
+        let snap = Arc::clone(&snapshot);
+        let fut: RunFuture = Box::pin(async move {
+            finish_handoff_copy(copy, &id, snap, None, cancel_rx, decision_rx, confirm).await
+        });
+        let repo = std::fs::canonicalize(&repo).unwrap();
+        (CopyRun { _dir: dir, repo, copy_root, snapshot, cancel_tx, decision_tx }, fut)
+    }
+
+    /// Wait until the run lists its changes.
+    async fn until_listed(snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>) -> WriteBackPlan {
+        for _ in 0..500 {
+            if let Some(plan) = lock_recover(snapshot).write_back.clone() {
+                return plan;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the run never listed its changes");
+    }
+
+    #[tokio::test]
+    async fn decline_leaves_the_folder_unchanged_and_deletes_the_copy() {
+        let (run, fut) = copy_run("agent-decline", None);
+        let task = tokio::spawn(fut);
+        let plan = until_listed(&run.snapshot).await;
+        assert_eq!(plan.files.len(), 3);
+        let new: Vec<&str> = plan.files.iter().filter(|f| f.new_file).map(|f| f.rel.as_str()).collect();
+        assert_eq!(new, vec!["public/hero.png", "src/Checkout.tsx"]);
+        // Nothing is written while the run waits.
+        assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v1");
+        assert!(!run.repo.join("src/Checkout.tsx").exists());
+        run.decision_tx.send(Some(WriteBackDecision::Decline)).unwrap();
+        let out = task.await.unwrap();
+        assert_eq!(out.state, LocalAgentRunState::Cancelled);
+        assert!(out.write_back.is_none());
+        assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v1");
+        assert!(!run.repo.join("src/Checkout.tsx").exists());
+        assert!(!run.copy_root.exists(), "the copy is deleted after a decline");
+    }
+
+    #[tokio::test]
+    async fn an_approval_sent_before_the_changes_are_listed_does_not_count() {
+        let (run, fut) = copy_run("agent-early", None);
+        run.decision_tx.send(Some(WriteBackDecision::Approve { overwrite_conflicts: false })).unwrap();
+        let task = tokio::spawn(fut);
+        until_listed(&run.snapshot).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v1");
+        run.cancel_tx.send(true).unwrap();
+        let out = task.await.unwrap();
+        assert_eq!(out.state, LocalAgentRunState::Cancelled);
+    }
+
+    #[tokio::test]
+    async fn approval_writes_back_and_deletes_the_copy() {
+        let (run, fut) = copy_run("agent-approve", None);
+        let task = tokio::spawn(fut);
+        until_listed(&run.snapshot).await;
+        run.decision_tx.send(Some(WriteBackDecision::Approve { overwrite_conflicts: false })).unwrap();
+        let out = task.await.unwrap();
+        assert_eq!(out.state, LocalAgentRunState::Succeeded, "{out:?}");
+        assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v2");
+        assert_eq!(std::fs::read(run.repo.join("src/Checkout.tsx")).unwrap(), b"checkout");
+        assert_eq!(std::fs::read(run.repo.join("public/hero.png")).unwrap(), b"png");
+        assert!(!run.copy_root.exists(), "the copy is deleted after an approval");
+        let _ = std::fs::remove_dir_all(crate::folder_apply::apply_state_dir("apply-backups", "agent-approve").unwrap());
+        let _ = std::fs::remove_file(crate::folder_apply::journal_path("agent-approve").unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_deletes_the_copy_and_writes_nothing() {
+        let (run, fut) = copy_run("agent-cancel", None);
+        let task = tokio::spawn(fut);
+        until_listed(&run.snapshot).await;
+        run.cancel_tx.send(true).unwrap();
+        let out = task.await.unwrap();
+        assert_eq!(out.state, LocalAgentRunState::Cancelled);
+        assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v1");
+        assert!(!run.copy_root.exists());
+    }
+
+    #[tokio::test]
+    async fn the_desktop_dialog_can_decline() {
+        let confirm: ConfirmWriteBack = Arc::new(|_label, plan| {
+            Box::pin(async move {
+                assert!(plan.files.iter().any(|f| f.new_file));
+                WriteBackDecision::Decline
+            })
+        });
+        let (run, fut) = copy_run("agent-dialog", Some(confirm));
+        let out = fut.await;
+        assert_eq!(out.state, LocalAgentRunState::Cancelled);
+        assert_eq!(std::fs::read(run.repo.join("src/App.tsx")).unwrap(), b"v1");
+        assert!(!run.copy_root.exists());
+    }
+
+    #[tokio::test]
+    async fn a_run_that_never_finishes_deletes_the_copy_when_dropped() {
+        let (run, fut) = copy_run("agent-dropped", None);
+        drop(fut);
+        assert!(!run.copy_root.exists());
     }
 }

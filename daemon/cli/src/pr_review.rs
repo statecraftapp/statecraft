@@ -231,6 +231,7 @@ async fn start_agent(client: &ConvexHttpClient, run_id: &str, client_id: String)
         statecraft_bin: None,
         on_update: None,
         own_process_group: false,
+        confirm_write_back: None,
     })?;
     let client = client.clone();
     let run_id = run_id.to_string();

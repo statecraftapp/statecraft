@@ -393,6 +393,17 @@ struct ImageRequest {
 }
 
 fn parse_image_request(args: &Value) -> Result<ImageRequest> {
+    let write_root = std::env::var_os(statecraft_sync_core::local_agent_run::MCP_WRITE_ROOT_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    parse_image_request_within(args, write_root.as_deref())
+}
+
+/// As [`parse_image_request`]. When Statecraft runs the agent on a copy of
+/// the user's folder, `write_root` is the copy, and `repoRoot` must be inside
+/// it. The MCP server runs outside the agent's sandbox, so this check is what
+/// stops an image being written straight into the user's folder.
+fn parse_image_request_within(args: &Value, write_root: Option<&Path>) -> Result<ImageRequest> {
     let raw_root = args
         .get("repoRoot")
         .and_then(Value::as_str)
@@ -408,6 +419,17 @@ fn parse_image_request(args: &Value) -> Result<ImageRequest> {
         .with_context(|| format!("`{raw_root}` is not a folder on this computer."))?;
     if !root.is_dir() || root.parent().is_none() {
         bail!("`{raw_root}` is not a repository folder.");
+    }
+    if let Some(allowed) = write_root {
+        let allowed = allowed
+            .canonicalize()
+            .context("The folder this run may write to no longer exists.")?;
+        if !root.starts_with(&allowed) {
+            bail!(
+                "This run works on a copy of the repository. Pass `{}` as `repoRoot`.",
+                allowed.display()
+            );
+        }
     }
     let list = args
         .get("images")
@@ -2144,18 +2166,30 @@ components:
     #[test]
     fn handoff_image_requests_need_an_absolute_repository_folder() {
         let tmp = tempfile::tempdir().unwrap();
-        let ok = parse_image_request(&json!({
+        let ok = parse_image_request_within(&json!({
             "repoRoot": tmp.path().to_str().unwrap(),
             "images": [{ "storageId": "kg2", "path": "public/images/a.png" }],
-        }))
+        }), None)
         .unwrap();
         assert_eq!(ok.images.len(), 1);
-        assert!(parse_image_request(&json!({ "repoRoot": "relative", "images": [] })).is_err());
-        assert!(parse_image_request(&json!({
+        assert!(parse_image_request_within(&json!({ "repoRoot": "relative", "images": [] }), None).is_err());
+        assert!(parse_image_request_within(&json!({
             "repoRoot": tmp.path().to_str().unwrap(),
             "images": [{ "storageId": "kg2", "path": "../a.png" }],
-        }))
+        }), None)
         .is_err());
+    }
+
+    #[test]
+    fn a_handoff_on_a_copy_cannot_write_images_into_the_users_folder() {
+        let user = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let images = json!([{ "storageId": "kg2", "path": "public/images/a.png" }]);
+        let into_user = json!({ "repoRoot": user.path().to_str().unwrap(), "images": images });
+        let err = parse_image_request_within(&into_user, Some(copy.path())).err().unwrap();
+        assert!(format!("{err:#}").contains("copy"), "{err:#}");
+        let into_copy = json!({ "repoRoot": copy.path().to_str().unwrap(), "images": images });
+        assert!(parse_image_request_within(&into_copy, Some(copy.path())).is_ok());
     }
 
     fn summary(ran: bool, fatal: Option<&str>, failed: &[&str]) -> RenderSummary {

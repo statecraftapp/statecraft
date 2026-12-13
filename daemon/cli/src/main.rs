@@ -795,7 +795,10 @@ enum LocalCmd {
     },
     /// Run a local coding agent (`claude-code`, `codex`, `cursor`, `claude-desktop`)
     /// in-app on a chosen repository folder, streaming `snapshot {json}` lines
-    /// on stdout for `/local/machine/agent-import/*`.
+    /// on stdout for `/local/machine/agent-import/*`. A code handoff to a
+    /// local folder lists its changes in the snapshot's `writeBack` and waits
+    /// for `approve`, `approve-overwrite` or `decline` on stdin. Closing stdin
+    /// declines.
     #[command(hide = true)]
     RunAgent {
         #[arg(long)]
@@ -2948,9 +2951,14 @@ async fn cmd_local_apply_folder(
             let label = folder_label.clone();
             Box::pin(async move {
                 let paths: Vec<String> = files.iter().map(|f| f.rel.clone()).collect();
+                // New files are listed again on their own, so the prompt can
+                // mark them as new.
+                let new_files: Vec<String> =
+                    files.iter().filter(|f| f.create).map(|f| f.rel.clone()).collect();
                 let payload = serde_json::json!({
                     "label": label,
                     "files": paths,
+                    "newFiles": new_files,
                 });
                 println!("confirm {payload}");
                 let _ = std::io::stdout().flush();
@@ -3584,7 +3592,38 @@ async fn cmd_local_run_agent(
         // The agent shares this command's process group. The editor starts
         // this command in a new group and stops the whole group on cancel.
         own_process_group: false,
+        // A code handoff to a local folder waits for `approve`,
+        // `approve-overwrite` or `decline` on standard input (see below).
+        confirm_write_back: None,
     })?;
+    let handle = std::sync::Arc::new(handle);
+
+    // The answer to a code handoff's approval screen arrives on standard
+    // input, one word per line. The editor's server relays it. When standard
+    // input closes, the changes are declined, so a run with nobody to answer
+    // never writes to the folder.
+    {
+        let handle = std::sync::Arc::clone(&handle);
+        std::thread::spawn(move || {
+            use statecraft_sync_core::handoff_copy::WriteBackDecision;
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) | Err(_) => {
+                        handle.respond(WriteBackDecision::Decline);
+                        return;
+                    }
+                    Ok(_) => {
+                        if let Some(decision) = WriteBackDecision::parse_line(&line) {
+                            handle.respond(decision);
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     // SIGTERM or SIGINT cancels the run: the agent is stopped, then this
     // command exits. Without this, stopping the command left the agent running.
