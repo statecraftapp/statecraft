@@ -140,7 +140,7 @@ test('a handoff with no installed packages shows the build check as skipped, not
   assert.equal(notice.title, 'The build was not checked');
   assert.equal(notice.command, 'pnpm -r build');
   assert.match(notice.text, /did not run the build check: no installed packages\./);
-  assert.match(notice.text, /Run the build command from statecraft.yaml in \/Users\/a\/twenty:$/);
+  assert.match(notice.text, /Run the check in \/Users\/a\/twenty:$/);
 });
 
 test('a build check that could not be kept inside the copy asks the user to run it after approval', () => {
@@ -151,7 +151,7 @@ test('a build check that could not be kept inside the copy asks the user to run 
     afterApproval: true,
   });
   assert.equal(notice.command, 'pnpm build');
-  assert.match(notice.text, /After you approve the changes, run the build command from statecraft.yaml in \/home\/a\/ui:$/);
+  assert.match(notice.text, /After you approve the changes, run the check in \/home\/a\/ui:$/);
   const snap = handoff({
     state: 'succeeded',
     phase: 'publish',

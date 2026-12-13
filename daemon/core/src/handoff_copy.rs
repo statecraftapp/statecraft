@@ -29,8 +29,12 @@
 //! repository's checks. The agent's sandbox refuses writes through those
 //! links, because they lead outside the copy.
 //!
-//! After the agent finishes, Statecraft runs the build command that
-//! `statecraft.yaml` declares in the copy ([`run_build_check`]). On macOS it
+//! After the agent finishes, Statecraft runs the check command in the copy
+//! ([`run_build_check`]). It is the verify command passed with the handoff,
+//! or `install.verifyCommand` from `statecraft.yaml`, run in the folder that
+//! holds `statecraft.yaml`. `install.workspaceBuildCommand` is never the
+//! check. When `install.installCwd` names a parent folder, the copy includes
+//! it as links, so the check finds the installed packages. On macOS it
 //! runs under `sandbox-exec`, which refuses writes outside the copy and the
 //! check's own temporary folder, including writes through the
 //! `node_modules` links. The sandbox also refuses network access and the
@@ -134,8 +138,19 @@ pub struct WriteBackOutcome {
 /// A copy of the user's folder for one handoff run. Dropping it deletes the
 /// copy.
 pub struct HandoffCopy {
-    /// The copy, canonical.
+    /// The copy of the user's folder, canonical. The agent works here.
     root: PathBuf,
+    /// The folder in the system temp folder that holds the copy, canonical.
+    /// It is `root`, unless the packages are installed in a parent of the
+    /// user's folder. Then it stands in for that parent, and `root` is the
+    /// copy's place inside it. Dropping the copy deletes this folder.
+    top: PathBuf,
+    /// The check command, or why there is none.
+    check: std::result::Result<BuildCheckCommand, String>,
+    /// Why the packages of an install folder outside the user's folder are
+    /// not in the copy. `None` when the install folder is the user's folder
+    /// or a folder inside it, or when the copy includes it.
+    install_skip: Option<String>,
     /// The user's folder, canonical.
     source: PathBuf,
     /// sha256 of each copied file at copy time, keyed by relative path.
@@ -201,16 +216,41 @@ impl HardLinkFinding {
 
 impl HandoffCopy {
     /// Copy `source` into a new folder in the system temp folder.
-    pub fn create(source: &Path, run_id: &str) -> Result<Self> {
+    /// `verify_command` is the check command passed with the handoff. Without
+    /// one, the check is `install.verifyCommand` from `statecraft.yaml`.
+    pub fn create(source: &Path, run_id: &str, verify_command: Option<&str>) -> Result<Self> {
         let base = std::env::temp_dir();
         remove_stale_copies(&base);
-        Self::create_in(&base, source, run_id)
+        Self::create_with_check(&base, source, run_id, verify_command)
+    }
+
+    /// As [`HandoffCopy::create`], with the parent folder as a parameter and
+    /// no check command passed with the handoff.
+    pub fn create_in(base: &Path, source: &Path, run_id: &str) -> Result<Self> {
+        Self::create_with_check(base, source, run_id, None)
     }
 
     /// As [`HandoffCopy::create`], with the parent folder as a parameter.
-    pub fn create_in(base: &Path, source: &Path, run_id: &str) -> Result<Self> {
+    ///
+    /// When `install.installCwd` names a parent of the user's folder, as in a
+    /// monorepo that installs at its root, the copy includes that parent so
+    /// the check can find the installed packages. The copy then sits at the
+    /// same place inside a folder that stands in for the parent. Every other
+    /// entry of the parent, and of each folder between it and the user's
+    /// folder, is a link to the real one. The links are read-only for the
+    /// agent and the check, because both sandboxes refuse writes outside the
+    /// copy. `.git`, `.env` files and other private files are not linked.
+    pub fn create_with_check(base: &Path, source: &Path, run_id: &str, verify_command: Option<&str>) -> Result<Self> {
         let source = fs::canonicalize(source)
             .with_context(|| format!("resolving folder {}", source.display()))?;
+        let check = build_check_command(&source, verify_command);
+        let (outer, install_skip) = match &check {
+            Ok(c) => match outer_install_folder(&source, &c.install_dir) {
+                Ok(outer) => (outer, None),
+                Err(reason) => (None, Some(reason)),
+            },
+            Err(_) => (None, None),
+        };
         let safe_id: String = run_id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
@@ -219,16 +259,61 @@ impl HandoffCopy {
         let suffix = uuid::Uuid::new_v4().simple().to_string();
         let dir = base.join(format!("{COPY_PREFIX}{safe_id}-{}", &suffix[..8]));
         fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        let root = fs::canonicalize(&dir).with_context(|| format!("resolving {}", dir.display()))?;
-        if root.starts_with(&source) {
-            let _ = fs::remove_dir_all(&root);
+        let top = fs::canonicalize(&dir).with_context(|| format!("resolving {}", dir.display()))?;
+        if top.starts_with(&source) || outer.as_ref().is_some_and(|o| top.starts_with(o)) {
+            let _ = fs::remove_dir_all(&top);
             return Err(anyhow!("the copy would sit inside the folder itself"));
         }
+        let root = match &outer {
+            Some(outer) => top.join(source.strip_prefix(outer).unwrap_or(Path::new(""))),
+            None => top.clone(),
+        };
         // From here on, dropping `copy` deletes the folder, so a failed copy
         // leaves nothing behind.
-        let mut copy = HandoffCopy { root, source, hashes: BTreeMap::new(), originals: BTreeMap::new() };
+        let mut copy = HandoffCopy {
+            root,
+            top,
+            source,
+            check,
+            install_skip,
+            hashes: BTreeMap::new(),
+            originals: BTreeMap::new(),
+        };
+        if let Some(outer) = &outer {
+            copy.link_outer_folder(outer)?;
+        }
         copy.fill()?;
         Ok(copy)
+    }
+
+    /// Make the copy's top folder stand in for `outer`, a parent of the
+    /// user's folder: link every entry of `outer`, and of each folder between
+    /// it and the user's folder, except the folders on the way down.
+    fn link_outer_folder(&self, outer: &Path) -> Result<()> {
+        let rel = self.source.strip_prefix(outer).map_err(|_| anyhow!("the install folder does not contain the folder"))?;
+        let (mut real, mut copy) = (outer.to_path_buf(), self.top.clone());
+        for part in rel.components() {
+            let std::path::Component::Normal(next) = part else { continue };
+            let entries = fs::read_dir(&real).with_context(|| format!("reading {}", real.display()))?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name == next || crate::folder_serve::is_sensitive_rel(&name.to_string_lossy()) {
+                    continue;
+                }
+                #[cfg(unix)]
+                let _ = std::os::unix::fs::symlink(entry.path(), copy.join(&name));
+                #[cfg(windows)]
+                let _ = if entry.path().is_dir() {
+                    std::os::windows::fs::symlink_dir(entry.path(), copy.join(&name))
+                } else {
+                    std::os::windows::fs::symlink_file(entry.path(), copy.join(&name))
+                };
+            }
+            real.push(next);
+            copy.push(next);
+            fs::create_dir_all(&copy).with_context(|| format!("creating {}", copy.display()))?;
+        }
+        Ok(())
     }
 
     fn fill(&mut self) -> Result<()> {
@@ -341,11 +426,10 @@ impl HandoffCopy {
     }
 
     /// Whether the agent can run the repository's build check in the copy.
-    /// It can only when a `node_modules` folder was linked beside the copy's
-    /// top `package.json`. A design system folder inside a monorepo usually
-    /// has none, because its packages are installed at the repository root.
+    /// It can only when Node finds a `node_modules` folder from the copy: in
+    /// the copy itself, or in the install folder the copy includes.
     pub fn has_installed_packages(&self) -> bool {
-        fs::symlink_metadata(self.root.join("node_modules")).is_ok()
+        has_node_modules_up_to(&self.root, &self.top)
     }
 
     /// Why the build check cannot run in the copy, and the command that runs
@@ -354,28 +438,41 @@ impl HandoffCopy {
         self.build_check_plan().err()
     }
 
-    /// The build check `statecraft.yaml` declares, and the folder in the copy
-    /// it runs in. It cannot run when the folder declares no command, when
-    /// the command runs outside the copied folder, or when the folder it runs
-    /// in has no installed packages.
+    /// The check command and the folder in the copy it runs in. It cannot
+    /// run when there is no command, when the install folder is outside the
+    /// user's folder and not in the copy, or when Node finds no installed
+    /// packages from the folder it runs in.
     pub fn build_check_plan(&self) -> std::result::Result<BuildCheckPlan, BuildCheckSkip> {
-        let skip = |reason: &str, command: Option<String>, cwd: &Path| BuildCheckSkip {
-            reason: reason.to_string(),
+        let skip = |reason: String, command: Option<String>, cwd: &Path| BuildCheckSkip {
+            reason,
             command,
             cwd: cwd.display().to_string(),
             after_approval: false,
         };
-        let Some((command, cwd)) = build_check_command(&self.source) else {
-            return Err(skip("statecraft.yaml declares no build command", None, &self.source));
+        let check = match &self.check {
+            Ok(check) => check,
+            Err(reason) => return Err(skip(reason.clone(), None, &self.source)),
         };
-        let Some(rel) = relative_inside(&self.source, &cwd) else {
-            return Err(skip("the build command runs outside this folder", Some(command), &cwd));
+        if let Some(reason) = &self.install_skip {
+            return Err(skip(reason.clone(), Some(check.command.clone()), &check.cwd));
+        }
+        let Some(rel) = relative_inside(&self.source, &check.cwd) else {
+            return Err(skip("the check runs outside this folder".to_string(), Some(check.command.clone()), &check.cwd));
         };
         let copy_cwd = self.root.join(&rel);
-        if fs::symlink_metadata(copy_cwd.join("node_modules")).is_err() {
-            return Err(skip("no installed packages", Some(command), &cwd));
+        if !has_node_modules_up_to(&copy_cwd, &self.top) {
+            return Err(skip(
+                format!("no installed packages in {}", check.install_dir.display()),
+                Some(check.command.clone()),
+                &check.cwd,
+            ));
         }
-        Ok(BuildCheckPlan { command, copy_root: self.root.clone(), copy_cwd, user_cwd: cwd })
+        Ok(BuildCheckPlan {
+            command: check.command.clone(),
+            copy_root: self.top.clone(),
+            copy_cwd,
+            user_cwd: check.cwd.clone(),
+        })
     }
 }
 
@@ -424,9 +521,9 @@ fn relative_inside(base: &Path, path: &Path) -> Option<PathBuf> {
 /// A build check that can run in the copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCheckPlan {
-    /// The command `install.workspaceBuildCommand` declares.
+    /// The verify command passed with the handoff, or `install.verifyCommand`.
     pub command: String,
-    /// The copy. The command may write only inside it.
+    /// The folder that holds the copy. The command may write only inside it.
     pub copy_root: PathBuf,
     /// The folder in the copy that the command runs in.
     pub copy_cwd: PathBuf,
@@ -682,7 +779,11 @@ async fn run_confined(plan: &BuildCheckPlan, cancel: impl std::future::Future<Ou
         Err(e) => return BuildCheckOutcome::Ran(run(false, Some(format!("Statecraft could not prepare the check: {e}")))),
     };
     let mut inner = crate::node_manager::build_sh_command(&plan.command, &cwd);
-    let mut path = vec![cwd.join("node_modules").join(".bin")];
+    let mut path: Vec<PathBuf> = cwd
+        .ancestors()
+        .take_while(|d| d.starts_with(&root))
+        .map(|d| d.join("node_modules").join(".bin"))
+        .collect();
     if let Some(current) = std::env::var_os("PATH") {
         path.extend(std::env::split_paths(&current));
     }
@@ -807,12 +908,79 @@ pub struct BuildCheckSkip {
     pub after_approval: bool,
 }
 
-/// The build command that `folder/statecraft.yaml` declares in
-/// `install.workspaceBuildCommand`, and the folder it runs in. Statecraft
-/// does not guess a command from `package.json` scripts or the package
-/// manager, so a folder without a declared command gets `None`.
-pub fn build_check_command(folder: &Path) -> Option<(String, PathBuf)> {
-    crate::live_source::manifest::read_workspace_build_command(&folder.join("statecraft.yaml"))
+/// A code handoff's check command and where it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCheckCommand {
+    /// The verify command passed with the handoff, or else
+    /// `install.verifyCommand`.
+    pub command: String,
+    /// The folder the command runs in: the folder that holds
+    /// `statecraft.yaml`. The worker runs a verify command there too.
+    pub cwd: PathBuf,
+    /// The folder the packages are installed in, from `install.installCwd`.
+    pub install_dir: PathBuf,
+}
+
+/// The skip reason when `statecraft.yaml` declares no `install.verifyCommand`.
+pub const NO_VERIFY_COMMAND: &str = "statecraft.yaml declares no install.verifyCommand";
+
+/// The skip reason when `statecraft.yaml` declares only
+/// `install.workspaceBuildCommand`. That command builds the repository's
+/// packages before a bundle, so it is never used as the check.
+pub const ONLY_WORKSPACE_BUILD_COMMAND: &str =
+    "statecraft.yaml declares no install.verifyCommand (install.workspaceBuildCommand is not used as the check)";
+
+/// The check for a code handoff to `folder`: `passed`, the verify command
+/// passed with the handoff, or else `install.verifyCommand` from
+/// `folder/statecraft.yaml`. Statecraft does not guess a command from
+/// `package.json` scripts, the package manager or
+/// `install.workspaceBuildCommand`. With no command, the error says why.
+pub fn build_check_command(folder: &Path, passed: Option<&str>) -> std::result::Result<BuildCheckCommand, String> {
+    let declared = crate::live_source::manifest::read_handoff_check(&folder.join("statecraft.yaml"));
+    let passed = passed.map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    let install_dir = declared.as_ref().map(|d| d.install_dir.clone()).unwrap_or_else(|| folder.to_path_buf());
+    let command = match (passed, declared.as_ref().and_then(|d| d.verify_command.clone())) {
+        (Some(c), _) | (None, Some(c)) => c,
+        (None, None) if declared.as_ref().is_some_and(|d| d.has_workspace_build_command) => {
+            return Err(ONLY_WORKSPACE_BUILD_COMMAND.to_string());
+        }
+        (None, None) => return Err(NO_VERIFY_COMMAND.to_string()),
+    };
+    Ok(BuildCheckCommand { command, cwd: folder.to_path_buf(), install_dir })
+}
+
+/// The install folder to include in the copy of `source`, when it is a
+/// parent of `source`. `Ok(None)` when it is `source` or a folder inside it,
+/// or does not exist. A parent is included only when it is inside the git
+/// repository that holds `source`, so a copy never stands in for a home
+/// folder or another project. Any other install folder is an error with the
+/// reason for the skipped check.
+fn outer_install_folder(source: &Path, install_dir: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    let Ok(install) = fs::canonicalize(install_dir) else { return Ok(None) };
+    if install.starts_with(source) {
+        return Ok(None);
+    }
+    let shown = install_dir.display();
+    if !source.starts_with(&install) {
+        return Err(format!(
+            "install.installCwd names {shown}, which does not contain this folder, so Statecraft cannot add its packages to the copy"
+        ));
+    }
+    let git_top = source.ancestors().find(|dir| fs::symlink_metadata(dir.join(".git")).is_ok());
+    match git_top {
+        Some(top) if install.starts_with(top) => Ok(Some(install)),
+        _ => Err(format!(
+            "install.installCwd names {shown}, which is outside this folder's git repository, so Statecraft does not add it to the copy"
+        )),
+    }
+}
+
+/// True when Node, resolving a package from `dir`, finds a `node_modules`
+/// folder in `dir` or a parent up to and including `top`.
+fn has_node_modules_up_to(dir: &Path, top: &Path) -> bool {
+    dir.ancestors()
+        .take_while(|d| d.starts_with(top))
+        .any(|d| fs::symlink_metadata(d.join("node_modules")).is_ok())
 }
 
 impl HandoffCopy {
@@ -970,9 +1138,10 @@ impl HandoffCopy {
 
 impl Drop for HandoffCopy {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.root) {
+        // Removes the links to the install folder without following them.
+        if let Err(err) = fs::remove_dir_all(&self.top) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!("handoff copy: could not delete {}: {err}", self.root.display());
+                tracing::warn!("handoff copy: could not delete {}: {err}", self.top.display());
             }
         }
     }
@@ -1054,7 +1223,7 @@ mod tests {
     #[test]
     fn a_copy_with_installed_packages_and_a_declared_command_runs_the_build_check() {
         let fx = fixture();
-        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: npm run build\n").unwrap();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  verifyCommand: npm run build\n").unwrap();
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc1").unwrap();
         assert!(copy.has_installed_packages());
         assert_eq!(copy.build_check_skip(), None);
@@ -1074,7 +1243,7 @@ mod tests {
         assert_eq!(
             copy.build_check_skip(),
             Some(BuildCheckSkip {
-                reason: "statecraft.yaml declares no build command".to_string(),
+                reason: "statecraft.yaml declares no install.verifyCommand".to_string(),
                 command: None,
                 cwd: fx.repo.display().to_string(),
                 after_approval: false,
@@ -1083,7 +1252,7 @@ mod tests {
     }
 
     fn yaml_command(fx: &Fixture, command: &str) {
-        let yaml = format!("install:\n  workspaceBuildCommand: {}\n", serde_json::to_string(command).unwrap());
+        let yaml = format!("install:\n  verifyCommand: {}\n", serde_json::to_string(command).unwrap());
         fs::write(fx.repo.join("statecraft.yaml"), yaml).unwrap();
     }
 
@@ -1219,7 +1388,7 @@ mod tests {
         assert_eq!(
             copy.build_check_skip(),
             Some(BuildCheckSkip {
-                reason: "statecraft.yaml declares no build command".to_string(),
+                reason: "statecraft.yaml declares no install.verifyCommand".to_string(),
                 command: None,
                 cwd: fx.repo.display().to_string(),
                 after_approval: false,
@@ -1227,31 +1396,167 @@ mod tests {
         );
     }
 
+    /// Named negative. An install folder beside the folder, not a parent of
+    /// it, cannot be added to the copy. The skip says so and names the
+    /// command.
     #[test]
-    fn a_skipped_build_check_names_the_command_statecraft_yaml_declares() {
+    fn an_install_folder_that_is_not_a_parent_skips_the_check_and_says_why() {
         let fx = fixture();
         fs::remove_dir_all(fx.repo.join("node_modules")).unwrap();
+        let other = fx.repo.parent().unwrap().join("other");
+        fs::create_dir_all(other.join("node_modules")).unwrap();
         fs::write(
             fx.repo.join("statecraft.yaml"),
-            b"install:\n  installCwd: ../\n  workspaceBuildCommand: pnpm -r build\n",
+            b"install:\n  installCwd: ../other\n  verifyCommand: pnpm run typecheck\n",
         )
         .unwrap();
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc3").unwrap();
         let skip = copy.build_check_skip().unwrap();
-        assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
-        assert_eq!(skip.cwd, fx.repo.join("../").display().to_string());
-        assert_eq!(skip.reason, "the build command runs outside this folder");
+        assert_eq!(skip.command.as_deref(), Some("pnpm run typecheck"));
+        assert_eq!(skip.cwd, fx.repo.display().to_string());
+        assert_eq!(
+            skip.reason,
+            format!(
+                "install.installCwd names {}, which does not contain this folder, so Statecraft cannot add its packages to the copy",
+                fx.repo.join("../other").display()
+            )
+        );
+    }
+
+    /// Twenty, reduced: the design system is `packages/ui` and the packages
+    /// are installed at the repository root.
+    struct Monorepo {
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        package: PathBuf,
+        base: PathBuf,
+    }
+
+    fn monorepo(with_git: bool) -> Monorepo {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("twenty");
+        let package = root.join("packages/ui");
+        let base = dir.path().join("tmp");
+        fs::create_dir_all(package.join("src")).unwrap();
+        fs::create_dir_all(root.join("packages/shared/src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/.bin")).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        if with_git {
+            fs::create_dir_all(root.join(".git")).unwrap();
+        }
+        fs::write(root.join("package.json"), b"{\"workspaces\":[\"packages/*\"]}").unwrap();
+        fs::write(root.join("tsconfig.base.json"), b"{}").unwrap();
+        fs::write(root.join(".env"), b"SECRET=1").unwrap();
+        fs::write(root.join("packages/shared/src/index.ts"), b"shared").unwrap();
+        fs::write(package.join("package.json"), b"{}").unwrap();
+        fs::write(package.join("tsconfig.lib.json"), b"{\"extends\":\"../../tsconfig.base.json\"}").unwrap();
+        fs::write(package.join("src/index.ts"), b"ui").unwrap();
+        fs::write(
+            package.join("statecraft.yaml"),
+            b"install:\n  installCwd: ../..\n  verifyCommand: npx tsc -p tsconfig.lib.json --noEmit\n",
+        )
+        .unwrap();
+        Monorepo {
+            root: fs::canonicalize(&root).unwrap(),
+            package: fs::canonicalize(&package).unwrap(),
+            base,
+            _dir: dir,
+        }
+    }
+
+    #[test]
+    fn a_parent_install_folder_in_the_same_git_repository_is_included_in_the_copy() {
+        let m = monorepo(true);
+        let copy = HandoffCopy::create_in(&m.base, &m.package, "agent-mono").unwrap();
+        // The agent's copy is the package, at its place inside the stand-in root.
+        assert!(copy.root().ends_with("packages/ui"));
+        let top = copy.root().parent().unwrap().parent().unwrap().to_path_buf();
+        assert_eq!(read(&copy.root().join("src/index.ts")), b"ui");
+        assert!(copy.hashes().contains_key("src/index.ts"));
+        assert!(!copy.hashes().keys().any(|k| k.contains("shared")));
+        // The root's entries are links, so the check finds the packages and
+        // the root's config files.
+        for name in ["node_modules", "tsconfig.base.json", "package.json"] {
+            assert!(fs::symlink_metadata(top.join(name)).unwrap().file_type().is_symlink(), "{name}");
+        }
+        assert!(fs::symlink_metadata(top.join("packages/shared")).unwrap().file_type().is_symlink());
+        assert!(!fs::symlink_metadata(top.join("packages")).unwrap().file_type().is_symlink());
+        // Private files and git metadata are not linked.
+        assert!(fs::symlink_metadata(top.join(".env")).is_err());
+        assert!(fs::symlink_metadata(top.join(".git")).is_err());
+        assert!(copy.has_installed_packages());
+        let plan = copy.build_check_plan().unwrap();
+        assert_eq!(plan.command, "npx tsc -p tsconfig.lib.json --noEmit");
+        assert_eq!(plan.copy_cwd, copy.root());
+        assert_eq!(plan.copy_root, top);
+        assert_eq!(plan.user_cwd, m.package);
+        // Deleting the copy removes the links, not what they lead to.
+        drop(copy);
+        assert!(!top.exists());
+        assert!(m.root.join("node_modules/.bin").is_dir());
+        assert_eq!(read(&m.root.join("tsconfig.base.json")), b"{}");
+    }
+
+    /// Named negative. A parent install folder outside the git repository is
+    /// not added to the copy, so a copy never stands in for a home folder.
+    #[test]
+    fn a_parent_install_folder_outside_the_git_repository_is_not_included() {
+        let m = monorepo(false);
+        let copy = HandoffCopy::create_in(&m.base, &m.package, "agent-mono-nogit").unwrap();
+        assert!(fs::symlink_metadata(copy.root().join("node_modules")).is_err());
+        assert!(!copy.root().ends_with("packages/ui"));
+        let skip = copy.build_check_skip().unwrap();
+        assert_eq!(skip.command.as_deref(), Some("npx tsc -p tsconfig.lib.json --noEmit"));
+        assert_eq!(
+            skip.reason,
+            format!(
+                "install.installCwd names {}, which is outside this folder's git repository, so Statecraft does not add it to the copy",
+                m.package.join("../..").display()
+            )
+        );
+    }
+
+    /// The check runs a tool installed at the repository root, reads the
+    /// root's config file and writes only inside the copy.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_check_runs_with_the_packages_of_a_parent_install_folder() {
+        let m = monorepo(true);
+        let tool = m.root.join("node_modules/.bin/root-tool");
+        fs::write(&tool, b"#!/bin/sh\ncat ../../tsconfig.base.json && echo checked > out.txt\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(m.package.join("statecraft.yaml"), b"install:\n  installCwd: ../..\n  verifyCommand: root-tool\n").unwrap();
+        let copy = HandoffCopy::create_in(&m.base, &m.package, "agent-mono-run").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = ran(&plan).await;
+        assert!(run.passed, "{:?}", run.output);
+        assert_eq!(read(&copy.root().join("out.txt")), b"checked\n");
+        assert!(!m.package.join("out.txt").exists());
+    }
+
+    /// Named negative. With the root's packages linked, a write through the
+    /// link is still refused.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_check_cannot_write_to_a_parent_install_folder() {
+        let m = monorepo(true);
+        fs::write(m.package.join("statecraft.yaml"), b"install:\n  installCwd: ../..\n  verifyCommand: echo x > ../../tsconfig.base.json\n").unwrap();
+        let copy = HandoffCopy::create_in(&m.base, &m.package, "agent-mono-write").unwrap();
+        let run = ran(&copy.build_check_plan().unwrap()).await;
+        assert!(!run.passed);
+        assert_eq!(read(&m.root.join("tsconfig.base.json")), b"{}");
     }
 
     #[test]
     fn a_declared_command_with_no_installed_packages_is_skipped_for_that_reason() {
         let fx = fixture();
         fs::remove_dir_all(fx.repo.join("node_modules")).unwrap();
-        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: pnpm -r build\n").unwrap();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  verifyCommand: pnpm run typecheck\n").unwrap();
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc7").unwrap();
         let skip = copy.build_check_skip().unwrap();
-        assert_eq!(skip.reason, "no installed packages");
-        assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
+        assert_eq!(skip.reason, format!("no installed packages in {}", fx.repo.display()));
+        assert_eq!(skip.command.as_deref(), Some("pnpm run typecheck"));
     }
 
     #[test]
@@ -1260,11 +1565,44 @@ mod tests {
         let folder = dir.path();
         fs::write(folder.join("tsconfig.json"), b"{}").unwrap();
         fs::write(folder.join("package.json"), br#"{"packageManager":"pnpm@9.0.0","scripts":{"build":"vite build"}}"#).unwrap();
-        assert_eq!(build_check_command(folder), None);
-        fs::write(folder.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: \"  \"\n").unwrap();
-        assert_eq!(build_check_command(folder), None);
-        fs::write(folder.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: npx nx build ui\n").unwrap();
-        assert_eq!(build_check_command(folder), Some(("npx nx build ui".to_string(), folder.to_path_buf())));
+        assert_eq!(build_check_command(folder, None), Err(NO_VERIFY_COMMAND.to_string()));
+        fs::write(folder.join("statecraft.yaml"), b"install:\n  verifyCommand: \"  \"\n").unwrap();
+        assert_eq!(build_check_command(folder, None), Err(NO_VERIFY_COMMAND.to_string()));
+        fs::write(folder.join("statecraft.yaml"), b"install:\n  verifyCommand: npx tsc -p tsconfig.lib.json --noEmit\n").unwrap();
+        let check = build_check_command(folder, None).unwrap();
+        assert_eq!(check.command, "npx tsc -p tsconfig.lib.json --noEmit");
+        assert_eq!(check.cwd, folder);
+        // The command passed with the handoff comes first.
+        assert_eq!(build_check_command(folder, Some(" pnpm run typecheck ")).unwrap().command, "pnpm run typecheck");
+        assert_eq!(build_check_command(folder, Some("  ")).unwrap().command, "npx tsc -p tsconfig.lib.json --noEmit");
+    }
+
+    /// Named negative. `install.workspaceBuildCommand` builds the packages
+    /// before a bundle. It is never the check, and the skip says so.
+    #[test]
+    fn a_workspace_build_command_alone_is_not_the_check() {
+        let fx = fixture();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: npx nx build ui\n").unwrap();
+        assert_eq!(build_check_command(&fx.repo, None), Err(ONLY_WORKSPACE_BUILD_COMMAND.to_string()));
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-wbc").unwrap();
+        let skip = copy.build_check_skip().unwrap();
+        assert_eq!(skip.reason, ONLY_WORKSPACE_BUILD_COMMAND);
+        assert_eq!(skip.command, None);
+        // With both, the check is verifyCommand.
+        fs::write(
+            fx.repo.join("statecraft.yaml"),
+            b"install:\n  workspaceBuildCommand: npx nx build ui\n  verifyCommand: pnpm run typecheck\n",
+        )
+        .unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-wbc2").unwrap();
+        assert_eq!(copy.build_check_plan().unwrap().command, "pnpm run typecheck");
+    }
+
+    #[test]
+    fn a_verify_command_passed_with_the_handoff_is_the_check() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_with_check(&fx.base, &fx.repo, "agent-passed", Some("pnpm run lint")).unwrap();
+        assert_eq!(copy.build_check_plan().unwrap().command, "pnpm run lint");
     }
 
     #[test]
@@ -1567,7 +1905,7 @@ mod tests {
             br#"{"compilerOptions":{"jsx":"react-jsx","strict":true,"noEmit":true,"module":"esnext","moduleResolution":"bundler","target":"es2022","lib":["dom","es2022"],"skipLibCheck":true,"types":[]},"include":["src"]}"#,
         )
         .unwrap();
-        fs::write(repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: tsc -p . && vite build\n").unwrap();
+        fs::write(repo.join("statecraft.yaml"), b"install:\n  verifyCommand: tsc -p . && vite build\n").unwrap();
         let copy = HandoffCopy::create_in(&base, &repo, "agent-vite").unwrap();
         let plan = copy.build_check_plan().unwrap();
         let run = ran(&plan).await;

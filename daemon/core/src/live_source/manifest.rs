@@ -1018,24 +1018,36 @@ pub fn read_slug(path: &Path) -> Result<Option<String>, ManifestError> {
     Ok(parsed.slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// The build command a manifest declares in `install.workspaceBuildCommand`,
-/// and the folder it runs in: `install.installCwd` against the manifest's
-/// folder. Only the YAML is read, with no path checks. `None` when the file
-/// is missing, does not parse or declares no command.
-pub fn read_workspace_build_command(path: &Path) -> Option<(String, PathBuf)> {
+/// What a manifest declares for a code handoff's check. Only the YAML is
+/// read, with no path checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffCheckDeclared {
+    /// `install.verifyCommand`, trimmed. `None` when it is missing or blank.
+    pub verify_command: Option<String>,
+    /// True when `install.workspaceBuildCommand` is set. It builds the
+    /// repository's packages before a bundle and is never the check.
+    pub has_workspace_build_command: bool,
+    /// The folder the packages are installed in: `install.installCwd`
+    /// against the manifest's folder, or the manifest's folder.
+    pub install_dir: PathBuf,
+}
+
+/// Read what the manifest at `path` declares for a handoff's check. `None`
+/// when the file is missing or does not parse.
+pub fn read_handoff_check(path: &Path) -> Option<HandoffCheckDeclared> {
     let yaml = std::fs::read_to_string(path).ok()?;
     let parsed: ManifestRaw = serde_yaml::from_str(&yaml).ok()?;
-    let install = parsed.install?;
-    let cmd = install.workspace_build_command?.trim().to_string();
-    if cmd.is_empty() {
-        return None;
-    }
     let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
-    let cwd = match install.install_cwd.as_deref().map(str::trim) {
+    let install = parsed.install;
+    let trimmed = |v: Option<&String>| v.map(|c| c.trim().to_string()).filter(|c| !c.is_empty());
+    let verify_command = trimmed(install.as_ref().and_then(|i| i.verify_command.as_ref()));
+    let has_workspace_build_command =
+        trimmed(install.as_ref().and_then(|i| i.workspace_build_command.as_ref())).is_some();
+    let install_dir = match install.as_ref().and_then(|i| i.install_cwd.as_deref()).map(str::trim) {
         Some(rel) if !rel.is_empty() && rel != "." => resolve_relative(&base, rel),
         _ => base,
     };
-    Some((cmd, cwd))
+    Some(HandoffCheckDeclared { verify_command, has_workspace_build_command, install_dir })
 }
 
 /// As [`load_manifest`], but relative paths resolve against `root` when it is
@@ -3300,10 +3312,8 @@ struct InstallRaw {
     #[serde(rename = "workspaceBuildCommand", default)]
     workspace_build_command: Option<String>,
     /// The command a handoff runs to check the agent's change. The build
-    /// does not run it. It is read here only so the unknown-key warning
-    /// does not report it.
+    /// does not run it. See [`read_handoff_check`].
     #[serde(rename = "verifyCommand", default)]
-    #[allow(dead_code)]
     verify_command: Option<String>,
     /// Scope → registry URL. `default` (or `*`) sets the base registry.
     #[serde(default)]

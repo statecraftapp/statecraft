@@ -116,8 +116,8 @@ export function buildCheckSkipNotice(skip: LocalAgentBuildCheckSkip): {
     title: 'The build was not checked',
     text: skip.command
       ? skip.afterApproval
-        ? `Statecraft did not run the build check: ${skip.reason}. After you approve the changes, run the build command from statecraft.yaml in ${skip.cwd}:`
-        : `Statecraft did not run the build check: ${skip.reason}. Run the build command from statecraft.yaml in ${skip.cwd}:`
+        ? `Statecraft did not run the build check: ${skip.reason}. After you approve the changes, run the check in ${skip.cwd}:`
+        : `Statecraft did not run the build check: ${skip.reason}. Run the check in ${skip.cwd}:`
       : `Statecraft did not run the build check: ${skip.reason}. Run your build or typecheck in ${skip.cwd}.`,
     command: skip.command,
   };

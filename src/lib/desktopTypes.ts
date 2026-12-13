@@ -210,6 +210,11 @@ export interface LocalAgentTaskOptions {
    * only these. An empty list means the journey has none.
    */
   transitions?: string[]
+  /**
+   * `handoff_code` only: the command that checks the agent's change. Absent
+   * means `install.verifyCommand` in statecraft.yaml.
+   */
+  verifyCommand?: string
 }
 
 /** The git hosts whose command-line tool can open a change request. */
@@ -291,8 +296,9 @@ export interface LocalAgentRunSnapshot {
   noChanges?: boolean
   /**
    * A code handoff's build check did not run, and `reason` says why.
-   * `command` is the build command the folder's statecraft.yaml declares, run
-   * in `cwd`. Without one, `cwd` is the user's folder.
+   * `command` is the check: the verify command passed with the handoff, or
+   * `install.verifyCommand` from the folder's statecraft.yaml, run in `cwd`.
+   * Without one, `cwd` is the user's folder.
    */
   buildCheckSkipped?: LocalAgentBuildCheckSkip
   /** A code handoff's build check that ran in the agent's copy. */

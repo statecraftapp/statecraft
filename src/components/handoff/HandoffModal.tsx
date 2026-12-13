@@ -241,6 +241,9 @@ export const HandoffModal: React.FC<{
         : undefined,
       assetsFolder:
         kind === 'local-folder' || changeRequestHost ? chosenAssetsFolder ?? undefined : undefined,
+      // Blank means install.verifyCommand from statecraft.yaml.
+      verifyCommand:
+        kind === 'local-folder' || changeRequestHost ? verifyCommand.trim() || undefined : undefined,
       // The agent builds only these, so it does not add navigation the
       // journey does not have.
       transitions:
@@ -260,6 +263,7 @@ export const HandoffModal: React.FC<{
       scope,
       scopedDesignSystemId,
       selectedStateIds,
+      verifyCommand,
     ],
   );
 

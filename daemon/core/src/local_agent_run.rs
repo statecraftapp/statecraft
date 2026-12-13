@@ -113,6 +113,11 @@ pub struct LocalAgentTaskOptions {
     /// when the editor did not send them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transitions: Option<Vec<String>>,
+    /// `HandoffCode` only: the command that checks the agent's change, as the
+    /// user typed it in the handoff step. Absent means `install.verifyCommand`
+    /// in statecraft.yaml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_command: Option<String>,
 }
 
 /// A code handoff that ends in a pull request or merge request, made from the
@@ -1326,6 +1331,7 @@ pub fn start(
     // what the user approves. A pull request or merge request works in the
     // checkout, because it writes to a new branch.
     let uses_copy = task_kind == LocalAgentTaskKind::HandoffCode && task.change_request.is_none() && !is_scratch;
+    let verify_command = task.verify_command.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
 
     if external && fetch.is_none() {
         let done = open_external(
@@ -1425,7 +1431,7 @@ pub fn start(
             Vec::new()
         };
         let copy = if uses_copy {
-            match make_handoff_copy(&folder, &run_id, &repo_name, &snap_for_task, on_update.as_ref()).await {
+            match make_handoff_copy(&folder, &run_id, &repo_name, verify_command.as_deref(), &snap_for_task, on_update.as_ref()).await {
                 Ok(copy) => Some(copy),
                 Err(out) => return out,
             }
@@ -1436,7 +1442,8 @@ pub fn start(
         // merge request works in the checkout, so the check is reported as
         // not run rather than left to look done.
         if task_kind == LocalAgentTaskKind::HandoffCode && copy.is_none() {
-            lock_recover(&snap_for_task).build_check_skipped = Some(handoff_check_skip_without_copy(&folder, is_scratch));
+            lock_recover(&snap_for_task).build_check_skipped =
+                Some(handoff_check_skip_without_copy(&folder, is_scratch, verify_command.as_deref()));
         }
         let (agent_folder, prompt) = match copy.as_ref() {
             Some(copy) => (
@@ -1497,12 +1504,12 @@ type OnUpdate = Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>;
 
 /// The skipped build check of a code handoff that does not work on a copy:
 /// a pull request or merge request, or a new folder.
-fn handoff_check_skip_without_copy(folder: &Path, is_scratch: bool) -> BuildCheckSkip {
-    let declared = crate::handoff_copy::build_check_command(folder);
-    let cwd = declared.as_ref().map(|(_, cwd)| cwd.clone()).unwrap_or_else(|| folder.to_path_buf());
+fn handoff_check_skip_without_copy(folder: &Path, is_scratch: bool, verify_command: Option<&str>) -> BuildCheckSkip {
+    let declared = crate::handoff_copy::build_check_command(folder, verify_command).ok();
+    let cwd = declared.as_ref().map(|c| c.cwd.clone()).unwrap_or_else(|| folder.to_path_buf());
     BuildCheckSkip {
         reason: if is_scratch { "not run in a new folder" } else { "not run for pull requests" }.to_string(),
-        command: declared.map(|(cmd, _)| cmd),
+        command: declared.map(|c| c.command),
         cwd: cwd.display().to_string(),
         after_approval: false,
     }
@@ -1514,12 +1521,13 @@ async fn make_handoff_copy(
     folder: &Path,
     run_id: &str,
     repo_name: &str,
+    verify_command: Option<&str>,
     snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
     on_update: Option<&OnUpdate>,
 ) -> std::result::Result<HandoffCopy, LocalAgentRunSnapshot> {
     note_step_with_icon(snapshot, on_update, "copy", format!("Copying {repo_name} for the agent to work on"), "folder");
-    let (source, id) = (folder.to_path_buf(), run_id.to_string());
-    let made = tokio::task::spawn_blocking(move || HandoffCopy::create(&source, &id))
+    let (source, id, verify) = (folder.to_path_buf(), run_id.to_string(), verify_command.map(str::to_string));
+    let made = tokio::task::spawn_blocking(move || HandoffCopy::create(&source, &id, verify.as_deref()))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))
         .and_then(|r| r);
@@ -5098,7 +5106,7 @@ mod tests {
         std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
         std::fs::write(
             repo.join("statecraft.yaml"),
-            b"install:\n  workspaceBuildCommand: \"mkdir -p node_modules/.cache; echo 'error TS2304: Cannot find name' && exit 2\"\n",
+            b"install:\n  verifyCommand: \"mkdir -p node_modules/.cache; echo 'error TS2304: Cannot find name' && exit 2\"\n",
         )
         .unwrap();
         let copy = HandoffCopy::create_in(&base, &repo, "agent-check").unwrap();
@@ -5180,10 +5188,21 @@ mod tests {
     #[test]
     fn a_pull_request_handoff_reports_the_build_check_as_not_run() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: pnpm -r build\n").unwrap();
-        let skip = handoff_check_skip_without_copy(dir.path(), false);
+        std::fs::write(dir.path().join("statecraft.yaml"), b"install:\n  verifyCommand: pnpm -r build\n").unwrap();
+        let skip = handoff_check_skip_without_copy(dir.path(), false, None);
         assert_eq!(skip.reason, "not run for pull requests");
         assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
+        let skip = handoff_check_skip_without_copy(dir.path(), false, Some("pnpm run typecheck"));
+        assert_eq!(skip.command.as_deref(), Some("pnpm run typecheck"));
+    }
+
+    #[test]
+    fn a_handoff_task_carries_the_verify_command_the_user_typed() {
+        let task: LocalAgentTaskOptions =
+            serde_json::from_value(serde_json::json!({ "kind": "handoff_code", "verifyCommand": "pnpm run typecheck" })).unwrap();
+        assert_eq!(task.verify_command.as_deref(), Some("pnpm run typecheck"));
+        let task: LocalAgentTaskOptions = serde_json::from_value(serde_json::json!({ "kind": "handoff_code" })).unwrap();
+        assert_eq!(task.verify_command, None);
     }
 
     #[tokio::test]

@@ -2014,7 +2014,7 @@ These settings work with every bundler:
   Statecraft does not install Node. Ask the person which version to name, and which version manager they use if any. Do not choose either yourself.
 - `install.packageManager` takes a version, such as `pnpm@12.3.4`. Use it when the repo pins its package manager's version somewhere other than `packageManager` in package.json, for example in `engines` or `devEngines`.
 - `install.workspaceBuildCommand` builds the repo's own packages before the bundle. Use it when the build cannot find a file in another package of the same workspace, usually under its `dist` folder. Use the command the repo uses, for example its Turborepo or Nx build of the app's dependencies.
-- `install.verifyCommand` is the command a handoff runs to check the agent's change, for example `pnpm run typecheck`. The build does not run it. Without it, and without a verify command passed with the handoff, the change is not checked. Ask the person which command to use. Do not choose one from the package.json scripts.
+- `install.verifyCommand` is the command a handoff runs to check the agent's change, for example `pnpm run typecheck`. It runs in the folder that holds `statecraft.yaml`. The build does not run it. Without it, and without a verify command passed with the handoff, the change is not checked. `install.workspaceBuildCommand` is never used as the check. Ask the person which command to use. Do not choose one from the package.json scripts.
 
 Leave out `build.devServerMemoryMb` unless the person asks for a memory limit. It sets the most memory, in megabytes, the dev server may use for JavaScript.
 

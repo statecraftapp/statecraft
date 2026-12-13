@@ -769,8 +769,9 @@ export const DesignSystemYamlZ = z.object({
       runInstallScripts: z.boolean().optional(),
       workspaceBuildCommand: z.string().optional(),
       // The command a handoff runs to check the agent's change, for example
-      // `pnpm run typecheck`. With none set, and none passed with the
-      // handoff, the change is not checked.
+      // `pnpm run typecheck`. It runs in the folder that holds statecraft.yaml.
+      // With none set, and none passed with the handoff, the change is not
+      // checked. `workspaceBuildCommand` is never used as the check.
       verifyCommand: z.string().optional(),
       /**
        * Scope → registry URL (issue #278). `default` (or `*`) sets the base
