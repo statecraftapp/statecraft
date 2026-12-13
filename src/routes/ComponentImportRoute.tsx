@@ -250,7 +250,12 @@ function RunDetail({
       </Row>
     );
   } else if (failed && run.projectId) {
-    cardStatus = failedBuildStatus({ frameCount: run.frameCount, lastError: run.lastError, componentName: run.componentName });
+    cardStatus = failedBuildStatus({
+      frameCount: run.frameCount,
+      lastError: run.lastError,
+      componentName: run.componentName,
+      agentStopped: run.currentPhase === 'agent_stopped',
+    });
     if (run.frameCount > 0) actions = openComponent('Open the component', 'primary');
   } else if (isReady && run.projectId) {
     cardStatus = {

@@ -16,14 +16,26 @@ export function firstLine(text: string | undefined, cap = 160): string | undefin
 }
 
 /**
+ * The reason without a closing "Start the run again…" sentence. The coding
+ * agent's stop messages end with one, but a component page starts a run
+ * differently, so it gives its own next step.
+ */
+function withoutRestartStep(reason: string): string {
+  return reason.replace(/\s*Start the run again\b[^.]*\.?\s*$/, '').trim();
+}
+
+/**
  * The status of a component edit that failed after its project was made.
  * With frames, it says some were built. With none, it says nothing was
- * built and gives the reason.
+ * built, gives the reason and one next step. When the coding agent stopped
+ * (`agentStopped`), the next step is a new run. Otherwise the problem needs
+ * fixing first.
  */
 export function failedBuildStatus(args: {
   frameCount: number;
   lastError: string | undefined;
   componentName: string;
+  agentStopped?: boolean;
 }): RunStatus {
   if (args.frameCount > 0) {
     return {
@@ -32,12 +44,12 @@ export function failedBuildStatus(args: {
       text: `${args.frameCount} ${args.frameCount === 1 ? 'frame was' : 'frames were'} built before the run stopped. Open it to see them.`,
     };
   }
-  const reason = firstLine(args.lastError) ?? 'The run stopped before it built any frames.';
-  return {
-    tone: 'error',
-    lead: 'Nothing was built.',
-    text: `${reason} Fix the problem, then edit ${args.componentName} again.`,
-  };
+  const fullLine = firstLine(args.lastError, Infinity);
+  const reason = firstLine(fullLine && withoutRestartStep(fullLine)) ?? 'The run stopped before it built any frames.';
+  const next = args.agentStopped
+    ? `Edit ${args.componentName} again to start a new run.`
+    : `Fix the problem, then edit ${args.componentName} again.`;
+  return { tone: 'error', lead: 'Nothing was built.', text: `${reason} ${next}` };
 }
 
 /**

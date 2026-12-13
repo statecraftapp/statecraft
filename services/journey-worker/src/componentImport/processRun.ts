@@ -51,6 +51,7 @@ import { ProjectMutator } from '../projectMutator.js';
 import { parseDs, type ParsedDs } from '../yamlScope.js';
 import { renderStates } from '../renderHarness.js';
 import { log } from '../log.js';
+import { LocalAgentStoppedError } from '../localAgentBridge.js';
 import { locateComponentSource } from './locate.js';
 import { recordFailure } from '../failRun.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
@@ -310,7 +311,10 @@ export async function processComponentImportRun(
       currentPhase: result.cancelled ? 'cancelled' : 'inlined',
     });
   } catch (err) {
-    await fail(client, serviceToken, runId, turnIndex, 'inline_failed',
+    // `agent_stopped` tells the run page the coding agent stopped, so the
+    // next step is a new run rather than a fix.
+    const phase = err instanceof LocalAgentStoppedError ? 'agent_stopped' : 'inline_failed';
+    await fail(client, serviceToken, runId, turnIndex, phase,
       `Component inline failed: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     mutator.destroy();
