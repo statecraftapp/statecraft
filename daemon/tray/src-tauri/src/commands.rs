@@ -2206,6 +2206,13 @@ pub async fn unregister_live_source(
 ) -> Result<LocalUnregisterResult, String> {
     let outcome =
         core_manage::unregister_live(&workspace_id, &slug).map_err(|e| format!("{e:#}"))?;
+    // Stop its dev server. A server that does not stop is logged and does not
+    // fail the removal.
+    if let Err(e) =
+        statecraft_sync_core::importer::dev_server::stop_for_removed_source(&workspace_id, &slug).await
+    {
+        tracing::warn!("{e:#}");
+    }
     let _ = app.emit("live-sources-changed", ());
     Ok(LocalUnregisterResult {
         registry_removed: outcome.registry_removed,

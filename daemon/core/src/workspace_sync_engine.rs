@@ -463,7 +463,34 @@ impl WorkspaceSyncEngine {
             }
         });
 
+        // Dev servers that `statecraft live rm` asked to stop.
+        let stop_engine = Arc::clone(&engine);
+        let stop_requests_stop = Arc::clone(&stop_notify);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = sleep(crate::importer::dev_server::STOP_REQUEST_POLL) => {
+                        stop_engine.handle_dev_server_stop_requests().await;
+                    }
+                    _ = stop_requests_stop.notified() => {
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(engine)
+    }
+
+    async fn handle_dev_server_stop_requests(&self) {
+        for slug in crate::importer::dev_server::handle_stop_requests(&self.workspace_id).await {
+            // Frames go back to the published bundle.
+            if let Some(known) = self.known_for_slug(&slug) {
+                if let Err(e) = self.client().set_dev_server(&known.id, None, 0.0).await {
+                    warn!("[dev-server] recording that `{slug}` stopped failed: {e:#}");
+                }
+            }
+        }
     }
 
     async fn supervise_dev_servers(&self) {

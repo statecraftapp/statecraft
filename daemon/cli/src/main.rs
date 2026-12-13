@@ -2570,7 +2570,7 @@ async fn run(command: Cmd) -> Result<()> {
             LocalCmd::LiveUnregister {
                 workspace,
                 slug,
-            } => cmd_local_live_unregister(&workspace, &slug),
+            } => cmd_local_live_unregister(&workspace, &slug).await,
             LocalCmd::RunSetupCommand { workspace, slug, manifest, repo_root, run, cwd } => {
                 let target = match (workspace, slug, manifest, repo_root) {
                     (Some(workspace), Some(slug), None, None) => {
@@ -3492,9 +3492,14 @@ async fn cmd_local_run_setup_command(target: &SetupTarget, command: &str, cwd: &
     Ok(())
 }
 
-fn cmd_local_live_unregister(workspace_id: &str, slug: &str) -> Result<()> {
+async fn cmd_local_live_unregister(workspace_id: &str, slug: &str) -> Result<()> {
     let outcome = statecraft_sync_core::live_source::manage::unregister_live(workspace_id, slug)?;
     signal_running_sync_daemon();
+    // The JSON line on stdout is the result. A dev server that did not stop
+    // is reported on stderr and does not fail the removal.
+    if let Err(err) = statecraft_sync_core::importer::dev_server::stop_for_removed_source(workspace_id, slug).await {
+        eprintln!("{err:#}");
+    }
     let out = serde_json::json!({
         "registryRemoved": outcome.registry_removed,
         "repoRoot": outcome.registry_entry.repo_root.display().to_string(),
@@ -7732,6 +7737,14 @@ async fn cmd_local_rm(
         anyhow::bail!("Registry entry vanished mid-call — re-run if needed.");
     }
     println!("✓ Removed registry entry for slug `{}`.", entry.slug);
+
+    use statecraft_sync_core::importer::dev_server::{stop_for_removed_source, RemovedSourceStop};
+    match stop_for_removed_source(&entry.workspace_id, &entry.slug).await {
+        Ok(RemovedSourceStop::NotRunning) => {}
+        Ok(RemovedSourceStop::StoppedByDaemon) => println!("✓ The sync daemon stopped its dev server."),
+        Ok(RemovedSourceStop::StoppedFromRecord) => println!("✓ Stopped its dev server."),
+        Err(err) => eprintln!("Warning: {err:#}"),
+    }
 
     println!();
     println!(
