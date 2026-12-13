@@ -13,6 +13,11 @@
 // `chokidar` package tsup installs. For Tailwind 4, the stylesheets in
 // `build.styles` are imported through a small file in the scratch folder that
 // adds the frame folders as `@source` lines.
+//
+// The folder named by tsup's own `publicDir` option is readable but never
+// copied into the bundle, as with the Vite adapter. A stylesheet can import a
+// file from it by its absolute path, such as `@import url('/fonts/fonts.css')`.
+// A `url(/...)` in a stylesheet stays as written.
 
 import { esbuildAliasPlugins, resolveAliases } from '../aliases';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -93,6 +98,7 @@ async function loadTsupConfig(input: DriverInput, tsup: LoadedTsup, overrides: R
   return pickConfig(data ?? {}, input, (c: any, i) => `${c?.name ?? `entry ${i}`}: ${JSON.stringify(c?.entry ?? null)}`);
 }
 
+const isWithin = (p: string, dir: string) => p === dir || p.startsWith(`${dir}${path.sep}`);
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const pluginName = (p: any): string => String(p?.name ?? 'unnamed');
 
@@ -137,7 +143,48 @@ export function frameStyleWrappers(
   });
 }
 
-async function prepareTsup(input: DriverInput, user: any, frameFolders: string[] = []): Promise<PreparedTsup> {
+/**
+ * The public folder the tsup config names with `publicDir`: `true` means
+ * `public`, and a string names the folder. Relative paths start from the
+ * config root, as tsup runs there. `null` when the config names none.
+ */
+export function tsupPublicDir(user: any, configRoot: string): string | null {
+  const value = user?.publicDir;
+  if (value === true) return path.join(configRoot, 'public');
+  if (typeof value === 'string' && value.trim()) return path.resolve(configRoot, value);
+  return null;
+}
+
+/**
+ * Resolve absolute paths in stylesheets the way the Vite adapter does.
+ *
+ * - `@import '/x.css'` reads `x.css` from the public folder, so it is
+ *   bundled into the stylesheet.
+ * - `url(/x.woff2)` stays as written, whether or not the file is in the
+ *   public folder. The file is not copied into the bundle.
+ *
+ * A path that is a real file on disk, such as the absolute imports in the
+ * frame style wrappers, resolves as usual. Without this plugin esbuild fails
+ * with "Could not resolve" on both.
+ */
+export function publicFolderEsbuildPlugin(publicDir: string | null) {
+  return {
+    name: 'statecraft:public-folder',
+    setup(build: any) {
+      build.onResolve({ filter: /^\// }, (args: { path: string; kind: string }) => {
+        if (args.kind !== 'import-rule' && args.kind !== 'url-token') return undefined;
+        const clean = args.path.replace(/[?#].*$/, '');
+        const inPublic = publicDir ? path.join(publicDir, clean) : null;
+        const found = inPublic !== null && isWithin(inPublic, publicDir!) && existsSync(inPublic);
+        if (args.kind === 'import-rule') return found ? { path: inPublic } : undefined;
+        if (!found && existsSync(clean)) return undefined;
+        return { path: args.path, external: true };
+      });
+    },
+  };
+}
+
+export async function prepareTsup(input: DriverInput, user: any, frameFolders: string[] = []): Promise<PreparedTsup> {
   const warnings: DriverWarning[] = [];
   const written = writeEntry(input, frameStyleWrappers(input.styles, frameFolders, input.scratch, input.classScanner, 'tsup'));
   if (written.inlineFiles.size > 0) {
@@ -190,6 +237,8 @@ async function prepareTsup(input: DriverInput, user: any, frameFolders: string[]
     clean: true,
     watch: false,
     onSuccess: undefined,
+    // Never copy the public folder into the bundle. `publicFolderEsbuildPlugin`
+    // still reads it.
     publicDir: false,
     metafile: false,
     legacyOutput: false,
@@ -203,7 +252,12 @@ async function prepareTsup(input: DriverInput, user: any, frameFolders: string[]
     noExternal: [new RegExp(`^(?!(?:${external.map(escapeRegExp).join('|')})$)`)],
     env: { ...(user.env ?? {}), NODE_ENV: 'production' },
     define: { ...vueFlagDefaults(input), ...(user.define ?? {}), ...defines },
-    esbuildPlugins: [preludeEsbuildPlugin(written.preludeFile), ...esbuildAliasPlugins(resolveAliases(input)), ...kept],
+    esbuildPlugins: [
+      preludeEsbuildPlugin(written.preludeFile),
+      publicFolderEsbuildPlugin(tsupPublicDir(user, input.configRoot)),
+      ...esbuildAliasPlugins(resolveAliases(input)),
+      ...kept,
+    ],
   };
   return { options, outDir, peers, kept: kept.map(pluginName), dropped, warnings };
 }
@@ -298,8 +352,6 @@ export async function buildWithTsup(input: DriverInput): Promise<DriverSuccess> 
     warnings,
   };
 }
-
-const isWithin = (p: string, dir: string) => p === dir || p.startsWith(`${dir}${path.sep}`);
 
 /** Serve frames from tsup, building again on each change. See `liveServer.ts`. */
 export async function serveWithTsup(input: ServeInput): Promise<void> {

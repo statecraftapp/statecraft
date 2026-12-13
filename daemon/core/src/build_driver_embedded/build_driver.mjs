@@ -3810,6 +3810,7 @@ async function loadTsupConfig(input, tsup, overrides) {
   if (typeof data === "function") data = await data(overrides);
   return pickConfig(data ?? {}, input, (c, i) => `${c?.name ?? `entry ${i}`}: ${JSON.stringify(c?.entry ?? null)}`);
 }
+const isWithin$1 = (p, dir) => p === dir || p.startsWith(`${dir}${path.sep}`);
 const escapeRegExp$2 = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const pluginName$1 = (p) => String(p?.name ?? "unnamed");
 function frameStyleWrappers(styles2, frameFolders, scratch, scanner, label) {
@@ -3830,6 +3831,28 @@ function frameStyleWrappers(styles2, frameFolders, scratch, scanner, label) {
     writeFileSync(wrapper, [`@import ${JSON.stringify(toPosix(style))};`, ...sources, ""].join("\n"));
     return wrapper;
   });
+}
+function tsupPublicDir(user, configRoot) {
+  const value = user?.publicDir;
+  if (value === true) return path.join(configRoot, "public");
+  if (typeof value === "string" && value.trim()) return path.resolve(configRoot, value);
+  return null;
+}
+function publicFolderEsbuildPlugin(publicDir) {
+  return {
+    name: "statecraft:public-folder",
+    setup(build2) {
+      build2.onResolve({ filter: /^\// }, (args) => {
+        if (args.kind !== "import-rule" && args.kind !== "url-token") return void 0;
+        const clean = args.path.replace(/[?#].*$/, "");
+        const inPublic = publicDir ? path.join(publicDir, clean) : null;
+        const found = inPublic !== null && isWithin$1(inPublic, publicDir) && existsSync(inPublic);
+        if (args.kind === "import-rule") return found ? { path: inPublic } : void 0;
+        if (!found && existsSync(clean)) return void 0;
+        return { path: args.path, external: true };
+      });
+    }
+  };
 }
 async function prepareTsup(input, user, frameFolders = []) {
   const warnings = [];
@@ -3881,6 +3904,8 @@ async function prepareTsup(input, user, frameFolders = []) {
     clean: true,
     watch: false,
     onSuccess: void 0,
+    // Never copy the public folder into the bundle. `publicFolderEsbuildPlugin`
+    // still reads it.
     publicDir: false,
     metafile: false,
     legacyOutput: false,
@@ -3894,7 +3919,12 @@ async function prepareTsup(input, user, frameFolders = []) {
     noExternal: [new RegExp(`^(?!(?:${external.map(escapeRegExp$2).join("|")})$)`)],
     env: { ...user.env ?? {}, NODE_ENV: "production" },
     define: { ...vueFlagDefaults(input), ...user.define ?? {}, ...defines },
-    esbuildPlugins: [preludeEsbuildPlugin(written.preludeFile), ...esbuildAliasPlugins(resolveAliases(input)), ...kept]
+    esbuildPlugins: [
+      preludeEsbuildPlugin(written.preludeFile),
+      publicFolderEsbuildPlugin(tsupPublicDir(user, input.configRoot)),
+      ...esbuildAliasPlugins(resolveAliases(input)),
+      ...kept
+    ]
   };
   return { options, outDir, peers, kept: kept.map(pluginName$1), dropped, warnings };
 }
@@ -3975,7 +4005,6 @@ async function buildWithTsup(input) {
     warnings
   };
 }
-const isWithin$1 = (p, dir) => p === dir || p.startsWith(`${dir}${path.sep}`);
 async function serveWithTsup(input) {
   process.chdir(input.configRoot);
   process.env.NODE_ENV = "production";
