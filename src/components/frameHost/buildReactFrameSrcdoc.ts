@@ -38,6 +38,28 @@ import { buildFrameSrcdoc, type BuildFrameSrcdocOptions } from './buildFrameSrcd
 // the host's copy under /vendor/.
 const REACT_LIVE_PATH = '/canvas-runtime/react-live.mjs';
 
+/** Which routers the frame wraps each state in. See `frameRouters`. */
+export interface FrameRouters {
+    reactRouter: boolean;
+    wouter: boolean;
+}
+
+/**
+ * The routers a frame imports for router isolation: only those the bundle can
+ * use. A bundle built with the repo's own bundler lists the packages it
+ * provides (`ownPeers`), so a router missing from that list is one the
+ * components cannot import, and the frame skips it. Any other bundle leaves
+ * the routers external, so it may import the host's copies, and the frame
+ * imports both.
+ */
+export function frameRouters(ownPeers: Record<string, string>): FrameRouters {
+    if (Object.keys(ownPeers).length === 0) return { reactRouter: true, wouter: true };
+    return {
+        reactRouter: 'react-router-dom' in ownPeers,
+        wouter: 'wouter' in ownPeers && 'wouter/memory-location' in ownPeers,
+    };
+}
+
 // `react-live` is an iframe-only runtime peer the host page doesn't ship. It
 // runs sucrase in-iframe; keeping it loaded the same way preserves the legacy
 // `<LiveProvider>` transpile/eval semantics that react-live's parent-realm
@@ -98,6 +120,7 @@ export function buildReactFrameSrcdoc(
     const config = {
         ...(adapter.reactIframeLoad ?? { scopeNames: [] }),
         hostOrigin: origin,
+        routers: frameRouters(ownPeers),
     };
     const configScript = `<script type="application/json" data-sc-bundle="config">${escapeCDataClose(
         JSON.stringify(config),
@@ -477,23 +500,32 @@ if (cfg.assets) scope.assets = cfg.assets;
 // routing package via the iframe importmap to the same instance, so the
 // provider context reaches the bundle's consumers. Best-effort — a DS that
 // doesn't use routing still renders if these imports fail.
+//
+// cfg.routers names the routers the bundle can use (see frameRouters). A
+// router the bundle cannot import is not loaded at all.
+const routers = cfg.routers || { reactRouter: true, wouter: true };
 let MemoryRouter = null, WouterRouter = null, wouterHook = null;
-try {
-    MemoryRouter = (await import('react-router-dom')).MemoryRouter;
-    WouterRouter = (await import('wouter')).Router;
-    wouterHook = (await import('wouter/memory-location')).memoryLocation({ path: '/' }).hook;
-} catch (routerErr) {
-    warn('Router isolation unavailable (continuing): ' + (routerErr && routerErr.message || routerErr));
+if (routers.reactRouter) {
+    try {
+        MemoryRouter = (await import('react-router-dom')).MemoryRouter || null;
+    } catch (routerErr) {
+        warn('react-router isolation unavailable (continuing): ' + (routerErr && routerErr.message || routerErr));
+    }
+}
+if (routers.wouter) {
+    try {
+        WouterRouter = (await import('wouter')).Router || null;
+        wouterHook = (await import('wouter/memory-location')).memoryLocation({ path: '/' }).hook;
+    } catch (routerErr) {
+        WouterRouter = null;
+        warn('wouter isolation unavailable (continuing): ' + (routerErr && routerErr.message || routerErr));
+    }
 }
 function wrapRouterIsolation(node) {
-    if (MemoryRouter && WouterRouter && wouterHook) {
-        return React.createElement(
-            MemoryRouter,
-            null,
-            React.createElement(WouterRouter, { hook: wouterHook }, node),
-        );
-    }
-    return node;
+    let out = node;
+    if (WouterRouter && wouterHook) out = React.createElement(WouterRouter, { hook: wouterHook }, out);
+    if (MemoryRouter) out = React.createElement(MemoryRouter, null, out);
+    return out;
 }
 
 let root = null;
