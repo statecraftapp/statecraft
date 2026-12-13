@@ -4,26 +4,27 @@
 // 'vue'` builds green and is dead at load: the browser refuses the whole module
 // with "'vue' does not provide an export named 'useState'", and nothing between
 // the build and that console line used to report it. Deciding whether a name
-// exists needs the pin's export list, which cannot be derived and has to be
-// fetched and written down.
+// exists needs the pin's export list, which has to be read and written down.
+// A `/vendor/` pin is built here from node_modules, the same way the editor
+// build makes it. A pin on another site is fetched.
 //
 // Output: `src/adapters/peerExports.json`, read by the bundle-load check
-// (`scripts/bundleLoadCheck.ts`) and verified against the live pins by
-// `scripts/check-peer-parity.ts --network`. Regenerate with
+// (`scripts/bundleLoadCheck.ts`) and verified against the pins by
+// `scripts/check-peer-parity.ts`. Regenerate with
 // `npm run generate:peer-exports` whenever a pin in `src/adapters/hostPeers.ts`
 // moves.
 //
-// It follows `export *` one hop, deliberately diverging from
-// `bodyHasDefaultExport` in check-peer-parity.ts, which must not follow it. Our
-// `vue` pin is served by esm.sh as a single `export * from '<hashed>'` line. A
-// star re-export never carries `default`, which is the mechanism of issue #262
-// and why the default question stops at the first module. Named exports do
-// propagate through a star, so the name question keeps going.
+// It follows `export *`, deliberately diverging from `bodyHasDefaultExport` in
+// check-peer-parity.ts, which must not follow it. A star re-export never
+// carries `default`, which is the mechanism of issue #262 and why the default
+// question stops at the first module. Named exports do propagate through a
+// star, so the name question keeps going.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parse } from '@babel/parser';
 import { HOST_PEERS, buildImportmapEntries } from '../src/adapters/hostPeers';
+import { buildVendorModules } from '../vite.vendor-modules';
 
 /** Browser importmap resolution: exact key wins, else longest `/` prefix. */
 function resolveInImportmap(spec: string, imports: Record<string, string>): string | null {
@@ -100,9 +101,35 @@ async function exportsOf(url: string): Promise<string[]> {
   return [...collected].sort();
 }
 
+/**
+ * Names a /vendor/ file exports. The file is built here from node_modules, the
+ * same way the editor build makes it. A star re-export names a bare
+ * specifier, which resolves through the importmap to another vendor file.
+ */
+function vendorExportsOf(
+  url: string,
+  files: Map<string, string>,
+  imports: Record<string, string>,
+  seen = new Set<string>(),
+): string[] {
+  if (seen.has(url)) return [];
+  seen.add(url);
+  const body = files.get(url);
+  if (body === undefined) throw new Error(`${url}: no such /vendor/ file`);
+  const { names, stars } = readExports(body, `http://vendor.invalid${url}`);
+  const out = new Set(names);
+  for (const star of stars) {
+    const spec = star.startsWith('http://vendor.invalid/') ? star.slice('http://vendor.invalid'.length) : star;
+    const next = resolveInImportmap(spec, imports) ?? spec;
+    for (const n of vendorExportsOf(next, files, imports, seen)) if (n !== 'default') out.add(n);
+  }
+  return [...out].sort();
+}
+
 async function main(): Promise<void> {
   const table: Record<string, string[]> = {};
   const seen = new Set<string>();
+  const vendor = await buildVendorModules();
   for (const framework of ['react', 'vue'] as const) {
     const imports = buildImportmapEntries(framework);
     for (const entry of HOST_PEERS[framework]) {
@@ -111,6 +138,12 @@ async function main(): Promise<void> {
       const url = resolveInImportmap(spec, imports);
       if (url === null) continue;
       seen.add(spec);
+      if (url.startsWith('/vendor/')) {
+        const names = vendorExportsOf(url, vendor, imports);
+        process.stderr.write(`building ${spec} … ${names.length} exports\n`);
+        table[spec] = names;
+        continue;
+      }
       // A shim is served from our own origin (`/canvas-shims/next-*.js`) and
       // lives in this repo, so it is read off disk rather than fetched, the same
       // split check-peer-parity's 6b/6c makes.

@@ -296,31 +296,36 @@ function writeEntry(input, styles2, opts = {}) {
 function peerFileStem(specifier) {
   return specifier.replaceAll("/", "__");
 }
+function vendorUrl(name, version, file = "index") {
+  return `/vendor/${name}@${version}/${file}.js`;
+}
+const REACT_VERSION = "18.3.1";
 const REACT_PEERS = [
+  // Every /vendor/ file leaves the other vendored packages as bare imports,
+  // so react-dom and the bundle's components share the importmap's React.
+  // `react/jsx-dev-runtime` is there for development builds, such as a
+  // Vite dev server's.
   {
     specifier: "react",
-    importmapUrl: "https://esm.sh/react@18.3.1",
+    importmapUrl: vendorUrl("react", REACT_VERSION),
     externalSpec: "react",
     locked: true,
     workerResolver: "pinned-react",
-    subpathEntries: { "react/": "https://esm.sh/react@18.3.1/" }
+    subpathEntries: {
+      "react/jsx-dev-runtime": vendorUrl("react", REACT_VERSION, "jsx-dev-runtime")
+    },
+    lockedPrefixes: ["react/"]
   },
-  // The `?external=react` on `react-dom` and `react-dom/client` matters inside
-  // iframe srcdocs. Without it, esm.sh links react-dom to its own private react
-  // copy at a non-importmap URL, so `createRoot` sets the dispatcher on that
-  // copy while the bundle's components call the importmap react's hooks
-  // (`useContext is null`). The trailing-slash prefix entry cannot carry the
-  // query, hence the explicit `react-dom/client` subpath.
   {
     specifier: "react-dom",
-    importmapUrl: "https://esm.sh/react-dom@18.3.1?external=react",
+    importmapUrl: vendorUrl("react-dom", REACT_VERSION),
     externalSpec: "react-dom",
     locked: true,
     workerResolver: "worker-node",
     subpathEntries: {
-      "react-dom/": "https://esm.sh/react-dom@18.3.1/",
-      "react-dom/client": "https://esm.sh/react-dom@18.3.1/client?external=react"
-    }
+      "react-dom/client": vendorUrl("react-dom", REACT_VERSION, "client")
+    },
+    lockedPrefixes: ["react-dom/"]
   },
   // Tracked separately for the locked-peer guard and worker-resolver
   // bookkeeping; the actual importmap URL lives in `react-dom`'s
@@ -333,11 +338,12 @@ const REACT_PEERS = [
     workerResolver: "worker-node"
   },
   // Vite library mode emits bare imports for the automatic JSX runtime;
-  // the daemon externalises it so the bundle stays slim. It is in no
-  // importmap, and resolves via the `react/` prefix in the browser.
+  // the daemon externalises it so the bundle stays slim. Unlocked as a row,
+  // but a design system still cannot repoint it, because it falls under the
+  // locked `react/` prefix.
   {
     specifier: "react/jsx-runtime",
-    importmapUrl: null,
+    importmapUrl: vendorUrl("react", REACT_VERSION, "jsx-runtime"),
     externalSpec: "react/jsx-runtime",
     locked: false,
     workerResolver: "worker-node"
@@ -356,28 +362,28 @@ const REACT_PEERS = [
   },
   {
     specifier: "@emotion/react",
-    importmapUrl: "https://esm.sh/@emotion/react@11.14.0?external=react,react-dom",
+    importmapUrl: vendorUrl("@emotion/react", "11.14.0"),
     externalSpec: "@emotion/react",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@emotion/styled",
-    importmapUrl: "https://esm.sh/@emotion/styled@11.14.0?external=react,react-dom,@emotion/react",
+    importmapUrl: vendorUrl("@emotion/styled", "11.14.0"),
     externalSpec: "@emotion/styled",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@emotion/cache",
-    importmapUrl: "https://esm.sh/@emotion/cache@11.14.0",
+    importmapUrl: vendorUrl("@emotion/cache", "11.14.0"),
     externalSpec: "@emotion/cache",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@ant-design/cssinjs",
-    importmapUrl: "https://esm.sh/@ant-design/cssinjs@1.21.1?external=react,react-dom",
+    importmapUrl: vendorUrl("@ant-design/cssinjs", "1.21.1"),
     externalSpec: "@ant-design/cssinjs",
     locked: false,
     workerResolver: "worker-node"
@@ -387,77 +393,77 @@ const REACT_PEERS = [
   // has yet needed them as a declared peer).
   {
     specifier: "@ant-design/colors",
-    importmapUrl: "https://esm.sh/@ant-design/colors@6.0.0?external=react,react-dom",
+    importmapUrl: vendorUrl("@ant-design/colors", "6.0.0"),
     externalSpec: null,
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@ant-design/fast-color",
-    importmapUrl: "https://esm.sh/@ant-design/fast-color@2.0.6?exports=FastColor&external=react,react-dom",
+    importmapUrl: vendorUrl("@ant-design/fast-color", "2.0.6"),
     externalSpec: null,
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@rc-component/qrcode",
-    importmapUrl: "https://esm.sh/@rc-component/qrcode@1.0.0?exports=QRCodeSVG,QRCodeCanvas&external=react,react-dom",
+    importmapUrl: vendorUrl("@rc-component/qrcode", "1.0.0"),
     externalSpec: null,
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@griffel/react",
-    importmapUrl: "https://esm.sh/@griffel/react@1.5.27?external=react,react-dom",
+    importmapUrl: vendorUrl("@griffel/react", "1.5.27"),
     externalSpec: "@griffel/react",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "class-variance-authority",
-    importmapUrl: "https://esm.sh/class-variance-authority@0.7.1",
+    importmapUrl: vendorUrl("class-variance-authority", "0.7.1"),
     externalSpec: "class-variance-authority",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "clsx",
-    importmapUrl: "https://esm.sh/clsx@2.1.1",
+    importmapUrl: vendorUrl("clsx", "2.1.1"),
     externalSpec: "clsx",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "tailwind-merge",
-    importmapUrl: "https://esm.sh/tailwind-merge@3.5.0",
+    importmapUrl: vendorUrl("tailwind-merge", "3.5.0"),
     externalSpec: "tailwind-merge",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "@radix-ui/react-slot",
-    importmapUrl: "https://esm.sh/@radix-ui/react-slot@1.2.4?external=react,react-dom",
+    importmapUrl: vendorUrl("@radix-ui/react-slot", "1.2.4"),
     externalSpec: "@radix-ui/react-slot",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "styled-components",
-    importmapUrl: "https://esm.sh/styled-components@5.3.11?external=react,react-dom",
+    importmapUrl: vendorUrl("styled-components", "5.3.11"),
     externalSpec: "styled-components",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "styletron-react",
-    importmapUrl: "https://esm.sh/styletron-react@6.1.1?external=react,react-dom",
+    importmapUrl: vendorUrl("styletron-react", "6.1.1"),
     externalSpec: "styletron-react",
     locked: false,
     workerResolver: "worker-node"
   },
   {
     specifier: "styletron-engine-atomic",
-    importmapUrl: "https://esm.sh/styletron-engine-atomic@1.5.0",
+    importmapUrl: vendorUrl("styletron-engine-atomic", "1.5.0"),
     externalSpec: "styletron-engine-atomic",
     locked: false,
     workerResolver: "worker-node"
@@ -470,28 +476,28 @@ const REACT_PEERS = [
   // the canvas crashes with `h.useContext(...) is null`.
   {
     specifier: "react-router-dom",
-    importmapUrl: "https://esm.sh/react-router-dom@7.18.7?external=react,react-dom",
+    importmapUrl: vendorUrl("react-router-dom", "7.18.7"),
     externalSpec: "react-router-dom",
     locked: true,
     workerResolver: "worker-node"
   },
   {
     specifier: "wouter",
-    importmapUrl: "https://esm.sh/wouter@3.5.0?external=react,react-dom",
+    importmapUrl: vendorUrl("wouter", "3.5.0"),
     externalSpec: "wouter",
     locked: true,
     workerResolver: "worker-node"
   },
   {
     specifier: "wouter/memory-location",
-    importmapUrl: "https://esm.sh/wouter@3.5.0/memory-location?external=react,react-dom",
+    importmapUrl: vendorUrl("wouter", "3.5.0", "memory-location"),
     externalSpec: "wouter/memory-location",
     locked: true,
     workerResolver: "worker-node"
   },
   {
     specifier: "@tanstack/react-router",
-    importmapUrl: "https://esm.sh/@tanstack/react-router@1.168.21?external=react,react-dom",
+    importmapUrl: vendorUrl("@tanstack/react-router", "1.168.21"),
     externalSpec: "@tanstack/react-router",
     locked: true,
     workerResolver: "worker-node"
@@ -648,12 +654,12 @@ function ownRuntimeWarning(plan) {
   if (plan.framework === "vue") {
     return {
       code: "own_vue_unavailable",
-      message: plan.reactMajor > 0 ? `This repo uses Vue ${plan.reactMajor}. Frames need Vue 3 to use the repo's own Vue, so they use Vue ${DEFAULT_VUE_VERSION} from esm.sh.` : `Statecraft could not find Vue in this repo, so frames use Vue ${DEFAULT_VUE_VERSION} from esm.sh.`
+      message: plan.reactMajor > 0 ? `This repo uses Vue ${plan.reactMajor}. Frames need Vue 3 to use the repo's own Vue, so they use Statecraft's own copy of Vue ${DEFAULT_VUE_VERSION}.` : `Statecraft could not find Vue in this repo, so frames use Statecraft's own copy of Vue ${DEFAULT_VUE_VERSION}.`
     };
   }
   return {
     code: "own_react_unavailable",
-    message: plan.reactMajor > 0 ? `This repo uses React ${plan.reactMajor}. Frames need React 18 or later to use the repo's own React, so they use React 18.3.1 from esm.sh.` : "Statecraft could not find React in this repo, so frames use React 18.3.1 from esm.sh."
+    message: plan.reactMajor > 0 ? `This repo uses React ${plan.reactMajor}. Frames need React 18 or later to use the repo's own React, so they use Statecraft's own copy of React 18.3.1.` : "Statecraft could not find React in this repo, so frames use Statecraft's own copy of React 18.3.1."
   };
 }
 function realPath$2(file) {

@@ -28,7 +28,7 @@
  * baseline still help DS bundles externalise it cleanly, but we do not ship
  * a `<RouterProvider>` wrapper here, because a wrapper using the
  * editor-bundled tanstack would not share module identity with the DS
- * bundle's tanstack from esm.sh. Tanstack-using DSes either declare their
+ * bundle's tanstack from /vendor/. Tanstack-using DSes either declare their
  * provider via the DS YAML `providers:` list or via a `frame` component on
  * the bundle.
  *

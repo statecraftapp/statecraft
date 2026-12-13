@@ -1,4 +1,4 @@
-import { buildFrameImportmapEntries } from '../../adapters/hostPeers';
+import { absoluteImportmapUrls, buildFrameImportmapEntries } from '../../adapters/hostPeers';
 import { DesignSystemAdapter } from '../../types/designSystem';
 import { buildFrameSrcdoc, type BuildFrameSrcdocOptions } from './buildFrameSrcdoc';
 
@@ -35,7 +35,7 @@ import { buildFrameSrcdoc, type BuildFrameSrcdocOptions } from './buildFrameSrcd
 // The canvas serves its own build of react-live (`vite.canvas-runtime.config.ts`)
 // with `react` left as a bare import. The frame's importmap then decides which
 // React it runs on: the design system's own, when the bundle provides one, or
-// the host's esm.sh pin. Frames load it without esm.sh.
+// the host's copy under /vendor/.
 const REACT_LIVE_PATH = '/canvas-runtime/react-live.mjs';
 
 // `react-live` is an iframe-only runtime peer the host page doesn't ship. It
@@ -88,9 +88,16 @@ export function buildReactFrameSrcdoc(
     // "/api/..." import specifier fails with "does not resolve to a valid
     // URL". An absolute same-origin URL resolves in every engine and still
     // loads the bundle (+ its worker + chunks) through this origin's proxy.
+    const origin = window.location.origin;
+    const ownPeers = Object.fromEntries(
+        Object.entries(adapter.reactIframeLoad?.ownPeers ?? {}).map(([spec, url]) => [
+            spec,
+            sameOriginAssetUrl(url, origin),
+        ]),
+    );
     const config = {
         ...(adapter.reactIframeLoad ?? { scopeNames: [] }),
-        hostOrigin: window.location.origin,
+        hostOrigin: origin,
     };
     const configScript = `<script type="application/json" data-sc-bundle="config">${escapeCDataClose(
         JSON.stringify(config),
@@ -99,18 +106,9 @@ export function buildReactFrameSrcdoc(
     // Host baseline + this frame's own pins, with the design system's declared
     // `peers:` applied over any host pin that is not locked. See
     // `buildFrameImportmapEntries` for the rule; `buildVueFrameSrcdoc` shares it.
-    const origin = window.location.origin;
-    const ownPeers = Object.fromEntries(
-        Object.entries(adapter.reactIframeLoad?.ownPeers ?? {}).map(([spec, url]) => [
-            spec,
-            sameOriginAssetUrl(url, origin),
-        ]),
-    );
-    const imports = buildFrameImportmapEntries(
-        'react',
-        adapter.reactIframeLoad?.peers,
-        frameOnlyPins(origin),
-        ownPeers,
+    const imports = absoluteImportmapUrls(
+        buildFrameImportmapEntries('react', adapter.reactIframeLoad?.peers, frameOnlyPins(origin), ownPeers),
+        origin,
     );
     const importmapJson = JSON.stringify({ imports }, null, 2);
     const importmapScript = `<script type="importmap">\n${escapeCDataClose(

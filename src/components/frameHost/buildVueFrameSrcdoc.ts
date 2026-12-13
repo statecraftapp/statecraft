@@ -1,8 +1,9 @@
 import {
+    absoluteImportmapUrls,
     buildFrameImportmapEntries,
     DEFAULT_VUE_VERSION,
-    vueEsmUrl,
-    vueSharedEsmUrl,
+    vueRuntimeUrl,
+    vueSharedUrl,
 } from '../../adapters/hostPeers';
 import { DesignSystemAdapter, FontSpec } from '../../types/designSystem';
 import type { BuildFrameSrcdocOptions } from './buildFrameSrcdoc';
@@ -10,25 +11,24 @@ import { CUSTOM_ELEMENTS_DEDUPE_SHIM } from './customElementsShim';
 import { OPAQUE_ORIGIN_URL_GUARD } from './opaqueOriginGuard';
 import { HISTORY_SECURITY_ERROR_GUARD } from './historyGuard';
 
-// Vue 3 runtime + template compiler in a single ESM bundle. We deliberately
-// pull the in-browser bundle rather than the runtime-only one because state code
+// Vue 3 runtime + template compiler in a single ESM bundle. The frame uses
+// the in-browser bundle rather than the runtime-only one because state code
 // is authored as a `<template>` string and compiled at mount time inside
 // the iframe. v1 only supports `<template>` blocks; `<script setup>` macros
-// need @vue/compiler-sfc, which doesn't load cleanly via esm.sh (node-
-// specific transitive deps), so it's deferred to a follow-up task.
+// need @vue/compiler-sfc, which has Node-only dependencies, so it's deferred
+// to a follow-up task.
 //
-// Derived from `HOST_PEERS.vue` (issue #74's single source of truth). Today
-// only `vue` itself has an importmap URL; the other Vue runtime modules are
-// bundler-externalised but resolved via vue's own internals. The `vue` URL's
-// version is overridable per-design-system (`vueVersion:`) so the runtime
-// matches the version the bundle's SFCs were compiled against. Built
-// per-adapter inside `buildVueFrameSrcdoc` rather than once at module load
-// (#177).
-function buildVueImportmapJson(
+// Derived from `HOST_PEERS.vue` (issue #74's single source of truth). The
+// runtime version follows the design system's `vueVersion:`, so the runtime
+// matches the version the bundle's SFCs were compiled against (#177).
+// Statecraft serves only `DEFAULT_VUE_VERSION` from its own origin. For any
+// other version, with no Vue in the bundle, the importmap leaves Vue out and
+// `missingRuntime` says why, so the frame reports it.
+function buildVueImportmap(
     vueVersion: string,
     peers?: ReadonlyArray<{ specifier: string; url: string }>,
     ownPeers: Record<string, string> = {},
-): string {
+): { json: string; missingRuntime: string | null } {
     // The `vueVersion:`-resolved runtime, handed to the merge as pins a design
     // system cannot displace. All four move together deliberately; see the
     // `@vue/runtime-core` note in `hostPeers.ts`. A second Vue runtime copy
@@ -45,18 +45,27 @@ function buildVueImportmapJson(
     // template compiler, as its `vue` peer. That one file replaces all three
     // runtime pins, so every import of the runtime reaches the components' Vue.
     const ownVue = ownPeers.vue;
-    const runtimeUrl = ownVue ?? vueEsmUrl(vueVersion);
-    const pinnedRuntime: Record<string, string> = {
-        vue: runtimeUrl,
-        '@vue/runtime-core': runtimeUrl,
-        '@vue/runtime-dom': runtimeUrl,
-        '@vue/shared': vueSharedEsmUrl(vueVersion),
+    const runtimeUrl = ownVue ?? vueRuntimeUrl(vueVersion);
+    const sharedUrl = vueSharedUrl(vueVersion);
+    const runtimeKeys = ['vue', '@vue/runtime-core', '@vue/runtime-dom'];
+    const pinnedRuntime: Record<string, string> = {};
+    if (runtimeUrl !== null) for (const key of runtimeKeys) pinnedRuntime[key] = runtimeUrl;
+    if (sharedUrl !== null) pinnedRuntime['@vue/shared'] = sharedUrl;
+    const imports = buildFrameImportmapEntries('vue', peers, pinnedRuntime, ownPeers);
+    // Without a copy of this version, the host's default copy must not stand
+    // in for it: a bundle compiled for one Vue version can fail on another.
+    if (runtimeUrl === null) for (const key of runtimeKeys) delete imports[key];
+    if (sharedUrl === null) delete imports['@vue/shared'];
+    const missingRuntime =
+        runtimeUrl === null
+            ? `Statecraft has its own copy of Vue ${DEFAULT_VUE_VERSION} only, but this design system sets ` +
+              `vueVersion: ${vueVersion}. Remove vueVersion, or build with the repo’s own bundler ` +
+              'so the bundle brings its own Vue.'
+            : null;
+    return {
+        json: JSON.stringify({ imports: absoluteImportmapUrls(imports, window.location.origin) }, null, 2),
+        missingRuntime,
     };
-    return JSON.stringify(
-        { imports: buildFrameImportmapEntries('vue', peers, pinnedRuntime, ownPeers) },
-        null,
-        2,
-    );
 }
 
 // Inter and JetBrains Mono, served from this page's origin (public/fonts/).
@@ -203,11 +212,16 @@ export function buildVueFrameSrcdoc(
     // Runtime version: the per-DS override (matching the scratch compiler pin)
     // or the host default. Compiler and runtime must agree, so this is the same
     // value the bundler used for `@vue/compiler-sfc` (#177).
-    const importmapJson = buildVueImportmapJson(
+    const importmap = buildVueImportmap(
         adapter.vueIframeLoad?.vueVersion ?? DEFAULT_VUE_VERSION,
         adapter.vueIframeLoad?.peers,
         ownPeers,
     );
+    const missingRuntimeScript = importmap.missingRuntime
+        ? `<script type="application/json" data-sc-missing-runtime>${escapeCDataClose(
+              JSON.stringify(importmap.missingRuntime),
+          )}</script>`
+        : '';
 
     return `<!doctype html>
 <html>
@@ -228,8 +242,9 @@ export function buildVueFrameSrcdoc(
     <body>
         <div id="frame-root"></div>
         ${bundleConfig}
+        ${missingRuntimeScript}
         <script type="importmap">
-${escapeCDataClose(importmapJson)}
+${escapeCDataClose(importmap.json)}
         </script>
         ${preambleScripts}
         <script type="module">
@@ -251,6 +266,8 @@ let createApp;
 let defineComponent;
 let h;
 try {
+    const missingEl = document.querySelector('script[data-sc-missing-runtime]');
+    if (missingEl) throw new Error(JSON.parse(missingEl.textContent || '""'));
     const mod = await import('vue');
     createApp = mod.createApp;
     defineComponent = mod.defineComponent;

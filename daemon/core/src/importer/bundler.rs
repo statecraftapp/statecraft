@@ -401,14 +401,13 @@ pub fn is_locked_peer_specifier(specifier: &str) -> bool {
 /// requested module 'vue' does not provide an export named 'default'". The
 /// build itself is green, so nothing else reports it.
 ///
-/// Membership is a claim about the pinned URL rather than about the npm
+/// Membership is a claim about the pinned file rather than about the npm
 /// package. Most of these ship a CommonJS build that Node would hand you as a
-/// default; what matters is that esm.sh serves the pin as `export * from …`,
-/// and a star re-export never carries `default`.
-/// `scripts/check-peer-parity.ts` verifies the shim-backed entries offline on
-/// every `npm run check`, and the esm.sh entries under `--network`, in both
-/// directions: a listed pin that gains a default is as wrong as an unlisted
-/// one that has none.
+/// default; what matters is that the file under `/vendor/` (built by
+/// `vite.vendor-modules.ts` from the package's ES module build) has none.
+/// `scripts/check-peer-parity.ts` verifies every entry offline on every
+/// `npm run check`, in both directions: a listed pin that gains a default is
+/// as wrong as an unlisted one that has none.
 ///
 /// Deliberately not derived from `identity_externals(framework)`: this cuts
 /// across both lists (`next/navigation` is React-side, the `@vue/*` four are
@@ -427,13 +426,11 @@ pub fn is_locked_peer_specifier(specifier: &str) -> bool {
 /// dead would also trip check 6a, which asserts every entry is externalised
 /// somewhere in `HOST_PEERS` (still true — the `kind: npm` path).
 ///
-/// A per-design-system `vueVersion` re-points `vueEsmUrl` but to the same
-/// `dist/vue.esm-browser.prod.js` shape, so the Vue four hold across versions.
 /// User-declared `peers:` (Mechanism 2) carry URLs we do not control and are
 /// deliberately out of scope.
 const EXTERNALS_WITHOUT_DEFAULT_EXPORT: &[&str] = &[
-    // Vue's own browser ESM build, served by esm.sh as one `export * from`
-    // line. This is the pin that produced issue #262.
+    // Vue's own browser ESM build, which has named exports only. This is the
+    // pin that produced issue #262.
     "vue",
     "@vue/shared",
     "@vue/runtime-core",
@@ -442,10 +439,11 @@ const EXTERNALS_WITHOUT_DEFAULT_EXPORT: &[&str] = &[
     // (`export default Link` / `export default INERT_ROUTER`); this one is
     // named exports only, so the same bug sits here unhit on the React side.
     "next/navigation",
-    // React peers whose esm.sh pin has named exports only. `react`,
+    // React peers whose pin has named exports only. `react`,
     // `react/jsx-runtime`, `react-dom`, `clsx`, `@emotion/styled`,
-    // `@emotion/cache`, `@ant-design/cssinjs` and `styled-components` all carry
-    // an explicit `export { default }` and must not be listed.
+    // `@emotion/cache` and `styled-components` all carry an explicit
+    // `export { default }` and must not be listed.
+    "@ant-design/cssinjs",
     "class-variance-authority",
     "tailwind-merge",
     "@radix-ui/react-slot",

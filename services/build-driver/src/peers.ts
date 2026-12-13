@@ -1,5 +1,5 @@
 // Shared packages the build provides to the frame, so frames run the app's own
-// React instead of a copy from esm.sh.
+// React instead of Statecraft's own copy.
 //
 // For each package the repo has installed, the driver adds an entry
 // `peers/<name>.js` that re-exports it. The bundle and these entries share one
@@ -127,16 +127,16 @@ export function ownRuntimeWarning(plan: PeerPlan): { code: string; message: stri
       code: 'own_vue_unavailable',
       message:
         plan.reactMajor > 0
-          ? `This repo uses Vue ${plan.reactMajor}. Frames need Vue 3 to use the repo's own Vue, so they use Vue ${DEFAULT_VUE_VERSION} from esm.sh.`
-          : `Statecraft could not find Vue in this repo, so frames use Vue ${DEFAULT_VUE_VERSION} from esm.sh.`,
+          ? `This repo uses Vue ${plan.reactMajor}. Frames need Vue 3 to use the repo's own Vue, so they use Statecraft's own copy of Vue ${DEFAULT_VUE_VERSION}.`
+          : `Statecraft could not find Vue in this repo, so frames use Statecraft's own copy of Vue ${DEFAULT_VUE_VERSION}.`,
     };
   }
   return {
     code: 'own_react_unavailable',
     message:
       plan.reactMajor > 0
-        ? `This repo uses React ${plan.reactMajor}. Frames need React 18 or later to use the repo's own React, so they use React 18.3.1 from esm.sh.`
-        : 'Statecraft could not find React in this repo, so frames use React 18.3.1 from esm.sh.',
+        ? `This repo uses React ${plan.reactMajor}. Frames need React 18 or later to use the repo's own React, so they use Statecraft's own copy of React 18.3.1.`
+        : "Statecraft could not find React in this repo, so frames use Statecraft's own copy of React 18.3.1.",
   };
 }
 

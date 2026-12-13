@@ -12,10 +12,17 @@
  * Each `PeerEntry` answers all four questions in one row. Consumers derive
  * what they need by filtering on the field that matters to them:
  *
- *   - host page importmap (`index.html`)     → entries where `importmapUrl !== null`,
- *     with React and the routing libraries pointed at the /vendor/ copies
+ *   - host page importmap (`index.html`)     → entries where `importmapUrl !== null`
  *     (`pageImportmapEntries` in vite.vendor-modules.ts)
  *   - iframe srcdoc importmaps (React/Vue)   → entries where `importmapUrl !== null`
+ *   - `/vendor/` files                       → every `importmapUrl` made by `vendorUrl`
+ *     (`vendorFiles` in vite.vendor-modules.ts)
+ *
+ * Every peer loads from the page's own origin. Statecraft runs on the user's
+ * machine or on a team server that may have no internet access, so a frame
+ * must never depend on a public CDN. `vite.vendor-modules.ts` builds each
+ * `/vendor/` file from `node_modules` at the version in its address, and
+ * `scripts/check-no-cdn.mjs` fails if a CDN address appears in this file.
  *   - Vite externals (`computeBaseExternals`)→ entries where `externalSpec !== null`
  *   - daemon externals (`bundler.rs`)        → `liveBaselineExternals(framework)`
  *   - locked-peer guard (`yamlSchema.ts`)    → entries where `locked === true`
@@ -29,9 +36,8 @@
  * pre-existing drifts honestly:
  *   - `scheduler`: locked (React internal), but absent from both importmaps and
  *     not externalised, because the browser hoists it via react's resolved URL.
- *   - `react/jsx-runtime`: externalised by the bundler (Vite library mode
- *     emits bare imports for the automatic JSX runtime), but not in any
- *     importmap (resolved via the `react/` prefix).
+ *   - `react-dom/client`: locked, with its URL carried by `react-dom`'s
+ *     `subpathEntries` so flattening produces a single entry.
  *   - `next/*`: importmap entries point at hand-authored shims under
  *     `public/canvas-shims/`; the worker has a parallel shim set in
  *     `services/journey-worker/src/peerShims.ts` (`workerResolver: 'shim'`).
@@ -109,11 +115,31 @@ export type PeerEntry = {
   workerResolver: WorkerResolver;
   /**
    * Extra importmap entries that share this specifier's identity but appear
-   * as distinct keys in the importmap. Almost always a single trailing-
-   * slash entry that lets `react/internal-thing` resolve via prefix.
+   * as distinct keys in the importmap, such as `react-dom/client`.
    */
   subpathEntries?: Record<string, string>;
+  /**
+   * Prefixes a design system's `peers:` may not repoint, such as `react/`.
+   * They are not importmap keys. A prefix entry would send every unlisted
+   * subpath somewhere, and the only copies Statecraft has are the files
+   * listed above, so an unlisted subpath fails to resolve instead.
+   */
+  lockedPrefixes?: string[];
 };
+
+/**
+ * Address of a file Statecraft serves from the page's own origin.
+ * `vite.vendor-modules.ts` builds it from `node_modules/<name>`, and fails
+ * the build if the installed version is not `version`.
+ *
+ * Origin-relative. A frame builder makes it absolute, because a srcdoc frame
+ * resolves importmap URLs against `about:srcdoc` in WebKit (issue #221).
+ */
+export function vendorUrl(name: string, version: string, file = 'index'): string {
+  return `/vendor/${name}@${version}/${file}.js`;
+}
+
+const REACT_VERSION = '18.3.1';
 
 /**
  * React-side peers. Keep the order of this array stable: the parity script
@@ -121,31 +147,31 @@ export type PeerEntry = {
  * compare it sequentially against `index.html`.
  */
 const REACT_PEERS: PeerEntry[] = [
+  // Every /vendor/ file leaves the other vendored packages as bare imports,
+  // so react-dom and the bundle's components share the importmap's React.
+  // `react/jsx-dev-runtime` is there for development builds, such as a
+  // Vite dev server's.
   {
     specifier: 'react',
-    importmapUrl: 'https://esm.sh/react@18.3.1',
+    importmapUrl: vendorUrl('react', REACT_VERSION),
     externalSpec: 'react',
     locked: true,
     workerResolver: 'pinned-react',
-    subpathEntries: { 'react/': 'https://esm.sh/react@18.3.1/' },
+    subpathEntries: {
+      'react/jsx-dev-runtime': vendorUrl('react', REACT_VERSION, 'jsx-dev-runtime'),
+    },
+    lockedPrefixes: ['react/'],
   },
-  // The `?external=react` on `react-dom` and `react-dom/client` matters inside
-  // iframe srcdocs. Without it, esm.sh links react-dom to its own private react
-  // copy at a non-importmap URL, so `createRoot` sets the dispatcher on that
-  // copy while the bundle's components call the importmap react's hooks
-  // (`useContext is null`). The trailing-slash prefix entry cannot carry the
-  // query, hence the explicit `react-dom/client` subpath.
   {
     specifier: 'react-dom',
-    importmapUrl: 'https://esm.sh/react-dom@18.3.1?external=react',
+    importmapUrl: vendorUrl('react-dom', REACT_VERSION),
     externalSpec: 'react-dom',
     locked: true,
     workerResolver: 'worker-node',
     subpathEntries: {
-      'react-dom/': 'https://esm.sh/react-dom@18.3.1/',
-      'react-dom/client':
-        'https://esm.sh/react-dom@18.3.1/client?external=react',
+      'react-dom/client': vendorUrl('react-dom', REACT_VERSION, 'client'),
     },
+    lockedPrefixes: ['react-dom/'],
   },
   // Tracked separately for the locked-peer guard and worker-resolver
   // bookkeeping; the actual importmap URL lives in `react-dom`'s
@@ -158,11 +184,12 @@ const REACT_PEERS: PeerEntry[] = [
     workerResolver: 'worker-node',
   },
   // Vite library mode emits bare imports for the automatic JSX runtime;
-  // the daemon externalises it so the bundle stays slim. It is in no
-  // importmap, and resolves via the `react/` prefix in the browser.
+  // the daemon externalises it so the bundle stays slim. Unlocked as a row,
+  // but a design system still cannot repoint it, because it falls under the
+  // locked `react/` prefix.
   {
     specifier: 'react/jsx-runtime',
-    importmapUrl: null,
+    importmapUrl: vendorUrl('react', REACT_VERSION, 'jsx-runtime'),
     externalSpec: 'react/jsx-runtime',
     locked: false,
     workerResolver: 'worker-node',
@@ -181,31 +208,28 @@ const REACT_PEERS: PeerEntry[] = [
   },
   {
     specifier: '@emotion/react',
-    importmapUrl:
-      'https://esm.sh/@emotion/react@11.14.0?external=react,react-dom',
+    importmapUrl: vendorUrl('@emotion/react', '11.14.0'),
     externalSpec: '@emotion/react',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@emotion/styled',
-    importmapUrl:
-      'https://esm.sh/@emotion/styled@11.14.0?external=react,react-dom,@emotion/react',
+    importmapUrl: vendorUrl('@emotion/styled', '11.14.0'),
     externalSpec: '@emotion/styled',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@emotion/cache',
-    importmapUrl: 'https://esm.sh/@emotion/cache@11.14.0',
+    importmapUrl: vendorUrl('@emotion/cache', '11.14.0'),
     externalSpec: '@emotion/cache',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@ant-design/cssinjs',
-    importmapUrl:
-      'https://esm.sh/@ant-design/cssinjs@1.21.1?external=react,react-dom',
+    importmapUrl: vendorUrl('@ant-design/cssinjs', '1.21.1'),
     externalSpec: '@ant-design/cssinjs',
     locked: false,
     workerResolver: 'worker-node',
@@ -215,84 +239,77 @@ const REACT_PEERS: PeerEntry[] = [
   // has yet needed them as a declared peer).
   {
     specifier: '@ant-design/colors',
-    importmapUrl:
-      'https://esm.sh/@ant-design/colors@6.0.0?external=react,react-dom',
+    importmapUrl: vendorUrl('@ant-design/colors', '6.0.0'),
     externalSpec: null,
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@ant-design/fast-color',
-    importmapUrl:
-      'https://esm.sh/@ant-design/fast-color@2.0.6?exports=FastColor&external=react,react-dom',
+    importmapUrl: vendorUrl('@ant-design/fast-color', '2.0.6'),
     externalSpec: null,
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@rc-component/qrcode',
-    importmapUrl:
-      'https://esm.sh/@rc-component/qrcode@1.0.0?exports=QRCodeSVG,QRCodeCanvas&external=react,react-dom',
+    importmapUrl: vendorUrl('@rc-component/qrcode', '1.0.0'),
     externalSpec: null,
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@griffel/react',
-    importmapUrl:
-      'https://esm.sh/@griffel/react@1.5.27?external=react,react-dom',
+    importmapUrl: vendorUrl('@griffel/react', '1.5.27'),
     externalSpec: '@griffel/react',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'class-variance-authority',
-    importmapUrl: 'https://esm.sh/class-variance-authority@0.7.1',
+    importmapUrl: vendorUrl('class-variance-authority', '0.7.1'),
     externalSpec: 'class-variance-authority',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'clsx',
-    importmapUrl: 'https://esm.sh/clsx@2.1.1',
+    importmapUrl: vendorUrl('clsx', '2.1.1'),
     externalSpec: 'clsx',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'tailwind-merge',
-    importmapUrl: 'https://esm.sh/tailwind-merge@3.5.0',
+    importmapUrl: vendorUrl('tailwind-merge', '3.5.0'),
     externalSpec: 'tailwind-merge',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@radix-ui/react-slot',
-    importmapUrl:
-      'https://esm.sh/@radix-ui/react-slot@1.2.4?external=react,react-dom',
+    importmapUrl: vendorUrl('@radix-ui/react-slot', '1.2.4'),
     externalSpec: '@radix-ui/react-slot',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'styled-components',
-    importmapUrl:
-      'https://esm.sh/styled-components@5.3.11?external=react,react-dom',
+    importmapUrl: vendorUrl('styled-components', '5.3.11'),
     externalSpec: 'styled-components',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'styletron-react',
-    importmapUrl:
-      'https://esm.sh/styletron-react@6.1.1?external=react,react-dom',
+    importmapUrl: vendorUrl('styletron-react', '6.1.1'),
     externalSpec: 'styletron-react',
     locked: false,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'styletron-engine-atomic',
-    importmapUrl: 'https://esm.sh/styletron-engine-atomic@1.5.0',
+    importmapUrl: vendorUrl('styletron-engine-atomic', '1.5.0'),
     externalSpec: 'styletron-engine-atomic',
     locked: false,
     workerResolver: 'worker-node',
@@ -305,31 +322,28 @@ const REACT_PEERS: PeerEntry[] = [
   // the canvas crashes with `h.useContext(...) is null`.
   {
     specifier: 'react-router-dom',
-    importmapUrl:
-      'https://esm.sh/react-router-dom@7.18.7?external=react,react-dom',
+    importmapUrl: vendorUrl('react-router-dom', '7.18.7'),
     externalSpec: 'react-router-dom',
     locked: true,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'wouter',
-    importmapUrl: 'https://esm.sh/wouter@3.5.0?external=react,react-dom',
+    importmapUrl: vendorUrl('wouter', '3.5.0'),
     externalSpec: 'wouter',
     locked: true,
     workerResolver: 'worker-node',
   },
   {
     specifier: 'wouter/memory-location',
-    importmapUrl:
-      'https://esm.sh/wouter@3.5.0/memory-location?external=react,react-dom',
+    importmapUrl: vendorUrl('wouter', '3.5.0', 'memory-location'),
     externalSpec: 'wouter/memory-location',
     locked: true,
     workerResolver: 'worker-node',
   },
   {
     specifier: '@tanstack/react-router',
-    importmapUrl:
-      'https://esm.sh/@tanstack/react-router@1.168.21?external=react,react-dom',
+    importmapUrl: vendorUrl('@tanstack/react-router', '1.168.21'),
     externalSpec: '@tanstack/react-router',
     locked: true,
     workerResolver: 'worker-node',
@@ -379,15 +393,21 @@ const REACT_PEERS: PeerEntry[] = [
  */
 export const DEFAULT_VUE_VERSION = '3.5.47';
 
-/** esm.sh URL for the in-browser Vue 3 runtime+compiler bundle at `version`. */
-export function vueEsmUrl(version: string): string {
-  return `https://esm.sh/vue@${version}/dist/vue.esm-browser.prod.js`;
+/**
+ * Address of Statecraft's own Vue 3 runtime with the template compiler
+ * (`vue/dist/vue.esm-browser.prod.js`) at `version`, or `null` when
+ * Statecraft has no copy of that version. Only `DEFAULT_VUE_VERSION` ships.
+ */
+export function vueRuntimeUrl(version: string): string | null {
+  return version === DEFAULT_VUE_VERSION ? vendorUrl('vue', version) : null;
 }
 
-/** esm.sh URL for `@vue/shared` at `version`. */
-export function vueSharedEsmUrl(version: string): string {
-  return `https://esm.sh/@vue/shared@${version}`;
+/** Address of Statecraft's own `@vue/shared` at `version`, or `null`. */
+export function vueSharedUrl(version: string): string | null {
+  return version === DEFAULT_VUE_VERSION ? vendorUrl('@vue/shared', version) : null;
 }
+
+const DEFAULT_VUE_RUNTIME = vendorUrl('vue', DEFAULT_VUE_VERSION);
 
 /**
  * Vue-side peers. CSS-in-JS for Vue is rare in the wild (Naive UI uses a plain
@@ -408,7 +428,7 @@ export function vueSharedEsmUrl(version: string): string {
 const VUE_PEERS: PeerEntry[] = [
   {
     specifier: 'vue',
-    importmapUrl: vueEsmUrl(DEFAULT_VUE_VERSION),
+    importmapUrl: DEFAULT_VUE_RUNTIME,
     externalSpec: 'vue',
     locked: true,
     workerResolver: 'pinned-vue',
@@ -426,7 +446,7 @@ const VUE_PEERS: PeerEntry[] = [
     // `@vue/shared` inlined at one version beside a `vue` pinned at another is
     // a mismatch nothing would report.
     specifier: '@vue/shared',
-    importmapUrl: vueSharedEsmUrl(DEFAULT_VUE_VERSION),
+    importmapUrl: vendorUrl('@vue/shared', DEFAULT_VUE_VERSION),
     externalSpec: '@vue/shared',
     locked: true,
     workerResolver: 'worker-node',
@@ -445,14 +465,14 @@ const VUE_PEERS: PeerEntry[] = [
     // repointing `vue` itself would. It read `locked: false` until issue #276,
     // which was harmless only because no consumer honoured `locked` at all.
     specifier: '@vue/runtime-core',
-    importmapUrl: vueEsmUrl(DEFAULT_VUE_VERSION),
+    importmapUrl: DEFAULT_VUE_RUNTIME,
     externalSpec: '@vue/runtime-core',
     locked: true,
     workerResolver: 'pinned-vue',
   },
   {
     specifier: '@vue/runtime-dom',
-    importmapUrl: vueEsmUrl(DEFAULT_VUE_VERSION),
+    importmapUrl: DEFAULT_VUE_RUNTIME,
     externalSpec: '@vue/runtime-dom',
     locked: true,
     workerResolver: 'pinned-vue',
@@ -494,13 +514,13 @@ export function buildImportmapEntries(
 /**
  * Importmap keys a design system may never repoint, for the framework given.
  *
- * A locked `PeerEntry` contributes its own specifier AND every key in its
- * `subpathEntries`. The trailing-slash keys (`react/`, `react-dom/`) are
- * *prefixes*, and they have to be matched as such: `react/jsx-runtime` is
- * carried as its own `PeerEntry` with `locked: false` (it is tracked for the
- * externals list, and resolves in the browser via the `react/` prefix), so an
- * exact-match check would let a design system repoint it and load a second
- * React — the precise failure the locked list exists to prevent.
+ * A locked `PeerEntry` contributes its own specifier, every key in its
+ * `subpathEntries` and every one of its `lockedPrefixes`. The prefixes
+ * (`react/`, `react-dom/`) have to be matched as prefixes:
+ * `react/jsx-runtime` is carried as its own `PeerEntry` with `locked: false`
+ * (it is tracked for the externals list), so an exact-match check would let a
+ * design system repoint it and load a second React — the precise failure the
+ * locked list exists to prevent.
  */
 function lockedImportmapKeys(framework: 'react' | 'vue'): {
   exact: Set<string>;
@@ -511,10 +531,12 @@ function lockedImportmapKeys(framework: 'react' | 'vue'): {
   for (const entry of HOST_PEERS[framework]) {
     if (!entry.locked) continue;
     exact.add(entry.specifier);
+    const own = entry.lockedPrefixes ?? [];
     for (const key of Object.keys(entry.subpathEntries ?? {})) {
       if (key.endsWith('/')) prefixes.push(key);
-      else exact.add(key);
+      else if (!own.some((p) => key.startsWith(p))) exact.add(key);
     }
+    prefixes.push(...own);
   }
   return { exact, prefixes };
 }
@@ -657,6 +679,23 @@ export function buildFrameImportmapEntries(
 }
 
 /**
+ * Make every origin-relative importmap URL (`/vendor/...`, `/canvas-shims/...`)
+ * absolute on `origin`. A srcdoc frame resolves importmap URLs against
+ * `about:srcdoc` in WebKit, where an origin-relative one does not resolve
+ * (issue #221).
+ */
+export function absoluteImportmapUrls(
+  imports: Record<string, string>,
+  origin: string,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [specifier, url] of Object.entries(imports)) {
+    out[specifier] = url.startsWith('/') && !url.startsWith('//') ? origin + url : url;
+  }
+  return out;
+}
+
+/**
  * Point the importmap at the packages a bundle provides itself.
  *
  * A bundle built with the design system's own bundler ships its own React
@@ -664,8 +703,10 @@ export function buildFrameImportmapEntries(
  * the host pins, locked ones included: the lock exists so a frame has exactly
  * one React, and the bundle's React is the one its components already use.
  *
- * The `react/` and `react-dom/` prefix entries go too. Left in place, any
- * subpath the bundle does not provide would load a second React from esm.sh.
+ * A prefix key under a provided specifier, such as `react/`, goes too. Left
+ * in place, any subpath the bundle does not provide would load a second
+ * React. Host subpath files that stay, such as `react/jsx-dev-runtime`, import
+ * `react` as a bare specifier, so they reach the bundle's React.
  */
 export function applyOwnPeers(
   imports: Record<string, string>,

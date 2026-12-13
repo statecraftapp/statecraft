@@ -38,6 +38,7 @@ import {
 } from '../src/adapters/hostPeers.ts';
 import { computeBaseExternals } from '../src/adapters/resolverShared.ts';
 import { LOCKED_PEER_SPECIFIERS } from '../src/adapters/yamlSchema.ts';
+import { buildVendorModules } from '../vite.vendor-modules.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
@@ -279,14 +280,12 @@ function resolvesInImportmap(spec: string, imports: Record<string, string>): boo
 async function liveExportNames(url: string, depth = 0): Promise<Set<string>> {
   const out = new Set<string>();
   if (depth > 4) throw new Error(`${url}: star re-exports deeper than 4 hops`);
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const ast = parse(await res.text(), { sourceType: 'module', errorRecovery: true });
+  const ast = parse(await pinBody(url), { sourceType: 'module', errorRecovery: true });
   for (const node of ast.program.body) {
     if (node.type === 'ExportDefaultDeclaration') {
       out.add('default');
     } else if (node.type === 'ExportAllDeclaration') {
-      for (const n of await liveExportNames(new URL(node.source.value, url).toString(), depth + 1)) {
+      for (const n of await liveExportNames(starTarget(node.source.value, url), depth + 1)) {
         out.add(n);
       }
     } else if (node.type === 'ExportNamedDeclaration') {
@@ -310,6 +309,36 @@ async function liveExportNames(url: string, depth = 0): Promise<Set<string>> {
     }
   }
   return out;
+}
+
+/**
+ * The source of a pin. A `/vendor/` file is built here from node_modules, the
+ * same way the editor build makes it, so checking it needs no network. Any
+ * other URL is fetched.
+ */
+async function pinBody(url: string): Promise<string> {
+  if (url.startsWith('/vendor/')) {
+    const body = (await buildVendorModules()).get(url);
+    if (body === undefined) throw new Error('no such /vendor/ file');
+    return body;
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.text();
+}
+
+/** Where `export * from '<source>'` in the pin at `base` leads. */
+function starTarget(source: string, base: string): string {
+  if (base.startsWith('/vendor/') && !source.startsWith('.') && !source.startsWith('/')) {
+    const imports = { ...buildImportmapEntries('react'), ...buildImportmapEntries('vue') };
+    return resolveInImportmap(source, imports) ?? source;
+  }
+  return new URL(source, base.startsWith('/') ? `http://vendor.invalid${base}` : base).toString().replace('http://vendor.invalid', '');
+}
+
+/** A pin that can be checked without the network. */
+function isLocalPin(url: string): boolean {
+  return url.startsWith('/vendor/');
 }
 
 /** The same resolution, returning the URL — Check 6c needs to fetch it. */
@@ -341,9 +370,9 @@ for (const framework of ['react', 'vue'] as const) {
 // export no `default`, so that a bundle default-importing one gets a
 // `external_default_import` build warning. The list is a claim about the URL
 // the importmap resolves to rather than about the npm package: most of these
-// ship a CommonJS build Node would hand you as a default. What matters is that
-// esm.sh serves the pin as `export * from …`, and a star re-export never
-// carries `default`. A claim like that rots silently, so verify it.
+// ship a CommonJS build Node would hand you as a default. What matters is
+// whether the pinned file exports one. A claim like that rots silently, so
+// verify it.
 
 const rustNoDefault = extractRustList('EXTERNALS_WITHOUT_DEFAULT_EXPORT', bundlerRs);
 
@@ -400,33 +429,31 @@ for (const framework of ['react', 'vue'] as const) {
   }
 }
 
-// 6c (network, opt-in): the esm.sh claims. Skipped by default so `npm run
-// check` stays offline, but printed when skipped so the absence is visible
-// rather than silent. Same precedent as the `#[ignore]`d network test in
-// daemon/core/src/validator.rs.
+// 6c: the claims about every other pin. A `/vendor/` file is built here from
+// node_modules, so it is checked on every run. A pin on another site needs the
+// network, so it is checked only with --network, and the skip is printed so
+// the absence is visible rather than silent.
 const wantNetwork =
   process.argv.includes('--network') || process.env.STATECRAFT_PEER_PARITY_NETWORK === '1';
-if (!wantNetwork) {
-  console.log('↷ EXTERNALS_WITHOUT_DEFAULT_EXPORT ↔ esm.sh pins (skipped: pass --network)');
-} else {
+{
   // Iterate the externalised specifiers and resolve each through the importmap
   // the way a browser does, rather than iterating the importmap's own keys.
-  // `react/jsx-runtime` is the case that forces this: it is externalised, so a
-  // bundle can import it, but it carries no key of its own and is covered by
-  // the `react/` prefix, so keyed iteration skips it silently.
   const checked = new Set<string>();
+  const skipped: string[] = [];
   for (const framework of ['react', 'vue'] as const) {
     const imports = buildImportmapEntries(framework);
     for (const spec of allExternalised) {
       if (checked.has(spec)) continue;
       const url = resolveInImportmap(spec, imports);
-      if (url === null || !url.startsWith('http')) continue;
+      if (url === null || url.startsWith('/canvas-shims/')) continue;
+      if (!isLocalPin(url) && !wantNetwork) {
+        skipped.push(spec);
+        continue;
+      }
       checked.add(spec);
       let hasDefault: boolean;
       try {
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        hasDefault = bodyHasDefaultExport(await res.text());
+        hasDefault = bodyHasDefaultExport(await pinBody(url));
       } catch (err) {
         failures.push(`could not fetch pin for ${spec}`);
         console.log(`✗ ${spec}: could not fetch ${url} — ${(err as Error).message}`);
@@ -443,6 +470,9 @@ if (!wantNetwork) {
         console.log(`✓ ${spec}: pin ${hasDefault ? 'has' : 'has no'} default export, as listed`);
       }
     }
+  }
+  if (skipped.length > 0) {
+    console.log(`↷ EXTERNALS_WITHOUT_DEFAULT_EXPORT ↔ remote pins (skipped: pass --network): ${skipped.join(', ')}`);
   }
 }
 
@@ -510,23 +540,26 @@ if (!wantNetwork) {
   }
 }
 
-// 7c (network, opt-in): re-fetch each pin and compare the whole name list.
+// 7c: rebuild or re-fetch each pin and compare the whole name list. `/vendor/`
+// files are checked on every run, pins on another site only with --network.
 //
-// This follows `export *` and 6c deliberately does not. Our `vue` pin is one
-// `export * from '<hashed>'` line. A star re-export never carries `default`,
-// which is issue #262's mechanism, so the default question stops at the first
-// module. Named exports do propagate through a star, so the name question keeps
-// going. The two questions need different rules.
-if (!wantNetwork) {
-  console.log('↷ peerExports.json ↔ live pins (skipped: pass --network)');
-} else {
+// This follows `export *` and 6c deliberately does not. A star re-export never
+// carries `default`, which is issue #262's mechanism, so the default question
+// stops at the first module. Named exports do propagate through a star, so
+// the name question keeps going. The two questions need different rules.
+{
   const seen = new Set<string>();
+  const skipped: string[] = [];
   for (const framework of ['react', 'vue'] as const) {
     const imports = buildImportmapEntries(framework);
     for (const [spec, recorded] of Object.entries(peerExports as Record<string, string[]>)) {
       if (seen.has(spec)) continue;
       const url = resolveInImportmap(spec, imports);
-      if (url === null || !url.startsWith('http')) continue;
+      if (url === null || url.startsWith('/canvas-shims/')) continue;
+      if (!isLocalPin(url) && !wantNetwork) {
+        skipped.push(spec);
+        continue;
+      }
       seen.add(spec);
       try {
         const live = await liveExportNames(url);
@@ -546,6 +579,9 @@ if (!wantNetwork) {
         console.log(`✗ ${spec}: could not fetch ${url} — ${(err as Error).message}`);
       }
     }
+  }
+  if (skipped.length > 0) {
+    console.log(`↷ peerExports.json ↔ remote pins (skipped: pass --network): ${skipped.join(', ')}`);
   }
 }
 
@@ -650,7 +686,7 @@ diffSets(
 // ---------------------------------------------------------------------------
 // A bundle that provides its own React replaces the host's pins, locked ones
 // included, and removes the prefix keys so no subpath can still load React
-// from esm.sh. See `applyOwnPeers` in `src/adapters/hostPeers.ts`.
+// from the host copy. See `applyOwnPeers` in `src/adapters/hostPeers.ts`.
 {
   const OWN = 'https://canvas.example/api/ds-assets/ds/hash/peers/';
   const merged = buildFrameImportmapEntries(
@@ -670,10 +706,10 @@ diffSets(
     bad.push('`react-dom/client` is not the bundle\'s own file');
   }
   for (const prefix of ['react/', 'react-dom/']) {
-    if (prefix in merged) bad.push(`prefix key \`${prefix}\` survived, so a subpath could load esm.sh React`);
+    if (prefix in merged) bad.push(`prefix key \`${prefix}\` survived, so a subpath could load the host React`);
   }
-  const esmReact = Object.entries(merged).filter(([, url]) => /esm\.sh\/react(-dom)?@/.test(url));
-  for (const [key, url] of esmReact) bad.push(`\`${key}\` still points at esm.sh React: ${url}`);
+  const hostReact = Object.entries(merged).filter(([, url]) => /\/vendor\/react(-dom)?@[^/]+\/(index|client|jsx-runtime)\.js$/.test(url));
+  for (const [key, url] of hostReact) bad.push(`\`${key}\` still points at the host React: ${url}`);
   if (merged['react-live'] !== 'https://canvas.example/canvas-runtime/react-live.mjs') {
     bad.push('`react-live` lost its frame-only pin');
   }
