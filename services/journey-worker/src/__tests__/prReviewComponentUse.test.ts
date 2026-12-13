@@ -42,6 +42,24 @@ test('a component is changed when a changed file is named after it', () => {
   assert.equal(changed.has('IconButton'), false);
 });
 
+test('style, story and module files count for their component', () => {
+  const changed = changedComponents(
+    ['Button', 'Card.Header', 'Badge', 'Tag'],
+    ['src/Button.module.css', 'src/CardHeader.tsx', 'src/Badge.styled.ts', 'src/Tag.css.ts'],
+  );
+  assert.deepEqual(changed.get('Button'), ['src/Button.module.css']);
+  // A dotted tag matches its squashed full name as well as its first part.
+  assert.deepEqual(changed.get('Card.Header'), ['src/CardHeader.tsx']);
+  assert.deepEqual(changed.get('Badge'), ['src/Badge.styled.ts']);
+  assert.deepEqual(changed.get('Tag'), ['src/Tag.css.ts']);
+  // A different component whose name starts the same is not matched.
+  assert.equal(changedComponents(['Button'], ['src/ButtonGroup.module.css']).size, 0);
+});
+
+test('a Vue tag with a run of capitals matches the way Vue hyphenates it', () => {
+  assert.deepEqual(componentsUsedIn('<template><d-s-button /></template>', ['DSButton']), ['DSButton']);
+});
+
 test('a frame uses a component when it has its tag, in JSX or Vue kebab case', () => {
   assert.deepEqual(componentsUsedIn('<div><Button variant="primary">Save</Button></div>', ['Button', 'IconButton']), [
     'Button',

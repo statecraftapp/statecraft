@@ -44,24 +44,33 @@ function squash(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 
+/**
+ * Second extensions that mark a file as part of a component rather than a
+ * component of its own: `Button.stories.tsx`, `Button.module.css`,
+ * `Button.styled.ts`, `Button.css.ts`.
+ */
+const PART_SUFFIX = /\.(stories|story|test|spec|styles?|module|styled|css)$/i;
+
 /** The name a changed file stands for: its base name, or its folder's for `index.*`. */
 function fileComponentName(file: string): string {
-  const base = path.posix.basename(file).replace(/\.[^.]+$/, '').replace(/\.(stories|test|spec|styles?)$/i, '');
+  let base = path.posix.basename(file).replace(/\.[^.]+$/, '');
+  while (PART_SUFFIX.test(base)) base = base.replace(PART_SUFFIX, '');
   if (base.toLowerCase() === 'index') return squash(path.posix.basename(path.posix.dirname(file)));
   return squash(base);
 }
 
 /**
  * The components whose files the change touched, each with the files that
- * matched it. A dotted tag such as `Card.Header` matches on `Card`.
+ * matched it. A dotted tag such as `Card.Header` matches on `Card` and on
+ * `CardHeader`.
  */
 export function changedComponents(tagNames: string[], changedFiles: string[]): Map<string, string[]> {
   const byName = new Map<string, string[]>();
   const fileNames = changedFiles.map((f) => ({ file: f, name: fileComponentName(f) }));
   for (const tag of tagNames) {
-    const key = squash(tag.split('.')[0] ?? tag);
-    if (!key) continue;
-    const files = fileNames.filter((f) => f.name === key).map((f) => f.file);
+    const keys = new Set([squash(tag.split('.')[0] ?? tag), squash(tag)].filter(Boolean));
+    if (keys.size === 0) continue;
+    const files = fileNames.filter((f) => keys.has(f.name)).map((f) => f.file);
     if (files.length > 0) byName.set(tag, files);
   }
   return byName;
@@ -71,6 +80,11 @@ function kebab(name: string): string {
   return name.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase();
 }
 
+/** Vue's own `hyphenate`: a hyphen before every capital but the first. `DSButton` is `d-s-button`. */
+function vueHyphenate(name: string): string {
+  return name.replace(/\B([A-Z])/g, '-$1').toLowerCase();
+}
+
 function escapeRe(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -78,7 +92,7 @@ function escapeRe(s: string): string {
 /** The tags from `tagNames` that the frame code uses as elements. */
 export function componentsUsedIn(code: string, tagNames: string[]): string[] {
   return tagNames.filter((tag) => {
-    const forms = new Set([tag, kebab(tag)]);
+    const forms = new Set([tag, kebab(tag), vueHyphenate(tag)]);
     return [...forms].some((form) => new RegExp(`<${escapeRe(form)}(?=[\\s/>])`).test(code));
   });
 }
