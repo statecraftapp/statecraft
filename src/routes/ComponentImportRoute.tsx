@@ -23,6 +23,11 @@ import { errorBeyondStatus, failedBuildStatus, firstLine } from '../components/i
 import { runWasCancelled } from '../../convex/lib/runCancel';
 import { OutboundRunView } from '../components/outbound/OutboundRunView';
 import { buildRunPhases, runStatusFromPhases } from '../components/outbound/runStepper';
+import {
+  COMPONENT_IMPORT_STEPS,
+  FOLDER_CONNECTION_PHASES,
+  componentImportStep,
+} from '../components/imports/componentImportSteps';
 import { Button, Icon, IconTile, Notice, Page, Row, Stack, Text, TextLink, type RunFact } from '../ui';
 import { useErrorState } from '../hooks/useErrorState';
 import {
@@ -33,44 +38,12 @@ import {
   serveFolderForDesignSystem,
 } from '../lib/folderImport';
 
-/** Failure phases that mean "we couldn't reach your machine", not "the code was wrong". */
-const FOLDER_CONNECTION_PHASES = new Set([
-  'folder_connect_failed',
-  'folder_relay_unconfigured',
-  'folder_missing_attempt',
-]);
-
-const ORDER = ['prepare', 'locate', 'build', 'ready'];
 const LABELS: Record<string, string> = {
   prepare: 'Prepare',
   locate: 'Find the component',
   build: 'Rebuild as frames',
   ready: 'Done',
 };
-
-/**
- * Like the preview build, this table's `status` is coarse (`queued → building →
- * idle`) and all the detail rides `currentPhase`, so this reads the phase first
- * and uses `status` only for the terminals. Driving it off `status` would pin
- * the ribbon to one dot for the whole run.
- */
-function phaseKeyFor(status: string, currentPhase?: string): string {
-  if ((status === 'idle' || status === 'done') && currentPhase !== 'cancelled') return 'ready';
-  if (currentPhase && FOLDER_CONNECTION_PHASES.has(currentPhase)) return 'prepare';
-  switch (currentPhase) {
-    case 'connecting_folder':
-    case 'cloning_repo':
-      return 'prepare';
-    case 'locating_component':
-      return 'locate';
-    case 'component_located':
-    case 'inlining':
-    case 'project_minted':
-      return 'build';
-    default:
-      return status === 'queued' ? 'prepare' : 'build';
-  }
-}
 
 /** Phase → one plain sentence, matching the preview run page's treatment. */
 const PHASE_LABEL: Record<string, string> = {
@@ -151,9 +124,9 @@ function RunDetail({
     failed && !!run.currentPhase && FOLDER_CONNECTION_PHASES.has(run.currentPhase);
 
   const phases = buildRunPhases({
-    order: ORDER,
+    order: COMPONENT_IMPORT_STEPS,
     labels: LABELS,
-    currentKey: phaseKeyFor(run.status, run.currentPhase),
+    currentKey: componentImportStep(run.status, run.currentPhase, turns),
     failed: failed || cancelled,
     sublabel: run.status === 'cancel_requested' ? 'cancelling' : undefined,
   });

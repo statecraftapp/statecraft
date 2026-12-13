@@ -35,6 +35,40 @@ export async function cancelRequested(
   return status?.status === 'cancel_requested';
 }
 
+/** How often `watchForCancel` asks whether the user cancelled. */
+export const CANCEL_POLL_MS = 2000;
+
+/**
+ * Ask every `intervalMs` whether the user cancelled the run, and abort the
+ * returned signal when they have. For a step that cannot check by itself,
+ * such as a clone. Call `stop` when the step ends.
+ */
+export function watchForCancel(
+  client: Pick<CancelClient, 'getRunStatus'>,
+  serviceToken: string,
+  runId: Id<'runs'>,
+  intervalMs = CANCEL_POLL_MS,
+): { signal: AbortSignal; stop: () => void } {
+  const controller = new AbortController();
+  let polling = false;
+  const timer = setInterval(() => {
+    if (polling || controller.signal.aborted) return;
+    polling = true;
+    void cancelRequested(client, serviceToken, runId)
+      .then((cancelled) => {
+        if (!cancelled) return;
+        log.info('component-import cancel seen during a step; stopping it', { runId: String(runId) });
+        clearInterval(timer);
+        controller.abort();
+      })
+      .finally(() => {
+        polling = false;
+      });
+  }, intervalMs);
+  timer.unref?.();
+  return { signal: controller.signal, stop: () => clearInterval(timer) };
+}
+
 /**
  * Ends the run as cancelled: status `idle`, phase `cancelled`, which the run
  * page shows as "Cancelled." with no error.

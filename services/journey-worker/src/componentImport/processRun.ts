@@ -55,7 +55,7 @@ import { LocalAgentStoppedError } from '../localAgentBridge.js';
 import { locateComponentSource } from './locate.js';
 import { recordFailure } from '../failRun.js';
 import { isCancelStateError } from '../convexClient.js';
-import { cancelRequested, endCancelled } from './cancel.js';
+import { cancelRequested, endCancelled, watchForCancel } from './cancel.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
 import {
   buildComponentInlineSystemPrompt,
@@ -172,8 +172,8 @@ export async function processComponentImportRun(
 
   const mutator = new ProjectMutator(client, serviceToken, runId, runSurfaceMutatorApi(base.api.componentImports));
   try {
-    // The clone can take a minute or more. Stop here if the user cancelled
-    // during it.
+    // A cancel that came during a step that does not watch for one, such as
+    // a folder connection, ends the run here.
     if (await cancelRequested(client, serviceToken, runId)) {
       await endCancelled(client, serviceToken, runId, turnIndex);
       return;
@@ -183,6 +183,13 @@ export async function processComponentImportRun(
     await client.updateRun(serviceToken, runId, {
       status: 'building',
       currentPhase: 'locating_component',
+    });
+    // Recorded so a run cancelled from here on shows which step it reached.
+    await client.appendTurn(serviceToken, runId, {
+      turnIndex: turnIndex.next++,
+      role: 'system',
+      kind: 'phase',
+      content: JSON.stringify({ phase: 'locating_component' }),
     });
     const located = await locateComponentSource(source, run.componentName);
     if (!located) {
@@ -440,12 +447,16 @@ async function resolveSource(
       `Couldn't get access to ${target.host}/${target.repoPath}: ${String(err)}`);
     return null;
   }
+  // A large repository takes a minute or more to clone. A cancel stops git
+  // straight away rather than after the clone.
+  const cancelWatch = watchForCancel(client, serviceToken, runId);
   try {
     const cloned = await shallowCloneRepo({
       ...target,
       ref: run.repoSource.ref,
       credential: credentialFrom(credentialResult),
       runId: `component-${run._id}`,
+      signal: cancelWatch.signal,
     });
     for (const note of cloned.notes ?? []) {
       await client.appendTurn(serviceToken, runId, {
@@ -469,9 +480,15 @@ async function resolveSource(
     }
     return { source: new LocalFsSource(folder.abs), cleanup: cloned.cleanup, folder: folder.rel };
   } catch (err) {
+    if (err instanceof RepoCloneError && err.kind === 'cancelled') {
+      await endCancelled(client, serviceToken, runId, turnIndex);
+      return null;
+    }
     const message = err instanceof RepoCloneError ? err.message : `Clone failed: ${String(err)}`;
     await fail(client, serviceToken, runId, turnIndex, 'clone_failed', message);
     return null;
+  } finally {
+    cancelWatch.stop();
   }
 }
 

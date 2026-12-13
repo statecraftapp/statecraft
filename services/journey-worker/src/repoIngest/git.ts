@@ -40,6 +40,7 @@ import { promises as fs } from 'node:fs';
 import { lookup } from 'node:dns/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import {
   buildCloneUrl,
@@ -158,7 +159,34 @@ export type CloneErrorKind =
   | 'ref_not_found'
   | 'network'
   | 'blocked_host'
+  | 'cancelled'
   | 'unknown';
+
+/** What a clone stopped by a cancel throws. */
+export const CLONE_CANCELLED_MESSAGE = 'The clone stopped because the run was cancelled.';
+
+function cloneCancelled(): RepoCloneError {
+  return new RepoCloneError(CLONE_CANCELLED_MESSAGE, 'cancelled');
+}
+
+function isCloneCancelled(err: unknown): boolean {
+  return err instanceof RepoCloneError && err.kind === 'cancelled';
+}
+
+/**
+ * The signal that stops every git process started inside `withGitAbortSignal`.
+ * Carried this way so each helper that runs git does not need a parameter.
+ */
+const gitAbortSignal = new AsyncLocalStorage<AbortSignal>();
+
+/**
+ * Run `fn` so that a git process it starts is stopped when `signal` aborts.
+ * The git call then rejects with a `RepoCloneError` of kind `cancelled`.
+ * Exported for tests.
+ */
+export function withGitAbortSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+  return signal ? gitAbortSignal.run(signal, fn) : fn();
+}
 
 export class RepoCloneError extends Error {
   constructor(
@@ -260,8 +288,18 @@ export async function shallowCloneRepo(args: {
    * it gets a clone of its own rather than the kept checkout.
    */
   useCache?: boolean;
+  /**
+   * Stops the clone. Git is stopped at once, the clone's folder is removed
+   * unless it is a kept checkout that was already there, and the call
+   * rejects with a `RepoCloneError` of kind `cancelled`.
+   */
+  signal?: AbortSignal;
 }): Promise<ClonedRepo> {
-  const { host, repoPath, ref, credential, runId, useCache = true } = args;
+  return withGitAbortSignal(args.signal, () => cloneRepo(args));
+}
+
+async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<ClonedRepo> {
+  const { host, repoPath, ref, credential, runId, useCache = true, signal } = args;
   const hadToken = !!credential?.accessToken;
 
   // Shape checks first. Git would error opaquely otherwise, and a path that
@@ -313,10 +351,15 @@ export async function shallowCloneRepo(args: {
       await updateCachedCheckout(cached.dir, { cloneUrl, canonicalUrl, ref, tokenOpts, notes });
     } catch (err) {
       await cached.release();
+      if (isCloneCancelled(err)) throw err;
       const e = err as { stderr?: string };
       throw classifyCloneError(e.stderr ?? String(err), { host, ref, hadToken });
     }
     const submodules = await initSubmodules(cached.dir);
+    if (signal?.aborted) {
+      await cached.release();
+      throw cloneCancelled();
+    }
     await markWorkerCopy(cached.dir);
     return {
       repoRoot: cached.dir,
@@ -339,6 +382,7 @@ export async function shallowCloneRepo(args: {
     await freshClone(dir, { cloneUrl, canonicalUrl, ref, tokenOpts, notes });
   } catch (err) {
     await fs.rm(dir, { recursive: true, force: true });
+    if (isCloneCancelled(err)) throw err;
     const e = err as { code?: number; stderr?: string };
     const out = e.stderr ?? String(err);
     throw classifyCloneError(out, { host, ref, hadToken });
@@ -356,6 +400,10 @@ export async function shallowCloneRepo(args: {
   // (private, ssh-only, dead URL) leaves the clone intact and the run
   // continues.
   const submodules = await initSubmodules(dir);
+  if (signal?.aborted) {
+    await fs.rm(dir, { recursive: true, force: true });
+    throw cloneCancelled();
+  }
   await markWorkerCopy(dir);
 
   return {
@@ -472,6 +520,8 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
       await runGit(['-C', dir, 'clean', '-ffdxq', ...(keepDeps ? ['-e', 'node_modules'] : [])], undefined);
       return;
     } catch (err) {
+      // A cancelled fetch leaves the kept checkout as it was.
+      if (isCloneCancelled(err)) throw err;
       const stderr = (err as { stderr?: string }).stderr ?? '';
       // The host refused or the ref is missing: a fresh clone would fail the
       // same way, so report it as it is.
@@ -482,7 +532,13 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
   }
   await fs.rm(dir, { recursive: true, force: true });
   await fs.mkdir(dir, { recursive: true });
-  await freshClone(dir, urls);
+  try {
+    await freshClone(dir, urls);
+  } catch (err) {
+    // Half a clone is no use to the next run.
+    if (isCloneCancelled(err)) await fs.rm(dir, { recursive: true, force: true });
+    throw err;
+  }
 }
 
 // A repo with hundreds of submodules would spend the run's whole clock in git.
@@ -700,9 +756,14 @@ export function gitEnv(env: NodeJS.ProcessEnv = process.env, local = isLocalSing
 }
 
 function runGit(args: string[], cwd: string | undefined): Promise<string> {
+  const signal = gitAbortSignal.getStore();
+  if (signal?.aborted) return Promise.reject(cloneCancelled());
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, {
       cwd,
+      // Stops git when the run is cancelled. Node sends SIGTERM, and git
+      // stops the helpers it started for the transfer.
+      signal,
       // Do not leak the worker's outer env to git: PATH and HOME, plus the
       // user's own git credentials in Local mode.
       env: gitEnv(),
@@ -712,9 +773,13 @@ function runGit(args: string[], cwd: string | undefined): Promise<string> {
     let stderr = '';
     child.stdout.on('data', (b) => { stdout += b.toString(); });
     child.stderr.on('data', (b) => { stderr += b.toString(); });
-    child.on('error', (err) => reject(Object.assign(err, { stderr })));
+    child.on('error', (err) => {
+      if (signal?.aborted) reject(cloneCancelled());
+      else reject(Object.assign(err, { stderr }));
+    });
     child.on('close', (code) => {
-      if (code === 0) resolve(stdout);
+      if (signal?.aborted) reject(cloneCancelled());
+      else if (code === 0) resolve(stdout);
       else reject(Object.assign(new Error(`git exited ${code}`), { code, stderr }));
     });
   });
