@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { LocalAgentRunSnapshot } from '../../../lib/desktopTypes';
-import { derivePhases, deriveRunStatus } from '../localAgentRunStatus';
+import { derivePhases, deriveRunStatus, errorTitleFor } from '../localAgentRunStatus';
 
 function handoff(extra: Partial<LocalAgentRunSnapshot>): LocalAgentRunSnapshot {
   return {
@@ -40,4 +40,27 @@ test('a cancelled handoff still reads as cancelled', () => {
   assert.equal(status?.lead, 'Cancelled.');
   const phases = derivePhases(snap);
   assert.equal(phases[phases.length - 1].state, 'failed');
+});
+
+test('each import kind has its own error title', () => {
+  assert.equal(errorTitleFor('design_system_import'), 'Could not complete design system import.');
+  assert.equal(errorTitleFor(undefined), 'Could not complete design system import.');
+  assert.equal(errorTitleFor('component_import'), 'Could not complete component import.');
+  assert.equal(errorTitleFor('journey_import'), 'Could not complete journey import.');
+});
+
+test('a failed fetch shows the headline with no detail after it', () => {
+  const snap = handoff({
+    taskKind: 'design_system_import',
+    repoUrl: 'git@github.com:acme/ui.git',
+    state: 'failed',
+    phase: 'fetch',
+    headline: 'Could not fetch the repository.',
+    detail: undefined,
+  });
+  assert.deepEqual(deriveRunStatus(snap, 'unused'), {
+    tone: 'error',
+    lead: 'Could not fetch the repository.',
+    text: undefined,
+  });
 });

@@ -342,6 +342,29 @@ async fn run_git_step(
     Ok(())
 }
 
+/// End a run whose repository fetch stopped, by a cancel or an error.
+///
+/// The fetch shows git's latest progress line as the run's detail. It is
+/// cleared here: after a failure it is the last line of git's error, such as
+/// "and the repository exists.", which the page would show after the headline.
+/// The whole error is in `error`.
+fn mark_fetch_ended(snap: &mut LocalAgentRunSnapshot, cancelled: bool, url: &str, err: &anyhow::Error) {
+    snap.state = if cancelled { LocalAgentRunState::Cancelled } else { LocalAgentRunState::Failed };
+    snap.headline = if cancelled {
+        "Cancelled.".to_string()
+    } else {
+        "Could not fetch the repository.".to_string()
+    };
+    snap.detail = None;
+    snap.error = (!cancelled).then(|| {
+        format!(
+            "Check the address, and that Git on this computer can sign in to {url}.\n\n{}",
+            format!("{err:#}").trim()
+        )
+    });
+    snap.updated_at_ms = now_ms();
+}
+
 /// Clone the repository into `dir`, or bring an earlier clone up to date on
 /// the branch asked for. Git refuses rather than overwrite uncommitted changes.
 async fn fetch_repo(
@@ -1191,19 +1214,7 @@ pub fn start(
             {
                 let cancelled = *cancel_rx.borrow();
                 let mut snap = lock_recover(&snap_for_task);
-                snap.state = if cancelled { LocalAgentRunState::Cancelled } else { LocalAgentRunState::Failed };
-                snap.headline = if cancelled {
-                    "Cancelled.".to_string()
-                } else {
-                    "Could not fetch the repository.".to_string()
-                };
-                snap.error = (!cancelled).then(|| {
-                    format!(
-                        "Check the address, and that Git on this computer can sign in to {url}.\n\n{}",
-                        format!("{err:#}").trim()
-                    )
-                });
-                snap.updated_at_ms = now_ms();
+                mark_fetch_ended(&mut snap, cancelled, url, &err);
                 let out = snap.clone();
                 drop(snap);
                 if let Some(cb) = on_update.as_ref() {
@@ -3645,6 +3656,34 @@ mod tests {
             .expect("the cancel was noticed")
             .expect("a cancel was sent");
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_fetch_shows_only_the_headline_and_the_whole_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::DesignSystemImport)));
+        let (_tx, mut rx) = watch::channel(false);
+        let url = tmp.path().join("no-such-repo").display().to_string();
+        let err = fetch_repo(&url, None, &tmp.path().join("clone"), &snapshot, &mut rx, None)
+            .await
+            .expect_err("there is no repository to clone");
+        let mut snap = lock_recover(&snapshot).clone();
+        assert!(snap.detail.is_some(), "git's last line was the detail during the fetch");
+        mark_fetch_ended(&mut snap, false, &url, &err);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+        assert_eq!(snap.headline, "Could not fetch the repository.");
+        assert_eq!(snap.detail, None);
+        assert!(snap.error.as_deref().unwrap().starts_with("Check the address"), "{:?}", snap.error);
+    }
+
+    #[test]
+    fn a_cancelled_fetch_has_no_error() {
+        let mut snap = blank_snapshot(LocalAgentTaskKind::DesignSystemImport);
+        snap.detail = Some("Receiving objects: 40%".to_string());
+        mark_fetch_ended(&mut snap, true, "https://github.com/acme/ui", &anyhow::anyhow!("Cancelled."));
+        assert_eq!(snap.state, LocalAgentRunState::Cancelled);
+        assert_eq!(snap.detail, None);
+        assert_eq!(snap.error, None);
     }
 
     #[tokio::test]

@@ -3,7 +3,6 @@ import { ClaudeMark, CursorMark } from '../icons/AgentMarks';
 import type {
   LocalAgentActivity,
   LocalAgentRunSnapshot,
-  LocalAgentTaskKind,
 } from '../../lib/desktopTypes';
 import {
   ActivityLog,
@@ -17,22 +16,7 @@ import {
   type ActivityEntry,
   type IconName,
 } from '../../ui';
-import { derivePhases, deriveRunStatus } from './localAgentRunStatus';
-
-function errorTitleFor(taskKind?: LocalAgentTaskKind): string {
-  switch (taskKind) {
-    case 'journey_import':
-      return 'Could not complete journey import.';
-    case 'handoff_plan':
-      return 'Could not generate implementation plan.';
-    case 'handoff_code':
-      return 'Could not complete code handoff.';
-    case 'component_edits':
-      return 'Could not apply component edits.';
-    default:
-      return 'Could not complete component import.';
-  }
-}
+import { derivePhases, deriveRunStatus, errorTitleFor } from './localAgentRunStatus';
 
 const VALID_ICONS = new Set<string>([
   'check',

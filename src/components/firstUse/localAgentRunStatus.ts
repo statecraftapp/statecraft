@@ -53,6 +53,37 @@ export function phaseOrderFor(
   }
 }
 
+/** The title of the notice that shows a failed run's error. */
+export function errorTitleFor(taskKind?: LocalAgentTaskKind): string {
+  switch (taskKind) {
+    case 'design_system_import':
+    case undefined:
+      return 'Could not complete design system import.';
+    case 'journey_import':
+      return 'Could not complete journey import.';
+    case 'handoff_plan':
+      return 'Could not generate implementation plan.';
+    case 'handoff_code':
+      return 'Could not complete code handoff.';
+    case 'component_edits':
+      return 'Could not apply component edits.';
+    case 'component_import':
+      return 'Could not complete component import.';
+    case 'editor_chat':
+      return 'Could not complete the request.';
+    case 'trace':
+      return 'Could not complete the trace.';
+    case 'figma_import':
+      return 'Could not complete Figma import.';
+    case 'proposal':
+      return 'Could not complete the proposal.';
+    case 'export':
+      return 'Could not complete the export.';
+    case 'pr_review':
+      return 'Could not complete the pull request review.';
+  }
+}
+
 function succeededLeadFor(taskKind?: LocalAgentTaskKind): string {
   switch (taskKind) {
     case 'journey_import':
