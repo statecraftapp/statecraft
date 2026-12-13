@@ -187,9 +187,19 @@ fn volta_list_has(output: &str, version: &str) -> bool {
 /// and trailing whitespace. Returns `None` if Node isn't on PATH (the
 /// install would then fail with a different error path; better to let
 /// that route through to its own classifier).
-pub fn current_node_version() -> Option<String> {
-    let out = std::process::Command::new("node")
+///
+/// The check runs in `install_cwd`, the folder the build's commands run in.
+/// Volta's `node` shim picks the version from the nearest `package.json`, so
+/// run anywhere else it reports Volta's default, not the repo's pin.
+pub fn current_node_version(install_cwd: &Path) -> Option<String> {
+    node_version_from("node", install_cwd)
+}
+
+fn node_version_from(program: &str, install_cwd: &Path) -> Option<String> {
+    let out = std::process::Command::new(program)
         .arg("--version")
+        .current_dir(install_cwd)
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
@@ -642,7 +652,7 @@ pub fn choose_node(
 pub fn choose_node_for(install_cwd: &Path) -> Result<NodeChoice, NodeProblem> {
     let setting = manifest_node(install_cwd);
     let declared = declared_node(install_cwd);
-    let running = current_node_version();
+    let running = current_node_version(install_cwd);
     choose_node(declared.as_ref(), running.as_deref(), setting.as_ref(), version_installed)
 }
 
@@ -711,7 +721,7 @@ pub fn build_command(bin: &str, install_cwd: &Path) -> Command {
 /// The `node:` block to wrap with, or `None` to use the running Node.
 fn wrap_setting(install_cwd: &Path) -> Option<NodeSetting> {
     let setting = manifest_node(install_cwd)?;
-    match current_node_version() {
+    match current_node_version(install_cwd) {
         Some(actual) if node_versions_match(&setting.version, &actual) => None,
         _ => Some(setting),
     }
@@ -1254,6 +1264,26 @@ mod tests {
         assert_eq!(declared_node(tmp.path()), Some(declared("20", ".nvmrc")));
         // Without `node:` nothing is wrapped, whatever the repo declares.
         assert_eq!(build_command("npm", tmp.path()).as_std().get_program(), "npm");
+    }
+
+    /// Volta's shim answers with the version pinned in the folder it runs in,
+    /// so the check must run in the build's folder.
+    #[cfg(unix)]
+    #[test]
+    fn node_version_check_runs_in_the_build_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = TempDir::new().unwrap();
+        let fake = bin.path().join("node");
+        // Prints the version written in the folder it runs in, as Volta's
+        // shim reads the pin from the folder's package.json.
+        std::fs::write(&fake, "#!/bin/sh\ncat ./pinned-node-version\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let repo = TempDir::new().unwrap();
+        std::fs::write(repo.path().join("pinned-node-version"), "v22.12.0\n").unwrap();
+        assert_eq!(
+            node_version_from(fake.to_str().unwrap(), repo.path()).as_deref(),
+            Some("22.12.0")
+        );
     }
 
     #[test]
