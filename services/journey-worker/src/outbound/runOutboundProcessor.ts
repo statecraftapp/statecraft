@@ -22,7 +22,7 @@ import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import { gitHostName, insecureHttpTokenMessage } from '../../../../convex/lib/ssrfGuard.js';
 import { promises as fs } from 'node:fs';
 import { log } from '../log.js';
-import { describeError } from '../errors.js';
+import { unexpectedRunErrorMessage } from '../errors.js';
 import { isStaleAttemptError, isCancelStateError } from '../convexClient.js';
 import { recordFailure } from '../failRun.js';
 import { parseDs, type ParsedDs } from '../yamlScope.js';
@@ -624,10 +624,8 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
       return;
     }
     log.errorWithCause(`${prefix} run crashed`, err, { runId });
-    await fail(
-      'worker_error',
-      `The ${desc.kind} worker hit an unexpected error: ${describeError(err)}`,
-    );
+    const ended = unexpectedRunErrorMessage(desc.kind, err);
+    await fail(ended.phase, ended.message);
   } finally {
     if (cleanupRepo) {
       try {

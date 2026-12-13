@@ -76,6 +76,18 @@ export function errorCodeChain(err: unknown): string[] {
  *
  * Safe on non-Error values (a thrown string, `undefined`, a plain object).
  */
+/**
+ * The message for a run that ended on an error nothing else handled. A coding
+ * agent that stopped already says what happened, such as "Claude Code
+ * stopped: …", so its message is shown as it is, with no class name.
+ */
+export function unexpectedRunErrorMessage(kind: string, err: unknown): { phase: string; message: string } {
+  if (err instanceof Error && err.name === 'LocalAgentStoppedError') {
+    return { phase: 'agent_stopped', message: err.message };
+  }
+  return { phase: 'worker_error', message: `The ${kind} worker hit an unexpected error: ${describeError(err)}` };
+}
+
 export function describeError(err: unknown): string {
   const chain = errorCauseChain(err);
   if (chain.length === 0) return String(err);
