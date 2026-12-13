@@ -34,12 +34,16 @@ export function localModeHostingCleanup(
   return Object.keys(patch).length > 0 ? patch : null;
 }
 
-/** What an update fetches: the repo, branch, manifest path and commit. */
+/**
+ * What an update fetches: the repo, branch, manifest path and commit, and the
+ * git connection whose credential it fetches with.
+ */
 export type RepoUpdateTarget = {
   repo: string;
   branch?: string;
   path: string;
   commit?: string;
+  connectionId?: string;
 };
 
 /**
@@ -64,6 +68,7 @@ export function repoUpdateTarget(
     branch: source.ref || undefined,
     path: row.manifestPath ?? 'statecraft.yaml',
     commit: commit || undefined,
+    ...(source.kind === 'git' && source.connectionId ? { connectionId: source.connectionId } : {}),
   };
 }
 
@@ -74,7 +79,8 @@ function sameTarget(a: RepoUpdateTarget | undefined, b: RepoUpdateTarget | null)
     a.repo === b.repo &&
     (a.branch ?? '') === (b.branch ?? '') &&
     a.path === b.path &&
-    (a.commit ?? '') === (b.commit ?? '')
+    (a.commit ?? '') === (b.commit ?? '') &&
+    (a.connectionId ?? '') === (b.connectionId ?? '')
   );
 }
 
@@ -83,10 +89,10 @@ function sameTarget(a: RepoUpdateTarget | undefined, b: RepoUpdateTarget | null)
  * Does nothing in Local mode.
  *
  * When an update is already queued or running for the same repo, branch,
- * manifest path and commit, the new request is skipped, so one registration
- * makes one clone. When any of these changed, the new request replaces the
- * old one, so a new branch or commit wins: the worker ignores the result of
- * an attempt that is no longer current.
+ * manifest path, commit and git connection, the new request is skipped, so
+ * one registration makes one clone. When any of these changed, the new
+ * request replaces the old one, so a new branch, commit or credential wins:
+ * the worker ignores the result of an attempt that is no longer current.
  *
  * Returns whether it queued an update.
  */

@@ -110,6 +110,28 @@ test('git repos compare the host and the repo path', async () => {
   assert.equal(patches.length, 2);
 });
 
+test('a new git connection replaces an update that runs with the old credential', async () => {
+  const source = { kind: 'git' as const, host: 'gitlab.example.com', repoPath: 'team/ui' };
+  const { ctx, patches, claim, edit } = fakeCtx({ repoSource: source });
+  // Connected with no credential, so the running attempt cannot read the repo.
+  await queueRepoUpdate(ctx, ds, user, {});
+  claim();
+  // Saved again with a credential for the same host, path and branch.
+  const connection = 'conn1' as Id<'gitConnections'>;
+  edit({ repoSource: { ...source, connectionId: connection } });
+  assert.equal(await queueRepoUpdate(ctx, ds, user, {}), true);
+  const update = patches[1].fields.repoUpdate as { status: string; target: { connectionId?: string } };
+  assert.equal(update.status, 'queued');
+  assert.equal(update.target.connectionId, 'conn1');
+  // The same connection again is the same target.
+  claim();
+  assert.equal(await queueRepoUpdate(ctx, ds, user, {}), false);
+  // Another connection is a new target.
+  edit({ repoSource: { ...source, connectionId: 'conn2' as Id<'gitConnections'> } });
+  assert.equal(await queueRepoUpdate(ctx, ds, user, {}), true);
+  assert.equal(patches.length, 3);
+});
+
 test('Local mode clears the dev server and unfinished updates an older stack left', () => {
   const devServer = { origin: 'http://127.0.0.1:5173', entry: '/e.js', peers: [], preambles: [], startedAtMs: 1 };
   for (const status of ['queued', 'running'] as const) {

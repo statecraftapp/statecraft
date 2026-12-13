@@ -503,6 +503,9 @@ export default defineSchema({
             branch: v.optional(v.string()),
             path: v.string(),
             commit: v.optional(v.string()),
+            // The git connection whose credential the update uses. A new
+            // connection is a new target, so the update runs again with it.
+            connectionId: v.optional(v.string()),
           }),
         ),
         attemptId: v.optional(v.string()),
