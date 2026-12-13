@@ -621,9 +621,10 @@ pub struct InstallOverrides {
     /// [`crate::node_manager::register_manifest_node`]).
     pub node: Option<crate::node_manager::NodeSetting>,
     /// Run no command that writes into the repository: no install, no
-    /// workspace build and no CSS-engine codegen. Set by `statecraft publish
-    /// --leave-repo-unchanged`, which Local mode uses to build the user's own
-    /// folder. A folder with no `node_modules` fails with
+    /// workspace build and no CSS-engine codegen. Set for every live build by
+    /// the sync daemon (see `Manifest::live_build_inputs`) and by `statecraft
+    /// publish --leave-repo-unchanged`, which Local mode uses to build the
+    /// user's own folder. A folder with no `node_modules` fails with
     /// [`FOLDER_SETUP_NEEDED_TITLE`] and the commands to run. A folder that
     /// has them builds with what is there.
     pub leave_repo_unchanged: bool,
@@ -8746,7 +8747,11 @@ pub(super) async fn install_phase(
     run_install_scripts: bool,
     registry: Option<&Arc<BuildProcessRegistry>>,
 ) -> Result<Vec<BuildWarning>, ImportError> {
+    // A fresh checkout with a workspace build installs again, so the build's
+    // devDependencies are there. Never in a build that leaves the folder
+    // unchanged, which covers every live build of the user's own folder.
     let force_install_for_workspace_build = spec.install.workspace_build_command.is_some()
+        && !spec.install.leave_repo_unchanged
         && !spec.install.skip_install
         && spec.install.install_command.is_none();
     // Issue #278 follow-up. Collected at the install branch, where the package
@@ -15591,6 +15596,37 @@ mod leave_repo_unchanged_tests {
         write(repo, "node_modules/react/package.json", "{}");
         install_phase(&spec, repo, false, None).await.unwrap();
         assert!(!repo.join("node_modules/.package-lock.json").exists());
+    }
+
+    #[tokio::test]
+    async fn a_live_build_never_installs_on_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        write(repo, "package.json", r#"{"name":"x","packageManager":"pnpm@10.4.1"}"#);
+        write(repo, "src/index.ts", "export const A = 1;\n");
+        write(
+            repo,
+            "statecraft.yaml",
+            "build:\n  entry: src/index.ts\n  framework: react\ninstall:\n  workspaceBuildCommand: pnpm -r build\n",
+        );
+        let manifest =
+            crate::live_source::manifest::load_manifest(&repo.join("statecraft.yaml")).unwrap();
+        let inputs = manifest.live_build_inputs();
+        assert!(inputs.install.leave_repo_unchanged);
+        let spec = inputs.live_spec(repo, repo.join("scratch"), Vec::new(), false);
+
+        // No packages: the build stops and names the install command.
+        let err = install_phase(&spec, repo, false, None).await.unwrap_err();
+        assert_eq!(err.title, FOLDER_SETUP_NEEDED_TITLE);
+        assert!(err.detail.contains("corepack pnpm install"), "{}", err.detail);
+
+        // Packages present and a workspace build set: nothing installs and the
+        // workspace build does not run. A warning names it instead.
+        write(repo, "node_modules/react/package.json", "{}");
+        let warnings = install_phase(&spec, repo, false, None).await.unwrap();
+        assert!(warnings.iter().any(|w| w.code == "workspace_build_not_run"), "{warnings:?}");
+        assert!(!repo.join("node_modules/.modules.yaml").exists(), "pnpm did not run");
+        workspace_build_phase(&spec, repo, None).await.unwrap();
     }
 
     #[tokio::test]

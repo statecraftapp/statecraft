@@ -2614,6 +2614,17 @@ impl ManifestBundleInputs {
 }
 
 impl Manifest {
+    /// The bundle inputs for a live build by the sync daemon, in Local mode
+    /// or joined to a team server. A live build always builds the user's own
+    /// folder, so it installs nothing and runs no workspace build there. A
+    /// folder with no `node_modules` stops with the "Folder needs setting up"
+    /// error, which names the command to run.
+    pub fn live_build_inputs(&self) -> ManifestBundleInputs {
+        let mut inputs = self.bundle_inputs();
+        inputs.install.leave_repo_unchanged = true;
+        inputs
+    }
+
     /// Build the owned bundle inputs for this manifest. Lossy path→string
     /// conversion is safe on POSIX repos (non-UTF8 paths aren't supported
     /// elsewhere in the daemon).

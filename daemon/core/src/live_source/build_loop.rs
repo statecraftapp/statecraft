@@ -266,7 +266,9 @@ pub async fn run_live_build(
     // manifest becomes a bundle. The CSS engine id is resolved against the
     // registry here; the bundler's preflight enforces framework scope +
     // panda's config-path requirement before any subprocess runs.
-    let inputs = manifest.bundle_inputs();
+    // The daemon builds the user's own folder, so the build changes nothing
+    // in it. See `live_build_inputs`.
+    let inputs = manifest.live_build_inputs();
     let entry_abs = inputs.entry_abs.clone();
     // Row YAML to mirror onto Convex: the manifest with its CI-only build
     // blocks stripped. That is the same body `statecraft publish` puts on the
