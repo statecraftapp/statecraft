@@ -59,3 +59,15 @@ export function verifySetupCommandText(command: { reason: string; folder?: strin
       : `in the folder ${command.folder} of the repository`
   return `${command.reason} Statecraft does not run it. Run it on the computer that runs the Statecraft worker, ${where}. Then ask the agent to verify again.`
 }
+
+/**
+ * What the panel says once the command succeeds. A registered design system
+ * builds again by itself. A folder import builds again when the user presses
+ * Retry, which the import page shows when the run can still be published.
+ */
+export function setupCommandFinishedText(forImport: boolean, canRetry: boolean): string {
+  if (!forImport) return 'The command finished. Statecraft is building again.'
+  return canRetry
+    ? 'The command finished. Select Retry to build and publish again.'
+    : 'The command finished. Start the import again to build with it.'
+}

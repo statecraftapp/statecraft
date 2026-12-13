@@ -55,6 +55,12 @@ test('the Connect menu and dialogs have no team wording in Local mode', () => {
   const local = connectSourceDescriptions(true, true)
   assert.doesNotMatch(local.repo, TEAM_WORDS)
   assert.doesNotMatch(local.folder, TEAM_WORDS)
+  // Local mode already runs Statecraft locally, so the disabled folder option
+  // says why the folder cannot be used.
+  assert.equal(
+    connectSourceDescriptions(true, false).folder,
+    'This browser cannot reach folders on this computer. Open the desktop app to connect a folder',
+  )
   assert.equal(connectSourceDescriptions(false, true).repo, 'Your team sees new styles straight away')
   assert.equal(connectSourceDescriptions(false, true).folder, 'Only you see new styles straight away')
   assert.doesNotMatch(connectRepoSubtitle(true), TEAM_WORDS)

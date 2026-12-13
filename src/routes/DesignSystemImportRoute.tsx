@@ -222,6 +222,7 @@ function RunDetail({
             key={setupCommandPanelKey(setupCommand.command)}
             command={setupCommand.command}
             target={setupCommand.target}
+            canRetry={canPublishDsImportRun(run)}
           />
         ) : null}
 

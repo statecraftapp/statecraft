@@ -52,7 +52,7 @@ export function connectSourceDescriptions(
       repo: 'Send changes back as pull requests',
       folder: canUseFolder
         ? 'Build from the code on this computer'
-        : 'Run Statecraft locally or open the desktop app to connect a folder',
+        : 'This browser cannot reach folders on this computer. Open the desktop app to connect a folder',
     };
   }
   return {

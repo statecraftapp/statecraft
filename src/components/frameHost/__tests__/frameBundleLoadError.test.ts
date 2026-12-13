@@ -118,7 +118,7 @@ test('a bundle that fails to load shows its load error, not the scope message', 
 test('a bundle that loads but lacks the name shows the scope message', async () => {
   const { text, reported } = await renderFrame(() => ({ Button: function Button() {} }), 'ReferenceError: Label is not defined');
   assert.match(text, /Label isn’t in this design system’s scope\./);
-  assert.match(text, /<Label> can’t render/);
+  assert.match(text, /<Label> cannot render/);
   assert.equal(reported, 'ReferenceError: Label is not defined');
 });
 

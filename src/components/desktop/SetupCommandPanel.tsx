@@ -17,18 +17,21 @@ import {
   startSetupCommand,
 } from '../../lib/localMachine'
 import { Button, CodeBlock, Row, Stack, Text } from '../../ui'
-import { RUN_LOST_MESSAGE, afterPoll, runButtonState } from './setupCommandButton'
+import { RUN_LOST_MESSAGE, afterPoll, runButtonState, setupCommandFinishedText } from './setupCommandButton'
 
 const POLL_MS = 1000
 
 export function SetupCommandPanel({
   command,
   target,
+  canRetry = false,
   onFinished,
 }: {
   command: SetupCommand
   /** The registered design system, or the folder import, the command is for. */
   target: SetupCommandTarget
+  /** For a folder import: the page shows Retry, which builds and publishes again. */
+  canRetry?: boolean
   /** Called once the command has run, to refresh the build status. */
   onFinished?: () => void
 }) {
@@ -126,9 +129,7 @@ export function SetupCommandPanel({
       ) : null}
       {run?.state === 'succeeded' ? (
         <Text as="p" size="xs" tone="secondary">
-          {'importRunId' in target
-            ? 'The command finished. Try the import again.'
-            : 'The command finished. Statecraft is building again.'}
+          {setupCommandFinishedText('importRunId' in target, canRetry)}
         </Text>
       ) : null}
       {run?.state === 'failed' ? (

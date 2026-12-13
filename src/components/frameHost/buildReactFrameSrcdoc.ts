@@ -417,7 +417,7 @@ function ErrorCard(props) {
             },
         },
         React.createElement('div', { style: { fontWeight: 600 } },
-            d && d.name ? '<' + d.name + '> can\\u2019t render' : 'This state can\\u2019t render'),
+            d && d.name ? '<' + d.name + '> cannot render' : 'This state cannot render'),
         d ? React.createElement('div', { style: { opacity: 0.92 } },
             React.createElement('div', { style: { fontWeight: 500, marginBottom: 4 } }, d.title),
             React.createElement('div', { style: { opacity: 0.85 } }, d.suggestion),

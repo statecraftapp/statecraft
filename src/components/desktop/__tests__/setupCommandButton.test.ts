@@ -4,6 +4,7 @@ import {
   RUN_LOST_MESSAGE,
   afterPoll,
   runButtonState,
+  setupCommandFinishedText,
   setupCommandPanelKey,
   verifySetupCommandText,
 } from '../setupCommandButton'
@@ -62,4 +63,10 @@ test('a command export verify needs names the folder in the repository', () => {
   )
   assert.match(verifySetupCommandText({ reason }), /in the repository's root folder\./)
   assert.match(verifySetupCommandText({ reason, folder: 'packages/app' }), /in the folder packages\/app of the repository\./)
+})
+
+test('the finished text names the button that builds again', () => {
+  assert.equal(setupCommandFinishedText(false, false), 'The command finished. Statecraft is building again.')
+  assert.equal(setupCommandFinishedText(true, true), 'The command finished. Select Retry to build and publish again.')
+  assert.equal(setupCommandFinishedText(true, false), 'The command finished. Start the import again to build with it.')
 })
