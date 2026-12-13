@@ -252,6 +252,11 @@ export const componentImportRunValidator = v.object({
   // The component's file text at inline time, the "before" side handed to the
   // export agent. Not a staleness baseline.
   baseSource: v.optional(v.string()),
+  // Set when the run reads the folder connected on this computer in place of
+  // the design system's stored repository: where a pull request from this
+  // edit goes. The worker notes on the run when the folder is on another
+  // branch or has changes that are not committed.
+  prBase: v.optional(v.object({ repo: v.optional(v.string()), ref: v.optional(v.string()) })),
   queuedUserPrompts: v.array(queuedUserPromptValidator),
 });
 

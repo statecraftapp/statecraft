@@ -937,6 +937,9 @@ export interface ClaimedComponentImportRun {
     ref?: string;
     label?: string;
   };
+  // Where a pull request from this edit goes, when the run reads the folder
+  // connected on this computer in place of the stored repository.
+  prBase?: { repo?: string; ref?: string };
   // Set on refinement re-claims (a prior build already minted the project).
   projectId?: Id<'projects'>;
   componentSourcePath?: string;

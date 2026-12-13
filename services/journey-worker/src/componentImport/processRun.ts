@@ -56,6 +56,7 @@ import { locateComponentSource } from './locate.js';
 import { recordFailure } from '../failRun.js';
 import { isCancelStateError } from '../convexClient.js';
 import { cancelRequested, endCancelled, endIfCancelled, watchForCancel } from './cancel.js';
+import { folderCheckoutNote } from './folderCheckout.js';
 import { componentImportOutcome } from './outcome.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
 import {
@@ -389,7 +390,14 @@ async function resolveSource(
   const localFolder = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
   if (localFolder) {
     try {
-      const local = await LocalFolderSource.open(await resolveLocalFolder(localFolder));
+      const resolvedFolder = await resolveLocalFolder(localFolder);
+      const local = await LocalFolderSource.open(resolvedFolder);
+      const note = await folderCheckoutNote(resolvedFolder, run.prBase);
+      if (note) {
+        await client
+          .appendTurn(serviceToken, runId, { turnIndex: turnIndex.next++, role: 'system', kind: 'message', content: note })
+          .catch((err: unknown) => log.warn('component-import folder note not written', { runId: String(runId), error: String(err) }));
+      }
       return { source: local, cleanup: () => local.close(), folder: '' };
     } catch (err) {
       await fail(client, serviceToken, runId, turnIndex,

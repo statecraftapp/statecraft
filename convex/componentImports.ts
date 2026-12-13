@@ -242,6 +242,9 @@ export const create = mutation({
       // Snapshotted rather than read live at build time, so a re-import of the
       // system mid-flight can't redirect an in-flight clone.
       repoSource: folder ?? ds!.repoSource!,
+      ...(folder && ds!.repoSource
+        ? { prBase: { repo: ds!.repoSource.repo, ref: ds!.repoSource.ref } }
+        : {}),
       queuedUserPrompts: [],
       createdAt: now,
       updatedAt: now,
