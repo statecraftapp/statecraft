@@ -574,6 +574,70 @@ function nodeImportsPlugin(scratch, repoRoot) {
     }
   };
 }
+const PACKAGE_EXPORTS_FILE = "package-exports.json";
+function packageName$1(source) {
+  if (source.startsWith(".") || source.startsWith("/") || source.startsWith("\0") || /^[a-z]+:/i.test(source)) {
+    return void 0;
+  }
+  const parts = source.split("/");
+  const name = source.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
+  if (!name || /^@\/?$/.test(name) || source.startsWith("@") && parts.length < 2 || name.startsWith("@/")) {
+    return void 0;
+  }
+  return name;
+}
+function isInstalledFile(id) {
+  const file = (id.startsWith("\0") ? id.slice(1) : id).split("?")[0] ?? id;
+  return path.isAbsolute(file) && file.split(/[\\/]/).includes("node_modules");
+}
+async function findPackageExports(ctx) {
+  const out = {};
+  if (!ctx.getModuleIds || !ctx.getModuleInfo || !ctx.resolve) return out;
+  const entries = [...ctx.getModuleIds()].filter((id) => ctx.getModuleInfo(id)?.isEntry);
+  const seen = /* @__PURE__ */ new Set();
+  const walk = async (id, names, depth) => {
+    const key = `${id}
+${names ? [...names.keys()].join(",") : "*"}`;
+    if (depth > 8 || seen.has(key)) return;
+    seen.add(key);
+    const bindings = ctx.getModuleInfo(id)?.exportedBindings;
+    if (!bindings) return;
+    for (const [source, exported] of Object.entries(bindings)) {
+      if (source === ".") continue;
+      const resolved = await ctx.resolve(source, id).catch(() => null);
+      if (!resolved || resolved.external) continue;
+      const pkg = packageName$1(source);
+      const installed = pkg !== void 0 && isInstalledFile(resolved.id);
+      for (const name of exported) {
+        if (name === "*") {
+          if (!installed) await walk(resolved.id, names, depth + 1);
+          continue;
+        }
+        if (names && !names.has(name)) continue;
+        const outer = names ? names.get(name) : name;
+        if (installed) out[outer] = pkg;
+        else await walk(resolved.id, /* @__PURE__ */ new Map([[name, outer]]), depth + 1);
+      }
+    }
+  };
+  for (const entry of entries) await walk(entry, void 0, 0);
+  return out;
+}
+function packageExportsPlugin(scratch) {
+  const file = path.join(scratch, PACKAGE_EXPORTS_FILE);
+  rmSync(file, { force: true });
+  return {
+    name: "statecraft:package-exports",
+    async buildEnd(error) {
+      if (error) return;
+      try {
+        const found = await findPackageExports(this);
+        if (Object.keys(found).length > 0) writeFileSync(file, JSON.stringify(found));
+      } catch {
+      }
+    }
+  };
+}
 function vendorUrl(name, version, file = "index") {
   return `/vendor/${name}@${version}/${file}.js`;
 }
@@ -1425,6 +1489,7 @@ async function buildWithVite(input, preloaded) {
     logLevel: "info",
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch),
       ...excludedSettingsPlugin(keptSettings),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,
@@ -3658,7 +3723,16 @@ function prepareRollup(input, user, frameFolders = []) {
     ...rest,
     input: entries,
     preserveEntrySignatures: "strict",
-    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), statecraftFirst, ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [], ...kept, vueFlagsRollupPlugin(vueFlagDefaults(input)), joinCss],
+    plugins: [
+      nodeImportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch),
+      preludeSideEffectsPlugin(written.preludeFile),
+      statecraftFirst,
+      ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [],
+      ...kept,
+      vueFlagsRollupPlugin(vueFlagDefaults(input)),
+      joinCss
+    ],
     // Rollup only generates the output in memory, and Statecraft writes the
     // files to its own folder (see `writeOutput`). `dir` is the config's own
     // output folder, because plugins use it: @rollup/plugin-typescript checks
@@ -4353,7 +4427,13 @@ async function prepareTsdown(input, user, frameFolders = []) {
     define: { ...vueFlagDefaults(input), ...user.define ?? {}, ...defines },
     // One stylesheet, as a file, named for the bundle.
     css: user.css === false ? false : { ...user.css ?? {}, fileName: "bundle.css", splitting: false, inject: false },
-    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
+    plugins: [
+      nodeImportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch),
+      preludeSideEffectsPlugin(written.preludeFile),
+      inlineSources,
+      ...kept
+    ],
     outputOptions: async (opts, format, context) => {
       const base = typeof userOutput === "function" ? await userOutput(opts, format, context) ?? opts : { ...opts, ...userOutput ?? {} };
       return {

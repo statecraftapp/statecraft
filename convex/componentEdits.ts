@@ -42,6 +42,7 @@ import {
   insertSeedSnapshotRow,
   slugify,
 } from './projects';
+import { assertComponentInRepository } from './componentImports';
 
 export type ComponentEditRow = {
   componentName: string;
@@ -476,6 +477,7 @@ export const openFromCatalog = mutation({
         message: `"${ds!.name}" is a built-in design system — its components live in Statecraft, not in a repository.`,
       });
     }
+    assertComponentInRepository(ds!, name);
 
     const existing = await ctx.db
       .query('projects')

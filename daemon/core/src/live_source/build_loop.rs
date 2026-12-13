@@ -498,6 +498,8 @@ pub async fn run_live_build(
     // A code-split one uploads its whole dist/ tree so the `/api/ds-assets/`
     // route can serve it under one base.
     let client = engine.client();
+    let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
+    let package_exports_ref = package_exports.as_slice();
     let (ds_id, js_hash_ref, css_hash_ref, exports_ref) =
         (known.id.as_str(), js_hash.as_str(), css_hash.as_deref(), bundle_exports.as_slice());
     let (row_yaml_ref, manifest_yaml_ref) = (row_yaml.as_str(), manifest.yaml.as_str());
@@ -517,6 +519,7 @@ pub async fn run_live_build(
                     js_hash_ref,
                     css_hash_ref,
                     exports_ref,
+                    package_exports_ref,
                     // Mirror the stripped manifest onto the row in the same
                     // publish (issue #49 follow-up) so a byte-changing edit
                     // that also touched `scope:`/`components:` lands both at

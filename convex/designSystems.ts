@@ -86,6 +86,9 @@ export const bundleLimits = query({
 // Optional multi-asset publish args, shared by `publishLiveBundle` (desktop)
 // and `publishLiveManifestViaToken` (CI). Absent on single-file publishes,
 // which keep rotating just `bundleStorageId` (+ optional CSS).
+/** The exports that come from an installed npm package (`schema.ts`). */
+const packageExportsArg = v.optional(v.array(v.object({ name: v.string(), package: v.string() })));
+
 const multiAssetPublishArgs = {
   bundleAssets: v.optional(
     v.array(
@@ -233,6 +236,7 @@ function slimRow(r: Doc<'designSystems'>, personalDevServerStartedAtMs?: number)
     publishedBundle: r.publishedBundle,
     manifestSource: r.manifestSource,
     bundleExports: r.bundleExports,
+    packageExports: r.packageExports,
     // PR-review preview marker, set when this row is an ephemeral DS
     // minted by `_mintEphemeralPublishTokenFromHttp` and claimed by a
     // prReviewRuns row. Picker UIs hide rows where this is set; the
@@ -1862,6 +1866,8 @@ export const publishLiveBundle = mutation({
     // Stamped so row-only consumers (journey import) know the canvas already
     // supplies global theme context. Absent → leave the column untouched.
     hasFrame: v.optional(v.boolean()),
+    // Absent from an older daemon, which leaves the column untouched.
+    packageExports: packageExportsArg,
     ...multiAssetPublishArgs,
   },
   handler: async (
@@ -1873,6 +1879,7 @@ export const publishLiveBundle = mutation({
       jsHash,
       cssHash,
       bundleExports,
+      packageExports,
       yaml,
       manifestYaml,
       hasFrame,
@@ -2001,6 +2008,7 @@ export const publishLiveBundle = mutation({
       bundleEntryPath: multi ? bundleEntryPath : undefined,
       bundleContentHash: multi ? bundleContentHash : undefined,
       bundleExports: bundleExports ?? row.bundleExports,
+      ...(packageExports !== undefined ? { packageExports } : {}),
       // Mirror the stripped manifest onto the row and flip to manifest-
       // managed when the daemon sends it (issue #49 follow-up), so
       // `scope:`/`components:` edits in `statecraft.yaml` reach the palette.
@@ -2365,6 +2373,8 @@ export const publishLiveManifestViaToken = mutation({
     // CLI binaries don't send it and the editor falls back to `yaml`.
     manifestYaml: v.optional(v.string()),
     bundleExports: v.array(v.string()),
+    // Absent from an older CLI, which leaves the column untouched.
+    packageExports: packageExportsArg,
     bundleStorageId: v.id('_storage'),
     bundleCssStorageId: v.optional(v.id('_storage')),
     jsHash: v.string(),
@@ -2382,6 +2392,7 @@ export const publishLiveManifestViaToken = mutation({
       yaml,
       manifestYaml,
       bundleExports,
+      packageExports,
       bundleStorageId,
       bundleCssStorageId,
       jsHash,
@@ -2552,6 +2563,7 @@ export const publishLiveManifestViaToken = mutation({
       bundleEntryPath: multi ? bundleEntryPath : undefined,
       bundleContentHash: multi ? bundleContentHash : undefined,
       bundleExports,
+      ...(packageExports !== undefined ? { packageExports } : {}),
       manifestSource: 'ci',
       ...(hasFrame !== undefined ? { hasFrame } : {}),
       publishedBundle: {

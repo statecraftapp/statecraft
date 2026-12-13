@@ -33,6 +33,7 @@ export function ComponentEditControl({
   componentLabel,
   repoSourceKind,
   editable,
+  fromPackage,
 }: {
   workspaceId: Id<'workspaces'>
   designSystemId: Id<'designSystems'>
@@ -43,6 +44,9 @@ export function ComponentEditControl({
   repoSourceKind: RepoSourceKind | undefined
   /** False for built-in / gallery systems, which have no reachable source. */
   editable: boolean
+  /** The npm package the component comes from. Its source is not in the
+   * repository, so there is nothing to edit. */
+  fromPackage?: string
 }) {
   const edits = useQuery(api.componentEdits.listForDesignSystem, { designSystemId })
   const { startEditing, busyComponent, usesCatalogEdit } = useComponentEditing({
@@ -55,6 +59,18 @@ export function ComponentEditControl({
   const err = useErrorState()
 
   if (!editable) return null
+
+  if (fromPackage) {
+    return (
+      <Text
+        size="xs"
+        tone="secondary"
+        title={`${componentName} comes from the npm package ${fromPackage}. Its source is not in this repository, so Statecraft cannot edit it.`}
+      >
+        From {fromPackage}
+      </Text>
+    )
+  }
 
   const pending = edits?.find((e) => e.componentName === componentName)
   const busy = busyComponent === componentName

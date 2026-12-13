@@ -89,6 +89,31 @@ pub struct BundleArtifacts {
     pub warnings: Vec<BuildWarning>,
 }
 
+/// An export of the bundle that comes from an installed npm package, as the
+/// build driver records it in `<scratch>/package-exports.json`. The editor
+/// does not offer to edit such a component, because its source is not in the
+/// repository.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct PackageExport {
+    pub name: String,
+    pub package: String,
+}
+
+/// The exports the build driver recorded as coming from an installed
+/// package. Empty when the bundler wrote no record.
+pub fn read_package_exports(scratch: &std::path::Path) -> Vec<PackageExport> {
+    let Ok(text) = std::fs::read_to_string(scratch.join("package-exports.json")) else {
+        return Vec::new();
+    };
+    let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .filter(|(name, package)| !name.is_empty() && !package.is_empty())
+        .map(|(name, package)| PackageExport { name, package })
+        .collect()
+}
+
 impl BundleArtifacts {
     /// True when the build emitted code-split chunks or a worker beyond the
     /// entry + css (i.e. anything under `assets/`). Drives the choice between
@@ -12031,6 +12056,26 @@ mod css_warning_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn package_exports_are_read_from_the_build_drivers_record() {
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(read_package_exports(scratch.path()).is_empty(), "no record");
+        std::fs::write(
+            scratch.path().join("package-exports.json"),
+            r#"{"Input":"@usememos/ui","Button":"@usememos/ui","":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_package_exports(scratch.path()),
+            vec![
+                PackageExport { name: "Button".into(), package: "@usememos/ui".into() },
+                PackageExport { name: "Input".into(), package: "@usememos/ui".into() },
+            ]
+        );
+        std::fs::write(scratch.path().join("package-exports.json"), "not json").unwrap();
+        assert!(read_package_exports(scratch.path()).is_empty(), "an unreadable record");
+    }
 
     #[test]
     fn node_modules_from_a_failed_pnpm_install_is_not_installed() {

@@ -1836,6 +1836,9 @@ impl ConvexHttpClient {
         js_hash: &str,
         css_hash: Option<&str>,
         bundle_exports: &[String],
+        // The exports that come from an installed npm package. Always sent,
+        // so a build with none clears the previous build's list.
+        package_exports: &[crate::importer::bundler::PackageExport],
         // Stripped manifest YAML (`strip_ci_only_blocks`) to mirror onto the
         // row so `scope:`/`components:` edits reach the palette and the row
         // flips to `manifestSource: 'desktop'` (issue #49 follow-up). `None`
@@ -1867,6 +1870,7 @@ impl ConvexHttpClient {
             // current build's exports rather than carrying over a stale
             // `bundleExports` from a previous build.
             "bundleExports": bundle_exports,
+            "packageExports": package_exports,
             "hasFrame": has_frame,
         });
         if let Some(css) = bundle_css_storage_id {
@@ -2001,6 +2005,8 @@ impl ConvexHttpClient {
         // `None` for back-compat callers; old daemons leave it unset.
         manifest_yaml: Option<&str>,
         bundle_exports: &[String],
+        // See `publish_live_bundle`.
+        package_exports: &[crate::importer::bundler::PackageExport],
         bundle_storage_id: &str,
         bundle_css_storage_id: Option<&str>,
         js_hash: &str,
@@ -2017,6 +2023,7 @@ impl ConvexHttpClient {
             "designSystemId": design_system_id,
             "yaml": yaml,
             "bundleExports": bundle_exports,
+            "packageExports": package_exports,
             "bundleStorageId": bundle_storage_id,
             "jsHash": js_hash,
             "hasFrame": has_frame,

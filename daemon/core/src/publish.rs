@@ -803,6 +803,8 @@ pub async fn run_ci_publish(
     // still recorded as `bundleStorageId` for legacy readers.
     let ds_id = resolved.design_system_id.as_str();
     let (manifest_yaml, exports_ref) = (manifest.yaml.as_str(), bundle_exports.as_slice());
+    let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
+    let package_exports_ref = package_exports.as_slice();
     let (js_hash_ref, css_hash_ref, upload_yaml_ref) =
         (js_hash.as_str(), css_hash.as_deref(), upload_yaml.as_str());
     upload_and_publish(
@@ -818,6 +820,7 @@ pub async fn run_ci_publish(
                     upload_yaml_ref,
                     Some(manifest_yaml),
                     exports_ref,
+                    package_exports_ref,
                     &uploaded.js_storage_id,
                     uploaded.css_storage_id.as_deref(),
                     js_hash_ref,

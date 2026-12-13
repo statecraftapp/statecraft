@@ -1,5 +1,7 @@
 import type { ComponentDefinition } from '../../types/designSystem';
 
+export { componentPackage } from '../../../convex/lib/packageExports';
+
 /** The component a catalog row's Edit action works on. */
 export interface ComponentTarget {
   /** The component's name in the code, such as `AuthNotice`. Used to find its source. */
@@ -16,3 +18,4 @@ export interface ComponentTarget {
 export function componentTarget(c: Pick<ComponentDefinition, 'tagName' | 'label'>): ComponentTarget {
   return { name: c.tagName, label: c.label || c.tagName };
 }
+

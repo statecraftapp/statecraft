@@ -9,6 +9,7 @@ import { DesignSystemDetailBody, StatusPill } from '../components/DesignSystemDe
 import { ComponentEditControl } from '../components/componentEditing/ComponentsEditList';
 import { PendingEditsSection } from '../components/componentEditing/PendingEditsSection';
 import { ConnectSourceButton } from '../components/componentEditing/ConnectSourceButton';
+import { componentPackage } from '../components/componentEditing/componentTarget';
 import { RepoSourceStatus, RepoUpdateStatus, UpdateFromRepoButton } from '../components/UpdateFromRepo';
 import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
 import { runtimeConfig } from '../lib/runtimeConfig';
@@ -211,6 +212,7 @@ export function DesignSystemDetailRoute() {
               componentName={component.name}
               componentLabel={component.label}
               repoSourceKind={row?.repoSource?.kind}
+              fromPackage={componentPackage(row?.packageExports, component.name)}
               // Built-in and gallery systems have no reachable source: their
               // components live in Statecraft, not in a repository.
               editable={

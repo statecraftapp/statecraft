@@ -22,6 +22,7 @@
 // (preview + PR) lives in `designSystemPreviewRuns.ts` and `exportRuns.ts`.
 
 import { v } from 'convex/values';
+import { componentPackage } from './lib/packageExports';
 import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
@@ -180,6 +181,22 @@ export function assertComponentPreviewable(ds: Doc<'designSystems'>): void {
   assertComponentInlineable(ds);
 }
 
+/**
+ * Refuse a component the build found the bundle re-exports from an installed
+ * npm package, such as `Button` from `@usememos/ui`. Its source is not in the
+ * repository, so a run could only fail at "Find the component".
+ */
+export function assertComponentInRepository(ds: Doc<'designSystems'>, componentName: string): void {
+  const fromPackage = componentPackage(ds.packageExports, componentName);
+  if (fromPackage) {
+    throwAppError('PRECONDITION', {
+      resource: 'component-import',
+      hint: 'component-from-package',
+      message: `${componentName} comes from the npm package ${fromPackage}. Its source is not in this repository, so Statecraft cannot edit it.`,
+    });
+  }
+}
+
 // -----------------------------------------------------------------------------
 // User-facing: create / cancel / refine + reads
 // -----------------------------------------------------------------------------
@@ -218,6 +235,7 @@ export const create = mutation({
       });
     }
     assertComponentInlineable(ds!);
+    assertComponentInRepository(ds!, name);
 
     // Edit-vs-Open, enforced server-side rather than trusted from the UI: a
     // double-click races two `create` calls past any client-side check.
@@ -827,6 +845,7 @@ export const createLocalEdit = mutation({
     // the github/builtin clauses are about whether the result can ever be
     // handed off at all.
     assertComponentInlineable(ds!);
+    assertComponentInRepository(ds!, name);
 
     // Edit becomes Open here too (decision 4). Idempotent by design — re-running
     // the verb after the folder was deleted should re-adopt the project rather

@@ -363,6 +363,12 @@ export default defineSchema({
     // field for CI-managed rows. Absent for non-CI rows and for CI rows
     // published before this column shipped.
     bundleExports: v.optional(v.array(v.string())),
+    // The bundle's exports that come from an installed npm package, such as
+    // `Button` from `@usememos/ui`, as the build driver found them. Their
+    // source is not in the repository, so the editor does not offer to edit
+    // them. Set on each bundle publish. Absent for rows published before the
+    // daemon sent it.
+    packageExports: v.optional(v.array(v.object({ name: v.string(), package: v.string() }))),
     // Sticky pointer to *who owns the manifest* for this row. `'ci'` and
     // `'desktop'` both mean the design system's YAML is authored in a repo
     // file (`statecraft.yaml` next to the bundle entry) and pushed by a

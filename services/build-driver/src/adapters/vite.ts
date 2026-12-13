@@ -11,6 +11,7 @@ import { existsSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { peerFileStem, preludeSideEffectsPlugin, writeEntry } from '../entry';
 import { nodeImportsPlugin } from '../nodeImports';
+import { packageExportsPlugin } from '../packageExports';
 import { ownRuntimeWarning, peerFacadePlugin, planPeers, REACT_SHIM_EXTERNALS } from '../peers';
 import { importFromRepo, majorOf } from '../resolvePackage';
 import { excludedPluginSettings, excludedSettingsPlugin, isExcluded } from '../excludedSettings';
@@ -323,6 +324,7 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
     logLevel: 'info',
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch),
       ...excludedSettingsPlugin(keptSettings),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,

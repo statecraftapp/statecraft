@@ -18,6 +18,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { peerFileStem, preludeSideEffectsPlugin, writeEntry } from '../entry';
 import { nodeImportsPlugin } from '../nodeImports';
+import { packageExportsPlugin } from '../packageExports';
 import { addFrameSources, STYLESHEET } from '../frameSources';
 import { ownRuntimeWarning, peerFacadePlugin, planPeers, REACT_SHIM_EXTERNALS, type PeerPlan } from '../peers';
 import { createLiveServer, prepareLiveFolder, realPath } from '../liveServer';
@@ -223,7 +224,8 @@ export function prepareRollup(input: DriverInput, user: any, frameFolders: strin
     ...rest,
     input: entries,
     preserveEntrySignatures: 'strict',
-    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), statecraftFirst, ...(peers ? [peerFacadePlugin(peers, input.configRoot)] : []), ...kept, vueFlagsRollupPlugin(vueFlagDefaults(input)), joinCss],
+    plugins: [nodeImportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch), preludeSideEffectsPlugin(written.preludeFile), statecraftFirst, ...(peers ? [peerFacadePlugin(peers, input.configRoot)] : []), ...kept, vueFlagsRollupPlugin(vueFlagDefaults(input)), joinCss],
     // Rollup only generates the output in memory, and Statecraft writes the
     // files to its own folder (see `writeOutput`). `dir` is the config's own
     // output folder, because plugins use it: @rollup/plugin-typescript checks
