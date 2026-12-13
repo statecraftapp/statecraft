@@ -4185,6 +4185,9 @@ async fn cmd_mcp() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = tokio::io::stdout();
+    // Started for a code handoff on a copy of the user's folder: only the
+    // tools that cannot run repository code are listed or run.
+    let handoff_copy = mcp_local::started_for_handoff_copy();
     while let Some(line) = lines.next_line().await? {
         if line.trim().is_empty() {
             continue;
@@ -4206,6 +4209,22 @@ async fn cmd_mcp() -> Result<()> {
             .get("method")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+
+        if method == "tools/call" {
+            let name = message
+                .get("params")
+                .and_then(|p| p.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if let Some(refused) = mcp_local::refuse_tool_call(name, handoff_copy) {
+                if let Some(id) = id {
+                    let reply = serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": refused });
+                    stdout.write_all(format!("{reply}\n").as_bytes()).await?;
+                    stdout.flush().await?;
+                }
+                continue;
+            }
+        }
 
         // Local repository design-system tools execute directly on this machine.
         if method == "tools/call" {
@@ -4258,8 +4277,12 @@ async fn cmd_mcp() -> Result<()> {
                     obj.insert("id".into(), id);
                 }
                 let v = match method {
+                    // The import instructions name tools a handoff on a copy refuses.
+                    "initialize" if handoff_copy => v,
                     "initialize" => mcp_local::augment_initialize_reply(v),
-                    "tools/list" => mcp_local::augment_tools_list_reply(v),
+                    "tools/list" => {
+                        mcp_local::filter_tools_list_reply(mcp_local::augment_tools_list_reply(v), handoff_copy)
+                    }
                     _ => v,
                 };
                 Some(v)
@@ -4272,11 +4295,12 @@ async fn cmd_mcp() -> Result<()> {
                     id.map(|id| mcp_local::local_initialize_reply(id, message.get("params")))
                 }
                 "tools/list" => id.map(|id| {
-                    serde_json::json!({
+                    let reply = serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": { "tools": mcp_local::local_tool_definitions() },
-                    })
+                    });
+                    mcp_local::filter_tools_list_reply(reply, handoff_copy)
                 }),
                 "ping" => id.map(|id| {
                     serde_json::json!({

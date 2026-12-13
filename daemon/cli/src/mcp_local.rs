@@ -52,6 +52,54 @@ pub fn is_local_tool(name: &str) -> bool {
     )
 }
 
+/// Whether this server was started for a code handoff that works on a copy
+/// of the user's folder. Statecraft sets [`MCP_WRITE_ROOT_ENV`] when it
+/// starts the agent, and the agent cannot change this process's environment.
+///
+/// [`MCP_WRITE_ROOT_ENV`]: statecraft_sync_core::local_agent_run::MCP_WRITE_ROOT_ENV
+pub fn started_for_handoff_copy() -> bool {
+    std::env::var_os(statecraft_sync_core::local_agent_run::MCP_WRITE_ROOT_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// The reply that refuses a tool call, or `None` when the tool may run.
+/// A server started for a handoff on a copy runs only the tools in
+/// `HANDOFF_COPY_MCP_TOOLS`. That holds whatever the agent's allow list
+/// says, so a changed allow list cannot let the agent build or run
+/// repository code outside its sandbox.
+pub fn refuse_tool_call(name: &str, handoff_copy: bool) -> Option<Value> {
+    if !handoff_copy || statecraft_sync_core::local_agent_run::handoff_copy_allows_mcp_tool(name) {
+        return None;
+    }
+    Some(tool_err(
+        format!(
+            "Statecraft does not allow `{name}` while an agent works on a copy of your folder. \
+             Use read_handoff_context and save_handoff_images."
+        ),
+        None,
+    ))
+}
+
+/// Remove from a `tools/list` reply every tool that a server started for a
+/// handoff on a copy refuses.
+pub fn filter_tools_list_reply(mut reply: Value, handoff_copy: bool) -> Value {
+    if !handoff_copy {
+        return reply;
+    }
+    if let Some(tools) = reply
+        .get_mut("result")
+        .and_then(Value::as_object_mut)
+        .and_then(|res| res.get_mut("tools"))
+        .and_then(Value::as_array_mut)
+    {
+        tools.retain(|t| {
+            t.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(statecraft_sync_core::local_agent_run::handoff_copy_allows_mcp_tool)
+        });
+    }
+    reply
+}
+
 pub fn local_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -231,6 +279,9 @@ pub async fn call_local_tool<F>(
 where
     F: std::future::Future<Output = Result<ConvexHttpClient>>,
 {
+    if let Some(refused) = refuse_tool_call(name, started_for_handoff_copy()) {
+        return refused;
+    }
     match name {
         "design_system_guide" => tool_ok(DESIGN_SYSTEM_GUIDE.to_string(), None),
         "list_local_design_systems" => match run_list_local(args) {
@@ -2177,6 +2228,64 @@ components:
         let mut left: Vec<_> = std::fs::read_dir(outside.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         left.sort();
         assert_eq!(left, vec![std::ffi::OsString::from("App.tsx")]);
+    }
+
+    #[test]
+    fn a_server_started_for_a_handoff_copy_refuses_tools_that_run_repository_code() {
+        for tool in [
+            "check_local_design_system",
+            "publish_local_design_system",
+            "list_local_design_systems",
+            "design_system_guide",
+            "start_design_system_import",
+            "commit_state",
+        ] {
+            let refused = refuse_tool_call(tool, true).unwrap_or_else(|| panic!("{tool} was allowed"));
+            assert_eq!(refused["isError"], true);
+            assert!(refused["content"][0]["text"].as_str().unwrap().contains(tool));
+            // Outside a handoff copy, nothing is refused here.
+            assert!(refuse_tool_call(tool, false).is_none());
+        }
+        for tool in ["read_handoff_context", "save_handoff_images", "read_run_task", "finish_run_task"] {
+            assert!(refuse_tool_call(tool, true).is_none(), "{tool} was refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn call_local_tool_refuses_a_build_in_a_handoff_copy() {
+        // A check that ran would fail on this manifest path with a different
+        // message, so the text shows the refusal came first.
+        let copy = tempfile::tempdir().unwrap();
+        std::env::set_var(statecraft_sync_core::local_agent_run::MCP_WRITE_ROOT_ENV, copy.path());
+        let reply = call_local_tool(
+            "check_local_design_system",
+            &json!({ "manifestPath": copy.path().join("statecraft.yaml").to_str().unwrap() }),
+            async { Err(anyhow::anyhow!("no client in tests")) },
+            || {},
+        )
+        .await;
+        std::env::remove_var(statecraft_sync_core::local_agent_run::MCP_WRITE_ROOT_ENV);
+        assert_eq!(reply["isError"], true);
+        assert!(reply["content"][0]["text"].as_str().unwrap().contains("does not allow"), "{reply}");
+    }
+
+    #[test]
+    fn a_server_started_for_a_handoff_copy_lists_only_the_tools_it_runs() {
+        let mut tools = local_tool_definitions();
+        tools.push(json!({ "name": "read_handoff_context" }));
+        tools.push(json!({ "name": "commit_state" }));
+        let reply = json!({ "jsonrpc": "2.0", "id": 1, "result": { "tools": tools } });
+        let names = |v: &Value| -> Vec<String> {
+            v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let filtered = filter_tools_list_reply(reply.clone(), true);
+        assert_eq!(names(&filtered), vec!["save_handoff_images", "read_handoff_context"]);
+        assert_eq!(names(&filter_tools_list_reply(reply.clone(), false)).len(), names(&reply).len());
     }
 
     #[test]

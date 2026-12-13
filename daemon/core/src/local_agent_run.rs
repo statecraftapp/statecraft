@@ -1824,10 +1824,51 @@ fn configure_claude_args(
     cmd.args(["--", prompt]);
 }
 
-/// The environment variable that confines `statecraft mcp`'s
-/// `save_handoff_images` to a handoff's copy of the folder. The MCP server
-/// runs outside the agent's sandbox, so it checks this itself.
+/// The environment variable that tells `statecraft mcp` it was started for a
+/// code handoff that works on a copy of the user's folder, and names the
+/// copy. The MCP server runs outside the agent's sandbox, so it checks this
+/// itself:
+///
+/// - `save_handoff_images` writes only inside the copy;
+/// - every tool not in [`HANDOFF_COPY_MCP_TOOLS`] is refused.
+///
+/// Statecraft sets it when it starts the agent. The agent cannot change the
+/// environment of an MCP server that is already running.
 pub const MCP_WRITE_ROOT_ENV: &str = "STATECRAFT_MCP_WRITE_ROOT";
+
+/// The `statecraft` MCP tools an agent may call while it works on a copy of
+/// the user's folder. They read the design or the run from Statecraft, or
+/// copy the design's images into the copy. None of them builds, installs or
+/// runs code from the repository, or writes outside the copy.
+///
+/// The local design system tools are left out on purpose:
+/// `check_local_design_system` and `publish_local_design_system` build the
+/// repository with Vite, and run `build.pluginsSource` as Node, in the MCP
+/// server, which has no sandbox. Remote tools other than these are left out
+/// too, so that no tool can start work on this computer for the agent.
+pub const HANDOFF_COPY_MCP_TOOLS: &[&str] = &[
+    "read_handoff_context",
+    "read_run_task",
+    "call_run_tool",
+    "wait_run_tool",
+    "finish_run_task",
+    "save_handoff_images",
+];
+
+/// Whether an agent working on a copy of the user's folder may call the
+/// `statecraft` MCP tool `name`.
+pub fn handoff_copy_allows_mcp_tool(name: &str) -> bool {
+    HANDOFF_COPY_MCP_TOOLS.contains(&name)
+}
+
+/// The local `statecraft mcp` tools for design system imports. A handoff on
+/// a copy denies them by name as well as leaving them off the allow list.
+const LOCAL_IMPORT_MCP_TOOLS: &[&str] = &[
+    "check_local_design_system",
+    "publish_local_design_system",
+    "list_local_design_systems",
+    "design_system_guide",
+];
 
 /// The `--mcp-config` for Claude Code. In a handoff copy, the MCP server is
 /// told which folder it may write images into.
@@ -1867,7 +1908,7 @@ fn claude_copy_args(copy: &Path) -> Vec<String> {
         }
     })
     .to_string();
-    vec![
+    let mut args = vec![
         "--restricted".to_string(),
         "--settings".to_string(),
         settings,
@@ -1879,11 +1920,17 @@ fn claude_copy_args(copy: &Path) -> Vec<String> {
         "Grep".to_string(),
         format!("Edit({abs}/**)"),
         "Bash".to_string(),
-        "mcp__statecraft__*".to_string(),
+    ];
+    // Only the MCP tools that cannot run repository code. The MCP server
+    // refuses the others too ([`MCP_WRITE_ROOT_ENV`]).
+    args.extend(HANDOFF_COPY_MCP_TOOLS.iter().map(|t| format!("mcp__statecraft__{t}")));
+    args.extend([
         "--disallowedTools".to_string(),
         format!("Edit({abs}/node_modules/**)"),
         format!("Edit({abs}/**/node_modules/**)"),
-    ]
+    ]);
+    args.extend(LOCAL_IMPORT_MCP_TOOLS.iter().map(|t| format!("mcp__statecraft__{t}")));
+    args
 }
 
 /// Codex arguments. A code handoff that ends in a pull request or merge
@@ -1917,13 +1964,18 @@ fn configure_codex_args(
     }
     if let Some(copy) = confine {
         let copy = copy.display().to_string();
-        // Drop any extra writable folders from the user's Codex settings, and
-        // confine `save_handoff_images` to the copy.
+        // Drop any extra writable folders from the user's Codex settings.
+        // Tell the MCP server it works for a copy, which confines
+        // `save_handoff_images` to the copy and refuses every tool that could
+        // run repository code. Codex runs MCP servers outside its sandbox.
+        let enabled = HANDOFF_COPY_MCP_TOOLS.iter().map(|t| json_quote(t)).collect::<Vec<_>>().join(",");
         cmd.args([
             "-c".to_string(),
             "sandbox_workspace_write.writable_roots=[]".to_string(),
             "-c".to_string(),
             format!("mcp_servers.statecraft.env.{MCP_WRITE_ROOT_ENV}={}", json_quote(&copy)),
+            "-c".to_string(),
+            format!("mcp_servers.statecraft.enabled_tools=[{enabled}]"),
         ]);
     }
     cmd.args(["-C", &folder.display().to_string(), prompt]);
@@ -4656,6 +4708,30 @@ mod tests {
     }
 
     #[test]
+    fn claude_in_a_handoff_copy_gets_no_tool_that_runs_repository_code() {
+        let copy = Path::new("/tmp/statecraft-handoff-x");
+        let mut cmd = Command::new("claude");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, Some(copy), "{}", "go");
+        let args = args_of(&cmd);
+        let allow = args.iter().position(|a| a == "--allowedTools").unwrap();
+        let deny = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        let allowed = &args[allow + 1..deny];
+        let denied = &args[deny + 1..];
+        // No wildcard over every Statecraft tool.
+        assert!(!args.iter().any(|a| a.starts_with("mcp__") && a.ends_with('*')), "{args:?}");
+        let mcp: Vec<&String> = allowed.iter().filter(|a| a.starts_with("mcp__")).collect();
+        assert_eq!(mcp.len(), HANDOFF_COPY_MCP_TOOLS.len(), "{mcp:?}");
+        assert!(allowed.contains(&"mcp__statecraft__read_handoff_context".to_string()));
+        assert!(allowed.contains(&"mcp__statecraft__save_handoff_images".to_string()));
+        for tool in ["check_local_design_system", "publish_local_design_system", "list_local_design_systems"] {
+            let name = format!("mcp__statecraft__{tool}");
+            assert!(!allowed.contains(&name), "{tool} allowed");
+            assert!(denied.contains(&name), "{tool} not denied");
+            assert!(!handoff_copy_allows_mcp_tool(tool));
+        }
+    }
+
+    #[test]
     fn claude_in_a_change_request_keeps_working_in_the_checkout() {
         let mut cmd = Command::new("claude");
         configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, None, "{}", "go");
@@ -4688,6 +4764,10 @@ mod tests {
             args.contains(&format!("mcp_servers.statecraft.env.{MCP_WRITE_ROOT_ENV}=\"/tmp/statecraft-handoff-x\"")),
             "{args:?}"
         );
+        let enabled = args.iter().find(|a| a.starts_with("mcp_servers.statecraft.enabled_tools=")).expect("enabled_tools");
+        assert!(enabled.contains("\"read_handoff_context\"") && enabled.contains("\"save_handoff_images\""), "{enabled}");
+        assert!(!enabled.contains("check_local_design_system"), "{enabled}");
+        assert!(!enabled.contains("publish_local_design_system"), "{enabled}");
     }
 
     #[test]
