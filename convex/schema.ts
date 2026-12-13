@@ -495,6 +495,16 @@ export default defineSchema({
         ),
         requestedAtMs: v.number(),
         requestedBy: v.id('users'),
+        // What the update fetches. A new request for the same target while
+        // this one is queued or running is skipped. See `lib/repoUpdate.ts`.
+        target: v.optional(
+          v.object({
+            repo: v.string(),
+            branch: v.optional(v.string()),
+            path: v.string(),
+            commit: v.optional(v.string()),
+          }),
+        ),
         attemptId: v.optional(v.string()),
         claimedAtMs: v.optional(v.number()),
         completedAtMs: v.optional(v.number()),

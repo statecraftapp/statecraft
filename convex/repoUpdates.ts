@@ -219,7 +219,12 @@ export const startHosting = mutation({
       .collect();
     for (const row of running) {
       await ctx.db.patch(row._id, {
-        repoUpdate: { status: 'queued', requestedAtMs: Date.now(), requestedBy: row.repoUpdate!.requestedBy },
+        repoUpdate: {
+          status: 'queued',
+          requestedAtMs: Date.now(),
+          requestedBy: row.repoUpdate!.requestedBy,
+          target: row.repoUpdate!.target,
+        },
       });
     }
   },
