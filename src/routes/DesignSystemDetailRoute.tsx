@@ -11,6 +11,7 @@ import { PendingEditsSection } from '../components/componentEditing/PendingEdits
 import { ConnectSourceButton } from '../components/componentEditing/ConnectSourceButton';
 import { RepoSourceStatus, RepoUpdateStatus, UpdateFromRepoButton } from '../components/UpdateFromRepo';
 import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
+import { runtimeConfig } from '../lib/runtimeConfig';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
 // system, covering its status, a token fingerprint (colour / type / rhythm),
@@ -30,9 +31,9 @@ export function DesignSystemDetailRoute() {
   const customs = useQuery(api.designSystems.listSlimForWorkspace, { workspaceId: wsId });
   const row = customs?.find((c) => c._id === dsId);
   // Only a team server updates design systems from their repos. In Local mode
-  // the folder on this computer is the source. Hidden until the server answers.
-  const serverOptions = useQuery(api.signInOptions.get, {});
-  const repoUpdates = serverOptions !== undefined && !serverOptions.localSingleUser;
+  // the folder on this computer is the source. `runtimeConfig().localMode` is
+  // the signal the rest of the page's text uses, so the two always agree.
+  const repoUpdates = !runtimeConfig().localMode;
   // Only the "Download statecraft.yaml" action needs body text here, and only
   // for this one row. Everything else on the page comes from the row or from
   // the already-resolved adapter.
