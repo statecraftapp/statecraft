@@ -38,8 +38,9 @@
 
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve as resolvePath } from 'node:path';
 import type { TraceMap } from '@jridgewell/trace-mapping';
 import {
@@ -53,6 +54,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { transform as babelTransform } from '@babel/standalone';
 import { JSDOM } from 'jsdom';
 import type { ParsedDs } from './yamlScope.js';
+import { relativeImports, saveBundleTree } from './bundleTree.js';
 import { CanvasRouterIsolation } from './serverRouterIsolation.js';
 import { resolveNextShim } from './peerShims.js';
 import { classifyError, clampStack, type RenderError } from './renderErrors.js';
@@ -123,8 +125,9 @@ export async function renderStates(args: {
   }
 
   let bundleScope: Record<string, unknown>;
+  let cleanup: () => Promise<void>;
   try {
-    bundleScope = await loadBundleScope(args.parsedDs);
+    ({ scope: bundleScope, cleanup } = await loadBundleScope(args.parsedDs));
   } catch (err) {
     // Bundle load failed, so the harness can't render anything. Returning
     // `ok: true` per-state with a `fatal` annotation reads as "no
@@ -149,13 +152,17 @@ export async function renderStates(args: {
   }
 
   const results: StateRenderResult[] = [];
-  for (const state of args.states) {
-    const outcome = await renderSnippet(args.parsedDs.framework, state.jsx, bundleScope);
-    results.push(
-      outcome.ok
-        ? { stateId: state.stateId, name: state.name, ok: true }
-        : { stateId: state.stateId, name: state.name, ok: false, error: outcome.error },
-    );
+  try {
+    for (const state of args.states) {
+      const outcome = await renderSnippet(args.parsedDs.framework, state.jsx, bundleScope);
+      results.push(
+        outcome.ok
+          ? { stateId: state.stateId, name: state.name, ok: true }
+          : { stateId: state.stateId, name: state.name, ok: false, error: outcome.error },
+      );
+    }
+  } finally {
+    await cleanup();
   }
   return { results, ok: results.every((r) => r.ok) };
 }
@@ -472,7 +479,9 @@ function importMetaValue(baseDir: string | undefined): Record<string, unknown> {
  * named exports as a flat scope object. Throws if the bundle can't be
  * fetched or evaluated.
  */
-async function loadBundleScope(parsedDs: ParsedDs): Promise<Record<string, unknown>> {
+async function loadBundleScope(
+  parsedDs: ParsedDs,
+): Promise<{ scope: Record<string, unknown>; cleanup: () => Promise<void> }> {
   if (!parsedDs.bundleJsUrl) {
     throw new Error('Design system has no published bundle URL (bundleJsUrl is null).');
   }
@@ -481,7 +490,22 @@ async function loadBundleScope(parsedDs: ParsedDs): Promise<Record<string, unkno
     throw new Error(`Bundle fetch returned ${res.status} from ${parsedDs.bundleJsUrl}`);
   }
   const bundleJs = await res.text();
-  return loadBundleScopeFromText(bundleJs, parsedDs.framework).scope;
+  if (relativeImports(bundleJs).length === 0) {
+    return { scope: loadBundleScopeFromText(bundleJs, parsedDs.framework).scope, cleanup: async () => {} };
+  }
+  // A code-split bundle. Its chunks resolve against the entry's own address,
+  // as they do on the canvas and in Play. They stay on disk until the renders
+  // end, because a lazy chunk is read when a component first mounts.
+  const dir = await mkdtemp(join(tmpdir(), 'sc-bundle-'));
+  const cleanup = () => rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  try {
+    const entryPath = await saveBundleTree({ entryUrl: parsedDs.bundleJsUrl, entryText: bundleJs, destDir: dir });
+    const { scope } = loadBundleScopeFromText(bundleJs, parsedDs.framework, dirname(entryPath), entryPath);
+    return { scope, cleanup };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
 }
 
 /**

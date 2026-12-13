@@ -61,6 +61,7 @@ import {
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import { bundleUrlsForWorker } from './lib/bundlePeers';
 
 // A trace run is a `runs` row with `kind: 'trace'`. This module is its public
 // facade: the editor's, the extension's and the worker's `traceRuns:*` paths
@@ -501,8 +502,7 @@ export const getDsForRun = query({
     }
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    const bundleJsUrl = ds!.bundleStorageId ? await ctx.storage.getUrl(ds!.bundleStorageId) : null;
-    const bundleCssUrl = ds!.bundleCssStorageId ? await ctx.storage.getUrl(ds!.bundleCssStorageId) : null;
+    const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds!);
     return {
       // Read through the body table, never `ds.yaml`: the bodies moved off the
       // row in e68c516. This is the component allow-list the trace agent is

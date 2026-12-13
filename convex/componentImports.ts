@@ -58,6 +58,7 @@ import {
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import { bundleUrlsForWorker } from './lib/bundlePeers';
 
 // This module is the facade for `runs` rows with `kind: 'componentImport'`.
 // Function names are unchanged; every run id is checked to be this kind.
@@ -522,10 +523,7 @@ export const getDsForRun = query({
     // non-nullable (a run always has a design system), and a null here would
     // surface as an opaque property access far from the cause.
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    const bundleJsUrl = ds.bundleStorageId ? await ctx.storage.getUrl(ds.bundleStorageId) : null;
-    const bundleCssUrl = ds.bundleCssStorageId
-      ? await ctx.storage.getUrl(ds.bundleCssStorageId)
-      : null;
+    const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds);
     const dsBody = await readDesignSystemBody(ctx, ds);
     return {
       name: ds.name,

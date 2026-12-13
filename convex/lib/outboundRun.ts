@@ -22,6 +22,7 @@ import { throwAppError } from './appErrors';
 import { readDesignSystemBody } from './designSystemBodies';
 import { ensureAttemptId as ensureAttemptIdCore } from './attemptId';
 import { parseOwnerRepo } from './repoPath';
+import { bundleUrlsForWorker } from './bundlePeers';
 import { assertGitRepoSource, findGithubTokenConnection, findServerInstallationForOwner } from './gitCredential';
 
 // `owner/name`, GitHub's strict two-segment form. The implementation moved to
@@ -235,8 +236,7 @@ export async function loadDsProjectionForRun(
   if (!designSystemId) return null;
   const ds = await ctx.db.get(designSystemId);
   if (!ds) return null;
-  const bundleJsUrl = ds.bundleStorageId ? await ctx.storage.getUrl(ds.bundleStorageId) : null;
-  const bundleCssUrl = ds.bundleCssStorageId ? await ctx.storage.getUrl(ds.bundleCssStorageId) : null;
+  const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds);
   const dsBody = await readDesignSystemBody(ctx, ds);
   return {
     yaml: dsBody.yaml,

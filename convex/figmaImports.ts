@@ -32,6 +32,7 @@ import {
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import { bundleUrlsForWorker } from './lib/bundlePeers';
 
 // A Figma import is a `runs` row with `kind: 'figmaImport'`. This module is its
 // public facade: the editor's and the worker's `api.figmaImports.*` paths are
@@ -418,8 +419,7 @@ export const getDsForRun = query({
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    const bundleJsUrl = ds.bundleStorageId ? await ctx.storage.getUrl(ds.bundleStorageId) : null;
-    const bundleCssUrl = ds.bundleCssStorageId ? await ctx.storage.getUrl(ds.bundleCssStorageId) : null;
+    const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds);
     // DS bodies moved to the `designSystemBodies` side table, so `ds.yaml` is now
     // stale/empty; read the live YAML via the shared helper (mirrors
     // journeyImports.getDsForRun). Without this the build agent sees an empty

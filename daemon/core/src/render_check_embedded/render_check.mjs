@@ -3,6 +3,7 @@ import { compileFunction } from "node:vm";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { readFileSync, existsSync } from "node:fs";
+import "node:os";
 import { resolve as resolve$1, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import require$$1$2 from "stream";

@@ -70,6 +70,7 @@ import {
   type RunOf,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import { bundleUrlsForWorker } from './lib/bundlePeers';
 
 // This module is the facade for `runs` rows with `kind: 'prReview'`. Function
 // names are unchanged; every run id is checked to be this kind. Its children
@@ -1355,12 +1356,7 @@ export const getDsForRun = query({
       yaml: dsBody.yaml,
       framework: ds.framework ?? 'react',
       bundleExports: ds.bundleExports ?? [],
-      bundleJsUrl: ds.bundleStorageId
-        ? await ctx.storage.getUrl(ds.bundleStorageId)
-        : null,
-      bundleCssUrl: ds.bundleCssStorageId
-        ? await ctx.storage.getUrl(ds.bundleCssStorageId)
-        : null,
+      ...(await bundleUrlsForWorker(ctx.storage, ds)),
     };
   },
 });

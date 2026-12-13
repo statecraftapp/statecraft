@@ -36,6 +36,7 @@ const INPUTS = [
   'services/journey-worker/scripts/renderCheck.ts',
   'services/journey-worker/src/embeddedPeers.ts',
   'services/journey-worker/src/renderHarness.ts',
+  'services/journey-worker/src/bundleTree.ts',
   'services/journey-worker/src/vueRender.ts',
   'services/journey-worker/src/renderErrors.ts',
   'services/journey-worker/src/realmGlobals.ts',
