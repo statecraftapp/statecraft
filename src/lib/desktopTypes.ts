@@ -285,11 +285,13 @@ export interface LocalAgentRunSnapshot {
   /** The user declined a code handoff's changes. Set with state `cancelled`. */
   declined?: boolean
   /**
-   * A code handoff's build check did not run, because the agent's copy has no
-   * installed packages. `command` is the build command the folder's
-   * statecraft.yaml declares, run in `cwd`. Without one, `cwd` is the user's folder.
+   * A code handoff's build check did not run, and `reason` says why.
+   * `command` is the build command the folder's statecraft.yaml declares, run
+   * in `cwd`. Without one, `cwd` is the user's folder.
    */
   buildCheckSkipped?: LocalAgentBuildCheckSkip
+  /** A code handoff's build check that ran in the agent's copy. */
+  buildCheck?: LocalAgentBuildCheckRun
   activities: LocalAgentActivity[]
 }
 
@@ -297,6 +299,16 @@ export interface LocalAgentBuildCheckSkip {
   reason: string
   command?: string
   cwd: string
+}
+
+export interface LocalAgentBuildCheckRun {
+  /** True when the command exited with status 0. */
+  passed: boolean
+  command: string
+  /** The folder it ran in, as the user's folder names it. */
+  cwd: string
+  /** The end of the command's output, when it failed. */
+  output?: string
 }
 
 export interface LocalAgentWriteBackFile {

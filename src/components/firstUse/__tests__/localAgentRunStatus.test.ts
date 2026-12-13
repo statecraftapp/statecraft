@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { LocalAgentRunSnapshot } from '../../../lib/desktopTypes';
 import {
+  buildCheckFailedNotice,
   buildCheckSkipNotice,
   derivePhases,
   deriveRunStatus,
@@ -26,8 +27,10 @@ function handoff(extra: Partial<LocalAgentRunSnapshot>): LocalAgentRunSnapshot {
   };
 }
 
+const PASSED = { passed: true, command: 'pnpm -r build', cwd: '/Users/a/twenty' };
+
 test('a declined handoff says so once, with no failed step', () => {
-  const snap = handoff({ declined: true });
+  const snap = handoff({ declined: true, buildCheck: PASSED });
   assert.deepEqual(deriveRunStatus(snap, 'unused'), {
     tone: 'neutral',
     lead: 'Declined.',
@@ -84,17 +87,39 @@ test('a handoff with no installed packages shows the build check as skipped, not
   const notice = buildCheckSkipNotice(SKIP);
   assert.equal(notice.title, 'The build was not checked');
   assert.equal(notice.command, 'pnpm -r build');
-  assert.match(notice.text, /no installed packages/);
-  assert.match(notice.text, /run the build command from statecraft.yaml in \/Users\/a\/twenty:$/);
+  assert.match(notice.text, /did not run the build check: no installed packages\./);
+  assert.match(notice.text, /Run the build command from statecraft.yaml in \/Users\/a\/twenty:$/);
 });
 
 test('a skipped build check with no declared command names the folder', () => {
   const notice = buildCheckSkipNotice({ reason: 'no installed packages', cwd: '/Users/a/ui' });
   assert.equal(notice.command, undefined);
-  assert.match(notice.text, /run your build or typecheck in \/Users\/a\/ui\.$/);
+  assert.match(notice.text, /Run your build or typecheck in \/Users\/a\/ui\.$/);
 });
 
-test('a handoff that ran its build check still shows it as done', () => {
-  const snap = handoff({ state: 'succeeded', phase: 'publish' });
+test('a handoff whose build check passed shows it as done', () => {
+  const snap = handoff({ state: 'succeeded', phase: 'publish', buildCheck: PASSED });
   assert.equal(derivePhases(snap).find((p) => p.key === 'check')?.state, 'done');
+});
+
+test('a handoff whose build check failed shows it as failed, with the output', () => {
+  const failed = { passed: false, command: 'pnpm -r build', cwd: '/Users/a/vben', output: 'sh: vue-tsc: command not found' };
+  const snap = handoff({ state: 'succeeded', phase: 'publish', buildCheck: failed });
+  assert.deepEqual(derivePhases(snap).find((p) => p.key === 'check'), {
+    key: 'check',
+    label: 'Verify build',
+    state: 'failed',
+    sublabel: 'Failed',
+  });
+  const notice = buildCheckFailedNotice(failed);
+  assert.equal(notice.title, 'The build check failed');
+  assert.equal(notice.output, 'sh: vue-tsc: command not found');
+  assert.match(notice.text, /`pnpm -r build` failed/);
+});
+
+test('a handoff with no build check result never shows it as done', () => {
+  const snap = handoff({ state: 'succeeded', phase: 'publish' });
+  const check = derivePhases(snap).find((p) => p.key === 'check');
+  assert.equal(check?.state, 'skipped');
+  assert.equal(check?.sublabel, 'Skipped: no result');
 });

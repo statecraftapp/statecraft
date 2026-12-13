@@ -6,6 +6,7 @@ import type {
 } from '../../lib/desktopTypes';
 import {
   ActivityLog,
+  CodeBlock,
   Button,
   Icon,
   IconTile,
@@ -17,6 +18,7 @@ import {
   type IconName,
 } from '../../ui';
 import {
+  buildCheckFailedNotice,
   buildCheckSkipNotice,
   derivePhases,
   deriveRunStatus,
@@ -253,6 +255,10 @@ export function LocalAgentImportRunBody({
         <BuildCheckSkipped skip={snap.buildCheckSkipped} />
       ) : null}
 
+      {snap.taskKind === 'handoff_code' && snap.buildCheck && !snap.buildCheck.passed ? (
+        <BuildCheckFailed check={snap.buildCheck} />
+      ) : null}
+
       {snap.error ? (
         <Notice tone="error" title={errorTitleFor(snap.taskKind)}>
           {snap.error}
@@ -267,6 +273,16 @@ export function LocalAgentImportRunBody({
         emptyText={`Waiting for ${snap.clientLabel}…`}
       />
     </Stack>
+  );
+}
+
+function BuildCheckFailed({ check }: { check: NonNullable<LocalAgentRunSnapshot['buildCheck']> }) {
+  const notice = buildCheckFailedNotice(check);
+  return (
+    <Notice tone="error" title={notice.title}>
+      {notice.text}
+      {notice.output ? <CodeBlock size="sm" wrap maxHeight={240}>{notice.output}</CodeBlock> : null}
+    </Notice>
   );
 }
 

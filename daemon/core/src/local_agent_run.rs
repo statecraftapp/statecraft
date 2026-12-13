@@ -27,7 +27,7 @@ use tokio::sync::watch;
 use crate::auth;
 use crate::change_request_cli::{self, ChangeRequestHost};
 use crate::change_request_git;
-use crate::handoff_copy::{BuildCheckSkip, HandoffCopy, WriteBackDecision, WriteBackPlan};
+use crate::handoff_copy::{BuildCheckRun, BuildCheckSkip, HandoffCopy, WriteBackDecision, WriteBackPlan};
 use crate::locks::lock_recover;
 use crate::mcp_config;
 
@@ -508,10 +508,14 @@ pub struct LocalAgentRunSnapshot {
     /// than "Cancelled".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declined: bool,
-    /// A code handoff's build check did not run, because the copy has no
-    /// installed packages. Holds the build command statecraft.yaml declares, if any.
+    /// A code handoff's build check did not run, and why. Holds the build
+    /// command statecraft.yaml declares, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build_check_skipped: Option<BuildCheckSkip>,
+    /// A code handoff's build check that ran in the copy: the command
+    /// statecraft.yaml declares, whether it passed, and its output if not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_check: Option<BuildCheckRun>,
     pub activities: Vec<LocalAgentActivity>,
 }
 
@@ -1195,6 +1199,7 @@ pub fn start(
         write_back: None,
         declined: false,
         build_check_skipped: None,
+        build_check: None,
         activities: vec![LocalAgentActivity {
             id: "act-0".to_string(),
             kind: "phase".to_string(),
@@ -1340,6 +1345,12 @@ pub fn start(
         } else {
             None
         };
+        // Statecraft runs the build check only in a copy. A pull request or
+        // merge request works in the checkout, so the check is reported as
+        // not run rather than left to look done.
+        if task_kind == LocalAgentTaskKind::HandoffCode && copy.is_none() {
+            lock_recover(&snap_for_task).build_check_skipped = Some(handoff_check_skip_without_copy(&folder, is_scratch));
+        }
         let (agent_folder, prompt) = match copy.as_ref() {
             Some(copy) => (
                 copy.root().to_path_buf(),
@@ -1396,6 +1407,18 @@ pub fn start(
 }
 
 type OnUpdate = Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>;
+
+/// The skipped build check of a code handoff that does not work on a copy:
+/// a pull request or merge request, or a new folder.
+fn handoff_check_skip_without_copy(folder: &Path, is_scratch: bool) -> BuildCheckSkip {
+    let declared = crate::handoff_copy::build_check_command(folder);
+    let cwd = declared.as_ref().map(|(_, cwd)| cwd.clone()).unwrap_or_else(|| folder.to_path_buf());
+    BuildCheckSkip {
+        reason: if is_scratch { "not run in a new folder" } else { "not run for pull requests" }.to_string(),
+        command: declared.map(|(cmd, _)| cmd),
+        cwd: cwd.display().to_string(),
+    }
+}
 
 /// Copy the user's folder for a code handoff. On failure, returns the failed
 /// run to end with.
@@ -1484,7 +1507,42 @@ async fn finish_handoff_copy(
             format!("Statecraft cannot write the agent's changes. {repo_name} has not changed.")
         };
         let state = if plan.rejected.is_empty() { LocalAgentRunState::Succeeded } else { LocalAgentRunState::Failed };
+        {
+            let mut snap = lock_recover(&snapshot);
+            if snap.build_check_skipped.is_none() {
+                snap.build_check_skipped = Some(BuildCheckSkip {
+                    reason: "the agent made no changes".to_string(),
+                    command: None,
+                    cwd: copy.source().display().to_string(),
+                });
+            }
+        }
         return finish_snapshot(&snapshot, on_update, state, headline, error);
+    }
+
+    // The declared build check runs after the changes are listed, so files
+    // the check writes are never offered for write-back.
+    if let Ok(check) = copy.build_check_plan() {
+        {
+            let mut snap = lock_recover(&snapshot);
+            advance_phase(&mut snap, LocalAgentPhase::Check);
+        }
+        note_step_with_icon(
+            &snapshot,
+            on_update,
+            "check",
+            format!("Running the build check `{}`", check.command),
+            "terminal",
+        );
+        let cancelled = async {
+            let _ = cancel_rx.wait_for(|c| *c).await;
+        };
+        match crate::handoff_copy::run_build_check(&check, cancelled).await {
+            Some(result) => lock_recover(&snapshot).build_check = Some(result),
+            None => {
+                return finish_snapshot(&snapshot, on_update, LocalAgentRunState::Cancelled, "Cancelled.".to_string(), None);
+            }
+        }
     }
 
     {
@@ -3899,6 +3957,7 @@ mod tests {
             write_back: None,
             declined: false,
             build_check_skipped: None,
+            build_check: None,
             activities: Vec::new(),
         }
     }
@@ -4686,6 +4745,50 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the run never listed its changes");
+    }
+
+    /// The declared build check runs in the copy before the approval screen,
+    /// and its real result is what the run reports.
+    #[tokio::test]
+    async fn the_declared_build_check_runs_before_approval_and_reports_its_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join("node_modules")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(repo.join("package.json"), b"{}").unwrap();
+        std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
+        std::fs::write(
+            repo.join("statecraft.yaml"),
+            b"install:\n  workspaceBuildCommand: \"echo 'error TS2304: Cannot find name' && exit 2\"\n",
+        )
+        .unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, "agent-check").unwrap();
+        std::fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let (decision_tx, decision_rx) = watch::channel(None);
+        let snap = Arc::clone(&snapshot);
+        let task = tokio::spawn(async move {
+            finish_handoff_copy(copy, "agent-check", snap, None, cancel_rx, decision_rx, None).await
+        });
+        until_listed(&snapshot).await;
+        let check = lock_recover(&snapshot).build_check.clone().expect("the check ran");
+        assert!(!check.passed);
+        assert!(check.output.as_deref().unwrap().contains("error TS2304"));
+        assert!(lock_recover(&snapshot).build_check_skipped.is_none());
+        decision_tx.send(Some(WriteBackDecision::Decline)).unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn a_pull_request_handoff_reports_the_build_check_as_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: pnpm -r build\n").unwrap();
+        let skip = handoff_check_skip_without_copy(dir.path(), false);
+        assert_eq!(skip.reason, "not run for pull requests");
+        assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
     }
 
     #[tokio::test]

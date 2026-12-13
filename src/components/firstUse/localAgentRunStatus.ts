@@ -2,6 +2,7 @@
 // tested without rendering.
 
 import type {
+  LocalAgentBuildCheckRun,
   LocalAgentBuildCheckSkip,
   LocalAgentPhase,
   LocalAgentRunSnapshot,
@@ -114,23 +115,40 @@ export function buildCheckSkipNotice(skip: LocalAgentBuildCheckSkip): {
   return {
     title: 'The build was not checked',
     text: skip.command
-      ? `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run the build command from statecraft.yaml in ${skip.cwd}:`
-      : `The agent's copy has no installed packages, so it could not run the check. After you apply the changes, run your build or typecheck in ${skip.cwd}.`,
+      ? `Statecraft did not run the build check: ${skip.reason}. Run the build command from statecraft.yaml in ${skip.cwd}:`
+      : `Statecraft did not run the build check: ${skip.reason}. Run your build or typecheck in ${skip.cwd}.`,
     command: skip.command,
+  };
+}
+
+/** The notice under a code handoff whose build check failed. */
+export function buildCheckFailedNotice(check: LocalAgentBuildCheckRun): {
+  title: string;
+  text: string;
+  output?: string;
+} {
+  return {
+    title: 'The build check failed',
+    text: `\`${check.command}\` failed in the agent's copy of ${check.cwd}. Read the output before you approve the changes.`,
+    output: check.output,
   };
 }
 
 export function derivePhases(snap: LocalAgentRunSnapshot): ImportPhase[] {
   const phases = derivePhasesBeforeSkip(snap);
-  const skip = snap.taskKind === 'handoff_code' ? snap.buildCheckSkipped : undefined;
-  if (!skip) return phases;
-  // The check never runs, so it shows as skipped rather than done. A run
-  // that stopped at it still shows the failure.
-  return phases.map((p) =>
-    p.key === 'check' && p.state !== 'failed'
-      ? { ...p, state: 'skipped', sublabel: skippedCheckLabel(skip) }
-      : p,
-  );
+  if (snap.taskKind !== 'handoff_code') return phases;
+  const skip = snap.buildCheckSkipped;
+  const check = snap.buildCheck;
+  // "Verify build" follows the check's real result. It is done only when the
+  // declared check ran and passed. A run that stopped at it still shows the
+  // failure.
+  return phases.map((p) => {
+    if (p.key !== 'check' || p.state === 'failed') return p;
+    if (skip) return { ...p, state: 'skipped', sublabel: skippedCheckLabel(skip) };
+    if (check && !check.passed) return { ...p, state: 'failed', sublabel: 'Failed' };
+    if (!check && p.state === 'done') return { ...p, state: 'skipped', sublabel: 'Skipped: no result' };
+    return p;
+  });
 }
 
 function derivePhasesBeforeSkip(snap: LocalAgentRunSnapshot): ImportPhase[] {

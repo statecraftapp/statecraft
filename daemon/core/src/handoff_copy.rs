@@ -238,18 +238,148 @@ impl HandoffCopy {
     }
 
     /// Why the build check cannot run in the copy, and the command that runs
-    /// it in the user's folder. `None` when the copy has installed packages.
+    /// it in the user's folder. `None` when it can run.
     pub fn build_check_skip(&self) -> Option<BuildCheckSkip> {
-        if self.has_installed_packages() {
-            return None;
-        }
-        let declared = build_check_command(&self.source);
-        let cwd = declared.as_ref().map(|(_, cwd)| cwd.clone()).unwrap_or_else(|| self.source.clone());
-        Some(BuildCheckSkip {
-            reason: "no installed packages".to_string(),
-            command: declared.map(|(cmd, _)| cmd),
+        self.build_check_plan().err()
+    }
+
+    /// The build check `statecraft.yaml` declares, and the folder in the copy
+    /// it runs in. It cannot run when the folder declares no command, when
+    /// the command runs outside the copied folder, or when the folder it runs
+    /// in has no installed packages.
+    pub fn build_check_plan(&self) -> std::result::Result<BuildCheckPlan, BuildCheckSkip> {
+        let skip = |reason: &str, command: Option<String>, cwd: &Path| BuildCheckSkip {
+            reason: reason.to_string(),
+            command,
             cwd: cwd.display().to_string(),
-        })
+        };
+        let Some((command, cwd)) = build_check_command(&self.source) else {
+            return Err(skip("statecraft.yaml declares no build command", None, &self.source));
+        };
+        let Some(rel) = relative_inside(&self.source, &cwd) else {
+            return Err(skip("the build command runs outside this folder", Some(command), &cwd));
+        };
+        let copy_cwd = self.root.join(&rel);
+        if fs::symlink_metadata(copy_cwd.join("node_modules")).is_err() {
+            return Err(skip("no installed packages", Some(command), &cwd));
+        }
+        Ok(BuildCheckPlan { command, copy_cwd, user_cwd: cwd })
+    }
+}
+
+/// `path` relative to `base`, after removing `.` and `..` parts, or `None`
+/// when it is outside `base`.
+fn relative_inside(base: &Path, path: &Path) -> Option<PathBuf> {
+    fn normal(p: &Path) -> Option<PathBuf> {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if !out.pop() {
+                        return None;
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        Some(out)
+    }
+    normal(path)?.strip_prefix(normal(base)?).ok().map(Path::to_path_buf)
+}
+
+/// A build check that can run in the copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildCheckPlan {
+    /// The command `install.workspaceBuildCommand` declares.
+    pub command: String,
+    /// The folder in the copy that the command runs in.
+    pub copy_cwd: PathBuf,
+    /// The same folder in the user's folder, for messages.
+    pub user_cwd: PathBuf,
+}
+
+/// The result of a code handoff's build check that ran.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildCheckRun {
+    /// True when the command exited with status 0.
+    pub passed: bool,
+    pub command: String,
+    /// The folder the command ran in, as the user's folder names it.
+    pub cwd: String,
+    /// The end of the command's output, when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+}
+
+/// How long the build check may run before it is stopped and counted as failed.
+const BUILD_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// How many lines of a failed check's output are kept.
+const BUILD_CHECK_OUTPUT_LINES: usize = 40;
+
+/// Run the declared build check in the copy. `None` when `cancel` resolves
+/// first.
+pub async fn run_build_check(
+    plan: &BuildCheckPlan,
+    cancel: impl std::future::Future<Output = ()>,
+) -> Option<BuildCheckRun> {
+    let mut cmd = crate::node_manager::build_sh_command(&plan.command, &plan.copy_cwd);
+    let bin = plan.copy_cwd.join("node_modules").join(".bin");
+    let mut path = vec![bin];
+    if let Some(current) = std::env::var_os("PATH") {
+        path.extend(std::env::split_paths(&current));
+    }
+    if let Ok(joined) = std::env::join_paths(path) {
+        cmd.env("PATH", joined);
+    }
+    cmd.current_dir(&plan.copy_cwd)
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let run = |passed: bool, output: Option<String>| BuildCheckRun {
+        passed,
+        command: plan.command.clone(),
+        cwd: plan.user_cwd.display().to_string(),
+        output,
+    };
+    let child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(e) => return Some(run(false, Some(format!("Statecraft could not start the command: {e}")))),
+    };
+    tokio::select! {
+        _ = cancel => None,
+        done = tokio::time::timeout(BUILD_CHECK_TIMEOUT, child.wait_with_output()) => Some(match done {
+            Err(_) => run(false, Some(format!(
+                "Statecraft stopped the command after {} minutes.",
+                BUILD_CHECK_TIMEOUT.as_secs() / 60
+            ))),
+            Ok(Err(e)) => run(false, Some(format!("Statecraft could not read the command's result: {e}"))),
+            Ok(Ok(out)) if out.status.success() => run(true, None),
+            Ok(Ok(out)) => {
+                let text = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                run(false, Some(output_tail(&text)))
+            }
+        }),
+    }
+}
+
+/// The last lines of a command's output that are not blank.
+fn output_tail(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(BUILD_CHECK_OUTPUT_LINES);
+    let tail = lines[start..].join("\n");
+    if tail.is_empty() {
+        "The command printed nothing.".to_string()
+    } else {
+        tail
     }
 }
 
@@ -487,11 +617,73 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_with_installed_packages_runs_the_build_check() {
+    fn a_copy_with_installed_packages_and_a_declared_command_runs_the_build_check() {
         let fx = fixture();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: npm run build\n").unwrap();
         let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc1").unwrap();
         assert!(copy.has_installed_packages());
         assert_eq!(copy.build_check_skip(), None);
+        let plan = copy.build_check_plan().unwrap();
+        assert_eq!(plan.command, "npm run build");
+        assert_eq!(plan.copy_cwd, copy.root());
+        assert_eq!(plan.user_cwd, fx.repo);
+    }
+
+    /// Named negative. Installed packages alone do not make a check: with no
+    /// command in statecraft.yaml, the check is skipped and says why.
+    #[test]
+    fn a_copy_with_no_declared_command_skips_the_build_check() {
+        let fx = fixture();
+        fs::write(fx.repo.join("package.json"), br#"{"scripts":{"build":"vite build"}}"#).unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc0").unwrap();
+        assert_eq!(
+            copy.build_check_skip(),
+            Some(BuildCheckSkip {
+                reason: "statecraft.yaml declares no build command".to_string(),
+                command: None,
+                cwd: fx.repo.display().to_string(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_build_check_that_passes_is_reported_as_passed() {
+        let fx = fixture();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: \"true\"\n").unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc4").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = run_build_check(&plan, std::future::pending()).await.unwrap();
+        assert!(run.passed);
+        assert_eq!(run.output, None);
+        assert_eq!(run.cwd, fx.repo.display().to_string());
+    }
+
+    /// Vben, reduced: the package folder has `node_modules`, but not the
+    /// tool the command runs. The check fails with its output.
+    #[tokio::test]
+    async fn a_build_check_that_fails_keeps_its_output() {
+        let fx = fixture();
+        fs::write(
+            fx.repo.join("statecraft.yaml"),
+            b"install:\n  workspaceBuildCommand: \"echo building; echo 'vue-tsc: command not found' >&2; exit 127\"\n",
+        )
+        .unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc5").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        let run = run_build_check(&plan, std::future::pending()).await.unwrap();
+        assert!(!run.passed);
+        let output = run.output.unwrap();
+        assert!(output.contains("vue-tsc: command not found"), "{output}");
+        assert!(output.contains("building"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_build_check_has_no_result() {
+        let fx = fixture();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: sleep 30\n").unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc6").unwrap();
+        let plan = copy.build_check_plan().unwrap();
+        assert_eq!(run_build_check(&plan, std::future::ready(())).await, None);
     }
 
     #[test]
@@ -505,7 +697,7 @@ mod tests {
         assert_eq!(
             copy.build_check_skip(),
             Some(BuildCheckSkip {
-                reason: "no installed packages".to_string(),
+                reason: "statecraft.yaml declares no build command".to_string(),
                 command: None,
                 cwd: fx.repo.display().to_string(),
             })
@@ -525,6 +717,18 @@ mod tests {
         let skip = copy.build_check_skip().unwrap();
         assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
         assert_eq!(skip.cwd, fx.repo.join("../").display().to_string());
+        assert_eq!(skip.reason, "the build command runs outside this folder");
+    }
+
+    #[test]
+    fn a_declared_command_with_no_installed_packages_is_skipped_for_that_reason() {
+        let fx = fixture();
+        fs::remove_dir_all(fx.repo.join("node_modules")).unwrap();
+        fs::write(fx.repo.join("statecraft.yaml"), b"install:\n  workspaceBuildCommand: pnpm -r build\n").unwrap();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-bc7").unwrap();
+        let skip = copy.build_check_skip().unwrap();
+        assert_eq!(skip.reason, "no installed packages");
+        assert_eq!(skip.command.as_deref(), Some("pnpm -r build"));
     }
 
     #[test]
