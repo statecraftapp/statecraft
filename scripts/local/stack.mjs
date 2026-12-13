@@ -48,6 +48,7 @@ import { defaultDataDir, layout } from './lib/paths.mjs';
 import { securityHeaders } from './lib/csp.mjs';
 import { createLocalApi } from './lib/localApi.mjs';
 import { scrubArgv } from './lib/scrubArgv.mjs';
+import { baseEnv, localUserEnv } from './lib/childEnv.mjs';
 import { runSelfCheck } from './lib/selfCheck.mjs';
 import { followFunctionLogs } from './lib/functionLogs.mjs';
 import {
@@ -310,29 +311,6 @@ function mirror(name, stream, out) {
     pending = lines.pop() ?? '';
     for (const line of lines) if (keep(line)) process.stderr.write(`[${name}] ${line}\n`);
   });
-}
-
-// What every child inherits from the launcher: nothing secret. On a team
-// server the launcher's environment holds the operator's OAuth secrets, the
-// GitHub App's private key and the email key, and the worker runs code from
-// the repositories it builds, so each child is handed what it needs by name.
-const INHERITED_ENV = [
-  'PATH', 'HOME', 'SHELL', 'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'TMPDIR',
-  'TERM', 'USER', 'LOGNAME', 'NODE_PATH',
-  'COREPACK_HOME', 'COREPACK_DEFAULT_TO_LATEST', 'FNM_DIR', 'NVM_DIR', 'VOLTA_HOME',
-  'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
-  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
-  // Where the Docker image keeps Chromium when built with WITH_CHROMIUM=1.
-  'PLAYWRIGHT_BROWSERS_PATH',
-  // Set by a parent that already enriched PATH, so `statecraft sync` skips
-  // the login-shell probe on every restart.
-  'STATECRAFT_PATH_ENRICHED',
-];
-
-function baseEnv() {
-  const env = {};
-  for (const k of INHERITED_ENV) if (process.env[k] !== undefined) env[k] = process.env[k];
-  return env;
 }
 
 // On a team server the worker and relay run as separate unprivileged users
@@ -777,18 +755,15 @@ async function main() {
             )
           : {}),
         // On one machine the worker reads chosen folders from disk, keeps
-        // clones in the data directory, and runs git with the user's own SSH
-        // agent and git config. A team server passes none of these.
+        // clones in the data directory, and runs git, gh and glab with the
+        // user's own sign-ins, SSH agent and git config. A team server passes
+        // none of these.
         ...(server
           ? {}
           : {
               LOCAL_SINGLE_USER: '1',
               STATECRAFT_CACHE_DIR: p.cache,
-              ...Object.fromEntries(
-                ['SSH_AUTH_SOCK', 'GIT_SSH_COMMAND', 'GIT_CONFIG_GLOBAL', 'XDG_CONFIG_HOME']
-                  .filter((k) => process.env[k])
-                  .map((k) => [k, process.env[k]]),
-              ),
+              ...localUserEnv({ server }),
             }),
         // The shared fallback key, if the operator set one. The worker strips
         // it from everything it spawns (services/journey-worker/src/childEnv.ts).
@@ -886,7 +861,8 @@ async function main() {
         signInSecret: secrets.localSignInSecret,
         convexUrl: internalConvexUrl,
         bin: process.env.STATECRAFT_BIN ?? 'statecraft',
-        env: baseEnv(),
+        // Agent runs and handoffs run gh, glab and git as the user.
+        env: { ...baseEnv(), ...localUserEnv({ server }) },
         logsDir: p.logs,
         cacheDir: p.cache,
         log,
