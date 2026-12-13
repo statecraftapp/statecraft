@@ -29,11 +29,12 @@ function stepForPhase(phase: string): string | undefined {
 }
 
 /**
- * The step a cancelled run reached. The run's phase is `cancelled` by then, so
- * the step comes from the last phase the worker wrote to the transcript. A run
- * cancelled during the clone stops at "Prepare", with no later step done.
+ * The step a cancelled or failed run reached. The run's phase is `cancelled`
+ * or a failure phase such as `clone_failed` by then, so the step comes from
+ * the last phase the worker wrote to the transcript. A run that stops during
+ * the clone stays at "Prepare", with no later step done.
  */
-function cancelledStep(turns: ReadonlyArray<{ kind: string; content: string }>): string {
+function stepFromTranscript(turns: ReadonlyArray<{ kind: string; content: string }>): string {
   let step = 'prepare';
   for (const turn of turns) {
     if (turn.kind !== 'phase') continue;
@@ -59,7 +60,10 @@ export function componentImportStep(
   currentPhase: string | undefined,
   turns: ReadonlyArray<{ kind: string; content: string }>,
 ): string {
-  if (currentPhase === 'cancelled') return cancelledStep(turns);
+  if (currentPhase === 'cancelled') return stepFromTranscript(turns);
+  if (status === 'failed') {
+    return (currentPhase && stepForPhase(currentPhase)) ?? stepFromTranscript(turns);
+  }
   if (status === 'idle' || status === 'done') return 'ready';
   return (currentPhase && stepForPhase(currentPhase)) ?? (status === 'queued' ? 'prepare' : 'build');
 }
