@@ -3594,11 +3594,13 @@ fn apply_tool_result(
             );
         }
         "start_design_system_import" | "start_journey_import" if !is_error => {
+            // The agent may start a second import after the first fails. The
+            // latest run is the one the cancel watch polls and the link names.
             let (id, url) = import_run_from_result(structured, text);
-            if snap.import_run_id.is_none() {
+            if id.is_some() {
                 snap.import_run_id = id;
-            }
-            if snap.import_run_url.is_none() {
+                snap.import_run_url = url;
+            } else if url.is_some() {
                 snap.import_run_url = url;
             }
         }
@@ -3622,12 +3624,23 @@ fn apply_tool_result(
                 snap.detail = structured
                     .and_then(|sc| sc.get("title"))
                     .and_then(Value::as_str)
+                    .or_else(|| task_title_from_text(text))
                     .map(|t| clamp_line(t, 80))
                     .filter(|t| !t.is_empty());
             }
         }
         _ => {}
     }
+}
+
+/// The title from the first line of a `read_run_task` reply, which reads
+/// `# Task <taskId>: <title>` (`formatAgentTask` in
+/// `convex/lib/localAgentTask.ts`). The reply has no structured result, so
+/// this is the only place the title is.
+fn task_title_from_text(text: &str) -> Option<&str> {
+    let first = text.lines().next()?.trim();
+    let (_, title) = first.strip_prefix("# Task ")?.split_once(": ")?;
+    Some(title.trim())
 }
 
 /// The agent has started work. Replaces the "Starting …" headline, which
@@ -4480,6 +4493,26 @@ mod tests {
         assert_eq!(json["importRunId"], "k57abc_1");
         assert!(json["importRunUrl"].as_str().unwrap().starts_with("https://team.example.com/"));
 
+        // A second import, started after the first failed, replaces the first:
+        // the cancel watch and the link follow the latest run.
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"s2","name":"mcp__statecraft__start_design_system_import","input":{"agentName":"Claude Code"}}]}}"#,
+        );
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"s2","content":"Started the import. Its runId is k57abc_2. The user can follow it at https://team.example.com/w/ws1/design-system-import/k57abc_2; give them that link."}]}}"#,
+        );
+        assert_eq!(snap.import_run_id.as_deref(), Some("k57abc_2"));
+        assert_eq!(
+            snap.import_run_url.as_deref(),
+            Some("https://team.example.com/w/ws1/design-system-import/k57abc_2")
+        );
+
         // Codex carries the structured result.
         let mut snap = blank_snapshot(LocalAgentTaskKind::JourneyImport);
         let mut tracker = StreamTracker::default();
@@ -4655,6 +4688,12 @@ mod tests {
 
         let (headline, _) = step(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Statecraft is still preparing the next task. Call read_run_task again."}]}}));
         assert_eq!(headline, "Waiting for Statecraft…");
+
+        // The task reply is text only. Its first line carries the title.
+        step(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1b","name":"mcp__statecraft__read_run_task","input":{"runId":"r1"}}]}}));
+        let (headline, detail) = step(json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1b","content":"# Task k1: Write the checkout page\n\nCarry out this task by calling call_run_tool with this taskId."}]}}));
+        assert_eq!(headline, "Working on the task…");
+        assert_eq!(detail.as_deref(), Some("Write the checkout page"));
 
         let (headline, detail) = step(json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"mcp__statecraft__call_run_tool","input":{"runId":"r1","taskId":"k1","name":"write_file","input":{}}}]}}));
         assert_eq!(headline, "Working on the task…");
