@@ -57,6 +57,27 @@ export function agentStartProblem(args: {
 }
 
 /**
+ * The error to record when the coding agent working on a run has stopped:
+ * the agent run's own words, so the run page shows what went wrong rather
+ * than a stock message. A failed or cancelled agent run gives its error, its
+ * detail or its headline. An agent run that ended cleanly gives its final
+ * reply, which says why it stopped when the run's work is still open.
+ * Undefined when there is nothing to say.
+ */
+export function agentStopError(snap: {
+  state: string;
+  headline?: string;
+  detail?: string;
+  error?: string;
+  resultText?: string;
+}): string | undefined {
+  const first = (...texts: Array<string | undefined>) =>
+    texts.map((t) => t?.trim()).find((t): t is string => !!t);
+  if (snap.state === 'succeeded') return first(snap.resultText);
+  return first(snap.error, snap.detail, snap.headline);
+}
+
+/**
  * How a run stands, as the coding agent working on it reports its own end:
  *
  * - `cancelled`: the user cancelled the run, or deleted it.

@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import {
   agentRunOutcome,
   agentStartProblem,
+  agentStopError,
   chooseAgentRoute,
   decideAgentTask,
   agentTaskReply,
@@ -133,4 +134,28 @@ test('the agent reads a failed run as failed and a finished run as succeeded', (
   assert.equal(agentRunOutcome({ status: 'done' }), 'succeeded');
   assert.equal(agentRunOutcome({ status: 'building' }), 'running');
   assert.equal(agentRunOutcome({ status: 'verifying' }), 'running');
+});
+
+test('a stopped coding agent reports its own words, not a stock message', () => {
+  assert.equal(
+    agentStopError({
+      state: 'failed',
+      headline: 'The coding agent ended before its task was done.',
+      error: 'read_run_task: no task for run k57abc',
+    }),
+    'read_run_task: no task for run k57abc',
+  );
+  assert.equal(
+    agentStopError({ state: 'failed', headline: 'Could not open Codex.', error: '  ' }),
+    'Could not open Codex.',
+  );
+  assert.equal(
+    agentStopError({
+      state: 'succeeded',
+      headline: 'Finished its part of the run.',
+      resultText: 'The export task asked for a branch, but gh is not signed in.',
+    }),
+    'The export task asked for a branch, but gh is not signed in.',
+  );
+  assert.equal(agentStopError({ state: 'succeeded', headline: 'Finished its part of the run.' }), undefined);
 });

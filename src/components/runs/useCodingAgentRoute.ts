@@ -2,7 +2,12 @@ import { useCallback, useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
-import { agentStartProblem, chooseAgentRoute, pickRunAgent } from '../../../convex/lib/localAgentTask';
+import {
+  agentStartProblem,
+  agentStopError,
+  chooseAgentRoute,
+  pickRunAgent,
+} from '../../../convex/lib/localAgentTask';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
 import {
   canManageLocalMachine,
@@ -95,10 +100,7 @@ export function useCodingAgentRoute() {
           const snap = await getLocalAgentImport(localRunId).catch(() => null);
           if (!snap || snap.state === 'launched_external') return;
           if (snap.state === 'running') continue;
-          await reportStopped({
-            runId,
-            error: snap.state === 'succeeded' ? undefined : (snap.error ?? snap.headline),
-          }).catch(() => undefined);
+          await reportStopped({ runId, error: agentStopError(snap) }).catch(() => undefined);
           return;
         }
       })();
