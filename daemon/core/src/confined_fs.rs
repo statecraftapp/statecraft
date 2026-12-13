@@ -162,7 +162,7 @@ pub fn read_regular_file(root: &Path, rel: &str, max_bytes: usize) -> Result<Vec
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     (&mut file)
-        .take(max_bytes as u64 + 1)
+        .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("reading `{rel}`"))?;
     if bytes.len() > max_bytes {

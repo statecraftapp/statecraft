@@ -39,7 +39,7 @@ use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::folder_apply::{
-    commit_staged, sha256_hex, vet_handoff_plan, ApplyLimits, PlannedFile, RejectedPath,
+    commit_bytes, sha256_hex, vet_handoff_plan, ApplyLimits, PlannedFile, RejectedPath,
 };
 
 /// The start of every copy folder's name, in the system temp folder.
@@ -505,14 +505,18 @@ async fn run_confined(plan: &BuildCheckPlan, cancel: impl std::future::Future<Ou
         .env("TMP", &tmp.0)
         .env("TEMP", &tmp.0);
     let mut cmd = confine_writes(inner, &root, &tmp.0);
+    // A process group of its own, so that every process the command starts
+    // can be stopped once it ends, whatever the outcome.
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => return BuildCheckOutcome::Ran(run(false, Some(format!("Statecraft could not start the command: {e}")))),
     };
+    let group = StopGroupOnDrop(child.id());
     let outcome = tokio::select! {
         _ = cancel => BuildCheckOutcome::Cancelled,
         done = tokio::time::timeout(BUILD_CHECK_TIMEOUT, child.wait_with_output()) => BuildCheckOutcome::Ran(match done {
@@ -532,9 +536,38 @@ async fn run_confined(plan: &BuildCheckPlan, cancel: impl std::future::Future<Ou
             }
         }),
     };
+    // Stop anything the command left running before the plan is written.
+    drop(group);
     drop(tmp);
     outcome
 }
+
+/// Stops a build check's whole process group when dropped, so no process it
+/// started can change the copy after the check ends. Holds the group
+/// leader's PID, which is the group's ID.
+#[cfg(target_os = "macos")]
+struct StopGroupOnDrop(Option<u32>);
+
+#[cfg(target_os = "macos")]
+impl Drop for StopGroupOnDrop {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            stop_process_group(pid);
+        }
+    }
+}
+
+/// Send SIGKILL to every process in the process group `pgid`. Does nothing
+/// when the group has already gone.
+#[cfg(unix)]
+pub fn stop_process_group(pgid: u32) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    let _ = killpg(Pid::from_raw(pgid as i32), Signal::SIGKILL);
+}
+
+#[cfg(not(unix))]
+pub fn stop_process_group(_pgid: u32) {}
 
 /// The output kept for a failed check. When the output shows a refused
 /// write, a first line says that Statecraft blocks writes outside the copy.
@@ -600,13 +633,23 @@ impl HandoffCopy {
         let mut seen: Vec<String> = crate::folder_serve::visible_files_without_git(&self.root).into_iter().collect();
         seen.sort();
         let mut files = Vec::new();
+        let mut unreadable = Vec::new();
         for rel in seen {
             let path = self.root.join(&rel);
             match fs::symlink_metadata(&path) {
                 Ok(meta) if meta.is_file() => {}
                 _ => continue,
             }
-            let bytes = fs::read(&path).with_context(|| format!("reading {rel} in the copy"))?;
+            // No link on the path is followed, and a file with a second hard
+            // link is refused, since its other name may be outside the copy.
+            // [`vet_handoff_plan`] refuses a changed file that is too large.
+            let bytes = match crate::confined_fs::read_regular_file(&self.root, &rel, usize::MAX) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    unreadable.push(RejectedPath { rel, reason: format!("{err:#}") });
+                    continue;
+                }
+            };
             let after = sha256_hex(&bytes);
             let before = self.hashes.get(&rel);
             if before == Some(&after) {
@@ -623,7 +666,8 @@ impl HandoffCopy {
         }
         let copied: HashSet<String> = self.hashes.keys().cloned().collect();
         let planned: Vec<PlannedFile> = files.iter().map(to_planned).collect();
-        let rejected = vet_handoff_plan(&planned, &copied, ApplyLimits::HANDOFF);
+        let mut rejected = vet_handoff_plan(&planned, &copied, ApplyLimits::HANDOFF);
+        rejected.extend(unreadable);
         if rejected.iter().any(|r| r.rel.is_empty()) {
             // A whole-plan refusal (too many files or bytes): write nothing.
             return Ok(WriteBackPlan { files: Vec::new(), rejected });
@@ -659,8 +703,10 @@ impl HandoffCopy {
     /// Conflicts are checked again here, because the user may have changed a
     /// file while the approval screen was open. A conflict is written only
     /// when `overwrite_conflicts` is true and the screen showed it as a
-    /// conflict. Each file's content is checked against the plan, so a
-    /// process the agent left running cannot change what was approved.
+    /// conflict. Each file is read from the copy once, checked against the
+    /// plan, and those same bytes are written, so nothing in the copy can
+    /// change what was approved. A link, a hard link or anything other than
+    /// a regular file in the copy is left out.
     pub fn write_back(
         &self,
         plan: &WriteBackPlan,
@@ -669,6 +715,7 @@ impl HandoffCopy {
     ) -> Result<WriteBackOutcome> {
         let mut outcome = WriteBackOutcome::default();
         let mut to_write: Vec<PlannedFile> = Vec::new();
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
         for f in &plan.files {
             if self.conflicts(f) {
                 if !(f.conflict && overwrite_conflicts) {
@@ -683,22 +730,34 @@ impl HandoffCopy {
                     continue;
                 }
             }
-            let staged = self.root.join(&f.rel);
-            let matches = matches!(fs::symlink_metadata(&staged), Ok(m) if m.is_file())
-                && fs::read(&staged).map(|b| sha256_hex(&b) == f.sha256_after).unwrap_or(false);
-            if !matches {
-                outcome.skipped.push(RejectedPath {
-                    rel: f.rel.clone(),
-                    reason: "the file changed in the copy after it was listed".to_string(),
-                });
-                continue;
-            }
+            // Read the agent's version once, into memory, and write exactly
+            // those bytes. Nothing is renamed out of the copy, so a link, a
+            // hard link or a later change in the copy cannot reach the
+            // user's folder.
+            let bytes = match crate::confined_fs::read_regular_file(&self.root, &f.rel, ApplyLimits::HANDOFF.max_file_bytes) {
+                Ok(bytes) if sha256_hex(&bytes) == f.sha256_after => bytes,
+                Ok(_) => {
+                    outcome.skipped.push(RejectedPath {
+                        rel: f.rel.clone(),
+                        reason: "the file changed in the copy after it was listed".to_string(),
+                    });
+                    continue;
+                }
+                Err(err) => {
+                    outcome.skipped.push(RejectedPath {
+                        rel: f.rel.clone(),
+                        reason: format!("the file in the copy is no longer a plain file: {err:#}"),
+                    });
+                    continue;
+                }
+            };
             let mut planned = to_planned(f);
             // Overwriting a conflict: write over what is there now, or create
             // the file if the user removed it.
             let exists = fs::symlink_metadata(self.source.join(&f.rel)).is_ok();
             planned.create = !exists;
             to_write.push(planned);
+            bodies.push(bytes);
         }
         if to_write.is_empty() {
             return Ok(outcome);
@@ -707,7 +766,7 @@ impl HandoffCopy {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
-        let (written, _journal) = commit_staged(&self.source, run_id, &to_write, &self.root, now_ms)?;
+        let (written, _journal) = commit_bytes(&self.source, run_id, &to_write, &bodies, now_ms)?;
         outcome.written = written;
         Ok(outcome)
     }
@@ -1145,6 +1204,69 @@ mod tests {
         let out = copy.write_back(&plan, false, "handoff_copy_test_10").unwrap();
         assert!(out.written.is_empty());
         assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_link_after_listing_is_not_written() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-14").unwrap();
+        let outside = fx.base.join("outside.txt");
+        fs::write(&outside, b"listed").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"listed").unwrap();
+        fs::write(copy.root().join("src/New.tsx"), b"listed").unwrap();
+        let plan = copy.plan().unwrap();
+        assert_eq!(plan.files.len(), 2);
+        // After the check, both files become links to a file with the same
+        // bytes, so the hash alone would still match.
+        for rel in ["src/App.tsx", "src/New.tsx"] {
+            fs::remove_file(copy.root().join(rel)).unwrap();
+            std::os::unix::fs::symlink(&outside, copy.root().join(rel)).unwrap();
+        }
+        let out = copy.write_back(&plan, false, "handoff_copy_test_14").unwrap();
+        assert!(out.written.is_empty(), "{out:?}");
+        assert_eq!(out.skipped.len(), 2);
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v1");
+        assert!(fs::symlink_metadata(fx.repo.join("src/New.tsx")).is_err());
+        cleanup_state("handoff_copy_test_14");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_with_a_second_hard_link_is_not_written() {
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-15").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"agent").unwrap();
+        let plan = copy.plan().unwrap();
+        fs::hard_link(copy.root().join("src/App.tsx"), fx.base.join("other-name")).unwrap();
+        let out = copy.write_back(&plan, false, "handoff_copy_test_15").unwrap();
+        assert!(out.written.is_empty(), "{out:?}");
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"app v1");
+        cleanup_state("handoff_copy_test_15");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_written_file_is_new_and_does_not_follow_later_changes_in_the_copy() {
+        use std::os::unix::fs::MetadataExt;
+        let fx = fixture();
+        let copy = HandoffCopy::create_in(&fx.base, &fx.repo, "agent-16").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"approved").unwrap();
+        fs::write(copy.root().join("src/New.tsx"), b"approved new").unwrap();
+        let plan = copy.plan().unwrap();
+        let out = copy.write_back(&plan, false, "handoff_copy_test_16").unwrap();
+        assert_eq!(out.written.len(), 2);
+        for rel in ["src/App.tsx", "src/New.tsx"] {
+            let in_copy = fs::metadata(copy.root().join(rel)).unwrap();
+            let in_user = fs::metadata(fx.repo.join(rel)).unwrap();
+            // The copy's file was not moved into the user's folder.
+            assert_ne!(in_copy.ino(), in_user.ino(), "{rel}");
+            assert_eq!(in_user.nlink(), 1, "{rel}");
+        }
+        // A process writing to the copy's file afterwards cannot reach it.
+        fs::write(copy.root().join("src/App.tsx"), b"changed later").unwrap();
+        assert_eq!(read(&fx.repo.join("src/App.tsx")), b"approved");
+        cleanup_state("handoff_copy_test_16");
     }
 
     #[test]

@@ -40,8 +40,8 @@
 //!
 //! # What is deliberately not guaranteed
 //!
-//! Whole-plan atomicity. Files are staged outside the repo and renamed one at a
-//! time, so each file is atomic and a crash leaves a bounded, journaled,
+//! Whole-plan atomicity. Files are written one at a time, each to a temporary
+//! file beside its target that is then renamed over it, so each file is atomic and a crash leaves a bounded, journaled,
 //! reversible partial state, visible immediately in `git diff`. The target is
 //! an uncommitted working tree the engineer is about to review anyway.
 
@@ -674,11 +674,13 @@ pub fn journal_path(run_id: &str) -> Result<PathBuf> {
     Ok(state_dir()?.join("apply-journal").join(format!("{run_id}.json")))
 }
 
-/// Copy each target aside, then rename the staged body over it.
+/// Read each staged body from `staging`, check it against the plan, then
+/// write it with [`commit_bytes`].
 ///
-/// Per-file atomicity via rename. Whole-plan atomicity is not provided; see
-/// the module header. Returns the paths actually written, in order, so the
-/// caller can report "14 of 17" instead of implying all-or-nothing.
+/// Each body is read once, into memory, without following a link, and must
+/// be a regular file with one hard link whose sha256 is the plan's
+/// `sha256_after`. Nothing is renamed out of `staging`, so a later change to
+/// a staged file cannot reach `root`.
 pub fn commit_staged(
     root: &Path,
     run_id: &str,
@@ -686,6 +688,41 @@ pub fn commit_staged(
     staging: &Path,
     now_ms: i64,
 ) -> Result<(Vec<String>, PathBuf)> {
+    let mut bodies = Vec::with_capacity(plan.len());
+    for f in plan {
+        let bytes = crate::confined_fs::read_regular_file(staging, &f.rel, ApplyLimits::HANDOFF.max_file_bytes)
+            .with_context(|| format!("staged body for {}", f.rel))?;
+        if sha256_hex(&bytes) != f.sha256_after {
+            return Err(anyhow!("{} changed after it was approved", f.rel));
+        }
+        bodies.push(bytes);
+    }
+    commit_bytes(root, run_id, plan, &bodies, now_ms)
+}
+
+/// Copy each target aside, then write the approved bytes over it.
+///
+/// `bodies[i]` is the content of `plan[i]`, already checked against its
+/// `sha256_after`. Each file is written to a new temporary file in its own
+/// folder and renamed into place there ([`crate::confined_fs::write_file`]),
+/// so each file is atomic. Whole-plan atomicity is not provided; see the
+/// module header. Returns the paths actually written, in order, so the
+/// caller can report "14 of 17" instead of implying all-or-nothing.
+pub fn commit_bytes(
+    root: &Path,
+    run_id: &str,
+    plan: &[PlannedFile],
+    bodies: &[Vec<u8>],
+    now_ms: i64,
+) -> Result<(Vec<String>, PathBuf)> {
+    if plan.len() != bodies.len() {
+        return Err(anyhow!("each planned file needs exactly one body"));
+    }
+    for (f, bytes) in plan.iter().zip(bodies) {
+        if sha256_hex(bytes) != f.sha256_after {
+            return Err(anyhow!("{} does not match the approved change", f.rel));
+        }
+    }
     let backup_root = apply_state_dir("apply-backups", run_id)?;
     fs::create_dir_all(&backup_root).ok();
 
@@ -713,22 +750,12 @@ pub fn commit_staged(
         .with_context(|| format!("writing journal {}", jpath.display()))?;
 
     let mut written = Vec::new();
-    for (i, f) in plan.iter().enumerate() {
-        let staged = staging.join(&f.rel);
-        if !staged.is_file() {
-            return Err(anyhow!("staged body missing for {}", f.rel));
-        }
+    for (i, (f, bytes)) in plan.iter().zip(bodies).enumerate() {
         if f.create {
-            let target = resolve_create_target(root, &f.rel)?;
-            let bytes = fs::read(&staged).with_context(|| format!("reading staged {}", f.rel))?;
-            // `create_new` fails if anything, a link included, took the name
-            // since the check above.
-            let mut out = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)
+            // Makes missing folders, refuses a link on the way, and fails if
+            // anything, a link included, has taken the name.
+            crate::confined_fs::write_file(root, &f.rel, bytes, crate::confined_fs::Target::New, true)
                 .with_context(|| format!("creating {}", f.rel))?;
-            std::io::Write::write_all(&mut out, &bytes).with_context(|| format!("writing {}", f.rel))?;
             journal.entries[i].applied = true;
             let _ = fs::write(&jpath, serde_json::to_string_pretty(&journal)?);
             written.push(f.rel.clone());
@@ -742,17 +769,8 @@ pub fn commit_staged(
         fs::copy(&target, &backup)
             .with_context(|| format!("backing up {}", f.rel))?;
 
-        // Rename is atomic within a filesystem. Staging lives in the state dir,
-        // which may be a different volume from the repo, so fall back to a
-        // temp file written next to the target and renamed from there.
-        if fs::rename(&staged, &target).is_err() {
-            let tmp = target.with_extension(format!(
-                "{}.statecraft-tmp",
-                target.extension().and_then(|e| e.to_str()).unwrap_or("")
-            ));
-            fs::copy(&staged, &tmp).with_context(|| format!("staging {} beside target", f.rel))?;
-            fs::rename(&tmp, &target).with_context(|| format!("applying {}", f.rel))?;
-        }
+        crate::confined_fs::write_file(root, &f.rel, bytes, crate::confined_fs::Target::Replace, false)
+            .with_context(|| format!("applying {}", f.rel))?;
 
         journal.entries[i].applied = true;
         let _ = fs::write(&jpath, serde_json::to_string_pretty(&journal)?);
@@ -1059,6 +1077,56 @@ mod tests {
         let made = resolve_create_target(&root, "static/img/a.png").unwrap();
         assert!(made.parent().unwrap().is_dir());
         assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing was made outside the folder");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_body_swapped_for_a_link_or_changed_is_not_written() {
+        let repo = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/a.tsx"), b"before").unwrap();
+        fs::create_dir_all(staging.path().join("src")).unwrap();
+        let plan = vec![PlannedFile {
+            rel: "src/a.tsx".into(),
+            sha256_before: sha256_hex(b"before"),
+            sha256_after: sha256_hex(b"after"),
+            bytes: 5,
+            create: false,
+        }];
+
+        // A link to a file with the approved bytes.
+        fs::write(outside.path().join("a.tsx"), b"after").unwrap();
+        std::os::unix::fs::symlink(outside.path().join("a.tsx"), staging.path().join("src/a.tsx")).unwrap();
+        assert!(commit_staged(root, "run_swap_test", &plan, staging.path(), 1).is_err());
+        assert_eq!(fs::read(root.join("src/a.tsx")).unwrap(), b"before");
+
+        // A hard link with the approved bytes.
+        fs::remove_file(staging.path().join("src/a.tsx")).unwrap();
+        fs::hard_link(outside.path().join("a.tsx"), staging.path().join("src/a.tsx")).unwrap();
+        assert!(commit_staged(root, "run_swap_test", &plan, staging.path(), 2).is_err());
+        assert_eq!(fs::read(root.join("src/a.tsx")).unwrap(), b"before");
+
+        // A plain file whose bytes changed after approval.
+        fs::remove_file(staging.path().join("src/a.tsx")).unwrap();
+        fs::write(staging.path().join("src/a.tsx"), b"other").unwrap();
+        assert!(commit_staged(root, "run_swap_test", &plan, staging.path(), 3).is_err());
+        assert_eq!(fs::read(root.join("src/a.tsx")).unwrap(), b"before");
+
+        // Bytes handed over directly must match the plan too.
+        assert!(commit_bytes(root, "run_swap_test", &plan, &[b"other".to_vec()], 4).is_err());
+        assert_eq!(fs::read(root.join("src/a.tsx")).unwrap(), b"before");
+
+        // The approved bytes are written, and the staged file stays where it is.
+        fs::write(staging.path().join("src/a.tsx"), b"after").unwrap();
+        commit_staged(root, "run_swap_test", &plan, staging.path(), 5).unwrap();
+        assert_eq!(fs::read(root.join("src/a.tsx")).unwrap(), b"after");
+        assert!(staging.path().join("src/a.tsx").is_file());
+
+        let _ = fs::remove_dir_all(apply_state_dir("apply-backups", "run_swap_test").unwrap());
+        let _ = fs::remove_file(journal_path("run_swap_test").unwrap());
     }
 
     #[test]

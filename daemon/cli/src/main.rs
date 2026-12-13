@@ -3673,6 +3673,8 @@ async fn cmd_local_run_agent(
         on_update: Some(emit),
         // The agent shares this command's process group. The editor starts
         // this command in a new group and stops the whole group on cancel.
+        // A code handoff on a copy is the exception: its agent gets a group
+        // of its own, which a cancel or SIGTERM stops.
         own_process_group: false,
         // A code handoff to a local folder waits for `approve`,
         // `approve-overwrite` or `decline` on standard input (see below).

@@ -565,7 +565,9 @@ pub struct StartAgentImportSpec {
     /// whole group on cancel, so programs the agent started stop with it. The
     /// desktop app sets this, since the agent runs inside the app's process.
     /// `statecraft local run-agent` leaves it off: whoever starts that command
-    /// gives it a new group, and the agent shares it.
+    /// gives it a new group, and the agent shares it. A code handoff on a
+    /// copy of the folder always gets a group of its own, which is stopped
+    /// when the agent exits.
     pub own_process_group: bool,
     /// Asks the user to approve a code handoff's changes before they are
     /// written to their folder. The desktop app shows a native dialog.
@@ -585,6 +587,10 @@ pub type ConfirmWriteBack = Arc<
 /// SIGKILL. With the 1 second check for a cancel in Statecraft
 /// (`CANCEL_POLL`), every process is gone within about 4 seconds of Cancel.
 const AGENT_STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How long the agent's output is still read after an agent working on a
+/// copy exits and its process group is stopped.
+const AGENT_OUTPUT_DRAIN: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Stop a cancelled agent. With its own process group, send SIGTERM to the
 /// group, wait up to `AGENT_STOP_GRACE` for the agent to exit, then send
@@ -2115,6 +2121,11 @@ async fn run_cli_subprocess(
     if let Some(copy) = confine {
         cmd.env(MCP_WRITE_ROOT_ENV, copy);
     }
+    // An agent working on a copy always gets a process group of its own. The
+    // whole group is stopped when the agent exits, whatever the outcome, so
+    // nothing the agent started can change the copy while the user reviews
+    // it or while Statecraft writes it back.
+    let own_process_group = own_process_group || confine.is_some();
     #[cfg(unix)]
     if own_process_group {
         cmd.process_group(0);
@@ -2143,6 +2154,17 @@ async fn run_cli_subprocess(
             return out;
         }
     };
+
+    let agent_group = if confine.is_some() { child.id() } else { None };
+    let stop_left_behind = || {
+        if let Some(pgid) = agent_group {
+            crate::handoff_copy::stop_process_group(pgid);
+        }
+    };
+    // Set once the agent has exited. A process it left running may keep
+    // its output open, so the output is read until the group is stopped.
+    let mut exited: Option<Option<std::process::ExitStatus>> = None;
+    let mut drain_until: Option<tokio::time::Instant> = None;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -2186,6 +2208,14 @@ async fn run_cli_subprocess(
                 // Statecraft already knows: the run was cancelled there.
                 return stop_cancelled_agent(&mut child, own_process_group, &snapshot, on_update.as_ref()).await;
             }
+            status = child.wait(), if agent_group.is_some() && exited.is_none() => {
+                exited = Some(status.ok());
+                stop_left_behind();
+                drain_until = Some(tokio::time::Instant::now() + AGENT_OUTPUT_DRAIN);
+            }
+            // A process that left the group can keep the output open for
+            // ever. Stop reading a short while after the agent exits.
+            _ = tokio::time::sleep_until(drain_until.unwrap_or_else(tokio::time::Instant::now)), if drain_until.is_some() => break,
             next_line = async {
                 match stdout_lines.as_mut() {
                     Some(lines) => lines.next_line().await,
@@ -2217,8 +2247,16 @@ async fn run_cli_subprocess(
         }
     }
 
-    let exit_status = child.wait().await.ok();
-    let stderr_text = stderr_task.await.unwrap_or_default();
+    let exit_status = match exited {
+        Some(status) => status,
+        None => child.wait().await.ok(),
+    };
+    stop_left_behind();
+    let stderr_text = if agent_group.is_some() {
+        tokio::time::timeout(AGENT_OUTPUT_DRAIN, stderr_task).await.ok().and_then(Result::ok).unwrap_or_default()
+    } else {
+        stderr_task.await.unwrap_or_default()
+    };
 
     let exit_clean;
     let mut final_snap = {
@@ -3783,6 +3821,59 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         assert!(!alive(grandchild), "the agent's child is still running");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_agent_on_a_copy_leaves_no_process_running_when_it_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        let pid_file = tmp.path().join("bg.pid");
+        // A fake agent that starts a loop in the background, which keeps the
+        // agent's output open, then exits cleanly.
+        let fake = tmp.path().join("fake-agent");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\n( while :; do date > '{tick}'; sleep 0.1; done ) &\necho $! > '{pid}'\nexit 0\n",
+                tick = copy.join("tick").display(),
+                pid = pid_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let run = run_cli_subprocess(
+            "claude-code",
+            LocalAgentTaskKind::HandoffCode,
+            None,
+            false,
+            true,
+            Some(&copy),
+            &fake,
+            "statecraft",
+            &copy,
+            "go",
+            snapshot,
+            cancel_rx,
+            None,
+            false,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(20), run)
+            .await
+            .expect("the run ended although a background process held its output");
+        let bg: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let alive = |pid: i32| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok();
+        for _ in 0..50 {
+            if !alive(bg) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!alive(bg), "the agent's background process is still running");
     }
 
     #[tokio::test]
