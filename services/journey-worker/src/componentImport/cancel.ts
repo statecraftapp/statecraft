@@ -99,3 +99,20 @@ export async function endCancelled(
   }
 }
 
+/**
+ * End the run as cancelled when the user has asked to cancel it, and say
+ * whether it did. For the last step before the run ends as ready: the update
+ * guard lets `cancel_requested` move to `idle`, so a cancel that lands during
+ * the render check would otherwise be overwritten by "ready to edit".
+ */
+export async function endIfCancelled(
+  client: CancelClient,
+  serviceToken: string,
+  runId: Id<'runs'>,
+  turnIndex: { next: number },
+): Promise<boolean> {
+  if (!(await cancelRequested(client, serviceToken, runId))) return false;
+  await endCancelled(client, serviceToken, runId, turnIndex);
+  return true;
+}
+

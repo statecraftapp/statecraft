@@ -55,7 +55,7 @@ import { LocalAgentStoppedError } from '../localAgentBridge.js';
 import { locateComponentSource } from './locate.js';
 import { recordFailure } from '../failRun.js';
 import { isCancelStateError } from '../convexClient.js';
-import { cancelRequested, endCancelled, watchForCancel } from './cancel.js';
+import { cancelRequested, endCancelled, endIfCancelled, watchForCancel } from './cancel.js';
 import { componentImportOutcome } from './outcome.js';
 import { componentProjectMeta } from '../../../../convex/lib/componentNaming.js';
 import {
@@ -335,6 +335,9 @@ export async function processComponentImportRun(
     if (!result.cancelled && parsedDs?.bundleJsUrl) {
       await renderCheck(client, serviceToken, runId, turnIndex, parsedDs, mutator);
     }
+    // A cancel that landed after the agent loop, during the render check, ends
+    // the run as cancelled rather than ready.
+    if (!result.cancelled && (await endIfCancelled(client, serviceToken, runId, turnIndex))) return;
 
     const outcome = componentImportOutcome({
       cancelled: result.cancelled,

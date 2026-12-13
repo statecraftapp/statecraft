@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
-import { cancelRequested, endCancelled, type CancelClient } from '../componentImport/cancel.js';
+import { cancelRequested, endCancelled, endIfCancelled, type CancelClient } from '../componentImport/cancel.js';
 
 const runId = 'run1' as Id<'runs'>;
 
@@ -50,4 +50,16 @@ test('ending a run that is already terminal leaves it alone', async () => {
   const { client, turns } = fakeClient('failed', err);
   await endCancelled(client, 't', runId, { next: 0 });
   assert.equal(turns.length, 0);
+});
+
+test('a cancel that lands during the render check ends the run as cancelled, not ready', async () => {
+  const late = fakeClient('cancel_requested');
+  assert.equal(await endIfCancelled(late.client, 't', runId, { next: 0 }), true);
+  assert.deepEqual(late.updates, [{ status: 'idle', currentPhase: 'cancelled' }]);
+
+  // With no cancel, nothing is written and the run goes on to end as ready.
+  const building = fakeClient('building');
+  assert.equal(await endIfCancelled(building.client, 't', runId, { next: 0 }), false);
+  assert.deepEqual(building.updates, []);
+  assert.deepEqual(building.turns, []);
 });
