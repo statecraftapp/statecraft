@@ -403,7 +403,10 @@ async fn fetch_repo(
         }
     }
     let steps = if dir.join(".git").is_dir() {
-        let mut steps = vec![at(&["fetch", "--progress", "origin"])];
+        // An earlier import may have cloned from another address that names
+        // the same folder, such as the SSH form of the same repository. Fetch
+        // from the address this import asked for.
+        let mut steps = vec![at(&["remote", "set-url", "origin", "--", url]), at(&["fetch", "--progress", "origin"])];
         if let Some(b) = branch {
             steps.push(at(&["checkout", b]));
         }
@@ -3800,6 +3803,21 @@ mod tests {
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("missing"), "{err:#}");
+
+        // A second import from another address fetches from that address.
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&other, &["clone", "-q", &url, "."]);
+        std::fs::write(other.join("a.txt"), "other").unwrap();
+        git(&other, &["commit", "-am", "other"]);
+        let other_url = other.display().to_string();
+        fetch_repo(&other_url, Some("main"), &dest, &snapshot, &mut rx, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("a.txt")).unwrap(), "other");
+        let origin = std::process::Command::new("git")
+            .args(["-C", &dest.display().to_string(), "remote", "get-url", "origin"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&origin.stdout).trim(), other_url);
     }
 
     #[test]
