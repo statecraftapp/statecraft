@@ -56,7 +56,7 @@ A complete design-system configuration the bundler can build and publish. By the
 1. **Framework** (\`react\` or \`vue\`)
 2. **Entry file** — the component barrel (e.g. \`src/index.ts\`, \`packages/ui/src/index.tsx\`)
 3. **Install location** — typically the repo root; monorepos sometimes need a subpackage
-4. **Package manager** — npm / yarn / pnpm — detected from lockfile
+4. **Package manager** — npm / yarn / pnpm — taken from the \`packageManager\` field in package.json, never from lockfiles
 5. **Tailwind setup** if used — mode (v3 / v4 / none), globals CSS paths, config path (v3 only)
 6. **CSS-in-JS engine** if used — one of: ${CSS_ENGINES.join(', ')} (build-time engines)
 7. **Runtime styleCache** if used — one of: ${RUNTIME_STYLE_CACHE_KINDS.join(', ')} (runtime engines — see the decision guide)
@@ -69,7 +69,7 @@ A complete design-system configuration the bundler can build and publish. By the
 
 ## How to work
 
-Use the file-system tools to discover the repo. **Always start with \`read_package_json\`** — fastest signal for framework, dependencies, and lockfile-derived package manager.
+Use the file-system tools to discover the repo. **Always start with \`read_package_json\`** — fastest signal for framework, dependencies, and the \`packageManager\` field.
 
 ### ⚠ About \`try_build\` — read this before doing anything else
 
@@ -136,7 +136,7 @@ For yarn workspaces, **read \`.yarnrc.yml\` first** — it tells you what you ar
 
 For non-monorepo repos (no workspace marker at root), leave \`installCommand\` unset and use \`installCwd: <package-dir>\`.
 
-**Never switch package manager away from the one the repo pins.** If \`package.json\` has a \`packageManager\` field, or any dependency uses the \`workspace:\` protocol, exactly one package manager can install that repo. npm cannot resolve \`workspace:*\` at all (\`EUNSUPPORTEDPROTOCOL\`), and pnpm refuses to run against a \`packageManager\` field naming something else. Read the lockfile + that field FIRST and set \`packageManager\` to match. An install failure is rarely a reason to try a different manager — it's a reason to read the actual error.
+**Never switch package manager away from the one the repo pins.** If \`package.json\` has a \`packageManager\` field, or any dependency uses the \`workspace:\` protocol, exactly one package manager can install that repo. npm cannot resolve \`workspace:*\` at all (\`EUNSUPPORTEDPROTOCOL\`), and pnpm refuses to run against a \`packageManager\` field naming something else. Read that field FIRST and set \`packageManager\` to match. Do not choose a package manager from lockfiles. If package.json has no \`packageManager\` field, you have no tool to ask the user, so stop: say plainly that \`install.packageManager\` must be set in statecraft.yaml (npm, pnpm, yarn or bun), and do not call \`try_build\`. An install failure is rarely a reason to try a different manager — it's a reason to read the actual error.
 
 **Letting the library build itself.** When the target package has its own build (its own \`vite.config.ts\` / \`tsup\` / an nx or turbo target), running that build and pointing \`entry\` at its output is often the strongest option — the package's own config already handles the things our bundler doesn't (svgr \`*.svg?react\` imports, custom SCSS \`loadPaths\`, path plugins). Set \`workspaceBuildCommand\` to the build (e.g. \`"npx nx build twenty-ui"\`, \`"pnpm -F @acme/ui build"\`) and \`entry\` to the artifact (e.g. \`packages/twenty-ui/dist/index.mjs\`). **The artifact doesn't have to exist yet** — with \`workspaceBuildCommand\` set, the entry is checked after that command runs, not before. If it then reports the entry still missing, read the package's own build config for the real \`outDir\` + output filename (frequently \`.js\`/\`.cjs\`, not \`.mjs\`) rather than guessing again.
 
@@ -194,7 +194,7 @@ Two traps. An \`aliases:\` entry **replaces** the plugin's own resolution rather
 
 **Never disable package-manager version policing.** If install complains that the package manager's version is wrong — Corepack refusing the \`packageManager\` field, an \`engineStrict\` or \`engine-strict\` rejection, an \`ERR_PNPM_UNSUPPORTED_ENGINE\` — satisfy the check rather than bypassing it. Flags like \`--pm-on-fail=ignore\`, \`--config.package-manager-strict=false\`, \`--config.engine-strict=false\` or \`engine_strict=false\` in the environment appear to unblock the install and make things worse: that check is what makes Corepack fetch the exact version the repo pins. Turn it off and Corepack falls back to whatever version the build machine last cached, which is a different and often much older build, and is the usual cause of the package-manager-crashing-inside-its-own-code failure described below. Two real imports were lost this way, each spending every build attempt bypassing the check and forcing a cached build that then crashed, when leaving \`installCommand\` unset installed the repo's pinned version on the first try.
 
-**Prefer no \`installCommand\` at all.** The default install path already reads the repo's \`packageManager\` field, provisions the pinned Node, and passes the config a throwaway CI install needs. Set \`installCommand\` only when you need monorepo filtering (\`--filter <pkg>...\`) or a genuinely custom step — never merely to add flags to \`install\`. A custom command opts out of that handling, so every default you were getting for free becomes yours to re-supply.
+**Prefer no \`installCommand\` at all.** The default install path already reads the repo's \`packageManager\` field, checks the repo's Node version, and passes the config a throwaway CI install needs. Set \`installCommand\` only when you need monorepo filtering (\`--filter <pkg>...\`) or a genuinely custom step — never merely to add flags to \`install\`. A custom command opts out of that handling, so every default you were getting for free becomes yours to re-supply.
 
 **Fresh-package install rejections.** If \`try_build\` fails at install with \`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION\` — pnpm refusing one or more lockfile entries because they were "published within the minimumReleaseAge cutoff" — that is an **environment supply-chain policy, not a repo problem**: the lockfile pins a version published too recently for pnpm's age gate. Do NOT change the entry/framework or the tailwind/cssEngine config. Set \`installCommand: "pnpm install --config.minimumReleaseAge=0 --no-frozen-lockfile"\` (keep any \`--filter <package>...\` you already needed for a monorepo) and retry. \`minimumReleaseAge=0\` waives the age gate for this throwaway CI install; \`--no-frozen-lockfile\` lets resolution proceed if waiving the gate shifts a version. Apply this on the first install failure rather than burning an attempt diagnosing it.
 

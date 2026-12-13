@@ -333,7 +333,7 @@ export function makeDsTools(ctx: DsToolContext) {
   const readPackageJson = betaZodTool({
     name: 'read_package_json',
     description:
-      "Read and parse a package.json from the repo. Returns name, version, dependencies, devDependencies, exports map, and detected lockfile (npm/yarn/pnpm). Use this BEFORE list_files when starting — it's the fastest way to detect framework + package manager + install location.",
+      "Read and parse a package.json from the repo. Returns name, version, packageManager, dependencies, devDependencies, exports map, and the lockfiles beside it. The package manager comes from the packageManager field only, never from the lockfiles. Use this BEFORE list_files when starting — it's the fastest way to find the framework, package manager and install location.",
     inputSchema: z.object({
       path: z
         .string()
@@ -353,6 +353,7 @@ export function makeDsTools(ctx: DsToolContext) {
           version: pkg.version,
           private: pkg.private,
           type: pkg.type,
+          packageManager: pkg.packageManager,
           main: pkg.main,
           module: pkg.module,
           exports: pkg.exports,
@@ -361,8 +362,8 @@ export function makeDsTools(ctx: DsToolContext) {
           peerDependencies: pkg.peerDependencies,
           workspaces: pkg.workspaces,
         };
-        // Detect a lockfile at the same directory level. The worker reuses
-        // this for packageManager hints.
+        // List the lockfiles at the same directory level. They show the repo
+        // layout. They do not choose the package manager.
         const pkgDir = path.dirname(abs);
         const lockSignals: string[] = [];
         for (const file of ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
