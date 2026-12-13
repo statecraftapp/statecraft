@@ -1081,10 +1081,10 @@ mod tests {
 /// server fetches that repository and runs its dev server. Best effort: a
 /// failure is logged and the next build tries again.
 ///
-/// The folder the design system was built from is sent too. In Local mode,
-/// with no `repo:` block, the server makes that folder the design system's
-/// source, and this machine records the folder for the design system, so
-/// component import reads the checkout instead of an old repository.
+/// With no `repo:` block, this machine also records the folder for the
+/// design system. A coding-agent component import then reads the folder.
+/// The design system's stored repository is not changed, so pull requests
+/// still go to it.
 async fn save_repo(
     engine: &WorkspaceSyncEngine,
     design_system_id: &str,
@@ -1092,18 +1092,13 @@ async fn save_repo(
     repo_root: &Path,
     manifest_path: &str,
 ) {
-    let label = crate::folder_sources::folder_label(repo_root);
     if manifest.repo.is_none() {
+        let label = crate::folder_sources::folder_label(repo_root);
         crate::folder_sources::ensure_bound(&engine.workspace_id, design_system_id, repo_root, manifest_path, &label);
     }
     if let Err(err) = engine
         .client()
-        .set_repo_from_manifest(
-            design_system_id,
-            manifest.repo.as_ref(),
-            manifest.path_in_repo().as_deref(),
-            Some(label.as_str()),
-        )
+        .set_repo_from_manifest(design_system_id, manifest.repo.as_ref(), manifest.path_in_repo().as_deref())
         .await
     {
         if manifest.repo.is_none() {

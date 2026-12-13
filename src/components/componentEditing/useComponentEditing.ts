@@ -108,7 +108,21 @@ export function useComponentEditing(args: {
 
         if (isFolder && !(await ensureFolderBound())) return null
 
-        const result = await createRun({ workspaceId, designSystemId, componentName, codingAgent: agentRoute.codingAgentName })
+        // A coding agent reads the folder this machine has connected for the
+        // design system, when there is one. The design system keeps its
+        // stored repository for pull requests.
+        const connected =
+          agentRoute.codingAgentName && !isFolder && canImportFolder()
+            ? await resolveDesignSystemFolder(designSystemId).catch(() => null)
+            : null
+
+        const result = await createRun({
+          workspaceId,
+          designSystemId,
+          componentName,
+          codingAgent: agentRoute.codingAgentName,
+          connectedFolderLabel: connected?.label,
+        })
 
         // Someone is already editing this component — open their project rather
         // than minting a second one. Costs nothing, which is why the cost
@@ -132,7 +146,7 @@ export function useComponentEditing(args: {
         // worker arrives. Best-effort — if it fails the run lands on
         // `folder_connect_failed`, which the run page explains and offers a
         // retry for, and that is a better place to recover than a modal here.
-        if (isFolder && canImportFolder()) {
+        if ((isFolder || result.readsFolder) && canImportFolder()) {
           try {
             const outcome = await serveFolderForDesignSystem({
               designSystemId,

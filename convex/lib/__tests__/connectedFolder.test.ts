@@ -2,24 +2,21 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { connectedFolderSource } from '../connectedFolder';
 
-const local = { localMode: true, manifestHasRepo: false };
+const local = { localMode: true, codingAgent: true };
+const github = { kind: 'github' as const };
 
-test('in Local mode a connected folder replaces a GitHub source from an earlier import', () => {
-  const row = { repoSource: { kind: 'github' as const } };
-  assert.deepEqual(connectedFolderSource(row, 'vue-vben-admin', local), { kind: 'folder', label: 'vue-vben-admin' });
+test('a coding-agent component import in Local mode reads the connected folder', () => {
+  assert.deepEqual(connectedFolderSource(github, 'vue-vben-admin', local), { kind: 'folder', label: 'vue-vben-admin' });
+  assert.deepEqual(connectedFolderSource({ kind: 'git' }, 'client', local), { kind: 'folder', label: 'client' });
 });
 
-test('a row already pointing at that folder is left alone', () => {
-  const row = { repoSource: { kind: 'folder' as const, label: 'client' } };
-  assert.equal(connectedFolderSource(row, 'client', local), null);
-  assert.deepEqual(connectedFolderSource(row, 'packages-client', local), { kind: 'folder', label: 'packages-client' });
+test('a design system whose source is already a folder keeps it', () => {
+  assert.equal(connectedFolderSource({ kind: 'folder', label: 'client' }, 'packages-client', local), null);
 });
 
-test('a team server, a manifest repo block or no folder keeps the stored source', () => {
-  const row = { repoSource: { kind: 'github' as const } };
-  assert.equal(connectedFolderSource(row, 'ui', { localMode: false, manifestHasRepo: false }), null);
-  assert.equal(connectedFolderSource(row, 'ui', { localMode: true, manifestHasRepo: true }), null);
-  assert.equal(connectedFolderSource({ ...row, repoSourceFromManifest: true }, 'ui', local), null);
-  assert.equal(connectedFolderSource(row, undefined, local), null);
-  assert.equal(connectedFolderSource(row, '  ', local), null);
+test('a team server, a run with no coding agent or no connected folder uses the stored source', () => {
+  assert.equal(connectedFolderSource(github, 'ui', { localMode: false, codingAgent: true }), null);
+  assert.equal(connectedFolderSource(github, 'ui', { localMode: true, codingAgent: false }), null);
+  assert.equal(connectedFolderSource(github, undefined, local), null);
+  assert.equal(connectedFolderSource(github, '  ', local), null);
 });

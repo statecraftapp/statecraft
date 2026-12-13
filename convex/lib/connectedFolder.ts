@@ -1,10 +1,10 @@
-// Which source a design system connected to a folder on this machine reads.
+// Which source a coding-agent component import reads.
 //
-// In Local mode the folder a design system is built from is where its
-// components live. A design system first imported from GitHub keeps that
-// GitHub source after it is connected to a checkout. Component import then
-// clones the remote default branch instead of reading the user's checkout.
-// Connecting the folder replaces that stored source.
+// A design system keeps its stored repository source. Pull requests and
+// preview builds go to that repository. When this machine has a folder
+// connected for the design system, a component import that a coding agent
+// carries out in Local mode reads that folder, so it sees the user's checkout
+// and not the remote default branch.
 
 export interface StoredRepoSource {
   kind: 'github' | 'git' | 'folder';
@@ -12,20 +12,21 @@ export interface StoredRepoSource {
 }
 
 /**
- * The folder source to store when a design system is built from a connected
- * folder, or null to leave the stored source alone.
+ * The folder source for a component import run, or null to use the design
+ * system's stored source.
  *
- * It changes only in Local mode, only when the manifest has no `repo:` block
- * (that block wins, see `applyManifestRepo`), and only when the stored source
- * is not already that folder.
+ * The folder is used only in Local mode, only for a run a coding agent
+ * carries out, and only when the editor found a folder connected for the
+ * design system on this machine. A design system whose stored source is
+ * already a folder keeps it.
  */
 export function connectedFolderSource(
-  row: { repoSource?: StoredRepoSource; repoSourceFromManifest?: boolean },
-  folderLabel: string | undefined,
-  opts: { localMode: boolean; manifestHasRepo: boolean },
+  stored: StoredRepoSource | undefined,
+  connectedFolderLabel: string | undefined,
+  opts: { localMode: boolean; codingAgent: boolean },
 ): { kind: 'folder'; label: string } | null {
-  const label = folderLabel?.trim();
-  if (!label || !opts.localMode || opts.manifestHasRepo || row.repoSourceFromManifest) return null;
-  if (row.repoSource?.kind === 'folder' && row.repoSource.label === label) return null;
+  const label = connectedFolderLabel?.trim();
+  if (!label || !opts.localMode || !opts.codingAgent) return null;
+  if (stored?.kind === 'folder') return null;
   return { kind: 'folder', label };
 }

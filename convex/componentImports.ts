@@ -35,6 +35,8 @@ import { readDesignSystemBody } from './lib/designSystemBodies';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { drainPrompts } from './lib/outboundRun';
 import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
+import { connectedFolderSource } from './lib/connectedFolder';
+import { localSingleUserEnabled } from './localUser';
 import { componentProjectMeta } from './lib/componentNaming';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
@@ -190,8 +192,12 @@ export const create = mutation({
     // The name of the user's coding agent, when it carries out the model
     // part in place of an Anthropic key. See `localAgentTasks.ts`.
     codingAgent: v.optional(v.string()),
+    // The label of the folder this machine has connected for the design
+    // system, when the editor found one. A coding-agent run in Local mode
+    // reads that folder. The design system's stored source is not changed.
+    connectedFolderLabel: v.optional(v.string()),
   },
-  handler: async (ctx, { workspaceId, designSystemId, componentName , codingAgent }) => {
+  handler: async (ctx, { workspaceId, designSystemId, componentName, codingAgent, connectedFolderLabel }) => {
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
     const name = componentName.trim();
@@ -217,9 +223,13 @@ export const create = mutation({
     // double-click races two `create` calls past any client-side check.
     const existing = await findComponentProject(ctx, designSystemId, name);
     if (existing) {
-      return { alreadyEditing: true as const, projectId: existing._id, runId: null };
+      return { alreadyEditing: true as const, projectId: existing._id, runId: null, readsFolder: false };
     }
 
+    const folder = connectedFolderSource(ds!.repoSource, connectedFolderLabel, {
+      localMode: localSingleUserEnabled(),
+      codingAgent: Boolean(codingAgent),
+    });
     const now = Date.now();
     const runId = await insertRun<typeof KIND>(ctx, {
       kind: KIND,
@@ -231,7 +241,7 @@ export const create = mutation({
       framework: ds!.framework ?? 'react',
       // Snapshotted rather than read live at build time, so a re-import of the
       // system mid-flight can't redirect an in-flight clone.
-      repoSource: ds!.repoSource!,
+      repoSource: folder ?? ds!.repoSource!,
       queuedUserPrompts: [],
       createdAt: now,
       updatedAt: now,
@@ -239,7 +249,9 @@ export const create = mutation({
     if (codingAgent) {
       await openLocalAgentHandoff(ctx, { runId, userId: member.userId, workspaceId, agentName: codingAgent });
     }
-    return { alreadyEditing: false as const, projectId: null, runId };
+    // `readsFolder`: the run reads a folder on this machine, so the editor
+    // asks the daemon to record it before the worker claims the run.
+    return { alreadyEditing: false as const, projectId: null, runId, readsFolder: folder !== null };
   },
 });
 
