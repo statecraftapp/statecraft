@@ -20,6 +20,8 @@ import { spawn } from 'node:child_process';
 import { buildChildEnv } from '../childEnv.js';
 import path from 'node:path';
 import { log } from '../log.js';
+import { STATECRAFT_CLONE_FLAG } from '../dsImport/bundlerRunner.js';
+import { isWorkerCopy } from '../workerCopies.js';
 
 const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 // A preview build is install + bundle. Measured ~13s cold / ~5s warm on a
@@ -30,6 +32,25 @@ export type PreviewBuildResult =
   | { ok: true; designSystemId: string; jsHash: string; durationMs: number }
   | { ok: false; phase: string; message: string };
 
+/**
+ * The `statecraft publish` arguments for a preview build. Verify has already
+ * installed in the worker's copy with `--ignore-scripts` and left no install
+ * record, so `--statecraft-clone` makes publish install again with the
+ * packages' lifecycle scripts. Never passed for a folder that is not a copy
+ * the worker made.
+ */
+export function previewPublishArgs(manifestPath: string, slug: string, workerCopy: boolean): string[] {
+  return [
+    'publish',
+    '--slug',
+    slug,
+    '--manifest',
+    manifestPath,
+    '--non-interactive',
+    ...(workerCopy ? [STATECRAFT_CLONE_FLAG] : []),
+  ];
+}
+
 export async function buildPreviewFromVerifiedTree(opts: {
   runId: string;
   repoRoot: string;
@@ -39,7 +60,7 @@ export async function buildPreviewFromVerifiedTree(opts: {
   token: string;
 }): Promise<PreviewBuildResult> {
   const manifestPath = path.join(opts.repoRoot, opts.manifestRelPath);
-  const args = ['publish', '--slug', opts.slug, '--manifest', manifestPath, '--non-interactive'];
+  const args = previewPublishArgs(manifestPath, opts.slug, await isWorkerCopy(opts.repoRoot));
 
   log.info('preview-build: invoking statecraft publish on the verified tree', {
     runId: opts.runId,
