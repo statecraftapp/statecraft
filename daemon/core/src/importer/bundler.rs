@@ -724,20 +724,43 @@ pub fn install_will_run(install_cwd: &Path, install: &InstallOverrides) -> bool 
             || !has_node_modules(install_cwd))
 }
 
+/// Whether `command` runs through Corepack, such as `corepack yarn install`.
+fn runs_through_corepack(command: &str) -> bool {
+    command.split_whitespace().next() == Some("corepack")
+}
+
 /// The error for a folder with no `node_modules` in a build that must leave
 /// the folder unchanged. It names the folder and the commands to run there.
-fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides) -> ImportError {
+///
+/// `corepack_installed` says whether Corepack runs under the Node this build
+/// uses. When the install command needs Corepack and it is missing, the error
+/// says so, lists `npm install -g corepack` first, and offers only that
+/// command to run, since the install command would fail.
+fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides, corepack_installed: bool) -> ImportError {
     let dir = install_cwd.display();
-    let detail = match install_command_for(install_cwd, install) {
+    let install_cmd = install_command_for(install_cwd, install);
+    let corepack_missing = !corepack_installed && install_cmd.as_deref().is_some_and(runs_through_corepack);
+    let detail = match install_cmd {
         Some(cmd) => {
-            let mut steps = vec![cmd];
+            let mut steps = Vec::new();
+            if corepack_missing {
+                steps.push(crate::setup_command::COREPACK_INSTALL.to_string());
+            }
+            steps.push(cmd.clone());
             if let Some(ws) = install.workspace_build_command.as_deref() {
                 steps.push(ws.to_string());
             }
             let list = steps.iter().map(|s| format!("  {s}")).collect::<Vec<_>>().join("\n");
             let what = if steps.len() == 1 { "this command" } else { "these commands, in order" };
+            let corepack_note = if corepack_missing {
+                format!(
+                    " `{cmd}` needs Corepack, and Corepack is not installed for the Node this build uses."
+                )
+            } else {
+                String::new()
+            };
             format!(
-                "The packages in {dir} are not installed, and Statecraft does not install them without asking. \
+                "The packages in {dir} are not installed, and Statecraft does not install them without asking.{corepack_note} \
                  Run {what} in {dir}, then try again:\n\n{list}"
             )
         }
@@ -747,16 +770,34 @@ fn folder_setup_error(install_cwd: &Path, install: &InstallOverrides) -> ImportE
              Then install the packages in {dir} and try again."
         ),
     };
+    // Only one command is offered to run. A workspace build command is shown,
+    // and the user runs it. When Corepack is missing, the install command
+    // cannot run, so the offer is `npm install -g corepack`, and only when
+    // the declared package manager is one that runs through Corepack.
+    let command = if corepack_missing {
+        declared_package_manager(install_cwd, install)
+            .filter(|(pm, _, _)| *pm != PackageManager::Npm)
+            .map(|(pm, _, _)| crate::setup_command::corepack(install_cwd, pm.binary()))
+    } else {
+        crate::setup_command::install(install_cwd, install)
+    };
     ImportError {
         title: FOLDER_SETUP_NEEDED_TITLE.to_string(),
         detail,
         suggestion: None,
         log_path: None,
-        // Only the install command is offered to run. A workspace build
-        // command is shown, and the user runs it.
-        command: crate::setup_command::install(install_cwd, install),
+        command,
     }
 }
+
+/// [`folder_setup_error`], checking Corepack under the Node this build uses
+/// when the install command needs it. Checks only. Installs nothing.
+async fn folder_setup_error_checked(install_cwd: &Path, install: &InstallOverrides) -> ImportError {
+    let needs_corepack = install_command_for(install_cwd, install).as_deref().is_some_and(runs_through_corepack);
+    let corepack_installed = !needs_corepack || crate::node_manager::corepack_available_for(install_cwd).await;
+    folder_setup_error(install_cwd, install, corepack_installed)
+}
+
 /// The toolchain for an explicit `install.packageManager`. With a version,
 /// pnpm and Yarn run as `corepack <pm>@<version>`. Bun has no Corepack
 /// support, so the installed `bun` must report that version.
@@ -8866,7 +8907,7 @@ pub(super) async fn install_phase(
     // when there is nothing installed, and otherwise uses what is there.
     if spec.install.leave_repo_unchanged && !spec.install.skip_install {
         if !has_node_modules(install_cwd) {
-            return Err(folder_setup_error(install_cwd, &spec.install));
+            return Err(folder_setup_error_checked(install_cwd, &spec.install).await);
         }
         tracing::info!(
             "[bundler] leaving {} unchanged — using its installed node_modules",
@@ -15660,7 +15701,7 @@ mod leave_repo_unchanged_tests {
             workspace_build_command: Some("pnpm -r build".into()),
             ..Default::default()
         };
-        let err = folder_setup_error(tmp.path(), &install);
+        let err = folder_setup_error(tmp.path(), &install, true);
         assert_eq!(err.title, FOLDER_SETUP_NEEDED_TITLE);
         assert!(err.detail.contains(&tmp.path().display().to_string()), "{}", err.detail);
         assert!(err.detail.contains("  pnpm install\n  pnpm -r build"), "{}", err.detail);
@@ -15668,11 +15709,46 @@ mod leave_repo_unchanged_tests {
         // A lockfile alone names nothing.
         let unknown = tempfile::tempdir().unwrap();
         write(unknown.path(), "yarn.lock", "");
-        let err = folder_setup_error(unknown.path(), &InstallOverrides::default());
+        let err = folder_setup_error(unknown.path(), &InstallOverrides::default(), true);
         assert!(err.detail.contains("does not know which package manager"), "{}", err.detail);
         assert!(err.detail.contains(PACKAGE_MANAGER_MISSING_FIX), "{}", err.detail);
         assert!(err.detail.contains(&unknown.path().display().to_string()), "{}", err.detail);
         assert!(!err.detail.contains("yarn install"), "{}", err.detail);
+    }
+
+    #[test]
+    fn the_setup_error_says_when_corepack_is_missing_and_offers_no_command_that_cannot_run() {
+        use crate::setup_command::SetupCommandSource;
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "package.json", r#"{"name":"x","packageManager":"yarn@4.18.1"}"#);
+        let install = InstallOverrides::default();
+
+        // Corepack present: the install command is offered as before.
+        let offered = folder_setup_error(tmp.path(), &install, true).command.unwrap();
+        assert_eq!(offered.command, "corepack yarn install");
+
+        // Corepack missing: the message says so, lists the Corepack install
+        // first, and offers that instead of a command that would fail.
+        let err = folder_setup_error(tmp.path(), &install, false);
+        assert!(err.detail.contains("Corepack is not installed for the Node this build uses"), "{}", err.detail);
+        assert!(err.detail.contains("  npm install -g corepack\n  corepack yarn install"), "{}", err.detail);
+        let offered = err.command.unwrap();
+        assert_eq!(offered.command, crate::setup_command::COREPACK_INSTALL);
+        assert_eq!(offered.source, SetupCommandSource::Corepack);
+
+        // A custom command that calls Corepack, with no package manager
+        // declared, has no allowed Corepack install to offer.
+        let custom = InstallOverrides { install_command: Some("corepack pnpm install".into()), ..Default::default() };
+        let bare = tempfile::tempdir().unwrap();
+        let err = folder_setup_error(bare.path(), &custom, false);
+        assert!(err.detail.contains("needs Corepack"), "{}", err.detail);
+        assert!(err.command.is_none());
+
+        // An npm install never needs Corepack, so its absence changes nothing.
+        let npm = InstallOverrides { package_manager: Some(PackageManager::Npm), ..Default::default() };
+        let err = folder_setup_error(bare.path(), &npm, false);
+        assert!(!err.detail.contains("Corepack"), "{}", err.detail);
+        assert_eq!(err.command.unwrap().command, "npm install");
     }
 
     #[tokio::test]
@@ -15707,17 +15783,17 @@ mod leave_repo_unchanged_tests {
             workspace_build_command: Some("pnpm -r build".into()),
             ..Default::default()
         };
-        let offered = folder_setup_error(tmp.path(), &install).command.expect("offers the install");
+        let offered = folder_setup_error(tmp.path(), &install, true).command.expect("offers the install");
         assert_eq!(offered.command, "pnpm install", "the workspace build is shown, not offered");
         assert_eq!(offered.cwd, tmp.path());
         assert_eq!(offered.source, SetupCommandSource::PackageManager);
 
         let custom = InstallOverrides { install_command: Some("make deps".into()), ..install };
-        let offered = folder_setup_error(tmp.path(), &custom).command.unwrap();
+        let offered = folder_setup_error(tmp.path(), &custom, true).command.unwrap();
         assert_eq!((offered.command.as_str(), offered.source), ("make deps", SetupCommandSource::InstallCommand));
 
         // Nothing declared: nothing to offer.
-        assert!(folder_setup_error(tmp.path(), &InstallOverrides::default()).command.is_none());
+        assert!(folder_setup_error(tmp.path(), &InstallOverrides::default(), true).command.is_none());
 
         let err = corepack_missing_error(tmp.path(), PackageManager::Yarn);
         assert_eq!(err.title, COREPACK_MISSING_TITLE);
