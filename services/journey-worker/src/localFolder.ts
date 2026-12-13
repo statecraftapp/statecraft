@@ -43,6 +43,8 @@ import { wrapUntrusted } from './untrusted.js';
 import { markWorkerCopy, unmarkWorkerCopy } from './workerCopies.js';
 import { resolveInside } from './pathInside.js';
 import { log } from './log.js';
+import type { ConvexClientWrapper } from './convexClient.js';
+import type { Id } from '../../../convex/_generated/dataModel.js';
 
 /** A text read of a file bigger than this is refused, as the daemon does. */
 const MAX_TEXT_READ_BYTES = 2_000_000;
@@ -403,10 +405,10 @@ export async function copyFolderToTemp(opts: {
 // ---- build output for a design system in a local folder -----------------------
 
 /**
- * Build directories untouched for longer than this are removed. This covers
- * runs that never end, such as an analysis left waiting for the user to
- * publish. A run that ends removes its own directory: see
- * `removeLocalBuildDir`.
+ * Build directories untouched for longer than this are removed, unless the
+ * run has not ended. This covers runs whose own clean-up never happened,
+ * such as a worker stopped mid-run, and runs that no longer exist. A run that
+ * ends removes its own directory: see `removeLocalBuildDir`.
  */
 const BUILD_DIR_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -416,11 +418,19 @@ const KEPT_ON_FAILURE = IMPORT_SETUP_MANIFEST;
 /**
  * A Statecraft-owned directory for one design-system run's manifest and built
  * bundle, kept between the analysis and the publish of the same run. Never
- * inside the user's folder. The run removes it when it ends. Directories for
- * runs untouched for 7 days are removed on the way in. The build scratch is
- * not here: see `localScratchDir`.
+ * inside the user's folder. The run removes it when it ends.
+ *
+ * Directories untouched for 7 days are removed on the way in, once
+ * `readStatus` says their run has ended or no longer exists (null). An
+ * analysis waiting for the user to publish keeps its directory however long
+ * it waits. A status that cannot be read keeps the directory. The build
+ * scratch is not here: see `localScratchDir`.
  */
-export async function localBuildDir(cacheDir: string, runId: string): Promise<string> {
+export async function localBuildDir(
+  cacheDir: string,
+  runId: string,
+  readStatus: (runId: string) => Promise<string | null>,
+): Promise<string> {
   const base = path.join(cacheDir, 'ds-build');
   await fs.mkdir(base, { recursive: true });
   const now = Date.now();
@@ -428,7 +438,13 @@ export async function localBuildDir(cacheDir: string, runId: string): Promise<st
     if (name === runId) continue;
     const dir = path.join(base, name);
     const stat = await fs.stat(dir).catch(() => null);
-    if (stat && now - stat.mtimeMs > BUILD_DIR_MAX_AGE_MS) {
+    if (!stat || now - stat.mtimeMs <= BUILD_DIR_MAX_AGE_MS) continue;
+    const status = await readStatus(name).then(
+      (s) => ({ known: true as const, s }),
+      () => ({ known: false as const, s: null }),
+    );
+    if (!status.known) continue;
+    if (status.s === null || runHasEnded(status.s)) {
       await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
     }
   }
@@ -557,4 +573,21 @@ export async function ignoreLocalScratch(root: string, scratch: string): Promise
   await fs.appendFile(exclude, `${current && !current.endsWith('\n') ? '\n' : ''}${line}\n`, 'utf8');
   log.info('local folder: added the build scratch to .git/info/exclude', { exclude, line });
   return true;
+}
+
+/**
+ * The `readStatus` for `localBuildDir`: a run's status from Convex, or null
+ * when the run no longer exists. A failed lookup throws, which keeps the
+ * directory.
+ */
+export function dsRunStatusReader(
+  client: Pick<ConvexClientWrapper, 'getDsRunStatus'>,
+  serviceToken: string,
+): (runId: string) => Promise<string | null> {
+  return async (runId) => {
+    // A name that is not a plain id is not a run's directory. Leave it.
+    if (!/^[A-Za-z0-9_-]+$/.test(runId)) throw new Error('not a run id');
+    const row = await client.getDsRunStatus(serviceToken, runId as Id<'runs'>);
+    return row ? row.status : null;
+  };
 }

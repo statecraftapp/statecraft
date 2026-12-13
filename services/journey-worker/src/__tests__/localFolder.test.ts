@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test, { after } from 'node:test';
@@ -192,19 +192,19 @@ test('with no scratch from the CLI, nothing is written to the folder or its git 
 
 test('a run that ends removes its build directory, whatever the outcome', async () => {
   const cache = tempDir('sc-cache-');
-  const done = await localBuildDir(cache, 'run_done');
+  const done = await localBuildDir(cache, 'run_done', async () => null);
   writeFileSync(path.join(done, 'bundle.js'), 'x');
   await removeLocalBuildDirIfEnded(cache, 'run_done', async () => 'done');
   assert.equal(existsSync(done), false);
 
   // A failed run keeps only the manifest its offered command is checked against.
-  const failed = await localBuildDir(cache, 'run_failed');
+  const failed = await localBuildDir(cache, 'run_failed', async () => null);
   writeFileSync(path.join(failed, 'bundle.js'), 'x');
   writeFileSync(path.join(failed, 'setup-manifest.yaml'), 'build: {}\n');
   await removeLocalBuildDirIfEnded(cache, 'run_failed', async () => 'failed');
   assert.deepEqual(readdirSync(failed), ['setup-manifest.yaml']);
 
-  const failedPlain = await localBuildDir(cache, 'run_failed_plain');
+  const failedPlain = await localBuildDir(cache, 'run_failed_plain', async () => null);
   writeFileSync(path.join(failedPlain, 'bundle.js'), 'x');
   await removeLocalBuildDirIfEnded(cache, 'run_failed_plain', async () => 'failed');
   assert.equal(existsSync(failedPlain), false);
@@ -212,7 +212,7 @@ test('a run that ends removes its build directory, whatever the outcome', async 
 
 test('a run that has not ended keeps its build directory', async () => {
   const cache = tempDir('sc-cache-');
-  const waiting = await localBuildDir(cache, 'run_idle');
+  const waiting = await localBuildDir(cache, 'run_idle', async () => null);
   writeFileSync(path.join(waiting, 'bundle.js'), 'x');
   await removeLocalBuildDirIfEnded(cache, 'run_idle', async () => 'idle');
   await removeLocalBuildDirIfEnded(cache, 'run_idle', async () => {
@@ -230,4 +230,29 @@ test('a run id that is not a plain id removes nothing', async () => {
   mkdirSync(outside);
   await removeLocalBuildDirIfEnded(cache, '../keep', async () => 'done');
   assert.equal(existsSync(outside), true);
+});
+
+test('the 7-day sweep keeps the build directory of a run waiting to publish', async () => {
+  const cache = tempDir('sc-cache-');
+  const statuses: Record<string, string | null> = {
+    run_waiting: 'idle',
+    run_done: 'done',
+    run_gone: null,
+  };
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  const ids = [...Object.keys(statuses), 'run_unreadable', 'run_recent'];
+  for (const id of ids) {
+    writeFileSync(path.join(await localBuildDir(cache, id, async () => null), 'manifest.json'), '{}');
+  }
+  // Aged only once all exist, so making one does not sweep another.
+  for (const id of ids) {
+    if (id !== 'run_recent') utimesSync(path.join(cache, 'ds-build', id), old, old);
+  }
+  await localBuildDir(cache, 'run_new', async (id) => {
+    if (id === 'run_unreadable') throw new Error('offline');
+    if (id === 'run_recent') throw new Error('a recent directory is not looked up');
+    return statuses[id] ?? null;
+  });
+  const left = readdirSync(path.join(cache, 'ds-build')).sort();
+  assert.deepEqual(left, ['run_new', 'run_recent', 'run_unreadable', 'run_waiting']);
 });

@@ -34,6 +34,7 @@ import {
   folderPathNotRecorded,
   listFolderFiles,
   localBuildDir,
+  dsRunStatusReader,
   removeLocalBuildDirIfEnded,
   localFolderPathFor,
   resolveLocalFolder,
@@ -143,7 +144,7 @@ export async function processDsRun(
       const visible = new Set((await listFolderFiles(root)).map((f) => f.path));
       localFolder = {
         visible: (rel) => visible.has(rel),
-        buildDir: await localBuildDir(workerCacheDir(), run._id),
+        buildDir: await localBuildDir(workerCacheDir(), run._id, dsRunStatusReader(client, serviceToken)),
       };
       cloned = { repoRoot: root, cleanup: async () => undefined };
     } catch (err) {

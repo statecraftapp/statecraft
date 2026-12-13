@@ -42,6 +42,7 @@ import {
   LocalFolderMissingError,
   folderPathNotRecorded,
   localBuildDir,
+  dsRunStatusReader,
   removeLocalBuildDirIfEnded,
   localFolderPathFor,
   localScratchDir,
@@ -112,7 +113,7 @@ export async function processPublishRun(
   if (localPath) {
     try {
       cloneDir = await resolveLocalFolder(localPath);
-      buildDir = await localBuildDir(workerCacheDir(), run._id);
+      buildDir = await localBuildDir(workerCacheDir(), run._id, dsRunStatusReader(client, serviceToken));
     } catch (err) {
       await failTerminal(
         err instanceof Error ? err.message : String(err),
