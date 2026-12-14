@@ -15,6 +15,7 @@ import {
 import { peekBearerToken, resolveBearerToken } from './workspaceApiTokens';
 import { deleteProjectCascade } from './projects';
 import { throwAppError } from './lib/appErrors';
+import { shareableLastBuild } from './lib/buildFailure';
 import { parseOwnerRepo } from './lib/outboundRun';
 import { checkGitRepoSource } from './lib/gitCredential';
 import { gitRepoSourceFields } from './repoSourceFields';
@@ -230,6 +231,11 @@ function slimRow(r: Doc<'designSystems'>, personalDevServerStartedAtMs?: number)
     // gallery clones from honest imports of the same name (issue #182).
     installedFromBuiltinKey: r.installedFromBuiltinKey,
     status: r.status,
+    // The latest build attempt, with a failure's title, detail and
+    // suggestion. The YAML page and the design system page read it through
+    // `currentBuildFailure`. Every member reads this row, so home folders are
+    // removed from the text.
+    lastBuild: shareableLastBuild(r.lastBuild),
     framework: r.framework ?? 'react',
     // Editor reads these to decide whether to flip read-only and render
     // the "Managed in <repo>/statecraft.yaml" banner.
@@ -1093,7 +1099,7 @@ export const getMetaBySlug = query({
     return {
       _id: row._id,
       slug: row.slug,
-      lastBuild: row.lastBuild ?? null,
+      lastBuild: shareableLastBuild(row.lastBuild) ?? null,
       publishedAt: row.publishedBundle?.publishedAt ?? null,
       publisherKind: row.publishedBundle?.publisherKind ?? null,
     };
