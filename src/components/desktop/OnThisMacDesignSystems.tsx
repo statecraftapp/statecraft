@@ -29,6 +29,7 @@ import {
 } from '../../lib/localMachine'
 import { runtimeConfig } from '../../lib/runtimeConfig'
 import type { LiveDsRow } from '../../lib/desktopTypes'
+import { currentBuildFailure, type CurrentBuildFailure } from '../../../convex/lib/buildFailure'
 import { useDesignSystem } from '../../store/DesignSystemContext'
 import {
   RowActionsMenu,
@@ -86,6 +87,8 @@ type StatusVariant = 'live' | 'building' | 'failed' | 'foreign' | 'pending'
 function computeRowStatus(row: LiveDsRow): {
   variant: StatusVariant
   label: string
+  /** Set when this computer's latest build failed. */
+  failure?: CurrentBuildFailure
 } {
   if (
     row.foreignPublishObservedAt &&
@@ -103,7 +106,16 @@ function computeRowStatus(row: LiveDsRow): {
       label: `Building (${row.buildPhase.phase}${elapsed ? ` · ${elapsed}` : ''})`,
     }
   }
-  const errors = row.status?.errors ?? []
+  const failure = currentBuildFailure(row.lastBuild, row.publishedBundle?.publishedAt)
+  if (failure) {
+    return { variant: 'failed', label: failure.title, failure }
+  }
+  // Once this computer has built the design system, its own `lastBuild` says
+  // whether that build failed. The shared status from a build
+  // (`daemon-watcher`) may then be another computer's, so only other checks'
+  // failures show here.
+  const errors =
+    row.lastBuild && row.status?.source === 'daemon-watcher' ? [] : (row.status?.errors ?? [])
   if (errors.length > 0) {
     const first = errors[0]
     return { variant: 'failed', label: first.hintTitle ?? first.message ?? 'Build failed' }
@@ -561,7 +573,19 @@ function OnThisMacRow({
             {statusLine}
           </Text>
 
-          {status.variant === 'failed' && row.status?.errors?.[0]?.hintSuggestion ? (
+          {status.failure?.detail ? (
+            <Text as="div" size="xs" mono preWrap breakAll tone="secondary">
+              {status.failure.detail}
+            </Text>
+          ) : null}
+
+          {status.failure?.suggestion ? (
+            <Text as="div" size="xs" tone="secondary">
+              {status.failure.suggestion}
+            </Text>
+          ) : null}
+
+          {status.variant === 'failed' && !status.failure && row.status?.errors?.[0]?.hintSuggestion ? (
             <Text as="div" size="xs" tone="secondary">
               {row.status.errors[0].hintSuggestion}
             </Text>

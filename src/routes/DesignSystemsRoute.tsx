@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import type { TranslatedError } from "../utils/errorMessages";
+import type { LastBuildLike } from "../../convex/lib/buildFailure";
 import { useMutation, useQuery } from "convex/react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { api } from "../../convex/_generated/api";
@@ -62,6 +63,8 @@ export type SlimDesignSystemRow = {
     publishedAt: number;
     publisherKind?: "desktop" | "ci";
   };
+  /** The latest build attempt. Read through `currentBuildFailure`. */
+  lastBuild?: LastBuildLike;
 };
 
 /** A slim row with its bodies joined back on: what the YAML editor edits. */

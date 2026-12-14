@@ -520,10 +520,19 @@ function PreviewNote({ children }: { children: React.ReactNode }) {
   );
 }
 
-export function StatusPill({ ok, label }: { ok: boolean | undefined; label: string }) {
-  // ok === true → success, false → error, undefined → neutral (resolving).
+export function StatusPill({
+  ok,
+  label,
+  warning = false,
+}: {
+  ok: boolean | undefined;
+  label: string;
+  /** Shows a failure in the warning tone, for one that leaves frames working. */
+  warning?: boolean;
+}) {
+  // ok === true → success, false → error (or warning), undefined → neutral (resolving).
   return (
-    <Tag tone={ok === true ? 'success' : ok === false ? 'error' : 'neutral'}>
+    <Tag tone={ok === true ? 'success' : ok === false ? (warning ? 'warning' : 'error') : 'neutral'}>
       {ok === true ? '✓ ' : ''}
       {label}
     </Tag>

@@ -13,6 +13,8 @@ import { componentPackage } from '../components/componentEditing/componentTarget
 import { RepoSourceStatus, RepoUpdateStatus, UpdateFromRepoButton } from '../components/UpdateFromRepo';
 import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
 import { runtimeConfig } from '../lib/runtimeConfig';
+import { currentBuildFailure } from '../../convex/lib/buildFailure';
+import { LATEST_BUILD_FAILED, LatestBuildFailedCallout } from '../components/LatestBuildFailedCallout';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
 // system, covering its status, a token fingerprint (colour / type / rhythm),
@@ -61,6 +63,11 @@ export function DesignSystemDetailRoute() {
   // yaml body and, before it was memoised, re-validated a component-heavy
   // design system on every unrelated render.
   const yamlValid = !resolveError;
+  // The stored YAML is the last version that built, so it resolves even when
+  // the repo's current file was refused. Whether the latest build failed comes
+  // from the build itself.
+  const publishedAtMs = row?.publishedBundle?.publishedAt;
+  const buildFailure = currentBuildFailure(row?.lastBuild, publishedAtMs);
 
   const breadcrumb = [
     { label: 'Design systems', to: `/w/${workspaceId}/design-systems` },
@@ -106,15 +113,20 @@ export function DesignSystemDetailRoute() {
             <Row as="span" gap={2.5}>
               {name}
               <StatusPill
-                ok={resolveError ? false : resolvePending ? undefined : yamlValid}
+                ok={
+                  resolveError || buildFailure ? false : resolvePending ? undefined : yamlValid
+                }
+                warning={!resolveError && !!buildFailure && publishedAtMs !== undefined}
                 label={
                   resolveError
                     ? 'Failed to load'
-                    : resolvePending
-                      ? 'Resolving…'
-                      : yamlValid
-                        ? 'Valid'
-                        : 'Invalid YAML'
+                    : buildFailure
+                      ? LATEST_BUILD_FAILED
+                      : resolvePending
+                        ? 'Resolving…'
+                        : yamlValid
+                          ? 'Valid'
+                          : 'Invalid YAML'
                 }
               />
             </Row>
@@ -177,6 +189,12 @@ export function DesignSystemDetailRoute() {
             </>
           }
         />
+
+        {buildFailure && (
+          <Stack paddingBottom={6}>
+            <LatestBuildFailedCallout failure={buildFailure} publishedAtMs={publishedAtMs} />
+          </Stack>
+        )}
 
         {/* Gallery libraries come from Statecraft, so a missing repo is expected. */}
         {row && !row.builtinKey && !row.installedFromBuiltinKey && (

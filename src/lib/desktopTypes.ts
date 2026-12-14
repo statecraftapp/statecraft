@@ -3,6 +3,8 @@
 // `daemon/tray/src/api.ts`, which in turn mirror the Rust
 // `#[serde(rename_all = "camelCase")]` structs. Keep the three in sync.
 
+import type { LastBuildLike } from '../../convex/lib/buildFailure'
+
 export interface DesignSystemStatusError {
   path: string
   message: string
@@ -114,6 +116,10 @@ export interface LiveDsRow {
   publishedBundle: PublishedBundle | null
   foreignPublishObservedAt: number | null
   buildPhase: BuildPhaseInfo | null
+  /** This computer's own last build, with a failure's title, detail and
+   * suggestion. Read through `currentBuildFailure`. Absent until the daemon
+   * has built the design system since it started. */
+  lastBuild?: LastBuildLike | null
   yamlPath: string
   statusMdPath: string
   /** Absolute path to the design system's `statecraft.yaml`, from the

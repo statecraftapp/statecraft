@@ -14,6 +14,8 @@ import { parseDesignSystemYaml } from "../adapters/yamlSchema";
 import { useDesignSystem } from "../store/DesignSystemContext";
 import type { CustomRow } from "./DesignSystemsRoute";
 import { Button, Callout, Card, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
+import { currentBuildFailure, type CurrentBuildFailure } from "../../convex/lib/buildFailure";
+import { LatestBuildFailedCallout } from "../components/LatestBuildFailedCallout";
 
 // The YAML editor for a single design system. It has its own route
 // (`/w/<ws>/design-systems/<dsId>/yaml`) rather than a branch inside the list
@@ -142,6 +144,10 @@ function DesignSystemEditor({
   const validation = useMemo(() => parseDesignSystemYaml(yamlText), [yamlText]);
   const resolveError = customErrors.find((e) => e.id === row._id);
   const isResolving = customPending.some((p) => p.id === row._id);
+  // The stored YAML is the last version that built, so it parses even when
+  // the repo's current file was refused. Whether the latest build failed comes
+  // from the build itself.
+  const buildFailure = currentBuildFailure(row.lastBuild, row.publishedBundle?.publishedAt);
 
   // Read-only rows cannot go dirty. `yamlText` may be the full manifest
   // (different from `row.yaml`) but there is nothing to save, so that
@@ -298,6 +304,8 @@ function DesignSystemEditor({
             lastSavedAt={lastSavedAt}
             resolveError={resolveError?.message}
             isResolving={isResolving}
+            buildFailure={buildFailure}
+            publishedAtMs={row.publishedBundle?.publishedAt}
           />
           {editorErr.error && (
             <ErrorBanner
@@ -381,11 +389,15 @@ function ValidationPanel({
   lastSavedAt,
   resolveError,
   isResolving,
+  buildFailure,
+  publishedAtMs,
 }: {
   validation: ReturnType<typeof parseDesignSystemYaml>;
   lastSavedAt: number;
   resolveError?: string;
   isResolving?: boolean;
+  buildFailure?: CurrentBuildFailure | null;
+  publishedAtMs?: number;
 }) {
   if (!validation.ok) {
     return (
@@ -469,10 +481,15 @@ function ValidationPanel({
           }
         />
       )}
+      {buildFailure && (
+        <LatestBuildFailedCallout failure={buildFailure} publishedAtMs={publishedAtMs} />
+      )}
       <Card tone="quiet" paddingY={2.5} paddingX={3.5}>
         <Row justify="between">
           <Text size="sm" tone="secondary">
-            ✓ Valid. Last saved {formatRelative(lastSavedAt)}.
+            {buildFailure
+              ? `Last saved ${formatRelative(lastSavedAt)}.`
+              : `✓ Valid. Last saved ${formatRelative(lastSavedAt)}.`}
           </Text>
           <Text size="xs" tone="tertiary">
             source: {source.kind}
