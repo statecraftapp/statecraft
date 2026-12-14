@@ -184,7 +184,7 @@ pub async fn run_live_build(
     let manifest = match load_manifest(&manifest_abs) {
         Ok(manifest) => manifest,
         Err(e) => {
-            return Err(report_unusable_manifest(engine, slug, manifest_load_error(&manifest_path, &e)).await);
+            return Err(report_unusable_manifest(engine, slug, manifest_load_error(&manifest_path, &manifest_abs, &e)).await);
         }
     };
     // Issue #256: findings that are not build failures. Seeded from the
@@ -650,9 +650,110 @@ async fn start_attempt(client: &crate::convex_client::ConvexHttpClient, design_s
 }
 
 /// The failed build for a manifest that does not load. The detail is the
-/// loader's own message, such as "put the version in quotes".
-fn manifest_load_error(manifest_path: &str, err: &super::manifest::ManifestError) -> ImportError {
-    ImportError::plain(format!("`{manifest_path}` is not valid"), err.to_string())
+/// loader's own message, such as "put the version in quotes". The loader
+/// starts it with "manifest at <absolute path>:". The title already names the
+/// file, so that prefix is removed, and any other mention of the absolute path
+/// becomes `manifest_path`, which is relative to the repo.
+fn manifest_load_error(
+    manifest_path: &str,
+    manifest_abs: &Path,
+    err: &super::manifest::ManifestError,
+) -> ImportError {
+    // The loader may name the file by its canonical path, such as
+    // `/private/var/…` for `/var/…` on macOS, so both spellings are removed,
+    // the longer first.
+    let mut spellings = vec![manifest_abs.display().to_string()];
+    if let Ok(canonical) = manifest_abs.canonicalize() {
+        spellings.insert(0, canonical.display().to_string());
+    }
+    let mut detail = err.to_string();
+    for abs in &spellings {
+        if let Some(rest) = detail.strip_prefix(&format!("manifest at {abs}: ")) {
+            detail = rest.to_string();
+            break;
+        }
+    }
+    for abs in &spellings {
+        detail = detail.replace(abs.as_str(), manifest_path);
+    }
+    ImportError::plain(format!("`{manifest_path}` is not valid"), detail)
+}
+
+/// `err` with no absolute paths in the text the server stores. The status and
+/// `lastBuild` are readable by every member of the workspace, so a path under
+/// one of `roots` (the design system's folder, then the repo) becomes relative
+/// to it, and the home folder becomes `~`. Roots go longest first, so the
+/// design system's folder wins over the repo that holds it. The log path keeps
+/// its place on disk, with only the home folder replaced, so a person on this
+/// computer can still open it.
+fn shareable_error(err: &ImportError, roots: &[PathBuf], home: Option<&Path>) -> ImportError {
+    let mut roots: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
+    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
+    let home = home.map(|h| h.display().to_string()).filter(|h| h.len() > 1);
+    let tilde = |text: &str| match &home {
+        Some(h) => text.replace(&format!("{h}/"), "~/").replace(h.as_str(), "~"),
+        None => text.to_string(),
+    };
+    let clean = |text: &str| {
+        let mut out = text.to_string();
+        for root in roots.iter().filter(|r| r.len() > 1) {
+            out = out.replace(&format!("{root}/"), "");
+        }
+        tilde(&out)
+    };
+    ImportError {
+        title: clean(&err.title),
+        detail: clean(&err.detail),
+        suggestion: err.suggestion.as_deref().map(clean),
+        log_path: err.log_path.as_ref().map(|p| PathBuf::from(tilde(&p.display().to_string()))),
+        command: err.command.clone(),
+    }
+}
+
+/// The folders whose paths [`shareable_error`] makes relative for `slug`:
+/// the folder that holds `statecraft.yaml`, and the repo root. Empty when the
+/// registry has no entry for it.
+fn shareable_roots(workspace_id: &str, slug: &str) -> Vec<PathBuf> {
+    let Ok((repo_root, manifest_path)) = load_sources(workspace_id, slug) else {
+        return Vec::new();
+    };
+    let mut roots = vec![repo_root.clone()];
+    if let Some(dir) = repo_root.join(&manifest_path).parent() {
+        roots.push(dir.to_path_buf());
+    }
+    // Tools may print the canonical spelling of a path, such as
+    // `/private/var/…` for `/var/…` on macOS.
+    let canonical: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
+    roots.extend(canonical);
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// This daemon's own record of a finished build, for the "On this Mac" row.
+/// Mirrors the terminal `lastBuild` that [`send_build_status`] writes.
+fn own_build_record(outcome: &BuildStatusUpdate<'_>, completed_at_ms: f64) -> crate::convex_client::LastBuild {
+    let (status, error) = match outcome {
+        BuildStatusUpdate::Ok => ("ok", None),
+        BuildStatusUpdate::Failed(err) => (
+            "failed",
+            Some(crate::convex_client::LastBuildError {
+                title: err.title.clone(),
+                detail: err.detail.clone(),
+                suggestion: err.suggestion.clone(),
+                log_path: err.log_path.as_ref().map(|p| p.display().to_string()),
+            }),
+        ),
+    };
+    crate::convex_client::LastBuild {
+        attempt_id: String::new(),
+        started_at_ms: completed_at_ms,
+        phase: "build".to_string(),
+        status: status.to_string(),
+        completed_at_ms: Some(completed_at_ms),
+        error,
+        publisher_kind: Some("desktop".to_string()),
+    }
 }
 
 /// Report a manifest that cannot be used as a failed build attempt: the
@@ -688,6 +789,18 @@ async fn publish_build_status(
     outcome: BuildStatusUpdate<'_>,
     warnings: &[crate::importer::BuildWarning],
 ) {
+    let shareable = match &outcome {
+        BuildStatusUpdate::Failed(err) => {
+            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+            Some(shareable_error(err, &shareable_roots(&engine.workspace_id, slug), home.as_deref()))
+        }
+        BuildStatusUpdate::Ok => None,
+    };
+    let outcome = match &shareable {
+        Some(err) => BuildStatusUpdate::Failed(err),
+        None => outcome,
+    };
+    engine.record_own_build(slug, own_build_record(&outcome, now_ms()));
     let (status, build_state) = send_build_status(engine.client(), design_system_id, outcome, warnings).await;
     match status {
         Ok(status) => engine.record_status(slug, status),
@@ -1136,9 +1249,10 @@ mod tests {
         fs::create_dir_all(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src/index.ts"), "export {};\n").unwrap();
         let err = load_manifest(&path).expect_err("an unquoted version is refused");
-        let failed = manifest_load_error("web/statecraft.yaml", &err);
+        let failed = manifest_load_error("web/statecraft.yaml", &path, &err);
         assert_eq!(failed.title, "`web/statecraft.yaml` is not valid");
-        assert!(failed.detail.contains("quotes"), "{}", failed.detail);
+        assert!(failed.detail.starts_with("`node.version` must be in quotes"), "{}", failed.detail);
+        assert!(!failed.detail.contains(&dir.path().display().to_string()), "{}", failed.detail);
     }
 
     /// The report starts a new attempt, then writes the failed status and
@@ -1161,6 +1275,62 @@ mod tests {
         assert_eq!(seen[1]["args"][0]["status"]["ok"], false);
         assert_eq!(seen[2]["args"][0]["update"]["kind"], "failed");
         assert_eq!(seen[2]["args"][0]["update"]["error"]["title"], "`statecraft.yaml` is not valid");
+    }
+
+    #[test]
+    fn a_manifest_error_loses_its_absolute_path() {
+        let abs = PathBuf::from("/Users/ana/code/app/packages/ui/statecraft.yaml");
+        let err = super::super::manifest::ManifestError::NodeVersionNotQuoted {
+            path: abs.clone(),
+            got: "20.1".into(),
+        };
+        let out = manifest_load_error("packages/ui/statecraft.yaml", &abs, &err);
+        assert_eq!(out.title, "`packages/ui/statecraft.yaml` is not valid");
+        assert!(out.detail.starts_with("`node.version` must be in quotes"), "{}", out.detail);
+        assert!(!out.detail.contains("/Users/ana"), "{}", out.detail);
+    }
+
+    #[test]
+    fn a_manifest_error_without_the_usual_prefix_names_the_relative_path() {
+        let abs = PathBuf::from("/Users/ana/code/app/statecraft.yaml");
+        let err = super::super::manifest::ManifestError::NotFound(abs.clone());
+        let out = manifest_load_error("statecraft.yaml", &abs, &err);
+        assert_eq!(out.detail, "manifest not found at statecraft.yaml");
+    }
+
+    #[test]
+    fn a_shared_build_error_has_no_absolute_home_paths() {
+        let mut err = ImportError::plain(
+            "Vite build failed",
+            "Could not resolve /Users/ana/code/app/packages/ui/src/Button.tsx\n\
+             imported from /Users/ana/code/app/node_modules/x/index.js\n\
+             cache at /Users/ana/.npm/_cacache",
+        );
+        err.log_path = Some(PathBuf::from("/Users/ana/code/app/packages/ui/.statecraft-live-build/ui/build.log"));
+        let roots = [PathBuf::from("/Users/ana/code/app"), PathBuf::from("/Users/ana/code/app/packages/ui")];
+        let out = shareable_error(&err, &roots, Some(Path::new("/Users/ana")));
+        assert_eq!(
+            out.detail,
+            "Could not resolve src/Button.tsx\nimported from node_modules/x/index.js\ncache at ~/.npm/_cacache",
+        );
+        assert_eq!(
+            out.log_path.unwrap(),
+            PathBuf::from("~/code/app/packages/ui/.statecraft-live-build/ui/build.log"),
+        );
+    }
+
+    #[test]
+    fn a_build_that_succeeds_records_no_failure_for_this_computer() {
+        let err = ImportError::plain("`statecraft.yaml` is not valid", "Put the version in quotes.");
+        let failed = own_build_record(&BuildStatusUpdate::Failed(&err), 10.0);
+        assert_eq!(failed.status, "failed");
+        assert_eq!(failed.error.unwrap().detail, "Put the version in quotes.");
+        // The no-op path (bundle unchanged after quoting the version) reports
+        // `Ok`, which replaces the failure.
+        let ok = own_build_record(&BuildStatusUpdate::Ok, 20.0);
+        assert_eq!(ok.status, "ok");
+        assert!(ok.error.is_none());
+        assert_eq!(ok.completed_at_ms, Some(20.0));
     }
 
     #[test]

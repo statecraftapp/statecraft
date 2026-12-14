@@ -29,7 +29,7 @@ use tracing::{info, warn};
 
 use crate::agent_docs::{ds_reference_md, ds_status_md, write_if_changed};
 use crate::convex_client::{
-    ConvexHttpClient, DesignSystemMeta, DesignSystemStatus, PublishedBundle,
+    ConvexHttpClient, DesignSystemMeta, DesignSystemStatus, LastBuild, PublishedBundle,
 };
 use crate::locks::lock_recover;
 use crate::live_source::build_loop;
@@ -214,6 +214,13 @@ pub struct DsRowSnapshot {
     /// Mid-build phase + start time when a `kind: live` rebuild is in
     /// flight. `None` between builds.
     pub build_phase: Option<BuildPhaseInfo>,
+    /// The result of this daemon's own last build of the design system, with
+    /// the failure's title, detail and suggestion. `None` until this process
+    /// has built it. The server's `lastBuild` is shared by every computer
+    /// that builds the design system, so the "On this Mac" row reads this
+    /// copy, and another member's failed build does not show as this one's.
+    #[serde(default)]
+    pub last_build: Option<LastBuild>,
     /// Epoch ms of the last server-side update.
     pub updated_at: f64,
 }
@@ -249,6 +256,9 @@ pub struct WorkspaceSyncEngine {
     /// ourselves at least once (a first-ever observation of a foreign
     /// hash is just "this row was set up before us", not contention).
     last_self_published: Arc<Mutex<HashMap<String, String>>>,
+    /// slug -> the result of this process's own last build attempt. See
+    /// [`DsRowSnapshot::last_build`].
+    own_last_build: Arc<Mutex<HashMap<String, LastBuild>>>,
     /// Slugs we've already auto-scheduled an initial bundle build for in
     /// this engine session. Populated by `pull_and_apply`'s belt-and-
     /// braces fallback so we don't keep re-firing builds for a slug that
@@ -317,6 +327,7 @@ impl WorkspaceSyncEngine {
             pending_local_builds: Arc::clone(&pending_local_builds),
             consecutive_build_failures: Arc::new(AsyncMutex::new(HashMap::new())),
             last_self_published: Arc::new(Mutex::new(HashMap::new())),
+            own_last_build: Arc::new(Mutex::new(HashMap::new())),
             auto_built_slugs: Arc::new(Mutex::new(HashSet::new())),
             build_phase: Arc::new(Mutex::new(HashMap::new())),
             state_change_emitter: OnceLock::new(),
@@ -577,6 +588,7 @@ impl WorkspaceSyncEngine {
     /// move on to async work without LIFETIMEs leaking out of the engine.
     pub fn ds_snapshot_public(&self) -> Vec<DsRowSnapshot> {
         let phase = lock_recover(&self.build_phase);
+        let own_last_build = lock_recover(&self.own_last_build);
         let k = lock_recover(&self.known);
         let mut v: Vec<DsRowSnapshot> = k
             .iter()
@@ -592,6 +604,7 @@ impl WorkspaceSyncEngine {
                 published_bundle: known.published_bundle.clone(),
                 foreign_publish_observed_at: known.foreign_publish_observed_at,
                 build_phase: phase.get(slug).cloned(),
+                last_build: own_last_build.get(slug).cloned(),
                 updated_at: known.updated_at,
             })
             .collect();
@@ -690,6 +703,13 @@ impl WorkspaceSyncEngine {
             existing.status = Some(status);
         }
         drop(k);
+        self.emit_state_change();
+    }
+
+    /// Record the result of a build attempt this process ran, for the
+    /// "On this Mac" row. See [`DsRowSnapshot::last_build`].
+    pub fn record_own_build(&self, slug: &str, build: LastBuild) {
+        lock_recover(&self.own_last_build).insert(slug.to_string(), build);
         self.emit_state_change();
     }
 

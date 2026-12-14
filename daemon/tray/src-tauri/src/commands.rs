@@ -12,7 +12,7 @@ use statecraft_sync_core::auth::{self, StoredAuth};
 use statecraft_sync_core::build_info;
 use statecraft_sync_core::deployment;
 use statecraft_sync_core::convex_client::{
-    ConvexHttpClient, DesignSystemStatus, PublishedBundle, SignInFlow, SignInResult, Tokens,
+    ConvexHttpClient, DesignSystemStatus, LastBuild, PublishedBundle, SignInFlow, SignInResult, Tokens,
     WorkspaceSummary,
 };
 use statecraft_sync_core::live_source::init::{
@@ -1939,6 +1939,9 @@ pub struct LiveDsRow {
     pub published_bundle: Option<PublishedBundle>,
     pub foreign_publish_observed_at: Option<f64>,
     pub build_phase: Option<BuildPhaseInfo>,
+    /// This computer's own last build, with a failure's title, detail and
+    /// suggestion. `None` until the daemon has built it in this session.
+    pub last_build: Option<LastBuild>,
     /// `<workspace>/_design-systems/<slug>.yaml` — what the editor reads
     /// to render the canvas.
     pub yaml_path: String,
@@ -2152,6 +2155,7 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
                 published_bundle: ds.published_bundle,
                 foreign_publish_observed_at: ds.foreign_publish_observed_at,
                 build_phase: ds.build_phase,
+                last_build: ds.last_build,
                 yaml_path: ds_folder.join(format!("{}.yaml", ds.slug)).display().to_string(),
                 status_md_path: status_md_path.clone(),
                 manifest_path,
