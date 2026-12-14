@@ -5851,18 +5851,26 @@ fn resolve_local_checkout(ds: &DesignSystemRow, explicit: Option<PathBuf>) -> Re
 /// path is persisted as the handoff's write scope, so a wrong pick does not
 /// fail now; it fails much later by rewriting the wrong file. `--source` is the
 /// escape hatch, per "ask, don't detect".
+///
+/// Either way, the file's real path must be in the repository and outside
+/// every `node_modules` folder ([`check_component_source`]). The returned
+/// path is that real path, relative to the repository.
+///
+/// [`check_component_source`]: statecraft_sync_core::component_source::check_component_source
 fn locate_component_source(
     repo_root: &Path,
     component: &str,
     explicit: Option<&str>,
 ) -> Result<String> {
-    if let Some(rel) = explicit {
-        let rel = rel.trim_start_matches('/');
-        if !repo_root.join(rel).is_file() {
-            bail!("--source {rel} does not exist under {}.", repo_root.display());
-        }
-        return Ok(rel.to_string());
-    }
+    let found = match explicit {
+        Some(source) => source.to_string(),
+        None => find_component_source(repo_root, component)?,
+    };
+    Ok(statecraft_sync_core::component_source::check_component_source(repo_root, &found)?)
+}
+
+/// Search the design system's tree for a file named after the component.
+fn find_component_source(repo_root: &Path, component: &str) -> Result<String> {
 
     let scope = statecraft_sync_core::folder_apply::derive_ds_source_tree(repo_root)
         .and_then(|dirs| dirs.into_iter().next())
@@ -10647,6 +10655,45 @@ mod tests {
         resolve_publish_paths(&mut args);
         assert_eq!(args.repo_root.as_deref(), Some(real.as_path()));
         assert_eq!(args.scratch_dir, Some(real.join(".statecraft-live-build/acme")));
+    }
+
+    #[test]
+    fn component_edit_source_refuses_a_file_from_a_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("node_modules/fakeui/src")).unwrap();
+        std::fs::write(root.join("node_modules/fakeui/src/Button.tsx"), "").unwrap();
+        let err = locate_component_source(root, "Button", Some("node_modules/fakeui/src/Button.tsx")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "node_modules/fakeui/src/Button.tsx comes from a package, so it cannot be edited here. No files were changed."
+        );
+    }
+
+    #[test]
+    fn component_edit_source_refuses_a_file_outside_the_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("acme");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(tmp.path().join("Button.tsx"), "").unwrap();
+        let err = locate_component_source(&root, "Button", Some("../Button.tsx")).unwrap_err();
+        assert!(err.to_string().starts_with("../Button.tsx is outside the repository at "), "{err}");
+        assert!(err.to_string().ends_with("No files were changed."), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn component_edit_source_keeps_a_linked_workspace_package_as_its_real_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
+        std::fs::write(root.join("packages/ui/src/Button.tsx"), "").unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(root.join("packages/ui"), root.join("node_modules/ui")).unwrap();
+        let rel = locate_component_source(root, "Button", Some("node_modules/ui/src/Button.tsx")).unwrap();
+        assert_eq!(rel, "packages/ui/src/Button.tsx");
+        let rel = locate_component_source(root, "Button", Some("packages/ui/src/Button.tsx")).unwrap();
+        assert_eq!(rel, "packages/ui/src/Button.tsx");
     }
 
     fn planned(rel: &str, create: bool) -> statecraft_sync_core::folder_apply::PlannedFile {
