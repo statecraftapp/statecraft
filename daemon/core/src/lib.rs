@@ -16,6 +16,7 @@ pub mod build_info;
 pub mod bundle_upload;
 pub mod change_request_cli;
 pub mod change_request_git;
+pub mod component_source;
 pub mod confined_fs;
 pub mod convex_client;
 pub mod daemon_status;
