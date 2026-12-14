@@ -1821,6 +1821,7 @@ fn configure_claude_args(
     cmd: &mut Command,
     task_kind: LocalAgentTaskKind,
     is_scratch: bool,
+    folder: &Path,
     confine: Option<&Path>,
     inline_mcp: &str,
     prompt: &str,
@@ -1902,17 +1903,7 @@ fn configure_claude_args(
             }
         },
         LocalAgentTaskKind::ComponentEdits => {
-            cmd.args([
-                "--tools",
-                "Read,Glob,Grep,Write,Edit",
-                "--allowedTools",
-                "Read",
-                "Glob",
-                "Grep",
-                "Write",
-                "Edit",
-                "mcp__statecraft__*",
-            ]);
+            cmd.args(claude_component_edit_args(folder));
         }
         LocalAgentTaskKind::EditorChat => {
             cmd.args([
@@ -2060,6 +2051,43 @@ fn claude_copy_args(copy: &Path) -> Vec<String> {
     args
 }
 
+/// Claude Code arguments for component edits. The agent works in the user's
+/// folder with no copy, so Claude Code's own permission rules limit where it
+/// may write:
+///
+/// - `--restricted` ignores the user's and the repository's settings files,
+///   which could allow writes elsewhere, and confines the file tools to the
+///   working folder.
+/// - `Edit(//<folder>/**)` is the only write rule. It covers `Write` too.
+/// - Writes inside any `node_modules` folder are denied. A file there comes
+///   from a package: changing it changes nothing in the repository, is lost
+///   on the next install, and can break the build. Deny rules win over the
+///   allow rule.
+/// - The agent gets no Bash, so no shell command can write past these rules.
+fn claude_component_edit_args(folder: &Path) -> Vec<String> {
+    // Permission rules match real paths, so follow links in the folder's own
+    // path, such as `/tmp` on macOS.
+    let real = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    // `//` starts an absolute path in a permission rule.
+    let abs = format!("/{}", real.display());
+    vec![
+        "--restricted".to_string(),
+        "--tools".to_string(),
+        "Read,Glob,Grep,Write,Edit".to_string(),
+        "--allowedTools".to_string(),
+        "Read".to_string(),
+        "Glob".to_string(),
+        "Grep".to_string(),
+        format!("Edit({abs}/**)"),
+        "mcp__statecraft__*".to_string(),
+        // `Edit` rules cover every file-editing tool. Claude Code ignores
+        // `Write(path)` rules, and says so.
+        "--disallowedTools".to_string(),
+        format!("Edit({abs}/node_modules/**)"),
+        format!("Edit({abs}/**/node_modules/**)"),
+    ]
+}
+
 /// Codex arguments. A code handoff that ends in a pull request or merge
 /// request keeps `workspace-write`: Statecraft does its git steps. A code
 /// handoff to a local folder runs in the copy (`-C`), and `workspace-write`
@@ -2088,6 +2116,14 @@ fn configure_codex_args(
     cmd.args(["exec", "--json", "--sandbox", sandbox]);
     if !folder.join(".git").exists() {
         cmd.arg("--skip-git-repo-check");
+    }
+    // Component edits work in the user's folder. Drop any extra writable
+    // folders from the user's Codex settings, so the sandbox lets the agent
+    // write only in the folder and temporary folders. Codex's
+    // `workspace-write` sandbox has no setting that makes a folder inside the
+    // working folder read-only, so it can still write in `node_modules`.
+    if task_kind == LocalAgentTaskKind::ComponentEdits {
+        cmd.args(["-c", "sandbox_workspace_write.writable_roots=[]"]);
     }
     if let Some(copy) = confine {
         let copy = copy.display().to_string();
@@ -2254,7 +2290,7 @@ async fn run_cli_subprocess(
 
     if client_id == "claude-code" {
         let inline_mcp = inline_mcp_config(statecraft_cmd, confine);
-        configure_claude_args(&mut cmd, task_kind, is_scratch, confine, &inline_mcp, prompt);
+        configure_claude_args(&mut cmd, task_kind, is_scratch, folder, confine, &inline_mcp, prompt);
     } else {
         configure_codex_args(&mut cmd, task_kind, folder, confine, prompt);
     }
@@ -4925,6 +4961,16 @@ mod tests {
     }
 
     #[test]
+    fn codex_component_edits_get_no_extra_writable_folders() {
+        let mut cmd = Command::new("codex");
+        configure_codex_args(&mut cmd, LocalAgentTaskKind::ComponentEdits, Path::new("/nonexistent"), None, "go");
+        let args = args_of(&cmd);
+        let at = args.iter().position(|a| a == "--sandbox").unwrap();
+        assert_eq!(args[at + 1], "workspace-write");
+        assert!(args.contains(&"sandbox_workspace_write.writable_roots=[]".to_string()), "{args:?}");
+    }
+
+    #[test]
     fn a_codex_change_request_prompt_leaves_git_to_statecraft() {
         let mut task = code_handoff(json!({ "host": "github", "openRequest": true }));
         prepare_change_request(&mut task, 1).unwrap();
@@ -4945,7 +4991,7 @@ mod tests {
     fn claude_in_a_handoff_copy_may_write_only_inside_the_copy() {
         let copy = Path::new("/tmp/statecraft-handoff-x");
         let mut cmd = Command::new("claude");
-        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, Some(copy), "{}", "go");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, copy, Some(copy), "{}", "go");
         let args = args_of(&cmd);
         assert!(args.contains(&"--restricted".to_string()), "{args:?}");
         assert!(args.contains(&"Edit(//tmp/statecraft-handoff-x/**)".to_string()), "{args:?}");
@@ -4968,7 +5014,7 @@ mod tests {
     fn claude_in_a_handoff_copy_gets_no_tool_that_runs_repository_code() {
         let copy = Path::new("/tmp/statecraft-handoff-x");
         let mut cmd = Command::new("claude");
-        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, Some(copy), "{}", "go");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, copy, Some(copy), "{}", "go");
         let args = args_of(&cmd);
         let allow = args.iter().position(|a| a == "--allowedTools").unwrap();
         let deny = args.iter().position(|a| a == "--disallowedTools").unwrap();
@@ -4989,9 +5035,57 @@ mod tests {
     }
 
     #[test]
+    fn claude_component_edits_may_write_only_in_the_folder_and_never_in_node_modules() {
+        let mut cmd = Command::new("claude");
+        let folder = Path::new("/nonexistent/acme-ui");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::ComponentEdits, false, folder, None, "{}", "go");
+        let args = args_of(&cmd);
+        assert!(args.contains(&"--restricted".to_string()), "{args:?}");
+        let tools = args.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(args[tools + 1], "Read,Glob,Grep,Write,Edit");
+        let allow = args.iter().position(|a| a == "--allowedTools").unwrap();
+        let deny = args.iter().position(|a| a == "--disallowedTools").unwrap();
+        let allowed = &args[allow + 1..deny];
+        assert_eq!(
+            allowed,
+            ["Read", "Glob", "Grep", "Edit(//nonexistent/acme-ui/**)", "mcp__statecraft__*"].map(String::from)
+        );
+        let denied = &args[deny + 1..args.len() - 2];
+        assert_eq!(
+            denied,
+            [
+                "Edit(//nonexistent/acme-ui/node_modules/**)",
+                "Edit(//nonexistent/acme-ui/**/node_modules/**)",
+            ]
+            .map(String::from)
+        );
+        // No Bash, no unscoped write rule, and no `Write(path)` rule, which
+        // Claude Code ignores.
+        assert!(!args.iter().any(|a| a.contains("Bash")), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("Write(")), "{args:?}");
+        for open in ["Edit", "Write"] {
+            assert!(!args.iter().any(|a| a == open), "unscoped {open} in {args:?}");
+        }
+        assert_eq!(&args[args.len() - 2..], ["--", "go"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_component_edit_rules_use_the_folders_real_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let args = claude_component_edit_args(&link);
+        let want = format!("Edit(/{}/**)", real.canonicalize().unwrap().display());
+        assert!(args.contains(&want), "{args:?}");
+    }
+
+    #[test]
     fn claude_in_a_change_request_keeps_working_in_the_checkout() {
         let mut cmd = Command::new("claude");
-        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, None, "{}", "go");
+        configure_claude_args(&mut cmd, LocalAgentTaskKind::HandoffCode, false, Path::new("/tmp/acme"), None, "{}", "go");
         let args = args_of(&cmd);
         assert!(!args.contains(&"--restricted".to_string()));
         assert!(args.contains(&"Write".to_string()) && args.contains(&"Bash".to_string()));
