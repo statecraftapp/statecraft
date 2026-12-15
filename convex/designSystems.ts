@@ -14,6 +14,7 @@ import {
 } from './workspaces';
 import { peekBearerToken, resolveBearerToken } from './workspaceApiTokens';
 import { deleteProjectCascade } from './projects';
+import { deleteMemberBuildFailures } from './lib/memberBuildFailures';
 import { throwAppError } from './lib/appErrors';
 import { cleanBuildError, cleanStatus, sharedBuildFailure } from './lib/buildFailure';
 import { internal } from './_generated/api';
@@ -1112,14 +1113,6 @@ async function recordBuildUpdate(
   await applyMemberBuildFailure(ctx, row, userId, update, stage, secrets);
   const next = applyBuildStateUpdate(row.lastBuild, update, { userId }, secrets);
   if (next !== null) await ctx.db.patch(row._id, { lastBuild: next });
-}
-
-export async function deleteMemberBuildFailures(ctx: MutationCtx, designSystemId: Id<'designSystems'>) {
-  const rows = await ctx.db
-    .query('memberBuildFailures')
-    .withIndex('by_design_system_user', (q) => q.eq('designSystemId', designSystemId))
-    .collect();
-  for (const r of rows) await ctx.db.delete(r._id);
 }
 
 export const recordBuildState = mutation({

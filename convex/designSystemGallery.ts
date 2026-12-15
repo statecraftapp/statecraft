@@ -20,6 +20,7 @@ import { v } from 'convex/values';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import { hasMembership, requireMembership, requireMembershipForUser } from './workspaces';
 import { throwAppError } from './lib/appErrors';
+import { deleteMemberBuildFailures } from './lib/memberBuildFailures';
 import {
   deleteDesignSystemBody,
   readDesignSystemBody,
@@ -250,6 +251,7 @@ export const uninstallGalleryEntry = mutation({
     }
 
     await deleteDesignSystemBody(ctx, designSystemId);
+    await deleteMemberBuildFailures(ctx, designSystemId);
     await ctx.db.delete(designSystemId);
   },
 });

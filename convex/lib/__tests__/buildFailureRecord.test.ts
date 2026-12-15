@@ -11,6 +11,8 @@ import {
   recordBuildState,
   updateStatus,
 } from '../../designSystems';
+import { uninstallGalleryEntry } from '../../designSystemGallery';
+import { cascadeDeleteWorkspace } from '../../workspaces';
 
 type Doc = Record<string, unknown> & { _id: string };
 
@@ -375,4 +377,26 @@ test('the clean-up works through the table a page at a time and can run again', 
   assert.equal(rows.length, 5);
   assert.doesNotMatch(JSON.stringify(rows), /\/Users\//);
   assert.deepEqual(await run(_cleanStoredBuildText, t.ctx, {}), { scanned: 5, cleaned: 0, isDone: true });
+});
+
+const tableRows = (t: ReturnType<typeof setup>, name: string) =>
+  (t.ctx.db as unknown as { query: (n: string) => { collect: () => Promise<Doc[]> } }).query(name).collect();
+
+test('deleting the workspace deletes every member’s recorded failure', async () => {
+  const t = setup({ publishedBundle: { publishedAt: 1_000, publisherKind: 'desktop' } });
+  await fail(t.as(ANA), 2_000);
+  await fail(t.as(BEN), 3_000);
+  assert.equal((await tableRows(t, 'memberBuildFailures')).length, 2);
+  await cascadeDeleteWorkspace(t.ctx as never, WS as never);
+  assert.equal((await tableRows(t, 'designSystems')).length, 0);
+  assert.equal((await tableRows(t, 'memberBuildFailures')).length, 0);
+});
+
+test('uninstalling a gallery design system deletes every member’s recorded failure', async () => {
+  const t = setup({ builtinKey: 'shadcn', publishedBundle: { publishedAt: 1_000, publisherKind: 'desktop' } });
+  await fail(t.as(ANA), 2_000);
+  assert.equal((await tableRows(t, 'memberBuildFailures')).length, 1);
+  await run(uninstallGalleryEntry, t.as(ANA), { designSystemId: DS });
+  assert.equal((await tableRows(t, 'designSystems')).length, 0);
+  assert.equal((await tableRows(t, 'memberBuildFailures')).length, 0);
 });

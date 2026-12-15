@@ -7,6 +7,7 @@ import { localSingleUserEnabled } from './localUser';
 import { resolveImageUrl } from './users';
 import { deleteProjectCascade } from './projects';
 import { deleteDesignSystemBody } from './lib/designSystemBodies';
+import { deleteMemberBuildFailures } from './lib/memberBuildFailures';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 
@@ -690,6 +691,7 @@ export async function cascadeDeleteWorkspace(
     .collect();
   for (const ds of designSystems) {
     await deleteDesignSystemBody(ctx, ds._id);
+    await deleteMemberBuildFailures(ctx, ds._id);
     for (const p of await ctx.db
       .query('personalDevServers')
       .withIndex('by_design_system_user', (q) => q.eq('designSystemId', ds._id))
