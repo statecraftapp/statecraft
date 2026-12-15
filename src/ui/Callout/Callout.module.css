@@ -35,6 +35,11 @@
   font-weight: var(--fw-semibold);
   letter-spacing: -0.01em;
 }
+/* A title rendered as a heading keeps the title's look. */
+.heading {
+  margin: 0;
+  line-height: inherit;
+}
 .meta {
   font-size: var(--fs-sm);
   font-family: var(--font-mono);
