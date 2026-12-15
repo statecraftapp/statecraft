@@ -14,7 +14,7 @@ import { parseDesignSystemYaml } from "../adapters/yamlSchema";
 import { useDesignSystem } from "../store/DesignSystemContext";
 import type { CustomRow } from "./DesignSystemsRoute";
 import { Button, Callout, Card, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
-import { currentBuildFailure, type CurrentBuildFailure } from "../../convex/lib/buildFailure";
+import { currentBuildFailure } from "../../convex/lib/buildFailure";
 import { LatestBuildFailedCallout } from "../components/LatestBuildFailedCallout";
 
 // The YAML editor for a single design system. It has its own route
@@ -258,10 +258,19 @@ function DesignSystemEditor({
           )}
         </Row>
 
+        {/* Above the YAML, so a failed build is seen without scrolling. */}
+        {buildFailure && (
+          <LatestBuildFailedCallout
+            failure={buildFailure}
+            publishedAtMs={row.publishedBundle?.publishedAt}
+          />
+        )}
+
         {manifestManaged && (
           <ManifestManagedBanner
             source={row.manifestSource === "desktop" ? "desktop" : "ci"}
             publishedAt={row.publishedBundle?.publishedAt}
+            latestBuildFailed={!!buildFailure}
             slug={row.slug}
             duplicating={duplicating}
             showingFullManifest={showingFullManifest}
@@ -304,8 +313,7 @@ function DesignSystemEditor({
             lastSavedAt={lastSavedAt}
             resolveError={resolveError?.message}
             isResolving={isResolving}
-            buildFailure={buildFailure}
-            publishedAtMs={row.publishedBundle?.publishedAt}
+            buildFailed={!!buildFailure}
           />
           {editorErr.error && (
             <ErrorBanner
@@ -322,6 +330,7 @@ function DesignSystemEditor({
 function ManifestManagedBanner({
   source,
   publishedAt,
+  latestBuildFailed,
   slug,
   duplicating,
   showingFullManifest,
@@ -329,6 +338,8 @@ function ManifestManagedBanner({
 }: {
   source: "ci" | "desktop";
   publishedAt?: number;
+  /** The latest change did not build, so `publishedAt` is an older version. */
+  latestBuildFailed: boolean;
   slug: string;
   duplicating: boolean;
   showingFullManifest: boolean;
@@ -356,14 +367,22 @@ function ManifestManagedBanner({
         Edit <code>{slug}/statecraft.yaml</code> in your repo and save — the
         daemon rebuilds and republishes, including <code>scope</code> /{" "}
         <code>components</code>.
-        {stamp ? ` Last built ${stamp}.` : ""}
+        {stamp
+          ? latestBuildFailed
+            ? ` Last successful build ${stamp}.`
+            : ` Last built ${stamp}.`
+          : ""}
         {viewNote}
       </>
     ) : (
       <>
         Edit <code>{slug}/statecraft.yaml</code> in the repo and push to
         publish.
-        {stamp ? ` Last published from CI ${stamp}.` : ""}
+        {stamp
+          ? latestBuildFailed
+            ? ` Last successful publish from CI ${stamp}.`
+            : ` Last published from CI ${stamp}.`
+          : ""}
         {viewNote}
       </>
     );
@@ -389,15 +408,14 @@ function ValidationPanel({
   lastSavedAt,
   resolveError,
   isResolving,
-  buildFailure,
-  publishedAtMs,
+  buildFailed,
 }: {
   validation: ReturnType<typeof parseDesignSystemYaml>;
   lastSavedAt: number;
   resolveError?: string;
   isResolving?: boolean;
-  buildFailure?: CurrentBuildFailure | null;
-  publishedAtMs?: number;
+  /** The latest build failed. The callout above the YAML says why. */
+  buildFailed: boolean;
 }) {
   if (!validation.ok) {
     return (
@@ -481,13 +499,10 @@ function ValidationPanel({
           }
         />
       )}
-      {buildFailure && (
-        <LatestBuildFailedCallout failure={buildFailure} publishedAtMs={publishedAtMs} />
-      )}
       <Card tone="quiet" paddingY={2.5} paddingX={3.5}>
         <Row justify="between">
           <Text size="sm" tone="secondary">
-            {buildFailure
+            {buildFailed
               ? `Last saved ${formatRelative(lastSavedAt)}.`
               : `✓ Valid. Last saved ${formatRelative(lastSavedAt)}.`}
           </Text>
