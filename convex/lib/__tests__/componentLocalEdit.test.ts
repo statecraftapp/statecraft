@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { replacedSourcePath } from '../../componentImports';
 import { editsToClear } from '../../componentEdits';
+import { baselineFor } from '../pendingEdits';
 
 const context = { designSystemId: 'ds', componentName: 'Button', componentSourcePath: '@/components/ui/button' };
 
@@ -31,4 +32,11 @@ test('clearing by name keeps the edits that were not named, or changed since the
   assert.deepEqual(changed.kept, ['Card']);
   assert.deepEqual(names(editsToClear(edits, undefined).clear), ['Badge', 'Button', 'Card']);
   assert.deepEqual(editsToClear(edits, []).clear, []);
+});
+
+test('the baseline is dropped when --source names another file', () => {
+  const run = { baseSource: 'export const Button = 1;', componentSourcePath: 'src/Button.tsx' };
+  assert.equal(baselineFor(run, 'src/Button.tsx'), 'export const Button = 1;');
+  assert.equal(baselineFor(run, 'src/ui/button.tsx'), null);
+  assert.equal(baselineFor({ componentSourcePath: 'src/Button.tsx' }, 'src/Button.tsx'), null);
 });

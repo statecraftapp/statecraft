@@ -80,10 +80,27 @@ export async function resolveComponentSetContext(
       projectId: c.projectId,
       componentName: c.componentName,
       componentSourcePath: project.componentContext.componentSourcePath,
-      baseSource: importRun?.kind === 'componentImport' ? (importRun.baseSource ?? null) : null,
+      baseSource:
+        importRun?.kind === 'componentImport'
+          ? baselineFor(importRun, project.componentContext.componentSourcePath)
+          : null,
     });
   }
   return components;
+}
+
+/**
+ * The import run's "before" text, when it is the text of `componentSourcePath`.
+ * After `statecraft component edit --source` names another file, the run's
+ * text is of the old file, so there is no baseline and the agent reads the
+ * file from the repository.
+ */
+export function baselineFor(
+  run: { baseSource?: string; componentSourcePath?: string },
+  componentSourcePath: string,
+): string | null {
+  if (!run.baseSource) return null;
+  return run.componentSourcePath === componentSourcePath ? run.baseSource : null;
 }
 
 /**
