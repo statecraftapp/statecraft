@@ -88,7 +88,7 @@ export const Sidebar: React.FC<{
                   Editing the {project.componentContext.componentName} component
                 </Text>
                 <Text size="xs" tone="secondary">
-                  {project.componentContext.componentSourcePath}
+                  {project.componentContext.componentSourcePath || 'Source file: not recorded'}
                 </Text>
               </Stack>
               <Text size="xs" tone="secondary">

@@ -322,7 +322,7 @@ export function PendingEditsSection({
                     {e.componentName}
                   </Text>
                   <Text as="div" size="xs" tone="secondary">
-                    {e.componentSourcePath}
+                    {e.componentSourcePath || 'Source file: not recorded'}
                   </Text>
                 </div>
                 <Row gap={2}>
