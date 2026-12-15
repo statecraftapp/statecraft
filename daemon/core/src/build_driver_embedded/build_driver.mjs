@@ -613,10 +613,13 @@ function installedPackageName(file, cache = /* @__PURE__ */ new Map()) {
   const first = parts[at + 1];
   return first.startsWith("@") && parts[at + 2] ? `${first}/${parts[at + 2]}` : first;
 }
+function firstLine(text) {
+  return text?.split("\n").map((l) => l.trim()).find((l) => l.length > 0);
+}
 function parserLanguage(id) {
   const ext = path.extname(idFile(id)).toLowerCase();
-  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return "js";
-  if (ext === ".jsx") return "jsx";
+  if (ext === ".mjs" || ext === ".cjs") return "js";
+  if (ext === ".js" || ext === ".jsx") return "jsx";
   if (ext === ".ts" || ext === ".mts" || ext === ".cts") return "ts";
   if (ext === ".tsx") return "tsx";
   return void 0;
@@ -674,11 +677,14 @@ function reExports(program) {
   }
   return out;
 }
-async function findPackageExports(ctx) {
+async function findPackageExports(ctx, entryFile) {
   const found = {};
   const unread = [];
   if (!ctx.getModuleIds || !ctx.getModuleInfo || !ctx.resolve) return { found, unread };
-  const entries = [...ctx.getModuleIds()].filter((id) => ctx.getModuleInfo(id)?.isEntry);
+  const entryReal = entryFile ? realFile(entryFile) : void 0;
+  const entries = [...ctx.getModuleIds()].filter(
+    (id) => ctx.getModuleInfo(id)?.isEntry && (!entryReal || realFile(idFile(id)) === entryReal)
+  );
   const names = /* @__PURE__ */ new Map();
   const programs = /* @__PURE__ */ new Map();
   const programOf = (id) => {
@@ -698,7 +704,7 @@ async function findPackageExports(ctx) {
         try {
           program = ctx.parse(info.code, lang ? { lang } : void 0);
         } catch (err) {
-          unread.push({ id, reason: err?.message?.split("\n")[0] ?? "the parser failed" });
+          unread.push({ id, reason: firstLine(err?.message) ?? "the parser failed" });
         }
       }
     }
@@ -708,7 +714,7 @@ async function findPackageExports(ctx) {
   const seen = /* @__PURE__ */ new Set();
   const walk = async (id, wanted, depth) => {
     const key = `${id}
-${wanted ? [...wanted.keys()].join(",") : "*"}`;
+${wanted ? [...wanted].map(([inner, outer]) => `${inner}>${outer}`).join(",") : "*"}`;
     if (depth > 8 || seen.has(key)) return;
     seen.add(key);
     const program = programOf(id);
@@ -737,7 +743,7 @@ ${wanted ? [...wanted.keys()].join(",") : "*"}`;
   for (const entry of entries) await walk(entry, void 0, 0);
   return { found, unread };
 }
-function packageExportsPlugin(scratch, repoRoot) {
+function packageExportsPlugin(scratch, repoRoot, entryFile) {
   const file = path.join(scratch, PACKAGE_EXPORTS_FILE);
   rmSync(file, { force: true });
   return {
@@ -745,7 +751,7 @@ function packageExportsPlugin(scratch, repoRoot) {
     async buildEnd(error) {
       if (error) return;
       try {
-        const { found, unread } = await findPackageExports(this);
+        const { found, unread } = await findPackageExports(this, entryFile);
         if (Object.keys(found).length > 0) writeFileSync(file, JSON.stringify(found));
         if (unread.length > 0) {
           const shown = unread.slice(0, 3).map(({ id, reason }) => {
@@ -1614,7 +1620,7 @@ async function buildWithVite(input, preloaded) {
     logLevel: "info",
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch, input.repoRoot, written.entryFile),
       ...excludedSettingsPlugin(keptSettings),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,
@@ -3850,7 +3856,7 @@ function prepareRollup(input, user, frameFolders = []) {
     preserveEntrySignatures: "strict",
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch, input.repoRoot, written.entryFile),
       preludeSideEffectsPlugin(written.preludeFile),
       statecraftFirst,
       ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [],
@@ -4554,7 +4560,7 @@ async function prepareTsdown(input, user, frameFolders = []) {
     css: user.css === false ? false : { ...user.css ?? {}, fileName: "bundle.css", splitting: false, inject: false },
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch, input.repoRoot),
+      packageExportsPlugin(input.scratch, input.repoRoot, written.entryFile),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineSources,
       ...kept

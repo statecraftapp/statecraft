@@ -233,7 +233,7 @@ export async function prepareTsdown(input: DriverInput, user: any, frameFolders:
     // One stylesheet, as a file, named for the bundle.
     css: user.css === false ? false : { ...(user.css ?? {}), fileName: 'bundle.css', splitting: false, inject: false },
     plugins: [nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch, input.repoRoot), preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
+      packageExportsPlugin(input.scratch, input.repoRoot, written.entryFile), preludeSideEffectsPlugin(written.preludeFile), inlineSources, ...kept],
     outputOptions: async (opts: any, format: string, context: any) => {
       const base =
         typeof userOutput === 'function'

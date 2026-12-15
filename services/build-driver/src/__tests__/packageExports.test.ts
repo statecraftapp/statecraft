@@ -51,6 +51,8 @@ test('the parser language comes from the file extension', () => {
   assert.equal(parserLanguage('/r/src/Button.tsx'), 'tsx');
   assert.equal(parserLanguage('/r/src/index.mts?v=1'), 'ts');
   assert.equal(parserLanguage('/r/src/index.mjs'), 'js');
+  // A `.js` file can hold JSX when the project says so.
+  assert.equal(parserLanguage('/r/src/barrel.js'), 'jsx');
   assert.equal(parserLanguage('/r/src/Button.vue'), undefined);
 });
 
@@ -121,6 +123,8 @@ test('a Rollup build records the exports that come from an installed package', a
   write('src/Card.js', 'export const Card = 4;\n');
   // A rename through a local module: `Pill` here is `Chip` in the package.
   write('src/inner.js', "export { Chip as Pill } from '@usememos/ui';\n");
+  // One module that passes the same name on under 2 names.
+  write('src/reexp.js', "export { Chip } from '@usememos/ui';\n");
   write(
     'src/barrel.js',
     [
@@ -132,20 +136,28 @@ test('a Rollup build records the exports that come from an installed package', a
       "export { default as Mark } from '@usememos/ui';",
       'export { Logo };',
       "export * as UI from '@usememos/ui';",
+      "export { Chip as Chip1 } from './reexp.js';",
+      "export { Chip as Chip2 } from './reexp.js';",
     ].join('\n'),
   );
+  // Statecraft's own peer file, a second entry that re-exports a package.
+  write('node_modules/react/package.json', '{"name":"react","main":"index.js"}');
+  write('node_modules/react/index.js', 'export const Activity = 1;\nexport const Component = 2;\n');
+  write('.statecraft-live-build/ui/peers/react.js', "export { Activity, Component } from 'react';\n");
   write('src/index.js', "export * from './barrel.js';\n");
   const resolver = {
     name: 'resolve-packages',
     resolveId(source: string) {
       if (source === '@usememos/ui') return path.join(repo, 'node_modules/@usememos/ui/index.js');
       if (source === '@memos/badge') return path.join(repo, 'node_modules/@memos/badge/index.js');
+      if (source === 'react') return path.join(repo, 'node_modules/react/index.js');
       return null;
     },
   };
+  const entryFile = path.join(repo, 'src', 'index.js');
   const bundle = await rollup({
-    input: path.join(repo, 'src', 'index.js'),
-    plugins: [resolver, packageExportsPlugin(scratch)],
+    input: { bundle: entryFile, 'peers/react': path.join(scratch, 'peers/react.js') },
+    plugins: [resolver, packageExportsPlugin(scratch, repo, entryFile)],
     onwarn: () => {},
   });
   await bundle.generate({ format: 'es' });
@@ -158,6 +170,8 @@ test('a Rollup build records the exports that come from an installed package', a
     Mark: '@usememos/ui',
     Logo: '@usememos/ui',
     UI: '@usememos/ui',
+    Chip1: '@usememos/ui',
+    Chip2: '@usememos/ui',
   });
 });
 

@@ -88,11 +88,20 @@ export function installedPackageName(file: string, cache = new Map<string, strin
   return first.startsWith('@') && parts[at + 2] ? `${first}/${parts[at + 2]}` : first;
 }
 
-/** The parser language for a file's extension, or `undefined` for any other file. */
+/** The first line of `text` that is not empty. */
+function firstLine(text: string | undefined): string | undefined {
+  return text?.split('\n').map((l) => l.trim()).find((l) => l.length > 0);
+}
+
+/**
+ * The parser language for a file's extension, or `undefined` for any other
+ * file. A `.js` file is read as JSX, which JavaScript is a part of, because
+ * projects that set `moduleTypes: { '.js': 'jsx' }` put JSX in it.
+ */
 export function parserLanguage(id: string): 'js' | 'jsx' | 'ts' | 'tsx' | undefined {
   const ext = path.extname(idFile(id)).toLowerCase();
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return 'js';
-  if (ext === '.jsx') return 'jsx';
+  if (ext === '.mjs' || ext === '.cjs') return 'js';
+  if (ext === '.js' || ext === '.jsx') return 'jsx';
   if (ext === '.ts' || ext === '.mts' || ext === '.cts') return 'ts';
   if (ext === '.tsx') return 'tsx';
   return undefined;
@@ -208,11 +217,17 @@ export interface PackageExportsResult {
  * by name. Follows re-exports through the repository's own modules, so a
  * barrel that re-exports another barrel still counts.
  */
-export async function findPackageExports(ctx: PluginContextLike): Promise<PackageExportsResult> {
+export async function findPackageExports(ctx: PluginContextLike, entryFile?: string): Promise<PackageExportsResult> {
   const found: Record<string, string> = {};
   const unread: { id: string; reason: string }[] = [];
   if (!ctx.getModuleIds || !ctx.getModuleInfo || !ctx.resolve) return { found, unread };
-  const entries = [...ctx.getModuleIds()].filter((id) => ctx.getModuleInfo!(id)?.isEntry);
+  // Only the design system's own entry. The build's other entries are
+  // Statecraft's prelude and its peer files, such as `peers/react.js`, which
+  // re-export every name of React.
+  const entryReal = entryFile ? realFile(entryFile) : undefined;
+  const entries = [...ctx.getModuleIds()].filter(
+    (id) => ctx.getModuleInfo!(id)?.isEntry && (!entryReal || realFile(idFile(id)) === entryReal),
+  );
   const names = new Map<string, string | undefined>();
   const programs = new Map<string, Node | null>();
 
@@ -237,7 +252,7 @@ export async function findPackageExports(ctx: PluginContextLike): Promise<Packag
         try {
           program = ctx.parse(info.code, lang ? { lang } : undefined) as Node;
         } catch (err) {
-          unread.push({ id, reason: (err as Error)?.message?.split('\n')[0] ?? 'the parser failed' });
+          unread.push({ id, reason: firstLine((err as Error)?.message) ?? 'the parser failed' });
         }
       }
     }
@@ -250,7 +265,9 @@ export async function findPackageExports(ctx: PluginContextLike): Promise<Packag
   // as. `undefined` means every name (the entry itself, or an `export *` chain
   // from it).
   const walk = async (id: string, wanted: Map<string, string> | undefined, depth: number): Promise<void> => {
-    const key = `${id}\n${wanted ? [...wanted.keys()].join(',') : '*'}`;
+    // Both names are in the key: one module can pass the same name on under
+    // 2 outer names, as in `export { Chip as Pill }` and `export { Chip as Tag }`.
+    const key = `${id}\n${wanted ? [...wanted].map(([inner, outer]) => `${inner}>${outer}`).join(',') : '*'}`;
     if (depth > 8 || seen.has(key)) return;
     seen.add(key);
     const program = programOf(id);
@@ -283,7 +300,7 @@ export async function findPackageExports(ctx: PluginContextLike): Promise<Packag
 }
 
 /** A Vite, Rollup or Rolldown plugin that writes `package-exports.json`. It only observes. */
-export function packageExportsPlugin(scratch: string, repoRoot?: string) {
+export function packageExportsPlugin(scratch: string, repoRoot?: string, entryFile?: string) {
   const file = path.join(scratch, PACKAGE_EXPORTS_FILE);
   // A file from an earlier build must not describe this one.
   rmSync(file, { force: true });
@@ -292,7 +309,7 @@ export function packageExportsPlugin(scratch: string, repoRoot?: string) {
     async buildEnd(this: unknown, error?: Error) {
       if (error) return;
       try {
-        const { found, unread } = await findPackageExports(this as PluginContextLike);
+        const { found, unread } = await findPackageExports(this as PluginContextLike, entryFile);
         if (Object.keys(found).length > 0) writeFileSync(file, JSON.stringify(found));
         if (unread.length > 0) {
           const shown = unread.slice(0, 3).map(({ id, reason }) => {
