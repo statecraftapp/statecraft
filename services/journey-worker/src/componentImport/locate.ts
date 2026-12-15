@@ -11,12 +11,15 @@
 // off the user's own machine over the #223 relay (`RemoteSocketSource`). That
 // is why issue #244's inline half needs no separate code path.
 
+import { readFileSync } from 'node:fs';
 import type { FileSource } from '../fileSource.js';
 
-// Extensions a component can live in, most-likely first. `.vue` is included so
-// the locator is framework-agnostic even though inline is React-only for now
-// (decision 7a gates verification rather than parsing).
-const COMPONENT_EXTENSIONS = ['tsx', 'jsx', 'ts', 'js', 'vue', 'mjs', 'cjs'];
+// Extensions a React or Vue component can be written in, most likely first.
+// The daemon's search by name reads the same file, so the worker and the
+// computer agree on which files can be a component.
+const COMPONENT_EXTENSIONS: string[] = JSON.parse(
+  readFileSync(new URL('./componentExtensions.json', import.meta.url), 'utf8'),
+);
 
 // Files that are a component's neighbours rather than the component: a barrel
 // re-export, or a test/story that mentions the name far more often than the

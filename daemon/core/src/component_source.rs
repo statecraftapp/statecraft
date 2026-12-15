@@ -206,6 +206,42 @@ pub fn find_component_source(repo_root: &Path, component: &str) -> Result<String
     }
 }
 
+/// The file types a React or Vue component can be written in. One list,
+/// shared with the worker's search
+/// (`services/journey-worker/src/componentImport/componentExtensions.json`).
+pub fn component_extensions() -> Vec<String> {
+    serde_json::from_str(include_str!(
+        "../../../services/journey-worker/src/componentImport/componentExtensions.json"
+    ))
+    .expect("componentExtensions.json is a list of strings")
+}
+
+/// The files under `scope` in the repository at `folder` that git does not
+/// ignore, tracked or not, relative to `folder`. Built output such as `dist/`
+/// is left out by the repository's own ignore rules. `None` when git cannot
+/// list them.
+fn files_git_does_not_ignore(folder: &Path, scope: &str) -> Option<Vec<String>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--"])
+        .arg(if scope.is_empty() { "." } else { scope })
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|f| !f.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    files.dedup();
+    Some(files)
+}
+
 /// The files under the design system's tree named after the component,
 /// sorted, with the tree searched. See [`find_component_source`].
 fn component_source_matches(repo_root: &Path, component: &str) -> Result<(String, Vec<String>), String> {
@@ -219,34 +255,44 @@ fn component_source_matches(repo_root: &Path, component: &str) -> Result<(String
             )
         })?;
 
-    let search_root = repo_root.join(&scope);
-    let exts = ["tsx", "jsx", "ts", "js", "vue"];
+    let exts = component_extensions();
+    let is_component = |rel: &str| {
+        let path = Path::new(rel);
+        path.file_stem().is_some_and(|s| s == component)
+            && path.extension().is_some_and(|e| exts.iter().any(|x| e == x.as_str()))
+    };
+    // Files in `node_modules` come from a package and cannot be edited.
+    let in_packages = |rel: &str| rel.split('/').any(|part| part == "node_modules" || part == ".git");
     let mut matches: Vec<String> = Vec::new();
-    let mut stack = vec![search_root.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
-                // Never descend into build output or dependencies: nobody
-                // wants to edit a component compiled into `dist/`.
-                if !matches!(name.as_str(), "node_modules" | "dist" | "build" | ".git") {
-                    stack.push(path);
+    match files_git_does_not_ignore(repo_root, &scope) {
+        Some(files) => {
+            for rel in files {
+                if is_component(&rel) && !in_packages(&rel) && repo_root.join(&rel).is_file() {
+                    matches.push(rel);
                 }
-                continue;
             }
-            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
-                continue;
-            };
-            let Some(ext) = path.extension().map(|s| s.to_string_lossy().to_string()) else {
-                continue;
-            };
-            if stem == component && exts.contains(&ext.as_str()) {
-                if let Ok(rel) = path.strip_prefix(repo_root) {
-                    matches.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+        // Not a git checkout: every file under the tree.
+        None => {
+            let mut stack = vec![repo_root.join(&scope)];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Ok(rel) = path.strip_prefix(repo_root) else {
+                        continue;
+                    };
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if in_packages(&rel) {
+                        continue;
+                    }
+                    if path.is_dir() {
+                        stack.push(path);
+                    } else if is_component(&rel) {
+                        matches.push(rel);
+                    }
                 }
             }
         }
@@ -620,6 +666,17 @@ mod tests {
         let (_d2, root2) = repo_with_manifest(&["src/Toggle/Toggle.vue", "src/Toggle/Toggle.ts"]);
         let err = resolve_component_source(&root2, "Toggle", "src/Toggle").unwrap_err();
         assert!(err.contains("`src/Toggle/Toggle.ts`, `src/Toggle/Toggle.vue`"), "{err}");
+    }
+
+    #[test]
+    fn the_search_by_name_skips_what_git_ignores_and_reads_the_shared_extensions() {
+        let (_d, root) = repo_with_manifest(&["src/dist/Toggle.js", "src/build/Pill.tsx", "src/Pill.mjs"]);
+        fs::write(root.join(".gitignore"), "dist/\n").unwrap();
+        // `dist/` is ignored. `build/` is not, so its file is found.
+        assert!(find_component_source(&root, "Toggle").is_err());
+        assert_eq!(component_extensions(), ["tsx", "jsx", "ts", "js", "vue", "mjs", "cjs"]);
+        let err = resolve_component_source(&root, "Pill", "").unwrap_err();
+        assert!(err.contains("`src/Pill.mjs`, `src/build/Pill.tsx`"), "{err}");
     }
 
     #[test]
