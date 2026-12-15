@@ -106,7 +106,7 @@ function computeRowStatus(row: LiveDsRow): {
       label: `Building (${row.buildPhase.phase}${elapsed ? ` · ${elapsed}` : ''})`,
     }
   }
-  const failure = currentBuildFailure(row.lastBuild, row.publishedBundle?.publishedAt)
+  const failure = currentBuildFailure(row.lastBuild)
   if (failure) {
     return { variant: 'failed', label: failure.title, failure }
   }

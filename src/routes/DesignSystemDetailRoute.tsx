@@ -13,8 +13,8 @@ import { componentPackage } from '../components/componentEditing/componentTarget
 import { RepoSourceStatus, RepoUpdateStatus, UpdateFromRepoButton } from '../components/UpdateFromRepo';
 import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
 import { runtimeConfig } from '../lib/runtimeConfig';
-import { currentBuildFailure } from '../../convex/lib/buildFailure';
-import { LATEST_BUILD_FAILED, LatestBuildFailedCallout } from '../components/LatestBuildFailedCallout';
+import { LatestBuildFailedCallout } from '../components/LatestBuildFailedCallout';
+import { buildFailureLabel } from '../components/buildFailureText';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
 // system, covering its status, a token fingerprint (colour / type / rhythm),
@@ -64,10 +64,12 @@ export function DesignSystemDetailRoute() {
   // design system on every unrelated render.
   const yamlValid = !resolveError;
   // The stored YAML is the last version that built, so it resolves even when
-  // the repo's current file was refused. Whether the latest build failed comes
-  // from the build itself.
+  // the repo's current file was refused. Whether the caller's latest change
+  // failed comes from the server. See `sharedBuildFailure`.
   const publishedAtMs = row?.publishedBundle?.publishedAt;
-  const buildFailure = currentBuildFailure(row?.lastBuild, publishedAtMs);
+  const buildFailure = row?.buildFailure ?? null;
+  const devServer =
+    row?.devServerStartedAtMs !== undefined || row?.personalDevServerStartedAtMs !== undefined;
 
   const breadcrumb = [
     { label: 'Design systems', to: `/w/${workspaceId}/design-systems` },
@@ -121,7 +123,7 @@ export function DesignSystemDetailRoute() {
                   resolveError
                     ? 'Failed to load'
                     : buildFailure
-                      ? LATEST_BUILD_FAILED
+                      ? buildFailureLabel(buildFailure)
                       : resolvePending
                         ? 'Resolving…'
                         : yamlValid
@@ -192,7 +194,11 @@ export function DesignSystemDetailRoute() {
 
         {buildFailure && (
           <Stack paddingBottom={6}>
-            <LatestBuildFailedCallout failure={buildFailure} publishedAtMs={publishedAtMs} />
+            <LatestBuildFailedCallout
+              failure={buildFailure}
+              publishedAtMs={publishedAtMs}
+              devServer={devServer}
+            />
           </Stack>
         )}
 

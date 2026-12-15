@@ -1,59 +1,56 @@
-import { Fragment } from 'react';
-import type { CurrentBuildFailure } from '../../convex/lib/buildFailure';
+import type { SharedBuildFailure } from '../../convex/lib/buildFailure';
+import { formatDateTime } from '../lib/relativeTime';
 import { Callout, Text } from '../ui';
-
-/** The label for a design system whose latest build failed. */
-export const LATEST_BUILD_FAILED = 'Latest change did not build';
-
-/** `text` with each `backticked` part shown as code. */
-function withCode(text: string) {
-  return text.split('`').map((part, i) =>
-    i % 2 === 1 ? <code key={i}>{part}</code> : <Fragment key={i}>{part}</Fragment>,
-  );
-}
-
-function formatTime(ms: number): string {
-  return new Date(ms).toLocaleString(undefined, {
-    day: 'numeric',
-    month: 'long',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
+import { asSentence, buildFailureLabel, withCode } from './buildFailureText';
 
 /**
- * Says that the latest build of a design system failed, on the pages every
- * member of the workspace can see. It shows the failure's title and when it
- * happened. It leaves out the detail, which is on the "On this Mac" row of the
- * computer that ran the build.
+ * Tells the member whose computer ran the build that their latest change did
+ * not build, on the YAML and design system pages. It shows the failure's
+ * title and when it happened. The detail is on that computer's "On this Mac"
+ * row.
  *
  * When an older version is published, frames still use it, so the callout is
- * a warning. With nothing published it is an error.
+ * a warning. With nothing published it is an error. When a dev server is
+ * running, frames use it before the published version, so the callout does
+ * not say which version frames use.
  */
 export function LatestBuildFailedCallout({
   failure,
   publishedAtMs,
+  devServer = false,
 }: {
-  failure: CurrentBuildFailure;
+  failure: SharedBuildFailure;
   publishedAtMs?: number;
+  /** A dev server is registered for this design system. */
+  devServer?: boolean;
 }) {
   const published = publishedAtMs !== undefined;
   const tone = published ? 'warning' : 'error';
+  const when = failure.rebuilding
+    ? 'Statecraft is building it again.'
+    : failure.stage === 'publish'
+      ? `Your computer tried to publish it on ${formatDateTime(failure.failedAtMs)}.`
+      : `Your computer tried to build it on ${formatDateTime(failure.failedAtMs)}.`;
+  const inUse = devServer
+    ? null
+    : published
+      ? `Statecraft is using the version published on ${formatDateTime(publishedAtMs)}.`
+      : 'No version has been published yet.';
   return (
     <Callout
       tone={tone}
       size="sm"
+      role="status"
+      headingLevel={2}
       title={
         <Text weight="semibold" tone={tone}>
-          {LATEST_BUILD_FAILED}
+          {buildFailureLabel(failure)}
         </Text>
       }
       note={
         <Text tone="primary">
-          {withCode(failure.title)}. The build ran {formatTime(failure.failedAtMs)}.{' '}
-          {published
-            ? `Frames use the version published ${formatTime(publishedAtMs)}. This page shows that version.`
-            : 'No version has been published yet.'}
+          {withCode(asSentence(failure.title))} {when}
+          {inUse ? ` ${inUse}` : null}
         </Text>
       }
     />

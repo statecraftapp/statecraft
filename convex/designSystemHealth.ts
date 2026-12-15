@@ -14,6 +14,7 @@ import { throwAppError } from './lib/appErrors';
 import { isLocalMode } from './lib/operatorLimits';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { designSystemStatusValidator, yamlIsLiveSource } from './designSystems';
+import { cleanStatus } from './lib/buildFailure';
 
 const SCOPE = 'journey:run';
 
@@ -62,6 +63,6 @@ export const recordHealthStatus = mutation({
     const row = await ctx.db.get(designSystemId);
     if (!row) return;
     if (row.status && row.status.checkedAt > status.checkedAt) return;
-    await ctx.db.patch(designSystemId, { status });
+    await ctx.db.patch(designSystemId, { status: cleanStatus(status) });
   },
 });

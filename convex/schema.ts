@@ -548,6 +548,18 @@ export default defineSchema({
         publisherKind: v.optional(
           v.union(v.literal('desktop'), v.literal('ci')),
         ),
+        // The member whose daemon or token wrote this build. The server sets
+        // it from the caller. The YAML and design system pages show a failure
+        // only to this member, because it describes their own computer.
+        // Absent on rows written before the field existed.
+        userId: v.optional(v.id('users')),
+        // `publishedBundle.publishedAt` when the failure reached the server,
+        // or 0 when nothing was published. The server sets it, so a failure
+        // and a publish are ordered by the server alone: the failure is
+        // current only while the row still has this publish. Kept while a
+        // rebuild after the failure runs, together with `error`. Absent on
+        // rows written before the field existed, which then show no failure.
+        basePublishedAt: v.optional(v.number()),
       }),
     ),
     // Ephemeral marker for PR-review-scoped DS rows. Set only on rows minted

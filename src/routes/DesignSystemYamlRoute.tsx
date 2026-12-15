@@ -14,8 +14,8 @@ import { parseDesignSystemYaml } from "../adapters/yamlSchema";
 import { useDesignSystem } from "../store/DesignSystemContext";
 import type { CustomRow } from "./DesignSystemsRoute";
 import { Button, Callout, Card, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
-import { currentBuildFailure } from "../../convex/lib/buildFailure";
 import { LatestBuildFailedCallout } from "../components/LatestBuildFailedCallout";
+import { formatDateTime } from "../lib/relativeTime";
 
 // The YAML editor for a single design system. It has its own route
 // (`/w/<ws>/design-systems/<dsId>/yaml`) rather than a branch inside the list
@@ -145,9 +145,14 @@ function DesignSystemEditor({
   const resolveError = customErrors.find((e) => e.id === row._id);
   const isResolving = customPending.some((p) => p.id === row._id);
   // The stored YAML is the last version that built, so it parses even when
-  // the repo's current file was refused. Whether the latest build failed comes
-  // from the build itself.
-  const buildFailure = currentBuildFailure(row.lastBuild, row.publishedBundle?.publishedAt);
+  // the repo's current file was refused. Whether the caller's latest change
+  // failed comes from the server. See `sharedBuildFailure`.
+  const buildFailure = row.buildFailure ?? null;
+  const devServer =
+    row.devServerStartedAtMs !== undefined || row.personalDevServerStartedAtMs !== undefined;
+  // The publish time appears once: in the callout when it shows one,
+  // otherwise in the banner.
+  const calloutShowsPublish = buildFailure !== null && !devServer;
 
   // Read-only rows cannot go dirty. `yamlText` may be the full manifest
   // (different from `row.yaml`) but there is nothing to save, so that
@@ -263,13 +268,14 @@ function DesignSystemEditor({
           <LatestBuildFailedCallout
             failure={buildFailure}
             publishedAtMs={row.publishedBundle?.publishedAt}
+            devServer={devServer}
           />
         )}
 
         {manifestManaged && (
           <ManifestManagedBanner
             source={row.manifestSource === "desktop" ? "desktop" : "ci"}
-            publishedAt={row.publishedBundle?.publishedAt}
+            publishedAt={calloutShowsPublish ? undefined : row.publishedBundle?.publishedAt}
             latestBuildFailed={!!buildFailure}
             slug={row.slug}
             duplicating={duplicating}
@@ -337,20 +343,16 @@ function ManifestManagedBanner({
   onDuplicate,
 }: {
   source: "ci" | "desktop";
+  /** Absent when the callout above already shows it. */
   publishedAt?: number;
-  /** The latest change did not build, so `publishedAt` is an older version. */
+  /** The caller's latest change did not build, so the YAML shown is an older version. */
   latestBuildFailed: boolean;
   slug: string;
   duplicating: boolean;
   showingFullManifest: boolean;
   onDuplicate: () => void;
 }) {
-  const stamp = publishedAt
-    ? new Date(publishedAt).toLocaleString(undefined, {
-        dateStyle: "medium",
-        timeStyle: "short",
-      })
-    : null;
+  const stamp = publishedAt ? formatDateTime(publishedAt) : null;
   // Both sources mean `statecraft.yaml` is authoritative; the wording differs
   // by who pushes it. `'desktop'` = the local daemon mirrors the file on
   // every rebuild; `'ci'` = `statecraft publish`.
@@ -358,31 +360,27 @@ function ManifestManagedBanner({
   // When the row carries the full unstripped manifest (new publishes), the
   // editor shows it verbatim, so say so. Legacy rows without `manifestYaml`
   // still see the stripped editor surface; the wording softens accordingly.
-  const viewNote = showingFullManifest
-    ? " The YAML below is the full statecraft.yaml from your repo — read-only here, but copy-able."
-    : "";
+  // When the latest change failed, the repo's file is not the one shown: the
+  // YAML is the last version that built.
+  const viewNote = latestBuildFailed
+    ? " The YAML below is the last version that built. You cannot edit it here, but you can copy it."
+    : showingFullManifest
+      ? " The YAML below is the full statecraft.yaml from your repo. You cannot edit it here, but you can copy it."
+      : "";
   const detail =
     source === "desktop" ? (
       <>
         Edit <code>{slug}/statecraft.yaml</code> in your repo and save — the
         daemon rebuilds and republishes, including <code>scope</code> /{" "}
         <code>components</code>.
-        {stamp
-          ? latestBuildFailed
-            ? ` Last successful build ${stamp}.`
-            : ` Last built ${stamp}.`
-          : ""}
+        {stamp ? ` Last built on ${stamp}.` : ""}
         {viewNote}
       </>
     ) : (
       <>
         Edit <code>{slug}/statecraft.yaml</code> in the repo and push to
         publish.
-        {stamp
-          ? latestBuildFailed
-            ? ` Last successful publish from CI ${stamp}.`
-            : ` Last published from CI ${stamp}.`
-          : ""}
+        {stamp ? ` Last published from CI on ${stamp}.` : ""}
         {viewNote}
       </>
     );
