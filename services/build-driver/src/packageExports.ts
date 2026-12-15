@@ -113,8 +113,18 @@ interface PluginContextLike {
 
 // The parts of an ESTree syntax tree the plugin reads.
 interface Node {
-  type: string;
-  [key: string]: any;
+  type?: string;
+  body?: Node[];
+  source?: Node | null;
+  specifiers?: Node[];
+  local?: Node;
+  imported?: Node;
+  exported?: Node | null;
+  declaration?: Node | null;
+  importKind?: string;
+  exportKind?: string;
+  name?: unknown;
+  value?: unknown;
 }
 
 /** The name of an identifier, or the value of a string export name. */
@@ -146,7 +156,7 @@ export function reExports(program: Node): ReExport[] {
     if (node.type !== 'ImportDeclaration' || node.importKind === 'type') continue;
     const source = nameOf(node.source);
     if (source === undefined) continue;
-    for (const spec of (node.specifiers ?? []) as Node[]) {
+    for (const spec of node.specifiers ?? []) {
       if (spec.importKind === 'type') continue;
       const local = nameOf(spec.local);
       if (!local) continue;
@@ -163,13 +173,14 @@ export function reExports(program: Node): ReExport[] {
       continue;
     }
     if (node.type === 'ExportDefaultDeclaration') {
-      const from = node.declaration?.type === 'Identifier' ? imports.get(node.declaration.name) : undefined;
+      const local = node.declaration?.type === 'Identifier' ? nameOf(node.declaration) : undefined;
+      const from = local ? imports.get(local) : undefined;
       if (from) out.push({ ...from, exported: 'default' });
       continue;
     }
     if (node.type !== 'ExportNamedDeclaration') continue;
     const source = nameOf(node.source);
-    for (const spec of (node.specifiers ?? []) as Node[]) {
+    for (const spec of node.specifiers ?? []) {
       if (spec.exportKind === 'type') continue;
       const local = nameOf(spec.local);
       const exported = nameOf(spec.exported) ?? local;

@@ -652,7 +652,8 @@ function reExports(program) {
       continue;
     }
     if (node.type === "ExportDefaultDeclaration") {
-      const from = node.declaration?.type === "Identifier" ? imports.get(node.declaration.name) : void 0;
+      const local = node.declaration?.type === "Identifier" ? nameOf(node.declaration) : void 0;
+      const from = local ? imports.get(local) : void 0;
       if (from) out.push({ ...from, exported: "default" });
       continue;
     }

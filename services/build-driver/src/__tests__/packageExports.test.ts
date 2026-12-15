@@ -68,7 +68,7 @@ test('re-exports are read from the syntax tree, and type-only exports are left o
       "export * as UI from 'pkg';",
       'export const Own = 1;',
     ].join('\n'),
-  ) as any;
+  ) as unknown as Parameters<typeof reExports>[0];
   assert.deepEqual(reExports(program), [
     { source: 'pkg', imported: 'Button', exported: 'Button' },
     { source: 'pkg', imported: 'Input', exported: 'Field' },
