@@ -1580,6 +1580,8 @@ struct ComponentSources {
     found: Vec<(String, String)>,
     /// Component name and why the edit cannot be made here.
     skipped: Vec<(String, String)>,
+    /// The repository's top folder, which the paths in `found` are relative to.
+    repository: Option<String>,
 }
 
 impl ComponentSources {
@@ -1594,7 +1596,8 @@ impl ComponentSources {
         let mut note = String::new();
         if !self.found.is_empty() {
             let files: Vec<String> = self.found.iter().map(|(name, path)| format!("{name}: `{path}`")).collect();
-            note.push_str(&format!("The source files on this computer are: {}.", files.join("; ")));
+            let top = self.repository.as_deref().map(|r| format!(", relative to `{r}`")).unwrap_or_default();
+            note.push_str(&format!("The source files on this computer{top} are: {}.", files.join("; ")));
         }
         if !self.skipped.is_empty() {
             let names: Vec<&str> = self.skipped.iter().map(|(name, _)| name.as_str()).collect();
@@ -1617,7 +1620,10 @@ impl ComponentSources {
 }
 
 fn component_sources(folder: &Path, edits: &[crate::convex_client::ComponentEditRow]) -> ComponentSources {
-    let mut out = ComponentSources::default();
+    let mut out = ComponentSources {
+        repository: crate::component_source::repository_root(folder).ok().map(|r| r.display().to_string()),
+        ..ComponentSources::default()
+    };
     for e in edits {
         match crate::component_source::resolve_component_source(folder, &e.component_name, &e.component_source_path) {
             Ok(path) => out.found.push((e.component_name.clone(), path)),

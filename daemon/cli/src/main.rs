@@ -6162,7 +6162,8 @@ async fn cmd_component_edit(
             );
         }
         println!("Component project: {}", project_folder.display());
-        println!("  source of truth: {}/{}", repo_root.display(), source_path);
+        let top = statecraft_sync_core::component_source::repository_root(&repo_root).unwrap_or(repo_root.clone());
+        println!("  source of truth: {}/{}", top.display(), source_path);
         // Framework-aware, because the daemon serializes Vue states as `.vue`
         // `<template>` source and React ones as `.jsx` — telling a Vue user to
         // write JSX sends them to a file the watcher will never adopt.

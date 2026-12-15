@@ -152,10 +152,11 @@ fn relative_path(from: &Path, to: &Path) -> String {
 /// Check a component's source file against the folder at `folder`.
 ///
 /// `source` is relative to the folder, or absolute. Returns the file's real
-/// path relative to the folder's real path, with `/` separators, and `..`
-/// for a file in a sibling package. A path through a link to a workspace
-/// package comes back as the package's own path, so whoever edits it edits
-/// the real file.
+/// path relative to the top folder of the git repository, with `/`
+/// separators, so a file in a sibling package has no `..` and a worker at the
+/// repository's top reads the same path. A path through a link to a
+/// workspace package comes back as the package's own path, so whoever edits
+/// it edits the real file.
 pub fn check_component_source(folder: &Path, source: &str) -> Result<String, SourceRefusal> {
     let shown = source.to_string();
     let folder_real = folder.canonicalize().map_err(|_| SourceRefusal::Missing {
@@ -180,7 +181,7 @@ pub fn check_component_source(folder: &Path, source: &str) -> Result<String, Sou
     if let Some(rule) = ignored_by_git(&repo, in_repo) {
         return Err(SourceRefusal::Ignored { path: shown, rule });
     }
-    Ok(relative_path(&folder_real, &real))
+    Ok(relative_path(&repo, &real))
 }
 
 /// Search the design system's tree for a file named after the component: the
@@ -325,12 +326,17 @@ fn only_file_named(dir: &Path, stem: &str) -> Option<PathBuf> {
 /// 3. The file [`find_component_source`] finds by the component's name.
 ///
 /// The file found is then checked with [`check_component_source`]. Returns
-/// its path relative to `folder`, or why the edit cannot be made.
+/// its path relative to the repository's top folder, or why the edit cannot
+/// be made.
 pub fn resolve_component_source(folder: &Path, component: &str, stored: &str) -> Result<String, String> {
     let check = |path: &str| check_component_source(folder, path).map_err(|e| e.to_string());
     let rel_of = |p: &Path| p.strip_prefix(folder).unwrap_or(p).to_string_lossy().replace('\\', "/");
     if folder.join(stored).is_file() {
         return check(stored);
+    }
+    // A path stored relative to the repository's top folder.
+    if let Some(top) = repository_root(folder).ok().map(|top| top.join(stored)).filter(|p| p.is_file()) {
+        return check(&top.to_string_lossy());
     }
     let aliased = apply_manifest_alias(&manifest_path_aliases(folder), stored);
     let candidate = folder.join(aliased.as_deref().unwrap_or(stored));
@@ -478,9 +484,14 @@ mod tests {
         let ui = root.join("packages/ui");
         assert_eq!(
             check_component_source(&ui, "../tokens/src/Colour.tsx").unwrap(),
-            "../tokens/src/Colour.tsx"
+            "packages/tokens/src/Colour.tsx"
         );
-        assert_eq!(check_component_source(&ui, "src/Badge.tsx").unwrap(), "src/Badge.tsx");
+        assert_eq!(check_component_source(&ui, "src/Badge.tsx").unwrap(), "packages/ui/src/Badge.tsx");
+        // A path stored relative to the repository's top folder is found too.
+        assert_eq!(
+            resolve_component_source(&ui, "Colour", "packages/tokens/src/Colour.tsx").unwrap(),
+            "packages/tokens/src/Colour.tsx"
+        );
     }
 
     #[test]
