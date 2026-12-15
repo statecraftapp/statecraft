@@ -209,7 +209,7 @@ pub fn save_to(store: Store, auth: &StoredAuth) -> Result<()> {
 /// same moment: each writes its own temporary file, and the last rename wins.
 /// A reader sees the old file or a whole new one, never part of one. The
 /// temporary file is readable only by the user, since it holds tokens.
-fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path
         .parent()
