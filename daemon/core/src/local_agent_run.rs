@@ -3342,14 +3342,14 @@ fn capitalise(text: &str) -> String {
     }
 }
 
-/// What git sees in a folder: the commit checked out, the branch, and each
-/// changed or untracked file with its size and change time. Two equal
-/// fingerprints mean nothing git can see changed between them, including a
-/// commit or a new branch.
+/// What git sees in a folder: the commits its branches and `HEAD` point at,
+/// and each changed or untracked file with its size and change time. Two
+/// equal fingerprints mean nothing git can see changed between them. A
+/// commit adds a commit id, which stays on its branch after a switch back. A
+/// new branch at the same commit, or a switch, adds none.
 #[derive(Debug, PartialEq, Eq)]
 struct TreeFingerprint {
-    head: String,
-    branch: String,
+    commits: std::collections::BTreeSet<String>,
     files: Vec<(String, Option<(u64, std::time::SystemTime)>)>,
 }
 
@@ -3375,9 +3375,17 @@ fn git_text(folder: &Path, args: &[&str]) -> Option<String> {
 
 /// See [`TreeFingerprint`]. `None` when git cannot read the folder.
 fn working_tree_fingerprint(folder: &Path) -> Option<TreeFingerprint> {
-    // A repository with no commit yet has no `HEAD` commit.
-    let head = git_text(folder, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
-    let branch = git_text(folder, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
+    // A repository with no commit yet has no `HEAD` commit and no branches.
+    let mut commits: std::collections::BTreeSet<String> = git_text(folder, &["for-each-ref", "--format=%(objectname)", "refs/heads"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if let Some(head) = git_text(folder, &["rev-parse", "--verify", "-q", "HEAD"]).filter(|h| !h.is_empty()) {
+        commits.insert(head);
+    }
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(folder)
@@ -3403,7 +3411,7 @@ fn working_tree_fingerprint(folder: &Path) -> Option<TreeFingerprint> {
                 (entry.to_string(), meta)
             })
             .collect();
-    Some(TreeFingerprint { head, branch, files })
+    Some(TreeFingerprint { commits, files })
 }
 
 fn finalize_task_verdict(
@@ -5443,7 +5451,7 @@ mod tests {
     /// A pull request handoff: the agent makes a branch, commits and
     /// pushes, so `git status` is as clean after the run as before it.
     #[test]
-    fn a_commit_or_a_new_branch_counts_as_a_change() {
+    fn a_commit_counts_as_a_change_and_a_branch_switch_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path();
         let git = |args: &[&str]| {
@@ -5461,15 +5469,19 @@ mod tests {
         std::fs::write(repo.join("a.txt"), "1").unwrap();
         git(&["add", "a.txt"]);
         git(&["commit", "-q", "-m", "one"]);
+        let main = git_text(repo, &["symbolic-ref", "--short", "HEAD"]).unwrap();
         let before = working_tree_fingerprint(repo).unwrap();
         git(&["switch", "-q", "-c", "statecraft/handoff"]);
         let switched = working_tree_fingerprint(repo).unwrap();
-        assert_ne!(switched, before, "a new branch");
+        assert_eq!(switched, before, "a new branch with no commit is no change");
         std::fs::write(repo.join("a.txt"), "2").unwrap();
         git(&["commit", "-q", "-am", "two"]);
         let after = working_tree_fingerprint(repo).unwrap();
         assert!(after.files.is_empty(), "git status is clean");
-        assert_ne!(after, switched, "a new commit");
+        assert_ne!(after, before, "a new commit");
+        // The commit stays on its branch after a switch back.
+        git(&["switch", "-q", &main]);
+        assert_ne!(working_tree_fingerprint(repo).unwrap(), before, "a commit, then a switch back");
     }
 
     #[test]
