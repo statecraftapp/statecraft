@@ -51,6 +51,7 @@ import { scrubArgv } from './lib/scrubArgv.mjs';
 import { baseEnv, localUserEnv } from './lib/childEnv.mjs';
 import { runSelfCheck } from './lib/selfCheck.mjs';
 import { followFunctionLogs } from './lib/functionLogs.mjs';
+import { installFunctions } from './lib/deployedFunctions.mjs';
 import {
   createServerCanvasRoute,
   createServerEditorRoute,
@@ -682,18 +683,14 @@ async function main() {
   });
 
   // 3. Functions, only when this bundle's code differs from what is deployed.
-  const deployedFile = path.join(p.dataDir, 'deployed.json');
-  const deployed = fs.existsSync(deployedFile) ? JSON.parse(fs.readFileSync(deployedFile, 'utf8')) : {};
-  if (deployed.functionsHash !== manifest.functionsHash) {
-    log('Installing the backend functions.');
-    await pushFunctions(internalConvexUrl, adminKey, path.join(bundle, 'functions', 'push.json'));
-    fs.writeFileSync(deployedFile, JSON.stringify({ functionsHash: manifest.functionsHash, version: manifest.version }));
-    // Removes home folders from build text stored by older versions. It works
-    // a page at a time in the background, and leaves rows that are already clean.
-    await runMutation(internalConvexUrl, adminKey, 'designSystems:_cleanStoredBuildText', {}).catch((err) =>
-      log(`Could not clean stored build text: ${err?.message ?? err}`),
-    );
-  }
+  await installFunctions({
+    deployedFile: path.join(p.dataDir, 'deployed.json'),
+    functionsHash: manifest.functionsHash,
+    version: manifest.version,
+    push: () => pushFunctions(internalConvexUrl, adminKey, path.join(bundle, 'functions', 'push.json')),
+    cleanBuildText: () => runMutation(internalConvexUrl, adminKey, 'designSystems:_cleanStoredBuildText', {}),
+    log,
+  });
 
   // Password accounts made while email is off keep working when email is set
   // up later. See convex/passwordAccounts.ts. Does nothing while email is on.
