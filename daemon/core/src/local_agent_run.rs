@@ -6119,7 +6119,7 @@ mod tests {
     }
 
     /// Real re-export specifiers from the manifest corpus, as
-    /// `inferComponentSourcePath` stores them: `apps.yaml` re-exports
+    /// `recordedComponentSourcePath` stores them: `apps.yaml` re-exports
     /// `./packages/shared/src/components/buttons/Button` with no extension,
     /// and `shadcn-vue-admin.yaml` re-exports `@/components/ui/button` through
     /// its `@/` alias.

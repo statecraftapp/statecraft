@@ -373,28 +373,24 @@ export function catalogEntryFor<T extends { tagName: string }>(components: reado
   return components.find((c) => c.tagName === name);
 }
 
-function inferComponentSourcePath(
-  manifestYaml: string | undefined,
-  componentName: string,
-  framework: 'react' | 'vue',
-): string {
-  if (manifestYaml) {
-    const escaped = componentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const reExport = new RegExp(
-      `export\\s*\\{[^}]*\\b${escaped}\\b[^}]*\\}\\s*from\\s*['"]([^'"]+)['"]`,
-    ).exec(manifestYaml);
-    if (reExport?.[1]) {
-      return reExport[1].replace(/^\.\//, '');
-    }
-    const defaultReExport = new RegExp(
-      `export\\s*\\{\\s*default\\s+as\\s+${escaped}\\s*\\}\\s*from\\s*['"]([^'"]+)['"]`,
-    ).exec(manifestYaml);
-    if (defaultReExport?.[1]) {
-      return defaultReExport[1].replace(/^\.\//, '');
-    }
+/**
+ * The source path the design system's YAML records for a component: the
+ * module an inline entry re-exports it from, such as `./src/Button` or
+ * `@/components/ui/button`. An empty string when the YAML does not name one,
+ * for example when the entry is a file. The computer that runs the edit then
+ * finds the file by the component's name, or refuses with a message. A path
+ * is never made up here.
+ */
+export function recordedComponentSourcePath(manifestYaml: string | undefined, componentName: string): string {
+  if (!manifestYaml) return '';
+  const escaped = componentName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const reExport = new RegExp(
+    `export\\s*\\{[^}]*\\b${escaped}\\b[^}]*\\}\\s*from\\s*['"]([^'"]+)['"]`,
+  ).exec(manifestYaml);
+  if (reExport?.[1]) {
+    return reExport[1].replace(/^\.\//, '');
   }
-  const ext = framework === 'vue' ? 'vue' : 'tsx';
-  return `src/components/${componentName}.${ext}`;
+  return '';
 }
 
 function buildCatalogSpecimens(
@@ -511,7 +507,7 @@ export const openFromCatalog = mutation({
     });
     const comp = catalogEntryFor(parsed.components, name);
     const states = buildCatalogSpecimens(name, framework, comp?.snippet, comp?.props ?? []);
-    const componentSourcePath = inferComponentSourcePath(dsBody.manifestYaml, name, framework);
+    const componentSourcePath = recordedComponentSourcePath(dsBody.manifestYaml, name);
 
     const projectName = `${name} (${ds!.name})`;
     const slug = await findAvailableProjectSlug(ctx, workspaceId, slugify(projectName));

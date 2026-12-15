@@ -76,7 +76,9 @@ export function buildPreviewUserMessage(components: PreviewComponentBrief[]): st
           c.baseSource,
           { max: 60_000 },
         )}`
-      : `Original source: not recorded — read \`${c.componentSourcePath}\` from the repo yourself.`;
+      : c.componentSourcePath
+        ? `Original source: not recorded. Read \`${c.componentSourcePath}\` from the repo yourself.`
+        : `Original source: not recorded. Find the file that defines ${c.componentName} in the repo yourself.`;
 
     // Frames are Statecraft's own data (the designer authored them on our
     // canvas), so unlike `baseSource` they are not wrapped untrusted.

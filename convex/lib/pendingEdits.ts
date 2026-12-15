@@ -15,6 +15,17 @@ import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { deleteDesignSystemBody } from './designSystemBodies';
 
+/**
+ * A component edit's source path for an agent to read: the path in
+ * backticks, or a note that the design system does not record one. A
+ * catalog edit has no path when the YAML's entry does not name the file.
+ */
+export function sourcePathText(componentSourcePath: string): string {
+  return componentSourcePath
+    ? `\`${componentSourcePath}\``
+    : 'source file not recorded: find it by the component name';
+}
+
 export async function pendingEditsFor(
   ctx: QueryCtx,
   ds: Doc<'designSystems'>,

@@ -55,7 +55,7 @@ import {
   stateMapFromPlain,
   transitionMapFromPlain,
 } from './yjsSchema';
-import { coveredComponentsFrom, pendingEditsFor, resolveComponentSetContext } from './lib/pendingEdits';
+import { coveredComponentsFrom, pendingEditsFor, resolveComponentSetContext, sourcePathText } from './lib/pendingEdits';
 import { validate, fragmentWrapIfMultiRoot } from '../scripts/stateValidatorCore';
 
 const BYTES_CHUNK = 8;
@@ -691,7 +691,7 @@ export const readHandoffContext = internalAction({
         sections.push('\nNo pending component edits exist on this design system.');
       } else {
         for (const edit of pending.edits) {
-          sections.push(`\n## Component \`${edit.componentName}\` (\`${edit.componentSourcePath}\`)`);
+          sections.push(`\n## Component \`${edit.componentName}\` (${sourcePathText(edit.componentSourcePath)})`);
           if (edit.baseSource) {
             sections.push(`\n### Baseline Source Snapshot\n\`\`\`\n${edit.baseSource}\n\`\`\``);
           }
@@ -858,7 +858,7 @@ export const readHandoffContext = internalAction({
     if (pendingEdits.length > 0) {
       lines.push(`\n## Pending Design-System Component Edits (${pendingEdits.length})`);
       for (const edit of pendingEdits) {
-        lines.push(`- \`${edit.componentName}\` (\`${edit.componentSourcePath}\`, ${edit.specimens.length} edited specimen(s))`);
+        lines.push(`- \`${edit.componentName}\` (${sourcePathText(edit.componentSourcePath)}, ${edit.specimens.length} edited specimen(s))`);
       }
     }
 

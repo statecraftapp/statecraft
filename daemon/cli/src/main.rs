@@ -6072,7 +6072,11 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
                 "{:<width$}  pending edit  {}  ({}){note}",
                 name,
                 edit.project_slug,
-                edit.component_source_path,
+                if edit.component_source_path.is_empty() {
+                    "source file not recorded"
+                } else {
+                    edit.component_source_path.as_str()
+                },
                 width = width
             ),
             None => println!("{:<width$}  live", name, width = width),

@@ -27,7 +27,7 @@ export function buildProposalSystemPrompt(opts: {
         'Plan ONE coherent change across all of them — they were edited together and land together. ' +
         (opts.componentSet?.components.length
           ? `The components and their real source files are: ${opts.componentSet.components
-              .map((c) => `${c.name} (${c.sourcePath})`)
+              .map((c) => `${c.name} (${c.sourcePath || 'source file not recorded'})`)
               .join(', ')}. `
           : '') +
         'Read each real component first, then read its frames as a visual before-and-after and infer WHAT CHANGED. ' +

@@ -12,7 +12,7 @@ import { internal } from './_generated/api';
 import { appUrl } from './lib/appUrl';
 import { requireMembershipForUser } from './workspaces';
 import { createProjectForUser, deleteProjectCascade } from './projects';
-import { pendingEditsFor, reapPreviewIfNoPendingEdits } from './lib/pendingEdits';
+import { pendingEditsFor, reapPreviewIfNoPendingEdits, sourcePathText } from './lib/pendingEdits';
 import { stateAuthoringRules } from './lib/stateAuthoring';
 import { auth } from './auth';
 import { WAIT_FOR_USER_MS, WAIT_POLL_MS } from './agentRuns';
@@ -815,7 +815,7 @@ async function callTool(
       `${r.edits.length} pending component edit(s) on ${r.designSystemName} (${r.designSystemSlug}, ${r.framework}):`,
     ];
     for (const edit of r.edits) {
-      blocks.push(`\n## ${edit.componentName} (\`${edit.componentSourcePath}\`)`);
+      blocks.push(`\n## ${edit.componentName} (${sourcePathText(edit.componentSourcePath)})`);
       if (edit.baseSource) {
         blocks.push(`### Baseline Source Snapshot\n\`\`\`\n${edit.baseSource}\n\`\`\``);
       }

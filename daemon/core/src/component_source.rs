@@ -191,6 +191,24 @@ pub fn check_component_source(folder: &Path, source: &str) -> Result<String, Sou
 /// repo. Returns an error rather than guessing when there are several
 /// candidates.
 pub fn find_component_source(repo_root: &Path, component: &str) -> Result<String, String> {
+    let (scope, mut matches) = component_source_matches(repo_root, component)?;
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!(
+            "Couldn't find a source file named '{component}' under {}/{scope}. \
+             Pass --source <repo-relative-path>.",
+            repo_root.display()
+        )),
+        _ => Err(format!(
+            "Several files could be '{component}':\n  {}\nPass --source to say which.",
+            matches.join("\n  ")
+        )),
+    }
+}
+
+/// The files under the design system's tree named after the component,
+/// sorted, with the tree searched. See [`find_component_source`].
+fn component_source_matches(repo_root: &Path, component: &str) -> Result<(String, Vec<String>), String> {
     let scope = crate::folder_apply::derive_ds_source_tree(repo_root)
         .and_then(|dirs| dirs.into_iter().next())
         .ok_or_else(|| {
@@ -235,18 +253,7 @@ pub fn find_component_source(repo_root: &Path, component: &str) -> Result<String
     }
 
     matches.sort();
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => Err(format!(
-            "Couldn't find a source file named '{component}' under {}/{scope}. \
-             Pass --source <repo-relative-path>.",
-            repo_root.display()
-        )),
-        _ => Err(format!(
-            "Several files could be '{component}':\n  {}\nPass --source to say which.",
-            matches.join("\n  ")
-        )),
-    }
+    Ok((scope, matches))
 }
 
 
@@ -300,18 +307,19 @@ fn apply_manifest_alias(aliases: &[(String, String)], spec: &str) -> Option<Stri
         .map(|(_, out)| out)
 }
 
-/// The single file in `dir` whose name without its last extension is `stem`.
-fn only_file_named(dir: &Path, stem: &str) -> Option<PathBuf> {
-    let found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == stem))
-        .collect();
-    match found.as_slice() {
-        [one] => Some(one.clone()),
-        _ => None,
-    }
+/// The files in `dir` whose name without its last extension is `stem`, sorted.
+fn files_named(dir: &Path, stem: &str) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == stem))
+                .collect()
+        })
+        .unwrap_or_default();
+    found.sort();
+    found
 }
 
 /// The file a stored source path means, read from the disk rather than
@@ -331,33 +339,66 @@ fn only_file_named(dir: &Path, stem: &str) -> Option<PathBuf> {
 pub fn resolve_component_source(folder: &Path, component: &str, stored: &str) -> Result<String, String> {
     let check = |path: &str| check_component_source(folder, path).map_err(|e| e.to_string());
     let rel_of = |p: &Path| p.strip_prefix(folder).unwrap_or(p).to_string_lossy().replace('\\', "/");
-    if folder.join(stored).is_file() {
-        return check(stored);
-    }
-    // A path stored relative to the repository's top folder.
-    if let Some(top) = repository_root(folder).ok().map(|top| top.join(stored)).filter(|p| p.is_file()) {
-        return check(&top.to_string_lossy());
-    }
-    let aliased = apply_manifest_alias(&manifest_path_aliases(folder), stored);
-    let candidate = folder.join(aliased.as_deref().unwrap_or(stored));
-    if candidate.is_file() {
-        return check(&rel_of(&candidate));
-    }
-    if candidate.is_dir() {
-        if let Some(file) = only_file_named(&candidate, component).or_else(|| only_file_named(&candidate, "index")) {
-            return check(&rel_of(&file));
+    let stored = stored.trim();
+    let set_source = format!("To set the file, run `statecraft component edit` for {component} with `--source <path>`.");
+    // Files that each could be the source, when a step found more than one.
+    let mut several: Vec<String> = Vec::new();
+    // An empty path means the design system does not record the file, so
+    // only the search by name is used.
+    if !stored.is_empty() {
+        if folder.join(stored).is_file() {
+            return check(stored);
         }
-    } else if let (Some(parent), Some(last)) = (candidate.parent(), candidate.file_name()) {
-        if let Some(file) = only_file_named(parent, &last.to_string_lossy()) {
-            return check(&rel_of(&file));
+        // A path stored relative to the repository's top folder.
+        if let Some(top) = repository_root(folder).ok().map(|top| top.join(stored)).filter(|p| p.is_file()) {
+            return check(&top.to_string_lossy());
+        }
+        let aliased = apply_manifest_alias(&manifest_path_aliases(folder), stored);
+        let candidate = folder.join(aliased.as_deref().unwrap_or(stored));
+        if candidate.is_file() {
+            return check(&rel_of(&candidate));
+        }
+        let named = if candidate.is_dir() {
+            let named = files_named(&candidate, component);
+            let index = files_named(&candidate, "index");
+            if named.len() == 1 || (index.len() != 1 && !named.is_empty()) {
+                named
+            } else {
+                index
+            }
+        } else if let (Some(parent), Some(last)) = (candidate.parent(), candidate.file_name()) {
+            files_named(parent, &last.to_string_lossy())
+        } else {
+            Vec::new()
+        };
+        match named.as_slice() {
+            [one] => return check(&rel_of(one)),
+            [] => {}
+            more => several = more.iter().map(|p| rel_of(p)).collect(),
         }
     }
-    match find_component_source(folder, component) {
-        Ok(found) => check(&found),
-        Err(_) => Err(format!(
-            "Statecraft could not find the source file for {component} on this computer. The design system's YAML names `{stored}`. \
-             To set the file, run `statecraft component edit` for {component} with `--source <path>`."
-        )),
+    let matches = component_source_matches(folder, component).map(|(_, m)| m).unwrap_or_default();
+    match matches.as_slice() {
+        [one] => return check(one),
+        [] => {}
+        more => several = more.to_vec(),
+    }
+    if !several.is_empty() {
+        return Err(format!(
+            "Statecraft found more than one file that could be the source of {component}: {}. {set_source}",
+            several.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if stored.is_empty() {
+        Err(format!(
+            "Statecraft could not find the source file for {component} on this computer. \
+             The design system does not record which file it is in. {set_source}"
+        ))
+    } else {
+        Err(format!(
+            "Statecraft could not find the source file for {component} on this computer. \
+             The design system's YAML names `{stored}`. {set_source}"
+        ))
     }
 }
 
@@ -522,6 +563,63 @@ mod tests {
             );
         }
         assert!(check_component_source(&root, "src/components/Button.tsx").is_ok());
+    }
+
+    /// A repository whose `statecraft.yaml` has its entry in `src`, so the
+    /// search by name looks there.
+    fn repo_with_manifest(files: &[&str]) -> (tempfile::TempDir, PathBuf) {
+        let (d, root) = repo();
+        let root = root.canonicalize().unwrap();
+        fs::write(
+            root.join("statecraft.yaml"),
+            "name: T\nslug: t\nsource:\n  live: true\nbuild:\n  framework: react\n  entry: src/index.ts\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/index.ts"), "").unwrap();
+        for f in files {
+            fs::create_dir_all(root.join(f).parent().unwrap()).unwrap();
+            fs::write(root.join(f), "").unwrap();
+        }
+        (d, root)
+    }
+
+    #[test]
+    fn an_edit_with_no_recorded_path_is_found_by_the_component_name() {
+        let (_d, root) = repo_with_manifest(&[]);
+        assert_eq!(resolve_component_source(&root, "Button", "").unwrap(), "src/components/Button.tsx");
+        let err = resolve_component_source(&root, "Card", "").unwrap_err();
+        assert_eq!(
+            err,
+            "Statecraft could not find the source file for Card on this computer. \
+             The design system does not record which file it is in. \
+             To set the file, run `statecraft component edit` for Card with `--source <path>`."
+        );
+    }
+
+    #[test]
+    fn a_source_file_that_does_not_exist_is_refused() {
+        let (_d, root) = repo_with_manifest(&[]);
+        let err = resolve_component_source(&root, "Card", "src/components/Card.tsx").unwrap_err();
+        assert!(err.starts_with("Statecraft could not find the source file for Card on this computer."), "{err}");
+        assert!(err.contains("`src/components/Card.tsx`"), "{err}");
+        assert!(matches!(
+            check_component_source(&root, "src/components/Card.tsx"),
+            Err(SourceRefusal::Missing { .. })
+        ));
+    }
+
+    #[test]
+    fn two_files_named_after_the_component_are_reported_as_a_choice() {
+        let (_d, root) = repo_with_manifest(&["src/widgets/Toggle.vue", "src/widgets/Toggle.ts"]);
+        let want = "Statecraft found more than one file that could be the source of Toggle: \
+                    `src/widgets/Toggle.ts`, `src/widgets/Toggle.vue`. \
+                    To set the file, run `statecraft component edit` for Toggle with `--source <path>`.";
+        assert_eq!(resolve_component_source(&root, "Toggle", "src/widgets/Toggle").unwrap_err(), want);
+        assert_eq!(resolve_component_source(&root, "Toggle", "").unwrap_err(), want);
+        // In a folder named after the component with no index file.
+        let (_d2, root2) = repo_with_manifest(&["src/Toggle/Toggle.vue", "src/Toggle/Toggle.ts"]);
+        let err = resolve_component_source(&root2, "Toggle", "src/Toggle").unwrap_err();
+        assert!(err.contains("`src/Toggle/Toggle.ts`, `src/Toggle/Toggle.vue`"), "{err}");
     }
 
     #[test]

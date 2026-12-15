@@ -32,7 +32,7 @@ export function buildExportSystemPrompt(opts: {
   // flattening artifacts, and this extends the same instinct across files.
   const setClause = opts.componentSet?.components.length
     ? ` THIS RUN COVERS SEVERAL COMPONENTS AT ONCE, all from ${opts.componentSet.dsName}: ` +
-      `${opts.componentSet.components.map((c) => `${c.name} (${c.sourcePath})`).join(', ')}. ` +
+      `${opts.componentSet.components.map((c) => `${c.name} (${c.sourcePath || 'source file not recorded'})`).join(', ')}. ` +
       'They were edited together and land together, as ONE change — frames are grouped by component, ' +
       'so read each component against its own frames and do not carry one component\'s change into another ' +
       'unless its frames ask for it too. If the same edit genuinely appears in several, apply it to each.'
