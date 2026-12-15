@@ -93,7 +93,7 @@ pub struct BundleArtifacts {
 /// build driver records it in `<scratch>/package-exports.json`. The editor
 /// does not offer to edit such a component, because its source is not in the
 /// repository.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageExport {
     pub name: String,
     pub package: String,

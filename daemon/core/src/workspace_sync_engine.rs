@@ -86,6 +86,9 @@ pub struct KnownDs {
     /// rows that predate the column; readers treat that as React. Drives
     /// the framework-specific wording in `_reference.md`.
     pub framework: Option<String>,
+    /// The row's `packageExports`: which exports the last publish recorded
+    /// as coming from an npm package. `None` when the row has none.
+    pub package_exports: Option<Vec<crate::importer::bundler::PackageExport>>,
 }
 
 /// In-flight validation tasks keyed by slug. We abort the previous task
@@ -684,12 +687,18 @@ impl WorkspaceSyncEngine {
     /// can tell "the hash on the server is one we just published" from
     /// "another daemon overwrote our publish" — see
     /// `detect_foreign_publish` in `pull_and_apply`.
-    pub fn record_local_publish(&self, slug: &str, published: PublishedBundle) {
+    pub fn record_local_publish(
+        &self,
+        slug: &str,
+        published: PublishedBundle,
+        package_exports: Vec<crate::importer::bundler::PackageExport>,
+    ) {
         lock_recover(&self.last_self_published)
             .insert(slug.to_string(), published.js_hash.clone());
         let mut k = lock_recover(&self.known);
         if let Some(existing) = k.get_mut(slug) {
             existing.published_bundle = Some(published);
+            existing.package_exports = Some(package_exports);
             // Clear any prior contention flag — we just published, so
             // we're definitively the most recent publisher right now.
             existing.foreign_publish_observed_at = None;
@@ -1467,6 +1476,7 @@ impl WorkspaceSyncEngine {
                     published_bundle: row.published_bundle.clone(),
                     foreign_publish_observed_at,
                     framework: row.framework.clone(),
+                    package_exports: row.package_exports.clone(),
                 },
             );
             any_changed = true;

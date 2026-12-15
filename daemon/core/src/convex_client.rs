@@ -2689,6 +2689,11 @@ pub struct DesignSystemRow {
     /// column was added.
     #[serde(rename = "bundleExports", default)]
     pub bundle_exports: Option<Vec<String>>,
+    /// Exports the last publish recorded as coming from an npm package. A
+    /// build compares its own record with this, so a changed record is
+    /// published even when the bundle bytes are the same.
+    #[serde(rename = "packageExports", default)]
+    pub package_exports: Option<Vec<crate::importer::bundler::PackageExport>>,
     /// `'ci'` if the manifest was last pushed by `statecraft publish`;
     /// `'web'` (or absent, which the editor treats as `'web'`) for rows
     /// edited through the workspace's design-systems page.

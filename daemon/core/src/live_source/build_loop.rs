@@ -434,7 +434,12 @@ pub async fn run_live_build(
 
     let js_matches = Some(&js_hash) == prev_js_hash.as_ref();
     let css_matches = css_hash == prev_css_hash;
-    if js_matches && css_matches {
+    // The record of npm components is published with the bundle. A build
+    // with the same bytes but a new record, such as the first build by a
+    // newer Statecraft, publishes it.
+    let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
+    let exports_match = same_package_exports(&package_exports, known.package_exports.as_deref().unwrap_or_default());
+    if js_matches && css_matches && exports_match {
         info!(
             "[ws:{}] local build no-op: slug={slug} hash={js_hash} (skipping upload)",
             engine.workspace_id
@@ -511,7 +516,6 @@ pub async fn run_live_build(
     // A code-split one uploads its whole dist/ tree so the `/api/ds-assets/`
     // route can serve it under one base.
     let client = engine.client();
-    let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
     let package_exports_ref = package_exports.as_slice();
     let (ds_id, js_hash_ref, css_hash_ref, exports_ref) =
         (known.id.as_str(), js_hash.as_str(), css_hash.as_deref(), bundle_exports.as_slice());
@@ -597,6 +601,7 @@ pub async fn run_live_build(
             publisher_kind: Some("desktop".to_string()),
             publisher_token_id: None,
         },
+        package_exports.clone(),
     );
 
     // Stamp the build marker so resume-on-startup can detect "nothing
@@ -1229,8 +1234,37 @@ fn build_marker_path(scratch: &Path) -> PathBuf {
 
 pub fn write_build_marker(scratch: &Path, max_mtime_ms: u128) -> std::io::Result<()> {
     fs::create_dir_all(scratch)?;
-    let body = serde_json::json!({ "maxMtimeMs": max_mtime_ms.to_string() }).to_string();
+    let body = serde_json::json!({
+        "maxMtimeMs": max_mtime_ms.to_string(),
+        // A newer Statecraft can record more from a build, such as which
+        // components come from npm packages. Resume rebuilds when this
+        // differs, so an update takes effect without a save.
+        "statecraftVersion": env!("CARGO_PKG_VERSION"),
+    })
+    .to_string();
     fs::write(build_marker_path(scratch), body)
+}
+
+/// Whether the last build was made by this version of Statecraft.
+fn built_by_this_version(scratch: &Path) -> bool {
+    fs::read(build_marker_path(scratch))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|v| v.get("statecraftVersion").and_then(|s| s.as_str()).map(|s| s == env!("CARGO_PKG_VERSION")))
+        .unwrap_or(false)
+}
+
+/// Whether two records of npm components hold the same exports, in any order.
+fn same_package_exports(
+    a: &[crate::importer::bundler::PackageExport],
+    b: &[crate::importer::bundler::PackageExport],
+) -> bool {
+    let key = |list: &[crate::importer::bundler::PackageExport]| {
+        let mut v: Vec<(String, String)> = list.iter().map(|e| (e.name.clone(), e.package.clone())).collect();
+        v.sort();
+        v
+    };
+    key(a) == key(b)
 }
 
 fn read_build_marker(scratch: &Path) -> Option<u128> {
@@ -1299,7 +1333,7 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
         let current = max_mtime_under(&entry.repo_root);
         let marker = read_build_marker(&scratch);
         let needs_rebuild = match (current, marker) {
-            (Some(now), Some(prev)) => now > prev,
+            (Some(now), Some(prev)) => now > prev || !built_by_this_version(&scratch),
             (Some(_), None) => true, // never built before
             (None, _) => false,      // empty repo? skip
         };
@@ -1325,6 +1359,28 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_marker_from_another_version_asks_for_a_rebuild() {
+        let scratch = tempfile::tempdir().unwrap();
+        assert!(!built_by_this_version(scratch.path()), "no marker");
+        // A marker an older Statecraft wrote has no version.
+        fs::write(build_marker_path(scratch.path()), r#"{"maxMtimeMs":"5"}"#).unwrap();
+        assert!(!built_by_this_version(scratch.path()));
+        assert_eq!(read_build_marker(scratch.path()), Some(5));
+        write_build_marker(scratch.path(), 7).unwrap();
+        assert!(built_by_this_version(scratch.path()));
+        assert_eq!(read_build_marker(scratch.path()), Some(7));
+    }
+
+    #[test]
+    fn package_exports_records_compare_in_any_order() {
+        use crate::importer::bundler::PackageExport;
+        let e = |name: &str| PackageExport { name: name.into(), package: "@usememos/ui".into() };
+        assert!(same_package_exports(&[e("Button"), e("Input")], &[e("Input"), e("Button")]));
+        assert!(!same_package_exports(&[e("Button")], &[]));
+        assert!(same_package_exports(&[], &[]));
+    }
 
     /// A Convex server that answers every mutation with success and keeps
     /// each request body.
