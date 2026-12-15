@@ -2202,7 +2202,8 @@ fn inline_mcp_config(statecraft_cmd: &str, folder: &Path, confine: Option<&Path>
 fn permission_rule_path(path: &Path) -> String {
     let mut out = String::new();
     for c in path.display().to_string().chars() {
-        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+        // On Windows `\\` separates folders, so it stays as it is there.
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}') || (c == '\\' && !cfg!(windows)) {
             out.push('\\');
         }
         out.push(c);
@@ -3347,6 +3348,8 @@ struct PendingActivity {
     failed: String,
     /// The text when the agent's permission rules refused the call.
     refused: String,
+    /// The text when the run ended before the call returned.
+    unfinished: String,
     icon: Option<&'static str>,
     /// The entry listed while the call runs, for a long call.
     running_id: Option<String>,
@@ -3465,6 +3468,7 @@ fn wait_for_tool_result(
         push_activity(snap, tracker, "tool", done, None, icon);
         return;
     };
+    let running_text = running.clone();
     let running_id = running.map(|text| {
         let at = now_ms();
         snap.updated_at_ms = at;
@@ -3481,13 +3485,30 @@ fn wait_for_tool_result(
     });
     tracker.next_seq += 1;
     let seq = tracker.next_seq;
+    let unfinished = unfinished_text(running_text.as_deref(), &failed);
     tracker
         .pending_activities
-        .insert(id.to_string(), PendingActivity { seq, done, failed, refused, icon, running_id });
+        .insert(id.to_string(), PendingActivity { seq, done, failed, refused, unfinished, icon, running_id });
 }
 
-/// Set the entry for a finished call: the running entry when there is one,
-/// else a new entry. Returns the entry's id.
+/// "Did not finish: update src/Button.tsx", from the text listed while the
+/// call ran, else from the text for a failure ("Could not update …").
+fn unfinished_text(running: Option<&str>, failed: &str) -> String {
+    let what = match running {
+        Some(running) => running.strip_prefix("Running ").unwrap_or(running).to_string(),
+        None => failed.strip_prefix("Could not ").unwrap_or(failed).to_string(),
+    };
+    let mut chars = what.chars();
+    let what = match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect::<String>(),
+        None => what,
+    };
+    format!("Did not finish: {what}")
+}
+
+/// List a finished call. Calls are listed in the order they end: the entry
+/// shown while a long call ran is removed, and the finished entry goes at the
+/// end. Returns the entry's id.
 fn settle_tool_activity(
     snap: &mut LocalAgentRunSnapshot,
     tracker: &mut StreamTracker,
@@ -3495,15 +3516,8 @@ fn settle_tool_activity(
     text: String,
     detail: Option<String>,
 ) -> Option<String> {
-    let at = now_ms();
     if let Some(running) = entry.running_id.as_deref() {
-        if let Some(a) = snap.activities.iter_mut().find(|a| a.id == running) {
-            a.text = text;
-            a.detail = detail;
-            a.at = at;
-            snap.updated_at_ms = at;
-            return Some(running.to_string());
-        }
+        snap.activities.retain(|a| a.id != running);
     }
     push_activity(snap, tracker, "tool", text, detail, entry.icon);
     snap.activities.last().map(|a| a.id.clone())
@@ -3516,6 +3530,7 @@ fn finish_tool_activity(
     tracker: &mut StreamTracker,
     call_id: &str,
     is_error: bool,
+    refused: bool,
     result_text: &str,
 ) {
     let Some(entry) = tracker.pending_activities.remove(call_id) else {
@@ -3526,6 +3541,10 @@ fn finish_tool_activity(
         return;
     }
     let detail = failure_detail(result_text);
+    if refused {
+        settle_tool_activity(snap, tracker, &entry, entry.refused.clone(), detail);
+        return;
+    }
     if let Some(activity_id) = settle_tool_activity(snap, tracker, &entry, entry.failed.clone(), detail) {
         tracker.failed_activities.insert(call_id.to_string(), (activity_id, entry.refused.clone()));
     }
@@ -3548,13 +3567,32 @@ fn apply_permission_denials(snap: &mut LocalAgentRunSnapshot, tracker: &mut Stre
         let Some(call_id) = denial.get("tool_use_id").and_then(Value::as_str) else {
             continue;
         };
-        let Some((activity_id, refused)) = tracker.failed_activities.get(call_id) else {
+        let Some((activity_id, refused)) = tracker.failed_activities.remove(call_id) else {
             continue;
         };
-        if let Some(a) = snap.activities.iter_mut().find(|a| &a.id == activity_id) {
-            a.text = refused.clone();
+        if let Some(a) = snap.activities.iter_mut().find(|a| a.id == activity_id) {
+            a.text = refused;
         }
     }
+    // The last event: no later one names a refusal.
+    tracker.failed_activities.clear();
+}
+
+/// The calls Claude Code's permission rules refused, from `tool_result_meta`
+/// on a result line: `{"id": …, "permission_decision": {"decision": "reject"}}`.
+fn refused_call_ids(val: &Value) -> Vec<&str> {
+    val.get("tool_result_meta")
+        .and_then(Value::as_array)
+        .map(|meta| {
+            meta.iter()
+                .filter(|m| {
+                    m.get("permission_decision").and_then(|d| d.get("decision")).and_then(Value::as_str)
+                        == Some("reject")
+                })
+                .filter_map(|m| m.get("id").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The run ended (finished, cancelled or crashed) with calls still waiting
@@ -3564,13 +3602,13 @@ fn list_unfinished_calls(snap: &mut LocalAgentRunSnapshot, tracker: &mut StreamT
     let mut left: Vec<PendingActivity> = tracker.pending_activities.drain().map(|(_, e)| e).collect();
     left.sort_by_key(|e| e.seq);
     for entry in left {
-        let text = entry.failed.clone();
+        let text = entry.unfinished.clone();
         settle_tool_activity(
             snap,
             tracker,
             &entry,
             text,
-            Some("Did not finish. The run ended before this call returned, so it may have changed files.".to_string()),
+            Some("The run ended before this call returned, so it may have changed files.".to_string()),
         );
     }
 }
@@ -4232,6 +4270,7 @@ fn apply_claude_stream_line(
             }
         }
         "user" => {
+            let refused_ids = refused_call_ids(&val);
             if let Some(content) = val
                 .get("message")
                 .and_then(|m| m.get("content"))
@@ -4254,7 +4293,8 @@ fn apply_claude_stream_line(
                         let call_id = block.get("tool_use_id").and_then(Value::as_str);
                         let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                         if let Some(id) = call_id {
-                            finish_tool_activity(snap, tracker, id, is_error, &text);
+                            let refused = is_error && refused_ids.contains(&id);
+                            finish_tool_activity(snap, tracker, id, is_error, refused, &text);
                         }
                         let pending = call_id.and_then(|id| tracker.pending_calls.remove(id));
                         if let Some((name, input_failed)) = pending {
@@ -4398,7 +4438,7 @@ fn apply_codex_stream_line(
                             .unwrap_or(&text)
                             .to_string();
                         if let Some(id) = item_id {
-                            finish_tool_activity(snap, tracker, id, is_error, &reason);
+                            finish_tool_activity(snap, tracker, id, is_error, false, &reason);
                         }
                         apply_tool_result(snap, tracker, tool, input_failed, is_error, structured, &text);
                     }
@@ -4484,7 +4524,7 @@ fn apply_codex_stream_line(
                     // The last line of the command's output says why it failed.
                     let output = item.get("aggregated_output").and_then(Value::as_str).unwrap_or("");
                     let last_line = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-                    finish_tool_activity(snap, tracker, id, failed, last_line);
+                    finish_tool_activity(snap, tracker, id, failed, false, last_line);
                 }
                 _ => {}
             }
@@ -5053,10 +5093,10 @@ mod tests {
         let (before_result, result) = CLAUDE_WRITE_REFUSED.trim_end().rsplit_once('\n').unwrap();
         feed_claude(&mut snap, &mut tracker, root, before_result);
         let reason = Some("File is in a directory that is denied by your permission settings.");
-        // Until the last event, the refusal reads as a failure with its real error.
+        // `tool_result_meta` on the result line marks the refusal at once.
         assert_eq!(
             tool_activities(&snap),
-            vec![("Updated src/ok.txt", None), ("Could not update node_modules/pkg/a.txt", reason)]
+            vec![("Updated src/ok.txt", None), ("Could not update node_modules/pkg/a.txt: not allowed", reason)]
         );
         apply_claude_stream_line(&mut snap, &mut tracker, root, result);
         assert_eq!(
@@ -5130,6 +5170,38 @@ mod tests {
         assert_eq!(snap.state, LocalAgentRunState::Running);
         assert_eq!(snap.error, None);
         assert_eq!(snap.activities.last().unwrap().detail.as_deref(), Some("Claude Code exited with code 1."));
+    }
+
+    /// Without `tool_result_meta`, the refusal reads as a failure with its
+    /// real error until `permission_denials` in the last event names it.
+    #[test]
+    fn a_refusal_without_result_meta_is_read_from_the_last_event() {
+        let root = Path::new("/private/tmp/sc-perm [x]/app");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::ComponentEdits);
+        let mut tracker = StreamTracker::default();
+        let without_meta: Vec<String> = CLAUDE_WRITE_REFUSED
+            .lines()
+            .map(|l| {
+                let mut v: Value = serde_json::from_str(l).unwrap();
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("tool_result_meta");
+                }
+                v.to_string()
+            })
+            .collect();
+        let (result, before) = without_meta.split_last().unwrap();
+        feed_claude(&mut snap, &mut tracker, root, &before.join("\n"));
+        let reason = Some("File is in a directory that is denied by your permission settings.");
+        assert_eq!(
+            tool_activities(&snap),
+            vec![("Updated src/ok.txt", None), ("Could not update node_modules/pkg/a.txt", reason)]
+        );
+        apply_claude_stream_line(&mut snap, &mut tracker, root, result);
+        assert_eq!(
+            tool_activities(&snap),
+            vec![("Updated src/ok.txt", None), ("Could not update node_modules/pkg/a.txt: not allowed", reason)]
+        );
+        assert!(tracker.failed_activities.is_empty());
     }
 
     #[test]
@@ -5215,10 +5287,10 @@ mod tests {
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w1","name":"Write","input":{"file_path":"/tmp/acme/src/Button.tsx","content":"x"}},{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"npm run build"}}]}}"#,
         );
         list_unfinished_calls(&mut snap, &mut tracker);
-        let note = Some("Did not finish. The run ended before this call returned, so it may have changed files.");
+        let note = Some("The run ended before this call returned, so it may have changed files.");
         assert_eq!(
             tool_activities(&snap),
-            vec![("Command `npm run build` failed", note), ("Could not update src/Button.tsx", note)]
+            vec![("Did not finish: update src/Button.tsx", note), ("Did not finish: `npm run build`", note)]
         );
         assert!(tracker.pending_activities.is_empty());
     }
@@ -5282,9 +5354,9 @@ mod tests {
         assert_eq!(
             tool_activities(&snap),
             vec![
+                ("Could not read missing.tsx", Some("File does not exist.")),
                 ("Command `npm test` failed", Some("Exit code 1 npm ERR! missing script: test")),
                 ("Publishing did not finish", Some("The build failed.")),
-                ("Could not read missing.tsx", Some("File does not exist.")),
             ]
         );
     }
