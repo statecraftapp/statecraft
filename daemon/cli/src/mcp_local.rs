@@ -165,6 +165,11 @@ pub fn local_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "description": "Clear pending visual component edits on this design system after publishing (defaults to false; set to true only after porting pending component edits into the repository source files)."
                     },
+                    "clearPendingEditsFor": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Clear only the pending edits for these component names after publishing. Use it when some edits were ported and others were not: the others stay pending. Takes the place of `clearPendingEdits`."
+                    },
                     "runId": {
                         "type": "string",
                         "description": "The import run from `start_design_system_import`. Required for a new import: publishing only works once `wait_for_user` says the user pressed Publish. Leave it out when republishing an existing design system."
@@ -1560,10 +1565,7 @@ async fn run_publish_tool(
         .get("allowRenderFailures")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let clear_pending_edits = args
-        .get("clearPendingEdits")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (clear_pending_edits, clear_only) = pending_edits_to_clear(args);
 
     let manifest_abs = resolve_manifest_path(raw_manifest)?;
     let workspace = resolve_target_workspace(client, workspace_hint).await?;
@@ -1766,11 +1768,12 @@ async fn run_publish_tool(
 
     let mut cleared_pending: Vec<String> = Vec::new();
     if clear_pending_edits {
+        let mut clear_args = json!({ "designSystemId": ds_id });
+        if let Some(names) = &clear_only {
+            clear_args["componentNames"] = json!(names);
+        }
         if let Ok(resp) = client
-            .mutation(
-                "componentEdits:clearAllForDesignSystem",
-                json!({ "designSystemId": ds_id }),
-            )
+            .mutation("componentEdits:clearAllForDesignSystem", clear_args)
             .await
         {
             if let Some(arr) = resp.get("cleared").and_then(Value::as_array) {
@@ -2196,6 +2199,25 @@ build:
 ```
 "##;
 
+/// Which pending edits `publish_local_design_system` clears: whether to clear
+/// any, and the component names when `clearPendingEditsFor` limits it.
+/// `clearPendingEditsFor` takes the place of `clearPendingEdits`.
+fn pending_edits_to_clear(args: &Value) -> (bool, Option<Vec<String>>) {
+    let only: Option<Vec<String>> = args.get("clearPendingEditsFor").and_then(Value::as_array).map(|names| {
+        names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned)
+            .collect()
+    });
+    match only {
+        Some(names) => (!names.is_empty(), Some(names)),
+        None => (args.get("clearPendingEdits").and_then(Value::as_bool).unwrap_or(false), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2213,6 +2235,17 @@ components:
   - label: Divider
     tagName: Divider
 "#;
+
+    #[test]
+    fn publish_clears_only_the_named_pending_edits_when_given() {
+        assert_eq!(pending_edits_to_clear(&json!({})), (false, None));
+        assert_eq!(pending_edits_to_clear(&json!({ "clearPendingEdits": true })), (true, None));
+        assert_eq!(
+            pending_edits_to_clear(&json!({ "clearPendingEdits": true, "clearPendingEditsFor": ["Button", " Card "] })),
+            (true, Some(vec!["Button".to_string(), "Card".to_string()]))
+        );
+        assert_eq!(pending_edits_to_clear(&json!({ "clearPendingEdits": true, "clearPendingEditsFor": [] })), (false, Some(vec![])));
+    }
 
     #[test]
     fn a_failed_publish_sends_no_home_folder_or_repository_path() {

@@ -195,13 +195,21 @@ export const revertToLive = mutation({
  *   frames, version history and comments all go.
  */
 export const clearAllForDesignSystem = mutation({
-  args: { designSystemId: v.id('designSystems') },
-  handler: async (ctx, { designSystemId }) => {
+  args: {
+    designSystemId: v.id('designSystems'),
+    /**
+     * Clear only the edits for these components. A local run that skipped
+     * some edits passes the ones it ported, so the skipped ones and any edit
+     * made during the run stay pending.
+     */
+    componentNames: v.optional(v.array(v.string())),
+  },
+  handler: async (ctx, { designSystemId, componentNames }) => {
     const ds = await ctx.db.get(designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     await requireMembership(ctx, ds!.workspaceId, 'editor');
 
-    const projects = await pendingEditProjects(ctx, designSystemId, ds!.workspaceId);
+    const projects = editsNamed(await pendingEditProjects(ctx, designSystemId, ds!.workspaceId), componentNames);
     const cleared = projects.map((p) => p.componentContext!.componentName).sort();
     for (const p of projects) await deleteProjectCascade(ctx, p._id);
     // The preview described exactly these edits, so it goes with them.
@@ -362,6 +370,19 @@ export const describeRevertImpact = query({
     return { designSystemName: ds.name, components };
   },
 });
+
+/**
+ * The edits among `projects` for the components in `names`, or all of them
+ * when `names` is not given.
+ */
+export function editsNamed<P extends { componentContext?: { componentName: string } }>(
+  projects: P[],
+  names: readonly string[] | undefined,
+): P[] {
+  if (!names) return projects;
+  const wanted = new Set(names.map((n) => n.trim()));
+  return projects.filter((p) => p.componentContext && wanted.has(p.componentContext.componentName));
+}
 
 /**
  * The catalog entry whose specimens seed a component project named `name`.
