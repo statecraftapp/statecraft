@@ -196,11 +196,11 @@ export async function processComponentImportRun(
     const located = await locateComponentSource(source, run.componentName);
     if (!located) {
       await fail(client, serviceToken, runId, turnIndex, 'component_not_found',
-        `Couldn't find the source for "${run.componentName}" in ${
+        `Statecraft cannot find the source of ${run.componentName} in ${
           run.repoSource.kind === 'folder'
             ? `the folder you selected${run.repoSource.label ? ` (${run.repoSource.label})` : ''}`
             : `${run.repoSource.repo}${sourceFolder ? ` (folder ${sourceFolder})` : ''}`
-        }. It may be defined somewhere Statecraft can't see, or exported under a different name.`);
+        }. It may come from an npm package. No files in your repository were changed.`);
       return;
     }
     // `located.path` is relative to the source. The run and the project
