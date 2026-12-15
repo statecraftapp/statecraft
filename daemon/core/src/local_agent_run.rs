@@ -1514,9 +1514,13 @@ pub fn start(
         )
         .await;
         if let (Some(copy), Some((snapshot, on_update, cancel_rx))) = (copy, after_copy) {
-            // The copy is deleted when this returns, whatever the outcome.
-            if out.state != LocalAgentRunState::Running {
+            // The copy is deleted when this returns. A copy that holds
+            // changes goes to review, even when the agent ended with an error.
+            if !copy_goes_to_review(out.state, &copy) {
                 return out;
+            }
+            if out.state == LocalAgentRunState::Failed {
+                review_after_agent_error(&snapshot, on_update.as_ref());
             }
             return finish_handoff_copy(
                 copy,
@@ -1641,6 +1645,41 @@ fn note_skipped_edits(snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>, on_update: O
         });
     }
     snap.updated_at_ms = at;
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+}
+
+/// Whether a handoff copy goes to review after the agent ended in `state`.
+/// A run still going does. A failed run does when the copy holds changes, so
+/// they are not deleted with it. A cancelled run does not: the user stopped
+/// it.
+fn copy_goes_to_review(state: LocalAgentRunState, copy: &HandoffCopy) -> bool {
+    match state {
+        LocalAgentRunState::Running => true,
+        LocalAgentRunState::Failed => copy.plan().is_ok_and(|plan| !plan.files.is_empty()),
+        _ => false,
+    }
+}
+
+/// The agent ended with an error but changed files in the copy. The run goes
+/// on to review, and the agent's error is listed in its activity.
+fn review_after_agent_error(snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>, on_update: Option<&OnUpdate>) {
+    let mut snap = lock_recover(snapshot);
+    let at = now_ms();
+    let error = snap.error.take();
+    snap.state = LocalAgentRunState::Running;
+    snap.updated_at_ms = at;
+    snap.activities.push(LocalAgentActivity {
+        id: "agent-error".to_string(),
+        kind: "tool".to_string(),
+        at,
+        text: "The agent stopped with an error. Review the changes it made before Statecraft writes them.".to_string(),
+        detail: error,
+        icon: Some("x".to_string()),
+    });
     let out = snap.clone();
     drop(snap);
     if let Some(cb) = on_update {
@@ -2650,6 +2689,7 @@ async fn run_cli_subprocess(
                 .unwrap_or_else(|| exit_message(&snap.client_label, exit_status));
             snap.error = Some(fallback);
         } else {
+            parser_state.diff_decides = more_steps;
             finalize_task_verdict(&mut snap, &parser_state, task_kind);
             if more_steps && snap.state == LocalAgentRunState::Succeeded {
                 snap.state = LocalAgentRunState::Running;
@@ -3172,7 +3212,10 @@ fn finalize_task_verdict(
             }
         }
         LocalAgentTaskKind::HandoffCode => {
-            if !tracker.saw_repo_write && tracker.failed_writes > 0 {
+            // A copy or a branch that Statecraft commits is judged by its
+            // diff later. Without one, a run whose every file change was
+            // refused or failed, and that ran no command, changed nothing.
+            if !tracker.diff_decides && !tracker.ran_command && !tracker.saw_repo_write && tracker.failed_writes > 0 {
                 snap.state = LocalAgentRunState::Failed;
                 snap.headline = "Agent finished without applying changes.".to_string();
                 snap.error = Some(format!(
@@ -3285,6 +3328,11 @@ struct StreamTracker {
     saw_repo_write: bool,
     /// File writes that failed or were refused.
     failed_writes: usize,
+    /// The agent ran a shell command, which may have changed files.
+    ran_command: bool,
+    /// The run's diff decides whether it changed anything: a code handoff on
+    /// a copy, or on a branch Statecraft commits.
+    diff_decides: bool,
     created_project_id: Option<String>,
     last_agent_text: Option<String>,
     last_full_text: Option<String>,
@@ -3864,6 +3912,7 @@ fn apply_tool_call(
             );
         }
         "Bash" => {
+            tracker.ran_command = true;
             let command = input
                 .and_then(|v| v.get("command"))
                 .and_then(Value::as_str)
@@ -4385,6 +4434,7 @@ fn apply_codex_stream_line(
                     push_activity(snap, tracker, "tool", text, None, Some("fileCode"));
                 }
                 "command_execution" => {
+                    tracker.ran_command = true;
                     let Some(cmd) = item.get("command").and_then(Value::as_str) else {
                         return;
                     };
@@ -5014,6 +5064,72 @@ mod tests {
             vec![("Updated src/ok.txt", None), ("Could not update node_modules/pkg/a.txt: not allowed", reason)]
         );
         assert!(tracker.saw_repo_write);
+    }
+
+    /// One failed `Edit`, then a write with Bash.
+    const EDIT_FAILED_THEN_BASH: &str = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/tmp/acme/src/App.tsx","old_string":"x","new_string":"y"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","is_error":true,"content":"<tool_use_error>String to replace not found in file.</tool_use_error>"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"sed -i '' 's/x/y/' src/App.tsx"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","content":""}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Updated App.tsx with sed.","permission_denials":[]}"#;
+
+    #[test]
+    fn a_bash_write_after_a_failed_edit_keeps_the_run_going() {
+        let root = Path::new("/tmp/acme");
+        for diff_decides in [true, false] {
+            let mut snap = blank_snapshot(LocalAgentTaskKind::HandoffCode);
+            let mut tracker = StreamTracker::default();
+            feed_claude(&mut snap, &mut tracker, root, EDIT_FAILED_THEN_BASH);
+            snap.result_text = tracker.last_full_text.clone();
+            tracker.diff_decides = diff_decides;
+            finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffCode);
+            assert_eq!(snap.state, LocalAgentRunState::Succeeded, "diff_decides {diff_decides}");
+        }
+    }
+
+    #[test]
+    fn a_copy_run_is_judged_by_its_diff_not_by_refused_writes() {
+        let root = Path::new("/private/tmp/sc-perm [x]/app");
+        let refused_only: String = CLAUDE_WRITE_REFUSED
+            .lines()
+            .filter(|l| !l.contains("toolu_01P9txjFpKKMZb8HLV9ND93H"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::HandoffCode);
+        let mut tracker = StreamTracker::default();
+        feed_claude(&mut snap, &mut tracker, root, &refused_only);
+        snap.result_text = tracker.last_full_text.clone();
+        tracker.diff_decides = true;
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffCode);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded, "the copy's diff decides next");
+    }
+
+    #[test]
+    fn a_copy_with_changes_goes_to_review_when_the_agent_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, "agent-err").unwrap();
+        assert!(!copy_goes_to_review(LocalAgentRunState::Failed, &copy), "no changes, nothing to keep");
+        std::fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
+        assert!(copy_goes_to_review(LocalAgentRunState::Failed, &copy));
+        assert!(copy_goes_to_review(LocalAgentRunState::Running, &copy));
+        assert!(!copy_goes_to_review(LocalAgentRunState::Cancelled, &copy));
+
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        {
+            let mut snap = lock_recover(&snapshot);
+            snap.state = LocalAgentRunState::Failed;
+            snap.error = Some("Claude Code exited with code 1.".into());
+        }
+        review_after_agent_error(&snapshot, None);
+        let snap = lock_recover(&snapshot);
+        assert_eq!(snap.state, LocalAgentRunState::Running);
+        assert_eq!(snap.error, None);
+        assert_eq!(snap.activities.last().unwrap().detail.as_deref(), Some("Claude Code exited with code 1."));
     }
 
     #[test]
