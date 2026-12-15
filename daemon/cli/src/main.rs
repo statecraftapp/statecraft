@@ -1847,7 +1847,9 @@ enum ComponentCmd {
     Edit {
         /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
         design_system: String,
-        /// Component name, exactly as the design system declares it.
+        /// The component's name in the code, such as `AuthNotice`: its `tagName`
+        /// in the design system's YAML. Its exact label, such as "Auth notice",
+        /// also works.
         component: String,
         /// Local checkout to read the component from. Optional for a design
         /// system this machine already has registered (`kind: live`, or a
@@ -1867,7 +1869,8 @@ enum ComponentCmd {
     Revert {
         /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
         design_system: String,
-        /// Component name.
+        /// The component's name in the code, such as `AuthNotice`, or its exact
+        /// label.
         component: String,
         /// Skip the interactive confirmation prompt.
         #[arg(long)]
@@ -5783,7 +5786,27 @@ async fn cmd_design_system_connect(
     Ok(())
 }
 
-/// The component names a design system declares, read out of its YAML.
+/// A component a design system declares in its YAML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeclaredComponent {
+    /// The name in the code, such as `AuthNotice`: the entry's `tagName`.
+    name: String,
+    /// The catalog label, such as "Auth notice". The name when there is none.
+    label: String,
+}
+
+impl DeclaredComponent {
+    /// `AuthNotice ("Auth notice")`, or the name alone when the label is the same.
+    fn describe(&self) -> String {
+        if self.label == self.name {
+            self.name.clone()
+        } else {
+            format!("{} (\"{}\")", self.name, self.label)
+        }
+    }
+}
+
+/// The components a design system declares, read out of its YAML, by name.
 ///
 /// Reads `components:` only, deliberately not the bundle's export list. A
 /// component the design system does not declare is not in the canvas palette
@@ -5793,23 +5816,62 @@ async fn cmd_design_system_connect(
 /// `components:` is a sequence of maps rather than a mapping keyed by name.
 /// See `ComponentZ` and `components: z.array(ComponentZ)` in
 /// `src/adapters/yamlSchema.ts`, the schema's only definition. The name is each
-/// entry's `label`, because that is what the design-system detail page hands to
-/// `ComponentEditControl` and therefore what is stored as
-/// `componentEdits.componentName`. Reading `tagName` here would look right on
-/// most systems and mismatch on any component whose label and tag differ.
-fn declared_component_names(yaml: &str) -> Vec<String> {
+/// entry's `tagName`, because that is what the design system page's Edit
+/// action uses (`componentTarget` in
+/// `src/components/componentEditing/componentTarget.ts`) and therefore what is
+/// stored as `componentContext.componentName`. The server finds an open
+/// component project by that name, so the CLI must use the same one.
+fn declared_components(yaml: &str) -> Vec<DeclaredComponent> {
     let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) else {
         return Vec::new();
     };
     let Some(seq) = doc.get("components").and_then(|c| c.as_sequence()) else {
         return Vec::new();
     };
-    let mut names: Vec<String> = seq
+    let mut components: Vec<DeclaredComponent> = seq
         .iter()
-        .filter_map(|c| c.get("label").and_then(|l| l.as_str()).map(str::to_string))
+        .filter_map(|c| {
+            let name = c.get("tagName").and_then(|t| t.as_str())?.to_string();
+            let label = c
+                .get("label")
+                .and_then(|l| l.as_str())
+                .filter(|l| !l.is_empty())
+                .unwrap_or(&name)
+                .to_string();
+            Some(DeclaredComponent { name, label })
+        })
         .collect();
-    names.sort();
-    names
+    components.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.label.cmp(&b.label)));
+    components
+}
+
+/// The declared component `input` names. An exact name match comes first; an
+/// exact label match is used only when no name matches. Refuses an input that
+/// matches no component, or more than one. No partial or case-insensitive
+/// matching: the result picks which project to open.
+fn resolve_declared_component<'a>(
+    declared: &'a [DeclaredComponent],
+    input: &str,
+    ds_label: &str,
+) -> Result<&'a DeclaredComponent> {
+    let by_name: Vec<&DeclaredComponent> = declared.iter().filter(|c| c.name == input).collect();
+    let matches = if by_name.is_empty() {
+        declared.iter().filter(|c| c.label == input).collect()
+    } else {
+        by_name
+    };
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => bail!(
+            "'{input}' is not a component of {ds_label}. Use one of these names: {}.",
+            declared.iter().map(DeclaredComponent::describe).collect::<Vec<_>>().join(", ")
+        ),
+        several => bail!(
+            "'{input}' matches more than one component of {ds_label}: {}. Change the \
+             design system's YAML so each component has its own name and label.",
+            several.iter().map(|c| c.describe()).collect::<Vec<_>>().join(", ")
+        ),
+    }
 }
 
 /// Where this machine keeps the design system's checkout.
@@ -5934,15 +5996,16 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
     let client = signed_in_client()?;
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
     let edits = client.list_component_edits(&ds.id).await?;
-    let declared = declared_component_names(&ds.yaml);
+    let declared = declared_components(&ds.yaml);
 
     if json {
         let rows: Vec<_> = declared
             .iter()
-            .map(|name| {
-                let edit = edits.iter().find(|e| &e.component_name == name);
+            .map(|c| {
+                let edit = edits.iter().find(|e| e.component_name == c.name);
                 serde_json::json!({
-                    "component": name,
+                    "component": c.name,
+                    "label": c.label,
                     "pending": edit.is_some(),
                     "projectSlug": edit.map(|e| e.project_slug.clone()),
                     "sourcePath": edit.map(|e| e.component_source_path.clone()),
@@ -5962,9 +6025,10 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    let width = declared.iter().map(String::len).max().unwrap_or(12);
-    for name in &declared {
-        match edits.iter().find(|e| &e.component_name == name) {
+    let shown: Vec<String> = declared.iter().map(DeclaredComponent::describe).collect();
+    let width = shown.iter().map(|s| s.chars().count()).max().unwrap_or(12);
+    for (c, name) in declared.iter().zip(&shown) {
+        match edits.iter().find(|e| e.component_name == c.name) {
             Some(edit) => println!(
                 "{:<width$}  pending edit  {}  ({})",
                 name,
@@ -5995,15 +6059,16 @@ async fn cmd_component_edit(
     let client = signed_in_client()?;
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
 
-    let declared = declared_component_names(&ds.yaml);
-    if !declared.is_empty() && !declared.iter().any(|c| c == component) {
-        bail!(
-            "'{component}' is not a component of {}/{}. Declared: {}.",
-            ws_slug,
-            ds.slug,
-            declared.join(", ")
-        );
-    }
+    // The server reuses an open project only for the same name, so a label
+    // must become the name before it is sent.
+    let declared = declared_components(&ds.yaml);
+    let component = if declared.is_empty() {
+        component
+    } else {
+        resolve_declared_component(&declared, component, &format!("{ws_slug}/{}", ds.slug))?
+            .name
+            .as_str()
+    };
 
     let repo_root = resolve_local_checkout(&ds, repo)?;
     let source_path = locate_component_source(&repo_root, component, source)?;
@@ -6075,6 +6140,15 @@ async fn cmd_component_edit(
 async fn cmd_component_revert(ds_ref: &str, component: &str, yes: bool) -> Result<()> {
     let client = signed_in_client()?;
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
+
+    let declared = declared_components(&ds.yaml);
+    let component = if declared.is_empty() {
+        component
+    } else {
+        resolve_declared_component(&declared, component, &format!("{ws_slug}/{}", ds.slug))?
+            .name
+            .as_str()
+    };
 
     let edits = client.list_component_edits(&ds.id).await?;
     if !edits.iter().any(|e| e.component_name == component) {
@@ -10986,7 +11060,7 @@ mod tests {
     /// design system and `component edit`'s unknown-name guard — which is
     /// skipped when the list is empty — never ran at all.
     #[test]
-    fn declared_component_names_reads_the_sequence_schema() {
+    fn declared_components_reads_the_sequence_schema() {
         let yaml = r#"
 slug: bazaar-244
 components:
@@ -10994,21 +11068,87 @@ components:
     tagName: AppShell
     category: Layout
     snippet: "<AppShell />"
-  - label: Badge
-    tagName: Badge
-    category: Data display
-    snippet: "<Badge />"
+  - label: Auth notice
+    tagName: AuthNotice
+    category: Feedback
+    snippet: "<AuthNotice />"
 "#;
         assert_eq!(
-            declared_component_names(yaml),
-            vec!["AppShell".to_string(), "Badge".to_string()]
+            declared_components(yaml),
+            vec![
+                DeclaredComponent { name: "AppShell".into(), label: "AppShell".into() },
+                DeclaredComponent { name: "AuthNotice".into(), label: "Auth notice".into() },
+            ]
         );
     }
 
     #[test]
-    fn declared_component_names_is_empty_without_a_components_block() {
-        assert_eq!(declared_component_names("slug: x\n"), Vec::<String>::new());
-        assert_eq!(declared_component_names("{{ not yaml"), Vec::<String>::new());
+    fn declared_components_is_empty_without_a_components_block() {
+        assert!(declared_components("slug: x\n").is_empty());
+        assert!(declared_components("{{ not yaml").is_empty());
+    }
+
+    fn memos_components() -> Vec<DeclaredComponent> {
+        declared_components(
+            r#"
+components:
+  - name: AuthNotice
+    label: Auth notice
+    tagName: AuthNotice
+  - name: ConfirmDialog
+    label: Confirm dialog
+    tagName: ConfirmDialog
+  - label: Button
+    tagName: Button
+"#,
+        )
+    }
+
+    /// The design system page's Edit action keys a component project by the
+    /// name, so `component edit AuthNotice` and the label must both reach the
+    /// same project.
+    #[test]
+    fn a_component_is_found_by_its_name_or_its_exact_label() {
+        let declared = memos_components();
+        for input in ["AuthNotice", "Auth notice"] {
+            let found = resolve_declared_component(&declared, input, "ws/memos").unwrap();
+            assert_eq!(found.name, "AuthNotice", "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_component_is_refused_with_the_names_to_use() {
+        let declared = memos_components();
+        for input in ["authnotice", "Auth", "auth notice"] {
+            let err = resolve_declared_component(&declared, input, "ws/memos").unwrap_err().to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "'{input}' is not a component of ws/memos. Use one of these names: \
+                     AuthNotice (\"Auth notice\"), Button, ConfirmDialog (\"Confirm dialog\")."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_wins_over_another_components_label() {
+        let declared = declared_components(
+            "components:\n  - label: Card\n    tagName: Panel\n  - label: Plain card\n    tagName: Card\n",
+        );
+        assert_eq!(resolve_declared_component(&declared, "Card", "ws/ds").unwrap().name, "Card");
+    }
+
+    #[test]
+    fn an_input_that_matches_several_components_is_refused() {
+        let declared = declared_components(
+            "components:\n  - label: Card\n    tagName: CardA\n  - label: Card\n    tagName: CardB\n",
+        );
+        let err = resolve_declared_component(&declared, "Card", "ws/ds").unwrap_err().to_string();
+        assert!(
+            err.starts_with("'Card' matches more than one component of ws/ds: CardA (\"Card\"), CardB (\"Card\")."),
+            "{err}"
+        );
     }
 }
 
