@@ -10866,6 +10866,7 @@ mod tests {
     fn component_edit_source_refuses_a_file_from_a_package() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        assert!(std::process::Command::new("git").arg("-C").arg(root).args(["init", "-q"]).status().unwrap().success());
         std::fs::create_dir_all(root.join("node_modules/fakeui/src")).unwrap();
         std::fs::write(root.join("node_modules/fakeui/src/Button.tsx"), "").unwrap();
         let err = locate_component_source(root, "Button", Some("node_modules/fakeui/src/Button.tsx")).unwrap_err();
@@ -10880,6 +10881,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("acme");
         std::fs::create_dir_all(&root).unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&root).args(["init", "-q"]).status().unwrap().success());
         std::fs::write(tmp.path().join("Button.tsx"), "").unwrap();
         let err = locate_component_source(&root, "Button", Some("../Button.tsx")).unwrap_err();
         assert!(err.to_string().starts_with("../Button.tsx is outside the repository at "), "{err}");
@@ -10891,6 +10893,7 @@ mod tests {
     fn component_edit_source_keeps_a_linked_workspace_package_as_its_real_path() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        assert!(std::process::Command::new("git").arg("-C").arg(root).args(["init", "-q"]).status().unwrap().success());
         std::fs::create_dir_all(root.join("packages/ui/src")).unwrap();
         std::fs::write(root.join("packages/ui/src/Button.tsx"), "").unwrap();
         std::fs::create_dir_all(root.join("node_modules")).unwrap();

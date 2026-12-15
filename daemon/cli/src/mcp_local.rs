@@ -445,16 +445,21 @@ struct ImageRequest {
 }
 
 fn parse_image_request(args: &Value) -> Result<ImageRequest> {
-    let write_root = std::env::var_os(statecraft_sync_core::local_agent_run::MCP_WRITE_ROOT_ENV)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    use statecraft_sync_core::local_agent_run::{MCP_IMAGE_ROOT_ENV, MCP_WRITE_ROOT_ENV};
+    let from_env = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let write_root = from_env(MCP_WRITE_ROOT_ENV).or_else(|| from_env(MCP_IMAGE_ROOT_ENV));
     parse_image_request_within(args, write_root.as_deref())
 }
 
-/// As [`parse_image_request`]. When Statecraft runs the agent on a copy of
-/// the user's folder, `write_root` is the copy, and `repoRoot` must be inside
-/// it. The MCP server runs outside the agent's sandbox, so this check is what
-/// stops an image being written straight into the user's folder.
+/// As [`parse_image_request`]. The MCP server runs outside the agent's
+/// sandbox, so this check is what limits where an image is written.
+///
+/// - When Statecraft started the agent, `write_root` is the run's folder, or
+///   the copy of it for a code handoff, and `repoRoot` must be inside it.
+/// - Otherwise, such as for an agent the user started, `repoRoot` must be the
+///   top folder of a git repository.
+///
+/// No image is written inside a `node_modules` folder.
 fn parse_image_request_within(args: &Value, write_root: Option<&Path>) -> Result<ImageRequest> {
     let raw_root = args
         .get("repoRoot")
@@ -472,16 +477,24 @@ fn parse_image_request_within(args: &Value, write_root: Option<&Path>) -> Result
     if !root.is_dir() || root.parent().is_none() {
         bail!("`{raw_root}` is not a repository folder.");
     }
-    if let Some(allowed) = write_root {
-        let allowed = allowed
-            .canonicalize()
-            .context("The folder this run may write to no longer exists.")?;
-        if !root.starts_with(&allowed) {
-            bail!(
-                "This run works on a copy of the repository. Pass `{}` as `repoRoot`.",
-                allowed.display()
-            );
+    match write_root {
+        Some(allowed) => {
+            let allowed = allowed
+                .canonicalize()
+                .context("The folder this run may write to no longer exists.")?;
+            if !root.starts_with(&allowed) {
+                bail!("This run may write images only in `{}`. Pass it as `repoRoot`.", allowed.display());
+            }
         }
+        None => {
+            let top = statecraft_sync_core::component_source::repository_root(&root).ok();
+            if top.as_deref() != Some(root.as_path()) {
+                bail!("`{raw_root}` is not the top folder of a git repository. Pass the repository's top folder as `repoRoot`.");
+            }
+        }
+    }
+    if root.components().any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules")) {
+        bail!("`{raw_root}` is inside a `node_modules` folder. Pass the repository's own folder as `repoRoot`.");
     }
     let list = args
         .get("images")
@@ -515,7 +528,12 @@ fn check_image_path(rel: &str) -> Result<()> {
         bail!("`{rel}` is not a repository-relative path.");
     }
     let bad_part = |p: &&str| {
-        p.is_empty() || *p == "." || *p == ".." || p.eq_ignore_ascii_case(".git") || p.starts_with('~')
+        p.is_empty()
+            || *p == "."
+            || *p == ".."
+            || p.eq_ignore_ascii_case(".git")
+            || p.eq_ignore_ascii_case("node_modules")
+            || p.starts_with('~')
     };
     if rel.split('/').any(|p| bad_part(&p)) {
         bail!("`{rel}` is not a plain path inside the repository.");
@@ -2204,6 +2222,8 @@ components:
             "~/a.png",
             "public/script.js",
             "public/noext",
+            "node_modules/pkg/logo.png",
+            "packages/ui/Node_Modules/x/a.png",
         ] {
             assert!(check_image_path(bad).is_err(), "accepted {bad}");
         }
@@ -2321,6 +2341,7 @@ components:
     #[test]
     fn handoff_image_requests_need_an_absolute_repository_folder() {
         let tmp = tempfile::tempdir().unwrap();
+        git_init(tmp.path());
         let ok = parse_image_request_within(&json!({
             "repoRoot": tmp.path().to_str().unwrap(),
             "images": [{ "storageId": "kg2", "path": "public/images/a.png" }],
@@ -2342,9 +2363,42 @@ components:
         let images = json!([{ "storageId": "kg2", "path": "public/images/a.png" }]);
         let into_user = json!({ "repoRoot": user.path().to_str().unwrap(), "images": images });
         let err = parse_image_request_within(&into_user, Some(copy.path())).err().unwrap();
-        assert!(format!("{err:#}").contains("copy"), "{err:#}");
+        assert!(format!("{err:#}").contains("may write images only in"), "{err:#}");
         let into_copy = json!({ "repoRoot": copy.path().to_str().unwrap(), "images": images });
         assert!(parse_image_request_within(&into_copy, Some(copy.path())).is_ok());
+    }
+
+    fn git_init(dir: &Path) {
+        assert!(std::process::Command::new("git").arg("-C").arg(dir).args(["init", "-q"]).status().unwrap().success());
+    }
+
+    #[test]
+    fn without_a_run_folder_images_go_only_to_the_top_of_a_git_repository() {
+        let images = json!([{ "storageId": "kg2", "path": "public/images/a.png" }]);
+        let request = |root: &Path| json!({ "repoRoot": root.to_str().unwrap(), "images": images });
+        let plain = tempfile::tempdir().unwrap();
+        let err = parse_image_request_within(&request(plain.path()), None).err().unwrap();
+        assert!(format!("{err:#}").contains("is not the top folder of a git repository"), "{err:#}");
+        let repo = tempfile::tempdir().unwrap();
+        git_init(repo.path());
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        assert!(parse_image_request_within(&request(&repo.path().join("src")), None).is_err());
+        assert!(parse_image_request_within(&request(repo.path()), None).is_ok());
+    }
+
+    #[test]
+    fn a_run_folder_limits_images_and_node_modules_is_refused() {
+        let run = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        git_init(other.path());
+        let images = json!([{ "storageId": "kg2", "path": "public/images/a.png" }]);
+        let request = |root: &Path| json!({ "repoRoot": root.to_str().unwrap(), "images": images });
+        assert!(parse_image_request_within(&request(other.path()), Some(run.path())).is_err());
+        assert!(parse_image_request_within(&request(run.path()), Some(run.path())).is_ok());
+        let pkg = run.path().join("node_modules/pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let err = parse_image_request_within(&request(&pkg), Some(run.path())).err().unwrap();
+        assert!(format!("{err:#}").contains("node_modules"), "{err:#}");
     }
 
     fn summary(ran: bool, fatal: Option<&str>, failed: &[&str]) -> RenderSummary {

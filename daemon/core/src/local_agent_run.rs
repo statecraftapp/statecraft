@@ -1333,7 +1333,8 @@ pub fn start(
     let uses_copy = task_kind == LocalAgentTaskKind::HandoffCode && task.change_request.is_none() && !is_scratch;
     let verify_command = task.verify_command.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
 
-    if external && fetch.is_none() {
+    // Component edits check their source files first, in the run's task.
+    if external && fetch.is_none() && task_kind != LocalAgentTaskKind::ComponentEdits {
         let done = open_external(
             &client_id, task_kind, workspace_ref.as_deref(), &task, &folder, is_scratch, &snapshot, on_update.as_ref(),
         )?;
@@ -1390,6 +1391,17 @@ pub fn start(
             drop(snap);
             if let Some(cb) = on_update.as_ref() {
                 cb(&out);
+            }
+        }
+        if task_kind == LocalAgentTaskKind::ComponentEdits {
+            if let Err(why) = check_component_edit_sources(&folder, task.design_system_id.as_deref()).await {
+                return finish_snapshot(
+                    &snap_for_task,
+                    on_update.as_ref(),
+                    LocalAgentRunState::Failed,
+                    "Statecraft did not start the agent.".to_string(),
+                    Some(why),
+                );
             }
         }
         if external {
@@ -1501,6 +1513,52 @@ pub fn start(
 }
 
 type OnUpdate = Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>;
+
+/// Check, before a component edits run starts, that the folder is inside a git
+/// repository and that every pending edit names a file the agent may edit
+/// ([`crate::component_source::check_component_source`]). The server cannot
+/// see this computer's files, and a path stored from the design system page
+/// was never checked. Returns why the run cannot start.
+async fn check_component_edit_sources(folder: &Path, design_system_id: Option<&str>) -> std::result::Result<(), String> {
+    crate::component_source::repository_root(folder).map_err(|e| e.to_string())?;
+    let Some(ds_id) = design_system_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let client = signed_in_client().ok_or_else(|| {
+        "This computer is not signed in to Statecraft, so the pending component edits could not be checked. \
+         Sign in and start the run again."
+            .to_string()
+    })?;
+    let edits = client
+        .list_component_edits(ds_id)
+        .await
+        .map_err(|e| format!("Statecraft could not read the pending component edits: {e:#}"))?;
+    refused_component_sources(folder, &edits)
+}
+
+/// Every pending edit whose file cannot be edited, with the reason.
+fn refused_component_sources(
+    folder: &Path,
+    edits: &[crate::convex_client::ComponentEditRow],
+) -> std::result::Result<(), String> {
+    let refused: Vec<String> = edits
+        .iter()
+        .filter_map(|e| {
+            crate::component_source::check_component_source(folder, &e.component_source_path)
+                .err()
+                .map(|why| format!("{}: {why}", e.component_name))
+        })
+        .collect();
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Some pending component edits name a file that cannot be edited. Revert those edits, or start them again \
+             with `statecraft component edit --source`.\n{}",
+            refused.join("\n")
+        ))
+    }
+}
 
 /// The skipped build check of a code handoff that does not work on a copy:
 /// a pull request or merge request, or a new folder.
@@ -1954,6 +2012,11 @@ fn configure_claude_args(
 /// environment of an MCP server that is already running.
 pub const MCP_WRITE_ROOT_ENV: &str = "STATECRAFT_MCP_WRITE_ROOT";
 
+/// The environment variable that names the folder of the run `statecraft mcp`
+/// was started for. `save_handoff_images` writes only inside it. Unlike
+/// [`MCP_WRITE_ROOT_ENV`], it does not limit which tools the agent may call.
+pub const MCP_IMAGE_ROOT_ENV: &str = "STATECRAFT_MCP_IMAGE_ROOT";
+
 /// The `statecraft` MCP tools an agent may call while it works on a copy of
 /// the user's folder. They read the design or the run from Statecraft, or
 /// copy the design's images into the copy. None of them builds, installs or
@@ -1988,18 +2051,36 @@ const LOCAL_IMPORT_MCP_TOOLS: &[&str] = &[
     "design_system_guide",
 ];
 
-/// The `--mcp-config` for Claude Code. In a handoff copy, the MCP server is
-/// told which folder it may write images into.
-fn inline_mcp_config(statecraft_cmd: &str, confine: Option<&Path>) -> String {
-    let mut server = json!({
+/// The `--mcp-config` for Claude Code. The MCP server is told the run's
+/// folder, the only place it may write images. In a handoff copy, it is also
+/// told it works for a copy.
+fn inline_mcp_config(statecraft_cmd: &str, folder: &Path, confine: Option<&Path>) -> String {
+    let mut env = serde_json::Map::new();
+    env.insert(MCP_IMAGE_ROOT_ENV.to_string(), json!(confine.unwrap_or(folder).display().to_string()));
+    if let Some(copy) = confine {
+        env.insert(MCP_WRITE_ROOT_ENV.to_string(), json!(copy.display().to_string()));
+    }
+    let server = json!({
         "type": "stdio",
         "command": statecraft_cmd,
         "args": ["mcp"],
+        "env": env,
     });
-    if let Some(copy) = confine {
-        server["env"] = json!({ MCP_WRITE_ROOT_ENV: copy.display().to_string() });
-    }
     json!({ "mcpServers": { "statecraft": server } }).to_string()
+}
+
+/// `path` as it goes in a Claude Code permission rule. Claude Code reads a
+/// rule's path as a glob pattern, so a folder named `app [x]` would match
+/// `app x` and not itself. A backslash makes each glob character literal.
+fn permission_rule_path(path: &Path) -> String {
+    let mut out = String::new();
+    for c in path.display().to_string().chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Claude Code arguments for a code handoff that works on a copy of the
@@ -2015,8 +2096,10 @@ fn inline_mcp_config(statecraft_cmd: &str, confine: Option<&Path>) -> String {
 ///   than run Bash without the sandbox, and `allowUnsandboxedCommands: false`
 ///   removes the way out of it.
 fn claude_copy_args(copy: &Path) -> Vec<String> {
-    // `//` starts an absolute path in a permission rule.
-    let abs = format!("/{}", copy.display());
+    // Permission rules match real paths, so follow links in the copy's own
+    // path. `//` starts an absolute path in a permission rule.
+    let real = copy.canonicalize().unwrap_or_else(|_| copy.to_path_buf());
+    let abs = format!("/{}", permission_rule_path(&real));
     let settings = json!({
         "sandbox": {
             "enabled": true,
@@ -2053,12 +2136,14 @@ fn claude_copy_args(copy: &Path) -> Vec<String> {
 
 /// Claude Code arguments for component edits. The agent works in the user's
 /// folder with no copy, so Claude Code's own permission rules limit where it
-/// may write:
+/// may write. The area it may write in is the git repository that holds the
+/// folder, so a sibling workspace package stays editable. The run does not
+/// start in a folder outside a git repository ([`check_component_edit_sources`]).
 ///
 /// - `--restricted` ignores the user's and the repository's settings files,
 ///   which could allow writes elsewhere, and confines the file tools to the
-///   working folder.
-/// - `Edit(//<folder>/**)` is the only write rule. It covers `Write` too.
+///   working folders: the folder, and the repository with `--add-dir`.
+/// - `Edit(//<repository>/**)` is the only write rule. It covers `Write` too.
 /// - Writes inside any `node_modules` folder are denied. A file there comes
 ///   from a package: changing it changes nothing in the repository, is lost
 ///   on the next install, and can break the build. Deny rules win over the
@@ -2068,10 +2153,14 @@ fn claude_component_edit_args(folder: &Path) -> Vec<String> {
     // Permission rules match real paths, so follow links in the folder's own
     // path, such as `/tmp` on macOS.
     let real = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+    let root = crate::component_source::repository_root(&real).unwrap_or_else(|_| real.clone());
     // `//` starts an absolute path in a permission rule.
-    let abs = format!("/{}", real.display());
-    vec![
-        "--restricted".to_string(),
+    let abs = format!("/{}", permission_rule_path(&root));
+    let mut args = vec!["--restricted".to_string()];
+    if root != real {
+        args.extend(["--add-dir".to_string(), root.display().to_string()]);
+    }
+    args.extend([
         "--tools".to_string(),
         "Read,Glob,Grep,Write,Edit".to_string(),
         "--allowedTools".to_string(),
@@ -2085,7 +2174,8 @@ fn claude_component_edit_args(folder: &Path) -> Vec<String> {
         "--disallowedTools".to_string(),
         format!("Edit({abs}/node_modules/**)"),
         format!("Edit({abs}/**/node_modules/**)"),
-    ]
+    ]);
+    args
 }
 
 /// Codex arguments. A code handoff that ends in a pull request or merge
@@ -2122,8 +2212,21 @@ fn configure_codex_args(
     // write only in the folder and temporary folders. Codex's
     // `workspace-write` sandbox has no setting that makes a folder inside the
     // working folder read-only, so it can still write in `node_modules`.
+    // The git repository that holds the folder is writable too, so a sibling
+    // workspace package stays editable.
     if task_kind == LocalAgentTaskKind::ComponentEdits {
-        cmd.args(["-c", "sandbox_workspace_write.writable_roots=[]"]);
+        let real = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
+        let roots = match crate::component_source::repository_root(&real) {
+            Ok(root) if root != real => format!("[{}]", json_quote(&root.display().to_string())),
+            _ => "[]".to_string(),
+        };
+        cmd.args(["-c".to_string(), format!("sandbox_workspace_write.writable_roots={roots}")]);
+    }
+    if confine.is_none() {
+        cmd.args([
+            "-c".to_string(),
+            format!("mcp_servers.statecraft.env.{MCP_IMAGE_ROOT_ENV}={}", json_quote(&folder.display().to_string())),
+        ]);
     }
     if let Some(copy) = confine {
         let copy = copy.display().to_string();
@@ -2137,6 +2240,8 @@ fn configure_codex_args(
             "sandbox_workspace_write.writable_roots=[]".to_string(),
             "-c".to_string(),
             format!("mcp_servers.statecraft.env.{MCP_WRITE_ROOT_ENV}={}", json_quote(&copy)),
+            "-c".to_string(),
+            format!("mcp_servers.statecraft.env.{MCP_IMAGE_ROOT_ENV}={}", json_quote(&copy)),
             "-c".to_string(),
             format!("mcp_servers.statecraft.enabled_tools=[{enabled}]"),
         ]);
@@ -2274,7 +2379,8 @@ async fn run_cli_subprocess(
         // itself ran inside Claude Code works cleanly.
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .env_remove(MCP_WRITE_ROOT_ENV);
+        .env_remove(MCP_WRITE_ROOT_ENV)
+        .env(MCP_IMAGE_ROOT_ENV, confine.unwrap_or(folder));
     if let Some(copy) = confine {
         cmd.env(MCP_WRITE_ROOT_ENV, copy);
     }
@@ -2289,7 +2395,7 @@ async fn run_cli_subprocess(
     }
 
     if client_id == "claude-code" {
-        let inline_mcp = inline_mcp_config(statecraft_cmd, confine);
+        let inline_mcp = inline_mcp_config(statecraft_cmd, folder, confine);
         configure_claude_args(&mut cmd, task_kind, is_scratch, folder, confine, &inline_mcp, prompt);
     } else {
         configure_codex_args(&mut cmd, task_kind, folder, confine, prompt);
@@ -5648,11 +5754,115 @@ mod tests {
 
     #[test]
     fn the_mcp_server_is_confined_to_the_copy() {
-        let config: Value =
-            serde_json::from_str(&inline_mcp_config("statecraft", Some(Path::new("/tmp/copy")))).unwrap();
+        let config: Value = serde_json::from_str(&inline_mcp_config(
+            "statecraft",
+            Path::new("/tmp/acme"),
+            Some(Path::new("/tmp/copy")),
+        ))
+        .unwrap();
         assert_eq!(config["mcpServers"]["statecraft"]["env"][MCP_WRITE_ROOT_ENV], "/tmp/copy");
-        let open: Value = serde_json::from_str(&inline_mcp_config("statecraft", None)).unwrap();
-        assert!(open["mcpServers"]["statecraft"].get("env").is_none());
+        assert_eq!(config["mcpServers"]["statecraft"]["env"][MCP_IMAGE_ROOT_ENV], "/tmp/copy");
+    }
+
+    #[test]
+    fn the_mcp_server_writes_images_only_in_the_runs_folder() {
+        let open: Value =
+            serde_json::from_str(&inline_mcp_config("statecraft", Path::new("/tmp/acme"), None)).unwrap();
+        let env = &open["mcpServers"]["statecraft"]["env"];
+        assert_eq!(env[MCP_IMAGE_ROOT_ENV], "/tmp/acme");
+        assert!(env.get(MCP_WRITE_ROOT_ENV).is_none(), "the tools are not limited: {env}");
+        let mut cmd = Command::new("codex");
+        configure_codex_args(&mut cmd, LocalAgentTaskKind::ComponentEdits, Path::new("/tmp/acme"), None, "go");
+        assert!(
+            args_of(&cmd).contains(&format!("mcp_servers.statecraft.env.{MCP_IMAGE_ROOT_ENV}=\"/tmp/acme\"")),
+            "{:?}",
+            args_of(&cmd)
+        );
+    }
+
+    #[test]
+    fn glob_characters_in_a_folder_name_are_escaped_in_permission_rules() {
+        assert_eq!(
+            permission_rule_path(Path::new("/private/tmp/sc-perm [x]/app")),
+            r"/private/tmp/sc-perm \[x\]/app"
+        );
+        assert_eq!(permission_rule_path(Path::new("/a/b*c?{d}")), r"/a/b\*c\?\{d\}");
+        assert_eq!(permission_rule_path(Path::new("/a/app (copy)")), "/a/app (copy)");
+        let args = claude_copy_args(Path::new("/nonexistent/acme [old]"));
+        assert!(args.contains(&r"Edit(//nonexistent/acme \[old\]/**)".to_string()), "{args:?}");
+        let args = claude_component_edit_args(Path::new("/nonexistent/acme [old]"));
+        assert!(args.contains(&r"Edit(//nonexistent/acme \[old\]/node_modules/**)".to_string()), "{args:?}");
+    }
+
+    fn git_repo_with(files: &[&str]) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(tmp.path()).args(["init", "-q"]).status().unwrap().success());
+        for f in files {
+            let path = tmp.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        tmp
+    }
+
+    #[test]
+    fn component_edits_may_write_anywhere_in_the_git_repository_of_the_folder() {
+        let tmp = git_repo_with(&["packages/ui/statecraft.yaml", "packages/tokens/src/Colour.tsx"]);
+        let root = tmp.path().canonicalize().unwrap();
+        let ui = root.join("packages/ui");
+        let args = claude_component_edit_args(&ui);
+        let abs = permission_rule_path(&root);
+        assert!(args.contains(&format!("Edit(/{abs}/**)")), "{args:?}");
+        let add = args.iter().position(|a| a == "--add-dir").expect("--add-dir");
+        assert_eq!(args[add + 1], root.display().to_string());
+        let mut cmd = Command::new("codex");
+        configure_codex_args(&mut cmd, LocalAgentTaskKind::ComponentEdits, &ui, None, "go");
+        let want = format!("sandbox_workspace_write.writable_roots=[{}]", json_quote(&root.display().to_string()));
+        assert!(args_of(&cmd).contains(&want), "{:?}", args_of(&cmd));
+    }
+
+    fn edit_row(name: &str, path: &str) -> crate::convex_client::ComponentEditRow {
+        crate::convex_client::ComponentEditRow {
+            component_name: name.into(),
+            component_source_path: path.into(),
+            project_id: "p".into(),
+            project_slug: "p".into(),
+            updated_at: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_pending_edit_from_the_design_system_page_is_checked_before_the_run_starts() {
+        let tmp = git_repo_with(&["src/Button.tsx", "node_modules/@acme/fakeui/src/Card.tsx", "dist/Badge.js"]);
+        std::fs::write(tmp.path().join(".gitignore"), "dist/\n").unwrap();
+        assert_eq!(refused_component_sources(tmp.path(), &[edit_row("Button", "src/Button.tsx")]), Ok(()));
+        let err = refused_component_sources(
+            tmp.path(),
+            &[
+                edit_row("Button", "src/Button.tsx"),
+                edit_row("Card", "node_modules/@acme/fakeui/src/Card.tsx"),
+                edit_row("Badge", "dist/Badge.js"),
+                edit_row("Chip", "@acme/fakeui"),
+            ],
+        )
+        .unwrap_err();
+        let lines: Vec<&str> = err.lines().skip(1).collect();
+        assert_eq!(
+            lines[..2],
+            [
+                "Card: node_modules/@acme/fakeui/src/Card.tsx comes from a package, so it cannot be edited here. No files were changed.",
+                "Badge: dist/Badge.js is ignored by git, so it is built output and cannot be edited here. No files were changed.",
+            ]
+        );
+        assert!(lines[2].starts_with("Chip: @acme/fakeui does not exist in the repository at "), "{err}");
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_component_edits_run_does_not_start_outside_a_git_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = check_component_edit_sources(tmp.path(), None).await.unwrap_err();
+        assert!(err.ends_with("is not inside a git repository, so its files cannot be edited here. No files were changed."), "{err}");
     }
 
     #[test]
