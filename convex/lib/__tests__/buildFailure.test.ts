@@ -114,6 +114,17 @@ test('a home folder with a space in its name is removed', () => {
   assert.equal(redactHomePaths('/Users/ana copied it to dist/x.js'), '~ copied it to dist/x.js');
 });
 
+test('a home folder name of three or more words is removed whole', () => {
+  assert.equal(redactHomePaths('/Users/Ana Maria Smith/code/x.ts'), '~/code/x.ts');
+  assert.equal(redactHomePaths('C:\\Users\\Ana Maria Smith\\code\\x'), '~\\code\\x');
+  assert.equal(redactHomePaths('at /Users/Ana de Souza/code'), 'at ~/code');
+  assert.equal(redactHomePaths('at /home/José Luis García López/x'), 'at ~/x');
+  assert.equal(redactHomePaths('at /Users/ana smith/code'), 'at ~/code');
+  // Lower-case prose after a home folder is kept.
+  assert.equal(redactHomePaths('in /home/runner and node_modules/foo'), 'in ~ and node_modules/foo');
+  assert.equal(redactHomePaths('/Users/ana copied it to the dist/x.js'), '~ copied it to the dist/x.js');
+});
+
 test('credentials in URLs and named secret values are removed', () => {
   assert.equal(
     redactUrlCredentials('git clone https://x-access-token:ghs_abc@github.com/acme/ui.git'),
@@ -121,6 +132,12 @@ test('credentials in URLs and named secret values are removed', () => {
   );
   assert.equal(redactUrlCredentials('see https://registry.npmjs.org/@acme/ui'), 'see https://registry.npmjs.org/@acme/ui');
   assert.equal(redactUrlCredentials('https://user:p@ss@github.com/x'), 'https://[removed]@github.com/x');
+  assert.equal(redactUrlCredentials('https://api.x.com?email=a@b.com'), 'https://api.x.com?email=a@b.com');
+  assert.equal(redactUrlCredentials('https://api.x.com#a@b.com'), 'https://api.x.com#a@b.com');
+  assert.equal(
+    redactUrlCredentials('https://u:pw@api.x.com?email=a@b.com'),
+    'https://[removed]@api.x.com?email=a@b.com',
+  );
   assert.equal(redactValues('token s3cr3t-value-123 and 1', ['s3cr3t-value-123', '1']), 'token [removed] and 1');
   assert.equal(cleanSharedText('/Users/ana/x s3cr3t-value-123', ['s3cr3t-value-123']), '~/x [removed]');
 });

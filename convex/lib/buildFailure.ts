@@ -52,30 +52,38 @@ const STOP = `'"\`:;,()<>`;
 
 /**
  * `text` with each home folder replaced by `~`: `/Users/<name>`,
- * `/home/<name>`, `/root` and `C:\Users\<name>`. A name may be two words
- * with a space when a separator follows them, as in `/Users/Ana Smith/code`.
- * A longer run is ordinary text, as in `/home/runner and node_modules/foo`.
- * The rest of the path stays, so a reader can still find the file in their
- * own copy of the repo.
+ * `/home/<name>`, `/root` and `C:\Users\<name>`. A name with spaces counts
+ * only when a separator follows it, and it must be either two words, as in
+ * `/Users/ana smith/code`, or up to five words ending in one that starts with
+ * a capital letter, as in
+ * `/Users/Ana Maria Smith/code` or `/Users/Ana de Souza/code`. Other runs are
+ * ordinary text, as in `/home/runner and node_modules/foo`. The rest of the
+ * path stays, so a reader can still find the file in their own copy of the
+ * repo.
  */
 export function redactHomePaths(text: string): string {
   const esc = STOP.replace(/[\\\]^-]/g, '\\$&');
   const word = (sep: string) => `[^${sep}\\s${esc}]+`;
-  const name = (sep: string) => `(?:${word(sep)} ${word(sep)}(?=[${sep}])|${word(sep)})`;
+  const capitalWord = (sep: string) => `\\p{Lu}[^${sep}\\s${esc}]*`;
+  const name = (sep: string) =>
+    `(?:${word(sep)}(?: ${word(sep)}){0,3} ${capitalWord(sep)}(?=[${sep}])` +
+    `|${word(sep)} ${word(sep)}(?=[${sep}])` +
+    `|${word(sep)})`;
   return text
-    .replace(new RegExp(`(?:\\/Users|\\/home)\\/${name('/')}`, 'g'), '~')
+    .replace(new RegExp(`(?:\\/Users|\\/home)\\/${name('/')}`, 'gu'), '~')
     .replace(/(?<![\w.~])\/root(?=\/)/g, '~')
-    .replace(new RegExp(`\\b[A-Za-z]:[\\\\/]Users[\\\\/]${name('\\\\/')}`, 'gi'), '~');
+    .replace(new RegExp(`\\b[A-Za-z]:[\\\\/][Uu][Ss][Ee][Rr][Ss][\\\\/]${name('\\\\/')}`, 'gu'), '~');
 }
 
 /**
  * `text` with the user name and password of each URL removed, as in
  * `https://x-access-token:<token>@github.com/…`. Install and git errors print
  * these. The match runs to the last `@` before the host, so a password with
- * an unencoded `@` is removed whole.
+ * an unencoded `@` is removed whole. It stops at `/`, `?` and `#`, so an `@`
+ * in a query, as in `?email=a@b.com`, leaves the host alone.
  */
 export function redactUrlCredentials(text: string): string {
-  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/'"`<>]+@/gi, `$1${REMOVED}@`);
+  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#'"`<>]+@/gi, `$1${REMOVED}@`);
 }
 
 /** `text` with each of `secrets` replaced by `[removed]`. Short values are skipped. */

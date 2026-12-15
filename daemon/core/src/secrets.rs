@@ -82,7 +82,7 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
     }
     static URL_CREDENTIALS: OnceLock<Regex> = OnceLock::new();
     let re = URL_CREDENTIALS.get_or_init(|| {
-        Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/'"`<>]+@"#).expect("valid regex")
+        Regex::new(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/?#'"`<>]+@"#).expect("valid regex")
     });
     re.replace_all(&out, format!("${{1}}{REMOVED}@").as_str()).into_owned()
 }
@@ -126,6 +126,13 @@ mod tests {
     #[test]
     fn a_url_password_containing_an_at_sign_is_removed_whole() {
         assert_eq!(redact("https://user:p@ss@github.com/x", &[]), "https://[removed]@github.com/x");
+    }
+
+    #[test]
+    fn an_at_sign_in_a_query_or_fragment_keeps_the_host() {
+        assert_eq!(redact("https://api.x.com?email=a@b.com", &[]), "https://api.x.com?email=a@b.com");
+        assert_eq!(redact("https://api.x.com#a@b.com", &[]), "https://api.x.com#a@b.com");
+        assert_eq!(redact("https://u:pw@api.x.com?email=a@b.com", &[]), "https://[removed]@api.x.com?email=a@b.com");
     }
 
     #[test]
