@@ -7627,6 +7627,18 @@ async fn resolve_workspace_for_status(
     }
 }
 
+/// The build log at `log_path` on this computer, or `None` when it is not
+/// here. The server stores the path with `~` for the home folder of the
+/// computer that ran the build, which may be another member's.
+fn log_on_this_computer(log_path: &str, home: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    let path = match (log_path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        (Some(_), None) => return None,
+        (None, _) => std::path::PathBuf::from(log_path),
+    };
+    path.is_file().then_some(path)
+}
+
 fn print_status_snapshot(meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim) {
     match &meta.last_build {
         None => {
@@ -7659,7 +7671,11 @@ fn print_status_snapshot(meta: &statecraft_sync_core::convex_client::DesignSyste
                         println!("  suggestion: {sug}");
                     }
                     if let Some(log) = &err.log_path {
-                        println!("  log: {log}");
+                        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+                        match log_on_this_computer(log, home.as_deref()) {
+                            Some(path) => println!("  log: {}", path.display()),
+                            None => println!("  log: on the computer that ran the build"),
+                        }
                     }
                 }
             }
@@ -10711,6 +10727,20 @@ fn cmd_local_stack_status(json: bool) -> Result<()> {
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// Another member's log path names their home folder. It is shown only
+    /// when the file is on this computer.
+    #[test]
+    fn a_log_path_is_shown_only_when_the_log_is_on_this_computer() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("code/app/.statecraft-live-build/ui/build.log");
+        std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+        std::fs::write(&log, "x").unwrap();
+        let here = "~/code/app/.statecraft-live-build/ui/build.log";
+        assert_eq!(log_on_this_computer(here, Some(home.path())), Some(log));
+        assert_eq!(log_on_this_computer("~/elsewhere/build.log", Some(home.path())), None);
+        assert_eq!(log_on_this_computer(here, None), None);
+    }
 
     #[cfg(unix)]
     #[test]
