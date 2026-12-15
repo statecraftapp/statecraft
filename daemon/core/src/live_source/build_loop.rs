@@ -794,7 +794,7 @@ impl Shareable {
         }
     }
 
-    fn warnings(&self, warnings: &[crate::importer::BuildWarning]) -> Vec<crate::importer::BuildWarning> {
+    pub fn warnings(&self, warnings: &[crate::importer::BuildWarning]) -> Vec<crate::importer::BuildWarning> {
         warnings
             .iter()
             .map(|w| crate::importer::BuildWarning { message: self.text(&w.message), ..w.clone() })

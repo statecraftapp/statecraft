@@ -1751,11 +1751,15 @@ async fn run_publish_tool(
     }
 
     let now_ms = now_epoch_ms_f64();
+    // Every member can read the warnings, so secrets, the repository folder
+    // and this computer's home folder are removed first, as for a failure.
+    let shareable =
+        statecraft_sync_core::live_source::build_loop::Shareable::on_this_computer(&[repo_root.clone()], client);
     let status = DesignSystemStatus {
         ok: true,
         phase: "resolver".to_string(),
         errors: Vec::new(),
-        warnings: checked.warnings.clone(),
+        warnings: shareable.warnings(&checked.warnings),
         checked_at: now_ms,
         source: "daemon-watcher".to_string(),
         writer_version: Some(env!("CARGO_PKG_VERSION").to_string()),
