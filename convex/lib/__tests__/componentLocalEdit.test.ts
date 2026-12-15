@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { replacedSourcePath } from '../../componentImports';
-import { editsToClear } from '../../componentEdits';
+import { editsToClear, lastChangedAt } from '../../componentEdits';
 import { baselineFor } from '../pendingEdits';
 
 const context = { designSystemId: 'ds', componentName: 'Button', componentSourcePath: '@/components/ui/button' };
@@ -39,4 +39,10 @@ test('the baseline is dropped when --source names another file', () => {
   assert.equal(baselineFor(run, 'src/Button.tsx'), 'export const Button = 1;');
   assert.equal(baselineFor(run, 'src/ui/button.tsx'), null);
   assert.equal(baselineFor({ componentSourcePath: 'src/Button.tsx' }, 'src/Button.tsx'), null);
+});
+
+test('a component edit changed time is read from its own row, frames included', () => {
+  assert.equal(lastChangedAt({ updatedAt: 10 }), 10);
+  assert.equal(lastChangedAt({ updatedAt: 10, contentChangedAt: 25 }), 25);
+  assert.equal(lastChangedAt({ updatedAt: 30, contentChangedAt: 25 }), 30);
 });

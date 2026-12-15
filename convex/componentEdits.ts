@@ -71,17 +71,11 @@ function rowFor(project: Doc<'projects'>, changedAt?: number): ComponentEditRow 
 }
 
 /**
- * When a component edit last changed. Frame edits are appended to the
- * project's change log and do not touch the project row, so the newest log
- * entry counts too.
+ * When a component edit last changed: its row, or its frames, whichever is
+ * later. Both are whole milliseconds of server time stored on the row.
  */
-async function lastChangedAt(ctx: QueryCtx, project: Doc<'projects'>): Promise<number> {
-  const newest = await ctx.db
-    .query('yjsUpdates')
-    .withIndex('by_project', (q) => q.eq('projectId', project._id))
-    .order('desc')
-    .first();
-  return Math.max(project.updatedAt, newest?._creationTime ?? 0);
+export function lastChangedAt(project: { updatedAt: number; contentChangedAt?: number }): number {
+  return Math.max(project.updatedAt, project.contentChangedAt ?? 0);
 }
 
 /**
@@ -120,7 +114,7 @@ export const listForDesignSystem = query({
     await requireMembership(ctx, ds.workspaceId);
     const projects = await pendingEditProjects(ctx, designSystemId, ds.workspaceId);
     const rows: ComponentEditRow[] = [];
-    for (const p of projects) rows.push(rowFor(p, await lastChangedAt(ctx, p)));
+    for (const p of projects) rows.push(rowFor(p, lastChangedAt(p)));
     return rows.sort((a, b) => a.componentName.localeCompare(b.componentName));
   },
 });
@@ -234,7 +228,7 @@ export const clearAllForDesignSystem = mutation({
 
     const all = await pendingEditProjects(ctx, designSystemId, ds!.workspaceId);
     const withTimes = [];
-    for (const p of all) withTimes.push({ project: p, changedAt: await lastChangedAt(ctx, p) });
+    for (const p of all) withTimes.push({ project: p, changedAt: lastChangedAt(p) });
     const { clear, kept } = editsToClear(withTimes, components);
     const projects = clear.map((e) => e.project);
     const cleared = projects.map((p) => p.componentContext!.componentName).sort();

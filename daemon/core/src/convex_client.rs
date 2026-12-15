@@ -2512,6 +2512,15 @@ impl ConvexHttpClient {
     }
 }
 
+/// Whether a Convex error says a mutation was sent the argument `name`,
+/// which it does not declare. An older server says this of a newer option:
+/// "ArgumentValidationError: Object contains extra field `name` that is not
+/// in the validator." The argument's name must be in the error, so another
+/// validation error is not mistaken for an older server.
+pub fn is_unknown_argument_error(text: &str, name: &str) -> bool {
+    text.contains(name) && (text.contains("extra field") || text.contains("ArgumentValidationError"))
+}
+
 #[derive(Debug, Deserialize, Clone)]
 pub struct ComponentEditRow {
     #[serde(rename = "componentName")]

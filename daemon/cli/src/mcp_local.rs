@@ -167,20 +167,8 @@ pub fn local_tool_definitions() -> Vec<Value> {
                     },
                     "clearPendingEditsFor": {
                         "type": "array",
-                        "items": {
-                            "oneOf": [
-                                { "type": "string" },
-                                {
-                                    "type": "object",
-                                    "properties": {
-                                        "name": { "type": "string" },
-                                        "changedAt": { "type": "number" }
-                                    },
-                                    "required": ["name"]
-                                }
-                            ]
-                        },
-                        "description": "Clear only the pending edits for these components after publishing: a component name, or `{ name, changedAt }` as the run's instructions give it. An edit changed after `changedAt` stays pending, as do edits not named. Takes the place of `clearPendingEdits`."
+                        "items": { "type": "string" },
+                        "description": "Clear only the pending edits for these component names after publishing. The others stay pending. Takes the place of `clearPendingEdits`."
                     },
                     "runId": {
                         "type": "string",
@@ -1788,15 +1776,8 @@ async fn run_publish_tool(
     if clear_pending_edits {
         let mut clear_args = json!({ "designSystemId": ds_id });
         if let Some(edits) = &clear_only {
-            clear_args["components"] = Value::Array(
-                edits
-                    .iter()
-                    .map(|(name, changed_at)| match changed_at {
-                        Some(at) => json!({ "componentName": name, "changedAt": at }),
-                        None => json!({ "componentName": name }),
-                    })
-                    .collect(),
-            );
+            clear_args["components"] =
+                Value::Array(edits.iter().map(|name| json!({ "componentName": name })).collect());
         }
         match client.mutation("componentEdits:clearAllForDesignSystem", clear_args).await {
             Ok(resp) => {
@@ -2239,7 +2220,7 @@ build:
 /// pending.
 fn clear_failure_text(err: &anyhow::Error, by_name: bool) -> String {
     let text = format!("{err:#}");
-    if by_name && crate::is_unknown_argument_error(&text) {
+    if by_name && statecraft_sync_core::convex_client::is_unknown_argument_error(&text, "components") {
         "Your team's Statecraft server is older and cannot clear only some pending edits. \
          Update the server. The pending component edits are still pending."
             .to_string()
@@ -2251,19 +2232,14 @@ fn clear_failure_text(err: &anyhow::Error, by_name: bool) -> String {
 /// Which pending edits `publish_local_design_system` clears: whether to clear
 /// any, and the component names when `clearPendingEditsFor` limits it.
 /// `clearPendingEditsFor` takes the place of `clearPendingEdits`.
-fn pending_edits_to_clear(args: &Value) -> (bool, Option<Vec<(String, Option<f64>)>>) {
-    let only: Option<Vec<(String, Option<f64>)>> = args.get("clearPendingEditsFor").and_then(Value::as_array).map(|items| {
+fn pending_edits_to_clear(args: &Value) -> (bool, Option<Vec<String>>) {
+    let only: Option<Vec<String>> = args.get("clearPendingEditsFor").and_then(Value::as_array).map(|items| {
         items
             .iter()
-            .filter_map(|item| match item {
-                Value::String(name) => Some((name.trim().to_string(), None)),
-                Value::Object(o) => Some((
-                    o.get("name").and_then(Value::as_str)?.trim().to_string(),
-                    o.get("changedAt").and_then(Value::as_f64),
-                )),
-                _ => None,
-            })
-            .filter(|(n, _)| !n.is_empty())
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(ToOwned::to_owned)
             .collect()
     });
     match only {
@@ -2310,11 +2286,8 @@ components:
         assert_eq!(pending_edits_to_clear(&json!({})), (false, None));
         assert_eq!(pending_edits_to_clear(&json!({ "clearPendingEdits": true })), (true, None));
         assert_eq!(
-            pending_edits_to_clear(&json!({
-                "clearPendingEdits": true,
-                "clearPendingEditsFor": ["Button", { "name": " Card ", "changedAt": 25.0 }]
-            })),
-            (true, Some(vec![("Button".to_string(), None), ("Card".to_string(), Some(25.0))]))
+            pending_edits_to_clear(&json!({ "clearPendingEdits": true, "clearPendingEditsFor": ["Button", " Card "] })),
+            (true, Some(vec!["Button".to_string(), "Card".to_string()]))
         );
         assert_eq!(pending_edits_to_clear(&json!({ "clearPendingEdits": true, "clearPendingEditsFor": [] })), (false, Some(vec![])));
     }

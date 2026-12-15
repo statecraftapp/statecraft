@@ -6097,7 +6097,7 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
 /// file. A server older than `replaceSourcePath` refuses the argument.
 fn replace_source_refused(component: &str, err: &anyhow::Error) -> String {
     let text = format!("{err:#}");
-    if is_unknown_argument_error(&text) {
+    if statecraft_sync_core::convex_client::is_unknown_argument_error(&text, "replaceSourcePath") {
         format!(
             "Your team's Statecraft server is older and kept the stored source file for {component}. \
              Update the server, or discard the edit and start again."
@@ -6105,12 +6105,6 @@ fn replace_source_refused(component: &str, err: &anyhow::Error) -> String {
     } else {
         format!("Statecraft could not change the stored source file for {component}: {text}")
     }
-}
-
-/// Whether a Convex error says a mutation was sent an argument it does not
-/// declare, as an older server says of a newer option.
-pub(crate) fn is_unknown_argument_error(text: &str) -> bool {
-    text.contains("extra field")
 }
 
 async fn cmd_component_edit(
@@ -10823,6 +10817,9 @@ mod tests {
             "Your team's Statecraft server is older and kept the stored source file for Button. \
              Update the server, or discard the edit and start again."
         );
+        // Another validation error is not taken for an older server.
+        let other_field = anyhow::anyhow!("ArgumentValidationError: Object contains extra field `foo` that is not in the validator.");
+        assert!(replace_source_refused("Button", &other_field).starts_with("Statecraft could not change"));
         let other = anyhow::anyhow!("not signed in");
         assert_eq!(
             replace_source_refused("Button", &other),

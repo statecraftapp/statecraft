@@ -187,6 +187,11 @@ export default defineSchema({
         componentSourcePath: v.string(),
       }),
     ),
+    // A component edit's content: when a frame last changed. Written by every
+    // append to the project's change log, so it survives log compaction. A
+    // component edits run compares it to keep an edit a designer changed
+    // during the run.
+    contentChangedAt: v.optional(v.number()),
   })
     .index('by_workspace', ['workspaceId'])
     .index('by_workspace_slug', ['workspaceId', 'slug'])

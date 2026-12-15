@@ -104,6 +104,13 @@ export async function appendYjsRow(
     kind: args.kind,
     byteLength: args.bytes.byteLength,
   });
+  // A component edit records when its content changed on its own row. The
+  // log's times do not do: compaction merges rows into the oldest one. Only
+  // component edits are patched, so other projects' rows stay cold.
+  const project = await ctx.db.get(args.projectId);
+  if (project?.source === 'component-import') {
+    await ctx.db.patch(args.projectId, { contentChangedAt: Date.now() });
+  }
   await ctx.db.insert('yjsUpdateBodies', {
     updateId,
     projectId: args.projectId,

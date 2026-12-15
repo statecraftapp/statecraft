@@ -1026,12 +1026,12 @@ fn build_task_prompt(
             let ws_arg = ws
                 .map(|w| format!(", \"workspaceId\": \"{w}\""))
                 .unwrap_or_default();
+            // When Statecraft knows which edits the agent ports, it clears
+            // them itself after the publish, with the times it read. The
+            // agent then clears nothing.
             let clear = task.clear_pending_edits.unwrap_or(true);
             let clear_flag = match &task.clear_pending_edits_for {
-                Some(edits) if clear && !edits.is_empty() => format!(
-                    ", \"clearPendingEditsFor\": {}",
-                    serde_json::to_string(edits).unwrap_or_else(|_| "[]".to_string())
-                ),
+                Some(edits) if !edits.is_empty() => String::new(),
                 _ if clear => ", \"clearPendingEdits\": true".to_string(),
                 _ => String::new(),
             };
@@ -1503,6 +1503,13 @@ pub fn start(
             None => (folder.clone(), prompt),
         };
         let after_agent = git_by_statecraft.then(|| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
+        // A component edits run clears the edits it ported once the agent
+        // has published. Unless the user asked to keep every edit.
+        let clear_after = (task_kind == LocalAgentTaskKind::ComponentEdits && task.clear_pending_edits.unwrap_or(true))
+            .then(|| task.clear_pending_edits_for.clone())
+            .flatten()
+            .filter(|edits| !edits.is_empty());
+        let (snap_for_clear, on_update_for_clear) = (Arc::clone(&snap_for_task), on_update.clone());
         let after_copy = copy.as_ref().map(|_| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
         let worker_run = is_worker_task(task_kind)
             .then(|| task.statecraft_run_id.as_deref().map(str::trim).unwrap_or_default().to_string());
@@ -1543,6 +1550,11 @@ pub fn start(
             )
             .await;
         }
+        if let (Some(clear), Some(ds_id)) = (&clear_after, task.design_system_id.as_deref()) {
+            if out.state == LocalAgentRunState::Succeeded {
+                return clear_ported_edits(ds_id, clear, &snap_for_clear, on_update_for_clear.as_ref()).await;
+            }
+        }
         match (after_agent, task.change_request.as_ref()) {
             (Some((snapshot, on_update, cancel_rx)), Some(cr)) if out.state == LocalAgentRunState::Running => {
                 finish_change_request(cr, &folder, &untracked_before, snapshot, on_update, cancel_rx).await
@@ -1563,6 +1575,87 @@ pub struct EditToClear {
     /// When the edit last changed before the run, as the server reported it.
     #[serde(rename = "changedAt", default, skip_serializing_if = "Option::is_none")]
     pub changed_at: Option<f64>,
+}
+
+/// The arguments of `componentEdits:clearAllForDesignSystem` for the edits a
+/// run ported, with the time each last changed before the run.
+fn clear_args(ds_id: &str, edits: &[EditToClear]) -> serde_json::Value {
+    let components: Vec<serde_json::Value> = edits
+        .iter()
+        .map(|e| match e.changed_at {
+            Some(at) => serde_json::json!({ "componentName": e.name, "changedAt": at }),
+            None => serde_json::json!({ "componentName": e.name }),
+        })
+        .collect();
+    serde_json::json!({ "designSystemId": ds_id, "components": components })
+}
+
+/// The activity line for a clear: which edits were cleared, and which stay
+/// pending because a designer changed them during the run.
+fn clear_result_text(reply: &serde_json::Value) -> String {
+    let names = |key: &str| -> Vec<String> {
+        reply
+            .get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|n| n.as_str()).map(ToOwned::to_owned).collect())
+            .unwrap_or_default()
+    };
+    let (cleared, kept) = (names("cleared"), names("kept"));
+    let mut text = if cleared.is_empty() {
+        "Statecraft cleared no pending component edits.".to_string()
+    } else {
+        format!("Statecraft cleared the pending edits for {}.", cleared.join(", "))
+    };
+    if !kept.is_empty() {
+        text.push_str(&format!(
+            " These stay pending, because a designer changed them during the run: {}.",
+            kept.join(", ")
+        ));
+    }
+    text
+}
+
+/// After the agent published, clear the edits it ported, with the times
+/// Statecraft read before the run. An edit changed since stays pending.
+async fn clear_ported_edits(
+    ds_id: &str,
+    edits: &[EditToClear],
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&OnUpdate>,
+) -> LocalAgentRunSnapshot {
+    let text = match signed_in_client() {
+        None => "Statecraft could not clear the pending component edits, because this computer is not signed in. They are still pending.".to_string(),
+        Some(client) => match client.mutation("componentEdits:clearAllForDesignSystem", clear_args(ds_id, edits)).await {
+            Ok(reply) => clear_result_text(&reply),
+            Err(err) => {
+                let err = format!("{err:#}");
+                if crate::convex_client::is_unknown_argument_error(&err, "components") {
+                    "Your team's Statecraft server is older and cannot clear only some pending edits. \
+                     Update the server. The pending component edits are still pending."
+                        .to_string()
+                } else {
+                    format!("Statecraft could not clear the pending component edits: {err}. They are still pending.")
+                }
+            }
+        },
+    };
+    let mut snap = lock_recover(snapshot);
+    let at = now_ms();
+    snap.updated_at_ms = at;
+    snap.activities.push(LocalAgentActivity {
+        id: "pending-edits-cleared".to_string(),
+        kind: "tool".to_string(),
+        at,
+        text,
+        detail: None,
+        icon: None,
+    });
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+    out
 }
 
 /// Check, before a component edits run starts, that the folder is inside a git
@@ -1627,6 +1720,7 @@ impl ComponentSources {
         }
         let mut note = String::new();
         if !self.found.is_empty() {
+            note.push_str("Do not clear the pending component edits when you publish. Statecraft clears the ones you port. ");
             let files: Vec<String> = self.found.iter().map(|(name, path)| format!("{name}: `{path}`")).collect();
             let top = self.repository.as_deref().map(|r| format!(", relative to `{r}`")).unwrap_or_default();
             note.push_str(&format!("The source files on this computer{top} are: {}.", files.join("; ")));
@@ -6460,13 +6554,26 @@ mod tests {
         task.design_system_id = Some("ds1".into());
         let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
         let message = build_task_prompt(None, &task, None, false, &agent);
-        assert!(
-            message.contains(
-                r#""clearPendingEditsFor": [{"name":"Button","changedAt":1765800000000.0},{"name":"UiButton"},{"name":"Badge"}]"#
-            ),
-            "{message}"
+        // Statecraft clears the ported edits itself, with the times it read,
+        // so the agent clears none.
+        assert!(!message.contains("clearPendingEdits"), "{message}");
+        assert!(message.contains("Do not clear the pending component edits when you publish."), "{message}");
+        assert_eq!(
+            clear_args("ds1", task.clear_pending_edits_for.as_deref().unwrap()),
+            serde_json::json!({
+                "designSystemId": "ds1",
+                "components": [
+                    { "componentName": "Button", "changedAt": 1_765_800_000_000.0 },
+                    { "componentName": "UiButton" },
+                    { "componentName": "Badge" },
+                ],
+            })
         );
-        assert!(!message.contains("\"clearPendingEdits\": true"), "{message}");
+        assert_eq!(
+            clear_result_text(&serde_json::json!({ "cleared": ["Badge", "UiButton"], "kept": ["Button"] })),
+            "Statecraft cleared the pending edits for Badge, UiButton. \
+             These stay pending, because a designer changed them during the run: Button."
+        );
         // A run that keeps every edit clears none.
         task.clear_pending_edits = Some(false);
         assert!(!build_task_prompt(None, &task, None, false, &agent).contains("clearPendingEdits"));
