@@ -825,9 +825,6 @@ fn replace_folder(text: &str, folder: &str, name: Option<&str>) -> String {
     out
 }
 
-/// The repo root of `slug`, whose paths [`Shareable`] makes relative. Paths
-/// are always relative to the repo root, so `src/Button.tsx` means one
-/// folder. Empty when the registry has no entry for it.
 /// The secret values a build in `folders` could print: the credential
 /// variables it runs with, those in the `.env` files Vite loads for a
 /// production build, and those in the `.npmrc` files npm reads, in `folders`
