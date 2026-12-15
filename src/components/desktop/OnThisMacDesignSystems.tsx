@@ -29,7 +29,8 @@ import {
 } from '../../lib/localMachine'
 import { runtimeConfig } from '../../lib/runtimeConfig'
 import type { LiveDsRow } from '../../lib/desktopTypes'
-import { currentBuildFailure, type CurrentBuildFailure } from '../../../convex/lib/buildFailure'
+import { computeRowStatus, type StatusVariant } from './onThisMacStatus'
+import { withCode } from '../buildFailureText'
 import { useDesignSystem } from '../../store/DesignSystemContext'
 import {
   RowActionsMenu,
@@ -48,7 +49,6 @@ function capitalize(s: string): string {
   return s ? s.charAt(0).toUpperCase() + s.slice(1) : s
 }
 
-const FOREIGN_PUBLISH_WARNING_MS = 5 * 60 * 1000
 
 // --- slug rules (mirror daemon/core/src/live_source/init.rs validate_slug) --
 const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,30}[a-z0-9])$/
@@ -66,69 +66,7 @@ function validateSlug(slug: string): string | null {
 const dirname = (p: string) =>
   p.replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/'
 
-// --- time formatting -------------------------------------------------------
-function formatRelative(ms: number): string {
-  const s = Math.max(0, Math.round((Date.now() - ms) / 1000))
-  if (s < 60) return `${s}s ago`
-  const m = Math.round(s / 60)
-  if (m < 60) return `${m}m ago`
-  const h = Math.round(m / 60)
-  if (h < 24) return `${h}h ago`
-  return `${Math.round(h / 24)}d ago`
-}
-function formatElapsed(startMs: number): string {
-  const s = Math.max(0, Math.round((Date.now() - startMs) / 1000))
-  return s < 60 ? `${s}s` : `${Math.round(s / 60)}m`
-}
-
-// --- status (ported from DesignSystemsPanel.computeRowStatus) ---------------
-type StatusVariant = 'live' | 'building' | 'failed' | 'foreign' | 'pending'
-
-function computeRowStatus(row: LiveDsRow): {
-  variant: StatusVariant
-  label: string
-  /** Set when this computer's latest build failed. */
-  failure?: CurrentBuildFailure
-} {
-  if (
-    row.foreignPublishObservedAt &&
-    Date.now() - row.foreignPublishObservedAt < FOREIGN_PUBLISH_WARNING_MS
-  ) {
-    return {
-      variant: 'foreign',
-      label: 'Another machine is also publishing this slug',
-    }
-  }
-  if (row.buildPhase) {
-    const elapsed = formatElapsed(row.buildPhase.startedAtMs)
-    return {
-      variant: 'building',
-      label: `Building (${row.buildPhase.phase}${elapsed ? ` · ${elapsed}` : ''})`,
-    }
-  }
-  const failure = currentBuildFailure(row.lastBuild)
-  if (failure) {
-    return { variant: 'failed', label: failure.title, failure }
-  }
-  // Once this computer has built the design system, its own `lastBuild` says
-  // whether that build failed. The shared status from a build
-  // (`daemon-watcher`) may then be another computer's, so only other checks'
-  // failures show here.
-  const errors =
-    row.lastBuild && row.status?.source === 'daemon-watcher' ? [] : (row.status?.errors ?? [])
-  if (errors.length > 0) {
-    const first = errors[0]
-    return { variant: 'failed', label: first.hintTitle ?? first.message ?? 'Build failed' }
-  }
-  if (row.publishedBundle) {
-    return {
-      variant: 'live',
-      label: `Live · published ${formatRelative(row.publishedBundle.publishedAt)}`,
-    }
-  }
-  return { variant: 'pending', label: 'Waiting for first build…' }
-}
-
+// --- status (see `onThisMacStatus.ts`) -------------------------------------
 const DOT_TONE: Record<StatusVariant, 'success' | 'warning' | 'error' | 'muted'> = {
   live: 'success',
   building: 'warning',
@@ -561,7 +499,6 @@ function OnThisMacRow({
           <Text
             as="div"
             size="xs"
-            mono={status.variant === 'failed'}
             tone={
               status.variant === 'failed'
                 ? 'error'
@@ -570,7 +507,8 @@ function OnThisMacRow({
                   : LABEL_TONE[status.variant]
             }
           >
-            {statusLine}
+            {/* A title such as "`statecraft.yaml` is not valid" shows its file name as code. */}
+            {status.variant === 'failed' ? withCode(statusLine) : statusLine}
           </Text>
 
           {status.failure?.detail ? (
@@ -585,16 +523,16 @@ function OnThisMacRow({
             </Text>
           ) : null}
 
-          {status.variant === 'failed' && !status.failure && row.status?.errors?.[0]?.hintSuggestion ? (
+          {status.suggestion ? (
             <Text as="div" size="xs" tone="secondary">
-              {row.status.errors[0].hintSuggestion}
+              {status.suggestion}
             </Text>
           ) : null}
 
-          {status.variant === 'failed' && row.status?.errors?.[0]?.command ? (
+          {status.command ? (
             <SetupCommandPanel
-              key={setupCommandPanelKey(row.status.errors[0].command)}
-              command={row.status.errors[0].command}
+              key={setupCommandPanelKey(status.command)}
+              command={status.command}
               target={{ workspaceId: row.workspaceId, slug: row.slug }}
               onFinished={onRefresh}
             />

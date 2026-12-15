@@ -5,6 +5,12 @@
 
 import type { LastBuildLike } from '../../convex/lib/buildFailure'
 
+/** This computer's own last build of a design system, as the daemon keeps it.
+ * Paths in it are this computer's own. */
+export type OwnLastBuild = LastBuildLike & {
+  error?: NonNullable<LastBuildLike['error']> & { command?: SetupCommand | null }
+}
+
 export interface DesignSystemStatusError {
   path: string
   message: string
@@ -116,10 +122,11 @@ export interface LiveDsRow {
   publishedBundle: PublishedBundle | null
   foreignPublishObservedAt: number | null
   buildPhase: BuildPhaseInfo | null
-  /** This computer's own last build, with a failure's title, detail and
-   * suggestion. Read through `currentBuildFailure`. Absent until the daemon
-   * has built the design system since it started. */
-  lastBuild?: LastBuildLike | null
+  /** This computer's own last build, with a failure's title, detail,
+   * suggestion and setup command. Read through `currentBuildFailure`. The
+   * daemon keeps it across restarts. Absent until this computer has built the
+   * design system. */
+  lastBuild?: OwnLastBuild | null
   yamlPath: string
   statusMdPath: string
   /** Absolute path to the design system's `statecraft.yaml`, from the
