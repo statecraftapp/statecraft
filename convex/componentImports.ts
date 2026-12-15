@@ -787,6 +787,20 @@ async function requireComponentScope(ctx: any, serviceToken: string) {
 // rule rests on it, and an index that silently fails to match would show up as
 // duplicate component projects rather than as an error.
 /**
+ * The component context of an existing edit with `sourcePath` as its stored
+ * path, when the caller asked to replace it and the path differs. `null`
+ * when nothing changes.
+ */
+export function replacedSourcePath<C extends { componentSourcePath: string }>(
+  context: C | undefined,
+  sourcePath: string,
+  replace: boolean,
+): C | null {
+  if (!context || !replace || context.componentSourcePath === sourcePath) return null;
+  return { ...context, componentSourcePath: sourcePath };
+}
+
+/**
  * Mint a component project without an agent run, the CLI's half of decision 5.
  *
  * `statecraft component edit` is mechanical: it locates the component's source
@@ -809,10 +823,16 @@ export const createLocalEdit = mutation({
     designSystemId: v.id('designSystems'),
     componentName: v.string(),
     componentSourcePath: v.string(),
+    /**
+     * Set by `statecraft component edit --source`: the user named the file,
+     * so an existing edit for the component takes this path too. Without it
+     * an existing edit keeps its stored path.
+     */
+    replaceSourcePath: v.optional(v.boolean()),
   },
   handler: async (
     ctx,
-    { workspaceId, designSystemId, componentName, componentSourcePath },
+    { workspaceId, designSystemId, componentName, componentSourcePath, replaceSourcePath },
   ) => {
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
@@ -852,10 +872,13 @@ export const createLocalEdit = mutation({
     // than mint a second one for the same component.
     const existing = await findComponentProject(ctx, designSystemId, name);
     if (existing) {
+      const context = replacedSourcePath(existing.componentContext, sourcePath, replaceSourcePath === true);
+      if (context) await ctx.db.patch(existing._id, { componentContext: context, updatedAt: Date.now() });
       return {
         alreadyEditing: true as const,
         projectId: existing._id,
         slug: existing.slug,
+        sourcePathChanged: context !== null,
       };
     }
 
@@ -889,7 +912,7 @@ export const createLocalEdit = mutation({
     });
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `cli:${member.userId}`);
-    return { alreadyEditing: false as const, projectId, slug };
+    return { alreadyEditing: false as const, projectId, slug, sourcePathChanged: false };
   },
 });
 

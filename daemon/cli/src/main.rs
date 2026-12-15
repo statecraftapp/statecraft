@@ -6130,8 +6130,12 @@ async fn cmd_component_edit(
     let source_path = locate_component_source(&repo_root, component, source)?;
 
     let created = client
-        .create_local_component_edit(&ds.workspace_id, &ds.id, &key, &source_path)
+        .create_local_component_edit(&ds.workspace_id, &ds.id, &key, &source_path, source.is_some())
         .await?;
+
+    if created.source_path_changed {
+        println!("The pending edit for '{component}' now uses {source_path} as its source file.");
+    }
 
     // Seed the folder directly, exactly as `project create` does and for the
     // same reason: the daemon's reconcile is the only other path and it lagged

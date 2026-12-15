@@ -2421,25 +2421,28 @@ impl ConvexHttpClient {
 
     /// Mint a component project with no agent run — the CLI half of
     /// decision 5. Returns the existing project instead when one
-    /// is already open, so the verb is idempotent.
+    /// is already open, so the verb is idempotent. With
+    /// `replace_source_path`, an existing project takes the new path.
     pub async fn create_local_component_edit(
         &self,
         workspace_id: &str,
         design_system_id: &str,
         component_name: &str,
         component_source_path: &str,
+        replace_source_path: bool,
     ) -> Result<LocalComponentEdit> {
-        let v = self
-            .mutation(
-                "componentImports:createLocalEdit",
-                json!({
-                    "workspaceId": workspace_id,
-                    "designSystemId": design_system_id,
-                    "componentName": component_name,
-                    "componentSourcePath": component_source_path,
-                }),
-            )
-            .await?;
+        let mut args = json!({
+            "workspaceId": workspace_id,
+            "designSystemId": design_system_id,
+            "componentName": component_name,
+            "componentSourcePath": component_source_path,
+        });
+        // Sent only when set, so a server without the argument still
+        // accepts the call.
+        if replace_source_path {
+            args["replaceSourcePath"] = json!(true);
+        }
+        let v = self.mutation("componentImports:createLocalEdit", args).await?;
         serde_json::from_value(v).context("parsing componentImports:createLocalEdit")
     }
 
@@ -2530,6 +2533,9 @@ pub struct LocalComponentEdit {
     #[serde(rename = "projectId")]
     pub project_id: String,
     pub slug: String,
+    /// True when an existing edit took the new source path.
+    #[serde(rename = "sourcePathChanged", default)]
+    pub source_path_changed: bool,
 }
 
 #[derive(Debug, Deserialize, Clone)]
