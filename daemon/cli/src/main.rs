@@ -5815,15 +5815,21 @@ impl DeclaredComponent {
 
 /// The pending edit for `component`. An edit is keyed by the name. Edits saved
 /// before 13 December 2026 are keyed by a label, so a label match counts when
-/// no edit has the name.
+/// no edit has the name. A label that is also the name of a declared
+/// component belongs to that component, so it never matches here: with
+/// `{tagName: Panel, label: Card}` and `{tagName: Card}`, the edit keyed
+/// `Card` is `Card`'s.
 fn pending_edit_for<'a>(
     edits: &'a [ComponentEditRow],
     component: &DeclaredComponent,
+    declared: &[DeclaredComponent],
 ) -> Option<&'a ComponentEditRow> {
-    edits
-        .iter()
-        .find(|e| e.component_name == component.name)
-        .or_else(|| edits.iter().find(|e| component.labels.contains(&e.component_name)))
+    edits.iter().find(|e| e.component_name == component.name).or_else(|| {
+        edits.iter().find(|e| {
+            component.labels.contains(&e.component_name)
+                && !declared.iter().any(|c| c.name == e.component_name)
+        })
+    })
 }
 
 /// One line of `component list`: a declared component and its pending edit,
@@ -5840,7 +5846,7 @@ fn component_list_rows<'a>(
 ) -> Vec<ComponentListRow<'a>> {
     let mut rows: Vec<ComponentListRow<'a>> = declared
         .iter()
-        .map(|c| ComponentListRow { component: Some(c), edit: pending_edit_for(edits, c) })
+        .map(|c| ComponentListRow { component: Some(c), edit: pending_edit_for(edits, c, declared) })
         .collect();
     for edit in edits {
         if !rows.iter().any(|r| r.edit.is_some_and(|e| e.project_id == edit.project_id)) {
@@ -5868,7 +5874,7 @@ fn revert_target(
         return Ok(None);
     }
     let component = resolve_declared_component(declared, input, ds_label)?;
-    Ok(pending_edit_for(edits, component).map(|e| e.component_name.clone()))
+    Ok(pending_edit_for(edits, component, declared).map(|e| e.component_name.clone()))
 }
 
 /// The components a design system declares, read out of its YAML, by name.
@@ -6102,7 +6108,7 @@ async fn cmd_component_edit(
     } else {
         let found = resolve_declared_component(&declared, component, &format!("{ws_slug}/{}", ds.slug))?;
         let edits = client.list_component_edits(&ds.id).await?;
-        let key = match pending_edit_for(&edits, found) {
+        let key = match pending_edit_for(&edits, found, &declared) {
             Some(edit) if edit.component_name != found.name => {
                 println!(
                     "'{}' has a pending edit saved under its label \"{}\". Opening that edit.",
@@ -11277,6 +11283,22 @@ components:
         let buttons = apps_buttons();
         let rows = component_list_rows(&buttons, &[]);
         assert_eq!(rows.iter().filter(|r| r.component.is_some_and(|c| c.name == "Button")).count(), 1);
+    }
+
+    #[test]
+    fn a_label_that_is_another_components_name_never_reaches_that_components_edit() {
+        let declared = declared_components(
+            "components:\n  - label: Card\n    tagName: Panel\n  - label: Plain card\n    tagName: Card\n",
+        );
+        let edits = vec![edit("Card", "p1")];
+        assert_eq!(revert_target(&declared, &edits, "Panel", "ws/ds").unwrap(), None);
+        assert_eq!(revert_target(&declared, &edits, "Card", "ws/ds").unwrap().as_deref(), Some("Card"));
+        let panel = declared.iter().find(|c| c.name == "Panel").unwrap();
+        assert!(pending_edit_for(&edits, panel, &declared).is_none());
+        let rows = component_list_rows(&declared, &edits);
+        let with_edit: Vec<&str> =
+            rows.iter().filter(|r| r.edit.is_some()).filter_map(|r| r.component.map(|c| c.name.as_str())).collect();
+        assert_eq!(with_edit, ["Card"]);
     }
 
     #[test]
