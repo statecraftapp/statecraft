@@ -26,12 +26,17 @@ const MONTHS = [
 
 /**
  * A date and time in GOV.UK style, in the reader's time zone:
- * "15 December 2026 at 10:51am".
+ * "15 December 2026 at 10:51am", with "midnight" and "midday" for 12am and
+ * 12pm.
  */
 export function formatDateTime(ts: number): string {
   const d = new Date(ts);
+  const date = `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  if (d.getMinutes() === 0 && d.getHours() % 12 === 0) {
+    return `${date} at ${d.getHours() === 0 ? 'midnight' : 'midday'}`;
+  }
   const hour = d.getHours() % 12 === 0 ? 12 : d.getHours() % 12;
   const minute = String(d.getMinutes()).padStart(2, '0');
   const period = d.getHours() < 12 ? 'am' : 'pm';
-  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} at ${hour}:${minute}${period}`;
+  return `${date} at ${hour}:${minute}${period}`;
 }

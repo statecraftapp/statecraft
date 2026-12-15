@@ -13,7 +13,7 @@ import { useWorkspaceRole } from "../hooks/useWorkspaceRole";
 import { parseDesignSystemYaml } from "../adapters/yamlSchema";
 import { useDesignSystem } from "../store/DesignSystemContext";
 import type { CustomRow } from "./DesignSystemsRoute";
-import { Button, Callout, Card, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
+import { Button, Callout, Card, Heading, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
 import { LatestBuildFailedCallout } from "../components/LatestBuildFailedCallout";
 import { formatDateTime } from "../lib/relativeTime";
 
@@ -233,6 +233,10 @@ function DesignSystemEditor({
   return (
     <Stack grow align="center">
       <Stack grow gap={4} width="100%" maxWidth={1080} paddingY={6} paddingX={8}>
+        {/* The visible name is an input, so the page's heading is hidden. */}
+        <Heading level={1} visuallyHidden>
+          {row.name}
+        </Heading>
         <Row gap={3} wrap>
           <Stack grow>
             <Input

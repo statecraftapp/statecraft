@@ -59,18 +59,20 @@ export type HeadingProps = {
   as?: ElementType
   tone?: Tone
   truncate?: boolean
+  /** Read by screen readers but not shown, for a page whose visible title is not a heading. */
+  visuallyHidden?: boolean
   children?: ReactNode
 } & Omit<HTMLAttributes<HTMLHeadingElement>, 'className' | 'style'>
 
 export const Heading = forwardRef<HTMLHeadingElement, HeadingProps>(function Heading(
-  { level = 2, as, tone, weight, truncate, children, ...rest },
+  { level = 2, as, tone, weight, truncate, visuallyHidden, children, ...rest },
   ref,
 ) {
   const As = as ?? (`h${level}` as ElementType)
   return (
     <As
       ref={ref}
-      className={cx(s.heading, s[`h${level}`], truncate && s.truncate)}
+      className={cx(s.heading, s[`h${level}`], truncate && s.truncate, visuallyHidden && s.visuallyHidden)}
       style={tone || weight ? { color: tone && toneColor[tone], fontWeight: weight && `var(--fw-${weight})` } : undefined}
       {...rest}
     >
