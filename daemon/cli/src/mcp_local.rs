@@ -1663,6 +1663,27 @@ async fn run_publish_tool(
     )
     .await;
     if let Err(failure) = published {
+        // The attempt started above. End it, so `--wait` and the pages do
+        // not keep showing a build that is no longer running.
+        let secrets = {
+            let mut s = statecraft_sync_core::secrets::credential_values(std::env::vars_os());
+            s.extend(client.secret_values());
+            s
+        };
+        let title = statecraft_sync_core::secrets::redact(&failure.error.title, &secrets);
+        let detail = statecraft_sync_core::secrets::redact(&failure.error.detail, &secrets);
+        let _ = client
+            .record_build_state(
+                &ds_id,
+                BuildStateUpdate::Failed {
+                    completed_at_ms: now_epoch_ms_f64(),
+                    title: &title,
+                    detail: &detail,
+                    suggestion: None,
+                    log_path: None,
+                },
+            )
+            .await;
         let Some(source) = failure.source else {
             // The bundle is over the server's caps, or has no entry file.
             return Ok((
@@ -1680,6 +1701,12 @@ async fn run_publish_tool(
         };
         return Err(source).context(failure.error.title);
     }
+
+    // The bundle is published, so the attempt ended. Recorded before the
+    // repository save below, which can return early.
+    let _ = client
+        .record_build_state(&ds_id, BuildStateUpdate::Ok { completed_at_ms: now_epoch_ms_f64() })
+        .await;
 
     // The manifest's `repo:` block becomes the design system's repository, so
     // the team server fetches it and runs its dev server.
@@ -1705,9 +1732,6 @@ async fn run_publish_tool(
         writer_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
     let _ = client.update_design_system_status(&ds_id, &status).await;
-    let _ = client
-        .record_build_state(&ds_id, BuildStateUpdate::Ok { completed_at_ms: now_ms })
-        .await;
 
     // Wake any running `statecraft sync` daemon so it attaches a file watcher
     // to the newly registered repository immediately.

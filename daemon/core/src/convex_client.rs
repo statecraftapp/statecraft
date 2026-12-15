@@ -2986,6 +2986,11 @@ pub enum BuildStateUpdate<'a> {
     Ok {
         completed_at_ms: f64,
     },
+    /// The build stopped before it finished, for example because the app
+    /// quit. Ends the attempt without recording a failure of the change.
+    Cancelled {
+        completed_at_ms: f64,
+    },
     Failed {
         completed_at_ms: f64,
         title: &'a str,
@@ -3019,6 +3024,10 @@ impl<'a> BuildStateUpdate<'a> {
             }),
             Self::Ok { completed_at_ms } => json!({
                 "kind": "ok",
+                "completedAtMs": completed_at_ms,
+            }),
+            Self::Cancelled { completed_at_ms } => json!({
+                "kind": "cancelled",
                 "completedAtMs": completed_at_ms,
             }),
             Self::Failed {

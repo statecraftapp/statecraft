@@ -358,6 +358,18 @@ pub async fn run_live_build(
                     "[ws:{}] live build cancelled by tray shutdown: slug={slug}",
                     engine.workspace_id
                 );
+                // End the attempt on the server, so neither `--wait` nor the
+                // pages keep showing a build that is no longer running. The
+                // app is quitting, so this gets a short time limit.
+                let cancelled = engine.client().record_build_state(
+                    &known.id,
+                    BuildStateUpdate::Cancelled { completed_at_ms: now_ms() },
+                );
+                match tokio::time::timeout(std::time::Duration::from_secs(2), cancelled).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => debug!("[ws:{}] recording the stopped build for {slug} failed: {e:#}", engine.workspace_id),
+                    Err(_) => debug!("[ws:{}] recording the stopped build for {slug} timed out", engine.workspace_id),
+                }
                 return Ok(BuildOutcome::CancelledByShutdown);
             }
             // Publish a failure status so the editor + agents know the
@@ -725,13 +737,19 @@ impl Shareable {
     }
 
     /// For a build of `slug` by `engine`: its repo root, this computer's home
-    /// folder, the credential variables the build ran with, and Statecraft's
-    /// own tokens.
+    /// folder, and the secret values the build could have printed. See
+    /// [`build_secret_values`].
     fn for_build(engine: &WorkspaceSyncEngine, slug: &str) -> Self {
         let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-        let mut secrets = crate::secrets::credential_values(std::env::vars_os());
+        let sources = load_sources(&engine.workspace_id, slug).ok();
+        let roots: Vec<PathBuf> = sources.iter().map(|(root, _)| root.clone()).collect();
+        let mut folders = roots.clone();
+        if let Some(dir) = sources.as_ref().and_then(|(root, manifest)| root.join(manifest).parent().map(Path::to_path_buf)) {
+            folders.push(dir);
+        }
+        let mut secrets = build_secret_values(&folders, home.as_deref());
         secrets.extend(engine.client().secret_values());
-        Self::new(&shareable_roots(&engine.workspace_id, slug), home.as_deref(), secrets)
+        Self::new(&roots, home.as_deref(), secrets)
     }
 
     /// `text` with secrets removed, repo paths relative and the home folder
@@ -810,26 +828,44 @@ fn replace_folder(text: &str, folder: &str, name: Option<&str>) -> String {
 /// The repo root of `slug`, whose paths [`Shareable`] makes relative. Paths
 /// are always relative to the repo root, so `src/Button.tsx` means one
 /// folder. Empty when the registry has no entry for it.
-fn shareable_roots(workspace_id: &str, slug: &str) -> Vec<PathBuf> {
-    match load_sources(workspace_id, slug) {
-        Ok((repo_root, _)) => vec![repo_root],
-        Err(_) => Vec::new(),
+/// The secret values a build in `folders` could print: the credential
+/// variables it runs with, those in the `.env` files Vite loads for a
+/// production build, and those in the `.npmrc` files npm reads, in `folders`
+/// and in `home`. Vite and npm choose which of these files to read by their
+/// own settings, so a file listed here may not have been read. Removing its
+/// values anyway does no harm.
+fn build_secret_values(folders: &[PathBuf], home: Option<&Path>) -> Vec<String> {
+    let mut secrets = crate::secrets::credential_values(std::env::vars_os());
+    for folder in folders {
+        for name in [".env", ".env.local", ".env.production", ".env.production.local", ".npmrc"] {
+            secrets.extend(crate::secrets::file_credential_values(&folder.join(name)));
+        }
     }
+    if let Some(home) = home {
+        secrets.extend(crate::secrets::file_credential_values(&home.join(".npmrc")));
+    }
+    secrets
 }
 
 /// This daemon's own record of a finished build, for the "On this Mac" row.
 /// It keeps this computer's absolute paths and the setup command, which the
-/// server's copy leaves out. `phase` is `publish` when the build worked and
-/// the upload failed.
-fn own_build_record(outcome: BuildStatusUpdate<'_>, phase: &str, completed_at_ms: f64) -> crate::convex_client::LastBuild {
+/// server's copy leaves out, but not `secrets`. `phase` is `publish` when the
+/// build worked and the upload failed.
+fn own_build_record(
+    outcome: BuildStatusUpdate<'_>,
+    phase: &str,
+    completed_at_ms: f64,
+    secrets: &[String],
+) -> crate::convex_client::LastBuild {
+    let clean = |text: &str| crate::secrets::redact(text, secrets);
     let (status, error) = match outcome {
         BuildStatusUpdate::Ok => ("ok", None),
         BuildStatusUpdate::Failed(err) => (
             "failed",
             Some(crate::convex_client::LastBuildError {
-                title: err.title.clone(),
-                detail: err.detail.clone(),
-                suggestion: err.suggestion.clone(),
+                title: clean(&err.title),
+                detail: clean(&err.detail),
+                suggestion: err.suggestion.as_deref().map(clean),
                 log_path: err.log_path.as_ref().map(|p| p.display().to_string()),
                 command: err.command.clone(),
             }),
@@ -886,8 +922,8 @@ async fn publish_build_status(
     warnings: &[crate::importer::BuildWarning],
 ) {
     let now = now_ms();
-    engine.record_own_build(design_system_id, own_build_record(outcome, phase, now));
     let shareable = Shareable::for_build(engine, slug);
+    engine.record_own_build(design_system_id, own_build_record(outcome, phase, now, &shareable.secrets));
     let (status, build_state) =
         send_build_status(engine.client(), design_system_id, outcome, warnings, &shareable, now).await;
     match status {
@@ -1420,8 +1456,8 @@ mod tests {
     }
 
     /// The real send path: both writes the server receives carry no absolute
-    /// path, no setup command and no secret, while this computer's own
-    /// record keeps them.
+    /// path, no setup command and no secret. This computer's own record
+    /// keeps the paths and the command, but not the secret.
     #[tokio::test]
     async fn a_failed_build_is_cleaned_before_it_is_sent() {
         let (url, seen) = recording_server().await;
@@ -1456,9 +1492,10 @@ mod tests {
         assert_eq!(error["title"], "Packages in packages/ui are not installed");
         assert_eq!(error["logPath"], "~/code/app/packages/ui/.statecraft-live-build/ui/build.log");
 
-        let own = own_build_record(BuildStatusUpdate::Failed(&err), "build", 1.0);
+        let own = own_build_record(BuildStatusUpdate::Failed(&err), "build", 1.0, &shareable.secrets);
         let own_error = own.error.unwrap();
         assert!(own_error.detail.contains("/Users/ana/code/app/packages/ui/src/Button.tsx"));
+        assert!(!own_error.detail.contains("npm_abcdefgh1234"), "{}", own_error.detail);
         assert_eq!(own_error.command.unwrap().cwd, PathBuf::from("/Users/ana/code/app/packages/ui"));
     }
 
@@ -1495,16 +1532,16 @@ mod tests {
     #[test]
     fn a_build_that_succeeds_records_no_failure_for_this_computer() {
         let err = ImportError::plain("`statecraft.yaml` is not valid", "Put the version in quotes.");
-        let failed = own_build_record(BuildStatusUpdate::Failed(&err), "build", 10.0);
+        let failed = own_build_record(BuildStatusUpdate::Failed(&err), "build", 10.0, &[]);
         assert_eq!(failed.status, "failed");
         assert_eq!(failed.error.unwrap().detail, "Put the version in quotes.");
         // The no-op path (bundle unchanged after quoting the version) reports
         // `Ok`, which replaces the failure.
-        let ok = own_build_record(BuildStatusUpdate::Ok, "build", 20.0);
+        let ok = own_build_record(BuildStatusUpdate::Ok, "build", 20.0, &[]);
         assert_eq!(ok.status, "ok");
         assert!(ok.error.is_none());
         assert_eq!(ok.completed_at_ms, Some(20.0));
-        let upload = own_build_record(BuildStatusUpdate::Failed(&err), "publish", 30.0);
+        let upload = own_build_record(BuildStatusUpdate::Failed(&err), "publish", 30.0, &[]);
         assert_eq!(upload.phase, "publish");
     }
 
