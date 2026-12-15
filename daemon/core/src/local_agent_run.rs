@@ -3060,6 +3060,9 @@ struct StreamTracker {
     run_task_stopped: bool,
     /// Tool calls waiting for their result: id to (tool name, `failed` argument).
     pending_calls: HashMap<String, (String, bool)>,
+    /// Activity entries waiting for their tool call's result, by call id. A
+    /// call is listed only once its result says whether it worked.
+    pending_activities: HashMap<String, PendingActivity>,
     saw_create_project_call: bool,
     saw_state_commit: bool,
     saw_repo_write: bool,
@@ -3067,6 +3070,13 @@ struct StreamTracker {
     last_agent_text: Option<String>,
     last_full_text: Option<String>,
     explicit_error: Option<String>,
+}
+
+/// The activity entry for a tool call, in its 2 forms.
+struct PendingActivity {
+    done: String,
+    failed: String,
+    icon: Option<&'static str>,
 }
 
 impl StreamTracker {
@@ -3135,6 +3145,62 @@ fn push_activity(
     });
 }
 
+/// Lists a tool call in the activity list. With a call id the entry waits for
+/// the call's result (`finish_tool_activity`), so a refused or failed call
+/// never reads as done. Without one it is listed straight away.
+fn tool_activity(
+    snap: &mut LocalAgentRunSnapshot,
+    tracker: &mut StreamTracker,
+    call_id: Option<&str>,
+    done: String,
+    failed: String,
+    icon: Option<&'static str>,
+) {
+    match call_id {
+        Some(id) => {
+            tracker
+                .pending_activities
+                .insert(id.to_string(), PendingActivity { done, failed, icon });
+        }
+        None => push_activity(snap, tracker, "tool", done, None, icon),
+    }
+}
+
+/// A tool call came back. Lists its waiting activity entry as done, or as not
+/// done with the reason.
+fn finish_tool_activity(
+    snap: &mut LocalAgentRunSnapshot,
+    tracker: &mut StreamTracker,
+    call_id: &str,
+    is_error: bool,
+    result_text: &str,
+) {
+    let Some(entry) = tracker.pending_activities.remove(call_id) else {
+        return;
+    };
+    if !is_error {
+        push_activity(snap, tracker, "tool", entry.done, None, entry.icon);
+        return;
+    }
+    let (text, detail) = failure_with_reason(entry.failed, result_text);
+    push_activity(snap, tracker, "tool", text, detail, entry.icon);
+}
+
+/// The text and detail for a tool call that did not work. A refusal by the
+/// agent's permission rules reads "…: not allowed". Any other error goes in
+/// the detail.
+fn failure_with_reason(failed: String, result_text: &str) -> (String, Option<String>) {
+    let reason = result_text
+        .replace("<tool_use_error>", "")
+        .replace("</tool_use_error>", "");
+    let lower = reason.to_lowercase();
+    if lower.contains("permission") || lower.contains("denied") {
+        return (format!("{failed}: not allowed"), None);
+    }
+    let detail = clamp_line(&reason, 240);
+    (failed, (!detail.is_empty()).then_some(detail))
+}
+
 fn advance_phase(snap: &mut LocalAgentRunSnapshot, next: LocalAgentPhase) {
     if next > snap.phase {
         snap.phase = next;
@@ -3192,6 +3258,7 @@ fn apply_tool_call(
     folder: &Path,
     tool_name: &str,
     input: Option<&Value>,
+    call_id: Option<&str>,
 ) {
     let short_name = tool_name
         .strip_prefix("mcp__statecraft__")
@@ -3201,59 +3268,59 @@ fn apply_tool_call(
         "design_system_guide" => {
             advance_phase(snap, LocalAgentPhase::Survey);
             snap.headline = "Reading Statecraft manifest guide…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Read statecraft.yaml authoring guide".to_string(),
-                None,
+                "Could not read the statecraft.yaml authoring guide".to_string(),
                 Some("fileCode"),
             );
         }
         "journey_import_guide" => {
             advance_phase(snap, LocalAgentPhase::Survey);
             snap.headline = "Reading Statecraft journey import guide…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Read journey import guide".to_string(),
-                None,
+                "Could not read the journey import guide".to_string(),
                 Some("route"),
             );
         }
         "read_handoff_context" => {
             advance_phase(snap, LocalAgentPhase::Survey);
             snap.headline = "Reading Statecraft handoff specification…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Read project handoff specification".to_string(),
-                None,
+                "Could not read the project handoff specification".to_string(),
                 Some("layers"),
             );
         }
         "list_pending_component_edits" => {
             advance_phase(snap, LocalAgentPhase::Survey);
             snap.headline = "Reading pending visual component edits…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Loaded pending component edits".to_string(),
-                None,
+                "Could not load pending component edits".to_string(),
                 Some("layers"),
             );
         }
         "clear_pending_component_edits" => {
             advance_phase(snap, LocalAgentPhase::Publish);
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Cleared resolved pending component edits".to_string(),
-                None,
+                "Could not clear pending component edits".to_string(),
                 Some("check"),
             );
         }
@@ -3265,12 +3332,12 @@ fn apply_tool_call(
                 .and_then(Value::as_str)
                 .unwrap_or("project");
             snap.headline = format!("Creating project `{name}`…");
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Created project `{name}`"),
-                None,
+                format!("Could not create project `{name}`"),
                 Some("layers"),
             );
         }
@@ -3280,24 +3347,24 @@ fn apply_tool_call(
                 advance_phase(snap, LocalAgentPhase::Manifest);
             }
             snap.headline = "Reading design-system component catalog…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Loaded design-system catalog and rules".to_string(),
-                None,
+                "Could not load the design-system catalog and rules".to_string(),
                 Some("package"),
             );
         }
         "read_project" => {
             capture_followup_project_id(snap, tracker, input);
             snap.headline = "Reading project states…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Read project states and transitions".to_string(),
-                None,
+                "Could not read project states and transitions".to_string(),
                 Some("layers"),
             );
         }
@@ -3310,12 +3377,12 @@ fn apply_tool_call(
                 .and_then(Value::as_str)
                 .unwrap_or("state");
             snap.headline = format!("Authoring state `{st_name}`…");
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Committed state `{st_name}`"),
-                None,
+                format!("Could not commit state `{st_name}`"),
                 Some("fileCode"),
             );
         }
@@ -3326,12 +3393,12 @@ fn apply_tool_call(
                 .and_then(|v| v.get("stateId"))
                 .and_then(Value::as_str)
                 .unwrap_or("state");
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Deleted state `{st_id}`"),
-                None,
+                format!("Could not delete state `{st_id}`"),
                 Some("x"),
             );
         }
@@ -3345,47 +3412,47 @@ fn apply_tool_call(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("transition");
             snap.headline = format!("Wiring transition `{label}`…");
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Wired transition `{label}`"),
-                None,
+                format!("Could not wire transition `{label}`"),
                 Some("route"),
             );
         }
         "delete_transition" => {
             capture_followup_project_id(snap, tracker, input);
             tracker.saw_state_commit = true;
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Deleted transition".to_string(),
-                None,
+                "Could not delete transition".to_string(),
                 Some("x"),
             );
         }
         "get_render_errors" => {
             capture_followup_project_id(snap, tracker, input);
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Checked canvas render status".to_string(),
-                None,
+                "Could not check canvas render status".to_string(),
                 Some("circleCheck"),
             );
         }
         "editor_link" => {
             capture_followup_project_id(snap, tracker, input);
             advance_phase(snap, LocalAgentPhase::Publish);
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Prepared editor link".to_string(),
-                None,
+                "Could not prepare editor link".to_string(),
                 Some("globe"),
             );
         }
@@ -3400,12 +3467,12 @@ fn apply_tool_call(
             }
             snap.headline = "Inspecting repository files…".to_string();
             snap.detail = Some(format!("Reading {target}"));
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Read {target}"),
-                None,
+                format!("Could not read {target}"),
                 Some("fileCode"),
             );
         }
@@ -3420,12 +3487,12 @@ fn apply_tool_call(
             }
             snap.headline = "Scanning repository layout…".to_string();
             snap.detail = Some(pattern.clone());
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Scanned {pattern}"),
-                None,
+                format!("Could not scan {pattern}"),
                 Some("folder"),
             );
         }
@@ -3439,17 +3506,16 @@ fn apply_tool_call(
             }
             snap.headline = "Searching codebase…".to_string();
             snap.detail = Some(clamp_line(pat, 60));
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Searched for `{}`", clamp_line(pat, 48)),
-                None,
+                format!("Could not search for `{}`", clamp_line(pat, 48)),
                 Some("fileCode"),
             );
         }
         "Write" | "Edit" | "MultiEdit" => {
-            tracker.saw_repo_write = true;
             let target = input
                 .and_then(|v| v.get("file_path").or_else(|| v.get("path")))
                 .and_then(Value::as_str)
@@ -3462,12 +3528,12 @@ fn apply_tool_call(
             } else {
                 Some(format!("Editing {target}"))
             };
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Updated {target}"),
-                None,
+                format!("Could not update {target}"),
                 Some("fileCode"),
             );
         }
@@ -3479,23 +3545,23 @@ fn apply_tool_call(
             advance_phase(snap, LocalAgentPhase::Check);
             snap.headline = "Running verification command…".to_string();
             snap.detail = Some(clamp_line(command, 64));
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Ran `{}`", clamp_line(command, 56)),
-                None,
+                format!("Command `{}` failed", clamp_line(command, 56)),
                 Some("terminal"),
             );
         }
         "start_design_system_import" | "start_journey_import" => {
             snap.headline = "Starting the import in Statecraft…".to_string();
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Started the import in Statecraft".to_string(),
-                None,
+                "Could not start the import in Statecraft".to_string(),
                 Some("layers"),
             );
         }
@@ -3512,7 +3578,14 @@ fn apply_tool_call(
                 .unwrap_or_else(|| "a tool".to_string());
             snap.headline = "Working on the task…".to_string();
             snap.detail = Some(format!("Running {tool}"));
-            push_activity(snap, tracker, "tool", format!("Ran {tool}"), None, Some("terminal"));
+            tool_activity(
+                snap,
+                tracker,
+                call_id,
+                format!("Ran {tool}"),
+                format!("Could not run {tool}"),
+                Some("terminal"),
+            );
         }
         "wait_run_tool" => {
             snap.headline = "Working on the task…".to_string();
@@ -3521,7 +3594,14 @@ fn apply_tool_call(
         "finish_run_task" => {
             snap.headline = "Finishing the task…".to_string();
             snap.detail = None;
-            push_activity(snap, tracker, "tool", "Finished a task".to_string(), None, Some("layers"));
+            tool_activity(
+                snap,
+                tracker,
+                call_id,
+                "Finished a task".to_string(),
+                "Could not finish the task".to_string(),
+                Some("layers"),
+            );
         }
         "wait_for_user" => {
             snap.headline = "Waiting for you in Statecraft…".to_string();
@@ -3531,12 +3611,12 @@ fn apply_tool_call(
             advance_phase(snap, LocalAgentPhase::Check);
             snap.headline = "Building Vite bundle and render-checking components…".to_string();
             snap.detail = Some("Reusing existing node_modules".to_string());
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Verified bundle build and headless component rendering".to_string(),
-                None,
+                "Bundle build or component render check failed".to_string(),
                 Some("layers"),
             );
         }
@@ -3545,32 +3625,32 @@ fn apply_tool_call(
             advance_phase(snap, LocalAgentPhase::Publish);
             snap.headline = "Publishing component bundle to workspace…".to_string();
             snap.detail = Some("Uploading compiled JS & CSS and registering live rebuilds".to_string());
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 "Published local design system to workspace".to_string(),
-                None,
+                "Publishing did not finish".to_string(),
                 Some("package"),
             );
         }
         "list_workspaces" | "list_local_design_systems" | "list_projects" => {
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Checked {}", short_name.replace('_', " ")),
-                None,
+                format!("Could not check {}", short_name.replace('_', " ")),
                 Some("layers"),
             );
         }
         other => {
-            push_activity(
+            tool_activity(
                 snap,
                 tracker,
-                "tool",
+                call_id,
                 format!("Ran {other}"),
-                None,
+                format!("Could not run {other}"),
                 Some("terminal"),
             );
         }
@@ -3619,15 +3699,8 @@ fn apply_tool_result(
             tracker.publish_succeeded = true;
             snap.headline = "Published components to workspace.".to_string();
         }
-        "publish_local_design_system" => {
-            push_activity(
-                snap,
-                tracker,
-                "tool",
-                "Publishing did not finish".to_string(),
-                Some(clamp_line(text, 240)),
-                Some("package"),
-            );
+        "Write" | "Edit" | "MultiEdit" if !is_error => {
+            tracker.saw_repo_write = true;
         }
         "start_design_system_import" | "start_journey_import" if !is_error => {
             // The agent may start a second import after the first fails. The
@@ -3753,7 +3826,8 @@ fn apply_claude_stream_line(
                         }
                         "tool_use" => {
                             if let Some(name) = block.get("name").and_then(Value::as_str) {
-                                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                                let call_id = block.get("id").and_then(Value::as_str);
+                                if let Some(id) = call_id {
                                     let failed = block
                                         .get("input")
                                         .and_then(|i| i.get("failed"))
@@ -3761,7 +3835,7 @@ fn apply_claude_stream_line(
                                         .unwrap_or(false);
                                     tracker.pending_calls.insert(id.to_string(), (name.to_string(), failed));
                                 }
-                                apply_tool_call(snap, tracker, folder, name, block.get("input"));
+                                apply_tool_call(snap, tracker, folder, name, block.get("input"), call_id);
                             }
                         }
                         _ => {}
@@ -3789,12 +3863,13 @@ fn apply_claude_stream_line(
                             }
                         }
                         inspect_tool_result_text(snap, tracker, &text);
-                        let pending = block
-                            .get("tool_use_id")
-                            .and_then(Value::as_str)
-                            .and_then(|id| tracker.pending_calls.remove(id));
+                        let call_id = block.get("tool_use_id").and_then(Value::as_str);
+                        let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        if let Some(id) = call_id {
+                            finish_tool_activity(snap, tracker, id, is_error, &text);
+                        }
+                        let pending = call_id.and_then(|id| tracker.pending_calls.remove(id));
                         if let Some((name, input_failed)) = pending {
-                            let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             apply_tool_result(snap, tracker, &name, input_failed, is_error, None, &text);
                         }
                     }
@@ -3830,6 +3905,27 @@ fn apply_claude_stream_line(
     }
 }
 
+/// The files a Codex `file_change` item names, relative to the folder, or
+/// "repository files" when it names none.
+fn codex_changed_paths(folder: &Path, item: &Value) -> String {
+    let paths: Vec<String> = item
+        .get("changes")
+        .and_then(Value::as_array)
+        .map(|changes| {
+            changes
+                .iter()
+                .filter_map(|c| c.get("path").and_then(Value::as_str))
+                .map(|p| rel_display(folder, p))
+                .collect()
+        })
+        .unwrap_or_default();
+    match paths.as_slice() {
+        [] => "repository files".to_string(),
+        [one] => one.clone(),
+        [first, rest @ ..] => format!("{first} and {} more", rest.len()),
+    }
+}
+
 fn apply_codex_stream_line(
     snap: &mut LocalAgentRunSnapshot,
     tracker: &mut StreamTracker,
@@ -3850,6 +3946,8 @@ fn apply_codex_stream_line(
                 return;
             };
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+            let item_id = item.get("id").and_then(Value::as_str);
+            let status = item.get("status").and_then(Value::as_str);
             match item_type {
                 "agent_message" if event_type == "item.completed" => {
                     if let Some(text) = item.get("text").and_then(Value::as_str) {
@@ -3871,7 +3969,7 @@ fn apply_codex_stream_line(
                             .or_else(|| item.get("name"))
                             .and_then(Value::as_str)
                             .unwrap_or("mcp_tool");
-                        apply_tool_call(snap, tracker, folder, tool, item.get("arguments"));
+                        apply_tool_call(snap, tracker, folder, tool, item.get("arguments"), item_id);
                     } else {
                         let tool = item
                             .get("tool")
@@ -3889,7 +3987,7 @@ fn apply_codex_stream_line(
                             }
                         }
                         inspect_tool_result_text(snap, tracker, &text);
-                        let is_error = item.get("status").and_then(Value::as_str) == Some("failed")
+                        let is_error = matches!(status, Some("failed" | "declined"))
                             || item.get("error").is_some_and(|e| !e.is_null())
                             || res
                                 .and_then(|r| r.get("isError").or_else(|| r.get("is_error")))
@@ -3902,6 +4000,15 @@ fn apply_codex_stream_line(
                             .unwrap_or(false);
                         let structured =
                             res.and_then(|r| r.get("structured_content").or_else(|| r.get("structuredContent")));
+                        let reason = item
+                            .get("error")
+                            .and_then(|e| e.get("message").or(Some(e)))
+                            .and_then(Value::as_str)
+                            .unwrap_or(&text)
+                            .to_string();
+                        if let Some(id) = item_id {
+                            finish_tool_activity(snap, tracker, id, is_error, &reason);
+                        }
                         apply_tool_result(snap, tracker, tool, input_failed, is_error, structured, &text);
                     }
                     if let Some(res) = item.get("result").filter(|_| event_type == "item.completed") {
@@ -3916,31 +4023,42 @@ fn apply_codex_stream_line(
                         }
                     }
                 }
-                "file_change" => {
-                    tracker.saw_repo_write = true;
+                "file_change" if event_type == "item.started" => {
                     advance_phase(snap, LocalAgentPhase::Manifest);
                     snap.headline = "Updating repository files…".to_string();
-                    push_activity(
-                        snap,
-                        tracker,
-                        "tool",
-                        "Updated repository files".to_string(),
-                        None,
-                        Some("fileCode"),
-                    );
                 }
-                "command_execution" if event_type == "item.started" => {
-                    if let Some(cmd) = item.get("command").and_then(Value::as_str) {
+                "file_change" => {
+                    let target = codex_changed_paths(folder, item);
+                    let text = match status {
+                        Some("declined") => format!("Could not update {target}: not allowed"),
+                        Some("failed") => format!("Could not update {target}"),
+                        _ => {
+                            tracker.saw_repo_write = true;
+                            advance_phase(snap, LocalAgentPhase::Manifest);
+                            format!("Updated {target}")
+                        }
+                    };
+                    push_activity(snap, tracker, "tool", text, None, Some("fileCode"));
+                }
+                "command_execution" => {
+                    let Some(cmd) = item.get("command").and_then(Value::as_str) else {
+                        return;
+                    };
+                    let shown = clamp_line(cmd, 56);
+                    if event_type == "item.started" {
                         advance_phase(snap, LocalAgentPhase::Check);
-                        push_activity(
-                            snap,
-                            tracker,
-                            "tool",
-                            format!("Ran `{}`", clamp_line(cmd, 56)),
-                            None,
-                            Some("terminal"),
-                        );
+                        snap.headline = "Running verification command…".to_string();
+                        snap.detail = Some(clamp_line(cmd, 64));
+                        return;
                     }
+                    let exit_code = item.get("exit_code").and_then(Value::as_i64);
+                    let text = match status {
+                        Some("declined") => format!("Could not run `{shown}`: not allowed"),
+                        Some("failed") => format!("Command `{shown}` failed"),
+                        _ if exit_code.is_some_and(|c| c != 0) => format!("Command `{shown}` failed"),
+                        _ => format!("Ran `{shown}`"),
+                    };
+                    push_activity(snap, tracker, "tool", text, None, Some("terminal"));
                 }
                 _ => {}
             }
@@ -4452,6 +4570,123 @@ mod tests {
         );
         finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::DesignSystemImport);
         assert_eq!(snap.state, LocalAgentRunState::Failed);
+    }
+
+    fn tool_activities(snap: &LocalAgentRunSnapshot) -> Vec<(&str, Option<&str>)> {
+        snap.activities
+            .iter()
+            .filter(|a| a.kind == "tool")
+            .map(|a| (a.text.as_str(), a.detail.as_deref()))
+            .collect()
+    }
+
+    fn claude_write_then_result(result: &str) -> (LocalAgentRunSnapshot, StreamTracker) {
+        let root = Path::new("/tmp/acme");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::ComponentEdits);
+        let mut tracker = StreamTracker::default();
+        apply_claude_stream_line(
+            &mut snap,
+            &mut tracker,
+            root,
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_01","name":"Edit","input":{"file_path":"/tmp/acme/node_modules/@acme/ui/dist/button/index.js","old_string":"a","new_string":"b"}}]}}"#,
+        );
+        assert!(tool_activities(&snap).is_empty(), "a write is listed only once its result is in");
+        apply_claude_stream_line(&mut snap, &mut tracker, root, result);
+        (snap, tracker)
+    }
+
+    #[test]
+    fn a_claude_write_that_worked_is_listed_as_updated() {
+        let (snap, tracker) = claude_write_then_result(
+            r#"{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"The file /tmp/acme/node_modules/@acme/ui/dist/button/index.js has been updated successfully."}]}}"#,
+        );
+        assert_eq!(
+            tool_activities(&snap),
+            vec![("Updated node_modules/@acme/ui/dist/button/index.js", None)]
+        );
+        assert!(tracker.saw_repo_write);
+    }
+
+    #[test]
+    fn a_claude_write_refused_by_permissions_is_listed_as_not_allowed() {
+        let (snap, tracker) = claude_write_then_result(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"File is in a directory that is denied by your permission settings.","is_error":true,"tool_use_id":"toolu_01"}]}}"#,
+        );
+        assert_eq!(
+            tool_activities(&snap),
+            vec![("Could not update node_modules/@acme/ui/dist/button/index.js: not allowed", None)]
+        );
+        assert!(!tracker.saw_repo_write);
+    }
+
+    #[test]
+    fn a_claude_write_that_failed_is_listed_with_the_reason() {
+        let (snap, tracker) = claude_write_then_result(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"<tool_use_error>File has not been read yet. Read it first before writing to it.</tool_use_error>","is_error":true,"tool_use_id":"toolu_01"}]}}"#,
+        );
+        assert_eq!(
+            tool_activities(&snap),
+            vec![(
+                "Could not update node_modules/@acme/ui/dist/button/index.js",
+                Some("File has not been read yet. Read it first before writing to it.")
+            )]
+        );
+        assert!(!tracker.saw_repo_write);
+    }
+
+    #[test]
+    fn claude_reads_commands_and_statecraft_calls_that_failed_do_not_read_as_done() {
+        let root = Path::new("/tmp/acme");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::ComponentEdits);
+        let mut tracker = StreamTracker::default();
+        for line in [
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Read","input":{"file_path":"/tmp/acme/missing.tsx"}},{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"npm test"}},{"type":"tool_use","id":"p1","name":"mcp__statecraft__publish_local_design_system","input":{}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1","is_error":true,"content":"<tool_use_error>File does not exist.</tool_use_error>"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"Exit code 1\nnpm ERR! missing script: test"}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"p1","is_error":true,"content":[{"type":"text","text":"The build failed."}]}]}}"#,
+        ] {
+            apply_claude_stream_line(&mut snap, &mut tracker, root, line);
+        }
+        assert_eq!(
+            tool_activities(&snap),
+            vec![
+                ("Could not read missing.tsx", Some("File does not exist.")),
+                ("Command `npm test` failed", Some("Exit code 1 npm ERR! missing script: test")),
+                ("Publishing did not finish", Some("The build failed.")),
+            ]
+        );
+    }
+
+    #[test]
+    fn codex_file_changes_and_commands_are_listed_from_their_result() {
+        let root = Path::new("/tmp/acme");
+        let mut snap = blank_snapshot(LocalAgentTaskKind::ComponentEdits);
+        let mut tracker = StreamTracker::default();
+        for line in [
+            r#"{"type":"item.started","item":{"id":"item_1","type":"file_change","changes":[{"path":"/tmp/acme/src/Button.tsx","kind":"update"}],"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"file_change","changes":[{"path":"/tmp/acme/src/Button.tsx","kind":"update"}],"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"file_change","changes":[{"path":"/tmp/acme/node_modules/x/index.js","kind":"update"}],"status":"declined"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"/tmp/acme/src/a.ts","kind":"add"},{"path":"/tmp/acme/src/b.ts","kind":"add"}],"status":"failed"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_4","type":"command_execution","command":"npm run build","aggregated_output":"","exit_code":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_4","type":"command_execution","command":"npm run build","aggregated_output":"error","exit_code":2,"status":"failed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_5","type":"command_execution","command":"ls","aggregated_output":"src","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_6","type":"mcp_tool_call","server":"statecraft","tool":"check_local_design_system","arguments":{},"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_6","type":"mcp_tool_call","server":"statecraft","tool":"check_local_design_system","arguments":{},"result":null,"error":{"message":"Render check failed for Button."},"status":"failed"}}"#,
+        ] {
+            apply_codex_stream_line(&mut snap, &mut tracker, root, line);
+        }
+        assert_eq!(
+            tool_activities(&snap),
+            vec![
+                ("Updated src/Button.tsx", None),
+                ("Could not update node_modules/x/index.js: not allowed", None),
+                ("Could not update src/a.ts and 1 more", None),
+                ("Command `npm run build` failed", None),
+                ("Ran `ls`", None),
+                ("Bundle build or component render check failed", Some("Render check failed for Button.")),
+            ]
+        );
+        assert!(tracker.saw_repo_write);
     }
 
     #[test]
