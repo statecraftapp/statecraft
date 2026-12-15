@@ -1526,7 +1526,7 @@ pub fn start(
             // The copy is deleted when this returns. A copy that holds
             // changes goes to review, even when the agent ended with an error.
             if !copy_goes_to_review(out.state, &copy) {
-                return out;
+                return note_discarded_copy(out, &copy, &snapshot, on_update.as_ref());
             }
             if out.state == LocalAgentRunState::Failed {
                 review_after_agent_error(&snapshot, on_update.as_ref());
@@ -1679,6 +1679,43 @@ fn copy_goes_to_review(state: LocalAgentRunState, copy: &HandoffCopy) -> bool {
         LocalAgentRunState::Failed => copy.plan().is_ok_and(|plan| !plan.files.is_empty()),
         _ => false,
     }
+}
+
+/// A cancelled run's copy is deleted with any changes in it. When it holds
+/// changes, the run's activity says so.
+fn note_discarded_copy(
+    out: LocalAgentRunSnapshot,
+    copy: &HandoffCopy,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+    on_update: Option<&OnUpdate>,
+) -> LocalAgentRunSnapshot {
+    if out.state != LocalAgentRunState::Cancelled {
+        return out;
+    }
+    let changed = copy.plan().map(|plan| plan.files.len()).unwrap_or(0);
+    if changed == 0 {
+        return out;
+    }
+    let mut snap = lock_recover(snapshot);
+    let at = now_ms();
+    snap.updated_at_ms = at;
+    snap.activities.push(LocalAgentActivity {
+        id: "copy-discarded".to_string(),
+        kind: "tool".to_string(),
+        at,
+        text: format!(
+            "Statecraft discarded the agent's changes to {changed} file{} because the run was cancelled. No files in your folder were changed.",
+            if changed == 1 { "" } else { "s" }
+        ),
+        detail: None,
+        icon: Some("x".to_string()),
+    });
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
+    }
+    out
 }
 
 /// The agent ended with an error but changed files in the copy. The run goes
@@ -2544,6 +2581,12 @@ async fn run_cli_subprocess(
         cmd.process_group(0);
     }
 
+    // A code handoff with no copy and no branch changes the folder itself.
+    // Git's view of it before and after decides whether anything changed.
+    let tree_before = (task_kind == LocalAgentTaskKind::HandoffCode && !more_steps)
+        .then(|| working_tree_fingerprint(folder))
+        .flatten();
+
     if client_id == "claude-code" {
         let inline_mcp = inline_mcp_config(statecraft_cmd, folder, confine);
         configure_claude_args(&mut cmd, task_kind, is_scratch, folder, confine, &inline_mcp, prompt);
@@ -2708,6 +2751,8 @@ async fn run_cli_subprocess(
             snap.error = Some(fallback);
         } else {
             parser_state.diff_decides = more_steps;
+            parser_state.tree_changed =
+                tree_before.as_ref().and_then(|before| working_tree_fingerprint(folder).map(|after| &after != before));
             finalize_task_verdict(&mut snap, &parser_state, task_kind);
             if more_steps && snap.state == LocalAgentRunState::Succeeded {
                 snap.state = LocalAgentRunState::Running;
@@ -3171,6 +3216,38 @@ fn capitalise(text: &str) -> String {
     }
 }
 
+/// What git sees in `folder`'s working tree: each changed or untracked
+/// file with its size and change time. Two equal fingerprints mean no file
+/// git can see changed between them. `None` when git cannot read the folder.
+fn working_tree_fingerprint(folder: &Path) -> Option<Vec<(String, Option<(u64, std::time::SystemTime)>)>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let top = crate::component_source::repository_root(folder).ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // Each entry is `XY path`. A rename's old path follows as its own entry.
+    Some(
+        text.split('\0')
+            .filter(|e| !e.is_empty())
+            .map(|entry| {
+                let path = if entry.len() > 3 && entry.as_bytes()[2] == b' ' { &entry[3..] } else { entry };
+                let meta = std::fs::symlink_metadata(top.join(path))
+                    .ok()
+                    .map(|m| (m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
+                (entry.to_string(), meta)
+            })
+            .collect(),
+    )
+}
+
 fn finalize_task_verdict(
     snap: &mut LocalAgentRunSnapshot,
     tracker: &StreamTracker,
@@ -3231,17 +3308,30 @@ fn finalize_task_verdict(
         }
         LocalAgentTaskKind::HandoffCode => {
             // A copy or a branch that Statecraft commits is judged by its
-            // diff later. Without one, a run whose every file change was
-            // refused or failed, and that ran no command, changed nothing.
-            if !tracker.diff_decides && !tracker.ran_command && !tracker.saw_repo_write && tracker.failed_writes > 0 {
+            // diff later. In the folder itself, git's view of the folder
+            // before and after decides. When git cannot tell, a run whose
+            // every file change was refused or failed, and that ran no
+            // command, changed nothing.
+            let in_folder = !tracker.diff_decides;
+            let unchanged = in_folder
+                && match tracker.tree_changed {
+                    Some(changed) => !changed,
+                    None => !tracker.ran_command && !tracker.saw_repo_write && tracker.failed_writes > 0,
+                };
+            if unchanged {
                 snap.state = LocalAgentRunState::Failed;
                 snap.headline = "Agent finished without applying changes.".to_string();
-                snap.error = Some(format!(
-                    "No files were changed. The agent tried to change files {} time{}, and every change was refused or failed.",
-                    tracker.failed_writes,
-                    if tracker.failed_writes == 1 { "" } else { "s" }
-                ));
+                snap.error = Some(if tracker.failed_writes > 0 {
+                    format!(
+                        "No files were changed. The agent tried to change files {} time{}, and every change was refused or failed.",
+                        tracker.failed_writes,
+                        if tracker.failed_writes == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "No files were changed. The agent did not change any files.".to_string()
+                });
             } else if tracker.saw_repo_write
+                || (in_folder && tracker.tree_changed == Some(true))
                 || snap
                     .result_text
                     .as_deref()
@@ -3351,6 +3441,10 @@ struct StreamTracker {
     /// The run's diff decides whether it changed anything: a code handoff on
     /// a copy, or on a branch Statecraft commits.
     diff_decides: bool,
+    /// A code handoff in the folder itself: whether git saw any file change
+    /// between the start and the end of the run. `None` when git could not
+    /// tell, for example in a folder that is not a git repository.
+    tree_changed: Option<bool>,
     created_project_id: Option<String>,
     last_agent_text: Option<String>,
     last_full_text: Option<String>,
@@ -5142,6 +5236,74 @@ mod tests {
             finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffCode);
             assert_eq!(snap.state, LocalAgentRunState::Succeeded, "diff_decides {diff_decides}");
         }
+    }
+
+    #[test]
+    fn a_run_in_the_folder_is_judged_by_what_git_sees() {
+        let root = Path::new("/tmp/acme");
+        // A failed edit and a command, and git saw no change.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::HandoffCode);
+        let mut tracker = StreamTracker::default();
+        feed_claude(&mut snap, &mut tracker, root, EDIT_FAILED_THEN_BASH);
+        snap.result_text = tracker.last_full_text.clone();
+        tracker.saw_repo_write = false;
+        tracker.tree_changed = Some(false);
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffCode);
+        assert_eq!(snap.state, LocalAgentRunState::Failed);
+        assert_eq!(
+            snap.error.as_deref(),
+            Some("No files were changed. The agent tried to change files 1 time, and every change was refused or failed.")
+        );
+        // The same run, and git saw a change.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::HandoffCode);
+        tracker.tree_changed = Some(true);
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffCode);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+        // A copy's diff decides later, whatever the folder shows.
+        let mut snap = blank_snapshot(LocalAgentTaskKind::HandoffCode);
+        snap.result_text = Some("Done.".into());
+        tracker.tree_changed = Some(false);
+        tracker.diff_decides = true;
+        finalize_task_verdict(&mut snap, &tracker, LocalAgentTaskKind::HandoffCode);
+        assert_eq!(snap.state, LocalAgentRunState::Succeeded);
+    }
+
+    #[test]
+    fn the_working_tree_fingerprint_changes_when_a_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        assert!(std::process::Command::new("git").arg("-C").arg(repo).args(["init", "-q"]).status().unwrap().success());
+        std::fs::write(repo.join("a.txt"), "1").unwrap();
+        let before = working_tree_fingerprint(repo).expect("a git repository");
+        assert_eq!(working_tree_fingerprint(repo).as_ref(), Some(&before));
+        std::fs::write(repo.join("a.txt"), "22").unwrap();
+        assert_ne!(working_tree_fingerprint(repo).as_ref(), Some(&before));
+        let outside = tempfile::tempdir().unwrap();
+        assert_eq!(working_tree_fingerprint(outside.path()), None);
+    }
+
+    #[test]
+    fn a_cancelled_run_says_it_discarded_the_copys_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let base = dir.path().join("tmp");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(repo.join("src/App.tsx"), b"v1").unwrap();
+        let copy = HandoffCopy::create_in(&base, &repo, "cancelled").unwrap();
+        let mut cancelled = blank_snapshot(LocalAgentTaskKind::HandoffCode);
+        cancelled.state = LocalAgentRunState::Cancelled;
+        let snapshot = Arc::new(Mutex::new(cancelled.clone()));
+        // No changes: nothing to say.
+        let out = note_discarded_copy(cancelled.clone(), &copy, &snapshot, None);
+        assert!(out.activities.is_empty());
+        std::fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
+        let out = note_discarded_copy(cancelled, &copy, &snapshot, None);
+        assert_eq!(out.state, LocalAgentRunState::Cancelled);
+        assert_eq!(
+            out.activities.last().map(|a| a.text.as_str()),
+            Some("Statecraft discarded the agent's changes to 1 file because the run was cancelled. No files in your folder were changed.")
+        );
     }
 
     #[test]
