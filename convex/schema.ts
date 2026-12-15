@@ -219,6 +219,34 @@ export default defineSchema({
     .index('by_design_system_user', ['designSystemId', 'userId', 'machineId'])
     .index('by_user', ['userId']),
 
+  // A member's latest failed build of a design system, from their own
+  // computer. The YAML and design system pages show it only to that member.
+  // One row per design system and member, so another member's build never
+  // replaces or clears it: only the same member's next build that works
+  // does. Written by `recordBuildState`. Kept apart from `lastBuild`, which
+  // `statecraft live status --wait` reads for the latest attempt by anyone.
+  memberBuildFailures: defineTable({
+    designSystemId: v.id('designSystems'),
+    userId: v.id('users'),
+    // The failure's title, cleaned of home folders and credentials.
+    title: v.string(),
+    // `publish` when the build worked and the upload failed.
+    stage: v.union(v.literal('build'), v.literal('publish')),
+    // When the build finished, by the member's computer. Shown, never compared.
+    failedAtMs: v.number(),
+    // `publishedBundle.publishedAt` when the failure arrived, or 0 when
+    // nothing was published. Set by the server, so the server alone decides
+    // whether a publish came after the failure: the failure is current only
+    // while the row still has this publish.
+    basePublishedAt: v.number(),
+    // Server time when the same member's next build started. Cleared when
+    // that build ends. Ignored once it is older than `REBUILD_STALE_MS`, so
+    // a build that never reports an end does not show as running.
+    rebuildStartedAtMs: v.optional(v.number()),
+  })
+    .index('by_design_system_user', ['designSystemId', 'userId'])
+    .index('by_user', ['userId']),
+
   designSystems: defineTable({
     workspaceId: v.id('workspaces'),
     name: v.string(),
@@ -549,16 +577,12 @@ export default defineSchema({
           v.union(v.literal('desktop'), v.literal('ci')),
         ),
         // The member whose daemon or token wrote this build. The server sets
-        // it from the caller. The YAML and design system pages show a failure
-        // only to this member, because it describes their own computer.
-        // Absent on rows written before the field existed.
+        // it from the caller. The pages read failures from
+        // `memberBuildFailures`, not from here. Absent on rows written before
+        // the field existed.
         userId: v.optional(v.id('users')),
-        // `publishedBundle.publishedAt` when the failure reached the server,
-        // or 0 when nothing was published. The server sets it, so a failure
-        // and a publish are ordered by the server alone: the failure is
-        // current only while the row still has this publish. Kept while a
-        // rebuild after the failure runs, together with `error`. Absent on
-        // rows written before the field existed, which then show no failure.
+        // No longer written. Kept so a row written by an earlier build of
+        // this change still validates.
         basePublishedAt: v.optional(v.number()),
       }),
     ),

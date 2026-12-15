@@ -9,6 +9,8 @@ import {
   cleanSharedText,
   redactHomePaths,
   redactUrlCredentials,
+  REBUILD_STALE_MS,
+  isRebuilding,
   redactValues,
   sharedBuildFailure,
 } from '../buildFailure';
@@ -105,6 +107,11 @@ test('a home folder with a space in its name is removed', () => {
   assert.equal(redactHomePaths('at C:\\Users\\Ana Smith\\code'), 'at ~\\code');
   // Prose after a bare home folder is kept.
   assert.equal(redactHomePaths('/home/bob and /tmp/x'), '~ and /tmp/x');
+  assert.equal(
+    redactHomePaths('Looked in /home/runner and node_modules/foo'),
+    'Looked in ~ and node_modules/foo',
+  );
+  assert.equal(redactHomePaths('/Users/ana copied it to dist/x.js'), '~ copied it to dist/x.js');
 });
 
 test('credentials in URLs and named secret values are removed', () => {
@@ -113,6 +120,7 @@ test('credentials in URLs and named secret values are removed', () => {
     'git clone https://[removed]@github.com/acme/ui.git',
   );
   assert.equal(redactUrlCredentials('see https://registry.npmjs.org/@acme/ui'), 'see https://registry.npmjs.org/@acme/ui');
+  assert.equal(redactUrlCredentials('https://user:p@ss@github.com/x'), 'https://[removed]@github.com/x');
   assert.equal(redactValues('token s3cr3t-value-123 and 1', ['s3cr3t-value-123', '1']), 'token [removed] and 1');
   assert.equal(cleanSharedText('/Users/ana/x s3cr3t-value-123', ['s3cr3t-value-123']), '~/x [removed]');
 });
@@ -123,22 +131,32 @@ test('the reason is cut without splitting an emoji', () => {
   assert.ok(!/[\uD800-\uDBFF]…$/.test(out));
 });
 
-const shared = (lastBuild: object, rest: object = {}) => ({
-  lastBuild: { attemptId: 'a', startedAtMs: 1, phase: 'build', status: 'failed', error: unquoted, ...lastBuild },
-  ...rest,
+const failure = {
+  title: unquoted.title,
+  stage: 'build' as const,
+  failedAtMs: 5,
+  basePublishedAt: 10,
+};
+
+test('the pages show a member’s failure while its publish is current, and never on a CI row', () => {
+  const row = { publishedBundle: { publishedAt: 10 } };
+  assert.equal(sharedBuildFailure(row, failure, 100)?.title, unquoted.title);
+  assert.equal(sharedBuildFailure(row, null, 100), null);
+  assert.equal(sharedBuildFailure({ publishedBundle: { publishedAt: 11 } }, failure, 100), null);
+  assert.ok(sharedBuildFailure({}, { ...failure, basePublishedAt: 0 }, 100));
+  assert.equal(sharedBuildFailure({ ...row, manifestSource: 'ci' }, failure, 100), null);
+  assert.equal(
+    sharedBuildFailure({ publishedBundle: { publishedAt: 10, publisherKind: 'ci' as const } }, failure, 100),
+    null,
+  );
 });
 
-test('the pages show a failure only to its member, while its publish is current', () => {
-  const row = shared({ userId: 'ana', basePublishedAt: 10 }, { publishedBundle: { publishedAt: 10 } });
-  assert.equal(sharedBuildFailure(row, 'ana')?.title, unquoted.title);
-  assert.equal(sharedBuildFailure(row, 'ben'), null);
-  assert.equal(sharedBuildFailure(row, null), null);
-  const published = { ...row, publishedBundle: { publishedAt: 11 } };
-  assert.equal(sharedBuildFailure(published, 'ana'), null);
-  const noPublish = shared({ userId: 'ana', basePublishedAt: 0 });
-  assert.ok(sharedBuildFailure(noPublish, 'ana'));
-  const legacy = shared({ userId: 'ana' });
-  assert.equal(sharedBuildFailure(legacy, 'ana'), null);
-  const ci = { ...row, manifestSource: 'ci' };
-  assert.equal(sharedBuildFailure(ci, 'ana'), null);
+test('a rebuild counts as running only until the stale limit', () => {
+  const row = { publishedBundle: { publishedAt: 10 } };
+  const rebuilding = { ...failure, rebuildStartedAtMs: 1_000 };
+  assert.equal(sharedBuildFailure(row, rebuilding, 1_000 + REBUILD_STALE_MS - 1)?.rebuildStartedAtMs, 1_000);
+  const stale = sharedBuildFailure(row, rebuilding, 1_000 + REBUILD_STALE_MS);
+  assert.ok(stale);
+  assert.equal(stale.rebuildStartedAtMs, undefined);
+  assert.equal(isRebuilding(undefined, 0), false);
 });

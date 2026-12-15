@@ -17,9 +17,23 @@ type Doc = Record<string, unknown> & { _id: string };
 /** An in-memory `ctx.db` with the index lookups these handlers use. */
 function fakeCtx(tables: Record<string, Doc[]>) {
   let caller: string | null = null;
+  let nextId = 1;
+  const scheduled: Array<{ args: unknown }> = [];
   const all = () => Object.values(tables).flat();
   const db = {
     get: async (id: string) => all().find((d) => d._id === id) ?? null,
+    insert: async (table: string, fields: Record<string, unknown>) => {
+      const doc: Doc = { _id: `${table}${nextId++}`, _creationTime: 1 };
+      for (const [k, v] of Object.entries(fields)) if (v !== undefined) doc[k] = structuredClone(v);
+      (tables[table] ??= []).push(doc);
+      return doc._id;
+    },
+    delete: async (id: string) => {
+      for (const rows of Object.values(tables)) {
+        const i = rows.findIndex((d) => d._id === id);
+        if (i >= 0) rows.splice(i, 1);
+      }
+    },
     patch: async (id: string, fields: Record<string, unknown>) => {
       const doc = all().find((d) => d._id === id);
       if (!doc) assert.fail(`no ${id}`);
@@ -46,18 +60,30 @@ function fakeCtx(tables: Record<string, Doc[]>) {
         collect: async () => rows,
         unique: async () => rows[0] ?? null,
         first: async () => rows[0] ?? null,
+        // The cursor is the index of the next row.
+        paginate: async ({ cursor, numItems }: { cursor: string | null; numItems: number }) => {
+          const start = cursor ? Number(cursor) : 0;
+          const end = start + numItems;
+          return { page: rows.slice(start, end), isDone: end >= rows.length, continueCursor: String(end) };
+        },
       };
       return chain;
     },
   };
   const ctx = {
     db,
+    scheduler: {
+      runAfter: async (_ms: number, _fn: unknown, args: unknown) => {
+        scheduled.push({ args });
+      },
+    },
     auth: {
       getUserIdentity: async () => (caller ? { subject: `${caller}|session`, tokenIdentifier: caller } : null),
     },
   };
   return {
     ctx,
+    scheduled,
     as(userId: string | null) {
       caller = userId;
       return ctx;
@@ -91,6 +117,7 @@ function setup(row: Partial<Doc> = {}) {
       { _id: 'm2', workspaceId: WS, userId: BEN, role: 'editor' },
     ],
     personalDevServers: [],
+    memberBuildFailures: [],
   });
   return { ds, ...db };
 }
@@ -133,9 +160,8 @@ async function everythingReadable(t: ReturnType<typeof setup>) {
 test('a failure is stored without home folders or URL credentials, and every query returns it clean', async () => {
   const t = setup();
   await fail(t.as(ANA), 2_000);
-  const stored = t.ds.lastBuild as { error: typeof refused; userId: string; basePublishedAt: number };
+  const stored = t.ds.lastBuild as { error: typeof refused; userId: string };
   assert.equal(stored.userId, ANA);
-  assert.equal(stored.basePublishedAt, 0);
   assert.match(stored.error.detail, /~\/code\/app\/statecraft\.yaml/);
   assert.equal(stored.error.suggestion, 'Check ~/code/app/statecraft.yaml');
   assert.equal(stored.error.logPath, '~/code/app/.statecraft-live-build/ui/build.log');
@@ -208,18 +234,71 @@ test('a row published by CI does not show a member\u2019s failure', async () => 
   assert.equal((await slimFor(t.as(ANA))).buildFailure, null);
 });
 
-test('a rebuild after a failure keeps showing it, and a build that works clears it', async () => {
-  const t = setup();
-  const ctx = t.as(ANA);
-  await fail(ctx, 2_000);
+async function start(ctx: unknown) {
   await run(recordBuildState, ctx, {
     designSystemId: DS,
     update: { kind: 'starting', startedAtMs: 3_000, phase: 'build', publisherKind: 'desktop' },
   });
+}
+
+test('a rebuild after a failure keeps showing it, and a build that works clears it', async () => {
+  const t = setup();
+  const ctx = t.as(ANA);
+  await fail(ctx, 2_000);
+  await start(ctx);
   const during = (await slimFor(ctx)).buildFailure;
-  assert.equal(during?.rebuilding, true);
+  assert.equal(during?.title, '`statecraft.yaml` is not valid');
+  assert.equal(typeof during?.rebuildStartedAtMs, 'number');
   await run(recordBuildState, ctx, { designSystemId: DS, update: { kind: 'ok', completedAtMs: 4_000 } });
   assert.equal((await slimFor(ctx)).buildFailure, null);
+});
+
+test('during a rebuild the shared lastBuild carries no previous error', async () => {
+  const t = setup();
+  const ctx = t.as(ANA);
+  await fail(ctx, 2_000);
+  await start(ctx);
+  const meta = await run(getMetaBySlug, ctx, { workspaceId: WS, slug: 'ui' });
+  assert.equal(meta.lastBuild.status, 'building');
+  assert.equal(meta.lastBuild.error, undefined);
+});
+
+test('another member’s build start and no-op build do not clear a member’s failure', async () => {
+  const t = setup({ publishedBundle: { publishedAt: 1_000, publisherKind: 'desktop' } });
+  await fail(t.as(ANA), 2_000);
+  const ben = t.as(BEN);
+  await start(ben);
+  assert.equal((await slimFor(t.as(ANA))).buildFailure?.rebuildStartedAtMs, undefined);
+  await run(recordBuildState, t.as(BEN), { designSystemId: DS, update: { kind: 'ok', completedAtMs: 5_000 } });
+  assert.equal((await slimFor(t.as(ANA))).buildFailure?.title, '`statecraft.yaml` is not valid');
+  assert.equal((await slimFor(t.as(BEN))).buildFailure, null);
+});
+
+test('a rebuild that never reports an end stops showing as running', async () => {
+  const t = setup();
+  const ctx = t.as(ANA);
+  await fail(ctx, 2_000);
+  await start(ctx);
+  const stored = (t.ctx.db as unknown as { query: (n: string) => { collect: () => Promise<Doc[]> } });
+  const [row] = await stored.query('memberBuildFailures').collect();
+  row.rebuildStartedAtMs = Date.now() - 11 * 60 * 1000;
+  const shown = (await slimFor(ctx)).buildFailure;
+  assert.equal(shown?.title, '`statecraft.yaml` is not valid');
+  assert.equal(shown?.rebuildStartedAtMs, undefined);
+});
+
+test('a build stopped by the app quitting ends the attempt and keeps the failure as it was', async () => {
+  const t = setup();
+  const ctx = t.as(ANA);
+  await fail(ctx, 2_000);
+  await start(ctx);
+  await run(recordBuildState, ctx, { designSystemId: DS, update: { kind: 'cancelled', completedAtMs: 4_000 } });
+  const meta = await run(getMetaBySlug, ctx, { workspaceId: WS, slug: 'ui' });
+  assert.equal(meta.lastBuild.status, 'failed');
+  assert.equal(meta.lastBuild.error.title, 'The build stopped before it finished');
+  const shown = (await slimFor(ctx)).buildFailure;
+  assert.equal(shown?.title, '`statecraft.yaml` is not valid');
+  assert.equal(shown?.rebuildStartedAtMs, undefined);
 });
 
 test('a failed upload after a build that worked is a publish failure', async () => {
@@ -237,7 +316,7 @@ test('a failed upload after a build that worked is a publish failure', async () 
   assert.equal((await slimFor(ctx)).buildFailure?.stage, 'publish');
 });
 
-test('a failure stored before the server recorded its publish is not shown', async () => {
+test('a failure in lastBuild with no member record is not shown', async () => {
   const t = setup({
     lastBuild: {
       attemptId: 'a',
@@ -251,25 +330,49 @@ test('a failure stored before the server recorded its publish is not shown', asy
   assert.equal((await slimFor(t.as(ANA))).buildFailure, null);
 });
 
-test('the one-off clean-up removes home folders from rows stored before cleaning on write', async () => {
-  const t = setup({
-    status: {
-      ok: false,
-      phase: 'resolver',
-      errors: [{ path: 'source', message: 'manifest at /Users/ana/code/app/statecraft.yaml: bad' }],
-      checkedAt: 1,
-      source: 'daemon-watcher',
-    },
-    lastBuild: {
-      attemptId: 'a',
-      startedAtMs: 1,
-      phase: 'build',
-      status: 'failed',
-      error: { title: 't', detail: 'at /Users/ana/code/app/src/a.ts' },
-    },
-  });
-  const result = await run(_cleanStoredBuildText, t.ctx, {});
-  assert.deepEqual(result, { scanned: 1, cleaned: 1 });
+const dirtyRow = (id: string) => ({
+  _id: id,
+  _creationTime: 1,
+  workspaceId: WS,
+  name: id,
+  slug: id,
+  updatedAt: 1,
+  status: {
+    ok: false,
+    phase: 'resolver',
+    errors: [{ path: 'source', message: 'manifest at /Users/ana/code/app/statecraft.yaml: bad' }],
+    checkedAt: 1,
+    source: 'daemon-watcher',
+  },
+  lastBuild: {
+    attemptId: 'a',
+    startedAtMs: 1,
+    phase: 'build',
+    status: 'failed',
+    error: { title: 't', detail: 'at /Users/ana/code/app/src/a.ts' },
+  },
+});
+
+test('rows stored before cleaning on write are returned clean by every query', async () => {
+  const t = setup(dirtyRow(DS));
+  t.ds.slug = 'ui';
   assert.doesNotMatch(await everythingReadable(t), /\/Users\//);
-  assert.deepEqual(await run(_cleanStoredBuildText, t.ctx, {}), { scanned: 1, cleaned: 0 });
+});
+
+test('the clean-up works through the table a page at a time and can run again', async () => {
+  const t = setup(dirtyRow(DS));
+  const tables = t.ctx.db as unknown as { insert: (n: string, f: object) => Promise<string> };
+  for (const id of ['ds2', 'ds3', 'ds4', 'ds5']) await tables.insert('designSystems', dirtyRow(id));
+  let result = await run(_cleanStoredBuildText, t.ctx, { pageSize: 2 });
+  assert.deepEqual(result, { scanned: 2, cleaned: 2, isDone: false });
+  while (t.scheduled.length > 0) {
+    result = await run(_cleanStoredBuildText, t.ctx, t.scheduled.shift()!.args);
+  }
+  assert.equal(result.isDone, true);
+  const rows = await (t.ctx.db as unknown as { query: (n: string) => { collect: () => Promise<Doc[]> } })
+    .query('designSystems')
+    .collect();
+  assert.equal(rows.length, 5);
+  assert.doesNotMatch(JSON.stringify(rows), /\/Users\//);
+  assert.deepEqual(await run(_cleanStoredBuildText, t.ctx, {}), { scanned: 5, cleaned: 0, isDone: true });
 });

@@ -12,9 +12,9 @@
  *
  * - The "On this Mac" row shows this computer's own last build, which the
  *   daemon keeps (`currentBuildFailure`).
- * - The YAML and design system pages show the shared `lastBuild`, but only to
- *   the member whose computer ran it, only while the row still has the publish
- *   the failure followed, and never on a row published by CI
+ * - The YAML and design system pages show the viewer's own failure from
+ *   `memberBuildFailures`, only while the row still has the publish the
+ *   failure followed, and never on a row published by CI
  *   (`sharedBuildFailure`). The server orders the failure and the publish.
  */
 
@@ -52,28 +52,30 @@ const STOP = `'"\`:;,()<>`;
 
 /**
  * `text` with each home folder replaced by `~`: `/Users/<name>`,
- * `/home/<name>`, `/root` and `C:\Users\<name>`. A name may contain spaces
- * when a separator follows it, as in `/Users/Ana Smith/code`. The rest of the
- * path stays, so a reader can still find the file in their own copy of the
- * repo.
+ * `/home/<name>`, `/root` and `C:\Users\<name>`. A name may be two words
+ * with a space when a separator follows them, as in `/Users/Ana Smith/code`.
+ * A longer run is ordinary text, as in `/home/runner and node_modules/foo`.
+ * The rest of the path stays, so a reader can still find the file in their
+ * own copy of the repo.
  */
 export function redactHomePaths(text: string): string {
-  const name = (sep: string, stop: string) =>
-    `(?:[^${sep}\\n${stop}]*[^${sep}\\s${stop}](?=[${sep}])|[^${sep}\\s${stop}]+)`;
   const esc = STOP.replace(/[\\\]^-]/g, '\\$&');
+  const word = (sep: string) => `[^${sep}\\s${esc}]+`;
+  const name = (sep: string) => `(?:${word(sep)} ${word(sep)}(?=[${sep}])|${word(sep)})`;
   return text
-    .replace(new RegExp(`(?:\\/Users|\\/home)\\/${name('/', esc)}`, 'g'), '~')
+    .replace(new RegExp(`(?:\\/Users|\\/home)\\/${name('/')}`, 'g'), '~')
     .replace(/(?<![\w.~])\/root(?=\/)/g, '~')
-    .replace(new RegExp(`\\b[A-Za-z]:[\\\\/]Users[\\\\/]${name('\\\\/', esc)}`, 'gi'), '~');
+    .replace(new RegExp(`\\b[A-Za-z]:[\\\\/]Users[\\\\/]${name('\\\\/')}`, 'gi'), '~');
 }
 
 /**
  * `text` with the user name and password of each URL removed, as in
  * `https://x-access-token:<token>@github.com/…`. Install and git errors print
- * these.
+ * these. The match runs to the last `@` before the host, so a password with
+ * an unencoded `@` is removed whole.
  */
 export function redactUrlCredentials(text: string): string {
-  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/@'"`<>]+@/gi, `$1${REMOVED}@`);
+  return text.replace(/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/'"`<>]+@/gi, `$1${REMOVED}@`);
 }
 
 /** `text` with each of `secrets` replaced by `[removed]`. Short values are skipped. */
@@ -198,51 +200,69 @@ export function currentBuildFailure(
   };
 }
 
+/**
+ * How long a member's rebuild after a failure counts as running. A build that
+ * never reports an end, because the app quit or the network went, then stops
+ * showing as running. Long enough for a first install.
+ */
+export const REBUILD_STALE_MS = 10 * 60 * 1000;
+
 /** A failed build as the YAML and design system pages show it. */
 export type SharedBuildFailure = {
   title: string;
-  /** When the failed build finished, in epoch ms. */
+  /** When the failed build finished, in epoch ms, by the member's computer. */
   failedAtMs: number;
   /** `publish` when the build worked and the upload failed. */
   stage: 'build' | 'publish';
-  /** A new build after the failure is running. */
-  rebuilding: boolean;
+  /** Server time when a new build after the failure started, while it counts
+   * as running. See `isRebuilding`. */
+  rebuildStartedAtMs?: number;
+};
+
+/** A row of `memberBuildFailures`, as far as the pages need it. */
+export type MemberBuildFailureLike = {
+  title: string;
+  stage: 'build' | 'publish';
+  failedAtMs: number;
+  basePublishedAt: number;
+  rebuildStartedAtMs?: number;
 };
 
 type SharedRowLike = {
-  lastBuild?: LastBuildLike & { userId?: string; basePublishedAt?: number };
   publishedBundle?: { publishedAt: number; publisherKind?: 'desktop' | 'ci' };
   manifestSource?: string;
 };
 
+/** Whether a rebuild that started at `startedAtMs` still counts as running at `now`. */
+export function isRebuilding(startedAtMs: number | undefined, now: number): boolean {
+  return startedAtMs !== undefined && now - startedAtMs < REBUILD_STALE_MS;
+}
+
 /**
- * The failed build the YAML and design system pages show to `viewerUserId`,
- * or `null`. A failure is shown only:
+ * The failed build the YAML and design system pages show to a member, from
+ * their own `memberBuildFailures` row, or `null`. A failure is shown only:
  *
- * - to the member whose computer ran the build, because it may be an edit
- *   nobody else has
- * - while the row still has the publish the failure followed, as the server
- *   recorded it in `basePublishedAt`
+ * - while the design system still has the publish the failure followed, as
+ *   the server recorded it in `basePublishedAt`
  * - on a row not published by CI, because a member's computer says nothing
  *   about the CI build
  *
- * While a rebuild after the failure runs, the failure stays, marked
- * `rebuilding`.
+ * Another member's builds never change it.
  */
 export function sharedBuildFailure(
   row: SharedRowLike,
-  viewerUserId: string | null | undefined,
+  failure: MemberBuildFailureLike | null | undefined,
+  now: number,
 ): SharedBuildFailure | null {
-  const lb = row.lastBuild;
-  if (!lb?.error || (lb.status !== 'failed' && lb.status !== 'building')) return null;
-  if (!viewerUserId || lb.userId !== viewerUserId) return null;
+  if (!failure) return null;
   if (row.manifestSource === 'ci' || row.publishedBundle?.publisherKind === 'ci') return null;
-  if (lb.basePublishedAt === undefined) return null;
-  if ((row.publishedBundle?.publishedAt ?? 0) !== lb.basePublishedAt) return null;
+  if ((row.publishedBundle?.publishedAt ?? 0) !== failure.basePublishedAt) return null;
   return {
-    title: lb.error.title,
-    failedAtMs: lb.completedAtMs ?? lb.startedAtMs,
-    stage: lb.phase === 'publish' ? 'publish' : 'build',
-    rebuilding: lb.status === 'building',
+    title: failure.title,
+    failedAtMs: failure.failedAtMs,
+    stage: failure.stage,
+    ...(isRebuilding(failure.rebuildStartedAtMs, now)
+      ? { rebuildStartedAtMs: failure.rebuildStartedAtMs }
+      : {}),
   };
 }

@@ -1,4 +1,5 @@
-import type { SharedBuildFailure } from '../../convex/lib/buildFailure';
+import { useEffect, useState } from 'react';
+import { REBUILD_STALE_MS, isRebuilding, type SharedBuildFailure } from '../../convex/lib/buildFailure';
 import { formatDateTime } from '../lib/relativeTime';
 import { Callout, Text } from '../ui';
 import { asSentence, buildFailureLabel, withCode } from './buildFailureText';
@@ -26,11 +27,22 @@ export function LatestBuildFailedCallout({
 }) {
   const published = publishedAtMs !== undefined;
   const tone = published ? 'warning' : 'error';
-  const when = failure.rebuilding
-    ? 'Statecraft is building it again.'
+  // A rebuild that never reports an end stops showing as running once it
+  // passes the stale limit, even if nothing else on the page changes.
+  const [now, setNow] = useState(() => Date.now());
+  const startedAt = failure.rebuildStartedAtMs;
+  useEffect(() => {
+    if (startedAt === undefined) return;
+    const left = startedAt + REBUILD_STALE_MS - Date.now();
+    if (left <= 0) return;
+    const timer = setTimeout(() => setNow(Date.now()), left + 1_000);
+    return () => clearTimeout(timer);
+  }, [startedAt]);
+  const when = isRebuilding(startedAt, now)
+    ? 'Statecraft is building this change again.'
     : failure.stage === 'publish'
-      ? `Your computer tried to publish it on ${formatDateTime(failure.failedAtMs)}.`
-      : `Your computer tried to build it on ${formatDateTime(failure.failedAtMs)}.`;
+      ? `Your computer tried to publish this change on ${formatDateTime(failure.failedAtMs)}.`
+      : `Your computer tried to build this change on ${formatDateTime(failure.failedAtMs)}.`;
   const inUse = devServer
     ? null
     : published

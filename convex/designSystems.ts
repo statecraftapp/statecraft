@@ -16,6 +16,7 @@ import { peekBearerToken, resolveBearerToken } from './workspaceApiTokens';
 import { deleteProjectCascade } from './projects';
 import { throwAppError } from './lib/appErrors';
 import { cleanBuildError, cleanStatus, sharedBuildFailure } from './lib/buildFailure';
+import { internal } from './_generated/api';
 import { parseOwnerRepo } from './lib/outboundRun';
 import { checkGitRepoSource } from './lib/gitCredential';
 import { gitRepoSourceFields } from './repoSourceFields';
@@ -212,7 +213,8 @@ function stripCssPlaceholder(yaml: string): string {
  */
 function slimRow(
   r: Doc<'designSystems'>,
-  viewerUserId: Id<'users'> | null,
+  viewerFailure: Doc<'memberBuildFailures'> | null,
+  now: number,
   personalDevServerStartedAtMs?: number,
 ) {
   return {
@@ -234,11 +236,11 @@ function slimRow(
     // Provenance for the new-project DS picker: distinguishes installed
     // gallery clones from honest imports of the same name (issue #182).
     installedFromBuiltinKey: r.installedFromBuiltinKey,
-    status: r.status,
+    status: r.status && cleanStatus(r.status),
     // The failed build the YAML and design system pages show to the caller,
     // or null. Only the title and time: the detail is on the "On this Mac"
     // row of the computer that ran the build. See `sharedBuildFailure`.
-    buildFailure: sharedBuildFailure(r, viewerUserId),
+    buildFailure: sharedBuildFailure(r, viewerFailure, now),
     framework: r.framework ?? 'react',
     // Editor reads these to decide whether to flip read-only and render
     // the "Managed in <repo>/statecraft.yaml" banner.
@@ -264,6 +266,34 @@ function slimRow(
     // the whole object rather than a boolean, because the label names the
     // folder in the confirmation and it never carries a path.
     repoSource: r.repoSource,
+  };
+}
+
+/** The caller's own failed builds, by design system. */
+async function memberFailuresFor(ctx: QueryCtx, userId: Id<'users'> | null) {
+  const out = new Map<Id<'designSystems'>, Doc<'memberBuildFailures'>>();
+  if (!userId) return out;
+  const rows = await ctx.db
+    .query('memberBuildFailures')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect();
+  for (const f of rows) out.set(f.designSystemId, f);
+  return out;
+}
+
+/**
+ * `row` with its `status` and `lastBuild` text cleaned. Text is cleaned when
+ * it is written. This also cleans rows written before that, until
+ * `_cleanStoredBuildText` has run on the deployment. The list queries clean
+ * `status` the same way.
+ */
+function withCleanBuildText<T extends Pick<Doc<'designSystems'>, 'status' | 'lastBuild'>>(row: T): T {
+  return {
+    ...row,
+    ...(row.status ? { status: cleanStatus(row.status) } : {}),
+    ...(row.lastBuild?.error
+      ? { lastBuild: { ...row.lastBuild, error: cleanBuildError(row.lastBuild.error) } }
+      : {}),
   };
 }
 
@@ -313,7 +343,9 @@ export const listSlimForWorkspace = query({
     for (const p of personal) {
       startedAt.set(p.designSystemId, Math.max(startedAt.get(p.designSystemId) ?? 0, p.devServer.startedAtMs));
     }
-    return rows.map((r) => slimRow(r, userId, startedAt.get(r._id)));
+    const failures = await memberFailuresFor(ctx, userId);
+    const now = Date.now();
+    return rows.map((r) => slimRow(r, failures.get(r._id) ?? null, now, startedAt.get(r._id)));
   },
 });
 
@@ -326,9 +358,10 @@ export const listForWorkspace = query({
       .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
       .collect();
     const bodies = await readDesignSystemBodies(ctx, rows);
-    const userId = await auth.getUserId(ctx);
+    const failures = await memberFailuresFor(ctx, await auth.getUserId(ctx));
+    const now = Date.now();
     return rows.map((r) => ({
-      ...slimRow(r, userId),
+      ...slimRow(r, failures.get(r._id) ?? null, now),
       yaml: bodies.get(r._id)!.yaml,
       // Full unstripped statecraft.yaml. The YAML view renders this for
       // CI/desktop-managed rows so users see (and can copy) the same shape
@@ -365,7 +398,7 @@ export const listMetaForWorkspace = query({
       slug: r.slug,
       updatedAt: r.updatedAt,
       builtinKey: r.builtinKey,
-      status: r.status,
+      status: r.status && cleanStatus(r.status),
       publishedBundle: r.publishedBundle,
       framework: r.framework ?? 'react',
       manifestSource: r.manifestSource,
@@ -403,7 +436,7 @@ export const getYamlByIds = query({
         yaml: (await readDesignSystemBody(ctx, row)).yaml,
         updatedAt: row.updatedAt,
         builtinKey: row.builtinKey,
-        status: row.status,
+        status: row.status && cleanStatus(row.status),
         publishedBundle: row.publishedBundle,
         framework: row.framework ?? 'react',
         // Sync engine writes these alongside <slug>.yaml so coding agents
@@ -461,7 +494,7 @@ export const get = query({
     const row = await ctx.db.get(designSystemId);
     if (!row) return null;
     await requireMembership(ctx, row.workspaceId);
-    return row;
+    return withCleanBuildText(row);
   },
 });
 
@@ -469,7 +502,8 @@ export const getBySlug = query({
   args: { workspaceId: v.id('workspaces'), slug: v.string() },
   handler: async (ctx, { workspaceId, slug }) => {
     await requireMembership(ctx, workspaceId);
-    return findBySlug(ctx, workspaceId, slug);
+    const row = await findBySlug(ctx, workspaceId, slug);
+    return row ? withCleanBuildText(row) : row;
   },
 });
 
@@ -879,13 +913,17 @@ export const updateStatus = mutation({
  *     plus stores the classified `error` payload for CLI / agent
  *     consumption. The bundle pointer is not touched here; that stays with
  *     `publishLiveBundle` / `publishedBundle` so last-good keeps serving.
- *     The server also stores `basePublishedAt`, the row's publish when the
- *     failure arrived. A daemon's clock can differ from the server's, so the
- *     server alone decides whether a publish came after the failure.
+ *   - `cancelled`: the build stopped before it finished, for example because
+ *     the app quit. Ends the attempt as failed, so `--wait` returns, without
+ *     recording a failure of the member's change.
  *
  * Every update stores the caller as `userId`. The error text is cleaned of
  * home folders, URL credentials and, on the token path, the token itself,
  * before it is stored.
+ *
+ * Each update also keeps the caller's own row in `memberBuildFailures`,
+ * which the YAML and design system pages read. See
+ * `applyMemberBuildFailure`. Another member's builds never change it.
  *
  * Bypasses `assertWorkspaceWritable` deliberately, mirroring `updateStatus`:
  * a workspace on an expired trial still needs build feedback so agents see
@@ -906,6 +944,10 @@ const BUILD_STATE_UPDATE_SHAPE = v.union(
   }),
   v.object({
     kind: v.literal('ok'),
+    completedAtMs: v.number(),
+  }),
+  v.object({
+    kind: v.literal('cancelled'),
     completedAtMs: v.number(),
   }),
   v.object({
@@ -930,6 +972,7 @@ type BuildStateUpdate =
     }
   | { kind: 'phase'; phase: 'build' | 'publish' }
   | { kind: 'ok'; completedAtMs: number }
+  | { kind: 'cancelled'; completedAtMs: number }
   | {
       kind: 'failed';
       completedAtMs: number;
@@ -941,18 +984,23 @@ type BuildStateUpdate =
       };
     };
 
+/** What the build stopped before it finished reports. */
+const CANCELLED_ERROR = {
+  title: 'The build stopped before it finished',
+  detail: 'Statecraft quit while the build was running. It builds again the next time it starts.',
+};
+
 /**
  * The next `lastBuild`, or `null` to leave it as it is.
  *
- * @param writer The caller, and the row's `publishedBundle.publishedAt` (0
- *   when nothing is published) at the time of the write.
+ * @param writer The caller.
  * @param secrets Values to remove from the error text, such as the caller's
  *   token.
  */
 export function applyBuildStateUpdate(
   prev: LastBuildRow | undefined,
   update: BuildStateUpdate,
-  writer: { userId: Id<'users'>; publishedAt: number },
+  writer: { userId: Id<'users'> },
   secrets: readonly string[] = [],
 ): LastBuildRow | null {
   switch (update.kind) {
@@ -964,11 +1012,6 @@ export function applyBuildStateUpdate(
         status: 'building',
         publisherKind: update.publisherKind,
         userId: writer.userId,
-        // A rebuild after a failure keeps showing that failure until it
-        // ends, so the pages do not flip to "Valid" and back.
-        ...(prev?.status === 'failed' && prev.userId === writer.userId && prev.error
-          ? { error: prev.error, basePublishedAt: prev.basePublishedAt }
-          : {}),
       };
     case 'phase': {
       // Out-of-order: a stale `phase` arriving after `ok`/`failed` would
@@ -990,6 +1033,7 @@ export function applyBuildStateUpdate(
         publisherKind: prev?.publisherKind,
         userId: writer.userId,
       };
+    case 'cancelled':
     case 'failed':
       return {
         attemptId: prev?.attemptId ?? crypto.randomUUID(),
@@ -997,12 +1041,85 @@ export function applyBuildStateUpdate(
         phase: prev?.phase ?? 'build',
         status: 'failed',
         completedAtMs: update.completedAtMs,
-        error: cleanBuildError(update.error, secrets),
+        error: update.kind === 'failed' ? cleanBuildError(update.error, secrets) : CANCELLED_ERROR,
         publisherKind: prev?.publisherKind,
         userId: writer.userId,
-        basePublishedAt: writer.publishedAt,
       };
   }
+}
+
+/**
+ * Keep the caller's own row in `memberBuildFailures` in step with `update`:
+ *
+ * - `failed` stores the failure, with the row's current publish as
+ *   `basePublishedAt` (0 when nothing is published)
+ * - `starting` marks a stored failure as being rebuilt, by the server's clock
+ * - `cancelled` clears that mark, so the stored failure shows as it was
+ * - `ok` removes the stored failure
+ *
+ * @param stage `publish` when the attempt had reached the upload.
+ */
+export async function applyMemberBuildFailure(
+  ctx: MutationCtx,
+  row: Doc<'designSystems'>,
+  userId: Id<'users'>,
+  update: BuildStateUpdate,
+  stage: 'build' | 'publish',
+  secrets: readonly string[] = [],
+): Promise<void> {
+  const existing = await ctx.db
+    .query('memberBuildFailures')
+    .withIndex('by_design_system_user', (q) => q.eq('designSystemId', row._id).eq('userId', userId))
+    .first();
+  switch (update.kind) {
+    case 'failed': {
+      const failure = {
+        designSystemId: row._id,
+        userId,
+        title: cleanBuildError(update.error, secrets).title,
+        stage,
+        failedAtMs: update.completedAtMs,
+        basePublishedAt: row.publishedBundle?.publishedAt ?? 0,
+        rebuildStartedAtMs: undefined,
+      };
+      if (existing) await ctx.db.patch(existing._id, failure);
+      else await ctx.db.insert('memberBuildFailures', failure);
+      return;
+    }
+    case 'starting':
+      if (existing) await ctx.db.patch(existing._id, { rebuildStartedAtMs: Date.now() });
+      return;
+    case 'cancelled':
+      if (existing) await ctx.db.patch(existing._id, { rebuildStartedAtMs: undefined });
+      return;
+    case 'ok':
+      if (existing) await ctx.db.delete(existing._id);
+      return;
+    case 'phase':
+      return;
+  }
+}
+
+/** Record `update` from `userId`: the shared `lastBuild` and the member's own failure. */
+async function recordBuildUpdate(
+  ctx: MutationCtx,
+  row: Doc<'designSystems'>,
+  userId: Id<'users'>,
+  update: BuildStateUpdate,
+  secrets: readonly string[] = [],
+) {
+  const stage = row.lastBuild?.status === 'building' && row.lastBuild.phase === 'publish' ? 'publish' : 'build';
+  await applyMemberBuildFailure(ctx, row, userId, update, stage, secrets);
+  const next = applyBuildStateUpdate(row.lastBuild, update, { userId }, secrets);
+  if (next !== null) await ctx.db.patch(row._id, { lastBuild: next });
+}
+
+export async function deleteMemberBuildFailures(ctx: MutationCtx, designSystemId: Id<'designSystems'>) {
+  const rows = await ctx.db
+    .query('memberBuildFailures')
+    .withIndex('by_design_system_user', (q) => q.eq('designSystemId', designSystemId))
+    .collect();
+  for (const r of rows) await ctx.db.delete(r._id);
 }
 
 export const recordBuildState = mutation({
@@ -1014,12 +1131,7 @@ export const recordBuildState = mutation({
     const row = await ctx.db.get(designSystemId);
     if (!row) return;
     const { userId } = await requireMembership(ctx, row.workspaceId, 'editor');
-    const next = applyBuildStateUpdate(row.lastBuild, update, {
-      userId,
-      publishedAt: row.publishedBundle?.publishedAt ?? 0,
-    });
-    if (next === null) return;
-    await ctx.db.patch(designSystemId, { lastBuild: next });
+    await recordBuildUpdate(ctx, row, userId, update);
   },
 });
 
@@ -1112,14 +1224,7 @@ export const recordBuildStateViaToken = mutation({
       resolved.userId,
       'editor',
     );
-    const next = applyBuildStateUpdate(
-      row.lastBuild,
-      update,
-      { userId: resolved.userId, publishedAt: row.publishedBundle?.publishedAt ?? 0 },
-      [token],
-    );
-    if (next === null) return;
-    await ctx.db.patch(designSystemId, { lastBuild: next });
+    await recordBuildUpdate(ctx, row, resolved.userId, update, [token]);
   },
 });
 
@@ -1139,7 +1244,7 @@ export const getMetaBySlug = query({
     return {
       _id: row._id,
       slug: row.slug,
-      lastBuild: row.lastBuild ?? null,
+      lastBuild: withCleanBuildText(row).lastBuild ?? null,
       publishedAt: row.publishedBundle?.publishedAt ?? null,
       publisherKind: row.publishedBundle?.publisherKind ?? null,
     };
@@ -1147,35 +1252,43 @@ export const getMetaBySlug = query({
 });
 
 /**
- * One-off clean-up of text stored before the server cleaned it on write:
- * removes home folders and URL credentials from every design system's
- * `status` and `lastBuild`. Run once with
- * `npx convex run designSystems:_cleanStoredBuildText`. Safe to run again:
- * rows that are already clean are not written.
+ * Cleans text stored before the server cleaned it on write: removes home
+ * folders and URL credentials from every design system's `status` and
+ * `lastBuild`. Works through the table one page at a time, and schedules the
+ * next page until it reaches the end, so no single run reads too much. Safe
+ * to run again: rows that are already clean are not written.
+ *
+ * The local stack and team server run it after installing new backend
+ * functions (`scripts/local/stack.mjs`). On another deployment, run
+ * `npx convex run designSystems:_cleanStoredBuildText` once.
  */
 export const _cleanStoredBuildText = internalMutation({
-  args: {},
-  handler: async (ctx) => {
-    const rows = await ctx.db.query('designSystems').collect();
+  args: {
+    cursor: v.optional(v.union(v.string(), v.null())),
+    pageSize: v.optional(v.number()),
+  },
+  handler: async (ctx, { cursor, pageSize }) => {
+    const page = await ctx.db
+      .query('designSystems')
+      .paginate({ cursor: cursor ?? null, numItems: pageSize ?? 50 });
     let cleaned = 0;
-    for (const row of rows) {
+    for (const row of page.page) {
+      const clean = withCleanBuildText(row);
       const patch: Partial<Doc<'designSystems'>> = {};
-      if (row.status) {
-        const status = cleanStatus(row.status);
-        if (JSON.stringify(status) !== JSON.stringify(row.status)) patch.status = status;
-      }
-      if (row.lastBuild?.error) {
-        const error = cleanBuildError(row.lastBuild.error);
-        if (JSON.stringify(error) !== JSON.stringify(row.lastBuild.error)) {
-          patch.lastBuild = { ...row.lastBuild, error };
-        }
-      }
+      if (JSON.stringify(clean.status) !== JSON.stringify(row.status)) patch.status = clean.status;
+      if (JSON.stringify(clean.lastBuild) !== JSON.stringify(row.lastBuild)) patch.lastBuild = clean.lastBuild;
       if (Object.keys(patch).length > 0) {
         await ctx.db.patch(row._id, patch);
         cleaned++;
       }
     }
-    return { scanned: rows.length, cleaned };
+    if (!page.isDone) {
+      await ctx.scheduler.runAfter(0, internal.designSystems._cleanStoredBuildText, {
+        cursor: page.continueCursor,
+        pageSize,
+      });
+    }
+    return { scanned: page.page.length, cleaned, isDone: page.isDone };
   },
 });
 
@@ -1237,6 +1350,7 @@ export const remove = mutation({
 
     await deleteDesignSystemBody(ctx, designSystemId);
     await deletePersonalDevServers(ctx, designSystemId);
+    await deleteMemberBuildFailures(ctx, designSystemId);
     await ctx.db.delete(designSystemId);
 
     if (row.bundleStorageId) {
