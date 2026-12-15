@@ -59,16 +59,26 @@ pub fn file_credential_values(path: &std::path::Path) -> Vec<String> {
         .filter_map(|line| line.split_once('='))
         .map(|(k, v)| (k.trim().trim_start_matches("export ").trim(), v.trim()))
         .filter(|(k, _)| looks_like_credential(k))
-        .map(|(_, v)| {
-            let unquoted = v
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(v);
-            unquoted.to_string()
-        })
+        .map(|(_, v)| setting_value(v).to_string())
         .filter(|v| v.len() >= MIN_SECRET_LENGTH)
         .collect()
+}
+
+/// The value of a setting as `.env` readers take it: the text inside quotes,
+/// or the text before a ` #` comment, as in `KEY=value # note`.
+fn setting_value(raw: &str) -> &str {
+    for quote in ['"', '\'', '`'] {
+        if let Some(rest) = raw.strip_prefix(quote) {
+            if let Some(end) = rest.find(quote) {
+                return &rest[..end];
+            }
+        }
+    }
+    let end = raw
+        .char_indices()
+        .find(|&(i, c)| c == '#' && i > 0 && raw[..i].ends_with(char::is_whitespace))
+        .map_or(raw.len(), |(i, _)| i);
+    raw[..end].trim_end()
 }
 
 /// `text` with each of `secrets` replaced by [`REMOVED`], longest first, and
@@ -121,6 +131,21 @@ mod tests {
             .unwrap();
         assert_eq!(file_credential_values(&npmrc), vec!["npm_zzzzzzzz9".to_string()]);
         assert!(file_credential_values(&dir.path().join(".env")).is_empty());
+    }
+
+    #[test]
+    fn a_comment_after_a_value_is_not_part_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = dir.path().join(".env");
+        std::fs::write(
+            &env,
+            "API_KEY=abcdefgh1234 # staging key\nSECRET_TOKEN=\"tok#en-5678 x\" # note\nOTHER_TOKEN=pass#word99\n",
+        )
+        .unwrap();
+        assert_eq!(
+            file_credential_values(&env),
+            vec!["abcdefgh1234".to_string(), "tok#en-5678 x".to_string(), "pass#word99".to_string()]
+        );
     }
 
     #[test]
