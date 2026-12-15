@@ -324,7 +324,7 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
     logLevel: 'info',
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch),
+      packageExportsPlugin(input.scratch, input.repoRoot),
       ...excludedSettingsPlugin(keptSettings),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,

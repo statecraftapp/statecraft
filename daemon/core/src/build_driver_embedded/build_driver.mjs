@@ -575,55 +575,168 @@ function nodeImportsPlugin(scratch, repoRoot) {
   };
 }
 const PACKAGE_EXPORTS_FILE = "package-exports.json";
-function packageName$1(source) {
-  if (source.startsWith(".") || source.startsWith("/") || source.startsWith("\0") || /^[a-z]+:/i.test(source)) {
-    return void 0;
+function idFile(id) {
+  return (id.startsWith("\0") ? id.slice(1) : id).split("?")[0] ?? id;
+}
+function realFile(file) {
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
   }
-  const parts = source.split("/");
-  const name = source.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0];
-  if (!name || /^@\/?$/.test(name) || source.startsWith("@") && parts.length < 2 || name.startsWith("@/")) {
-    return void 0;
-  }
-  return name;
 }
 function isInstalledFile(id) {
-  const file = (id.startsWith("\0") ? id.slice(1) : id).split("?")[0] ?? id;
-  return path.isAbsolute(file) && file.split(/[\\/]/).includes("node_modules");
+  const file = idFile(id);
+  if (!path.isAbsolute(file)) return false;
+  return realFile(file).split(/[\\/]/).includes("node_modules");
+}
+function installedPackageName(file, cache = /* @__PURE__ */ new Map()) {
+  const real2 = realFile(idFile(file));
+  let dir = path.dirname(real2);
+  while (path.basename(dir) !== "node_modules" && path.dirname(dir) !== dir) {
+    let name = cache.get(dir);
+    if (!cache.has(dir)) {
+      try {
+        const parsed = JSON.parse(readFileSync(path.join(dir, "package.json"), "utf8"));
+        name = typeof parsed.name === "string" && parsed.name ? parsed.name : void 0;
+      } catch {
+        name = void 0;
+      }
+      cache.set(dir, name);
+    }
+    if (name) return name;
+    dir = path.dirname(dir);
+  }
+  const parts = real2.split(/[\\/]/);
+  const at = parts.lastIndexOf("node_modules");
+  if (at < 0 || at + 1 >= parts.length) return void 0;
+  const first = parts[at + 1];
+  return first.startsWith("@") && parts[at + 2] ? `${first}/${parts[at + 2]}` : first;
+}
+function parserLanguage(id) {
+  const ext = path.extname(idFile(id)).toLowerCase();
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return "js";
+  if (ext === ".jsx") return "jsx";
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return "ts";
+  if (ext === ".tsx") return "tsx";
+  return void 0;
+}
+function nameOf(node) {
+  if (!node) return void 0;
+  if (typeof node.name === "string") return node.name;
+  if (typeof node.value === "string") return node.value;
+  return void 0;
+}
+function reExports(program) {
+  const imports = /* @__PURE__ */ new Map();
+  const out = [];
+  const body = Array.isArray(program?.body) ? program.body : [];
+  for (const node of body) {
+    if (node.type !== "ImportDeclaration" || node.importKind === "type") continue;
+    const source = nameOf(node.source);
+    if (source === void 0) continue;
+    for (const spec of node.specifiers ?? []) {
+      if (spec.importKind === "type") continue;
+      const local = nameOf(spec.local);
+      if (!local) continue;
+      if (spec.type === "ImportDefaultSpecifier") imports.set(local, { source, imported: "default" });
+      else if (spec.type === "ImportNamespaceSpecifier") imports.set(local, { source, imported: "*" });
+      else imports.set(local, { source, imported: nameOf(spec.imported) ?? local });
+    }
+  }
+  for (const node of body) {
+    if (node.exportKind === "type") continue;
+    if (node.type === "ExportAllDeclaration") {
+      const source2 = nameOf(node.source);
+      if (source2 !== void 0) out.push({ source: source2, imported: "*", exported: nameOf(node.exported) });
+      continue;
+    }
+    if (node.type === "ExportDefaultDeclaration") {
+      const from = node.declaration?.type === "Identifier" ? imports.get(node.declaration.name) : void 0;
+      if (from) out.push({ ...from, exported: "default" });
+      continue;
+    }
+    if (node.type !== "ExportNamedDeclaration") continue;
+    const source = nameOf(node.source);
+    for (const spec of node.specifiers ?? []) {
+      if (spec.exportKind === "type") continue;
+      const local = nameOf(spec.local);
+      const exported = nameOf(spec.exported) ?? local;
+      if (!local || !exported) continue;
+      if (source !== void 0) {
+        out.push({ source, imported: local, exported });
+      } else {
+        const from = imports.get(local);
+        if (from) out.push({ ...from, exported });
+      }
+    }
+  }
+  return out;
 }
 async function findPackageExports(ctx) {
-  const out = {};
-  if (!ctx.getModuleIds || !ctx.getModuleInfo || !ctx.resolve) return out;
+  const found = {};
+  const unread = [];
+  if (!ctx.getModuleIds || !ctx.getModuleInfo || !ctx.resolve) return { found, unread };
   const entries = [...ctx.getModuleIds()].filter((id) => ctx.getModuleInfo(id)?.isEntry);
+  const names = /* @__PURE__ */ new Map();
+  const programs = /* @__PURE__ */ new Map();
+  const programOf = (id) => {
+    if (programs.has(id)) return programs.get(id);
+    const info = ctx.getModuleInfo(id);
+    let program = null;
+    try {
+      if (info?.ast && typeof info.ast === "object") program = info.ast;
+    } catch {
+      program = null;
+    }
+    if (!program && typeof info?.code === "string") {
+      if (!ctx.parse) {
+        unread.push({ id, reason: "the bundler has no parser" });
+      } else {
+        const lang = parserLanguage(id);
+        try {
+          program = ctx.parse(info.code, lang ? { lang } : void 0);
+        } catch (err) {
+          unread.push({ id, reason: err?.message?.split("\n")[0] ?? "the parser failed" });
+        }
+      }
+    }
+    programs.set(id, program);
+    return program;
+  };
   const seen = /* @__PURE__ */ new Set();
-  const walk = async (id, names, depth) => {
+  const walk = async (id, wanted, depth) => {
     const key = `${id}
-${names ? [...names.keys()].join(",") : "*"}`;
+${wanted ? [...wanted.keys()].join(",") : "*"}`;
     if (depth > 8 || seen.has(key)) return;
     seen.add(key);
-    const bindings = ctx.getModuleInfo(id)?.exportedBindings;
-    if (!bindings) return;
-    for (const [source, exported] of Object.entries(bindings)) {
-      if (source === ".") continue;
-      const resolved = await ctx.resolve(source, id).catch(() => null);
+    const program = programOf(id);
+    if (!program) return;
+    for (const edge of reExports(program)) {
+      let outer;
+      if (edge.exported !== void 0) {
+        if (wanted && !wanted.has(edge.exported)) continue;
+        outer = wanted ? wanted.get(edge.exported) : edge.exported;
+      }
+      const resolved = await ctx.resolve(edge.source, id).catch(() => null);
       if (!resolved || resolved.external) continue;
-      const pkg = packageName$1(source);
-      const installed = pkg !== void 0 && isInstalledFile(resolved.id);
-      for (const name of exported) {
-        if (name === "*") {
-          if (!installed) await walk(resolved.id, names, depth + 1);
-          continue;
-        }
-        if (names && !names.has(name)) continue;
-        const outer = names ? names.get(name) : name;
-        if (installed) out[outer] = pkg;
-        else await walk(resolved.id, /* @__PURE__ */ new Map([[name, outer]]), depth + 1);
+      const installed = isInstalledFile(resolved.id);
+      if (edge.exported === void 0) {
+        if (!installed) await walk(resolved.id, wanted, depth + 1);
+        continue;
+      }
+      if (installed) {
+        const pkg = installedPackageName(resolved.id, names);
+        if (pkg) found[outer] = pkg;
+      } else if (edge.imported !== "*") {
+        await walk(resolved.id, /* @__PURE__ */ new Map([[edge.imported, outer]]), depth + 1);
       }
     }
   };
   for (const entry of entries) await walk(entry, void 0, 0);
-  return out;
+  return { found, unread };
 }
-function packageExportsPlugin(scratch) {
+function packageExportsPlugin(scratch, repoRoot) {
   const file = path.join(scratch, PACKAGE_EXPORTS_FILE);
   rmSync(file, { force: true });
   return {
@@ -631,8 +744,19 @@ function packageExportsPlugin(scratch) {
     async buildEnd(error) {
       if (error) return;
       try {
-        const found = await findPackageExports(this);
+        const { found, unread } = await findPackageExports(this);
         if (Object.keys(found).length > 0) writeFileSync(file, JSON.stringify(found));
+        if (unread.length > 0) {
+          const shown = unread.slice(0, 3).map(({ id, reason }) => {
+            const rel = repoRoot ? path.relative(repoRoot, idFile(id)) : idFile(id);
+            return `${rel.split(path.sep).join("/")} (${reason})`;
+          });
+          const more = unread.length > 3 ? ` and ${unread.length - 3} more` : "";
+          warn({
+            code: "package_exports_unread",
+            message: `Statecraft could not read the exports of ${shown.join(", ")}${more}. The editor may offer Edit for a component from an npm package that these files export. Editing it will fail.`
+          });
+        }
       } catch {
       }
     }
@@ -1489,7 +1613,7 @@ async function buildWithVite(input, preloaded) {
     logLevel: "info",
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch),
+      packageExportsPlugin(input.scratch, input.repoRoot),
       ...excludedSettingsPlugin(keptSettings),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineResolver,
@@ -3725,7 +3849,7 @@ function prepareRollup(input, user, frameFolders = []) {
     preserveEntrySignatures: "strict",
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch),
+      packageExportsPlugin(input.scratch, input.repoRoot),
       preludeSideEffectsPlugin(written.preludeFile),
       statecraftFirst,
       ...peers ? [peerFacadePlugin(peers, input.configRoot)] : [],
@@ -4429,7 +4553,7 @@ async function prepareTsdown(input, user, frameFolders = []) {
     css: user.css === false ? false : { ...user.css ?? {}, fileName: "bundle.css", splitting: false, inject: false },
     plugins: [
       nodeImportsPlugin(input.scratch, input.repoRoot),
-      packageExportsPlugin(input.scratch),
+      packageExportsPlugin(input.scratch, input.repoRoot),
       preludeSideEffectsPlugin(written.preludeFile),
       inlineSources,
       ...kept

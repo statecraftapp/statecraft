@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { isInstalledFile, packageName, PACKAGE_EXPORTS_FILE, packageExportsPlugin } from '../packageExports';
+import { takeWarnings } from '../failure';
+import {
+  findPackageExports,
+  installedPackageName,
+  isInstalledFile,
+  packageName,
+  PACKAGE_EXPORTS_FILE,
+  packageExportsPlugin,
+  parserLanguage,
+  reExports,
+} from '../packageExports';
 
 test('a bare import names its package, and a path or alias does not', () => {
   assert.equal(packageName('@usememos/ui'), '@usememos/ui');
@@ -21,6 +31,68 @@ test('only a file inside node_modules counts as installed', () => {
   assert.equal(isInstalledFile('virtual-module'), false);
 });
 
+test('the package name comes from the nearest package.json with a name', (t) => {
+  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), 'sc-package-name-')));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const pkg = path.join(repo, 'node_modules/.pnpm/ui@1/node_modules/@acme/ui');
+  mkdirSync(path.join(pkg, 'dist/esm'), { recursive: true });
+  writeFileSync(path.join(pkg, 'package.json'), '{"name":"@acme/ui"}');
+  writeFileSync(path.join(pkg, 'dist/esm/package.json'), '{"type":"module"}');
+  writeFileSync(path.join(pkg, 'dist/esm/index.js'), '');
+  assert.equal(installedPackageName(path.join(pkg, 'dist/esm/index.js')), '@acme/ui');
+  // With no name in any package.json, the folder after node_modules.
+  const bare = path.join(repo, 'node_modules/@acme/icons');
+  mkdirSync(bare, { recursive: true });
+  writeFileSync(path.join(bare, 'index.js'), '');
+  assert.equal(installedPackageName(path.join(bare, 'index.js')), '@acme/icons');
+});
+
+test('the parser language comes from the file extension', () => {
+  assert.equal(parserLanguage('/r/src/Button.tsx'), 'tsx');
+  assert.equal(parserLanguage('/r/src/index.mts?v=1'), 'ts');
+  assert.equal(parserLanguage('/r/src/index.mjs'), 'js');
+  assert.equal(parserLanguage('/r/src/Button.vue'), undefined);
+});
+
+test('re-exports are read from the syntax tree, and type-only exports are left out', async () => {
+  const { parseAst } = await import('rollup/parseAst');
+  const program = parseAst(
+    [
+      "import Logo from 'pkg';",
+      "import * as Icons from 'icons';",
+      "import { Chip as Tag } from 'pkg';",
+      "export { Button, Input as Field } from 'pkg';",
+      "export { default as Mark } from 'pkg';",
+      'export { Logo, Icons, Tag };',
+      "export * from './local';",
+      "export * as UI from 'pkg';",
+      'export const Own = 1;',
+    ].join('\n'),
+  ) as any;
+  assert.deepEqual(reExports(program), [
+    { source: 'pkg', imported: 'Button', exported: 'Button' },
+    { source: 'pkg', imported: 'Input', exported: 'Field' },
+    { source: 'pkg', imported: 'default', exported: 'Mark' },
+    { source: 'pkg', imported: 'default', exported: 'Logo' },
+    { source: 'icons', imported: '*', exported: 'Icons' },
+    { source: 'pkg', imported: 'Chip', exported: 'Tag' },
+    { source: './local', imported: '*', exported: undefined },
+    { source: 'pkg', imported: '*', exported: 'UI' },
+  ]);
+  // TypeScript's type-only forms, in the shape Rolldown's parser gives.
+  const typed = {
+    type: 'Program',
+    body: [
+      { type: 'ImportDeclaration', importKind: 'type', source: { value: 'pkg' }, specifiers: [{ type: 'ImportSpecifier', local: { name: 'Props' }, imported: { name: 'Props' } }] },
+      { type: 'ExportNamedDeclaration', exportKind: 'value', source: null, specifiers: [{ type: 'ExportSpecifier', exportKind: 'value', local: { name: 'Props' }, exported: { name: 'Props' } }] },
+      { type: 'ExportNamedDeclaration', exportKind: 'type', source: { value: 'pkg' }, specifiers: [{ type: 'ExportSpecifier', local: { name: 'A' }, exported: { name: 'A' } }] },
+      { type: 'ExportNamedDeclaration', exportKind: 'value', source: { value: 'pkg' }, specifiers: [{ type: 'ExportSpecifier', exportKind: 'type', local: { name: 'B' }, exported: { name: 'B' } }] },
+      { type: 'ExportAllDeclaration', exportKind: 'type', source: { value: 'pkg' }, exported: null },
+    ],
+  };
+  assert.deepEqual(reExports(typed), []);
+});
+
 // Memos, reduced: the barrel re-exports `Button` from an installed package,
 // `Card` from the repository and `Badge` from a workspace package that is
 // linked into node_modules but lives in the repository.
@@ -36,19 +108,38 @@ test('a Rollup build records the exports that come from an installed package', a
     writeFileSync(path.join(repo, rel), text);
   };
   write('node_modules/@usememos/ui/package.json', '{"name":"@usememos/ui","main":"index.js"}');
-  write('node_modules/@usememos/ui/index.js', 'export const Button = 1;\nexport const Input = 2;\n');
+  write(
+    'node_modules/@usememos/ui/index.js',
+    'export const Button = 1;\nexport const Input = 2;\nexport const Chip = 5;\nexport default function Logo() {}\n',
+  );
   write('packages/badge/package.json', '{"name":"@memos/badge","main":"index.js"}');
   write('packages/badge/index.js', 'export const Badge = 3;\n');
+  // The workspace package is linked into node_modules, as npm, pnpm and
+  // Yarn do. The resolver keeps the link, as Vite does with `preserveSymlinks`.
+  mkdirSync(path.join(repo, 'node_modules/@memos'), { recursive: true });
+  symlinkSync(path.join(repo, 'packages/badge'), path.join(repo, 'node_modules/@memos/badge'));
   write('src/Card.js', 'export const Card = 4;\n');
-  write('src/barrel.js', "export { Button, Input as Field } from '@usememos/ui';\nexport { Card } from './Card.js';\nexport { Badge } from '@memos/badge';\n");
+  // A rename through a local module: `Pill` here is `Chip` in the package.
+  write('src/inner.js', "export { Chip as Pill } from '@usememos/ui';\n");
+  write(
+    'src/barrel.js',
+    [
+      "import Logo from '@usememos/ui';",
+      "export { Button, Input as Field } from '@usememos/ui';",
+      "export { Card } from './Card.js';",
+      "export { Badge } from '@memos/badge';",
+      "export { Pill as Tag } from './inner.js';",
+      "export { default as Mark } from '@usememos/ui';",
+      'export { Logo };',
+      "export * as UI from '@usememos/ui';",
+    ].join('\n'),
+  );
   write('src/index.js', "export * from './barrel.js';\n");
-  // A resolver like Vite's: an installed package resolves to its file in
-  // node_modules, a workspace package to its real folder.
   const resolver = {
     name: 'resolve-packages',
     resolveId(source: string) {
       if (source === '@usememos/ui') return path.join(repo, 'node_modules/@usememos/ui/index.js');
-      if (source === '@memos/badge') return path.join(repo, 'packages/badge/index.js');
+      if (source === '@memos/badge') return path.join(repo, 'node_modules/@memos/badge/index.js');
       return null;
     },
   };
@@ -60,7 +151,62 @@ test('a Rollup build records the exports that come from an installed package', a
   await bundle.generate({ format: 'es' });
   await bundle.close();
   const recorded = JSON.parse(readFileSync(path.join(scratch, PACKAGE_EXPORTS_FILE), 'utf8'));
-  assert.deepEqual(recorded, { Button: '@usememos/ui', Field: '@usememos/ui' });
+  assert.deepEqual(recorded, {
+    Button: '@usememos/ui',
+    Field: '@usememos/ui',
+    Tag: '@usememos/ui',
+    Mark: '@usememos/ui',
+    Logo: '@usememos/ui',
+    UI: '@usememos/ui',
+  });
+});
+
+// Rolldown, as in Vite 8 and tsdown, has no `exportedBindings`, and reading
+// `ast` throws. The exports are read with the bundler's own parser, told the
+// language of the file.
+test('a context with no syntax tree is read with its parser, in the language of the file', async (t) => {
+  const { parseAst } = await import('rollup/parseAst');
+  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), 'sc-package-exports-')));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  mkdirSync(path.join(repo, 'node_modules/@x/ui'), { recursive: true });
+  writeFileSync(path.join(repo, 'node_modules/@x/ui/package.json'), '{"name":"@x/ui"}');
+  writeFileSync(path.join(repo, 'node_modules/@x/ui/index.js'), '');
+  const files: Record<string, string> = {
+    [path.join(repo, 'src/index.ts')]: "export { Button } from '@x/ui';\nexport * from './more.vue';\n",
+    [path.join(repo, 'src/more.vue')]: 'not javascript',
+  };
+  const languages: unknown[] = [];
+  const ctx = {
+    getModuleIds: () => Object.keys(files),
+    getModuleInfo: (id: string) => ({
+      isEntry: id.endsWith('index.ts'),
+      code: files[id],
+      get ast(): unknown {
+        throw new Error('UNSUPPORTED: ModuleInfo#ast');
+      },
+    }),
+    resolve: async (source: string) =>
+      source === '@x/ui' ? { id: path.join(repo, 'node_modules/@x/ui/index.js') } : { id: path.join(repo, 'src/more.vue') },
+    parse: (code: string, options?: Record<string, unknown>) => {
+      languages.push(options?.lang);
+      return parseAst(code);
+    },
+  };
+  const result = await findPackageExports(ctx);
+  assert.deepEqual(result.found, { Button: '@x/ui' });
+  assert.deepEqual(languages, ['ts', undefined]);
+  assert.equal(result.unread.length, 1);
+  assert.equal(result.unread[0]!.id, path.join(repo, 'src/more.vue'));
+
+  // The plugin names the file it could not read in a warning.
+  takeWarnings();
+  const scratch = path.join(repo, 'scratch');
+  mkdirSync(scratch);
+  await packageExportsPlugin(scratch, repo).buildEnd.call(ctx);
+  const warnings = takeWarnings();
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0]!.code, 'package_exports_unread');
+  assert.match(warnings[0]!.message, /could not read the exports of src\/more\.vue \(/);
 });
 
 test('a build with no package exports leaves no file', async (t) => {
