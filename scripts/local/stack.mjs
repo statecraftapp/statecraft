@@ -688,6 +688,11 @@ async function main() {
     log('Installing the backend functions.');
     await pushFunctions(internalConvexUrl, adminKey, path.join(bundle, 'functions', 'push.json'));
     fs.writeFileSync(deployedFile, JSON.stringify({ functionsHash: manifest.functionsHash, version: manifest.version }));
+    // Removes home folders from build text stored by older versions. It works
+    // a page at a time in the background, and leaves rows that are already clean.
+    await runMutation(internalConvexUrl, adminKey, 'designSystems:_cleanStoredBuildText', {}).catch((err) =>
+      log(`Could not clean stored build text: ${err?.message ?? err}`),
+    );
   }
 
   // Password accounts made while email is off keep working when email is set
