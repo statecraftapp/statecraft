@@ -632,17 +632,10 @@ const BUILD_CHECK_ENV_ALLOWED: &[&str] = &[
     "NODE_PATH", "COREPACK_HOME", "FNM_DIR", "NVM_DIR", "VOLTA_HOME",
 ];
 
-/// Variable names that look like a credential. The build check never gets
-/// one, even when Statecraft sets it for the check.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn looks_like_credential(key: &str) -> bool {
-    let upper = key.to_ascii_uppercase();
-    ["TOKEN", "KEY", "SECRET", "PASSWORD", "CREDENTIAL", "AUTH"].iter().any(|w| upper.contains(w))
-}
-
 /// The build check's environment: the allowed variables from `inherited`,
 /// then the values Statecraft sets for the check in `set`. A credential-like
-/// name is left out of both.
+/// name ([`crate::secrets::looks_like_credential`]) is left out of both, even
+/// when Statecraft sets it for the check.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn build_check_env<'a>(
     inherited: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
@@ -651,12 +644,12 @@ fn build_check_env<'a>(
     let mut env = BTreeMap::new();
     for (key, value) in inherited {
         let name = key.to_string_lossy();
-        if BUILD_CHECK_ENV_ALLOWED.contains(&name.as_ref()) && !looks_like_credential(&name) {
+        if BUILD_CHECK_ENV_ALLOWED.contains(&name.as_ref()) && !crate::secrets::looks_like_credential(&name) {
             env.insert(key, value);
         }
     }
     for (key, value) in set {
-        if looks_like_credential(&key.to_string_lossy()) {
+        if crate::secrets::looks_like_credential(&key.to_string_lossy()) {
             continue;
         }
         match value {
