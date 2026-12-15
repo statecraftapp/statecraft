@@ -18,3 +18,20 @@ export function formatRelativeTime(ts: number, now: number = Date.now()): string
   if (d < 7) return `${d}d ago`;
   return new Date(ts).toLocaleDateString();
 }
+
+const MONTHS = [
+  'January', 'February', 'March', 'April', 'May', 'June',
+  'July', 'August', 'September', 'October', 'November', 'December',
+];
+
+/**
+ * A date and time in GOV.UK style, in the reader's time zone:
+ * "15 December 2026 at 10:51am".
+ */
+export function formatDateTime(ts: number): string {
+  const d = new Date(ts);
+  const hour = d.getHours() % 12 === 0 ? 12 : d.getHours() % 12;
+  const minute = String(d.getMinutes()).padStart(2, '0');
+  const period = d.getHours() < 12 ? 'am' : 'pm';
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()} at ${hour}:${minute}${period}`;
+}
