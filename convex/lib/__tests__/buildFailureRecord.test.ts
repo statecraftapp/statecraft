@@ -318,6 +318,20 @@ test('a failed upload after a build that worked is a publish failure', async () 
   assert.equal((await slimFor(ctx)).buildFailure?.stage, 'publish');
 });
 
+test('a failure takes its stage from the member’s own attempt, not another member’s publish', async () => {
+  const t = setup();
+  await run(recordBuildState, t.as(BEN), {
+    designSystemId: DS,
+    update: { kind: 'starting', startedAtMs: 1, phase: 'build', publisherKind: 'desktop' },
+  });
+  await run(recordBuildState, t.as(BEN), { designSystemId: DS, update: { kind: 'phase', phase: 'publish' } });
+  await run(recordBuildState, t.as(ANA), {
+    designSystemId: DS,
+    update: { kind: 'failed', completedAtMs: 2, error: { title: 'Vite build failed', detail: 'x' } },
+  });
+  assert.equal((await slimFor(t.as(ANA))).buildFailure?.stage, 'build');
+});
+
 test('a failure in lastBuild with no member record is not shown', async () => {
   const t = setup({
     lastBuild: {

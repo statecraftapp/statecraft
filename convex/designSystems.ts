@@ -1109,7 +1109,9 @@ async function recordBuildUpdate(
   update: BuildStateUpdate,
   secrets: readonly string[] = [],
 ) {
-  const stage = row.lastBuild?.status === 'building' && row.lastBuild.phase === 'publish' ? 'publish' : 'build';
+  // Another member's attempt may be in `lastBuild`. Its phase says nothing about this member's build.
+  const own = row.lastBuild?.userId === userId;
+  const stage = own && row.lastBuild?.status === 'building' && row.lastBuild.phase === 'publish' ? 'publish' : 'build';
   await applyMemberBuildFailure(ctx, row, userId, update, stage, secrets);
   const next = applyBuildStateUpdate(row.lastBuild, update, { userId }, secrets);
   if (next !== null) await ctx.db.patch(row._id, { lastBuild: next });
