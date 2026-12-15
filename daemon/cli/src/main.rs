@@ -6000,70 +6000,10 @@ fn locate_component_source(
 ) -> Result<String> {
     let found = match explicit {
         Some(source) => source.to_string(),
-        None => find_component_source(repo_root, component)?,
+        None => statecraft_sync_core::component_source::find_component_source(repo_root, component)
+            .map_err(|e| anyhow::anyhow!(e))?,
     };
     Ok(statecraft_sync_core::component_source::check_component_source(repo_root, &found)?)
-}
-
-/// Search the design system's tree for a file named after the component.
-fn find_component_source(repo_root: &Path, component: &str) -> Result<String> {
-
-    let scope = statecraft_sync_core::folder_apply::derive_ds_source_tree(repo_root)
-        .and_then(|dirs| dirs.into_iter().next())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Couldn't work out which directory holds this design system's components: \
-                 no readable statecraft.yaml at {}. Pass --source <repo-relative-path>.",
-                repo_root.display()
-            )
-        })?;
-
-    let search_root = repo_root.join(&scope);
-    let exts = ["tsx", "jsx", "ts", "js", "vue"];
-    let mut matches: Vec<String> = Vec::new();
-    let mut stack = vec![search_root.clone()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if path.is_dir() {
-                // Never descend into build output or dependencies: nobody
-                // wants to edit a component compiled into `dist/`.
-                if !matches!(name.as_str(), "node_modules" | "dist" | "build" | ".git") {
-                    stack.push(path);
-                }
-                continue;
-            }
-            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
-                continue;
-            };
-            let Some(ext) = path.extension().map(|s| s.to_string_lossy().to_string()) else {
-                continue;
-            };
-            if stem == component && exts.contains(&ext.as_str()) {
-                if let Ok(rel) = path.strip_prefix(repo_root) {
-                    matches.push(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
-        }
-    }
-
-    matches.sort();
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => bail!(
-            "Couldn't find a source file named '{component}' under {}/{scope}. \
-             Pass --source <repo-relative-path>.",
-            repo_root.display()
-        ),
-        _ => bail!(
-            "Several files could be '{component}':\n  {}\nPass --source to say which.",
-            matches.join("\n  ")
-        ),
-    }
 }
 
 async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {

@@ -1393,14 +1393,42 @@ pub fn start(
                 cb(&out);
             }
         }
+        let mut task = task;
+        let mut prompt = prompt;
         if task_kind == LocalAgentTaskKind::ComponentEdits {
-            if let Err(why) = check_component_edit_sources(&folder, task.design_system_id.as_deref()).await {
-                return finish_snapshot(
-                    &snap_for_task,
-                    on_update.as_ref(),
-                    LocalAgentRunState::Failed,
-                    "Statecraft did not start the agent.".to_string(),
-                    Some(why),
+            let sources = match check_component_edit_sources(&folder, task.design_system_id.as_deref()).await {
+                Ok(sources) => sources,
+                Err(why) => {
+                    return finish_snapshot(
+                        &snap_for_task,
+                        on_update.as_ref(),
+                        LocalAgentRunState::Failed,
+                        "Statecraft did not start the agent.".to_string(),
+                        Some(why),
+                    );
+                }
+            };
+            if let Some(sources) = sources {
+                if sources.found.is_empty() && !sources.skipped.is_empty() {
+                    return finish_snapshot(
+                        &snap_for_task,
+                        on_update.as_ref(),
+                        LocalAgentRunState::Failed,
+                        "Statecraft did not start the agent.".to_string(),
+                        Some(format!(
+                            "No pending component edit can be made on this computer.\n{}",
+                            sources.skipped_lines().join("\n")
+                        )),
+                    );
+                }
+                note_skipped_edits(&snap_for_task, on_update.as_ref(), &sources);
+                sources.apply_to(&mut task);
+                prompt = build_task_prompt(
+                    workspace_ref.as_deref(),
+                    &task,
+                    None,
+                    is_scratch,
+                    &PromptAgent { label, folder_name: &repo_name, git_by_statecraft },
                 );
             }
         }
@@ -1515,14 +1543,19 @@ pub fn start(
 type OnUpdate = Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>;
 
 /// Check, before a component edits run starts, that the folder is inside a git
-/// repository and that every pending edit names a file the agent may edit
-/// ([`crate::component_source::check_component_source`]). The server cannot
-/// see this computer's files, and a path stored from the design system page
-/// was never checked. Returns why the run cannot start.
-async fn check_component_edit_sources(folder: &Path, design_system_id: Option<&str>) -> std::result::Result<(), String> {
-    crate::component_source::repository_root(folder).map_err(|e| e.to_string())?;
+/// repository, and find each pending edit's source file on this computer
+/// ([`crate::component_source::resolve_component_source`]). The server cannot
+/// see this computer's files, and a path stored from the design system page is
+/// the YAML's re-export specifier. Returns why the run cannot start, or
+/// `None` when the run names no design system.
+async fn check_component_edit_sources(
+    folder: &Path,
+    design_system_id: Option<&str>,
+) -> std::result::Result<Option<ComponentSources>, String> {
+    let root = crate::component_source::repository_root(folder).map_err(|e| e.to_string())?;
+    crate::component_source::check_repository_root(&root).map_err(|e| e.to_string())?;
     let Some(ds_id) = design_system_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(());
+        return Ok(None);
     };
     let client = signed_in_client().ok_or_else(|| {
         "This computer is not signed in to Statecraft, so the pending component edits could not be checked. \
@@ -1533,30 +1566,85 @@ async fn check_component_edit_sources(folder: &Path, design_system_id: Option<&s
         .list_component_edits(ds_id)
         .await
         .map_err(|e| format!("Statecraft could not read the pending component edits: {e:#}"))?;
-    refused_component_sources(folder, &edits)
+    Ok(Some(component_sources(folder, &edits)))
 }
 
-/// Every pending edit whose file cannot be edited, with the reason.
-fn refused_component_sources(
-    folder: &Path,
-    edits: &[crate::convex_client::ComponentEditRow],
-) -> std::result::Result<(), String> {
-    let refused: Vec<String> = edits
-        .iter()
-        .filter_map(|e| {
-            crate::component_source::check_component_source(folder, &e.component_source_path)
-                .err()
-                .map(|why| format!("{}: {why}", e.component_name))
-        })
-        .collect();
-    if refused.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "Some pending component edits name a file that cannot be edited. Revert those edits, or start them again \
-             with `statecraft component edit --source`.\n{}",
-            refused.join("\n")
-        ))
+/// Each pending edit's source file on this computer, or why it is skipped.
+#[derive(Debug, Default, PartialEq)]
+struct ComponentSources {
+    /// Component name and the file's path relative to the folder.
+    found: Vec<(String, String)>,
+    /// Component name and why the edit cannot be made here.
+    skipped: Vec<(String, String)>,
+}
+
+impl ComponentSources {
+    fn skipped_lines(&self) -> Vec<String> {
+        self.skipped.iter().map(|(name, why)| format!("{name}: {why}")).collect()
+    }
+
+    /// Tell the agent which file each edit changes, and which edits to leave
+    /// alone. A skipped edit must stay pending, so the agent does not clear
+    /// the pending edits when it publishes.
+    fn apply_to(&self, task: &mut LocalAgentTaskOptions) {
+        let mut note = String::new();
+        if !self.found.is_empty() {
+            let files: Vec<String> = self.found.iter().map(|(name, path)| format!("{name}: `{path}`")).collect();
+            note.push_str(&format!("The source files on this computer are: {}.", files.join("; ")));
+        }
+        if !self.skipped.is_empty() {
+            let names: Vec<&str> = self.skipped.iter().map(|(name, _)| name.as_str()).collect();
+            note.push_str(&format!(
+                " Do not change these components, because their source files cannot be edited here: {}. \
+                 Do not clear the pending component edits.",
+                names.join(", ")
+            ));
+            task.clear_pending_edits = Some(false);
+        }
+        let note = note.trim();
+        if note.is_empty() {
+            return;
+        }
+        task.prompt = Some(match task.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(brief) => format!("{brief} {note}"),
+            None => note.to_string(),
+        });
+    }
+}
+
+fn component_sources(folder: &Path, edits: &[crate::convex_client::ComponentEditRow]) -> ComponentSources {
+    let mut out = ComponentSources::default();
+    for e in edits {
+        match crate::component_source::resolve_component_source(folder, &e.component_name, &e.component_source_path) {
+            Ok(path) => out.found.push((e.component_name.clone(), path)),
+            Err(why) => out.skipped.push((e.component_name.clone(), why)),
+        }
+    }
+    out
+}
+
+/// List each skipped edit in the run's activity, with the reason.
+fn note_skipped_edits(snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>, on_update: Option<&OnUpdate>, sources: &ComponentSources) {
+    if sources.skipped.is_empty() {
+        return;
+    }
+    let mut snap = lock_recover(snapshot);
+    let at = now_ms();
+    for (i, (name, why)) in sources.skipped.iter().enumerate() {
+        snap.activities.push(LocalAgentActivity {
+            id: format!("skipped-edit-{i}"),
+            kind: "tool".to_string(),
+            at,
+            text: format!("Skipped the pending edit to {name}"),
+            detail: Some(why.clone()),
+            icon: Some("x".to_string()),
+        });
+    }
+    snap.updated_at_ms = at;
+    let out = snap.clone();
+    drop(snap);
+    if let Some(cb) = on_update {
+        cb(&out);
     }
 }
 
@@ -2153,7 +2241,10 @@ fn claude_component_edit_args(folder: &Path) -> Vec<String> {
     // Permission rules match real paths, so follow links in the folder's own
     // path, such as `/tmp` on macOS.
     let real = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
-    let root = crate::component_source::repository_root(&real).unwrap_or_else(|_| real.clone());
+    let root = crate::component_source::repository_root(&real)
+        .ok()
+        .filter(|r| crate::component_source::check_repository_root(r).is_ok())
+        .unwrap_or_else(|| real.clone());
     // `//` starts an absolute path in a permission rule.
     let abs = format!("/{}", permission_rule_path(&root));
     let mut args = vec!["--restricted".to_string()];
@@ -2217,7 +2308,9 @@ fn configure_codex_args(
     if task_kind == LocalAgentTaskKind::ComponentEdits {
         let real = folder.canonicalize().unwrap_or_else(|_| folder.to_path_buf());
         let roots = match crate::component_source::repository_root(&real) {
-            Ok(root) if root != real => format!("[{}]", json_quote(&root.display().to_string())),
+            Ok(root) if root != real && crate::component_source::check_repository_root(&root).is_ok() => {
+                format!("[{}]", json_quote(&root.display().to_string()))
+            }
             _ => "[]".to_string(),
         };
         cmd.args(["-c".to_string(), format!("sandbox_workspace_write.writable_roots={roots}")]);
@@ -5831,31 +5924,66 @@ mod tests {
         }
     }
 
+    /// Real re-export specifiers from the manifest corpus, as
+    /// `inferComponentSourcePath` stores them: `apps.yaml` re-exports
+    /// `./packages/shared/src/components/buttons/Button` with no extension,
+    /// and `shadcn-vue-admin.yaml` re-exports `@/components/ui/button` through
+    /// its `@/` alias.
     #[test]
-    fn a_pending_edit_from_the_design_system_page_is_checked_before_the_run_starts() {
-        let tmp = git_repo_with(&["src/Button.tsx", "node_modules/@acme/fakeui/src/Card.tsx", "dist/Badge.js"]);
+    fn a_pending_edit_from_the_design_system_page_is_found_on_disk_before_the_run_starts() {
+        let tmp = git_repo_with(&[
+            "packages/shared/src/components/buttons/Button.tsx",
+            "packages/shared/src/components/buttons/Button.stories.tsx",
+            "src/components/ui/button/Button.vue",
+            "src/components/ui/button/index.ts",
+            "src/components/ui/badge/index.ts",
+            "node_modules/@acme/fakeui/src/Card.tsx",
+            "dist/Badge.js",
+        ]);
         std::fs::write(tmp.path().join(".gitignore"), "dist/\n").unwrap();
-        assert_eq!(refused_component_sources(tmp.path(), &[edit_row("Button", "src/Button.tsx")]), Ok(()));
-        let err = refused_component_sources(
+        std::fs::write(tmp.path().join("statecraft.yaml"), "aliases:\n  - name: \"@/\"\n    path: src/\n").unwrap();
+        let sources = component_sources(
             tmp.path(),
             &[
-                edit_row("Button", "src/Button.tsx"),
+                edit_row("Button", "packages/shared/src/components/buttons/Button"),
+                edit_row("UiButton", "@/components/ui/button"),
+                edit_row("Badge", "@/components/ui/badge"),
                 edit_row("Card", "node_modules/@acme/fakeui/src/Card.tsx"),
-                edit_row("Badge", "dist/Badge.js"),
-                edit_row("Chip", "@acme/fakeui"),
+                edit_row("AButton", "@antdv/button"),
             ],
-        )
-        .unwrap_err();
-        let lines: Vec<&str> = err.lines().skip(1).collect();
-        assert_eq!(
-            lines[..2],
-            [
-                "Card: node_modules/@acme/fakeui/src/Card.tsx comes from a package, so it cannot be edited here. No files were changed.",
-                "Badge: dist/Badge.js is ignored by git, so it is built output and cannot be edited here. No files were changed.",
-            ]
         );
-        assert!(lines[2].starts_with("Chip: @acme/fakeui does not exist in the repository at "), "{err}");
-        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            sources.found,
+            [
+                ("Button", "packages/shared/src/components/buttons/Button.tsx"),
+                ("UiButton", "src/components/ui/button/index.ts"),
+                ("Badge", "src/components/ui/badge/index.ts"),
+            ]
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+        );
+        let skipped = sources.skipped_lines();
+        assert_eq!(skipped.len(), 2, "{skipped:?}");
+        assert_eq!(
+            skipped[0],
+            "Card: node_modules/@acme/fakeui/src/Card.tsx comes from a package, so it cannot be edited here. No files were changed."
+        );
+        assert!(skipped[1].starts_with("AButton: Statecraft could not find the source file for AButton on this computer."), "{skipped:?}");
+
+        // The skipped edits stay pending, and the agent is told the files.
+        let mut task = LocalAgentTaskOptions { kind: LocalAgentTaskKind::ComponentEdits, ..Default::default() };
+        sources.apply_to(&mut task);
+        assert_eq!(task.clear_pending_edits, Some(false));
+        let brief = task.prompt.unwrap();
+        assert!(brief.contains("Button: `packages/shared/src/components/buttons/Button.tsx`"), "{brief}");
+        assert!(brief.contains("Do not change these components, because their source files cannot be edited here: Card, AButton."), "{brief}");
+    }
+
+    #[test]
+    fn a_folder_named_after_the_component_gives_its_own_file() {
+        let tmp = git_repo_with(&["src/components/ui/button/Button.vue", "src/components/ui/button/index.ts"]);
+        std::fs::write(tmp.path().join("statecraft.yaml"), "aliases:\n  - name: \"@\"\n    path: src\n").unwrap();
+        let sources = component_sources(tmp.path(), &[edit_row("Button", "@/components/ui/button")]);
+        assert_eq!(sources.found, [("Button".to_string(), "src/components/ui/button/Button.vue".to_string())]);
     }
 
     #[tokio::test]

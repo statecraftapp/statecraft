@@ -28,8 +28,11 @@ pub enum SourceRefusal {
     OutsideRepo { path: String, repo: PathBuf },
     /// The file's real path is inside a `node_modules` folder.
     FromPackage { path: String },
-    /// Git ignores the file.
-    Ignored { path: String },
+    /// Git ignores the file. `rule` is the pattern and the file it is in.
+    Ignored { path: String, rule: String },
+    /// The git repository is the home folder, holds it, or is the root of
+    /// the file system.
+    RepositoryTooWide { repo: PathBuf },
 }
 
 impl fmt::Display for SourceRefusal {
@@ -54,9 +57,15 @@ impl fmt::Display for SourceRefusal {
                 f,
                 "{path} comes from a package, so it cannot be edited here. No files were changed."
             ),
-            SourceRefusal::Ignored { path } => write!(
+            SourceRefusal::Ignored { path, rule } => write!(
                 f,
-                "{path} is ignored by git, so it is built output and cannot be edited here. No files were changed."
+                "git ignores {path} ({rule}), so it cannot be edited here. No files were changed."
+            ),
+            SourceRefusal::RepositoryTooWide { repo } => write!(
+                f,
+                "The git repository at {} holds your home folder, so Statecraft does not let an agent edit files in it. \
+                 Give the design system its own git repository. No files were changed.",
+                repo.display()
             ),
         }
     }
@@ -88,19 +97,45 @@ pub fn repository_root(folder: &Path) -> Result<PathBuf, SourceRefusal> {
     PathBuf::from(top).canonicalize().map_err(|_| not_in_repo())
 }
 
-/// Whether git ignores `rel`, a path relative to the repository at `root`.
-/// A tracked file is never ignored.
-fn ignored_by_git(root: &Path, rel: &Path) -> bool {
-    Command::new("git")
+/// Refuse a git repository at the home folder, at a folder that holds it,
+/// or at the root of the file system. A repository there, such as one for
+/// dotfiles, would open every other project to the agent.
+pub fn check_repository_root(root: &Path) -> Result<(), SourceRefusal> {
+    let too_wide = root.parent().is_none()
+        || directories::BaseDirs::new()
+            .map(|b| b.home_dir().to_path_buf())
+            .and_then(|home| home.canonicalize().ok())
+            .is_some_and(|home| home.starts_with(root));
+    if too_wide {
+        return Err(SourceRefusal::RepositoryTooWide { repo: root.to_path_buf() });
+    }
+    Ok(())
+}
+
+/// The rule by which git ignores `rel`, a path relative to the repository at
+/// `root`, as "rule `dist/` in .gitignore". `None` when git does not ignore
+/// it. A tracked file is never ignored. Only the name of the file that holds
+/// the rule is given, not its folder.
+fn ignored_by_git(root: &Path, rel: &Path) -> Option<String> {
+    let out = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["check-ignore", "-q", "--"])
+        .args(["check-ignore", "-v", "--"])
         .arg(rel)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.code() == Some(0))
+        .output()
+        .ok()?;
+    if out.status.code() != Some(0) {
+        return None;
+    }
+    // `<source>:<line>:<pattern>\t<path>`
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (rule, _) = line.split_once('\t').unwrap_or((line.as_str(), ""));
+    let mut parts = rule.splitn(3, ':');
+    let (source, _, pattern) = (parts.next().unwrap_or(""), parts.next(), parts.next().unwrap_or(""));
+    let file = Path::new(source).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    Some(format!("rule `{pattern}` in {file}"))
 }
 
 /// `to` relative to `from`, both real absolute paths, with `/` separators.
@@ -128,6 +163,7 @@ pub fn check_component_source(folder: &Path, source: &str) -> Result<String, Sou
         repo: folder.to_path_buf(),
     })?;
     let repo = repository_root(&folder_real)?;
+    check_repository_root(&repo)?;
     let real = folder_real.join(source).canonicalize().map_err(|_| SourceRefusal::Missing {
         path: shown.clone(),
         repo: folder_real.clone(),
@@ -141,10 +177,182 @@ pub fn check_component_source(folder: &Path, source: &str) -> Result<String, Sou
     if in_repo.components().any(|c| matches!(c, Component::Normal(n) if n == "node_modules")) {
         return Err(SourceRefusal::FromPackage { path: shown });
     }
-    if ignored_by_git(&repo, in_repo) {
-        return Err(SourceRefusal::Ignored { path: shown });
+    if let Some(rule) = ignored_by_git(&repo, in_repo) {
+        return Err(SourceRefusal::Ignored { path: shown, rule });
     }
     Ok(relative_path(&folder_real, &real))
+}
+
+/// Search the design system's tree for a file named after the component: the
+/// lookup `statecraft component edit` uses when no `--source` is given.
+///
+/// Scoped to the tree the manifest's `entry` points at rather than the whole
+/// repo. Returns an error rather than guessing when there are several
+/// candidates.
+pub fn find_component_source(repo_root: &Path, component: &str) -> Result<String, String> {
+    let scope = crate::folder_apply::derive_ds_source_tree(repo_root)
+        .and_then(|dirs| dirs.into_iter().next())
+        .ok_or_else(|| {
+            format!(
+                "Couldn't work out which directory holds this design system's components: \
+                 no readable statecraft.yaml at {}. Pass --source <repo-relative-path>.",
+                repo_root.display()
+            )
+        })?;
+
+    let search_root = repo_root.join(&scope);
+    let exts = ["tsx", "jsx", "ts", "js", "vue"];
+    let mut matches: Vec<String> = Vec::new();
+    let mut stack = vec![search_root.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                // Never descend into build output or dependencies: nobody
+                // wants to edit a component compiled into `dist/`.
+                if !matches!(name.as_str(), "node_modules" | "dist" | "build" | ".git") {
+                    stack.push(path);
+                }
+                continue;
+            }
+            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            let Some(ext) = path.extension().map(|s| s.to_string_lossy().to_string()) else {
+                continue;
+            };
+            if stem == component && exts.contains(&ext.as_str()) {
+                if let Ok(rel) = path.strip_prefix(repo_root) {
+                    matches.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+
+    matches.sort();
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!(
+            "Couldn't find a source file named '{component}' under {}/{scope}. \
+             Pass --source <repo-relative-path>.",
+            repo_root.display()
+        )),
+        _ => Err(format!(
+            "Several files could be '{component}':\n  {}\nPass --source to say which.",
+            matches.join("\n  ")
+        )),
+    }
+}
+
+
+/// The `aliases:` of the `statecraft.yaml` in `folder` that point at a path:
+/// name and path, as written.
+fn manifest_path_aliases(folder: &Path) -> Vec<(String, String)> {
+    let Some(raw) = ["statecraft.yaml", "statecraft.yml"]
+        .iter()
+        .find_map(|name| std::fs::read_to_string(folder.join(name)).ok())
+    else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
+        return Vec::new();
+    };
+    doc.get("aliases")
+        .and_then(|a| a.as_sequence())
+        .map(|list| {
+            list.iter()
+                .filter_map(|a| {
+                    let name = a.get("name")?.as_str()?.trim().to_string();
+                    let path = a.get("path")?.as_str()?.trim().to_string();
+                    (!name.is_empty() && !path.is_empty()).then_some((name, path))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `spec` with the longest matching alias from `statecraft.yaml` applied, as
+/// the build applies it: an alias matches its name and anything under it.
+fn apply_manifest_alias(aliases: &[(String, String)], spec: &str) -> Option<String> {
+    aliases
+        .iter()
+        .filter_map(|(name, path)| {
+            let rest = if spec == name {
+                ""
+            } else if let Some(rest) = spec.strip_prefix(name.as_str()) {
+                if name.ends_with('/') {
+                    rest
+                } else {
+                    rest.strip_prefix('/')?
+                }
+            } else {
+                return None;
+            };
+            let base = path.trim_end_matches('/');
+            Some((name.len(), if rest.is_empty() { base.to_string() } else { format!("{base}/{rest}") }))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, out)| out)
+}
+
+/// The single file in `dir` whose name without its last extension is `stem`.
+fn only_file_named(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == stem))
+        .collect();
+    match found.as_slice() {
+        [one] => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// The file a stored source path means, read from the disk rather than
+/// guessed. The server stores the re-export specifier from the design
+/// system's YAML, which can have no extension (`src/components/Button`), an
+/// alias (`@/components/ui/button`) or name a package.
+///
+/// 1. The path itself, when it is a file.
+/// 2. The path with an alias from `statecraft.yaml` applied: that file; in a
+///    folder, the one file named after the component, else the one `index`
+///    file; else the one file in the parent folder named like the last part.
+/// 3. The file [`find_component_source`] finds by the component's name.
+///
+/// The file found is then checked with [`check_component_source`]. Returns
+/// its path relative to `folder`, or why the edit cannot be made.
+pub fn resolve_component_source(folder: &Path, component: &str, stored: &str) -> Result<String, String> {
+    let check = |path: &str| check_component_source(folder, path).map_err(|e| e.to_string());
+    let rel_of = |p: &Path| p.strip_prefix(folder).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    if folder.join(stored).is_file() {
+        return check(stored);
+    }
+    let aliased = apply_manifest_alias(&manifest_path_aliases(folder), stored);
+    let candidate = folder.join(aliased.as_deref().unwrap_or(stored));
+    if candidate.is_file() {
+        return check(&rel_of(&candidate));
+    }
+    if candidate.is_dir() {
+        if let Some(file) = only_file_named(&candidate, component).or_else(|| only_file_named(&candidate, "index")) {
+            return check(&rel_of(&file));
+        }
+    } else if let (Some(parent), Some(last)) = (candidate.parent(), candidate.file_name()) {
+        if let Some(file) = only_file_named(parent, &last.to_string_lossy()) {
+            return check(&rel_of(&file));
+        }
+    }
+    match find_component_source(folder, component) {
+        Ok(found) => check(&found),
+        Err(_) => Err(format!(
+            "Statecraft could not find the source file for {component} on this computer. The design system's YAML names `{stored}`. \
+             To set the file, run `statecraft component edit` for {component} with `--source <path>`."
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -296,12 +504,22 @@ mod tests {
         fs::write(root.join(".statecraft-live-build/ui/entry.tsx"), "").unwrap();
         for path in ["dist/Button.js", ".statecraft-live-build/ui/entry.tsx"] {
             let err = check_component_source(&root, path).unwrap_err();
-            assert_eq!(err, SourceRefusal::Ignored { path: path.into() });
+            let rule = if path.starts_with("dist") { "dist/" } else { ".statecraft-live-build/" };
             assert_eq!(
                 err.to_string(),
-                format!("{path} is ignored by git, so it is built output and cannot be edited here. No files were changed.")
+                format!("git ignores {path} (rule `{rule}` in .gitignore), so it cannot be edited here. No files were changed.")
             );
         }
         assert!(check_component_source(&root, "src/components/Button.tsx").is_ok());
+    }
+
+    #[test]
+    fn a_repository_at_the_home_folder_or_the_disk_root_is_refused() {
+        let home = directories::BaseDirs::new().unwrap().home_dir().canonicalize().unwrap();
+        for wide in [home.clone(), home.parent().unwrap().to_path_buf(), PathBuf::from("/")] {
+            let err = check_repository_root(&wide).unwrap_err();
+            assert!(err.to_string().contains("holds your home folder"), "{err}");
+        }
+        assert!(check_repository_root(&home.join("code/acme")).is_ok());
     }
 }
