@@ -707,7 +707,7 @@ fn manifest_load_error(
 /// so `/Users/ana` does not match `/Users/anabel`. Both the spelling the
 /// registry uses and the canonical one are matched, such as `/private/var/…`
 /// for `/var/…` on macOS, or the real folder of a symlinked home.
-struct Shareable {
+pub struct Shareable {
     /// Spellings of the repo root, longest first.
     roots: Vec<String>,
     /// Spellings of the home folder, longest first.
@@ -716,7 +716,7 @@ struct Shareable {
 }
 
 impl Shareable {
-    fn new(roots: &[PathBuf], home: Option<&Path>, secrets: Vec<String>) -> Self {
+    pub fn new(roots: &[PathBuf], home: Option<&Path>, secrets: Vec<String>) -> Self {
         let spellings = |paths: Vec<PathBuf>| {
             let mut out: Vec<String> = paths
                 .iter()
@@ -734,6 +734,15 @@ impl Shareable {
             homes: spellings(home.map(Path::to_path_buf).into_iter().collect()),
             secrets,
         }
+    }
+
+    /// For text about `roots` on this computer: its home folder, and the
+    /// credential values in the environment and `client`.
+    pub fn on_this_computer(roots: &[PathBuf], client: &crate::convex_client::ConvexHttpClient) -> Self {
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let mut secrets = crate::secrets::credential_values(std::env::vars_os());
+        secrets.extend(client.secret_values());
+        Self::new(roots, home.as_deref(), secrets)
     }
 
     /// For a build of `slug` by `engine`: its repo root, this computer's home
@@ -754,7 +763,7 @@ impl Shareable {
 
     /// `text` with secrets removed, repo paths relative and the home folder
     /// as `~`.
-    fn text(&self, text: &str) -> String {
+    pub fn text(&self, text: &str) -> String {
         let mut out = crate::secrets::redact(text, &self.secrets);
         for root in &self.roots {
             out = replace_folder(&out, root, None);
@@ -1494,6 +1503,22 @@ mod tests {
         assert!(own_error.detail.contains("/Users/ana/code/app/packages/ui/src/Button.tsx"));
         assert!(!own_error.detail.contains("npm_abcdefgh1234"), "{}", own_error.detail);
         assert_eq!(own_error.command.unwrap().cwd, PathBuf::from("/Users/ana/code/app/packages/ui"));
+    }
+
+    /// The exact home folder is removed, whatever its name, so no name is
+    /// guessed from a pattern.
+    #[test]
+    fn a_home_folder_with_spaces_is_removed_whole() {
+        let shareable = Shareable::new(
+            &[PathBuf::from("/Users/Ana Maria Smith/code/app")],
+            Some(Path::new("/Users/Ana Maria Smith")),
+            Vec::new(),
+        );
+        assert_eq!(
+            shareable.text("Could not resolve /Users/Ana Maria Smith/code/app/src/a.ts from /Users/Ana Maria Smith/.npm"),
+            "Could not resolve src/a.ts from ~/.npm"
+        );
+        assert_eq!(shareable.text("home is /Users/Ana Maria Smith"), "home is ~");
     }
 
     #[test]

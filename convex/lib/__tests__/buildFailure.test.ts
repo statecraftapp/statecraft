@@ -102,27 +102,19 @@ test('a short reason is not cut, and an empty one is null', () => {
   assert.equal(cleanBuildDetail('  \n\n'), null);
 });
 
-test('a home folder with a space in its name is removed', () => {
+test('a home folder with spaces in its name is removed whole', () => {
   assert.equal(redactHomePaths('at /Users/Ana Smith/code/x.ts'), 'at ~/code/x.ts');
   assert.equal(redactHomePaths('at C:\\Users\\Ana Smith\\code'), 'at ~\\code');
-  // Prose after a bare home folder is kept.
-  assert.equal(redactHomePaths('/home/bob and /tmp/x'), '~ and /tmp/x');
-  assert.equal(
-    redactHomePaths('Looked in /home/runner and node_modules/foo'),
-    'Looked in ~ and node_modules/foo',
-  );
-  assert.equal(redactHomePaths('/Users/ana copied it to dist/x.js'), '~ copied it to dist/x.js');
-});
-
-test('a home folder name of three or more words is removed whole', () => {
   assert.equal(redactHomePaths('/Users/Ana Maria Smith/code/x.ts'), '~/code/x.ts');
-  assert.equal(redactHomePaths('C:\\Users\\Ana Maria Smith\\code\\x'), '~\\code\\x');
-  assert.equal(redactHomePaths('at /Users/Ana de Souza/code'), 'at ~/code');
-  assert.equal(redactHomePaths('at /home/José Luis García López/x'), 'at ~/x');
-  assert.equal(redactHomePaths('at /Users/ana smith/code'), 'at ~/code');
-  // Lower-case prose after a home folder is kept.
-  assert.equal(redactHomePaths('in /home/runner and node_modules/foo'), 'in ~ and node_modules/foo');
-  assert.equal(redactHomePaths('/Users/ana copied it to the dist/x.js'), '~ copied it to the dist/x.js');
+  assert.equal(redactHomePaths('/Users/ana maria smith/code/x.ts'), '~/code/x.ts');
+  assert.equal(redactHomePaths('C:\\Users\\ana maria smith\\code'), '~\\code');
+  assert.equal(redactHomePaths('/Users/Ana Maria José Smith Pérez Ruiz/code'), '~/code');
+  assert.equal(redactHomePaths('home is /Users/Ana Smith'), 'home is ~');
+  assert.equal(redactHomePaths('in "/Users/Ana Smith" here'), 'in "~" here');
+  // A name stops at the end of the line.
+  assert.equal(redactHomePaths('/home/bob\nnext line/x'), '~\nnext line/x');
+  // Prose up to the next separator is removed with the name.
+  assert.equal(redactHomePaths('Looked in /home/runner and node_modules/foo'), 'Looked in ~/foo');
 });
 
 test('credentials in URLs and named secret values are removed', () => {

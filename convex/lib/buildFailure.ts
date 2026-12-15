@@ -52,27 +52,23 @@ const STOP = `'"\`:;,()<>`;
 
 /**
  * `text` with each home folder replaced by `~`: `/Users/<name>`,
- * `/home/<name>`, `/root` and `C:\Users\<name>`. A name with spaces counts
- * only when a separator follows it, and it must be either two words, as in
- * `/Users/ana smith/code`, or up to five words ending in one that starts with
- * a capital letter, as in
- * `/Users/Ana Maria Smith/code` or `/Users/Ana de Souza/code`. Other runs are
- * ordinary text, as in `/home/runner and node_modules/foo`. The rest of the
- * path stays, so a reader can still find the file in their own copy of the
- * repo.
+ * `/home/<name>`, `/root` and `C:\Users\<name>`. The computer that ran the
+ * build already replaces its own home folder. This pattern is for text from
+ * older versions, which sent it unchanged. A name runs to the next path
+ * separator on the same line, and spaces inside it are part of it, so
+ * `/Users/Ana Maria Smith/code` becomes `~/code`. This can remove a few words
+ * of ordinary text, as in `/home/runner and node_modules/foo`, which becomes
+ * `~/foo`, but it never leaks part of a name. The rest of the path stays, so a
+ * reader can still find the file in their own copy of the repo.
  */
 export function redactHomePaths(text: string): string {
   const esc = STOP.replace(/[\\\]^-]/g, '\\$&');
-  const word = (sep: string) => `[^${sep}\\s${esc}]+`;
-  const capitalWord = (sep: string) => `\\p{Lu}[^${sep}\\s${esc}]*`;
-  const name = (sep: string) =>
-    `(?:${word(sep)}(?: ${word(sep)}){0,3} ${capitalWord(sep)}(?=[${sep}])` +
-    `|${word(sep)} ${word(sep)}(?=[${sep}])` +
-    `|${word(sep)})`;
+  // Starts and ends with a character that is not a space.
+  const name = (sep: string) => `[^${sep}\\s${esc}](?:[^${sep}\\r\\n${esc}]*[^${sep}\\s${esc}])?`;
   return text
-    .replace(new RegExp(`(?:\\/Users|\\/home)\\/${name('/')}`, 'gu'), '~')
+    .replace(new RegExp(`(?:\\/Users|\\/home)\\/${name('/')}`, 'g'), '~')
     .replace(/(?<![\w.~])\/root(?=\/)/g, '~')
-    .replace(new RegExp(`\\b[A-Za-z]:[\\\\/][Uu][Ss][Ee][Rr][Ss][\\\\/]${name('\\\\/')}`, 'gu'), '~');
+    .replace(new RegExp(`\\b[A-Za-z]:[\\\\/]Users[\\\\/]${name('\\\\/')}`, 'gi'), '~');
 }
 
 /**

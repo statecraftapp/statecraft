@@ -602,6 +602,17 @@ async fn save_handoff_images(
     (copied, failed)
 }
 
+/// The title and detail of a failed publish as every member may read them:
+/// no secret values, repository paths relative, and this computer's home
+/// folder as `~`.
+fn shared_failure_text(
+    shareable: &statecraft_sync_core::live_source::build_loop::Shareable,
+    title: &str,
+    detail: &str,
+) -> (String, String) {
+    (shareable.text(title), shareable.text(detail))
+}
+
 fn tool_ok(text: String, structured: Option<Value>) -> Value {
     let mut out = json!({
         "content": [{ "type": "text", "text": text }],
@@ -1683,13 +1694,11 @@ async fn run_publish_tool(
     if let Err(failure) = published {
         // The attempt started above. End it, so `--wait` and the pages do
         // not keep showing a build that is no longer running.
-        let secrets = {
-            let mut s = statecraft_sync_core::secrets::credential_values(std::env::vars_os());
-            s.extend(client.secret_values());
-            s
-        };
-        let title = statecraft_sync_core::secrets::redact(&failure.error.title, &secrets);
-        let detail = statecraft_sync_core::secrets::redact(&failure.error.detail, &secrets);
+        // Every member can read this, so secrets, the repository folder and
+        // this computer's home folder are removed first.
+        let shareable =
+            statecraft_sync_core::live_source::build_loop::Shareable::on_this_computer(&[repo_root.clone()], &client);
+        let (title, detail) = shared_failure_text(&shareable, &failure.error.title, &failure.error.detail);
         let _ = client
             .record_build_state(
                 &ds_id,
@@ -2204,6 +2213,22 @@ components:
   - label: Divider
     tagName: Divider
 "#;
+
+    #[test]
+    fn a_failed_publish_sends_no_home_folder_or_repository_path() {
+        let shareable = statecraft_sync_core::live_source::build_loop::Shareable::new(
+            &[PathBuf::from("/Users/ana maria smith/code/app")],
+            Some(Path::new("/Users/ana maria smith")),
+            vec!["npm_abcdefgh1234".to_string()],
+        );
+        let (title, detail) = shared_failure_text(
+            &shareable,
+            "Upload failed for /Users/ana maria smith/code/app",
+            "token npm_abcdefgh1234 rejected; cache at /Users/ana maria smith/.npm",
+        );
+        assert_eq!(title, "Upload failed for ~/code/app");
+        assert_eq!(detail, "token [removed] rejected; cache at ~/.npm");
+    }
 
     #[test]
     fn handoff_image_paths_stay_inside_the_repository() {
