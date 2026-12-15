@@ -241,20 +241,6 @@ pub async fn run_live_build(
         ));
     }
 
-    let prev_js_hash = known
-        .published_bundle
-        .as_ref()
-        .map(|p| p.js_hash.clone());
-    // CSS hash matters too: a Tailwind-mode change (no Tailwind → v4)
-    // leaves component JS identical but flips the CSS from "theme tokens
-    // only" to "full utility classes". Previously the no-op check
-    // looked only at js_hash and the CSS-changed publish was silently
-    // skipped (caught when smoke-testing the Plane fix, 2026-05).
-    let prev_css_hash = known
-        .published_bundle
-        .as_ref()
-        .and_then(|p| p.css_hash.clone());
-
     // Nested under `install.installCwd` when the app lives in a subdirectory,
     // so the modules we synthesise from inline manifest source can resolve
     // their bare imports against the app's own `node_modules`. Unchanged when
@@ -432,14 +418,11 @@ pub async fn run_live_build(
     let js_size = artifacts.js_bytes.len();
     let css_size = artifacts.css_bytes.as_ref().map(|b| b.len());
 
-    let js_matches = Some(&js_hash) == prev_js_hash.as_ref();
-    let css_matches = css_hash == prev_css_hash;
     // The record of npm components is published with the bundle. A build
     // with the same bytes but a new record, such as the first build by a
     // newer Statecraft, publishes it.
     let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
-    let exports_match = same_package_exports(&package_exports, known.package_exports.as_deref().unwrap_or_default());
-    if js_matches && css_matches && exports_match {
+    if build_is_unchanged(&known, &js_hash, css_hash.as_deref(), &package_exports) {
         info!(
             "[ws:{}] local build no-op: slug={slug} hash={js_hash} (skipping upload)",
             engine.workspace_id
@@ -1234,24 +1217,24 @@ fn build_marker_path(scratch: &Path) -> PathBuf {
 
 pub fn write_build_marker(scratch: &Path, max_mtime_ms: u128) -> std::io::Result<()> {
     fs::create_dir_all(scratch)?;
-    let body = serde_json::json!({
-        "maxMtimeMs": max_mtime_ms.to_string(),
-        // A newer Statecraft can record more from a build, such as which
-        // components come from npm packages. Resume rebuilds when this
-        // differs, so an update takes effect without a save.
-        "statecraftVersion": env!("CARGO_PKG_VERSION"),
-    })
-    .to_string();
+    let body = serde_json::json!({ "maxMtimeMs": max_mtime_ms.to_string() }).to_string();
     fs::write(build_marker_path(scratch), body)
 }
 
-/// Whether the last build was made by this version of Statecraft.
-fn built_by_this_version(scratch: &Path) -> bool {
-    fs::read(build_marker_path(scratch))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-        .and_then(|v| v.get("statecraftVersion").and_then(|s| s.as_str()).map(|s| s == env!("CARGO_PKG_VERSION")))
-        .unwrap_or(false)
+/// Whether a build matches what the row says was last published: the same
+/// JavaScript, the same CSS and the same record of npm components. Such a
+/// build does not publish. The CSS counts on its own: a Tailwind change can
+/// leave the JavaScript the same and change only the CSS.
+fn build_is_unchanged(
+    known: &crate::workspace_sync_engine::KnownDs,
+    js_hash: &str,
+    css_hash: Option<&str>,
+    package_exports: &[crate::importer::bundler::PackageExport],
+) -> bool {
+    let published = known.published_bundle.as_ref();
+    published.is_some_and(|p| p.js_hash == js_hash)
+        && published.and_then(|p| p.css_hash.as_deref()) == css_hash
+        && same_package_exports(package_exports, known.package_exports.as_deref().unwrap_or_default())
 }
 
 /// Whether two records of npm components hold the same exports, in any order.
@@ -1333,7 +1316,7 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
         let current = max_mtime_under(&entry.repo_root);
         let marker = read_build_marker(&scratch);
         let needs_rebuild = match (current, marker) {
-            (Some(now), Some(prev)) => now > prev || !built_by_this_version(&scratch),
+            (Some(now), Some(prev)) => now > prev,
             (Some(_), None) => true, // never built before
             (None, _) => false,      // empty repo? skip
         };
@@ -1360,17 +1343,43 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
 mod tests {
     use super::*;
 
+    /// A design system with npm components, as the daemon reads it from
+    /// `getYamlByIds` after a publish. A second build with nothing changed
+    /// must not publish again.
     #[test]
-    fn a_build_marker_from_another_version_asks_for_a_rebuild() {
-        let scratch = tempfile::tempdir().unwrap();
-        assert!(!built_by_this_version(scratch.path()), "no marker");
-        // A marker an older Statecraft wrote has no version.
-        fs::write(build_marker_path(scratch.path()), r#"{"maxMtimeMs":"5"}"#).unwrap();
-        assert!(!built_by_this_version(scratch.path()));
-        assert_eq!(read_build_marker(scratch.path()), Some(5));
-        write_build_marker(scratch.path(), 7).unwrap();
-        assert!(built_by_this_version(scratch.path()));
-        assert_eq!(read_build_marker(scratch.path()), Some(7));
+    fn a_second_build_with_nothing_changed_does_not_publish() {
+        use crate::importer::bundler::PackageExport;
+        let row: crate::convex_client::DesignSystemRow = serde_json::from_value(serde_json::json!({
+            "_id": "ds1",
+            "workspaceId": "ws1",
+            "name": "Memos",
+            "slug": "memos-web",
+            "yaml": "name: Memos\n",
+            "updatedAt": 2.0,
+            "publishedBundle": {
+                "jsHash": "js1",
+                "cssHash": "css1",
+                "publishedAt": 1.0,
+                "publishedBy": "u1"
+            },
+            "packageExports": [{ "name": "Button", "package": "@usememos/ui" }]
+        }))
+        .unwrap();
+        let known = crate::workspace_sync_engine::KnownDs {
+            id: row.id.clone(),
+            yaml: row.yaml.clone(),
+            builtin_key: None,
+            updated_at: row.updated_at,
+            status: None,
+            published_bundle: row.published_bundle.clone(),
+            foreign_publish_observed_at: None,
+            framework: None,
+            package_exports: row.package_exports.clone(),
+        };
+        let record = [PackageExport { name: "Button".into(), package: "@usememos/ui".into() }];
+        assert!(build_is_unchanged(&known, "js1", Some("css1"), &record), "nothing changed");
+        assert!(!build_is_unchanged(&known, "js2", Some("css1"), &record), "new JavaScript");
+        assert!(!build_is_unchanged(&known, "js1", Some("css1"), &[]), "a new record");
     }
 
     #[test]

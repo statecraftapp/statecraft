@@ -408,6 +408,32 @@ export const listMetaForWorkspace = query({
 });
 
 /**
+ * A design system as the sync daemon reads it from `getYamlByIds`.
+ * `packageExports` is here because a live build compares its own record of
+ * npm components with it. Without it, every build would differ and publish
+ * again.
+ */
+export function daemonRow(row: Doc<'designSystems'>, yaml: string) {
+  return {
+    _id: row._id,
+    workspaceId: row.workspaceId,
+    name: row.name,
+    slug: row.slug,
+    yaml,
+    updatedAt: row.updatedAt,
+    builtinKey: row.builtinKey,
+    status: row.status && cleanStatus(row.status),
+    publishedBundle: row.publishedBundle,
+    framework: row.framework ?? 'react',
+    // Sync engine writes these alongside <slug>.yaml so coding agents
+    // authoring `scope:` have a copy-from list of bundle exports.
+    bundleExports: row.bundleExports,
+    packageExports: row.packageExports,
+    manifestSource: row.manifestSource,
+  };
+}
+
+/**
  * Batched body fetch for the sync daemon: returns full rows for a set
  * of design-system ids, with per-workspace membership enforcement. Paired
  * with `listMetaForWorkspace` to move from "full list every poll" to
@@ -429,22 +455,7 @@ export const getYamlByIds = query({
         await requireMembership(ctx, row.workspaceId);
         checkedWorkspaces.add(row.workspaceId);
       }
-      results.push({
-        _id: row._id,
-        workspaceId: row.workspaceId,
-        name: row.name,
-        slug: row.slug,
-        yaml: (await readDesignSystemBody(ctx, row)).yaml,
-        updatedAt: row.updatedAt,
-        builtinKey: row.builtinKey,
-        status: row.status && cleanStatus(row.status),
-        publishedBundle: row.publishedBundle,
-        framework: row.framework ?? 'react',
-        // Sync engine writes these alongside <slug>.yaml so coding agents
-        // authoring `scope:` have a copy-from list of bundle exports.
-        bundleExports: row.bundleExports,
-        manifestSource: row.manifestSource,
-      });
+      results.push(daemonRow(row, (await readDesignSystemBody(ctx, row)).yaml));
     }
     return results;
   },
