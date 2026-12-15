@@ -363,6 +363,16 @@ export const describeRevertImpact = query({
   },
 });
 
+/**
+ * The catalog entry whose specimens seed a component project named `name`.
+ * Matches the entry's `tagName` only: callers send the name, and a label can
+ * equal another entry's name. The first entry wins when several share a name,
+ * as the variants of one component do.
+ */
+export function catalogEntryFor<T extends { tagName: string }>(components: readonly T[], name: string): T | undefined {
+  return components.find((c) => c.tagName === name);
+}
+
 function inferComponentSourcePath(
   manifestYaml: string | undefined,
   componentName: string,
@@ -499,7 +509,7 @@ export const openFromCatalog = mutation({
       bundleExports: ds!.bundleExports ?? [],
       hasFrame: ds!.hasFrame ?? false,
     });
-    const comp = parsed.components.find((c) => c.tagName === name || c.label === name);
+    const comp = catalogEntryFor(parsed.components, name);
     const states = buildCatalogSpecimens(name, framework, comp?.snippet, comp?.props ?? []);
     const componentSourcePath = inferComponentSourcePath(dsBody.manifestYaml, name, framework);
 
