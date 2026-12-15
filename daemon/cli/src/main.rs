@@ -21,7 +21,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use statecraft_sync_core::auth::{self, StoredAuth};
 use statecraft_sync_core::convex_client::{
-    AgentImportSource, ConvexHttpClient, DesignSystemImportRun, DesignSystemRow,
+    AgentImportSource, ComponentEditRow, ConvexHttpClient, DesignSystemImportRun, DesignSystemRow,
     DsImportProposedComponent, JourneyImportRun, OutboundRun, ProjectSummary, SignInFlow,
     WorkspaceSummary,
 };
@@ -5786,24 +5786,89 @@ async fn cmd_design_system_connect(
     Ok(())
 }
 
-/// A component a design system declares in its YAML.
+/// A component a design system declares in its YAML. Several catalog entries
+/// can share one name, as `Button`, "Icon button" and "Button with icon" do in
+/// a YAML that lists variants. They are one component: one project and one
+/// source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeclaredComponent {
-    /// The name in the code, such as `AuthNotice`: the entry's `tagName`.
+    /// The name in the code, such as `AuthNotice`: the entries' `tagName`.
     name: String,
-    /// The catalog label, such as "Auth notice". The name when there is none.
-    label: String,
+    /// The catalog labels of the entries with this name, in YAML order and
+    /// without repeats. An entry with no label adds the name.
+    labels: Vec<String>,
 }
 
 impl DeclaredComponent {
-    /// `AuthNotice ("Auth notice")`, or the name alone when the label is the same.
+    /// `AuthNotice ("Auth notice")`, `Button ("Icon button", "Button with
+    /// icon")`, or the name alone when no label differs from it.
     fn describe(&self) -> String {
-        if self.label == self.name {
+        let other: Vec<String> =
+            self.labels.iter().filter(|l| **l != self.name).map(|l| format!("\"{l}\"")).collect();
+        if other.is_empty() {
             self.name.clone()
         } else {
-            format!("{} (\"{}\")", self.name, self.label)
+            format!("{} ({})", self.name, other.join(", "))
         }
     }
+}
+
+/// The pending edit for `component`. An edit is keyed by the name. Edits saved
+/// before 13 December 2026 are keyed by a label, so a label match counts when
+/// no edit has the name.
+fn pending_edit_for<'a>(
+    edits: &'a [ComponentEditRow],
+    component: &DeclaredComponent,
+) -> Option<&'a ComponentEditRow> {
+    edits
+        .iter()
+        .find(|e| e.component_name == component.name)
+        .or_else(|| edits.iter().find(|e| component.labels.contains(&e.component_name)))
+}
+
+/// One line of `component list`: a declared component and its pending edit,
+/// or a pending edit whose component is no longer in the YAML.
+#[derive(Debug)]
+struct ComponentListRow<'a> {
+    component: Option<&'a DeclaredComponent>,
+    edit: Option<&'a ComponentEditRow>,
+}
+
+fn component_list_rows<'a>(
+    declared: &'a [DeclaredComponent],
+    edits: &'a [ComponentEditRow],
+) -> Vec<ComponentListRow<'a>> {
+    let mut rows: Vec<ComponentListRow<'a>> = declared
+        .iter()
+        .map(|c| ComponentListRow { component: Some(c), edit: pending_edit_for(edits, c) })
+        .collect();
+    for edit in edits {
+        if !rows.iter().any(|r| r.edit.is_some_and(|e| e.project_id == edit.project_id)) {
+            rows.push(ComponentListRow { component: None, edit: Some(edit) });
+        }
+    }
+    rows
+}
+
+/// The key of the pending edit `component revert` removes, or `None` when the
+/// component has none. An edit whose key is exactly `input` comes first, so an
+/// edit for a component that was renamed or removed, or one saved under a
+/// label, can still be removed. Otherwise `input` is resolved against the YAML.
+fn revert_target(
+    declared: &[DeclaredComponent],
+    edits: &[ComponentEditRow],
+    input: &str,
+    ds_label: &str,
+) -> Result<Option<String>> {
+    let input = input.trim();
+    if let Some(edit) = edits.iter().find(|e| e.component_name == input) {
+        return Ok(Some(edit.component_name.clone()));
+    }
+    if declared.is_empty() {
+        return Ok(None);
+    }
+    let component = resolve_declared_component(declared, input, ds_label)?;
+    Ok(pending_edit_for(edits, component).map(|e| e.component_name.clone()))
 }
 
 /// The components a design system declares, read out of its YAML, by name.
@@ -5828,35 +5893,44 @@ fn declared_components(yaml: &str) -> Vec<DeclaredComponent> {
     let Some(seq) = doc.get("components").and_then(|c| c.as_sequence()) else {
         return Vec::new();
     };
-    let mut components: Vec<DeclaredComponent> = seq
-        .iter()
-        .filter_map(|c| {
-            let name = c.get("tagName").and_then(|t| t.as_str())?.to_string();
-            let label = c
-                .get("label")
-                .and_then(|l| l.as_str())
-                .filter(|l| !l.is_empty())
-                .unwrap_or(&name)
-                .to_string();
-            Some(DeclaredComponent { name, label })
-        })
-        .collect();
-    components.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.label.cmp(&b.label)));
+    let mut components: Vec<DeclaredComponent> = Vec::new();
+    for entry in seq {
+        let Some(name) = entry.get("tagName").and_then(|t| t.as_str()) else {
+            continue;
+        };
+        let label = entry
+            .get("label")
+            .and_then(|l| l.as_str())
+            .filter(|l| !l.is_empty())
+            .unwrap_or(name)
+            .to_string();
+        match components.iter_mut().find(|c| c.name == name) {
+            Some(c) => {
+                if !c.labels.contains(&label) {
+                    c.labels.push(label);
+                }
+            }
+            None => components.push(DeclaredComponent { name: name.to_string(), labels: vec![label] }),
+        }
+    }
+    components.sort_by(|a, b| a.name.cmp(&b.name));
     components
 }
 
 /// The declared component `input` names. An exact name match comes first; an
 /// exact label match is used only when no name matches. Refuses an input that
-/// matches no component, or more than one. No partial or case-insensitive
-/// matching: the result picks which project to open.
+/// matches no component, or labels of more than one name. No partial or
+/// case-insensitive matching: the result picks which project to open. Spaces
+/// around `input` are ignored, as the server ignores them.
 fn resolve_declared_component<'a>(
     declared: &'a [DeclaredComponent],
     input: &str,
     ds_label: &str,
 ) -> Result<&'a DeclaredComponent> {
+    let input = input.trim();
     let by_name: Vec<&DeclaredComponent> = declared.iter().filter(|c| c.name == input).collect();
     let matches = if by_name.is_empty() {
-        declared.iter().filter(|c| c.label == input).collect()
+        declared.iter().filter(|c| c.labels.iter().any(|l| l == input)).collect()
     } else {
         by_name
     };
@@ -5997,18 +6071,23 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
     let edits = client.list_component_edits(&ds.id).await?;
     let declared = declared_components(&ds.yaml);
+    let rows = component_list_rows(&declared, &edits);
 
     if json {
-        let rows: Vec<_> = declared
+        let rows: Vec<_> = rows
             .iter()
-            .map(|c| {
-                let edit = edits.iter().find(|e| e.component_name == c.name);
+            .map(|r| {
                 serde_json::json!({
-                    "component": c.name,
-                    "label": c.label,
-                    "pending": edit.is_some(),
-                    "projectSlug": edit.map(|e| e.project_slug.clone()),
-                    "sourcePath": edit.map(|e| e.component_source_path.clone()),
+                    "component": r.component.map_or_else(
+                        || r.edit.map(|e| e.component_name.clone()),
+                        |c| Some(c.name.clone()),
+                    ),
+                    "labels": r.component.map(|c| c.labels.clone()).unwrap_or_default(),
+                    "declared": r.component.is_some(),
+                    "pending": r.edit.is_some(),
+                    "editKey": r.edit.map(|e| e.component_name.clone()),
+                    "projectSlug": r.edit.map(|e| e.project_slug.clone()),
+                    "sourcePath": r.edit.map(|e| e.component_source_path.clone()),
                 })
             })
             .collect();
@@ -6016,7 +6095,7 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    if declared.is_empty() {
+    if declared.is_empty() && edits.is_empty() {
         println!(
             "'{}/{}' declares no components, so there is nothing to edit. Add a \
              `components:` block to its YAML first.",
@@ -6025,12 +6104,26 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
         return Ok(());
     }
 
-    let shown: Vec<String> = declared.iter().map(DeclaredComponent::describe).collect();
+    let shown: Vec<String> = rows
+        .iter()
+        .map(|r| match (r.component, r.edit) {
+            (Some(c), _) => c.describe(),
+            (None, Some(e)) => e.component_name.clone(),
+            (None, None) => String::new(),
+        })
+        .collect();
     let width = shown.iter().map(|s| s.chars().count()).max().unwrap_or(12);
-    for (c, name) in declared.iter().zip(&shown) {
-        match edits.iter().find(|e| e.component_name == c.name) {
+    for (r, name) in rows.iter().zip(&shown) {
+        let note = match (r.component, r.edit) {
+            (None, Some(_)) => "  not in the YAML any more".to_string(),
+            (Some(c), Some(e)) if e.component_name != c.name => {
+                format!("  saved under \"{}\"", e.component_name)
+            }
+            _ => String::new(),
+        };
+        match r.edit {
             Some(edit) => println!(
-                "{:<width$}  pending edit  {}  ({})",
+                "{:<width$}  pending edit  {}  ({}){note}",
                 name,
                 edit.project_slug,
                 edit.component_source_path,
@@ -6059,22 +6152,35 @@ async fn cmd_component_edit(
     let client = signed_in_client()?;
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
 
-    // The server reuses an open project only for the same name, so a label
-    // must become the name before it is sent.
+    // The server reuses an open project only for the same key, so a label
+    // must become the name before it is sent. An edit saved under a label
+    // before 13 December 2026 keeps its label as the key.
     let declared = declared_components(&ds.yaml);
-    let component = if declared.is_empty() {
-        component
+    let component = component.trim();
+    let (component, key) = if declared.is_empty() {
+        (component.to_string(), component.to_string())
     } else {
-        resolve_declared_component(&declared, component, &format!("{ws_slug}/{}", ds.slug))?
-            .name
-            .as_str()
+        let found = resolve_declared_component(&declared, component, &format!("{ws_slug}/{}", ds.slug))?;
+        let edits = client.list_component_edits(&ds.id).await?;
+        let key = match pending_edit_for(&edits, found) {
+            Some(edit) if edit.component_name != found.name => {
+                println!(
+                    "'{}' has a pending edit saved under its label \"{}\". Opening that edit.",
+                    found.name, edit.component_name
+                );
+                edit.component_name.clone()
+            }
+            _ => found.name.clone(),
+        };
+        (found.name.clone(), key)
     };
+    let component = component.as_str();
 
     let repo_root = resolve_local_checkout(&ds, repo)?;
     let source_path = locate_component_source(&repo_root, component, source)?;
 
     let created = client
-        .create_local_component_edit(&ds.workspace_id, &ds.id, component, &source_path)
+        .create_local_component_edit(&ds.workspace_id, &ds.id, &key, &source_path)
         .await?;
 
     // Seed the folder directly, exactly as `project create` does and for the
@@ -6098,7 +6204,7 @@ async fn cmd_component_edit(
             &project_folder,
             &ds.id,
             Some(&ds.slug),
-            component,
+            &key,
             &source_path,
         ) {
             tracing::warn!("Couldn't seed _component.json: {e:#}");
@@ -6142,19 +6248,14 @@ async fn cmd_component_revert(ds_ref: &str, component: &str, yes: bool) -> Resul
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
 
     let declared = declared_components(&ds.yaml);
-    let component = if declared.is_empty() {
-        component
-    } else {
-        resolve_declared_component(&declared, component, &format!("{ws_slug}/{}", ds.slug))?
-            .name
-            .as_str()
-    };
-
     let edits = client.list_component_edits(&ds.id).await?;
-    if !edits.iter().any(|e| e.component_name == component) {
-        println!("'{component}' has no pending edit — nothing to revert.");
+    let Some(component) =
+        revert_target(&declared, &edits, component, &format!("{ws_slug}/{}", ds.slug))?
+    else {
+        println!("'{}' has no pending edit, so there is nothing to revert.", component.trim());
         return Ok(());
-    }
+    };
+    let component = component.as_str();
 
     let prompt = format!(
         "Revert '{component}' in {}/{} to Live? This deletes its component project — \
@@ -11106,8 +11207,8 @@ components:
         assert_eq!(
             declared_components(yaml),
             vec![
-                DeclaredComponent { name: "AppShell".into(), label: "AppShell".into() },
-                DeclaredComponent { name: "AuthNotice".into(), label: "Auth notice".into() },
+                DeclaredComponent { name: "AppShell".into(), labels: vec!["AppShell".into()] },
+                DeclaredComponent { name: "AuthNotice".into(), labels: vec!["Auth notice".into()] },
             ]
         );
     }
@@ -11179,6 +11280,74 @@ components:
             err.starts_with("'Card' matches more than one component of ws/ds: CardA (\"Card\"), CardB (\"Card\")."),
             "{err}"
         );
+    }
+
+    /// The three `Button` entries of `apps.yaml` in the manifest corpus.
+    fn apps_buttons() -> Vec<DeclaredComponent> {
+        let yaml = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../core/tests/fixtures/manifest_corpus/apps.yaml"),
+        )
+        .unwrap();
+        declared_components(&yaml)
+    }
+
+    #[test]
+    fn entries_that_share_a_name_are_one_component() {
+        let declared = apps_buttons();
+        let buttons: Vec<_> = declared.iter().filter(|c| c.name == "Button").collect();
+        assert_eq!(buttons.len(), 1, "{declared:?}");
+        assert_eq!(buttons[0].labels, vec!["Button", "Icon button", "Button with icon"]);
+        assert_eq!(buttons[0].describe(), "Button (\"Icon button\", \"Button with icon\")");
+        for input in ["Button", "Icon button", "Button with icon", " Button "] {
+            assert_eq!(resolve_declared_component(&declared, input, "ws/apps").unwrap().name, "Button");
+        }
+    }
+
+    fn edit(key: &str, id: &str) -> ComponentEditRow {
+        ComponentEditRow {
+            component_name: key.into(),
+            component_source_path: format!("src/{key}.tsx"),
+            project_id: id.into(),
+            project_slug: format!("{id}-slug"),
+            updated_at: 1.0,
+        }
+    }
+
+    #[test]
+    fn list_shows_one_row_per_name_and_edits_saved_under_a_label_or_no_longer_declared() {
+        let declared = memos_components();
+        let edits = vec![edit("Auth notice", "p1"), edit("Button", "p2"), edit("SignInNotice", "p3")];
+        let rows = component_list_rows(&declared, &edits);
+        let summary: Vec<(Option<&str>, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.component.map(|c| c.name.as_str()), r.edit.map(|e| e.component_name.as_str())))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("AuthNotice"), Some("Auth notice")),
+                (Some("Button"), Some("Button")),
+                (Some("ConfirmDialog"), None),
+                (None, Some("SignInNotice")),
+            ]
+        );
+        let buttons = apps_buttons();
+        let rows = component_list_rows(&buttons, &[]);
+        assert_eq!(rows.iter().filter(|r| r.component.is_some_and(|c| c.name == "Button")).count(), 1);
+    }
+
+    #[test]
+    fn revert_reaches_an_edit_for_a_removed_component_or_saved_under_a_label() {
+        let declared = memos_components();
+        let edits = vec![edit("Auth notice", "p1"), edit("SignInNotice", "p2")];
+        let target = |input: &str| revert_target(&declared, &edits, input, "ws/memos");
+        // Not in the YAML any more, but the edit's key matches exactly.
+        assert_eq!(target("SignInNotice").unwrap().as_deref(), Some("SignInNotice"));
+        // Saved under the label, reached by the name or the label.
+        assert_eq!(target("AuthNotice").unwrap().as_deref(), Some("Auth notice"));
+        assert_eq!(target("Auth notice").unwrap().as_deref(), Some("Auth notice"));
+        assert_eq!(target("ConfirmDialog").unwrap(), None);
+        assert!(target("Nothing").is_err());
     }
 }
 
