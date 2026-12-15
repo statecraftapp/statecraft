@@ -232,6 +232,15 @@ impl ConvexHttpClient {
         &self.base_url
     }
 
+    /// The session and refresh tokens this client holds, to keep out of text
+    /// that leaves this computer. See [`crate::secrets`].
+    pub fn secret_values(&self) -> Vec<String> {
+        [lock_recover(&self.token).clone(), lock_recover(&self.refresh_token).clone()]
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
     /// Encode binary bytes in Convex's JSON format.
     pub fn encode_bytes(bytes: &[u8]) -> Value {
         json!({ "$bytes": B64.encode(bytes) })
@@ -3258,7 +3267,7 @@ pub struct ProposedJourneySummary {
 /// boundaries via `recordBuildState`; read by the CLI's wait loop.
 /// See `convex/schema.ts:designSystems.lastBuild` for the source of
 /// truth on field semantics.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LastBuild {
     #[serde(rename = "attemptId")]
     pub attempt_id: String,
@@ -3274,7 +3283,7 @@ pub struct LastBuild {
     pub publisher_kind: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct LastBuildError {
     pub title: String,
     pub detail: String,
@@ -3282,6 +3291,10 @@ pub struct LastBuildError {
     pub suggestion: Option<String>,
     #[serde(rename = "logPath", skip_serializing_if = "Option::is_none", default)]
     pub log_path: Option<String>,
+    /// A command this computer can run before building again. Only this
+    /// daemon's own record carries it. The server's `lastBuild` does not.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub command: Option<crate::setup_command::SetupCommand>,
 }
 
 /// Where a deployment serves its HTTP routes (`convex/http.ts`), given the

@@ -214,11 +214,12 @@ pub struct DsRowSnapshot {
     /// Mid-build phase + start time when a `kind: live` rebuild is in
     /// flight. `None` between builds.
     pub build_phase: Option<BuildPhaseInfo>,
-    /// The result of this daemon's own last build of the design system, with
-    /// the failure's title, detail and suggestion. `None` until this process
-    /// has built it. The server's `lastBuild` is shared by every computer
-    /// that builds the design system, so the "On this Mac" row reads this
-    /// copy, and another member's failed build does not show as this one's.
+    /// The result of this computer's own last build of the design system,
+    /// with the failure's title, detail, suggestion and setup command. `None`
+    /// until this computer has built it. Kept across restarts. The server's
+    /// `lastBuild` is shared by every computer that builds the design system,
+    /// so the "On this Mac" row reads this copy, and another member's failed
+    /// build does not show as this one's.
     #[serde(default)]
     pub last_build: Option<LastBuild>,
     /// Epoch ms of the last server-side update.
@@ -256,8 +257,9 @@ pub struct WorkspaceSyncEngine {
     /// ourselves at least once (a first-ever observation of a foreign
     /// hash is just "this row was set up before us", not contention).
     last_self_published: Arc<Mutex<HashMap<String, String>>>,
-    /// slug -> the result of this process's own last build attempt. See
-    /// [`DsRowSnapshot::last_build`].
+    /// Design system id -> the result of this computer's own last build.
+    /// Loaded from and saved to [`crate::own_builds`], so it survives a
+    /// restart. See [`DsRowSnapshot::last_build`].
     own_last_build: Arc<Mutex<HashMap<String, LastBuild>>>,
     /// Slugs we've already auto-scheduled an initial bundle build for in
     /// this engine session. Populated by `pull_and_apply`'s belt-and-
@@ -327,7 +329,11 @@ impl WorkspaceSyncEngine {
             pending_local_builds: Arc::clone(&pending_local_builds),
             consecutive_build_failures: Arc::new(AsyncMutex::new(HashMap::new())),
             last_self_published: Arc::new(Mutex::new(HashMap::new())),
-            own_last_build: Arc::new(Mutex::new(HashMap::new())),
+            own_last_build: Arc::new(Mutex::new(
+                crate::own_builds::path()
+                    .map(|p| crate::own_builds::load(&p, &workspace_id))
+                    .unwrap_or_default(),
+            )),
             auto_built_slugs: Arc::new(Mutex::new(HashSet::new())),
             build_phase: Arc::new(Mutex::new(HashMap::new())),
             state_change_emitter: OnceLock::new(),
@@ -604,7 +610,7 @@ impl WorkspaceSyncEngine {
                 published_bundle: known.published_bundle.clone(),
                 foreign_publish_observed_at: known.foreign_publish_observed_at,
                 build_phase: phase.get(slug).cloned(),
-                last_build: own_last_build.get(slug).cloned(),
+                last_build: own_last_build.get(&known.id).cloned(),
                 updated_at: known.updated_at,
             })
             .collect();
@@ -706,10 +712,23 @@ impl WorkspaceSyncEngine {
         self.emit_state_change();
     }
 
-    /// Record the result of a build attempt this process ran, for the
-    /// "On this Mac" row. See [`DsRowSnapshot::last_build`].
-    pub fn record_own_build(&self, slug: &str, build: LastBuild) {
-        lock_recover(&self.own_last_build).insert(slug.to_string(), build);
+    /// Record the result of a build attempt this computer ran, for the
+    /// "On this Mac" row, and save it. Records for design systems the
+    /// workspace no longer has are dropped. See [`DsRowSnapshot::last_build`].
+    pub fn record_own_build(&self, design_system_id: &str, build: LastBuild) {
+        let known_ids: HashSet<String> =
+            lock_recover(&self.known).values().map(|k| k.id.clone()).collect();
+        let builds = {
+            let mut own = lock_recover(&self.own_last_build);
+            own.insert(design_system_id.to_string(), build);
+            own.retain(|id, _| known_ids.contains(id));
+            own.clone()
+        };
+        if let Some(path) = crate::own_builds::path() {
+            if let Err(err) = crate::own_builds::save(&path, &self.workspace_id, &builds, &known_ids) {
+                warn!("[ws:{}] saving this computer's build result failed: {err:#}", self.workspace_id);
+            }
+        }
         self.emit_state_change();
     }
 
@@ -1430,6 +1449,13 @@ impl WorkspaceSyncEngine {
                 && !was_known_before
                 && row.published_bundle.is_none();
 
+            // A status this daemon wrote comes back from the server cleaned.
+            // The local copy, with absolute paths and the setup command,
+            // stays for `_status.md`.
+            let status = keep_local_status(
+                lock_recover(&self.known).get(&row.slug).and_then(|p| p.status.clone()),
+                row.status.clone(),
+            );
             lock_recover(&self.known).insert(
                 row.slug.clone(),
                 KnownDs {
@@ -1437,7 +1463,7 @@ impl WorkspaceSyncEngine {
                     yaml: row.yaml.clone(),
                     builtin_key: row.builtin_key.clone(),
                     updated_at: row.updated_at,
-                    status: row.status.clone(),
+                    status,
                     published_bundle: row.published_bundle.clone(),
                     foreign_publish_observed_at,
                     framework: row.framework.clone(),
@@ -1600,9 +1626,63 @@ async fn daemon_runs_health_check(client: &ConvexHttpClient) -> bool {
     }
 }
 
+/// The status to keep for a design system after a pull: `local` when it is
+/// the build status this daemon wrote and the server still has the same one,
+/// which the server stores cleaned of this computer's paths and without the
+/// setup command. Otherwise `server`.
+fn keep_local_status(
+    local: Option<DesignSystemStatus>,
+    server: Option<DesignSystemStatus>,
+) -> Option<DesignSystemStatus> {
+    match (local, server) {
+        (Some(local), Some(server))
+            if local.source == "daemon-watcher"
+                && server.source == local.source
+                && server.checked_at == local.checked_at =>
+        {
+            Some(local)
+        }
+        (_, server) => server,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(source: &str, checked_at: f64, message: &str) -> DesignSystemStatus {
+        DesignSystemStatus {
+            ok: false,
+            phase: "resolver".into(),
+            errors: vec![crate::convex_client::DesignSystemStatusError {
+                path: "source".into(),
+                message: message.into(),
+                hint_title: None,
+                hint_suggestion: None,
+                command: None,
+            }],
+            warnings: vec![],
+            checked_at,
+            source: source.into(),
+            writer_version: None,
+        }
+    }
+
+    /// The server stores a build's status without this computer's paths. The
+    /// local copy keeps them for `_status.md` until a newer status arrives.
+    #[test]
+    fn this_computers_build_status_keeps_its_paths_after_a_pull() {
+        let local = status("daemon-watcher", 5.0, "Could not resolve /Users/ana/code/app/src/a.ts");
+        let server = status("daemon-watcher", 5.0, "Could not resolve src/a.ts");
+        let kept = keep_local_status(Some(local.clone()), Some(server.clone())).unwrap();
+        assert_eq!(kept.errors[0].message, local.errors[0].message);
+        let newer = status("daemon-watcher", 6.0, "Could not resolve src/b.ts");
+        let kept = keep_local_status(Some(local.clone()), Some(newer.clone())).unwrap();
+        assert_eq!(kept.errors[0].message, newer.errors[0].message);
+        let health = status("daemon-health", 5.0, "Bundle did not load");
+        let kept = keep_local_status(Some(local), Some(health.clone())).unwrap();
+        assert_eq!(kept.errors[0].message, health.errors[0].message);
+    }
 
     /// A server that answers every request with `body`.
     async fn fake_server(body: &'static str) -> String {

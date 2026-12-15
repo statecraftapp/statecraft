@@ -39,6 +39,7 @@ pub mod fd_limit;
 pub mod macos_env;
 pub mod mcp_config;
 pub mod node_manager;
+pub mod own_builds;
 pub mod panic_log;
 pub mod pkce;
 pub mod process_registry;

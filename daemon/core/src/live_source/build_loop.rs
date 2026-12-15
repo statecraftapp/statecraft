@@ -370,6 +370,7 @@ pub async fn run_live_build(
                 slug,
                 &known.id,
                 BuildStatusUpdate::Failed(&import_err),
+                "build",
                 &warnings,
             )
             .await;
@@ -469,7 +470,7 @@ pub async fn run_live_build(
         // clears immediately instead of lingering until the next byte-
         // changing edit.
         engine.clear_build_phase(slug);
-        publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Ok, &warnings).await;
+        publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Ok, "build", &warnings).await;
         return Ok(BuildOutcome::NoChange { js_hash });
     }
 
@@ -555,6 +556,7 @@ pub async fn run_live_build(
                 slug,
                 &known.id,
                 BuildStatusUpdate::Failed(&failure.error),
+                "publish",
                 &warnings,
             )
             .await;
@@ -606,7 +608,7 @@ pub async fn run_live_build(
     // `_status.md` and the editor's status banner. Keeps the in-memory
     // `known.status` in sync via `record_status` so the same write cycle
     // regenerates `_status.md` with the fresh verdict.
-    publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Ok, &warnings).await;
+    publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Ok, "publish", &warnings).await;
 
     if let Err(err) = engine.write_status_md() {
         warn!(
@@ -628,6 +630,7 @@ pub async fn run_live_build(
     })
 }
 
+#[derive(Clone, Copy)]
 enum BuildStatusUpdate<'a> {
     Ok,
     Failed(&'a ImportError),
@@ -679,60 +682,146 @@ fn manifest_load_error(
     ImportError::plain(format!("`{manifest_path}` is not valid"), detail)
 }
 
-/// `err` with no absolute paths in the text the server stores. The status and
-/// `lastBuild` are readable by every member of the workspace, so a path under
-/// one of `roots` (the design system's folder, then the repo) becomes relative
-/// to it, and the home folder becomes `~`. Roots go longest first, so the
-/// design system's folder wins over the repo that holds it. The log path keeps
-/// its place on disk, with only the home folder replaced, so a person on this
-/// computer can still open it.
-fn shareable_error(err: &ImportError, roots: &[PathBuf], home: Option<&Path>) -> ImportError {
-    let mut roots: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
-    roots.sort_by_key(|r| std::cmp::Reverse(r.len()));
-    let home = home.map(|h| h.display().to_string()).filter(|h| h.len() > 1);
-    let tilde = |text: &str| match &home {
-        Some(h) => text.replace(&format!("{h}/"), "~/").replace(h.as_str(), "~"),
-        None => text.to_string(),
-    };
-    let clean = |text: &str| {
-        let mut out = text.to_string();
-        for root in roots.iter().filter(|r| r.len() > 1) {
-            out = out.replace(&format!("{root}/"), "");
+/// What [`Shareable::error`] removes from a failed build before the server
+/// stores it. The status and `lastBuild` are readable by every member of the
+/// workspace, so:
+///
+/// - each secret value becomes `[removed]`, and so does the user name and
+///   password of a URL (see [`crate::secrets`])
+/// - a path under the repo becomes relative to the repo root
+/// - the home folder becomes `~`
+///
+/// A folder matches only when a separator or the end of a path follows it,
+/// so `/Users/ana` does not match `/Users/anabel`. Both the spelling the
+/// registry uses and the canonical one are matched, such as `/private/var/…`
+/// for `/var/…` on macOS, or the real folder of a symlinked home.
+struct Shareable {
+    /// Spellings of the repo root, longest first.
+    roots: Vec<String>,
+    /// Spellings of the home folder, longest first.
+    homes: Vec<String>,
+    secrets: Vec<String>,
+}
+
+impl Shareable {
+    fn new(roots: &[PathBuf], home: Option<&Path>, secrets: Vec<String>) -> Self {
+        let spellings = |paths: Vec<PathBuf>| {
+            let mut out: Vec<String> = paths
+                .iter()
+                .flat_map(|p| [Some(p.clone()), p.canonicalize().ok()])
+                .flatten()
+                .map(|p| p.display().to_string().trim_end_matches(['/', '\\']).to_string())
+                .filter(|p| p.len() > 1)
+                .collect();
+            out.sort_by_key(|p| std::cmp::Reverse(p.len()));
+            out.dedup();
+            out
+        };
+        Self {
+            roots: spellings(roots.to_vec()),
+            homes: spellings(home.map(Path::to_path_buf).into_iter().collect()),
+            secrets,
         }
-        tilde(&out)
-    };
-    ImportError {
-        title: clean(&err.title),
-        detail: clean(&err.detail),
-        suggestion: err.suggestion.as_deref().map(clean),
-        log_path: err.log_path.as_ref().map(|p| PathBuf::from(tilde(&p.display().to_string()))),
-        command: err.command.clone(),
+    }
+
+    /// For a build of `slug` by `engine`: its repo root, this computer's home
+    /// folder, the credential variables the build ran with, and Statecraft's
+    /// own tokens.
+    fn for_build(engine: &WorkspaceSyncEngine, slug: &str) -> Self {
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let mut secrets = crate::secrets::credential_values(std::env::vars_os());
+        secrets.extend(engine.client().secret_values());
+        Self::new(&shareable_roots(&engine.workspace_id, slug), home.as_deref(), secrets)
+    }
+
+    /// `text` with secrets removed, repo paths relative and the home folder
+    /// as `~`.
+    fn text(&self, text: &str) -> String {
+        let mut out = crate::secrets::redact(text, &self.secrets);
+        for root in &self.roots {
+            out = replace_folder(&out, root, None);
+        }
+        self.tilde(&out)
+    }
+
+    /// `text` with secrets removed and the home folder as `~`. Used for the
+    /// log path, which keeps its place on disk.
+    fn tilde(&self, text: &str) -> String {
+        let mut out = crate::secrets::redact(text, &self.secrets);
+        for home in &self.homes {
+            out = replace_folder(&out, home, Some("~"));
+        }
+        out
+    }
+
+    /// `err` as the server may store it. The setup command is left out: it
+    /// names a folder on this computer, and only this computer's own record
+    /// needs it.
+    fn error(&self, err: &ImportError) -> ImportError {
+        ImportError {
+            title: self.text(&err.title),
+            detail: self.text(&err.detail),
+            suggestion: err.suggestion.as_deref().map(|s| self.text(s)),
+            log_path: err.log_path.as_ref().map(|p| PathBuf::from(self.tilde(&p.display().to_string()))),
+            command: None,
+        }
+    }
+
+    fn warnings(&self, warnings: &[crate::importer::BuildWarning]) -> Vec<crate::importer::BuildWarning> {
+        warnings
+            .iter()
+            .map(|w| crate::importer::BuildWarning { message: self.text(&w.message), ..w.clone() })
+            .collect()
     }
 }
 
-/// The folders whose paths [`shareable_error`] makes relative for `slug`:
-/// the folder that holds `statecraft.yaml`, and the repo root. Empty when the
-/// registry has no entry for it.
-fn shareable_roots(workspace_id: &str, slug: &str) -> Vec<PathBuf> {
-    let Ok((repo_root, manifest_path)) = load_sources(workspace_id, slug) else {
-        return Vec::new();
-    };
-    let mut roots = vec![repo_root.clone()];
-    if let Some(dir) = repo_root.join(&manifest_path).parent() {
-        roots.push(dir.to_path_buf());
+/// `text` with each mention of `folder` replaced. With `Some(name)`, the
+/// folder becomes `name` and what follows it stays. With `None`, the folder
+/// and the separator after it are removed, so a path under it becomes
+/// relative, and a bare mention of the folder stays. A mention counts only
+/// when `/`, `\`, the end of the text or a character that cannot be part of a
+/// file name follows it.
+fn replace_folder(text: &str, folder: &str, name: Option<&str>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(folder) {
+        let after = &rest[at + folder.len()..];
+        let next = after.chars().next();
+        let is_sep = matches!(next, Some('/') | Some('\\'));
+        let ends = match next {
+            None => true,
+            Some(c) => !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_')),
+        };
+        out.push_str(&rest[..at]);
+        match (name, is_sep, ends) {
+            (Some(name), _, true) | (Some(name), true, _) => out.push_str(name),
+            (None, true, _) => {
+                rest = &after[1..];
+                continue;
+            }
+            _ => out.push_str(folder),
+        }
+        rest = after;
     }
-    // Tools may print the canonical spelling of a path, such as
-    // `/private/var/…` for `/var/…` on macOS.
-    let canonical: Vec<PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
-    roots.extend(canonical);
-    roots.sort();
-    roots.dedup();
-    roots
+    out.push_str(rest);
+    out
+}
+
+/// The repo root of `slug`, whose paths [`Shareable`] makes relative. Paths
+/// are always relative to the repo root, so `src/Button.tsx` means one
+/// folder. Empty when the registry has no entry for it.
+fn shareable_roots(workspace_id: &str, slug: &str) -> Vec<PathBuf> {
+    match load_sources(workspace_id, slug) {
+        Ok((repo_root, _)) => vec![repo_root],
+        Err(_) => Vec::new(),
+    }
 }
 
 /// This daemon's own record of a finished build, for the "On this Mac" row.
-/// Mirrors the terminal `lastBuild` that [`send_build_status`] writes.
-fn own_build_record(outcome: &BuildStatusUpdate<'_>, completed_at_ms: f64) -> crate::convex_client::LastBuild {
+/// It keeps this computer's absolute paths and the setup command, which the
+/// server's copy leaves out. `phase` is `publish` when the build worked and
+/// the upload failed.
+fn own_build_record(outcome: BuildStatusUpdate<'_>, phase: &str, completed_at_ms: f64) -> crate::convex_client::LastBuild {
     let (status, error) = match outcome {
         BuildStatusUpdate::Ok => ("ok", None),
         BuildStatusUpdate::Failed(err) => (
@@ -742,13 +831,14 @@ fn own_build_record(outcome: &BuildStatusUpdate<'_>, completed_at_ms: f64) -> cr
                 detail: err.detail.clone(),
                 suggestion: err.suggestion.clone(),
                 log_path: err.log_path.as_ref().map(|p| p.display().to_string()),
+                command: err.command.clone(),
             }),
         ),
     };
     crate::convex_client::LastBuild {
         attempt_id: String::new(),
         started_at_ms: completed_at_ms,
-        phase: "build".to_string(),
+        phase: phase.to_string(),
         status: status.to_string(),
         completed_at_ms: Some(completed_at_ms),
         error,
@@ -767,7 +857,7 @@ async fn report_unusable_manifest(engine: &WorkspaceSyncEngine, slug: &str, err:
         if let Err(e) = start_attempt(engine.client(), &known.id).await {
             warn!("[ws:{}] recording lastBuild start for {slug} failed: {e:#}", engine.workspace_id);
         }
-        publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Failed(&err), &[]).await;
+        publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Failed(&err), "build", &[]).await;
     }
     BuildError::Setup(format!("{}\n{}", err.title, err.detail))
 }
@@ -782,28 +872,26 @@ async fn report_unusable_manifest(engine: &WorkspaceSyncEngine, slug: &str, err:
 /// `_status.md`. The two writes are independent: a Convex error on the
 /// status mutation no longer skips the `recordBuildState` write, which would
 /// otherwise hang `live status --wait` on transient network failures.
+///
+/// The server gets the text cleaned by [`Shareable`]. This computer keeps
+/// the full text, with its absolute paths and setup command, in its own
+/// record and in `_status.md`. `phase` is `publish` when the build worked
+/// and the upload failed.
 async fn publish_build_status(
     engine: &WorkspaceSyncEngine,
     slug: &str,
     design_system_id: &str,
     outcome: BuildStatusUpdate<'_>,
+    phase: &str,
     warnings: &[crate::importer::BuildWarning],
 ) {
-    let shareable = match &outcome {
-        BuildStatusUpdate::Failed(err) => {
-            let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
-            Some(shareable_error(err, &shareable_roots(&engine.workspace_id, slug), home.as_deref()))
-        }
-        BuildStatusUpdate::Ok => None,
-    };
-    let outcome = match &shareable {
-        Some(err) => BuildStatusUpdate::Failed(err),
-        None => outcome,
-    };
-    engine.record_own_build(slug, own_build_record(&outcome, now_ms()));
-    let (status, build_state) = send_build_status(engine.client(), design_system_id, outcome, warnings).await;
+    let now = now_ms();
+    engine.record_own_build(design_system_id, own_build_record(outcome, phase, now));
+    let shareable = Shareable::for_build(engine, slug);
+    let (status, build_state) =
+        send_build_status(engine.client(), design_system_id, outcome, warnings, &shareable, now).await;
     match status {
-        Ok(status) => engine.record_status(slug, status),
+        Ok(()) => engine.record_status(slug, build_status(outcome, warnings, now)),
         Err(e) => warn!(
             "[ws:{}] publishing build status for {slug} failed: {e:#}",
             engine.workspace_id
@@ -828,39 +916,19 @@ async fn publish_build_status(
     }
 }
 
-/// The two Convex writes of [`publish_build_status`]: the row's status, and
-/// the terminal `lastBuild` slot. Returns the status when its write
-/// succeeded, and the result of the `lastBuild` write.
-async fn send_build_status(
-    client: &crate::convex_client::ConvexHttpClient,
-    design_system_id: &str,
+/// The status a build writes, from `outcome` as it is given.
+fn build_status(
     outcome: BuildStatusUpdate<'_>,
     warnings: &[crate::importer::BuildWarning],
-) -> (Result<DesignSystemStatus>, Result<()>) {
-    let now = now_ms();
-
-    // Build owned copies for both writes: the BuildStateUpdate borrows
-    // strings, so we need them to live until the await completes.
-    let failure_payload: Option<(String, String, Option<String>, Option<String>)> =
-        match outcome {
-            BuildStatusUpdate::Ok => None,
-            BuildStatusUpdate::Failed(err) => Some((
-                err.title.clone(),
-                err.detail.clone(),
-                err.suggestion.clone(),
-                err.log_path
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned()),
-            )),
-        };
-
-    let status = match outcome {
+    checked_at: f64,
+) -> DesignSystemStatus {
+    match outcome {
         BuildStatusUpdate::Ok => DesignSystemStatus {
             ok: true,
             phase: "resolver".to_string(),
             errors: vec![],
             warnings: warnings.to_vec(),
-            checked_at: now,
+            checked_at,
             source: "daemon-watcher".to_string(),
             writer_version: None,
         },
@@ -886,30 +954,52 @@ async fn send_build_status(
                     hint_suggestion: err.suggestion.clone(),
                     command: err.command.clone(),
                 }],
-                checked_at: now,
+                checked_at,
                 source: "daemon-watcher".to_string(),
                 writer_version: None,
             }
         }
-    };
+    }
+}
 
-    let status_result = client
-        .update_design_system_status(design_system_id, &status)
-        .await
-        .map(|()| status);
+/// The two Convex writes of [`publish_build_status`]: the row's status, and
+/// the terminal `lastBuild` slot. Both carry `outcome` and `warnings` cleaned
+/// by `shareable`. Returns the result of each write.
+async fn send_build_status(
+    client: &crate::convex_client::ConvexHttpClient,
+    design_system_id: &str,
+    outcome: BuildStatusUpdate<'_>,
+    warnings: &[crate::importer::BuildWarning],
+    shareable: &Shareable,
+    now: f64,
+) -> (Result<()>, Result<()>) {
+    let shared_err = match outcome {
+        BuildStatusUpdate::Ok => None,
+        BuildStatusUpdate::Failed(err) => Some(shareable.error(err)),
+    };
+    let shared_outcome = match &shared_err {
+        Some(err) => BuildStatusUpdate::Failed(err),
+        None => BuildStatusUpdate::Ok,
+    };
+    let status = build_status(shared_outcome, &shareable.warnings(warnings), now);
+    let status_result = client.update_design_system_status(design_system_id, &status).await;
 
     // Push terminal `lastBuild` for `--wait` pollers. Independent of the
     // status write above so a transient network failure on one doesn't
     // strand the other.
-    let build_update = match &failure_payload {
+    let log_path = shared_err
+        .as_ref()
+        .and_then(|e| e.log_path.as_ref())
+        .map(|p| p.to_string_lossy().into_owned());
+    let build_update = match &shared_err {
         None => BuildStateUpdate::Ok {
             completed_at_ms: now,
         },
-        Some((title, detail, suggestion, log_path)) => BuildStateUpdate::Failed {
+        Some(err) => BuildStateUpdate::Failed {
             completed_at_ms: now,
-            title,
-            detail,
-            suggestion: suggestion.as_deref(),
+            title: &err.title,
+            detail: &err.detail,
+            suggestion: err.suggestion.as_deref(),
             log_path: log_path.as_deref(),
         },
     };
@@ -1263,12 +1353,16 @@ mod tests {
         let client = crate::convex_client::ConvexHttpClient::new(url);
         let err = ImportError::plain("`statecraft.yaml` is not valid", "Put the version in quotes, such as \"22.22\".");
         start_attempt(&client, "ds1").await.unwrap();
-        let (status, build_state) = send_build_status(&client, "ds1", BuildStatusUpdate::Failed(&err), &[]).await;
-        let status = status.unwrap();
+        let shareable = Shareable::new(&[], None, Vec::new());
+        let (status, build_state) =
+            send_build_status(&client, "ds1", BuildStatusUpdate::Failed(&err), &[], &shareable, 1.0).await;
+        status.unwrap();
         build_state.unwrap();
-        assert!(!status.ok);
-        assert!(status.errors[0].message.contains("Put the version in quotes"));
         let seen = crate::locks::lock_recover(&seen);
+        assert!(seen[1]["args"][0]["status"]["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Put the version in quotes"));
         let paths: Vec<&str> = seen.iter().filter_map(|b| b["path"].as_str()).collect();
         assert_eq!(paths, ["designSystems:recordBuildState", "designSystems:updateStatus", "designSystems:recordBuildState"]);
         assert_eq!(seen[0]["args"][0]["update"]["kind"], "starting");
@@ -1298,39 +1392,120 @@ mod tests {
         assert_eq!(out.detail, "manifest not found at statecraft.yaml");
     }
 
-    #[test]
-    fn a_shared_build_error_has_no_absolute_home_paths() {
+    /// A failed build as a real build reports it on this computer: paths
+    /// under the repo and the home folder, a setup command, a warning that
+    /// names the install folder, and a token from the environment in an
+    /// install error.
+    fn ana_failed_build() -> (ImportError, Vec<crate::importer::BuildWarning>) {
         let mut err = ImportError::plain(
-            "Vite build failed",
+            "Packages in /Users/ana/code/app/packages/ui are not installed",
             "Could not resolve /Users/ana/code/app/packages/ui/src/Button.tsx\n\
              imported from /Users/ana/code/app/node_modules/x/index.js\n\
-             cache at /Users/ana/.npm/_cacache",
+             cache at /Users/ana/.npm/_cacache\n\
+             npm error 401 for token npm_abcdefgh1234 at https://x-access-token:ghs_xyz@github.com/acme/ui.git",
         );
+        err.suggestion = Some("Run the install in /Users/ana/code/app".into());
         err.log_path = Some(PathBuf::from("/Users/ana/code/app/packages/ui/.statecraft-live-build/ui/build.log"));
-        let roots = [PathBuf::from("/Users/ana/code/app"), PathBuf::from("/Users/ana/code/app/packages/ui")];
-        let out = shareable_error(&err, &roots, Some(Path::new("/Users/ana")));
+        err.command = Some(crate::setup_command::SetupCommand {
+            command: "pnpm install".into(),
+            cwd: PathBuf::from("/Users/ana/code/app/packages/ui"),
+            reason: "The packages in this folder are not installed.".into(),
+            source: crate::setup_command::SetupCommandSource::PackageManager,
+        });
+        let warnings = vec![crate::importer::BuildWarning::new(
+            "workspace_build_not_run",
+            "Statecraft did not run `pnpm build` in /Users/ana/code/app",
+        )];
+        (err, warnings)
+    }
+
+    /// The real send path: both writes the server receives carry no absolute
+    /// path, no setup command and no secret, while this computer's own
+    /// record keeps them.
+    #[tokio::test]
+    async fn a_failed_build_is_cleaned_before_it_is_sent() {
+        let (url, seen) = recording_server().await;
+        let client = crate::convex_client::ConvexHttpClient::new(url).with_token("session-token-abcdefgh");
+        let (err, warnings) = ana_failed_build();
+        let mut secrets = crate::secrets::credential_values([(
+            std::ffi::OsString::from("NPM_TOKEN"),
+            std::ffi::OsString::from("npm_abcdefgh1234"),
+        )]);
+        secrets.extend(client.secret_values());
+        let shareable = Shareable::new(&[PathBuf::from("/Users/ana/code/app")], Some(Path::new("/Users/ana")), secrets);
+        let (status, build_state) =
+            send_build_status(&client, "ds1", BuildStatusUpdate::Failed(&err), &warnings, &shareable, 1.0).await;
+        status.unwrap();
+        build_state.unwrap();
+
+        let seen = crate::locks::lock_recover(&seen);
+        let sent = serde_json::to_string(&*seen).unwrap();
+        assert!(!sent.contains("/Users/ana"), "{sent}");
+        assert!(!sent.contains("npm_abcdefgh1234"), "{sent}");
+        assert!(!sent.contains("ghs_xyz"), "{sent}");
+        assert!(!sent.contains("session-token-abcdefgh"), "{sent}");
+        let status = &seen[0]["args"][0]["status"];
+        assert!(status["errors"][0].get("command").is_none(), "{status}");
+        assert_eq!(status["warnings"][0]["message"], "Statecraft did not run `pnpm build` in ~/code/app");
+        let error = &seen[1]["args"][0]["update"]["error"];
         assert_eq!(
-            out.detail,
-            "Could not resolve src/Button.tsx\nimported from node_modules/x/index.js\ncache at ~/.npm/_cacache",
+            error["detail"],
+            "Could not resolve packages/ui/src/Button.tsx\nimported from node_modules/x/index.js\n\
+             cache at ~/.npm/_cacache\nnpm error 401 for token [removed] at https://[removed]@github.com/acme/ui.git",
         );
-        assert_eq!(
-            out.log_path.unwrap(),
-            PathBuf::from("~/code/app/packages/ui/.statecraft-live-build/ui/build.log"),
-        );
+        assert_eq!(error["title"], "Packages in packages/ui are not installed");
+        assert_eq!(error["logPath"], "~/code/app/packages/ui/.statecraft-live-build/ui/build.log");
+
+        let own = own_build_record(BuildStatusUpdate::Failed(&err), "build", 1.0);
+        let own_error = own.error.unwrap();
+        assert!(own_error.detail.contains("/Users/ana/code/app/packages/ui/src/Button.tsx"));
+        assert_eq!(own_error.command.unwrap().cwd, PathBuf::from("/Users/ana/code/app/packages/ui"));
+    }
+
+    #[test]
+    fn a_home_folder_matches_only_at_a_path_boundary() {
+        let shareable = Shareable::new(&[], Some(Path::new("/Users/ana")), Vec::new());
+        assert_eq!(shareable.text("/Users/anabel/x and /Users/ana/y"), "/Users/anabel/x and ~/y");
+        assert_eq!(shareable.text("home is /Users/ana."), "home is /Users/ana.");
+        assert_eq!(shareable.text("home is /Users/ana"), "home is ~");
+        assert_eq!(shareable.text("in '/Users/ana'"), "in '~'");
+        let windows = Shareable::new(&[PathBuf::from(r"C:\Users\ana\code\app")], Some(Path::new(r"C:\Users\ana")), Vec::new());
+        assert_eq!(windows.text(r"at C:\Users\ana\code\app\src\a.ts and C:\Users\ana\.npm"), r"at src\a.ts and ~\.npm");
+    }
+
+    /// A temporary repo on macOS is under `/var/…`, which tools print as
+    /// `/private/var/…`. A symlinked home works the same way.
+    #[cfg(unix)]
+    #[test]
+    fn the_canonical_spelling_of_the_repo_and_home_is_removed() {
+        let real = tempfile::tempdir().unwrap();
+        let home_real = real.path().join("home-real");
+        let repo = home_real.join("code/app");
+        fs::create_dir_all(&repo).unwrap();
+        let link = real.path().join("home-link");
+        std::os::unix::fs::symlink(&home_real, &link).unwrap();
+        let shareable = Shareable::new(&[link.join("code/app")], Some(&link), Vec::new());
+        let canonical_repo = repo.canonicalize().unwrap().display().to_string();
+        let canonical_home = home_real.canonicalize().unwrap().display().to_string();
+        assert_eq!(shareable.text(&format!("{canonical_repo}/src/a.ts")), "src/a.ts");
+        assert_eq!(shareable.text(&format!("{canonical_home}/.npm/x")), "~/.npm/x");
+        assert_eq!(shareable.text(&format!("{}/src/a.ts", link.join("code/app").display())), "src/a.ts");
     }
 
     #[test]
     fn a_build_that_succeeds_records_no_failure_for_this_computer() {
         let err = ImportError::plain("`statecraft.yaml` is not valid", "Put the version in quotes.");
-        let failed = own_build_record(&BuildStatusUpdate::Failed(&err), 10.0);
+        let failed = own_build_record(BuildStatusUpdate::Failed(&err), "build", 10.0);
         assert_eq!(failed.status, "failed");
         assert_eq!(failed.error.unwrap().detail, "Put the version in quotes.");
         // The no-op path (bundle unchanged after quoting the version) reports
         // `Ok`, which replaces the failure.
-        let ok = own_build_record(&BuildStatusUpdate::Ok, 20.0);
+        let ok = own_build_record(BuildStatusUpdate::Ok, "build", 20.0);
         assert_eq!(ok.status, "ok");
         assert!(ok.error.is_none());
         assert_eq!(ok.completed_at_ms, Some(20.0));
+        let upload = own_build_record(BuildStatusUpdate::Failed(&err), "publish", 30.0);
+        assert_eq!(upload.phase, "publish");
     }
 
     #[test]
