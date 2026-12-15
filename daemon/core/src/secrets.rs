@@ -64,8 +64,8 @@ pub fn file_credential_values(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// The value of a setting as `.env` readers take it: the text inside quotes,
-/// or the text before a ` #` comment, as in `KEY=value # note`.
+/// The value of a setting as Vite's `.env` reader takes it: the text inside
+/// quotes, or the text before the first `#`, as in `KEY=value # note`.
 fn setting_value(raw: &str) -> &str {
     for quote in ['"', '\'', '`'] {
         if let Some(rest) = raw.strip_prefix(quote) {
@@ -74,11 +74,7 @@ fn setting_value(raw: &str) -> &str {
             }
         }
     }
-    let end = raw
-        .char_indices()
-        .find(|&(i, c)| c == '#' && i > 0 && raw[..i].ends_with(char::is_whitespace))
-        .map_or(raw.len(), |(i, _)| i);
-    raw[..end].trim_end()
+    raw.split('#').next().unwrap_or("").trim_end()
 }
 
 /// `text` with each of `secrets` replaced by [`REMOVED`], longest first, and
@@ -139,12 +135,12 @@ mod tests {
         let env = dir.path().join(".env");
         std::fs::write(
             &env,
-            "API_KEY=abcdefgh1234 # staging key\nSECRET_TOKEN=\"tok#en-5678 x\" # note\nOTHER_TOKEN=pass#word99\n",
+            "API_KEY=abcdefgh1234 # staging key\nSECRET_TOKEN=\"tok#en-5678 x\" # note\nOTHER_TOKEN=abcdefghij#klm\n",
         )
         .unwrap();
         assert_eq!(
             file_credential_values(&env),
-            vec!["abcdefgh1234".to_string(), "tok#en-5678 x".to_string(), "pass#word99".to_string()]
+            vec!["abcdefgh1234".to_string(), "tok#en-5678 x".to_string(), "abcdefghij".to_string()]
         );
     }
 
