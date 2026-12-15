@@ -2524,6 +2524,10 @@ pub struct ComponentEditRow {
     pub project_slug: String,
     #[serde(rename = "updatedAt")]
     pub updated_at: f64,
+    /// When the edit last changed, frames included. `None` from a server
+    /// that does not send it.
+    #[serde(rename = "changedAt", default)]
+    pub changed_at: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

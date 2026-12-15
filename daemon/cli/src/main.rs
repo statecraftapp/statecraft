@@ -6093,6 +6093,26 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
+/// What to say when the server would not change an existing edit's source
+/// file. A server older than `replaceSourcePath` refuses the argument.
+fn replace_source_refused(component: &str, err: &anyhow::Error) -> String {
+    let text = format!("{err:#}");
+    if is_unknown_argument_error(&text) {
+        format!(
+            "Your team's Statecraft server is older and kept the stored source file for {component}. \
+             Update the server, or discard the edit and start again."
+        )
+    } else {
+        format!("Statecraft could not change the stored source file for {component}: {text}")
+    }
+}
+
+/// Whether a Convex error says a mutation was sent an argument it does not
+/// declare, as an older server says of a newer option.
+pub(crate) fn is_unknown_argument_error(text: &str) -> bool {
+    text.contains("extra field")
+}
+
 async fn cmd_component_edit(
     ds_ref: &str,
     component: &str,
@@ -6129,9 +6149,20 @@ async fn cmd_component_edit(
     let repo_root = resolve_local_checkout(&ds, repo)?;
     let source_path = locate_component_source(&repo_root, component, source)?;
 
-    let created = client
-        .create_local_component_edit(&ds.workspace_id, &ds.id, &key, &source_path, source.is_some())
+    // The first call never asks to replace the stored path, so a first edit
+    // works on a server that does not know `replaceSourcePath`.
+    let mut created = client
+        .create_local_component_edit(&ds.workspace_id, &ds.id, &key, &source_path, false)
         .await?;
+    if created.already_editing && source.is_some() {
+        match client
+            .create_local_component_edit(&ds.workspace_id, &ds.id, &key, &source_path, true)
+            .await
+        {
+            Ok(replaced) => created = replaced,
+            Err(err) => println!("{}", replace_source_refused(component, &err)),
+        }
+    }
 
     if created.source_path_changed {
         println!("The pending edit for '{component}' now uses {source_path} as its source file.");
@@ -10784,6 +10815,21 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    #[test]
+    fn an_older_server_that_refuses_replace_source_path_gets_a_plain_message() {
+        let old = anyhow::anyhow!("ArgumentValidationError: Object contains extra field `replaceSourcePath` that is not in the validator.");
+        assert_eq!(
+            replace_source_refused("Button", &old),
+            "Your team's Statecraft server is older and kept the stored source file for Button. \
+             Update the server, or discard the edit and start again."
+        );
+        let other = anyhow::anyhow!("not signed in");
+        assert_eq!(
+            replace_source_refused("Button", &other),
+            "Statecraft could not change the stored source file for Button: not signed in"
+        );
+    }
+
     /// Another member's log path names their home folder. It is shown only
     /// when the file is on this computer.
     #[test]
@@ -11268,6 +11314,7 @@ components:
             project_id: id.into(),
             project_slug: format!("{id}-slug"),
             updated_at: 1.0,
+            changed_at: None,
         }
     }
 

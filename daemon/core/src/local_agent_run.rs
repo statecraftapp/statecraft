@@ -87,10 +87,11 @@ pub struct LocalAgentTaskOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clear_pending_edits: Option<bool>,
     /// Component edits runs: clear only the pending edits for these
-    /// components when publishing, the ones whose source file was found.
-    /// The skipped ones, and any edit made during the run, stay pending.
+    /// components when publishing, the ones whose source file was found,
+    /// each with when it last changed before the run. A skipped edit, and an
+    /// edit changed during the run, stay pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub clear_pending_edits_for: Option<Vec<String>>,
+    pub clear_pending_edits_for: Option<Vec<EditToClear>>,
     /// Design-system import from a repository: its full https, http or SSH address. The
     /// repository is cloned before the agent starts, and the agent writes the
     /// address into `statecraft.yaml`. See [`repo_to_fetch`] and [`fetch_repo`].
@@ -1027,9 +1028,9 @@ fn build_task_prompt(
                 .unwrap_or_default();
             let clear = task.clear_pending_edits.unwrap_or(true);
             let clear_flag = match &task.clear_pending_edits_for {
-                Some(names) if clear && !names.is_empty() => format!(
-                    ", \"clearPendingEditsFor\": [{}]",
-                    names.iter().map(|n| json_quote(n)).collect::<Vec<_>>().join(", ")
+                Some(edits) if clear && !edits.is_empty() => format!(
+                    ", \"clearPendingEditsFor\": {}",
+                    serde_json::to_string(edits).unwrap_or_else(|_| "[]".to_string())
                 ),
                 _ if clear => ", \"clearPendingEdits\": true".to_string(),
                 _ => String::new(),
@@ -1555,6 +1556,15 @@ pub fn start(
 
 type OnUpdate = Arc<dyn Fn(&LocalAgentRunSnapshot) + Send + Sync>;
 
+/// A pending component edit a run may clear when it publishes.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct EditToClear {
+    pub name: String,
+    /// When the edit last changed before the run, as the server reported it.
+    #[serde(rename = "changedAt", default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<f64>,
+}
+
 /// Check, before a component edits run starts, that the folder is inside a git
 /// repository, and find each pending edit's source file on this computer
 /// ([`crate::component_source::resolve_component_source`]). The server cannot
@@ -1587,6 +1597,8 @@ async fn check_component_edit_sources(
 struct ComponentSources {
     /// Component name and the file's path relative to the folder.
     found: Vec<(String, String)>,
+    /// When each edit last changed before the run, by component name.
+    changed_at: Vec<(String, f64)>,
     /// Component name and why the edit cannot be made here.
     skipped: Vec<(String, String)>,
     /// The repository's top folder, which the paths in `found` are relative to.
@@ -1603,7 +1615,15 @@ impl ComponentSources {
     /// a skipped edit, and any edit made during the run, stays pending.
     fn apply_to(&self, task: &mut LocalAgentTaskOptions) {
         if !self.found.is_empty() {
-            task.clear_pending_edits_for = Some(self.found.iter().map(|(name, _)| name.clone()).collect());
+            task.clear_pending_edits_for = Some(
+                self.found
+                    .iter()
+                    .map(|(name, _)| EditToClear {
+                        name: name.clone(),
+                        changed_at: self.changed_at.iter().find(|(n, _)| n == name).map(|(_, at)| *at),
+                    })
+                    .collect(),
+            );
         }
         let mut note = String::new();
         if !self.found.is_empty() {
@@ -1636,6 +1656,9 @@ fn component_sources(folder: &Path, edits: &[crate::convex_client::ComponentEdit
         ..ComponentSources::default()
     };
     for e in edits {
+        if let Some(at) = e.changed_at {
+            out.changed_at.push((e.component_name.clone(), at));
+        }
         match crate::component_source::resolve_component_source(folder, &e.component_name, &e.component_source_path) {
             Ok(path) => out.found.push((e.component_name.clone(), path)),
             Err(why) => out.skipped.push((e.component_name.clone(), why)),
@@ -6371,6 +6394,7 @@ mod tests {
             project_id: "p".into(),
             project_slug: "p".into(),
             updated_at: 0.0,
+            changed_at: None,
         }
     }
 
@@ -6392,10 +6416,12 @@ mod tests {
         ]);
         std::fs::write(tmp.path().join(".gitignore"), "dist/\n").unwrap();
         std::fs::write(tmp.path().join("statecraft.yaml"), "aliases:\n  - name: \"@/\"\n    path: src/\n").unwrap();
+        let mut button = edit_row("Button", "packages/shared/src/components/buttons/Button");
+        button.changed_at = Some(1_765_800_000_000.0);
         let sources = component_sources(
             tmp.path(),
             &[
-                edit_row("Button", "packages/shared/src/components/buttons/Button"),
+                button,
                 edit_row("UiButton", "@/components/ui/button"),
                 edit_row("Badge", "@/components/ui/badge"),
                 edit_row("Card", "node_modules/@acme/fakeui/src/Card.tsx"),
@@ -6422,9 +6448,10 @@ mod tests {
         // The skipped edits stay pending, and the agent is told the files.
         let mut task = LocalAgentTaskOptions { kind: LocalAgentTaskKind::ComponentEdits, ..Default::default() };
         sources.apply_to(&mut task);
+        let to_clear = |name: &str, changed_at: Option<f64>| EditToClear { name: name.into(), changed_at };
         assert_eq!(
             task.clear_pending_edits_for,
-            Some(vec!["Button".to_string(), "UiButton".to_string(), "Badge".to_string()])
+            Some(vec![to_clear("Button", Some(1_765_800_000_000.0)), to_clear("UiButton", None), to_clear("Badge", None)])
         );
         let brief = task.prompt.clone().unwrap();
         assert!(brief.contains("Button: `packages/shared/src/components/buttons/Button.tsx`"), "{brief}");
@@ -6434,7 +6461,9 @@ mod tests {
         let agent = PromptAgent { label: "Claude Code", folder_name: "acme", git_by_statecraft: false };
         let message = build_task_prompt(None, &task, None, false, &agent);
         assert!(
-            message.contains(r#""clearPendingEditsFor": ["Button", "UiButton", "Badge"]"#),
+            message.contains(
+                r#""clearPendingEditsFor": [{"name":"Button","changedAt":1765800000000.0},{"name":"UiButton"},{"name":"Badge"}]"#
+            ),
             "{message}"
         );
         assert!(!message.contains("\"clearPendingEdits\": true"), "{message}");

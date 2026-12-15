@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { replacedSourcePath } from '../../componentImports';
-import { editsNamed } from '../../componentEdits';
+import { editsToClear } from '../../componentEdits';
 
 const context = { designSystemId: 'ds', componentName: 'Button', componentSourcePath: '@/components/ui/button' };
 
@@ -18,10 +18,17 @@ test('an existing edit keeps its path without --source, or when the path is the 
   assert.equal(replacedSourcePath(undefined, 'src/x.tsx', true), null);
 });
 
-test('clearing by name keeps the edits that were not named', () => {
-  const projects = ['Badge', 'Button', 'Card'].map((componentName) => ({ componentContext: { componentName } }));
-  const names = (ps: typeof projects) => ps.map((p) => p.componentContext.componentName);
-  assert.deepEqual(names(editsNamed(projects, ['Button', 'Card'])), ['Button', 'Card']);
-  assert.deepEqual(names(editsNamed(projects, undefined)), ['Badge', 'Button', 'Card']);
-  assert.deepEqual(names(editsNamed(projects, [])), []);
+test('clearing by name keeps the edits that were not named, or changed since the run read them', () => {
+  const edit = (componentName: string, changedAt: number) => ({ project: { componentContext: { componentName } }, changedAt });
+  const edits = [edit('Badge', 10), edit('Button', 20), edit('Card', 30)];
+  const names = (es: typeof edits) => es.map((e) => e.project.componentContext.componentName);
+  const some = editsToClear(edits, [{ componentName: 'Button' }, { componentName: 'Card', changedAt: 30 }]);
+  assert.deepEqual(names(some.clear), ['Button', 'Card']);
+  assert.deepEqual(some.kept, []);
+  // A designer changed Card after the run read it at 25.
+  const changed = editsToClear(edits, [{ componentName: 'Button', changedAt: 20 }, { componentName: 'Card', changedAt: 25 }]);
+  assert.deepEqual(names(changed.clear), ['Button']);
+  assert.deepEqual(changed.kept, ['Card']);
+  assert.deepEqual(names(editsToClear(edits, undefined).clear), ['Badge', 'Button', 'Card']);
+  assert.deepEqual(editsToClear(edits, []).clear, []);
 });

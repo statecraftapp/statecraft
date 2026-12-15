@@ -50,9 +50,15 @@ export type ComponentEditRow = {
   projectId: Id<'projects'>;
   projectSlug: string;
   updatedAt: number;
+  /**
+   * When the edit last changed: its row, or its frames, whichever is later.
+   * A component edits run records it, so publishing does not clear an edit
+   * a designer changed during the run.
+   */
+  changedAt?: number;
 };
 
-function rowFor(project: Doc<'projects'>): ComponentEditRow {
+function rowFor(project: Doc<'projects'>, changedAt?: number): ComponentEditRow {
   const cc = project.componentContext!;
   return {
     componentName: cc.componentName,
@@ -60,7 +66,22 @@ function rowFor(project: Doc<'projects'>): ComponentEditRow {
     projectId: project._id,
     projectSlug: project.slug,
     updatedAt: project.updatedAt,
+    ...(changedAt !== undefined ? { changedAt } : {}),
   };
+}
+
+/**
+ * When a component edit last changed. Frame edits are appended to the
+ * project's change log and do not touch the project row, so the newest log
+ * entry counts too.
+ */
+async function lastChangedAt(ctx: QueryCtx, project: Doc<'projects'>): Promise<number> {
+  const newest = await ctx.db
+    .query('yjsUpdates')
+    .withIndex('by_project', (q) => q.eq('projectId', project._id))
+    .order('desc')
+    .first();
+  return Math.max(project.updatedAt, newest?._creationTime ?? 0);
 }
 
 /**
@@ -98,9 +119,9 @@ export const listForDesignSystem = query({
     if (!ds) return [];
     await requireMembership(ctx, ds.workspaceId);
     const projects = await pendingEditProjects(ctx, designSystemId, ds.workspaceId);
-    return projects
-      .map(rowFor)
-      .sort((a, b) => a.componentName.localeCompare(b.componentName));
+    const rows: ComponentEditRow[] = [];
+    for (const p of projects) rows.push(rowFor(p, await lastChangedAt(ctx, p)));
+    return rows.sort((a, b) => a.componentName.localeCompare(b.componentName));
   },
 });
 
@@ -198,23 +219,29 @@ export const clearAllForDesignSystem = mutation({
   args: {
     designSystemId: v.id('designSystems'),
     /**
-     * Clear only the edits for these components. A local run that skipped
-     * some edits passes the ones it ported, so the skipped ones and any edit
-     * made during the run stay pending.
+     * Clear only the edits for these components. A local run passes the
+     * edits it ported, each with the `changedAt` it read when it started. An
+     * edit not named, or changed since, stays pending.
      */
-    componentNames: v.optional(v.array(v.string())),
+    components: v.optional(
+      v.array(v.object({ componentName: v.string(), changedAt: v.optional(v.number()) })),
+    ),
   },
-  handler: async (ctx, { designSystemId, componentNames }) => {
+  handler: async (ctx, { designSystemId, components }) => {
     const ds = await ctx.db.get(designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     await requireMembership(ctx, ds!.workspaceId, 'editor');
 
-    const projects = editsNamed(await pendingEditProjects(ctx, designSystemId, ds!.workspaceId), componentNames);
+    const all = await pendingEditProjects(ctx, designSystemId, ds!.workspaceId);
+    const withTimes = [];
+    for (const p of all) withTimes.push({ project: p, changedAt: await lastChangedAt(ctx, p) });
+    const { clear, kept } = editsToClear(withTimes, components);
+    const projects = clear.map((e) => e.project);
     const cleared = projects.map((p) => p.componentContext!.componentName).sort();
     for (const p of projects) await deleteProjectCascade(ctx, p._id);
     // The preview described exactly these edits, so it goes with them.
     const previewReaped = await reapPreviewIfNoPendingEdits(ctx, ds!);
-    return { clearedCount: projects.length, cleared, previewReaped };
+    return { clearedCount: projects.length, cleared, kept, previewReaped };
   },
 });
 
@@ -372,16 +399,26 @@ export const describeRevertImpact = query({
 });
 
 /**
- * The edits among `projects` for the components in `names`, or all of them
- * when `names` is not given.
+ * Which edits a clear deletes. With no `components`, all of them. Otherwise
+ * only the named ones, and of those only the ones not changed after the
+ * given `changedAt`. `kept` names the edits that were named but changed.
  */
-export function editsNamed<P extends { componentContext?: { componentName: string } }>(
-  projects: P[],
-  names: readonly string[] | undefined,
-): P[] {
-  if (!names) return projects;
-  const wanted = new Set(names.map((n) => n.trim()));
-  return projects.filter((p) => p.componentContext && wanted.has(p.componentContext.componentName));
+export function editsToClear<E extends { project: { componentContext?: { componentName: string } }; changedAt: number }>(
+  edits: E[],
+  components: readonly { componentName: string; changedAt?: number }[] | undefined,
+): { clear: E[]; kept: string[] } {
+  if (!components) return { clear: edits, kept: [] };
+  const wanted = new Map(components.map((c) => [c.componentName.trim(), c.changedAt]));
+  const clear: E[] = [];
+  const kept: string[] = [];
+  for (const e of edits) {
+    const name = e.project.componentContext?.componentName;
+    if (name === undefined || !wanted.has(name)) continue;
+    const seen = wanted.get(name);
+    if (seen !== undefined && e.changedAt > seen) kept.push(name);
+    else clear.push(e);
+  }
+  return { clear, kept: kept.sort() };
 }
 
 /**

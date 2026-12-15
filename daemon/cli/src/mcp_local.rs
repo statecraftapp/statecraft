@@ -167,8 +167,20 @@ pub fn local_tool_definitions() -> Vec<Value> {
                     },
                     "clearPendingEditsFor": {
                         "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Clear only the pending edits for these component names after publishing. Use it when some edits were ported and others were not: the others stay pending. Takes the place of `clearPendingEdits`."
+                        "items": {
+                            "oneOf": [
+                                { "type": "string" },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "name": { "type": "string" },
+                                        "changedAt": { "type": "number" }
+                                    },
+                                    "required": ["name"]
+                                }
+                            ]
+                        },
+                        "description": "Clear only the pending edits for these components after publishing: a component name, or `{ name, changedAt }` as the run's instructions give it. An edit changed after `changedAt` stays pending, as do edits not named. Takes the place of `clearPendingEdits`."
                     },
                     "runId": {
                         "type": "string",
@@ -1771,22 +1783,33 @@ async fn run_publish_tool(
     signal_sync();
 
     let mut cleared_pending: Vec<String> = Vec::new();
+    let mut kept_pending: Vec<String> = Vec::new();
+    let mut clear_failed: Option<String> = None;
     if clear_pending_edits {
         let mut clear_args = json!({ "designSystemId": ds_id });
-        if let Some(names) = &clear_only {
-            clear_args["componentNames"] = json!(names);
-        }
-        if let Ok(resp) = client
-            .mutation("componentEdits:clearAllForDesignSystem", clear_args)
-            .await
-        {
-            if let Some(arr) = resp.get("cleared").and_then(Value::as_array) {
-                cleared_pending = arr
+        if let Some(edits) = &clear_only {
+            clear_args["components"] = Value::Array(
+                edits
                     .iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect();
+                    .map(|(name, changed_at)| match changed_at {
+                        Some(at) => json!({ "componentName": name, "changedAt": at }),
+                        None => json!({ "componentName": name }),
+                    })
+                    .collect(),
+            );
+        }
+        match client.mutation("componentEdits:clearAllForDesignSystem", clear_args).await {
+            Ok(resp) => {
+                let names = |key: &str| -> Vec<String> {
+                    resp.get(key)
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+                        .unwrap_or_default()
+                };
+                cleared_pending = names("cleared");
+                kept_pending = names("kept");
             }
+            Err(err) => clear_failed = Some(clear_failure_text(&err, clear_only.is_some())),
         }
     }
 
@@ -1798,18 +1821,27 @@ async fn run_publish_tool(
         ds_id
     );
 
-    let cleared_line = if clear_pending_edits {
-        if cleared_pending.is_empty() {
-            "\n- Pending component edits: none remaining".to_string()
+    let cleared_line = if !clear_pending_edits {
+        String::new()
+    } else if let Some(why) = &clear_failed {
+        format!("\n- {why}")
+    } else {
+        let mut line = if cleared_pending.is_empty() {
+            "\n- Cleared no pending component edits".to_string()
         } else {
             format!(
                 "\n- Cleared {} pending component edit(s): {}",
                 cleared_pending.len(),
                 cleared_pending.join(", ")
             )
+        };
+        if !kept_pending.is_empty() {
+            line.push_str(&format!(
+                "\n- Still pending, because a designer changed them during the run: {}",
+                kept_pending.join(", ")
+            ));
         }
-    } else {
-        String::new()
+        line
     };
 
     let summary = format!(
@@ -2203,17 +2235,35 @@ build:
 ```
 "##;
 
+/// The summary line when clearing pending edits failed. They are all still
+/// pending.
+fn clear_failure_text(err: &anyhow::Error, by_name: bool) -> String {
+    let text = format!("{err:#}");
+    if by_name && crate::is_unknown_argument_error(&text) {
+        "Your team's Statecraft server is older and cannot clear only some pending edits. \
+         Update the server. The pending component edits are still pending."
+            .to_string()
+    } else {
+        format!("Statecraft could not clear the pending component edits: {text}. They are still pending.")
+    }
+}
+
 /// Which pending edits `publish_local_design_system` clears: whether to clear
 /// any, and the component names when `clearPendingEditsFor` limits it.
 /// `clearPendingEditsFor` takes the place of `clearPendingEdits`.
-fn pending_edits_to_clear(args: &Value) -> (bool, Option<Vec<String>>) {
-    let only: Option<Vec<String>> = args.get("clearPendingEditsFor").and_then(Value::as_array).map(|names| {
-        names
+fn pending_edits_to_clear(args: &Value) -> (bool, Option<Vec<(String, Option<f64>)>>) {
+    let only: Option<Vec<(String, Option<f64>)>> = args.get("clearPendingEditsFor").and_then(Value::as_array).map(|items| {
+        items
             .iter()
-            .filter_map(Value::as_str)
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-            .map(ToOwned::to_owned)
+            .filter_map(|item| match item {
+                Value::String(name) => Some((name.trim().to_string(), None)),
+                Value::Object(o) => Some((
+                    o.get("name").and_then(Value::as_str)?.trim().to_string(),
+                    o.get("changedAt").and_then(Value::as_f64),
+                )),
+                _ => None,
+            })
+            .filter(|(n, _)| !n.is_empty())
             .collect()
     });
     match only {
@@ -2241,12 +2291,30 @@ components:
 "#;
 
     #[test]
+    fn a_failed_clear_says_the_edits_are_still_pending() {
+        let old = anyhow::anyhow!("ArgumentValidationError: Object contains extra field `components` that is not in the validator.");
+        assert_eq!(
+            clear_failure_text(&old, true),
+            "Your team's Statecraft server is older and cannot clear only some pending edits. \
+             Update the server. The pending component edits are still pending."
+        );
+        let other = anyhow::anyhow!("network down");
+        assert_eq!(
+            clear_failure_text(&other, false),
+            "Statecraft could not clear the pending component edits: network down. They are still pending."
+        );
+    }
+
+    #[test]
     fn publish_clears_only_the_named_pending_edits_when_given() {
         assert_eq!(pending_edits_to_clear(&json!({})), (false, None));
         assert_eq!(pending_edits_to_clear(&json!({ "clearPendingEdits": true })), (true, None));
         assert_eq!(
-            pending_edits_to_clear(&json!({ "clearPendingEdits": true, "clearPendingEditsFor": ["Button", " Card "] })),
-            (true, Some(vec!["Button".to_string(), "Card".to_string()]))
+            pending_edits_to_clear(&json!({
+                "clearPendingEdits": true,
+                "clearPendingEditsFor": ["Button", { "name": " Card ", "changedAt": 25.0 }]
+            })),
+            (true, Some(vec![("Button".to_string(), None), ("Card".to_string(), Some(25.0))]))
         );
         assert_eq!(pending_edits_to_clear(&json!({ "clearPendingEdits": true, "clearPendingEditsFor": [] })), (false, Some(vec![])));
     }
