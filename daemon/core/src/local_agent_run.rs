@@ -1692,7 +1692,7 @@ fn note_discarded_copy(
     if out.state != LocalAgentRunState::Cancelled {
         return out;
     }
-    let changed = copy.plan().map(|plan| plan.files.len()).unwrap_or(0);
+    let changed = copy.changed_file_count();
     if changed == 0 {
         return out;
     }
@@ -2583,9 +2583,11 @@ async fn run_cli_subprocess(
 
     // A code handoff with no copy and no branch changes the folder itself.
     // Git's view of it before and after decides whether anything changed.
-    let tree_before = (task_kind == LocalAgentTaskKind::HandoffCode && !more_steps)
-        .then(|| working_tree_fingerprint(folder))
-        .flatten();
+    let tree_before = if task_kind == LocalAgentTaskKind::HandoffCode && !more_steps {
+        working_tree_fingerprint_off_thread(folder).await
+    } else {
+        None
+    };
 
     if client_id == "claude-code" {
         let inline_mcp = inline_mcp_config(statecraft_cmd, folder, confine);
@@ -2716,6 +2718,11 @@ async fn run_cli_subprocess(
         stderr_task.await.unwrap_or_default()
     };
 
+    let tree_after = match &tree_before {
+        Some(_) => working_tree_fingerprint_off_thread(folder).await,
+        None => None,
+    };
+
     let exit_clean;
     let mut final_snap = {
         let mut snap = lock_recover(&snapshot);
@@ -2751,8 +2758,10 @@ async fn run_cli_subprocess(
             snap.error = Some(fallback);
         } else {
             parser_state.diff_decides = more_steps;
-            parser_state.tree_changed =
-                tree_before.as_ref().and_then(|before| working_tree_fingerprint(folder).map(|after| &after != before));
+            parser_state.tree_changed = match (&tree_before, &tree_after) {
+                (Some(before), Some(after)) => Some(before != after),
+                _ => None,
+            };
             finalize_task_verdict(&mut snap, &parser_state, task_kind);
             if more_steps && snap.state == LocalAgentRunState::Succeeded {
                 snap.state = LocalAgentRunState::Running;
@@ -3216,10 +3225,42 @@ fn capitalise(text: &str) -> String {
     }
 }
 
-/// What git sees in `folder`'s working tree: each changed or untracked
-/// file with its size and change time. Two equal fingerprints mean no file
-/// git can see changed between them. `None` when git cannot read the folder.
-fn working_tree_fingerprint(folder: &Path) -> Option<Vec<(String, Option<(u64, std::time::SystemTime)>)>> {
+/// What git sees in a folder: the commit checked out, the branch, and each
+/// changed or untracked file with its size and change time. Two equal
+/// fingerprints mean nothing git can see changed between them, including a
+/// commit or a new branch.
+#[derive(Debug, PartialEq, Eq)]
+struct TreeFingerprint {
+    head: String,
+    branch: String,
+    files: Vec<(String, Option<(u64, std::time::SystemTime)>)>,
+}
+
+/// [`working_tree_fingerprint`] on a thread for blocking work, because
+/// `git status` can take a second or more in a large repository.
+async fn working_tree_fingerprint_off_thread(folder: &Path) -> Option<TreeFingerprint> {
+    let folder = folder.to_path_buf();
+    tokio::task::spawn_blocking(move || working_tree_fingerprint(&folder)).await.ok().flatten()
+}
+
+/// The output of `git <args>` in `folder`, trimmed. `None` when it fails.
+fn git_text(folder: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(folder)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// See [`TreeFingerprint`]. `None` when git cannot read the folder.
+fn working_tree_fingerprint(folder: &Path) -> Option<TreeFingerprint> {
+    // A repository with no commit yet has no `HEAD` commit.
+    let head = git_text(folder, &["rev-parse", "--verify", "-q", "HEAD"]).unwrap_or_default();
+    let branch = git_text(folder, &["symbolic-ref", "-q", "HEAD"]).unwrap_or_default();
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(folder)
@@ -3234,8 +3275,8 @@ fn working_tree_fingerprint(folder: &Path) -> Option<Vec<(String, Option<(u64, s
     let top = crate::component_source::repository_root(folder).ok()?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     // Each entry is `XY path`. A rename's old path follows as its own entry.
-    Some(
-        text.split('\0')
+    let files = text
+        .split('\0')
             .filter(|e| !e.is_empty())
             .map(|entry| {
                 let path = if entry.len() > 3 && entry.as_bytes()[2] == b' ' { &entry[3..] } else { entry };
@@ -3244,8 +3285,8 @@ fn working_tree_fingerprint(folder: &Path) -> Option<Vec<(String, Option<(u64, s
                     .map(|m| (m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)));
                 (entry.to_string(), meta)
             })
-            .collect(),
-    )
+            .collect();
+    Some(TreeFingerprint { head, branch, files })
 }
 
 fn finalize_task_verdict(
@@ -5282,6 +5323,38 @@ mod tests {
         assert_eq!(working_tree_fingerprint(outside.path()), None);
     }
 
+    /// A pull request handoff: the agent makes a branch, commits and
+    /// pushes, so `git status` is as clean after the run as before it.
+    #[test]
+    fn a_commit_or_a_new_branch_counts_as_a_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "1").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "one"]);
+        let before = working_tree_fingerprint(repo).unwrap();
+        git(&["switch", "-q", "-c", "statecraft/handoff"]);
+        let switched = working_tree_fingerprint(repo).unwrap();
+        assert_ne!(switched, before, "a new branch");
+        std::fs::write(repo.join("a.txt"), "2").unwrap();
+        git(&["commit", "-q", "-am", "two"]);
+        let after = working_tree_fingerprint(repo).unwrap();
+        assert!(after.files.is_empty(), "git status is clean");
+        assert_ne!(after, switched, "a new commit");
+    }
+
     #[test]
     fn a_cancelled_run_says_it_discarded_the_copys_changes() {
         let dir = tempfile::tempdir().unwrap();
@@ -5298,11 +5371,21 @@ mod tests {
         let out = note_discarded_copy(cancelled.clone(), &copy, &snapshot, None);
         assert!(out.activities.is_empty());
         std::fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
-        let out = note_discarded_copy(cancelled, &copy, &snapshot, None);
+        let out = note_discarded_copy(cancelled.clone(), &copy, &snapshot, None);
         assert_eq!(out.state, LocalAgentRunState::Cancelled);
         assert_eq!(
             out.activities.last().map(|a| a.text.as_str()),
             Some("Statecraft discarded the agent's changes to 1 file because the run was cancelled. No files in your folder were changed.")
+        );
+        // Deleted files and more files than a write-back allows are counted.
+        std::fs::remove_file(copy.root().join("src/App.tsx")).unwrap();
+        for i in 0..70 {
+            std::fs::write(copy.root().join(format!("src/New{i}.tsx")), b"x").unwrap();
+        }
+        let out = note_discarded_copy(cancelled, &copy, &snapshot, None);
+        assert_eq!(
+            out.activities.last().map(|a| a.text.as_str()),
+            Some("Statecraft discarded the agent's changes to 71 files because the run was cancelled. No files in your folder were changed.")
         );
     }
 

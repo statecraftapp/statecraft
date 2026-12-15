@@ -1032,6 +1032,29 @@ impl HandoffCopy {
         Ok(WriteBackPlan { files, rejected })
     }
 
+    /// How many files the agent changed, added or deleted in the copy, with
+    /// no checks applied. Used to say what a cancelled run discards. A file
+    /// that cannot be read counts as changed.
+    pub fn changed_file_count(&self) -> usize {
+        let seen: HashSet<String> = crate::folder_serve::visible_files_without_git(&self.root).into_iter().collect();
+        let mut count = 0;
+        for rel in &seen {
+            let path = self.root.join(rel);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                _ => continue,
+            }
+            let same = match (fs::read(&path), self.hashes.get(rel)) {
+                (Ok(bytes), Some(before)) => &sha256_hex(&bytes) == before,
+                _ => false,
+            };
+            if !same {
+                count += 1;
+            }
+        }
+        count + self.hashes.keys().filter(|rel| !seen.contains(*rel)).count()
+    }
+
     /// True when the user's folder no longer matches the copy at `f.rel`:
     /// they changed or removed a copied file, or added a file where the agent
     /// added one.
