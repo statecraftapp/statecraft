@@ -6,7 +6,7 @@ keeps in this repository, and the licence each one is under. It does not
 repeat every npm package and Rust crate. See
 [Full dependency lists](#full-dependency-lists) for how to generate those.
 
-## Convex open-source backend
+## Convex backend
 
 - **What:** `convex-local-backend`, the database and function runtime behind
   every Statecraft install.
@@ -46,18 +46,24 @@ copied from the backend.
 
 ## Software in the Docker image
 
-The image built from `Dockerfile` is based on `node:24-bookworm-slim` (Debian)
-and adds Debian packages (git, curl, unzip, python3, make, g++, tini), pnpm and
-Yarn through corepack, and the `fnm` binary.
+[`.github/workflows/docker.yml`](./.github/workflows/docker.yml) builds
+[`Dockerfile`](./Dockerfile) and publishes `ghcr.io/statecraftapp/statecraft`.
+The image is based on `node:24-bookworm-slim` (Debian) and includes:
 
-- **fnm** (<https://github.com/Schniz/fnm>) is under GPL-3.0. It is a separate
-  program that design-system builds call to install a repository's pinned
-  Node version. Statecraft does not link to it.
-- Debian packages carry their own licences under `/usr/share/doc/*/copyright`
-  in the image.
+- **Statecraft** under the MIT licence in [`LICENSE`](./LICENSE).
+- **`convex-local-backend`** under FSL-1.1-Apache-2.0, with its licence text at
+  `/opt/statecraft/backend/<tag>/LICENSE.md` in the image.
+- **fnm** (<https://github.com/Schniz/fnm>, pinned by `FNM_VERSION` in
+  `Dockerfile`) under GPL-3.0 (text at `/usr/share/common-licenses/GPL-3` in the
+  Debian base image, source at the matching tag on GitHub). It is a separate
+  program that design-system builds call to install a repository's pinned Node
+  version. Statecraft does not link to it.
+- **Node.js, corepack (pnpm and Yarn), and Debian packages** (`git`, `curl`,
+  `unzip`, `python3`, `make`, `g++`, `tini`), which carry their own licences
+  under `/usr/share/doc/*/copyright` in the image.
 
-This repository does not publish a built image. If you publish one, you are
-redistributing these components and their licence terms apply to you.
+If you redistribute `ghcr.io/statecraftapp/statecraft` or publish an image built
+from `Dockerfile`, the licence terms of each included component apply to you.
 
 ## Fonts
 
@@ -102,8 +108,8 @@ Built-in design systems listed in `convex/builtin/` load their packages from
 
 ## Full dependency lists
 
-The editor, worker, relay and desktop app bundle their npm and Rust
-dependencies. To list every package and its licence:
+The editor, worker, relay, CLI release archives and desktop app bundle their
+npm and Rust dependencies. To list every package and its licence:
 
 ```sh
 # npm: run in the repo root, services/journey-worker, services/relay,

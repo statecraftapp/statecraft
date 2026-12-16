@@ -50,24 +50,71 @@ pub fn data_dir() -> Result<PathBuf> {
     Ok(auth::state_dir()?.join("local"))
 }
 
+/// Parent directories of `exe`, both as invoked and after resolving symlinks
+/// (deduplicated). On macOS `std::env::current_exe()` keeps symlink paths such
+/// as `/usr/local/bin/statecraft`, while `local/` sits next to the real binary.
+fn exe_dirs_for(exe: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = exe.parent() {
+        dirs.push(d.to_path_buf());
+    }
+    if let Ok(canon) = exe.canonicalize() {
+        if let Some(d) = canon.parent() {
+            let d = d.to_path_buf();
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    dirs
+}
+
+fn current_exe_dirs() -> Vec<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|e| exe_dirs_for(&e))
+        .unwrap_or_default()
+}
+
 /// Find the bundle `npm run build:local` produces. In order: an explicit
 /// path, `STATECRAFT_LOCAL_BUNDLE`, the copy inside the macOS app
 /// (`Contents/Resources/local`, beside `Contents/MacOS/<exe>`), a `local/`
-/// directory beside the executable, and `dist-local/` in the current
-/// directory (a source checkout).
+/// directory beside the executable (including through a `PATH` symlink), and
+/// `dist-local/` in the current directory (a source checkout).
 pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
+    let env_bundle = std::env::var_os("STATECRAFT_LOCAL_BUNDLE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    find_bundle_from(
+        explicit,
+        env_bundle.as_deref(),
+        exe.as_deref(),
+        cwd.as_deref(),
+    )
+}
+
+fn find_bundle_from(
+    explicit: Option<&Path>,
+    env_bundle: Option<&Path>,
+    exe: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Result<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = explicit {
         candidates.push(p.to_path_buf());
     } else {
-        if let Ok(p) = std::env::var("STATECRAFT_LOCAL_BUNDLE") {
-            candidates.push(PathBuf::from(p));
+        if let Some(p) = env_bundle {
+            candidates.push(p.to_path_buf());
         }
-        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
-            candidates.push(dir.join("../Resources/local"));
-            candidates.push(dir.join("local"));
+        if let Some(exe) = exe {
+            for dir in exe_dirs_for(exe) {
+                candidates.push(dir.join("../Resources/local"));
+                candidates.push(dir.join("local"));
+            }
         }
-        if let Ok(cwd) = std::env::current_dir() {
+        if let Some(cwd) = cwd {
             candidates.push(cwd.join("dist-local"));
         }
     }
@@ -80,8 +127,9 @@ pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
         bail!("{} is not a Statecraft local bundle (no stack.mjs / manifest.json).", candidates[0].display());
     }
     bail!(
-        "No Statecraft local bundle found. From a source checkout, run `npm run build:local` and \
-         then run this from the repo root, or pass --bundle <dir>."
+        "No Statecraft local bundle found. Keep the `local/` folder from the release archive beside \
+         the `statecraft` binary (symlink `statecraft` onto PATH rather than copying the binary alone), \
+         pass --bundle <dir>, or run `npm run build:local` in a source checkout."
     )
 }
 
@@ -89,10 +137,14 @@ pub fn find_bundle(explicit: Option<&Path>) -> Result<PathBuf> {
 /// if this executable is inside one. `None` for a CLI on its own, which uses
 /// whatever `node` is on PATH.
 pub fn bundled_node_bin_dir() -> Option<PathBuf> {
-    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    [exe_dir.join("../Resources/node/bin"), exe_dir.join("node/bin")]
-        .into_iter()
-        .find(|d| d.join("node").is_file())
+    for exe_dir in current_exe_dirs() {
+        for candidate in [exe_dir.join("../Resources/node/bin"), exe_dir.join("node/bin")] {
+            if candidate.join("node").is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// The `statecraft` CLI the stack's children should run. Inside the macOS app
@@ -101,13 +153,14 @@ pub fn bundled_node_bin_dir() -> Option<PathBuf> {
 /// this process is the CLI.
 pub fn statecraft_bin() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let dir = exe.parent()?;
     // Inside the desktop app's bundle, then beside it (a dev build of the
     // app runs from `target/debug`, next to the CLI), then this binary,
     // which is right when it is the CLI.
-    for candidate in [dir.join("../Resources/statecraft"), dir.join("statecraft")] {
-        if candidate.is_file() {
-            return Some(candidate.canonicalize().unwrap_or(candidate));
+    for dir in exe_dirs_for(&exe) {
+        for candidate in [dir.join("../Resources/statecraft"), dir.join("statecraft")] {
+            if candidate.is_file() {
+                return Some(candidate.canonicalize().unwrap_or(candidate));
+            }
         }
     }
     Some(exe)
@@ -359,5 +412,28 @@ mod stop_wait_tests {
         assert!(!wait_until_gone(pid, Duration::from_millis(150), Duration::from_millis(20)));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn find_bundle_resolves_local_beside_symlinked_cli() {
+        let tmp = tempfile::tempdir().unwrap();
+        let install_dir = tmp.path().join("opt-statecraft");
+        let bundle_dir = install_dir.join("local");
+        let bin_dir = tmp.path().join("bin");
+        let unrelated_cwd = tmp.path().join("project");
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_cwd).unwrap();
+
+        let real_exe = install_dir.join("statecraft");
+        std::fs::write(&real_exe, b"").unwrap();
+        std::fs::write(bundle_dir.join("stack.mjs"), b"").unwrap();
+        std::fs::write(bundle_dir.join("manifest.json"), b"{}").unwrap();
+
+        let symlink_exe = bin_dir.join("statecraft");
+        std::os::unix::fs::symlink(&real_exe, &symlink_exe).unwrap();
+
+        let found = find_bundle_from(None, None, Some(&symlink_exe), Some(&unrelated_cwd)).unwrap();
+        assert_eq!(found, bundle_dir.canonicalize().unwrap());
     }
 }

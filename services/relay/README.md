@@ -1,6 +1,6 @@
 # Folder-import relay
 
-The rendezvous point for **folder import** (issue #223). It lets a folder-import
+The rendezvous point for **folder import**. It lets a folder-import
 run's journey worker and the folder server on the user's machine (the desktop
 app, `statecraft local start` or the CLI) exchange files when neither can reach
 the other directly. The folder server dials out (no public ingress), and the

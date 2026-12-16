@@ -3,7 +3,7 @@ resolver = "2"
 members = ["core", "cli", "tray/src-tauri"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -25,7 +25,7 @@ similar = "2"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "io-util", "io-std", "process", "net"] }
-# Folder import (issue #223): the daemon opens an outbound WSS to the relay and
+# Folder import: the daemon opens an outbound WSS to the relay and
 # serves files over it. `tokio-tungstenite` (rustls, to match reqwest's TLS
 # stack — no OpenSSL) + `futures-util` for the split stream/sink loop. `ignore`
 # is ripgrep's walker: it gives `.gitignore` respect + fast in-process walking
@@ -33,7 +33,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "syn
 tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # OS RNG for the PKCE browser-handoff nonces (`core::pkce`), shared by the tray
-# and the CLI. Direct rather than via `rand`, which we'd otherwise not need.
+# and the CLI. Direct rather than via `rand`, which is otherwise unused.
 getrandom = "0.2"
 ignore = "0.4"
 globset = "0.4"
@@ -42,7 +42,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 # Pin the transitive `time` dep: 0.3.48 hits an internal E0119 (conflicting
-# trait impls in `format_description`) under our toolchain, which breaks
+# trait impls in `format_description`) under the pinned toolchain, which breaks
 # `cookie` → `tauri-utils` → the tray build. `Cargo.lock` is gitignored and CI
 # builds without `--locked`, so a fresh resolve would otherwise float to the
 # broken release. Pulled in via `tracing-appender` and `tauri`/`cookie`.
@@ -63,8 +63,8 @@ sha2 = "0.10"
 semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 command-group = { version = "5", features = ["with-tokio"] }
-# `fs` gives `fcntl::Flock` — the cross-process refresh lease over `auth.json`
-# (issue #248). `signal` is the process-registry's.
+# `fs` gives `fcntl::Flock` — the cross-process refresh lease over `auth.json`.
+# `signal` is the process-registry's.
 nix = { version = "0.29", features = ["signal", "fs", "resource"] }
 
 [profile.release]

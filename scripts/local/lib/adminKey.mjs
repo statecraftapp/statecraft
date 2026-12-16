@@ -1,4 +1,4 @@
-// Offline admin key for a Convex open-source backend.
+// Offline admin key for a local Convex backend.
 //
 // The stock `npx convex dev` local deployment asks Convex's cloud to mint its
 // admin key, so it needs a network connection and a Convex account flow. A

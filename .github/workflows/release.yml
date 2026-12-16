@@ -6,10 +6,10 @@ name: release
 #
 # Attaches to the GitHub Release:
 #   - Statecraft-macos-arm64.dmg        (signed and notarised macOS desktop app)
-#   - statecraft-darwin-arm64.tar.gz    (signed macOS Apple Silicon CLI)
-#   - statecraft-darwin-x64.tar.gz      (signed macOS Intel CLI)
-#   - statecraft-linux-x86_64.tar.gz    (Linux x86_64 CLI, glibc 2.35+)
-#   - statecraft-linux-arm64.tar.gz     (Linux ARM64 CLI, glibc 2.35+)
+#   - statecraft-darwin-arm64.tar.gz    (signed macOS Apple Silicon CLI + local bundle)
+#   - statecraft-darwin-x64.tar.gz      (signed macOS Intel CLI + local bundle)
+#   - statecraft-linux-x86_64.tar.gz    (Linux x86_64 CLI + local bundle, glibc 2.35+)
+#   - statecraft-linux-arm64.tar.gz     (Linux ARM64 CLI + local bundle, glibc 2.35+)
 #   - SHA256SUMS.txt
 #
 # `workflow_dispatch` runs the full build (and signing/notarisation when secrets
@@ -36,22 +36,46 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Check tag matches Cargo.toml and tauri.conf.json
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Resolve and check versions
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME#v}"
           CARGO_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -n 1)"
           TAURI_VER="$(node -p 'require("./daemon/tray/src-tauri/tauri.conf.json").version')"
-          if [[ "$TAG" != "$CARGO_VER" || "$TAG" != "$TAURI_VER" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME ($TAG) disagrees with daemon/Cargo.toml ($CARGO_VER) or tauri.conf.json ($TAURI_VER)"
+          PKG_VER="$(node -p 'require("./package.json").version')"
+          if [[ "$CARGO_VER" != "$TAURI_VER" || "$CARGO_VER" != "$PKG_VER" ]]; then
+            echo "::error::Version mismatch across daemon/Cargo.toml ($CARGO_VER), tauri.conf.json ($TAURI_VER) and package.json ($PKG_VER)"
             exit 1
           fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME#v}"
+            if [[ "$TAG" != "$CARGO_VER" ]]; then
+              echo "::error::Tag $GITHUB_REF_NAME ($TAG) disagrees with daemon/Cargo.toml ($CARGO_VER)"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$CARGO_VER" >> "$GITHUB_ENV"
 
-      - name: Install cross-compilation linker for aarch64
+      - name: Install cross-compilation linker and unzip
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross unzip
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build Linux local stack bundles (x86_64 + arm64)
+        env:
+          STATECRAFT_VERSION: ${{ env.VERSION }}
+        run: |
+          set -euo pipefail
+          node scripts/local/build.mjs --out dist-local-linux-x64 --os linux --cpu x64
+          node scripts/local/build.mjs --from dist-local-linux-x64 --out dist-local-linux-arm64 --os linux --cpu arm64
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
@@ -86,9 +110,15 @@ jobs:
       - name: Package Linux CLI archives
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          tar -C daemon/target/x86_64-unknown-linux-gnu/release -czf release-assets/statecraft-linux-x86_64.tar.gz statecraft
-          tar -C daemon/target/aarch64-unknown-linux-gnu/release -czf release-assets/statecraft-linux-arm64.tar.gz statecraft
+          mkdir -p release-assets stage/linux-x86_64 stage/linux-arm64
+
+          cp daemon/target/x86_64-unknown-linux-gnu/release/statecraft stage/linux-x86_64/statecraft
+          cp -R dist-local-linux-x64 stage/linux-x86_64/local
+          tar -C stage/linux-x86_64 -czf release-assets/statecraft-linux-x86_64.tar.gz statecraft local
+
+          cp daemon/target/aarch64-unknown-linux-gnu/release/statecraft stage/linux-arm64/statecraft
+          cp -R dist-local-linux-arm64 stage/linux-arm64/local
+          tar -C stage/linux-arm64 -czf release-assets/statecraft-linux-arm64.tar.gz statecraft local
 
       - name: Upload Linux CLI artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -108,8 +138,9 @@ jobs:
           set -euo pipefail
           CARGO_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' daemon/Cargo.toml | head -n 1)"
           TAURI_VER="$(node -p 'require("./daemon/tray/src-tauri/tauri.conf.json").version')"
-          if [[ "$CARGO_VER" != "$TAURI_VER" ]]; then
-            echo "::error::daemon/Cargo.toml ($CARGO_VER) disagrees with tauri.conf.json ($TAURI_VER)"
+          PKG_VER="$(node -p 'require("./package.json").version')"
+          if [[ "$CARGO_VER" != "$TAURI_VER" || "$CARGO_VER" != "$PKG_VER" ]]; then
+            echo "::error::Version mismatch across daemon/Cargo.toml ($CARGO_VER), tauri.conf.json ($TAURI_VER) and package.json ($PKG_VER)"
             exit 1
           fi
           if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
@@ -144,11 +175,12 @@ jobs:
           npm ci --no-audit --no-fund
           npm --prefix daemon/tray ci --no-audit --no-fund
 
-      - name: Build local stack bundle and fetch bundled Node runtime
+      - name: Build local stack bundles and fetch bundled Node runtime
         env:
           STATECRAFT_VERSION: ${{ env.VERSION }}
         run: |
           npm run build:local
+          node scripts/local/build.mjs --from dist-local --out dist-local-darwin-x64 --os darwin --cpu x64
           node scripts/local/fetch-node.mjs --platform darwin-arm64
 
       - name: Build macOS CLI binaries
@@ -235,7 +267,7 @@ jobs:
                   -s "$APPLE_SIGNING_IDENTITY" "$f"
               fi
             fi
-          done < <(find dist-local daemon/tray/node-runtime -type f -print0)
+          done < <(find dist-local dist-local-darwin-x64 daemon/tray/node-runtime -type f -print0)
 
           for bin in \
             daemon/target/aarch64-apple-darwin/release/statecraft \
@@ -247,9 +279,15 @@ jobs:
       - name: Package macOS CLI archives
         run: |
           set -euo pipefail
-          mkdir -p release-assets
-          tar -C daemon/target/aarch64-apple-darwin/release -czf release-assets/statecraft-darwin-arm64.tar.gz statecraft
-          tar -C daemon/target/x86_64-apple-darwin/release -czf release-assets/statecraft-darwin-x64.tar.gz statecraft
+          mkdir -p release-assets stage/darwin-arm64 stage/darwin-x64
+
+          cp daemon/target/aarch64-apple-darwin/release/statecraft stage/darwin-arm64/statecraft
+          cp -R dist-local stage/darwin-arm64/local
+          tar -C stage/darwin-arm64 -czf release-assets/statecraft-darwin-arm64.tar.gz statecraft local
+
+          cp daemon/target/x86_64-apple-darwin/release/statecraft stage/darwin-x64/statecraft
+          cp -R dist-local-darwin-x64 stage/darwin-x64/local
+          tar -C stage/darwin-x64 -czf release-assets/statecraft-darwin-x64.tar.gz statecraft local
 
       - name: Build, sign and notarise macOS desktop app
         working-directory: daemon/tray

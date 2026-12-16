@@ -1,16 +1,16 @@
-# Statecraft Trace — browser extension (Phase 2 of #225)
+# Statecraft Trace — browser extension
 
 Capture any live web page **in the user's own browser** and rebuild it as a
 frame in their Statecraft design system — your components and `var(--…)`
-tokens, not a clone of the source's look. This is the Phase-2 client-side
-capture path for **Trace** (issue #225); Phase 1 is the in-editor Trace modal
-(server-side headless capture / pasted HTML).
+tokens, not a clone of the source's look. This is the client-side capture path
+for **Trace**, complementing the in-editor Trace modal (server-side headless
+capture and pasted HTML).
 
 Because capture happens in the user's real browser, it natively handles
 **logged-in / private pages**, resolves **real computed styles** (external
 stylesheets, media queries, CSS variables), and needs **no server-side
-Chromium**. The capture is fed to the *same* extract agent as Phase 1 via a new
-`kind: 'client'` trace run (`convex/traceRuns.ts`).
+Chromium**. The capture is fed to the same extract agent as in-editor Trace via
+a `kind: 'client'` trace run (`convex/traceRuns.ts`).
 
 ## How it works
 
@@ -96,7 +96,7 @@ Two deliberate departures from the app, both documented at their call site:
   Add-on* → select `extension/dist/firefox/manifest.json`.
 
 The `/auth/extension` handoff page must be deployed to `SITE_URL` for sign-in to
-work, and the backend must have the Trace Phase-1 pipeline (`traceRuns`).
+work, and the backend must include the Trace pipeline (`traceRuns`).
 
 ## Layout
 
@@ -152,7 +152,7 @@ artifacts CI uploads, in `dist/`.
 ### Why `vendor/` is committed
 
 AMO review means a human rebuilds the extension from a source archive and diffs
-the result against what we uploaded; a byte of drift is a rejection. So the two
+the result against the uploaded package; a byte of drift is a rejection. So the two
 build inputs that originate outside this folder — the app's token CSS and the
 four webfonts — are committed under `vendor/` rather than read from the repo
 root or fetched per-build. `build.mjs` re-copies the CSS on every build, and CI
@@ -160,7 +160,7 @@ fails if the committed copy is stale.
 
 `REVIEWERS.md` ships inside the source archive and carries the build
 instructions. `extension-ci.yml` runs that same rebuild-and-diff on every PR, so
-the check that decides the AMO submission runs long before we submit.
+the check that decides the AMO submission runs before every release.
 
 ### Store metadata
 

@@ -14,6 +14,9 @@ Install dependencies from the repo root:
 
 ```sh
 npm ci
+npm --prefix services/journey-worker ci
+npm --prefix services/relay ci
+npm --prefix daemon/tray ci
 ```
 
 Build the CLI. The worker calls it to build design systems:
@@ -71,31 +74,28 @@ to a deployment replaces the functions that are already there.
 
 ## Check your change
 
-There is no test framework for the TypeScript code. Run all four type checks:
+Run the full check suite from the repository root:
 
 ```sh
-npx tsc --noEmit -p tsconfig.app.json                       # src and convex
+npm run check
+```
+
+`npm run check` runs ESLint, all six TypeScript checks, the TypeScript test
+suite, the repository guard scripts, and the Rust tests together.
+
+To run individual checks while working:
+
+```sh
+npx tsc -b                                                  # src, convex and vite.config.ts
 npx tsc --noEmit -p convex/tsconfig.json                    # convex
-npx tsc --noEmit -p services/journey-worker/tsconfig.json   # worker
-npx tsc --noEmit -p services/relay/tsconfig.json            # relay
+npx tsc --noEmit -p services/journey-worker/tsconfig.json   # worker (pass --noEmit)
+npx tsc --noEmit -p services/build-driver/tsconfig.json     # build driver
+npx tsc --noEmit -p services/relay/tsconfig.json            # folder relay
+npx tsc --noEmit -p daemon/tray/tsconfig.json               # desktop app UI
+npm test                                                    # Node test runner (tsx --test)
+npm run lint                                                # ESLint
+npm run check-rust                                          # cargo test (core, CLI, and tray on macOS)
 ```
-
-The worker and relay need `npm ci` in their own folders first.
-
-Do not use `npx tsc -p tsconfig.json`. The root config has no files, so it
-checks nothing. Do not use `tsc -b` on its own. It writes `.js` files into
-`convex/`.
-
-Then:
-
-```sh
-npm run lint
-(cd daemon && cargo build --workspace)
-npm run check-rust   # cargo test for the sync core, CLI and desktop app
-```
-
-`npm run check` runs lint, type checks, the repository guards and the Rust
-tests together.
 
 ## Pull requests
 
@@ -108,22 +108,6 @@ tests together.
 
 Report security problems privately. Do not open a pull request or issue for
 them. See [`SECURITY.md`](./SECURITY.md).
-
-## Publish the Railway template
-
-The **Deploy on Railway** button in `README.md` opens a Railway template. To
-publish a new one:
-
-1. Create a Railway project with the `statecraft` and `canvas` services, set up
-   as [`deploy/railway/README.md`](deploy/railway/README.md) describes (leave `SIGN_UP_EMAILS` and
-   `ANTHROPIC_API_KEY` as optional template prompts).
-2. In Railway **Project Settings -> Convert to Template** (or **Workspace
-   Settings -> Templates -> New Template**), publish the template and copy its
-   template URL (`https://railway.com/new/template/<TEMPLATE_ID>`).
-3. Add the badge to `README.md`:
-   ```markdown
-   [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/<TEMPLATE_ID>)
-   ```
 
 ## Developer Certificate of Origin
 

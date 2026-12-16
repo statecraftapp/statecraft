@@ -53,8 +53,8 @@ function resolve(action, dir, env = {}) {
 
 const MANIFEST = 'build:\n  entry: src/index.ts\n  framework: react\n';
 
-test('each action has the same copy of the toolchain scripts', () => {
-  for (const file of ['resolve-toolchain.sh', 'read-toolchain.cjs']) {
+test('each action has the same copy of the toolchain and CLI install scripts', () => {
+  for (const file of ['resolve-toolchain.sh', 'read-toolchain.cjs', 'install-cli.sh']) {
     const [a, b] = COPIES.map((c) => fs.readFileSync(path.join(actions, c, 'scripts', file), 'utf8'));
     assert.equal(a, b, `${file} differs between the actions`);
   }

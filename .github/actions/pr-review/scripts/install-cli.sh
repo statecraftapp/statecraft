@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# NOTE: keep in sync with `.github/actions/publish/scripts/install-cli.sh`.
+# NOTE: keep `.github/actions/{publish,pr-review}/scripts/install-cli.sh` in sync.
 #
 # Download the `statecraft` CLI binary onto the runner, verify its SHA-256
 # checksum against `SHA256SUMS.txt` from the release, and put it on PATH.
@@ -49,7 +49,8 @@ if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
   exit 1
 fi
 
-tar -xzf "$DEST_DIR/$ASSET" -C "$DEST_DIR"
+# CI actions need only the CLI binary, not the bundled `local/` stack.
+tar -xzf "$DEST_DIR/$ASSET" -C "$DEST_DIR" statecraft
 rm -f "$DEST_DIR/$ASSET" "$DEST_DIR/SHA256SUMS.txt"
 chmod +x "$DEST_DIR/statecraft"
 

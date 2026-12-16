@@ -13,7 +13,7 @@
 //   backend.lock.json    the pinned backend binary and its digests
 //   manifest.json        version + functionsHash
 //
-// Usage: node scripts/local/build.mjs [--out DIR] [--skip-web] [--skip-worker]
+// Usage: node scripts/local/build.mjs [--out DIR] [--from DIR] [--os OS] [--cpu CPU] [--skip-web] [--skip-worker]
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
@@ -31,8 +31,23 @@ const repo = path.resolve(here, '../..');
 
 const args = process.argv.slice(2);
 const flag = (name) => args.includes(name);
-const outIdx = args.indexOf('--out');
-const out = path.resolve(outIdx >= 0 ? args[outIdx + 1] : path.join(repo, 'dist-local'));
+function argValue(name) {
+  const idx = args.indexOf(name);
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  if (!val || val.startsWith('--')) {
+    throw new Error(`${name} requires a value`);
+  }
+  return val;
+}
+const outArg = argValue('--out');
+const out = path.resolve(outArg ?? path.join(repo, 'dist-local'));
+const fromArg = argValue('--from');
+const fromBundle = fromArg ? path.resolve(fromArg) : undefined;
+const explicitOs = argValue('--os');
+const explicitCpu = argValue('--cpu');
+const targetOs = explicitOs ?? process.platform;
+const targetCpu = explicitCpu ?? process.arch;
 
 function step(msg) {
   process.stderr.write(`\n▸ ${msg}\n`);
@@ -148,8 +163,9 @@ async function buildFunctions() {
 // same relative paths, so the worker's imports that reach out of its package
 // (convex/_generated, scripts/, src/adapters) resolve as they do in the repo.
 // scripts/check-worker-image-files.mjs checks the list covers them.
-function buildWorker() {
-  step('Staging the agent worker');
+function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {}) {
+  const crossPlatform = workerOs !== process.platform || workerCpu !== process.arch;
+  step(`Staging the agent worker (${workerOs}-${workerCpu})`);
   const listed = JSON.parse(
     fs.readFileSync(path.join(repo, 'services/journey-worker/bundle-files.json'), 'utf8'),
   ).paths;
@@ -181,26 +197,47 @@ function buildWorker() {
   // through jsdom either way. PATH drops every node_modules/.bin, because
   // `npm run` puts the repo's own (different) esbuild first and esbuild's
   // install script validates whichever binary it finds.
+  // When cross-staging for another OS or CPU, `--os`/`--cpu` select the target
+  // optional dependencies and `--ignore-scripts` skips host-arch postinstall
+  // checks in esbuild.
   const cleanPath = (process.env.PATH ?? '')
     .split(path.delimiter)
     .filter((d) => !d.includes(`${path.sep}node_modules${path.sep}.bin`))
     .join(path.delimiter);
-  run('npm', ['ci', '--no-audit', '--no-fund'], {
+  const npmArgs = ['ci', '--no-audit', '--no-fund'];
+  if (explicitOs || explicitCpu || crossPlatform) {
+    npmArgs.push(`--os=${workerOs}`, `--cpu=${workerCpu}`);
+  }
+  if (crossPlatform) {
+    npmArgs.push('--ignore-scripts');
+  }
+  run('npm', npmArgs, {
     cwd: root,
     env: { ...process.env, PATH: cleanPath, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' },
   });
+  const expectedEsbuild = path.join(root, 'node_modules', '@esbuild', `${workerOs}-${workerCpu}`);
+  if (!fs.existsSync(expectedEsbuild)) {
+    throw new Error(`Expected target esbuild package missing after npm ci: ${expectedEsbuild}`);
+  }
   // npm's `.bin` folders are the only symlinks left, and nothing uses them:
   // the launcher starts the worker with `node --import tsx`, which resolves
-  // the package, not the shim.
-  const dropBins = (dir) => {
+  // the package, not the shim. Also ensure native `@esbuild/*/bin/esbuild`
+  // binaries carry executable permissions when `--ignore-scripts` is used.
+  const finalizeModules = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const full = path.join(dir, entry.name);
-      if (entry.name === '.bin') fs.rmSync(full, { recursive: true, force: true });
-      else if (entry.name === 'node_modules' || full.includes(`${path.sep}node_modules${path.sep}`)) dropBins(full);
+      if (entry.name === '.bin') {
+        fs.rmSync(full, { recursive: true, force: true });
+      } else if (workerOs !== 'win32' && path.basename(dir) === '@esbuild') {
+        const bin = path.join(full, 'bin', 'esbuild');
+        if (fs.existsSync(bin)) fs.chmodSync(bin, 0o755);
+      } else if (entry.name === 'node_modules' || full.includes(`${path.sep}node_modules${path.sep}`)) {
+        finalizeModules(full);
+      }
     }
   };
-  dropBins(path.join(root, 'node_modules'));
+  finalizeModules(path.join(root, 'node_modules'));
 }
 
 async function buildRelay() {
@@ -246,8 +283,33 @@ function version() {
   }
 }
 
+function copySharedFromBundle(baseDir) {
+  if (baseDir === out) {
+    throw new Error('--from and --out must point to different directories');
+  }
+  if (!fs.existsSync(path.join(baseDir, 'stack.mjs')) || !fs.existsSync(path.join(baseDir, 'manifest.json'))) {
+    throw new Error(`--from ${baseDir} is not a built local bundle (missing stack.mjs or manifest.json)`);
+  }
+  step(`Copying platform-independent bundle assets from ${baseDir}`);
+  for (const dir of ['editor', 'canvas', 'functions', 'relay']) {
+    const src = path.join(baseDir, dir);
+    const dst = path.join(out, dir);
+    fs.rmSync(dst, { recursive: true, force: true });
+    if (fs.existsSync(src)) copyDir(src, dst);
+  }
+  for (const file of ['stack.mjs', 'backend.lock.json', 'exit-with-parent.mjs', 'manifest.json']) {
+    fs.copyFileSync(path.join(baseDir, file), path.join(out, file));
+  }
+}
+
 async function main() {
   fs.mkdirSync(out, { recursive: true });
+  if (fromBundle) {
+    copySharedFromBundle(fromBundle);
+    if (!flag('--skip-worker')) buildWorker();
+    step(`Done: ${out}`);
+    return;
+  }
   if (!flag('--skip-web')) await buildWeb();
   const functionsHash = await buildFunctions();
   if (!flag('--skip-worker')) buildWorker();

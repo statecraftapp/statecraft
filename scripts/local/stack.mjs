@@ -4,7 +4,7 @@
 //
 // It starts and supervises the whole product:
 //
-//   convex-local-backend   Convex's open-source backend (SQLite + files on disk)
+//   convex-local-backend   Convex's source-available backend (SQLite + files on disk)
 //   worker                 services/journey-worker, polling for agent runs
 //   relay                  services/relay, for folder imports (team server
 //                          only; on one machine the worker reads the folder)

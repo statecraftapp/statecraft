@@ -1,4 +1,4 @@
-// Statecraft folder-import relay (issue #223).
+// Statecraft folder-import relay.
 //
 // The daemon on the user's machine dials OUT and the worker may run somewhere
 // else, so neither can connect to the other directly. This tiny
@@ -37,7 +37,7 @@ const HOST = process.env.HOST || undefined;
 // Convex HTTP Actions origin (the `.site` domain), e.g.
 // https://<deployment>.convex.site — where /api/folder-relay/verify lives.
 const CONVEX_SITE_URL = (process.env.CONVEX_SITE_URL ?? '').replace(/\/+$/, '');
-// How long a first-arriving side waits for its peer before we give up and
+// How long a first-arriving side waits for its peer before giving up and
 // close it. The daemon usually connects a beat before the worker (it kicks the
 // serve loop right after creating the run), but the worker can take a little
 // while to claim the run.
@@ -139,7 +139,7 @@ wss.on('connection', (ws, req) => {
     req.socket.remoteAddress ||
     'unknown';
 
-  // Global + per-IP admission control BEFORE we do any work (esp. the Convex
+  // Global + per-IP admission control BEFORE doing any work (esp. the Convex
   // verify fetch each socket triggers).
   if (openSockets >= MAX_TOTAL_SOCKETS) {
     return closeWith(ws, 'relay at capacity');

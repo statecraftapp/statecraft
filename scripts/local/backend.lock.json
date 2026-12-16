@@ -1,5 +1,5 @@
 {
-  "//": "The Convex open-source backend the local stack runs. Pinned, and verified by sha256 before it is ever executed. Digests are GitHub's own release-asset digests (`gh api repos/get-convex/convex-backend/releases/tags/<tag> --jq '.assets[] | {name, digest}'`). Bump the tag and all five digests together.",
+  "//": "The Convex source-available backend the local stack runs. Pinned, and verified by sha256 before it is ever executed. Digests are GitHub's own release-asset digests (`gh api repos/get-convex/convex-backend/releases/tags/<tag> --jq '.assets[] | {name, digest}'`). Bump the tag and all five digests together.",
   "repo": "get-convex/convex-backend",
   "tag": "precompiled-2026-11-21-cf39368",
   "assets": {
