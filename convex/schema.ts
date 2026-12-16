@@ -214,11 +214,23 @@ export default defineSchema({
     // rows from daemons older than this field.
     machineId: v.optional(v.string()),
     devServer: v.object({
-      origin: v.string(),
-      entry: v.string(),
-      peers: v.array(v.object({ specifier: v.string(), path: v.string() })),
-      preambles: v.array(v.string()),
+      // Absent on rows written before status existed, which were always running.
+      status: v.optional(v.union(v.literal('running'), v.literal('failed'))),
+      origin: v.optional(v.string()),
+      entry: v.optional(v.string()),
+      peers: v.optional(v.array(v.object({ specifier: v.string(), path: v.string() }))),
+      preambles: v.optional(v.array(v.string())),
       startedAtMs: v.number(),
+      error: v.optional(
+        v.object({
+          title: v.string(),
+          detail: v.string(),
+          suggestion: v.optional(v.string()),
+        }),
+      ),
+      warnings: v.optional(
+        v.array(v.object({ code: v.string(), message: v.string() })),
+      ),
     }),
   })
     .index('by_design_system_user', ['designSystemId', 'userId', 'machineId'])
@@ -509,16 +521,28 @@ export default defineSchema({
     // when no dev server is running.
     devServer: v.optional(
       v.object({
-        origin: v.string(),
-        entry: v.string(),
-        peers: v.array(v.object({ specifier: v.string(), path: v.string() })),
-        preambles: v.array(v.string()),
+        // Absent on rows written before status existed, which were always running.
+        status: v.optional(v.union(v.literal('running'), v.literal('failed'))),
+        origin: v.optional(v.string()),
+        entry: v.optional(v.string()),
+        peers: v.optional(v.array(v.object({ specifier: v.string(), path: v.string() }))),
+        preambles: v.optional(v.array(v.string())),
         startedAtMs: v.number(),
         // Set when a team server runs the dev server. Browsers reach it at
         // this signed path on the canvas address, through the server's proxy,
         // and `origin` is the loopback address only the proxy can reach. See
         // `lib/devServerAccess.ts`.
         basePath: v.optional(v.string()),
+        error: v.optional(
+          v.object({
+            title: v.string(),
+            detail: v.string(),
+            suggestion: v.optional(v.string()),
+          }),
+        ),
+        warnings: v.optional(
+          v.array(v.object({ code: v.string(), message: v.string() })),
+        ),
       }),
     ),
     // The latest "Update from repo" request. The team server's worker fetches

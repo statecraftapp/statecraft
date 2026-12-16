@@ -85,17 +85,41 @@ export function keptSettingsAdded(withAll: Record<string, any>, withKept: Record
   return settings;
 }
 
+function safeConfigFn(fn: (...args: unknown[]) => unknown): (...args: unknown[]) => unknown {
+  return function (this: unknown, ...args: unknown[]) {
+    try {
+      const out = fn.apply(this, args);
+      if (out && typeof (out as Promise<unknown>).then === 'function') {
+        return (out as Promise<unknown>).catch(() => undefined);
+      }
+      return out;
+    } catch {
+      return undefined;
+    }
+  };
+}
+
 /**
  * A copy of the plugin with only the hook that decides config. Its later
  * hooks, such as `configResolved` and `buildStart`, can write files or start
- * servers, which an excluded plugin must not do.
+ * servers, which an excluded plugin must not do. When `guardErrors` is true,
+ * a throwing `config` hook on an excluded plugin is ignored rather than
+ * aborting config extraction for the remaining plugins.
  */
-export function configHookOnly(plugin: Record<string, unknown>): Record<string, unknown> {
+export function configHookOnly(plugin: Record<string, unknown>, guardErrors = false): Record<string, unknown> {
   const copy: Record<string, unknown> = { ...plugin };
   for (const [key, value] of Object.entries(copy)) {
     if (key === 'config' || key === 'apply') continue;
     const hook = typeof value === 'function' || (!!value && typeof value === 'object' && typeof (value as { handler?: unknown }).handler === 'function');
     if (hook) delete copy[key];
+  }
+  if (guardErrors && copy.config) {
+    if (typeof copy.config === 'function') {
+      copy.config = safeConfigFn(copy.config as (...args: unknown[]) => unknown);
+    } else if (typeof copy.config === 'object' && typeof (copy.config as { handler?: unknown }).handler === 'function') {
+      const obj = copy.config as { handler: (...args: unknown[]) => unknown };
+      copy.config = { ...obj, handler: safeConfigFn(obj.handler) };
+    }
   }
   return copy;
 }
@@ -196,7 +220,7 @@ export async function readExcludedSettings(input: DriverInput): Promise<Record<s
     const root = user.root ? path.resolve(configDir, user.root) : configDir;
     const plugins = (await flattenPlugins(user.plugins))
       .filter((p) => keepExcluded || !isExcluded(input.pluginExclude, p?.name))
-      .map(configHookOnly);
+      .map((p) => configHookOnly(p, keepExcluded && isExcluded(input.pluginExclude, p?.name)));
     return vite.resolveConfig({ ...user, configFile: false, root, plugins, logLevel: 'silent' }, 'build', 'production', 'production');
   };
   return keptSettingsAdded(await resolve(true), await resolve(false));
@@ -214,7 +238,12 @@ export interface ExcludedSettings {
  * config comes from another tool such as Nuxt, which the child cannot load.
  * Runs the driver itself again in its third mode.
  */
-export function excludedPluginSettings(input: DriverInput, anyExcluded: boolean, fromOtherTool: boolean): ExcludedSettings | null {
+export function excludedPluginSettings(
+  input: DriverInput,
+  anyExcluded: boolean,
+  fromOtherTool: boolean,
+  target: 'build' | 'dev server' = 'build',
+): ExcludedSettings | null {
   if (fromOtherTool || !anyExcluded) return null;
   mkdirSync(input.scratch, { recursive: true });
   const inputFile = path.join(input.scratch, 'statecraft-excluded-settings-input.json');
@@ -235,7 +264,7 @@ export function excludedPluginSettings(input: DriverInput, anyExcluded: boolean,
         (r.error ? String(r.error.message) : r.status === 0 ? 'a config hook never finished' : `it stopped with exit code ${r.status}`));
     return {
       settings: null,
-      note: `Could not read the config settings that excluded plugins add, so the build goes without them: ${why}`,
+      note: `Could not read the config settings that excluded plugins add, so the ${target} goes without them: ${why}`,
     };
   }
   const settings = v8.deserialize(Buffer.from(found[1], 'base64')) as Record<string, unknown>;

@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { TranslatedError } from "../utils/errorMessages";
 import type { SharedBuildFailure } from "../../convex/lib/buildFailure";
+import type { DevServerNotice } from "../../convex/lib/devServerAccess";
 import { useMutation, useQuery } from "convex/react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { api } from "../../convex/_generated/api";
@@ -68,6 +69,7 @@ export type SlimDesignSystemRow = {
   buildFailure?: SharedBuildFailure | null;
   devServerStartedAtMs?: number;
   personalDevServerStartedAtMs?: number;
+  devServerNotice?: DevServerNotice | null;
 };
 
 /** A slim row with its bodies joined back on: what the YAML editor edits. */

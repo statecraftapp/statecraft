@@ -223,11 +223,11 @@ pub(super) struct DriverInput<'a> {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct DriverErrorBody {
-    title: String,
-    detail: String,
+pub(super) struct DriverErrorBody {
+    pub(super) title: String,
+    pub(super) detail: String,
     #[serde(default)]
-    suggestion: Option<String>,
+    pub(super) suggestion: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -254,21 +254,21 @@ pub struct DriverSuccess {
 
 /// What the driver reports with a failed build, besides the error.
 #[derive(Debug, Default)]
-struct FailureExtras {
+pub(super) struct FailureExtras {
     /// Warnings the driver found before the build failed.
-    warnings: Vec<BuildWarning>,
+    pub(super) warnings: Vec<BuildWarning>,
     /// Names of the plugins from the user's config, when the driver read them.
-    plugins: Vec<String>,
+    pub(super) plugins: Vec<String>,
 }
 
 #[derive(Debug)]
-enum DriverResult {
+pub(super) enum DriverResult {
     Success(DriverSuccess),
     Failure(DriverErrorBody, FailureExtras),
 }
 
 /// Find the line the driver printed its result on.
-fn parse_result(stdout: &str) -> Option<DriverResult> {
+pub(super) fn parse_result(stdout: &str) -> Option<DriverResult> {
     stdout
         .lines()
         .rev()

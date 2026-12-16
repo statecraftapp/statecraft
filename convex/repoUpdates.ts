@@ -23,7 +23,7 @@ import { requireServiceToken, peekServiceToken, normalizeBearer } from './servic
 import { throwAppError } from './lib/appErrors';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
-import { DEV_SERVER_SHAPE, signedDevServerPath } from './lib/devServerAccess';
+import { DEV_SERVER_SHAPE, cleanDevServer, signedDevServerPath } from './lib/devServerAccess';
 import { localModeHostingCleanup, queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 
@@ -199,7 +199,9 @@ export const finishRepoUpdate = mutation({
         commit: args.commit ?? row.repoUpdate.commit,
         error: args.ok ? undefined : (args.error ?? 'The update failed.'),
       },
-      ...(args.devServer !== undefined ? { devServer: args.devServer ?? undefined } : {}),
+      ...(args.devServer !== undefined
+        ? { devServer: args.devServer ? cleanDevServer(args.devServer) : undefined }
+        : {}),
     });
   },
 });
@@ -325,6 +327,8 @@ export const setHostedDevServer = mutation({
     // reconcile stops it.
     const connected = row.repoSource?.kind === 'github' || row.repoSource?.kind === 'git';
     if (devServer && !connected) return;
-    await ctx.db.patch(designSystemId, { devServer: devServer ?? undefined });
+    await ctx.db.patch(designSystemId, {
+      devServer: devServer ? cleanDevServer(devServer) : undefined,
+    });
   },
 });

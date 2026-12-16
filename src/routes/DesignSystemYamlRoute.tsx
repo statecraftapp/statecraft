@@ -15,6 +15,7 @@ import { useDesignSystem } from "../store/DesignSystemContext";
 import type { CustomRow } from "./DesignSystemsRoute";
 import { Button, Callout, Card, Heading, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
 import { LatestBuildFailedCallout } from "../components/LatestBuildFailedCallout";
+import { DevServerStatusCallout } from "../components/DevServerStatusCallout";
 import { formatDateTime } from "../lib/relativeTime";
 
 // The YAML editor for a single design system. It has its own route
@@ -273,6 +274,14 @@ function DesignSystemEditor({
             failure={buildFailure}
             publishedAtMs={row.publishedBundle?.publishedAt}
             devServer={devServer}
+          />
+        )}
+
+        {row.devServerNotice && (
+          <DevServerStatusCallout
+            notice={row.devServerNotice}
+            personalRunning={row.personalDevServerStartedAtMs !== undefined}
+            teamRunning={row.devServerStartedAtMs !== undefined}
           />
         )}
 

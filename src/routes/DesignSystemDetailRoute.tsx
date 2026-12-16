@@ -14,6 +14,7 @@ import { RepoSourceStatus, RepoUpdateStatus, UpdateFromRepoButton } from '../com
 import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
 import { runtimeConfig } from '../lib/runtimeConfig';
 import { LatestBuildFailedCallout } from '../components/LatestBuildFailedCallout';
+import { DevServerStatusCallout } from '../components/DevServerStatusCallout';
 import { buildFailureLabel } from '../components/buildFailureText';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
@@ -198,6 +199,16 @@ export function DesignSystemDetailRoute() {
               failure={buildFailure}
               publishedAtMs={publishedAtMs}
               devServer={devServer}
+            />
+          </Stack>
+        )}
+
+        {row.devServerNotice && (
+          <Stack paddingBottom={6}>
+            <DevServerStatusCallout
+              notice={row.devServerNotice}
+              personalRunning={row.personalDevServerStartedAtMs !== undefined}
+              teamRunning={row.devServerStartedAtMs !== undefined}
             />
           </Stack>
         )}

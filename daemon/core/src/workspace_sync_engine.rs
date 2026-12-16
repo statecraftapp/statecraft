@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
-use crate::agent_docs::{ds_reference_md, ds_status_md, write_if_changed};
+use crate::agent_docs::{ds_reference_md, ds_status_md_with_dev_servers, write_if_changed};
 use crate::convex_client::{
     ConvexHttpClient, DesignSystemMeta, DesignSystemStatus, LastBuild, PublishedBundle,
 };
@@ -280,6 +280,8 @@ pub struct WorkspaceSyncEngine {
     /// before clear) stay until the next build's set call overwrites
     /// them.
     build_phase: Arc<Mutex<HashMap<String, BuildPhaseInfo>>>,
+    /// slug -> latest cleaned dev server record on this machine, surfaced in `_status.md`.
+    dev_servers: Arc<Mutex<HashMap<String, crate::importer::dev_server::DevServerRecord>>>,
     /// Optional callback fired after any in-memory mutation that affects
     /// what a UI like the tray would render — build phase changes, status
     /// updates, published-bundle rotations, foreign-publish detections,
@@ -339,6 +341,7 @@ impl WorkspaceSyncEngine {
             )),
             auto_built_slugs: Arc::new(Mutex::new(HashSet::new())),
             build_phase: Arc::new(Mutex::new(HashMap::new())),
+            dev_servers: Arc::new(Mutex::new(HashMap::new())),
             state_change_emitter: OnceLock::new(),
             process_registry: crate::process_registry::BuildProcessRegistry::new(),
             stop_tx,
@@ -476,6 +479,9 @@ impl WorkspaceSyncEngine {
                     _ = sleep(DEV_SERVER_CHECK_INTERVAL) => {
                         dev_engine.supervise_dev_servers().await;
                     }
+                    _ = crate::importer::dev_server::warnings_changed().notified() => {
+                        dev_engine.supervise_dev_servers().await;
+                    }
                     _ = dev_stop.notified() => {
                         break;
                     }
@@ -503,26 +509,54 @@ impl WorkspaceSyncEngine {
     }
 
     async fn handle_dev_server_stop_requests(&self) {
-        for slug in crate::importer::dev_server::handle_stop_requests(&self.workspace_id).await {
+        let stopped = crate::importer::dev_server::handle_stop_requests(&self.workspace_id).await;
+        if stopped.is_empty() {
+            return;
+        }
+        for slug in stopped {
+            self.set_dev_server_snapshot(&slug, None);
             // Frames go back to the published bundle.
             if let Some(known) = self.known_for_slug(&slug) {
-                if let Err(e) = self.client().set_dev_server(&known.id, None, 0.0).await {
+                if let Err(e) = self.client().set_dev_server(&known.id, None).await {
                     warn!("[dev-server] recording that `{slug}` stopped failed: {e:#}");
                 }
             }
         }
+        let _ = self.write_status_md();
     }
 
     async fn supervise_dev_servers(&self) {
         let Some(workspace_folder) = self.ds_folder.parent() else { return };
-        for (slug, info) in crate::importer::dev_server::supervise(&self.workspace_id, workspace_folder).await {
+        let updates = crate::importer::dev_server::supervise(&self.workspace_id, workspace_folder).await;
+        if updates.is_empty() {
+            return;
+        }
+        for (slug, record) in updates {
+            let cleaned = record
+                .as_ref()
+                .map(|r| crate::live_source::build_loop::Shareable::for_build(self, &slug).dev_server_record(r));
+            self.set_dev_server_snapshot(&slug, cleaned.clone());
             let Some(known) = self.known_for_slug(&slug) else { continue };
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as f64)
-                .unwrap_or(0.0);
-            if let Err(e) = self.client().set_dev_server(&known.id, info.as_ref(), now).await {
+            if let Err(e) = self.client().set_dev_server(&known.id, cleaned.as_ref()).await {
                 warn!("[dev-server] recording the dev server for `{slug}` failed: {e:#}");
+                crate::importer::dev_server::mark_warnings_unsent(&self.workspace_id, &slug).await;
+            }
+        }
+        let _ = self.write_status_md();
+    }
+
+    pub(crate) fn set_dev_server_snapshot(
+        &self,
+        slug: &str,
+        record: Option<crate::importer::dev_server::DevServerRecord>,
+    ) {
+        let mut guard = lock_recover(&self.dev_servers);
+        match record {
+            Some(r) => {
+                guard.insert(slug.to_string(), r);
+            }
+            None => {
+                guard.remove(slug);
             }
         }
     }
@@ -534,7 +568,7 @@ impl WorkspaceSyncEngine {
         // go back to the published bundle.
         for slug in crate::importer::dev_server::stop_workspace(&self.workspace_id).await {
             if let Some(known) = self.known_for_slug(&slug) {
-                let _ = self.client().set_dev_server(&known.id, None, 0.0).await;
+                let _ = self.client().set_dev_server(&known.id, None).await;
             }
         }
     }
@@ -1271,7 +1305,8 @@ impl WorkspaceSyncEngine {
     /// story as `write_reference_md`.
     pub fn write_status_md(&self) -> Result<()> {
         let items = self.ds_snapshot();
-        let md = ds_status_md(&items);
+        let dev_servers = lock_recover(&self.dev_servers).clone();
+        let md = ds_status_md_with_dev_servers(&items, &dev_servers);
         let path = self.ds_folder.join("_status.md");
         self.stamp_written(path.clone());
         write_if_changed(&path, &md)?;

@@ -996,30 +996,76 @@ impl ConvexHttpClient {
     }
 
     /// Record, or clear with `None`, the dev server the daemon runs for a
-    /// design system. The canvas reads it to load frames from the server.
+    /// design system. Running records let the canvas load frames from the
+    /// server; failed records and warnings appear on the settings page.
     pub async fn set_dev_server(
         &self,
         design_system_id: &str,
-        info: Option<&crate::importer::dev_server::DevServerInfo>,
-        started_at_ms: f64,
+        record: Option<&crate::importer::dev_server::DevServerRecord>,
     ) -> Result<()> {
-        let dev_server = info.map(|i| {
+        use crate::importer::dev_server::DevServerRecord;
+        let legacy_running = |info: &crate::importer::dev_server::DevServerInfo, started_at_ms: f64| {
             json!({
-                "origin": i.origin,
-                "entry": i.entry,
-                "peers": i.peers.iter().map(|(s, p)| json!({ "specifier": s, "path": p })).collect::<Vec<_>>(),
-                "preambles": i.preambles,
+                "origin": info.origin,
+                "entry": info.entry,
+                "peers": info.peers.iter().map(|(s, p)| json!({ "specifier": s, "path": p })).collect::<Vec<_>>(),
+                "preambles": info.preambles,
                 "startedAtMs": started_at_ms,
             })
+        };
+        let dev_server = record.map(|r| match r {
+            DevServerRecord::Running { info, started_at_ms } => {
+                let mut obj = legacy_running(info, *started_at_ms);
+                // Omit `status` when there are no warnings so older Convex
+                // servers accept clean starts without a retry.
+                if !info.warnings.is_empty() {
+                    obj["status"] = json!("running");
+                    obj["warnings"] = json!(info.warnings);
+                }
+                obj
+            }
+            DevServerRecord::Failed { failure, started_at_ms } => {
+                let mut err = json!({
+                    "title": failure.error.title,
+                    "detail": failure.error.detail,
+                });
+                if let Some(suggestion) = &failure.error.suggestion {
+                    err["suggestion"] = json!(suggestion);
+                }
+                let mut obj = json!({
+                    "status": "failed",
+                    "startedAtMs": started_at_ms,
+                    "error": err,
+                });
+                if !failure.warnings.is_empty() {
+                    obj["warnings"] = json!(failure.warnings);
+                }
+                obj
+            }
         });
-        let mut args = json!({ "designSystemId": design_system_id, "devServer": dev_server });
-        // Without an id the record is shared by all of this person's computers.
-        if let Ok(id) = crate::auth::machine_id() {
-            args["machineId"] = json!(id);
+        let machine_id = crate::auth::machine_id().ok();
+        let make_args = |ds_val: serde_json::Value| {
+            let mut args = json!({ "designSystemId": design_system_id, "devServer": ds_val });
+            if let Some(id) = &machine_id {
+                args["machineId"] = json!(id);
+            }
+            args
+        };
+        match self.mutation("designSystems:setDevServer", make_args(json!(dev_server))).await {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if record.is_some() && (msg.contains("ArgumentValidationError") || msg.contains("Validator error")) {
+                    let fallback = match record {
+                        Some(DevServerRecord::Running { info, started_at_ms }) => json!(legacy_running(info, *started_at_ms)),
+                        _ => serde_json::Value::Null,
+                    };
+                    self.mutation("designSystems:setDevServer", make_args(fallback)).await?;
+                    return Ok(());
+                }
+                Err(err)
+            }
         }
-        self.mutation("designSystems:setDevServer", args)
-        .await?;
-        Ok(())
     }
 
     /// Slim polling target for `statecraft live status --wait`. Returns

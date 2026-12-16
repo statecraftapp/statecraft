@@ -21,7 +21,7 @@ import { importFromRepo, majorOf } from '../resolvePackage';
 import { pickConfig } from '../pickConfig';
 import { loadNextBundler, loadNextConfig } from './nextjs';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
-import { warn } from '../failure';
+import { setUserPlugins, warn } from '../failure';
 import { writeWebpackPackageExports } from '../packageExports';
 import { liveExportFixPlugin } from './webpackLiveExportFix';
 
@@ -184,7 +184,11 @@ export interface PreparedConfig {
   warnings: DriverWarning[];
 }
 
-const pluginName = (p: any): string => String(p?.constructor?.name || p?.name || 'unnamed');
+export const pluginName = (p: any): string => {
+  const ctor = p?.constructor?.name;
+  if (ctor && ctor !== 'Object' && ctor !== 'Function') return String(ctor);
+  return String(p?.name || ctor || 'unnamed');
+};
 
 /**
  * The user's config with Statecraft's output settings. `extraRules` are added
@@ -227,6 +231,7 @@ export function prepareConfig(
     if (excluded(pluginName(p))) dropped.push(pluginName(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName));
 
   // Relative imports in inline sources from the manifest resolve against the
   // repo root, as if the file were there.

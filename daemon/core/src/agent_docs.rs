@@ -747,6 +747,20 @@ pub fn ds_status_md(
         Option<crate::workspace_sync_engine::BuildPhaseInfo>,
     )],
 ) -> String {
+    ds_status_md_with_dev_servers(items, &std::collections::HashMap::new())
+}
+
+pub fn ds_status_md_with_dev_servers(
+    items: &[(
+        String,
+        String,
+        Option<DesignSystemStatus>,
+        Option<crate::convex_client::PublishedBundle>,
+        Option<f64>,
+        Option<crate::workspace_sync_engine::BuildPhaseInfo>,
+    )],
+    dev_servers: &std::collections::HashMap<String, crate::importer::dev_server::DevServerRecord>,
+) -> String {
     let mut out = String::from(GENERATED_HEADER);
     out.push_str(
         "# Design-system validation status\n\n\
@@ -937,6 +951,46 @@ noticed that nothing else will tell you.\n",
                 for w in &s.warnings {
                     let _ = writeln!(out, "- **`{}`** — {}", w.code, w.message);
                 }
+            }
+        }
+
+        if let Some(dev_record) = dev_servers.get(slug) {
+            use crate::importer::dev_server::DevServerRecord;
+            match dev_record {
+                DevServerRecord::Failed { failure, .. } => {
+                    let heading = if failure.error.title == "The dev server stopped" {
+                        "Live editing is off: the dev server stopped"
+                    } else {
+                        "Live editing is off: the dev server did not start"
+                    };
+                    let _ = writeln!(out, "\n### Live dev server\n\n**{heading}.**");
+                    if failure.error.title != "The dev server did not start"
+                        && failure.error.title != "The dev server stopped"
+                        && failure.error.title != "Build failed"
+                    {
+                        let _ = writeln!(out, "\n{}", failure.error.title);
+                    }
+                    if !failure.error.detail.trim().is_empty() {
+                        let _ = writeln!(out, "\n{}", failure.error.detail.trim());
+                    }
+                    if let Some(suggestion) = &failure.error.suggestion {
+                        let _ = writeln!(out, "\n{}", suggestion.trim());
+                    }
+                    for w in &failure.warnings {
+                        let _ = writeln!(out, "- **`{}`** — {}", w.code, w.message);
+                    }
+                }
+                DevServerRecord::Running { info, .. } if !info.warnings.is_empty() => {
+                    let _ = writeln!(
+                        out,
+                        "\n### Live dev server warnings ({})\n",
+                        info.warnings.len(),
+                    );
+                    for w in &info.warnings {
+                        let _ = writeln!(out, "- **`{}`** — {}", w.code, w.message);
+                    }
+                }
+                DevServerRecord::Running { .. } => {}
             }
         }
 
@@ -2322,5 +2376,63 @@ components:
         };
         let md = state_status_md(&[item], 0, true, "jsx");
         assert!(md.contains("No runtime report from a canvas"));
+    }
+
+    #[test]
+    fn ds_status_md_includes_dev_server_failures_and_warnings() {
+        use crate::importer::dev_server::{DevServerError, DevServerFailure, DevServerInfo, DevServerRecord};
+        let ok = DesignSystemStatus {
+            ok: true,
+            phase: "resolver".into(),
+            errors: vec![],
+            warnings: vec![],
+            checked_at: 1_712_000_000_000.0,
+            source: "daemon-watcher".into(),
+            writer_version: None,
+        };
+        let mut dev_servers = std::collections::HashMap::new();
+        dev_servers.insert(
+            "broken-dev".to_string(),
+            DevServerRecord::Failed {
+                failure: DevServerFailure {
+                    error: DevServerError {
+                        title: "The `vite:dts` plugin failed".into(),
+                        detail: "Cannot read tsconfig.json".into(),
+                        suggestion: Some("Add `vite:dts` to `build.pluginFilter.exclude` in statecraft.yaml.".into()),
+                    },
+                    warnings: vec![],
+                },
+                started_at_ms: 1.0,
+            },
+        );
+        dev_servers.insert(
+            "warn-dev".to_string(),
+            DevServerRecord::Running {
+                info: DevServerInfo {
+                    origin: "http://127.0.0.1:5173".into(),
+                    bundler_version: "6.0.0".into(),
+                    entry: "/e.js".into(),
+                    peers: Default::default(),
+                    preambles: vec![],
+                    warnings: vec![crate::importer::BuildWarning::new(
+                        "repo_modified_by_dev_server",
+                        "Wrote src/components.d.ts.",
+                    )],
+                    plugins: vec![],
+                },
+                started_at_ms: 2.0,
+            },
+        );
+        let md = ds_status_md_with_dev_servers(
+            &[
+                ("broken-dev".into(), "name: Broken\nsource:\n  live: true\n".into(), Some(ok.clone()), None, None, None),
+                ("warn-dev".into(), "name: Warn\nsource:\n  live: true\n".into(), Some(ok), None, None, None),
+            ],
+            &dev_servers,
+        );
+        assert!(md.contains("Live editing is off: the dev server did not start"), "{md}");
+        assert!(md.contains("build.pluginFilter.exclude"), "{md}");
+        assert!(md.contains("### Live dev server warnings (1)"), "{md}");
+        assert!(md.contains("repo_modified_by_dev_server"), "{md}");
     }
 }

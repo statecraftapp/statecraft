@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync,
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { checkClassScanner, prepareFrameSources } from './frameSources';
-import { normaliseBase, pruneLiveFrames, SERVE_READY_PREFIX, type ServeInput, type ServeReady } from './serve';
+import { emitServeReady, normaliseBase, pruneLiveFrames, type ServeInput, type ServeReady } from './serve';
 import { addImportHashes, moduleHashes, peersHash, type ModuleHashes } from './liveModules';
 
 const MAX_FRAME_BYTES = 1_000_000;
@@ -332,7 +332,7 @@ export function createLiveServer(opts: LiveServerOptions): LiveServer {
       peers,
       preambles: [`${base}__statecraft/client.js`],
     };
-    process.stdout.write(`\n${SERVE_READY_PREFIX}${JSON.stringify(ready)}\n`);
+    emitServeReady(ready);
 
     const stop = () => {
       clearInterval(keepAlive);

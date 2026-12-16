@@ -3574,6 +3574,16 @@ async fn cmd_local_run_setup_command(target: &SetupTarget, command: &str, cwd: &
     Ok(())
 }
 
+async fn clear_personal_dev_server_when_no_daemon(workspace_id: &str, slug: &str) {
+    if statecraft_sync_core::sync_lock::current_holder().is_some() {
+        return;
+    }
+    let Ok(client) = signed_in_client() else { return };
+    if let Ok(Some(meta)) = client.get_design_system_meta_by_slug(workspace_id, slug).await {
+        let _ = client.set_dev_server(&meta.id, None).await;
+    }
+}
+
 async fn cmd_local_live_unregister(workspace_id: &str, slug: &str) -> Result<()> {
     let outcome = statecraft_sync_core::live_source::manage::unregister_live(workspace_id, slug)?;
     signal_running_sync_daemon();
@@ -3582,6 +3592,7 @@ async fn cmd_local_live_unregister(workspace_id: &str, slug: &str) -> Result<()>
     if let Err(err) = statecraft_sync_core::importer::dev_server::stop_for_removed_source(workspace_id, slug).await {
         eprintln!("{err:#}");
     }
+    clear_personal_dev_server_when_no_daemon(workspace_id, slug).await;
     let out = serde_json::json!({
         "registryRemoved": outcome.registry_removed,
         "repoRoot": outcome.registry_entry.repo_root.display().to_string(),
@@ -8083,6 +8094,7 @@ async fn cmd_local_rm(
         Ok(RemovedSourceStop::StoppedFromRecord) => println!("✓ Stopped its dev server."),
         Err(err) => eprintln!("Warning: {err:#}"),
     }
+    clear_personal_dev_server_when_no_daemon(&entry.workspace_id, &entry.slug).await;
 
     println!();
     println!(
@@ -11424,23 +11436,72 @@ async fn cmd_design_system_serve(
     base: Option<&str>,
     port: Option<u16>,
 ) -> Result<()> {
+    use statecraft_sync_core::importer::dev_server::{DevServerFailure, FAILED_PREFIX, READY_PREFIX, WARNING_PREFIX};
+    use statecraft_sync_core::live_source::build_loop::Shareable;
     use tokio::io::AsyncReadExt;
-    let server = statecraft_sync_core::importer::dev_server::serve_manifest(manifest, slug, design_system_id, base, port)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    println!(
-        "{}{}",
-        statecraft_sync_core::importer::dev_server::READY_PREFIX,
-        serde_json::to_string(&server.info)?
-    );
-    // Run until stopped, or until the parent process closes stdin.
+
+    let shareable = Shareable::for_manifest(manifest);
+    let mut server = match statecraft_sync_core::importer::dev_server::serve_manifest(
+        manifest, slug, design_system_id, base, port,
+    )
+    .await
+    {
+        Ok(server) => server,
+        Err(failure) => {
+            let cleaned = shareable.dev_server_failure(&failure);
+            println!("{FAILED_PREFIX}{}", serde_json::to_string(&cleaned)?);
+            anyhow::bail!("{cleaned}");
+        }
+    };
+    let cleaned_info = shareable.dev_server_info(&server.info);
+    println!("{READY_PREFIX}{}", serde_json::to_string(&cleaned_info)?);
+    let mut warning_rx = server.take_warning_receiver();
+    let mut term_sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    // Run until stopped, until stdin closes, or until the child exits
+    // unexpectedly, forwarding live warnings along the way.
     let mut stdin = tokio::io::stdin();
     let mut buf = [0u8; 64];
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = async { while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {} } => {}
+    loop {
+        tokio::select! {
+            maybe_warning = async {
+                match warning_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => None,
+                }
+            }, if warning_rx.is_some() => {
+                match maybe_warning {
+                    Some(warning) => {
+                        if let Some(cleaned) = shareable.warnings(&[warning]).into_iter().next() {
+                            println!("{WARNING_PREFIX}{}", serde_json::to_string(&cleaned)?);
+                        }
+                    }
+                    None => {
+                        let code = server.wait_until_stopped().await;
+                        let excerpt = server.log_excerpt();
+                        let detail = if excerpt.is_empty() {
+                            format!(
+                                "The dev server exited with code {}.",
+                                code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())
+                            )
+                        } else {
+                            excerpt
+                        };
+                        let cleaned = shareable.dev_server_failure(&DevServerFailure::plain(
+                            "The dev server stopped",
+                            detail,
+                        ));
+                        println!("{FAILED_PREFIX}{}", serde_json::to_string(&cleaned)?);
+                        server.stop_gracefully().await;
+                        anyhow::bail!("{cleaned}");
+                    }
+                }
+            }
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term_sig.recv() => break,
+            _ = async { while matches!(stdin.read(&mut buf).await, Ok(n) if n > 0) {} } => break,
+        }
     }
-    drop(server);
+    server.stop_gracefully().await;
     Ok(())
 }
 

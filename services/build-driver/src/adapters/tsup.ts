@@ -31,7 +31,7 @@ import { pickConfig } from '../pickConfig';
 import { majorOf } from '../resolvePackage';
 import type { ServeInput } from '../serve';
 import { DriverError, TOO_OLD_SUGGESTION, type ClassScanner, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
-import { warn } from '../failure';
+import { setUserPlugins, warn } from '../failure';
 import { vueFlagDefaults } from '../vueFlags';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -218,6 +218,7 @@ export async function prepareTsup(input: DriverInput, user: any, frameFolders: s
     if (input.pluginExclude.includes(pluginName(p))) dropped.push(pluginName(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName));
   const defines: Record<string, string> = {};
   for (const [k, v] of input.defines) defines[k] = v;
 

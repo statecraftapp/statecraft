@@ -363,6 +363,7 @@ pub async fn run_live_build(
             // pointer is intentionally untouched, so last-good keeps serving
             // until the engineer fixes the build.
             engine.clear_build_phase(slug);
+            clear_stale_dev_server_if_not_running(engine, slug, &known.id).await;
             publish_build_status(
                 engine,
                 slug,
@@ -736,7 +737,7 @@ impl Shareable {
     /// For a build of `slug` by `engine`: its repo root, this computer's home
     /// folder, and the secret values the build could have printed. See
     /// [`build_secret_values`].
-    fn for_build(engine: &WorkspaceSyncEngine, slug: &str) -> Self {
+    pub(crate) fn for_build(engine: &WorkspaceSyncEngine, slug: &str) -> Self {
         let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
         let sources = load_sources(&engine.workspace_id, slug).ok();
         let roots: Vec<PathBuf> = sources.iter().map(|(root, _)| root.clone()).collect();
@@ -746,6 +747,36 @@ impl Shareable {
         }
         let mut secrets = build_secret_values(&folders, home.as_deref());
         secrets.extend(engine.client().secret_values());
+        Self::new(&roots, home.as_deref(), secrets)
+    }
+
+    /// For `statecraft design-system serve` against a manifest checkout:
+    /// strips the git checkout root, the manifest folder, `~`, and any
+    /// credential values from the environment, `.env*` and `.npmrc`.
+    pub fn for_manifest(manifest_path: &Path) -> Self {
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf());
+        let manifest_dir = manifest_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let git_top = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&manifest_dir)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let mut roots = Vec::new();
+        if let Some(top) = git_top {
+            roots.push(top);
+        }
+        if !roots.contains(&manifest_dir) {
+            roots.push(manifest_dir.clone());
+        }
+        let secrets = build_secret_values(&roots, home.as_deref());
         Self::new(&roots, home.as_deref(), secrets)
     }
 
@@ -787,6 +818,47 @@ impl Shareable {
             .iter()
             .map(|w| crate::importer::BuildWarning { message: self.text(&w.message), ..w.clone() })
             .collect()
+    }
+
+    pub fn dev_server_info(
+        &self,
+        info: &crate::importer::dev_server::DevServerInfo,
+    ) -> crate::importer::dev_server::DevServerInfo {
+        let mut cleaned = info.clone();
+        cleaned.warnings = self.warnings(&info.warnings);
+        cleaned
+    }
+
+    pub fn dev_server_failure(
+        &self,
+        failure: &crate::importer::dev_server::DevServerFailure,
+    ) -> crate::importer::dev_server::DevServerFailure {
+        use crate::importer::dev_server::{DevServerError, DevServerFailure};
+        DevServerFailure {
+            error: DevServerError {
+                title: self.text(&failure.error.title),
+                detail: self.text(&failure.error.detail),
+                suggestion: failure.error.suggestion.as_deref().map(|s| self.text(s)),
+            },
+            warnings: self.warnings(&failure.warnings),
+        }
+    }
+
+    pub(crate) fn dev_server_record(
+        &self,
+        record: &crate::importer::dev_server::DevServerRecord,
+    ) -> crate::importer::dev_server::DevServerRecord {
+        use crate::importer::dev_server::DevServerRecord;
+        match record {
+            DevServerRecord::Running { info, started_at_ms } => DevServerRecord::Running {
+                info: self.dev_server_info(info),
+                started_at_ms: *started_at_ms,
+            },
+            DevServerRecord::Failed { failure, started_at_ms } => DevServerRecord::Failed {
+                failure: self.dev_server_failure(failure),
+                started_at_ms: *started_at_ms,
+            },
+        }
     }
 }
 
@@ -881,9 +953,21 @@ fn own_build_record(
 /// and the previous build's result no longer reads as current. Nothing is
 /// reported for a slug the server has not acknowledged yet, or for a
 /// built-in row. Returns the error for the caller to return.
+async fn clear_stale_dev_server_if_not_running(
+    engine: &WorkspaceSyncEngine,
+    slug: &str,
+    design_system_id: &str,
+) {
+    if !crate::importer::dev_server::is_running_in_process(&engine.workspace_id, slug).await {
+        engine.set_dev_server_snapshot(slug, None);
+        let _ = engine.client().set_dev_server(design_system_id, None).await;
+    }
+}
+
 async fn report_unusable_manifest(engine: &WorkspaceSyncEngine, slug: &str, err: ImportError) -> BuildError {
     if let Some(known) = engine.known_for_slug(slug).filter(|k| k.builtin_key.is_none()) {
         engine.clear_build_phase(slug);
+        clear_stale_dev_server_if_not_running(engine, slug, &known.id).await;
         if let Err(e) = start_attempt(engine.client(), &known.id).await {
             warn!("[ws:{}] recording lastBuild start for {slug} failed: {e:#}", engine.workspace_id);
         }
@@ -1121,21 +1205,30 @@ async fn ensure_dev_server(
     design_system_id: &str,
     plan: Option<crate::importer::dev_server::ServePlan>,
 ) {
-    use crate::importer::dev_server::{ensure, Ensured};
+    use crate::importer::dev_server::{ensure, DevServerRecord, Ensured};
     let update = match ensure(&engine.workspace_id, slug, plan).await {
         Ok(Ensured::Unchanged) => return,
-        Ok(Ensured::Started(info)) => {
-            tracing::info!("[dev-server] `{slug}` running at {}", info.origin);
-            Some(info)
+        Ok(Ensured::Started(record)) => {
+            if let DevServerRecord::Running { info, .. } = &record {
+                tracing::info!("[dev-server] `{slug}` running at {}", info.origin);
+            }
+            Some(record)
         }
         Ok(Ensured::Stopped) => None,
-        Err(e) => {
-            warn!("[dev-server] `{slug}` did not start: {e}");
-            None
+        Err(failure) => {
+            warn!("[dev-server] `{slug}` did not start: {failure}");
+            Some(DevServerRecord::Failed {
+                failure,
+                started_at_ms: now_ms(),
+            })
         }
     };
-    if let Err(e) = engine.client().set_dev_server(design_system_id, update.as_ref(), now_ms()).await {
+    let cleaned = update.as_ref().map(|r| Shareable::for_build(engine, slug).dev_server_record(r));
+    engine.set_dev_server_snapshot(slug, cleaned.clone());
+    let _ = engine.write_status_md();
+    if let Err(e) = engine.client().set_dev_server(design_system_id, cleaned.as_ref()).await {
         warn!("[dev-server] recording the dev server for `{slug}` failed: {e:#}");
+        crate::importer::dev_server::mark_warnings_unsent(&engine.workspace_id, slug).await;
     }
 }
 

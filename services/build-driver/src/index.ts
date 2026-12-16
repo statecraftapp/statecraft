@@ -9,7 +9,7 @@
 // Exit codes: 0 when the build succeeds, 1 when it fails.
 
 import { readFileSync, rmSync } from 'node:fs';
-import { failureResult, takeWarnings, userPluginNames } from './failure';
+import { failureResult, takeWarnings, userPluginNames, warn } from './failure';
 import { buildWithVite } from './adapters/vite';
 import { buildWithWebpack } from './adapters/webpack';
 import { buildWithAstro, serveWithAstro } from './adapters/astro';
@@ -18,7 +18,8 @@ import { buildWithRollup, serveWithRollup } from './adapters/rollup';
 import { buildWithTsdown, serveWithTsdown } from './adapters/tsdown';
 import { buildWithTsup, serveWithTsup } from './adapters/tsup';
 import { serveWithWebpack } from './serveWebpack';
-import { serveWithVite, type ServeInput } from './serve';
+import { registerServeReadyHook, SERVE_WARNING_PREFIX, serveWithVite, type ServeInput } from './serve';
+import { watchServeRepoWrites, type ServeRepoWriteWatcher } from './repoWrites';
 import path from 'node:path';
 import { tailwindWarning } from './tailwindCheck';
 import { checkClassScanner, classScannerNotes } from './frameSources';
@@ -31,6 +32,7 @@ import { PACKAGE_EXPORTS_FILE } from './packageExports';
 const RESULT_PREFIX = 'STATECRAFT_BUILD_RESULT ';
 
 let commandLine: CommandLine | null = null;
+let serveRepoWrites: ServeRepoWriteWatcher | null = null;
 
 /** The suggestion, with a line naming repo files that read the command line. */
 function withArgvNote(suggestion: string | undefined): string | undefined {
@@ -42,18 +44,44 @@ function withArgvNote(suggestion: string | undefined): string | undefined {
 async function main(): Promise<DriverResult> {
   // The daemon passes the path of a JSON file. Without one, read stdin.
   const inputPath = process.argv[2];
+  const mode = process.argv[3];
   const input = withRealFolders(JSON.parse(readFileSync(inputPath ?? 0, 'utf8')) as DriverInput);
   styles = input.styles ?? [];
   // Logs from the user's bundler must not mix with the result line.
   console.log = console.error;
   console.info = console.error;
-  if (process.argv[3] === EXCLUDED_SETTINGS_MODE) return printExcludedSettings(input);
   const bundler = input.bundler;
-  const serve = process.argv[3] === 'serve';
-  commandLine = setCommandLine(bundlerCommand(bundler, serve, input), input.bundlerArgs ?? [], input.configRoot, input.repoRoot);
+  const serve = mode === 'serve';
+  commandLine = setCommandLine(
+    bundlerCommand(mode === EXCLUDED_SETTINGS_MODE ? 'vite' : bundler, serve, input),
+    input.bundlerArgs ?? [],
+    input.configRoot,
+    input.repoRoot,
+  );
+  if (mode === EXCLUDED_SETTINGS_MODE) return printExcludedSettings(input);
   if (serve) {
-    // Reads are reported by builds only. A server runs until stopped.
-    commandLine.stop();
+    // Exit if the parent closes stdin before the server reaches ready and
+    // installs its own shutdown listener.
+    let serverReady = false;
+    const earlyStdinStop = () => {
+      if (!serverReady) process.exit(0);
+    };
+    process.stdin.on('end', earlyStdinStop);
+    process.stdin.resume();
+
+    serveRepoWrites = watchServeRepoWrites(input, (warning) => {
+      process.stdout.write(`\n${SERVE_WARNING_PREFIX}${JSON.stringify(warning)}\n`);
+    });
+    registerServeReadyHook(() => {
+      serverReady = true;
+      process.stdin.off('end', earlyStdinStop);
+      const extra = [];
+      const argvWarning = commandLine ? commandLineWarning(commandLine.stop(), commandLine.shown) : null;
+      if (argvWarning) extra.push(argvWarning);
+      const repoWriteWarning = serveRepoWrites?.takeInitialWarning();
+      if (repoWriteWarning) extra.push(repoWriteWarning);
+      return extra;
+    });
     if (bundler === 'vite') await serveWithVite(input as ServeInput);
     else if (bundler === 'rollup') await serveWithRollup(input as ServeInput);
     else if (bundler === 'tsup') await serveWithTsup(input as ServeInput);
@@ -117,6 +145,9 @@ main().then(
     emit(result, 0);
   },
   (err: unknown) => {
+    const repoWriteWarning = serveRepoWrites?.takeInitialWarning();
+    serveRepoWrites?.stop();
+    if (repoWriteWarning) warn(repoWriteWarning);
     if (!(err instanceof DriverError)) console.error((err as Error)?.stack ?? String(err));
     emit(failureResult(err, { styles, withNote: withArgvNote }), 1);
   },

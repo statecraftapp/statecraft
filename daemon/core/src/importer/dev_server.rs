@@ -29,13 +29,18 @@ use tokio::process::Child;
 use nix::sys::signal::{kill, killpg, Signal};
 use nix::unistd::Pid;
 
-use super::bundler::{resolve_install_cwd, LiveBundleSpec};
+use super::bundler::{dev_server_repo_write_warning, resolve_install_cwd, LiveBundleSpec, RepoWriteProbe};
 use std::collections::HashMap;
-use tokio::sync::Mutex;
-use super::native_build::{driver_input, NativeBuildOptions, BUILD_DRIVER_BUNDLE};
-use super::ImportError;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex, Notify};
+use super::native_build::{
+    driver_input, parse_result, unbuilt_workspace_package, DriverResult, NativeBuildOptions, BUILD_DRIVER_BUNDLE,
+};
+use super::BuildWarning;
 
 pub const READY_PREFIX: &str = "STATECRAFT_SERVE_READY ";
+pub const WARNING_PREFIX: &str = "STATECRAFT_SERVE_WARNING ";
+pub const FAILED_PREFIX: &str = "STATECRAFT_SERVE_FAILED ";
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// The driver's input file, in the server's scratch folder. Its path is on
 /// the server's command line, which is how a process is matched to a record.
@@ -53,11 +58,107 @@ pub struct DevServerInfo {
     pub entry: String,
     pub peers: std::collections::BTreeMap<String, String>,
     pub preambles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<BuildWarning>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+}
+
+/// Structured reason a dev server failed to start.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevServerError {
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+/// What [`start`] returns when the dev server does not reach ready.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DevServerFailure {
+    pub error: DevServerError,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<BuildWarning>,
+}
+
+impl DevServerFailure {
+    pub fn plain(title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            error: DevServerError {
+                title: title.into(),
+                detail: detail.into(),
+                suggestion: None,
+            },
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl std::fmt::Display for DevServerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error.title)?;
+        if !self.error.detail.is_empty() {
+            write!(f, ": {}", self.error.detail)?;
+        }
+        if let Some(s) = &self.error.suggestion {
+            write!(f, "\n\n{s}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DevServerFailure {}
+
+/// The dev server state recorded in Convex for a design system.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DevServerRecord {
+    Running {
+        info: DevServerInfo,
+        started_at_ms: f64,
+    },
+    Failed {
+        failure: DevServerFailure,
+        started_at_ms: f64,
+    },
+}
+
+#[derive(Default)]
+struct LiveWarnings {
+    warnings: Vec<BuildWarning>,
+    dirty: bool,
+}
+
+fn upsert_warning(list: &mut Vec<BuildWarning>, warning: BuildWarning) -> bool {
+    if let Some(existing) = list.iter_mut().find(|w| w.code == warning.code) {
+        if existing.message == warning.message {
+            return false;
+        }
+        *existing = warning;
+        return true;
+    }
+    list.push(warning);
+    true
+}
+
+/// Wakes [`supervise`] when a running dev server emits a live warning.
+pub fn warnings_changed() -> &'static Notify {
+    static N: std::sync::OnceLock<Notify> = std::sync::OnceLock::new();
+    N.get_or_init(Notify::new)
+}
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
 }
 
 /// A running dev server. Dropping it stops the process.
 pub struct DevServer {
     pub info: DevServerInfo,
+    pub started_at_ms: f64,
     /// See [`ServePlan::key`].
     pub key: String,
     child: Child,
@@ -66,12 +167,82 @@ pub struct DevServer {
     /// When [`supervise`] last started it again, so a server that keeps
     /// stopping is restarted at most once every [`RESTART_AFTER`].
     restarted_at: Option<std::time::Instant>,
+    /// Whether a crash during the [`RESTART_AFTER`] window has already been
+    /// reported to Convex.
+    crash_reported: bool,
+    live_warnings: Arc<std::sync::Mutex<LiveWarnings>>,
+    warning_rx: Option<mpsc::UnboundedReceiver<BuildWarning>>,
 }
 
 impl DevServer {
     /// Whether the process is still running.
     pub fn is_running(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    /// Wait for the dev server process to exit and return its exit code.
+    pub async fn wait_until_stopped(&mut self) -> Option<i32> {
+        self.child.wait().await.ok().and_then(|s| s.code())
+    }
+
+    /// Stop the process group in place.
+    pub async fn stop_gracefully(&mut self) {
+        self.stop_in_place(STOP_GRACE).await;
+    }
+
+    /// Excerpt of `dev-server.log` for reporting an unexpected exit.
+    pub fn log_excerpt(&self) -> String {
+        let log_path = self.plan.scratch.join("dev-server.log");
+        let tail = std::fs::read_to_string(log_path).unwrap_or_default();
+        super::bundler::error_excerpt(&tail)
+    }
+
+    /// Take the live warning receiver, used by `statecraft design-system serve`
+    /// to forward live warnings to its caller.
+    pub fn take_warning_receiver(&mut self) -> Option<mpsc::UnboundedReceiver<BuildWarning>> {
+        self.warning_rx.take()
+    }
+
+    fn current_warnings(&self) -> Vec<BuildWarning> {
+        self.live_warnings
+            .lock()
+            .map(|g| g.warnings.clone())
+            .unwrap_or_else(|_| self.info.warnings.clone())
+    }
+
+    fn current_record(&self) -> DevServerRecord {
+        let mut info = self.info.clone();
+        info.warnings = self.current_warnings();
+        DevServerRecord::Running {
+            info,
+            started_at_ms: self.started_at_ms,
+        }
+    }
+
+    fn restore_dirty(&self) {
+        if let Ok(mut guard) = self.live_warnings.lock() {
+            if !guard.warnings.is_empty() {
+                guard.dirty = true;
+            }
+        }
+    }
+
+    fn take_dirty_record(&mut self) -> Option<DevServerRecord> {
+        let warnings = {
+            let mut guard = self.live_warnings.lock().ok()?;
+            if !guard.dirty {
+                return None;
+            }
+            guard.dirty = false;
+            guard.warnings.clone()
+        };
+        self.info.warnings = warnings.clone();
+        let mut info = self.info.clone();
+        info.warnings = warnings;
+        Some(DevServerRecord::Running {
+            info,
+            started_at_ms: self.started_at_ms,
+        })
     }
 
     /// Stop the server and wait for it to exit, for up to `grace` before
@@ -132,10 +303,14 @@ pub fn frame_folders(workspace_folder: &Path, design_system_id: &str) -> Vec<Pat
 /// the build spec.
 #[derive(Clone)]
 pub struct ServePlan {
+    repo_root: PathBuf,
     install_cwd: PathBuf,
     config_root: PathBuf,
     scratch: PathBuf,
     input: serde_json::Value,
+    /// Only enabled on immutable clones (`serve_manifest`), where mtime tree
+    /// walks cannot mistake an author's concurrent IDE save for a plugin write.
+    probe_external_repo_writes: bool,
 }
 
 impl ServePlan {
@@ -193,32 +368,114 @@ pub fn plan_with_base(
     if let Some(port) = port {
         input["port"] = serde_json::json!(port);
     }
-    Some(ServePlan { install_cwd, config_root: opts.config_root.clone(), scratch, input })
+    Some(ServePlan {
+        repo_root: spec.repo_root.to_path_buf(),
+        install_cwd,
+        config_root: opts.config_root.clone(),
+        scratch,
+        input,
+        probe_external_repo_writes: false,
+    })
+}
+
+fn build_start_failure(
+    stdout: &str,
+    stderr: &str,
+    timed_out: bool,
+    install_cwd: &Path,
+    config_root: &Path,
+    repo_writes: Option<&RepoWriteProbe>,
+) -> DevServerFailure {
+    let workspace_pkg_suggestion = |detail: &str| {
+        unbuilt_workspace_package(detail, install_cwd, config_root).map(|pkg| {
+            format!(
+                "The dev server needs a file from `{pkg}`, a package in this repo that has not been built. \
+                 Set `install.workspaceBuildCommand` in statecraft.yaml to the command that builds the app's own packages, \
+                 such as the repo's Turborepo, Nx or `pnpm --filter` build."
+            )
+        })
+    };
+    if let Some(DriverResult::Failure(error, extras)) = parse_result(stdout) {
+        let excerpt = super::bundler::error_excerpt(stderr);
+        let detail = if excerpt.is_empty() || error.detail.contains(excerpt.trim()) {
+            error.detail
+        } else if error.detail.is_empty() {
+            excerpt
+        } else {
+            format!("{}\n\n{excerpt}", error.detail)
+        };
+        let title = if error.title == "Build failed" {
+            "The dev server did not start".to_string()
+        } else {
+            error.title
+        };
+        let suggestion = workspace_pkg_suggestion(&detail).or(error.suggestion);
+        let mut warnings = extras.warnings;
+        if !warnings.iter().any(|w| w.code == "repo_modified_by_dev_server") {
+            if let Some(probe) = repo_writes {
+                warnings.extend(dev_server_repo_write_warning(probe, &extras.plugins));
+            }
+        }
+        return DevServerFailure {
+            error: DevServerError { title, detail, suggestion },
+            warnings,
+        };
+    }
+
+    let excerpt = super::bundler::error_excerpt(stderr);
+    let detail = if timed_out && excerpt.is_empty() {
+        "Timed out waiting for the dev server to listen.".to_string()
+    } else {
+        excerpt
+    };
+    let suggestion = workspace_pkg_suggestion(&detail);
+    let mut warnings = Vec::new();
+    if let Some(probe) = repo_writes {
+        warnings.extend(dev_server_repo_write_warning(probe, &[]));
+    }
+    DevServerFailure {
+        error: DevServerError {
+            title: "The dev server did not start".to_string(),
+            detail,
+            suggestion,
+        },
+        warnings,
+    }
 }
 
 /// Start the server and wait until it is ready.
-pub async fn start(plan: ServePlan) -> Result<DevServer, ImportError> {
-    let ServePlan { install_cwd, config_root, scratch, input } = plan;
+pub async fn start(plan: ServePlan) -> Result<DevServer, DevServerFailure> {
+    let ServePlan {
+        repo_root,
+        install_cwd,
+        config_root,
+        scratch,
+        input,
+        probe_external_repo_writes,
+    } = plan;
     std::fs::create_dir_all(&scratch).map_err(|e| {
-        ImportError::plain("Could not create the dev server folder", format!("{}: {e}", scratch.display()))
+        DevServerFailure::plain("Could not create the dev server folder", format!("{}: {e}", scratch.display()))
     })?;
     let driver = crate::embedded_node::ensure_embedded_bundle("build-driver", BUILD_DRIVER_BUNDLE)
         .await
-        .map_err(|e| ImportError::plain("Could not write the build driver", format!("{e:#}")))?;
+        .map_err(|e| DevServerFailure::plain("Could not write the build driver", format!("{e:#}")))?;
     let plan = ServePlan {
+        repo_root: repo_root.clone(),
         install_cwd: install_cwd.clone(),
         config_root: config_root.clone(),
         scratch: scratch.clone(),
         input: input.clone(),
+        probe_external_repo_writes,
     };
     let key = input.to_string();
     let input_path = scratch.join(INPUT_FILE);
     std::fs::write(&input_path, serde_json::to_vec_pretty(&input).expect("serialises"))
-        .map_err(|e| ImportError::plain("Could not write the dev server input", e.to_string()))?;
+        .map_err(|e| DevServerFailure::plain("Could not write the dev server input", e.to_string()))?;
     let log_path = scratch.join("dev-server.log");
     let log = std::fs::File::create(&log_path)
-        .map_err(|e| ImportError::plain("Could not write the dev server log", e.to_string()))?;
+        .map_err(|e| DevServerFailure::plain("Could not write the dev server log", e.to_string()))?;
 
+    let repo_writes = probe_external_repo_writes.then(|| RepoWriteProbe::capture(&repo_root));
     let mut cmd = crate::node_manager::build_command("node", &install_cwd);
     if let Some(mb) = input.get("devServerMemoryMb").and_then(serde_json::Value::as_u64) {
         cmd.arg(format!("--max-old-space-size={mb}"));
@@ -236,44 +493,125 @@ pub async fn start(plan: ServePlan) -> Result<DevServer, ImportError> {
         .kill_on_drop(true);
     let mut child = cmd
         .spawn()
-        .map_err(|e| ImportError::plain("Could not start the dev server", e.to_string()))?;
+        .map_err(|e| DevServerFailure::plain("Could not start the dev server", e.to_string()))?;
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut lines = BufReader::new(stdout).lines();
+    let mut startup_stdout = String::new();
+    let mut last_result_line: Option<String> = None;
 
     let ready = tokio::time::timeout(START_TIMEOUT, async {
         while let Ok(Some(line)) = lines.next_line().await {
             if let Some(json) = line.strip_prefix(READY_PREFIX) {
                 return serde_json::from_str::<DevServerInfo>(json).ok();
             }
+            if line.starts_with("STATECRAFT_BUILD_RESULT ") {
+                last_result_line = Some(line.clone());
+            }
+            startup_stdout.push_str(&line);
+            startup_stdout.push('\n');
+            if startup_stdout.len() > 65_536 {
+                let drop_to = startup_stdout[startup_stdout.len() - 32_768..]
+                    .find('\n')
+                    .map(|i| startup_stdout.len() - 32_768 + i + 1)
+                    .unwrap_or(startup_stdout.len() - 32_768);
+                startup_stdout.drain(..drop_to);
+            }
         }
         None
     })
     .await;
-    let info = match ready {
+    let mut info = match ready {
         Ok(Some(info)) => info,
-        _ => {
+        res => {
+            let pid = child.id();
             let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(pid) = pid {
+                let input_str = input_path.to_string_lossy().into_owned();
+                stop_group_members(pid, &input_str, STOP_GRACE).await;
+            }
+            if let Some(result_line) = last_result_line {
+                if !startup_stdout.contains(&result_line) {
+                    startup_stdout.push_str(&result_line);
+                    startup_stdout.push('\n');
+                }
+            }
             let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-            return Err(ImportError::plain(
-                "The dev server did not start",
-                super::bundler::error_excerpt(&tail),
+            return Err(build_start_failure(
+                &startup_stdout,
+                &tail,
+                res.is_err(),
+                &install_cwd,
+                &config_root,
+                repo_writes.as_ref(),
             ));
         }
     };
-    // Keep reading stdout so the pipe never fills and blocks the server.
+    if let Some(probe) = repo_writes.as_ref() {
+        if !info.warnings.iter().any(|w| w.code == "repo_modified_by_dev_server") {
+            if let Some(w) = dev_server_repo_write_warning(probe, &info.plugins) {
+                info.warnings.push(w);
+            }
+        }
+    }
+    let started_at_ms = now_ms();
+    let live_warnings = Arc::new(std::sync::Mutex::new(LiveWarnings {
+        warnings: info.warnings.clone(),
+        dirty: false,
+    }));
+    let (warning_tx, warning_rx) = mpsc::unbounded_channel();
+    // Keep reading stdout so the pipe never fills and blocks the server, and
+    // capture live warnings emitted while the server runs.
     let log_path_for_task = log_path.clone();
+    let live_warnings_for_task = Arc::clone(&live_warnings);
     tokio::spawn(async move {
         let mut out = tokio::fs::OpenOptions::new().append(true).open(&log_path_for_task).await.ok();
         while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(json) = line.strip_prefix(WARNING_PREFIX) {
+                if let Ok(warning) = serde_json::from_str::<BuildWarning>(json) {
+                    let changed = live_warnings_for_task
+                        .lock()
+                        .map(|mut g| {
+                            let c = upsert_warning(&mut g.warnings, warning.clone());
+                            if c {
+                                g.dirty = true;
+                            }
+                            c
+                        })
+                        .unwrap_or(false);
+                    if changed {
+                        let _ = warning_tx.send(warning);
+                        warnings_changed().notify_one();
+                    }
+                    continue;
+                }
+            }
             if let Some(f) = out.as_mut() {
                 let _ = f.write_all(format!("{line}\n").as_bytes()).await;
             }
         }
+        // Wake supervision immediately when the server process exits.
+        warnings_changed().notify_one();
     });
-    Ok(DevServer { info, key, child, plan, restarted_at: None })
+    Ok(DevServer {
+        info,
+        started_at_ms,
+        key,
+        child,
+        plan,
+        restarted_at: None,
+        crash_reported: false,
+        live_warnings,
+        warning_rx: Some(warning_rx),
+    })
 }
 
-type Running = Mutex<HashMap<(String, String), DevServer>>;
+enum TrackedServer {
+    Running(DevServer),
+    Failed,
+}
+
+type Running = Mutex<HashMap<(String, String), TrackedServer>>;
 
 fn running() -> &'static Running {
     static R: std::sync::OnceLock<Running> = std::sync::OnceLock::new();
@@ -282,62 +620,108 @@ fn running() -> &'static Running {
 
 /// What changed after [`ensure`].
 pub enum Ensured {
-    /// The right server was already running.
+    /// The right server was already running with unchanged warnings.
     Unchanged,
-    /// A server started, or restarted with new settings.
-    Started(DevServerInfo),
-    /// No server should run, and one was stopped.
+    /// A server started, restarted with new settings, or updated its warnings.
+    Started(DevServerRecord),
+    /// No server should run, and any running or failed record was cleared.
     Stopped,
 }
 
 /// Make sure the right dev server runs for `slug`: start one, restart one
 /// whose settings changed, or stop one that should no longer run.
-pub async fn ensure(workspace_id: &str, slug: &str, plan: Option<ServePlan>) -> Result<Ensured, ImportError> {
+pub async fn ensure(workspace_id: &str, slug: &str, plan: Option<ServePlan>) -> Result<Ensured, DevServerFailure> {
     let id = (workspace_id.to_string(), slug.to_string());
     let mut map = running().lock().await;
     let Some(plan) = plan else {
         return Ok(match map.remove(&id) {
-            Some(server) => {
+            Some(TrackedServer::Running(server)) => {
                 server.stop(STOP_GRACE).await;
                 remove_record(workspace_id, slug);
                 Ensured::Stopped
             }
+            Some(TrackedServer::Failed) => Ensured::Stopped,
             None => Ensured::Unchanged,
         });
     };
-    if let Some(current) = map.get_mut(&id) {
+    if let Some(TrackedServer::Running(current)) = map.get_mut(&id) {
         if current.key == plan.key() && current.is_running() {
-            return Ok(Ensured::Unchanged);
+            return Ok(match current.take_dirty_record() {
+                Some(record) => Ensured::Started(record),
+                None => Ensured::Unchanged,
+            });
         }
     }
     // Stop the old one first so the new one does not race it for files.
-    if let Some(old) = map.remove(&id) {
+    if let Some(TrackedServer::Running(old)) = map.remove(&id) {
         old.stop(STOP_GRACE).await;
         remove_record(workspace_id, slug);
     }
-    let server = start(plan).await?;
-    write_record(workspace_id, slug, &server);
-    let info = server.info.clone();
-    map.insert(id, server);
-    Ok(Ensured::Started(info))
+    match start(plan).await {
+        Ok(server) => {
+            write_record(workspace_id, slug, &server);
+            let record = server.current_record();
+            map.insert(id, TrackedServer::Running(server));
+            Ok(Ensured::Started(record))
+        }
+        Err(failure) => {
+            map.insert(id, TrackedServer::Failed);
+            Err(failure)
+        }
+    }
+}
+
+/// Whether this process currently runs a live dev server for `(workspace_id, slug)`.
+pub async fn is_running_in_process(workspace_id: &str, slug: &str) -> bool {
+    let id = (workspace_id.to_string(), slug.to_string());
+    let mut map = running().lock().await;
+    match map.get_mut(&id) {
+        Some(TrackedServer::Running(s)) => s.is_running(),
+        _ => false,
+    }
+}
+
+/// Restore the dirty-warnings flag when sending an update to Convex failed.
+pub async fn mark_warnings_unsent(workspace_id: &str, slug: &str) {
+    let id = (workspace_id.to_string(), slug.to_string());
+    let map = running().lock().await;
+    if let Some(TrackedServer::Running(s)) = map.get(&id) {
+        s.restore_dirty();
+    }
 }
 
 /// Least time between two starts of a dev server that keeps stopping.
 const RESTART_AFTER: Duration = Duration::from_secs(120);
 
 /// Restart this workspace's dev servers that have stopped, or whose frame
-/// folders changed because a project was added or removed. Returns each
-/// server that started again, or `None` for one that could not start. The
-/// caller records the result.
+/// folders changed because a project was added or removed, and flush any new
+/// live warnings. `None` means the source was unregistered and its record
+/// should be cleared.
 pub async fn supervise(
     workspace_id: &str,
     workspace_folder: &Path,
-) -> Vec<(String, Option<DevServerInfo>)> {
+) -> Vec<(String, Option<DevServerRecord>)> {
+    let registered: Option<std::collections::HashSet<String>> =
+        crate::live_source::registry::read().ok().map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| e.workspace_id == workspace_id)
+                .map(|e| e.slug)
+                .collect()
+        });
     let mut map = running().lock().await;
     let mut out = Vec::new();
     let ids: Vec<_> = map.keys().filter(|(ws, _)| ws == workspace_id).cloned().collect();
     for id in ids {
-        let Some(current) = map.get_mut(&id) else { continue };
+        if registered.as_ref().is_some_and(|set| !set.contains(&id.1)) {
+            if let Some(TrackedServer::Running(server)) = map.remove(&id) {
+                server.stop(STOP_GRACE).await;
+            }
+            remove_record(&id.0, &id.1);
+            out.push((id.1, None));
+            continue;
+        }
+        let Some(TrackedServer::Running(current)) = map.get_mut(&id) else { continue };
         let mut plan = current.plan.clone();
         if let Some(ds) = plan.input.get("designSystemId").and_then(serde_json::Value::as_str) {
             let folders = frame_folders(workspace_folder, ds);
@@ -349,9 +733,38 @@ pub async fn supervise(
         let stopped = !current.is_running();
         let changed = plan.key() != current.key;
         if !stopped && !changed {
+            if let Some(record) = current.take_dirty_record() {
+                out.push((id.1.clone(), Some(record)));
+            }
             continue;
         }
         if stopped && current.restarted_at.is_some_and(|t| t.elapsed() < RESTART_AFTER) {
+            if !current.crash_reported {
+                current.crash_reported = true;
+                current.stop_in_place(STOP_GRACE).await;
+                remove_record(&id.0, &id.1);
+                let excerpt = current.log_excerpt();
+                let detail = if excerpt.is_empty() {
+                    "The dev server exited unexpectedly.".to_string()
+                } else {
+                    excerpt
+                };
+                let failure = DevServerFailure {
+                    error: DevServerError {
+                        title: "The dev server stopped".to_string(),
+                        detail,
+                        suggestion: None,
+                    },
+                    warnings: current.current_warnings(),
+                };
+                out.push((
+                    id.1.clone(),
+                    Some(DevServerRecord::Failed {
+                        failure,
+                        started_at_ms: now_ms(),
+                    }),
+                ));
+            }
             continue;
         }
         let slug = id.1.clone();
@@ -367,29 +780,30 @@ pub async fn supervise(
         match start(plan).await {
             Ok(mut server) => {
                 write_record(&id.0, &id.1, &server);
-                let info = server.info.clone();
+                let record = server.current_record();
                 server.restarted_at = Some(std::time::Instant::now());
-                map.insert(id, server);
-                out.push((slug, Some(info)));
+                map.insert(id, TrackedServer::Running(server));
+                out.push((slug, Some(record)));
             }
-            Err(e) => {
-                tracing::warn!("[dev-server] `{slug}` did not start: {e}");
-                if let Some(current) = map.get_mut(&id) {
+            Err(failure) => {
+                tracing::warn!("[dev-server] `{slug}` did not start: {failure}");
+                if let Some(TrackedServer::Running(current)) = map.get_mut(&id) {
                     current.restarted_at = Some(std::time::Instant::now());
+                    current.crash_reported = true;
                 }
-                out.push((slug, None));
+                out.push((slug, Some(DevServerRecord::Failed { failure, started_at_ms: now_ms() })));
             }
         }
     }
     out
 }
 
-/// Stop every dev server for a workspace. Returns the slugs stopped.
+/// Stop every dev server for a workspace. Returns the slugs stopped or cleared.
 pub async fn stop_workspace(workspace_id: &str) -> Vec<String> {
     let mut map = running().lock().await;
     let ids: Vec<_> = map.keys().filter(|(ws, _)| ws == workspace_id).cloned().collect();
     for id in &ids {
-        if let Some(server) = map.remove(id) {
+        if let Some(TrackedServer::Running(server)) = map.remove(id) {
             server.stop(STOP_GRACE).await;
         }
         remove_record(&id.0, &id.1);
@@ -406,9 +820,9 @@ pub async fn serve_manifest(
     design_system_id: &str,
     base: Option<&str>,
     port: Option<u16>,
-) -> Result<DevServer, ImportError> {
+) -> Result<DevServer, DevServerFailure> {
     let manifest = crate::live_source::manifest::load_manifest(manifest_path)
-        .map_err(|e| ImportError::plain("Could not read the manifest", format!("{e:#}")))?;
+        .map_err(|e| DevServerFailure::plain("Could not read the manifest", format!("{e:#}")))?;
     let repo_root = manifest.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let scratch = super::bundler::scratch_dir_for(
         &repo_root,
@@ -418,12 +832,13 @@ pub async fn serve_manifest(
     );
     let inputs = manifest.bundle_inputs();
     let spec = inputs.live_spec(&repo_root, scratch, manifest.unocss_extra_safelist.clone(), false);
-    let plan = plan_with_base(&spec, &[], design_system_id, base, port).ok_or_else(|| {
-        ImportError::plain(
+    let mut plan = plan_with_base(&spec, &[], design_system_id, base, port).ok_or_else(|| {
+        DevServerFailure::plain(
             "This design system has no dev server",
             "Dev servers need `build.bundler` set to `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro` in statecraft.yaml.",
         )
     })?;
+    plan.probe_external_repo_writes = true;
     start(plan).await
 }
 
@@ -617,8 +1032,8 @@ async fn stop_one(workspace_id: &str, slug: &str) {
     let id = (workspace_id.to_string(), slug.to_string());
     let owned = running().lock().await.remove(&id);
     match owned {
-        Some(server) => server.stop(STOP_GRACE).await,
-        None => {
+        Some(TrackedServer::Running(server)) => server.stop(STOP_GRACE).await,
+        Some(TrackedServer::Failed) | None => {
             if let Some(record) = crate::auth::state_dir().ok().and_then(|s| read_record_in(&s, workspace_id, slug)) {
                 stop_matching(&record, STOP_GRACE, live_processes).await;
             }
@@ -695,15 +1110,30 @@ async fn stop_for_removed_source_in(
     find: impl Fn(&ProcessRecord) -> Vec<u32>,
 ) -> anyhow::Result<RemovedSourceStop> {
     let record_path = record_path_in(state, workspace_id, slug);
-    let Some(record) = read_record_in(state, workspace_id, slug) else {
+    let request_path = stop_request_path_in(state, workspace_id, slug);
+    let live_record = read_record_in(state, workspace_id, slug).filter(|r| !find(r).is_empty());
+    let Some(record) = live_record else {
+        let _ = std::fs::remove_file(&record_path);
+        // Even with no running process, notify a running daemon so it purges
+        // any failed or backoff-parked entry and clears `personalDevServers`.
+        if daemon_running {
+            write_json(
+                &request_path,
+                &StopRequest { workspace_id: workspace_id.to_string(), slug: slug.to_string() },
+            )?;
+            let wait = daemon_wait.min(Duration::from_millis(1200));
+            let deadline = std::time::Instant::now() + wait;
+            while std::time::Instant::now() < deadline {
+                if !request_path.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let _ = std::fs::remove_file(&request_path);
+        }
         return Ok(RemovedSourceStop::NotRunning);
     };
-    if find(&record).is_empty() {
-        let _ = std::fs::remove_file(&record_path);
-        return Ok(RemovedSourceStop::NotRunning);
-    }
     if daemon_running {
-        let request_path = stop_request_path_in(state, workspace_id, slug);
         write_json(
             &request_path,
             &StopRequest { workspace_id: workspace_id.to_string(), slug: slug.to_string() },
@@ -828,5 +1258,68 @@ mod tests {
         assert_eq!(outcome, RemovedSourceStop::NotRunning);
         assert!(!record_path_in(state.path(), "ws1", "vben").exists());
         assert!(!stop_request_path_in(state.path(), "ws1", "vben").exists());
+    }
+
+    #[test]
+    fn start_failure_reads_structured_driver_error_and_warnings_from_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stdout = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"The `vite:dts` plugin failed\",\"detail\":\"Cannot read tsconfig.json\",\"suggestion\":\"If this plugin is only needed for the whole app, add `vite:dts` to `build.pluginFilter.exclude` in statecraft.yaml.\"},\"warnings\":[{\"code\":\"excluded_plugin_settings_unreadable\",\"message\":\"Could not read excluded plugin settings.\"}],\"plugins\":[\"vite:dts\"]}\n";
+        let failure = build_start_failure(stdout, "", false, tmp.path(), tmp.path(), None);
+        assert_eq!(failure.error.title, "The `vite:dts` plugin failed");
+        assert_eq!(failure.error.detail, "Cannot read tsconfig.json");
+        assert!(failure.error.suggestion.as_deref().unwrap().contains("build.pluginFilter.exclude"));
+        assert_eq!(failure.warnings.len(), 1);
+        assert_eq!(failure.warnings[0].code, "excluded_plugin_settings_unreadable");
+    }
+
+    #[test]
+    fn generic_build_failed_title_is_renamed_for_dev_server_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stdout = "STATECRAFT_BUILD_RESULT {\"ok\":false,\"error\":{\"title\":\"Build failed\",\"detail\":\"SyntaxError in vite.config.ts\"}}\n";
+        let failure = build_start_failure(stdout, "", false, tmp.path(), tmp.path(), None);
+        assert_eq!(failure.error.title, "The dev server did not start");
+        assert_eq!(failure.error.detail, "SyntaxError in vite.config.ts");
+    }
+
+    #[test]
+    fn upsert_warning_replaces_same_code_in_place() {
+        let mut list = vec![BuildWarning::new("repo_modified_by_dev_server", "Wrote a.d.ts")];
+        assert!(!upsert_warning(&mut list, BuildWarning::new("repo_modified_by_dev_server", "Wrote a.d.ts")));
+        assert!(upsert_warning(&mut list, BuildWarning::new("repo_modified_by_dev_server", "Wrote a.d.ts, b.d.ts")));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].message, "Wrote a.d.ts, b.d.ts");
+    }
+
+    #[tokio::test]
+    async fn live_rm_without_a_running_pid_still_writes_a_stop_request_for_the_daemon() {
+        let state = tempfile::tempdir().unwrap();
+        let request = stop_request_path_in(state.path(), "ws1", "twenty-ui");
+        let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_bg = std::sync::Arc::clone(&observed);
+        let request_bg = request.clone();
+        let watcher = tokio::spawn(async move {
+            for _ in 0..30 {
+                if request_bg.exists() {
+                    observed_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = std::fs::remove_file(&request_bg);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let outcome = stop_for_removed_source_in(
+            state.path(),
+            "ws1",
+            "twenty-ui",
+            true,
+            Duration::from_secs(2),
+            |_| Vec::new(),
+        )
+        .await
+        .unwrap();
+        watcher.await.unwrap();
+        assert_eq!(outcome, RemovedSourceStop::NotRunning);
+        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!request.exists());
     }
 }

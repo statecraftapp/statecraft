@@ -1,12 +1,13 @@
-import { existsSync, mkdirSync, writeFileSync, realpathSync, readFileSync, rmSync, renameSync, readdirSync, statSync, watch } from "node:fs";
+import fs, { existsSync, mkdirSync, writeFileSync, realpathSync, readFileSync, rmSync, renameSync, readdirSync, statSync, watch } from "node:fs";
 import path from "node:path";
-import { isBuiltin, createRequire } from "node:module";
+import { isBuiltin, createRequire, syncBuiltinESMExports } from "node:module";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { spawnSync, spawn } from "node:child_process";
+import { spawnSync, spawn, execFileSync } from "node:child_process";
 import v8 from "node:v8";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import net from "node:net";
+import fsPromises from "node:fs/promises";
 function unresolvedStyle(message, entries) {
   if (!/resolve|not found|cannot find|can't find/i.test(message)) return null;
   for (const entry of entries) {
@@ -275,7 +276,7 @@ function writeInline(scratch, base, part, defaultExt, inlineFiles) {
   inlineFiles.add(file);
   return file;
 }
-function realDir(dir) {
+function realDir$1(dir) {
   const abs = path.resolve(dir);
   const missing = [];
   let cursor = abs;
@@ -291,7 +292,7 @@ function realDir(dir) {
   }
 }
 function withRealFolders(input) {
-  const roots = [input.repoRoot, input.configRoot, input.installRoot, input.scratch].filter((r) => !!r).map((r) => ({ from: path.resolve(r), to: realDir(r) })).filter((r) => r.from !== r.to).sort((a, b) => b.from.length - a.from.length);
+  const roots = [input.repoRoot, input.configRoot, input.installRoot, input.scratch].filter((r) => !!r).map((r) => ({ from: path.resolve(r), to: realDir$1(r) })).filter((r) => r.from !== r.to).sort((a, b) => b.from.length - a.from.length);
   const move = (p) => {
     if (!path.isAbsolute(p)) return p;
     for (const r of roots) {
@@ -1374,12 +1375,33 @@ function keptSettingsAdded(withAll, withKept) {
   if (typeof jsx === "string" && jsx !== valueAt(withKept, ["oxc", "jsx"])) setAt(settings, ["oxc", "jsx"], jsx);
   return settings;
 }
-function configHookOnly(plugin) {
+function safeConfigFn(fn) {
+  return function(...args) {
+    try {
+      const out = fn.apply(this, args);
+      if (out && typeof out.then === "function") {
+        return out.catch(() => void 0);
+      }
+      return out;
+    } catch {
+      return void 0;
+    }
+  };
+}
+function configHookOnly(plugin, guardErrors = false) {
   const copy = { ...plugin };
   for (const [key, value] of Object.entries(copy)) {
     if (key === "config" || key === "apply") continue;
     const hook = typeof value === "function" || !!value && typeof value === "object" && typeof value.handler === "function";
     if (hook) delete copy[key];
+  }
+  if (guardErrors && copy.config) {
+    if (typeof copy.config === "function") {
+      copy.config = safeConfigFn(copy.config);
+    } else if (typeof copy.config === "object" && typeof copy.config.handler === "function") {
+      const obj = copy.config;
+      copy.config = { ...obj, handler: safeConfigFn(obj.handler) };
+    }
   }
   return copy;
 }
@@ -1454,12 +1476,12 @@ async function readExcludedSettings(input) {
     const user = typeof input.configIndex === "string" ? pickConfigKey(loaded.config, input.configIndex) : loaded.config;
     const configDir = path.dirname(loaded.path);
     const root = user.root ? path.resolve(configDir, user.root) : configDir;
-    const plugins = (await flattenPlugins$1(user.plugins)).filter((p) => keepExcluded || !isExcluded(input.pluginExclude, p?.name)).map(configHookOnly);
+    const plugins = (await flattenPlugins$1(user.plugins)).filter((p) => keepExcluded || !isExcluded(input.pluginExclude, p?.name)).map((p) => configHookOnly(p, keepExcluded && isExcluded(input.pluginExclude, p?.name)));
     return vite.resolveConfig({ ...user, configFile: false, root, plugins, logLevel: "silent" }, "build", "production", "production");
   };
   return keptSettingsAdded(await resolve(true), await resolve(false));
 }
-function excludedPluginSettings(input, anyExcluded, fromOtherTool) {
+function excludedPluginSettings(input, anyExcluded, fromOtherTool, target2 = "build") {
   if (fromOtherTool || !anyExcluded) return null;
   mkdirSync(input.scratch, { recursive: true });
   const inputFile = path.join(input.scratch, "statecraft-excluded-settings-input.json");
@@ -1477,7 +1499,7 @@ function excludedPluginSettings(input, anyExcluded, fromOtherTool) {
     const why = timedOut ? `it took longer than ${CHILD_TIMEOUT_MS / 1e3} seconds` : firstErrorLine(r.stderr ?? "") ?? (r.error ? String(r.error.message) : r.status === 0 ? "a config hook never finished" : `it stopped with exit code ${r.status}`);
     return {
       settings: null,
-      note: `Could not read the config settings that excluded plugins add, so the build goes without them: ${why}`
+      note: `Could not read the config settings that excluded plugins add, so the ${target2} goes without them: ${why}`
     };
   }
   const settings = v8.deserialize(Buffer.from(found[1], "base64"));
@@ -1618,8 +1640,13 @@ async function buildWithVite(input, preloaded) {
     return false;
   });
   setUserPlugins(userPlugins2.map((p) => String(p?.name ?? "unnamed")));
-  const keptSettings = excludedPluginSettings(input, dropped.length > 0, !!preloaded);
-  if (keptSettings) leftOut.push(keptSettings.note);
+  const keptSettings = excludedPluginSettings(input, dropped.length > 0, !!preloaded, "build");
+  if (keptSettings) {
+    leftOut.push(keptSettings.note);
+    if (keptSettings.settings === null) {
+      warn({ code: "excluded_plugin_settings_unreadable", message: keptSettings.note });
+    }
+  }
   const styles2 = input.styles;
   const written = writeEntry(input, styles2);
   const peers = planPeers(input.configRoot, input.scratch, { framework: input.framework });
@@ -2243,6 +2270,23 @@ ${(debug.stderr ?? "").trim().slice(-1500)}`,
   };
 }
 const SERVE_READY_PREFIX = "STATECRAFT_SERVE_READY ";
+const SERVE_WARNING_PREFIX = "STATECRAFT_SERVE_WARNING ";
+let onServeReadyWarnings = null;
+function registerServeReadyHook(hook) {
+  onServeReadyWarnings = hook;
+}
+function emitServeReady(ready) {
+  const plugins = ready.plugins ?? userPluginNames();
+  const warnings = [...takeWarnings(), ...onServeReadyWarnings ? onServeReadyWarnings() : [], ...ready.warnings ?? []];
+  const payload = {
+    ...ready,
+    ...warnings.length > 0 ? { warnings } : {},
+    ...plugins ? { plugins } : {}
+  };
+  process.stdout.write(`
+${SERVE_READY_PREFIX}${JSON.stringify(payload)}
+`);
+}
 const MAX_FRAME_BYTES$1 = 1e6;
 const MAX_LIVE_FRAMES = 300;
 function ownScratchUrl(root, scratch, base) {
@@ -2303,9 +2347,15 @@ async function serveWithVite(input, preloaded) {
   const excluded = (name) => isExcluded(input.pluginExclude, name);
   const allPlugins = await flattenPlugins$1(user.plugins);
   const userPlugins2 = allPlugins.filter((p) => !excluded(p?.name) && !preloaded?.leaveOut?.some((l) => l.name === p?.name));
-  const keptSettings = excludedPluginSettings(input, allPlugins.some((p) => excluded(p?.name)), !!preloaded);
-  if (keptSettings) process.stderr.write(`[statecraft] ${keptSettings.note}
+  setUserPlugins(userPlugins2.map((p) => String(p?.name ?? "unnamed")));
+  const keptSettings = excludedPluginSettings(input, allPlugins.some((p) => excluded(p?.name)), !!preloaded, "dev server");
+  if (keptSettings) {
+    process.stderr.write(`[statecraft] ${keptSettings.note}
 `);
+    if (keptSettings.settings === null) {
+      warn({ code: "excluded_plugin_settings_unreadable", message: keptSettings.note });
+    }
+  }
   const pandaCss = input.classScanner?.tool === "panda" ? pandaFramesCss(input.scratch) : null;
   const written = writeEntry(input, pandaCss ? [...input.styles, pandaCss] : input.styles, { hot: true });
   const peers = planPeers(input.configRoot, input.scratch, { live: true, framework: input.framework });
@@ -2524,9 +2574,7 @@ async function serveWithVite(input, preloaded) {
     peers: peerPaths,
     preambles: [`${base}@vite/client`, ...await reactRefreshPreamble(server, input.scratch, base)]
   };
-  process.stdout.write(`
-${SERVE_READY_PREFIX}${JSON.stringify(ready)}
-`);
+  emitServeReady(ready);
   const stop = async () => {
     panda?.close();
     for (const w of folderWatchers) w.close();
@@ -2877,9 +2925,7 @@ function createLiveServer(opts) {
       peers,
       preambles: [`${base}__statecraft/client.js`]
     };
-    process.stdout.write(`
-${SERVE_READY_PREFIX}${JSON.stringify(ready)}
-`);
+    emitServeReady(ready);
     const stop = () => {
       clearInterval(keepAlive);
       for (const res of clients) res.end();
@@ -3246,7 +3292,11 @@ function facadeSource(specifier) {
     ""
   ].join("\n");
 }
-const pluginName$3 = (p) => String(p?.constructor?.name || p?.name || "unnamed");
+const pluginName$3 = (p) => {
+  const ctor = p?.constructor?.name;
+  if (ctor && ctor !== "Object" && ctor !== "Function") return String(ctor);
+  return String(p?.name || ctor || "unnamed");
+};
 function prepareConfig(input, user, bundler, extraRules = [], entryLayer, opts = {}) {
   const warnings = [];
   const written = writeEntry(input, input.styles, { hot: opts.hot ? "webpack" : false });
@@ -3274,6 +3324,7 @@ function prepareConfig(input, user, bundler, extraRules = [], entryLayer, opts =
     if (excluded(pluginName$3(p))) dropped.push(pluginName$3(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName$3));
   const inlineFiles = written.inlineFiles;
   const inlineSources = {
     apply(compiler) {
@@ -3872,6 +3923,7 @@ function prepareRollup(input, user, frameFolders = []) {
     if (input.pluginExclude.includes(pluginName$2(p))) dropped.push(pluginName$2(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName$2));
   const defines = [["process.env.NODE_ENV", '"production"'], ...input.defines];
   const definePattern = new RegExp(`(?<![\\w$.])(${defines.map(([k]) => escapeRegExp$3(k)).join("|")})(?![\\w$])`, "g");
   const defineValues = new Map(defines);
@@ -4135,10 +4187,14 @@ async function serveWithRollup(input) {
       Promise.resolve(watcher?.close()).then(done, done);
     }
   });
+  let started = false;
   let markReady = () => {
   };
-  const firstBuild = new Promise((resolve) => {
+  let failFirstBuild = () => {
+  };
+  const firstBuild = new Promise((resolve, reject) => {
     markReady = resolve;
+    failFirstBuild = reject;
   });
   watcher = loaded.rollup.watch({
     ...prepared.options,
@@ -4159,18 +4215,33 @@ async function serveWithRollup(input) {
         await writeOutput(event.result, prepared.options.output, prepared.outDir);
       } catch (err) {
         failed = true;
+        await event.result?.close?.();
+        if (!started) {
+          await Promise.resolve(watcher?.close()).catch(() => {
+          });
+          failFirstBuild(rollupError(err));
+          return;
+        }
         console.error(`Statecraft: the build failed. Frames keep the last good build.
 ${rollupError(err).detail}`);
+        return;
       }
       await event.result?.close?.();
     }
     if (event.code === "ERROR") {
       failed = true;
       await event.result?.close?.();
+      if (!started) {
+        await Promise.resolve(watcher?.close()).catch(() => {
+        });
+        failFirstBuild(rollupError(event.error));
+        return;
+      }
       console.error(`Statecraft: the build failed. Frames keep the last good build.
 ${rollupError(event.error).detail}`);
     }
     if (event.code === "END" && !failed) {
+      started = true;
       server.built();
       markReady();
     }
@@ -4302,6 +4373,7 @@ async function prepareTsup(input, user, frameFolders = []) {
     if (input.pluginExclude.includes(pluginName$1(p))) dropped.push(pluginName$1(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName$1));
   const defines = {};
   for (const [k, v] of input.defines) defines[k] = v;
   const outDir = path.join(input.scratch, "dist");
@@ -4894,10 +4966,14 @@ async function serveWithWebpack(input, kind) {
     },
     ignoredJs: (rel) => rel === scanOutput || HOT_UPDATE.test(rel)
   });
+  let started = false;
   let markReady = () => {
   };
-  const firstBuild = new Promise((resolve) => {
+  let failFirstBuild = () => {
+  };
+  const firstBuild = new Promise((resolve, reject) => {
     markReady = resolve;
+    failFirstBuild = reject;
   });
   const watchOptions = {
     ...user.watchOptions ?? {},
@@ -4926,6 +5002,13 @@ async function serveWithWebpack(input, kind) {
         repoRoot: realPath(input.repoRoot),
         externals: user.externals
       });
+      if (!started) {
+        scan?.close();
+        panda?.close();
+        if (watching) watching.close(() => failFirstBuild(e));
+        else failFirstBuild(e);
+        return;
+      }
       console.error(`Statecraft: the build failed. Frames keep the last good build.
 ${e.message ?? e}`);
       return;
@@ -4935,6 +5018,7 @@ ${e.message ?? e}`);
       unoChecked = true;
       unoMissing = !loadsUnocss(stats);
     }
+    started = true;
     server.built();
     markReady();
   };
@@ -4996,6 +5080,264 @@ function globToPattern(glob) {
     else out += escapeRegExp(c);
   }
   return out;
+}
+const REPO_WRITE_REPORT_MAX = 10;
+const IGNORED_SEGMENTS = /* @__PURE__ */ new Set([
+  ".git",
+  "node_modules",
+  ".nuxt",
+  ".astro",
+  ".next",
+  ".svelte-kit",
+  ".turbo",
+  ".cache",
+  ".parcel-cache"
+]);
+const VITE_TEMP_CONFIG = /\.timestamp-\d+-[0-9a-f]+\.[cm]?js$/i;
+function realDir(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+function resolveThroughExistingParent(target2) {
+  const abs = path.resolve(target2);
+  const parts = [];
+  let cur = abs;
+  while (!fs.existsSync(cur)) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return abs;
+    parts.unshift(path.basename(cur));
+    cur = parent;
+  }
+  const base = realDir(cur);
+  return parts.length > 0 ? path.join(base, ...parts) : base;
+}
+function gitTopLevel(dir) {
+  try {
+    const out = execFileSync("git", ["-C", dir, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    }).trim();
+    return out ? realDir(out) : null;
+  } catch {
+    return null;
+  }
+}
+function pathString(target2) {
+  if (typeof target2 === "string") return target2;
+  if (Buffer.isBuffer(target2)) return target2.toString("utf8");
+  if (target2 instanceof URL) {
+    try {
+      return fileURLToPath(target2);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+function repoRelativeWritePathResolved(target2, realTop, realScratch) {
+  const raw = pathString(target2);
+  if (!raw) return null;
+  if (VITE_TEMP_CONFIG.test(path.basename(raw))) return null;
+  const resolved = resolveThroughExistingParent(raw);
+  if (resolved === realScratch || resolved.startsWith(`${realScratch}${path.sep}`)) return null;
+  const rel = path.relative(realTop, resolved);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return null;
+  const segments = rel.split(/[\\/]/);
+  if (segments.some((s) => IGNORED_SEGMENTS.has(s) || s.startsWith(".statecraft"))) {
+    return null;
+  }
+  return segments.join("/");
+}
+function isWriteOpenFlags(flags) {
+  if (typeof flags === "string") return /[wa+]/.test(flags);
+  if (typeof flags === "number") {
+    const mask = fs.constants.O_WRONLY | fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_APPEND;
+    return (flags & mask) !== 0;
+  }
+  return false;
+}
+function devServerRepoWriteWarning(paths, plugins = []) {
+  const sorted = [...new Set(paths)].sort();
+  if (sorted.length === 0) return null;
+  const named = sorted.slice(0, REPO_WRITE_REPORT_MAX);
+  const more = sorted.length - named.length;
+  const list = more > 0 ? `${named.join(", ")}, +${more} more` : named.join(", ");
+  const which = plugins.length === 0 ? "If that plugin is only needed by the app, add its name to `build.pluginFilter.exclude` in statecraft.yaml." : `The dev server ran these plugins from your config: ${plugins.join(", ")}. Add the one that wrote the files to \`build.pluginFilter.exclude\` in statecraft.yaml.`;
+  return {
+    code: "repo_modified_by_dev_server",
+    message: `The dev server wrote ${sorted.length} path(s) into your repo: ${list}. Statecraft writes only to its own build folder, so one of the repo's plugins wrote them. ${which}`
+  };
+}
+function watchServeRepoWrites(input, onLiveWarning) {
+  const topLevel = gitTopLevel(input.repoRoot) ?? realDir(input.repoRoot);
+  const scratch = resolveThroughExistingParent(input.scratch);
+  const written = /* @__PURE__ */ new Set();
+  let live = false;
+  let lastReportedKey = "";
+  let timer = null;
+  let stopped = false;
+  const survivingPaths = () => [...written].filter((rel) => orig.existsSync.call(fs, path.join(topLevel, rel))).sort();
+  const flushLive = () => {
+    timer = null;
+    if (stopped) return;
+    const active = survivingPaths();
+    const key = active.join("\0");
+    if (active.length === 0 || key === lastReportedKey) return;
+    lastReportedKey = key;
+    const warning = devServerRepoWriteWarning(active, userPluginNames() ?? []);
+    if (warning) onLiveWarning(warning);
+  };
+  const note = (target2) => {
+    if (stopped) return;
+    const rel = repoRelativeWritePathResolved(target2, topLevel, scratch);
+    if (!rel || written.has(rel)) return;
+    written.add(rel);
+    if (live) {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(flushLive, 150);
+    }
+  };
+  const orig = {
+    existsSync: fs.existsSync,
+    writeFileSync: fs.writeFileSync,
+    writeFile: fs.writeFile,
+    appendFileSync: fs.appendFileSync,
+    appendFile: fs.appendFile,
+    copyFileSync: fs.copyFileSync,
+    copyFile: fs.copyFile,
+    cpSync: fs.cpSync,
+    cp: fs.cp,
+    renameSync: fs.renameSync,
+    rename: fs.rename,
+    createWriteStream: fs.createWriteStream,
+    openSync: fs.openSync,
+    open: fs.open,
+    pWriteFile: fsPromises.writeFile,
+    pAppendFile: fsPromises.appendFile,
+    pCopyFile: fsPromises.copyFile,
+    pCp: fsPromises.cp,
+    pRename: fsPromises.rename,
+    pOpen: fsPromises.open
+  };
+  fs.writeFileSync = ((file, ...rest) => {
+    note(file);
+    return orig.writeFileSync.call(fs, file, ...rest);
+  });
+  fs.writeFile = ((file, ...rest) => {
+    note(file);
+    return orig.writeFile.call(fs, file, ...rest);
+  });
+  fs.appendFileSync = ((file, ...rest) => {
+    note(file);
+    return orig.appendFileSync.call(fs, file, ...rest);
+  });
+  fs.appendFile = ((file, ...rest) => {
+    note(file);
+    return orig.appendFile.call(fs, file, ...rest);
+  });
+  fs.copyFileSync = ((src, dest, ...rest) => {
+    note(dest);
+    return orig.copyFileSync.call(fs, src, dest, ...rest);
+  });
+  fs.copyFile = ((src, dest, ...rest) => {
+    note(dest);
+    return orig.copyFile.call(fs, src, dest, ...rest);
+  });
+  fs.cpSync = ((src, dest, ...rest) => {
+    note(dest);
+    return orig.cpSync.call(fs, src, dest, ...rest);
+  });
+  fs.cp = ((src, dest, ...rest) => {
+    note(dest);
+    return orig.cp.call(fs, src, dest, ...rest);
+  });
+  fs.renameSync = ((oldPath, newPath) => {
+    note(newPath);
+    return orig.renameSync.call(fs, oldPath, newPath);
+  });
+  fs.rename = ((oldPath, newPath, ...rest) => {
+    note(newPath);
+    return orig.rename.call(fs, oldPath, newPath, ...rest);
+  });
+  fs.createWriteStream = ((file, ...rest) => {
+    note(file);
+    return orig.createWriteStream.call(fs, file, ...rest);
+  });
+  fs.openSync = ((file, flags, ...rest) => {
+    if (isWriteOpenFlags(flags)) note(file);
+    return orig.openSync.call(fs, file, flags, ...rest);
+  });
+  fs.open = ((file, flags, ...rest) => {
+    if (typeof flags !== "function" && isWriteOpenFlags(flags)) note(file);
+    return orig.open.call(fs, file, flags, ...rest);
+  });
+  fsPromises.writeFile = ((file, ...rest) => {
+    note(file);
+    return orig.pWriteFile.call(fsPromises, file, ...rest);
+  });
+  fsPromises.appendFile = ((file, ...rest) => {
+    note(file);
+    return orig.pAppendFile.call(fsPromises, file, ...rest);
+  });
+  fsPromises.copyFile = ((src, dest, ...rest) => {
+    note(dest);
+    return orig.pCopyFile.call(fsPromises, src, dest, ...rest);
+  });
+  fsPromises.cp = ((src, dest, ...rest) => {
+    note(dest);
+    return orig.pCp.call(fsPromises, src, dest, ...rest);
+  });
+  fsPromises.rename = ((oldPath, newPath) => {
+    note(newPath);
+    return orig.pRename.call(fsPromises, oldPath, newPath);
+  });
+  fsPromises.open = ((file, flags, ...rest) => {
+    if (isWriteOpenFlags(flags)) note(file);
+    return orig.pOpen.call(fsPromises, file, flags, ...rest);
+  });
+  syncBuiltinESMExports();
+  return {
+    paths() {
+      return survivingPaths();
+    },
+    takeInitialWarning(plugins) {
+      live = true;
+      const active = survivingPaths();
+      lastReportedKey = active.join("\0");
+      return devServerRepoWriteWarning(active, plugins ?? userPluginNames() ?? []);
+    },
+    stop() {
+      if (stopped) return;
+      stopped = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      fs.writeFileSync = orig.writeFileSync;
+      fs.writeFile = orig.writeFile;
+      fs.appendFileSync = orig.appendFileSync;
+      fs.appendFile = orig.appendFile;
+      fs.copyFileSync = orig.copyFileSync;
+      fs.copyFile = orig.copyFile;
+      fs.cpSync = orig.cpSync;
+      fs.cp = orig.cp;
+      fs.renameSync = orig.renameSync;
+      fs.rename = orig.rename;
+      fs.createWriteStream = orig.createWriteStream;
+      fs.openSync = orig.openSync;
+      fs.open = orig.open;
+      fsPromises.writeFile = orig.pWriteFile;
+      fsPromises.appendFile = orig.pAppendFile;
+      fsPromises.copyFile = orig.pCopyFile;
+      fsPromises.cp = orig.pCp;
+      fsPromises.rename = orig.pRename;
+      fsPromises.open = orig.pOpen;
+      syncBuiltinESMExports();
+    }
+  };
 }
 const LEFT_OVER = [
   { pattern: /@import\s*(?:url\(\s*)?["']?tailwindcss(?:\/[^"')\s;]*)?["']?/, shown: '@import "tailwindcss"' },
@@ -5141,6 +5483,7 @@ function realRoot(p) {
 }
 const RESULT_PREFIX = "STATECRAFT_BUILD_RESULT ";
 let commandLine = null;
+let serveRepoWrites = null;
 function withArgvNote(suggestion) {
   const warning = commandLine ? commandLineWarning(commandLine.stop(), commandLine.shown) : null;
   if (!warning) return suggestion;
@@ -5150,16 +5493,42 @@ ${warning.message}` : warning.message;
 }
 async function main() {
   const inputPath = process.argv[2];
+  const mode = process.argv[3];
   const input = withRealFolders(JSON.parse(readFileSync(inputPath ?? 0, "utf8")));
   styles = input.styles ?? [];
   console.log = console.error;
   console.info = console.error;
-  if (process.argv[3] === EXCLUDED_SETTINGS_MODE) return printExcludedSettings(input);
   const bundler = input.bundler;
-  const serve = process.argv[3] === "serve";
-  commandLine = setCommandLine(bundlerCommand(bundler, serve, input), input.bundlerArgs ?? [], input.configRoot, input.repoRoot);
+  const serve = mode === "serve";
+  commandLine = setCommandLine(
+    bundlerCommand(mode === EXCLUDED_SETTINGS_MODE ? "vite" : bundler, serve, input),
+    input.bundlerArgs ?? [],
+    input.configRoot,
+    input.repoRoot
+  );
+  if (mode === EXCLUDED_SETTINGS_MODE) return printExcludedSettings(input);
   if (serve) {
-    commandLine.stop();
+    let serverReady = false;
+    const earlyStdinStop = () => {
+      if (!serverReady) process.exit(0);
+    };
+    process.stdin.on("end", earlyStdinStop);
+    process.stdin.resume();
+    serveRepoWrites = watchServeRepoWrites(input, (warning2) => {
+      process.stdout.write(`
+${SERVE_WARNING_PREFIX}${JSON.stringify(warning2)}
+`);
+    });
+    registerServeReadyHook(() => {
+      serverReady = true;
+      process.stdin.off("end", earlyStdinStop);
+      const extra = [];
+      const argvWarning2 = commandLine ? commandLineWarning(commandLine.stop(), commandLine.shown) : null;
+      if (argvWarning2) extra.push(argvWarning2);
+      const repoWriteWarning = serveRepoWrites?.takeInitialWarning();
+      if (repoWriteWarning) extra.push(repoWriteWarning);
+      return extra;
+    });
     if (bundler === "vite") await serveWithVite(input);
     else if (bundler === "rollup") await serveWithRollup(input);
     else if (bundler === "tsup") await serveWithTsup(input);
@@ -5218,6 +5587,9 @@ main().then(
     emit(result, 0);
   },
   (err) => {
+    const repoWriteWarning = serveRepoWrites?.takeInitialWarning();
+    serveRepoWrites?.stop();
+    if (repoWriteWarning) warn(repoWriteWarning);
     if (!(err instanceof DriverError)) console.error(err?.stack ?? String(err));
     emit(failureResult(err, { styles, withNote: withArgvNote }), 1);
   }

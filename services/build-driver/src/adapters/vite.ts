@@ -210,8 +210,13 @@ export async function buildWithVite(input: DriverInput, preloaded?: PreloadedVit
   setUserPlugins(userPlugins.map((p) => String(p?.name ?? 'unnamed')));
 
   // Settings the excluded plugins add, such as the JSX runtime.
-  const keptSettings = excludedPluginSettings(input, dropped.length > 0, !!preloaded);
-  if (keptSettings) leftOut.push(keptSettings.note);
+  const keptSettings = excludedPluginSettings(input, dropped.length > 0, !!preloaded, 'build');
+  if (keptSettings) {
+    leftOut.push(keptSettings.note);
+    if (keptSettings.settings === null) {
+      warn({ code: 'excluded_plugin_settings_unreadable', message: keptSettings.note });
+    }
+  }
 
   const styles = input.styles;
   const written = writeEntry(input, styles);

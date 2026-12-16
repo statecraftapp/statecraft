@@ -38,7 +38,13 @@ import { findBySlug, slugify } from './lib/designSystemNaming';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { auth } from './auth';
-import { DEV_SERVER_SHAPE, orderDevServers } from './lib/devServerAccess';
+import {
+  DEV_SERVER_SHAPE,
+  cleanDevServer,
+  devServerNoticeFor,
+  isRunningDevServer,
+  orderDevServers,
+} from './lib/devServerAccess';
 import { queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
 import { repoSourceFromUrl } from './lib/repoUrl';
 import {
@@ -216,8 +222,14 @@ function slimRow(
   r: Doc<'designSystems'>,
   viewerFailure: Doc<'memberBuildFailures'> | null,
   now: number,
-  personalDevServerStartedAtMs?: number,
+  personalDevServers: Array<Doc<'personalDevServers'>['devServer']> = [],
+  hostingOn = true,
 ) {
+  const runningPersonal = personalDevServers.filter(isRunningDevServer);
+  const personalDevServerStartedAtMs =
+    runningPersonal.length > 0
+      ? Math.max(...runningPersonal.map((d) => d.startedAtMs))
+      : undefined;
   return {
     _id: r._id,
     _creationTime: r._creationTime,
@@ -225,11 +237,14 @@ function slimRow(
     name: r.name,
     slug: r.slug,
     updatedAt: r.updatedAt,
-    // These change when a dev server starts or stops, so the editor re-sends
-    // the design system to the canvas. The first is the team server's, the
-    // second the caller's own desktop app's.
-    devServerStartedAtMs: r.devServer?.startedAtMs,
+    // These change when a running dev server starts or stops, so the editor
+    // re-sends the design system to the canvas. The first is the team
+    // server's, the second the caller's own desktop app's.
+    devServerStartedAtMs:
+      hostingOn && isRunningDevServer(r.devServer) ? r.devServer!.startedAtMs : undefined,
     personalDevServerStartedAtMs,
+    // Startup failure or live warnings from the dev server, for the settings page.
+    devServerNotice: devServerNoticeFor(personalDevServers, r.devServer, hostingOn),
     // Shown on the settings page next to "Update from repo".
     repoUpdate: r.repoUpdate,
     repoSourceFromManifest: r.repoSourceFromManifest ?? false,
@@ -340,13 +355,18 @@ export const listSlimForWorkspace = query({
           .withIndex('by_user', (q) => q.eq('userId', userId))
           .collect()
       : [];
-    const startedAt = new Map<Id<'designSystems'>, number>();
+    const personalByDs = new Map<Id<'designSystems'>, Array<Doc<'personalDevServers'>['devServer']>>();
     for (const p of personal) {
-      startedAt.set(p.designSystemId, Math.max(startedAt.get(p.designSystemId) ?? 0, p.devServer.startedAtMs));
+      const list = personalByDs.get(p.designSystemId) ?? [];
+      list.push(p.devServer);
+      personalByDs.set(p.designSystemId, list);
     }
     const failures = await memberFailuresFor(ctx, userId);
+    const hostingOn = repoUpdatesEnabled();
     const now = Date.now();
-    return rows.map((r) => slimRow(r, failures.get(r._id) ?? null, now, startedAt.get(r._id)));
+    return rows.map((r) =>
+      slimRow(r, failures.get(r._id) ?? null, now, personalByDs.get(r._id) ?? [], hostingOn),
+    );
   },
 });
 
@@ -359,10 +379,24 @@ export const listForWorkspace = query({
       .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
       .collect();
     const bodies = await readDesignSystemBodies(ctx, rows);
-    const failures = await memberFailuresFor(ctx, await auth.getUserId(ctx));
+    const userId = await auth.getUserId(ctx);
+    const personal = userId
+      ? await ctx.db
+          .query('personalDevServers')
+          .withIndex('by_user', (q) => q.eq('userId', userId))
+          .collect()
+      : [];
+    const personalByDs = new Map<Id<'designSystems'>, Array<Doc<'personalDevServers'>['devServer']>>();
+    for (const p of personal) {
+      const list = personalByDs.get(p.designSystemId) ?? [];
+      list.push(p.devServer);
+      personalByDs.set(p.designSystemId, list);
+    }
+    const failures = await memberFailuresFor(ctx, userId);
+    const hostingOn = repoUpdatesEnabled();
     const now = Date.now();
     return rows.map((r) => ({
-      ...slimRow(r, failures.get(r._id) ?? null, now),
+      ...slimRow(r, failures.get(r._id) ?? null, now, personalByDs.get(r._id) ?? [], hostingOn),
       yaml: bodies.get(r._id)!.yaml,
       // Full unstripped statecraft.yaml. The YAML view renders this for
       // CI/desktop-managed rows so users see (and can copy) the same shape
@@ -648,6 +682,8 @@ export const connectRepoSource = mutation({
     }
     await ctx.db.patch(designSystemId, {
       repoSource: { kind: 'folder', label: label.slice(0, 120) },
+      repoUpdate: undefined,
+      devServer: undefined,
       updatedAt: Date.now(),
     });
     return { kind: 'folder' as const, label };
@@ -1194,7 +1230,7 @@ export const setDevServer = mutation({
       if (existing) await ctx.db.delete(existing._id);
       return;
     }
-    const { basePath: _basePath, ...personal } = devServer;
+    const { basePath: _basePath, ...personal } = cleanDevServer(devServer);
     if (existing) await ctx.db.patch(existing._id, { devServer: personal });
     else await ctx.db.insert('personalDevServers', { designSystemId, userId, machineId, devServer: personal });
   },

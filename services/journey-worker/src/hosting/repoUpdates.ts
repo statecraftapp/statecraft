@@ -10,7 +10,7 @@
 
 import { spawn, type ChildProcess } from 'node:child_process';
 import { execFile } from 'node:child_process';
-import { promises as fs, existsSync } from 'node:fs';
+import { promises as fs, existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -32,6 +32,8 @@ const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 const PUBLISH_TIMEOUT_MS = 30 * 60 * 1000;
 const SERVE_START_TIMEOUT_MS = 2 * 60 * 1000;
 const READY_PREFIX = 'STATECRAFT_SERVE_READY ';
+const WARNING_PREFIX = 'STATECRAFT_SERVE_WARNING ';
+const FAILED_PREFIX = 'STATECRAFT_SERVE_FAILED ';
 
 /** Where clones are kept. One folder per design system, one per update in it. */
 const ROOT = process.env.STATECRAFT_HOSTED_DIR ?? path.join(homedir(), 'statecraft-hosted');
@@ -41,13 +43,130 @@ const BEHIND_PROXY = process.env.STATECRAFT_DEV_SERVER_PROXY === '1';
 
 const exec = promisify(execFile);
 
-interface DevServerRecord {
-  origin: string;
-  entry: string;
-  peers: Array<{ specifier: string; path: string }>;
-  preambles: string[];
-  startedAtMs: number;
-  basePath?: string;
+export interface DevServerWarning {
+  code: string;
+  message: string;
+}
+
+export interface DevServerError {
+  title: string;
+  detail: string;
+  suggestion?: string;
+}
+
+export type DevServerRecord =
+  | {
+      status: 'running';
+      origin: string;
+      entry: string;
+      peers: Array<{ specifier: string; path: string }>;
+      preambles: string[];
+      startedAtMs: number;
+      basePath?: string;
+      warnings?: DevServerWarning[];
+    }
+  | {
+      status: 'failed';
+      startedAtMs: number;
+      error: DevServerError;
+      warnings?: DevServerWarning[];
+    };
+
+/** Remove the worker's clone folder prefix (including symlink-resolved and bare spellings) from paths shown on the settings page. */
+export function stripCloneDir(text: string, cloneDir: string): string {
+  const candidates = new Set<string>();
+  const add = (p: string | null | undefined) => {
+    if (!p) return;
+    const trimmed = p.replace(/[\\/]+$/, '');
+    if (trimmed.length > 1) candidates.add(trimmed);
+  };
+  add(cloneDir);
+  add(path.resolve(cloneDir));
+  try {
+    add(realpathSync(cloneDir));
+  } catch {
+    // When cloneDir does not exist yet or was removed, resolve its deepest existing parent.
+    let cur = path.resolve(cloneDir);
+    const tailParts: string[] = [];
+    while (!existsSync(cur)) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      tailParts.unshift(path.basename(cur));
+      cur = parent;
+    }
+    try {
+      if (existsSync(cur)) {
+        add(tailParts.length > 0 ? path.join(realpathSync(cur), ...tailParts) : realpathSync(cur));
+      }
+    } catch {
+      // Ignore unresolvable ancestors.
+    }
+  }
+  let out = text;
+  for (const dir of [...candidates].sort((a, b) => b.length - a.length)) {
+    out = out.split(`${dir}/`).join('').split(`${dir}\\`).join('');
+    out = replaceBareFolder(out, dir);
+  }
+  return out;
+}
+
+function replaceBareFolder(text: string, folder: string): string {
+  let out = '';
+  let rest = text;
+  while (rest.length > 0) {
+    const at = rest.indexOf(folder);
+    if (at === -1) break;
+    const after = rest.slice(at + folder.length);
+    const next = after[0];
+    const endsBoundary =
+      next === undefined || !/[A-Za-z0-9._\-\\/]/.test(next);
+    out += rest.slice(0, at);
+    out += endsBoundary ? '.' : folder;
+    rest = after;
+  }
+  return out + rest;
+}
+
+export function upsertDevServerWarning(list: DevServerWarning[], incoming: DevServerWarning): boolean {
+  const idx = list.findIndex((w) => w.code === incoming.code);
+  if (idx >= 0) {
+    if (list[idx].message === incoming.message) return false;
+    list[idx] = incoming;
+    return true;
+  }
+  list.push(incoming);
+  return true;
+}
+
+export function parseServeFailureLine(stdout: string, cloneDir: string): { error: DevServerError; warnings: DevServerWarning[] } | null {
+  const line = stdout
+    .split('\n')
+    .reverse()
+    .find((l) => l.startsWith(FAILED_PREFIX));
+  if (!line) return null;
+  try {
+    const parsed = JSON.parse(line.slice(FAILED_PREFIX.length)) as {
+      error?: { title?: unknown; detail?: unknown; suggestion?: unknown };
+      warnings?: Array<{ code?: unknown; message?: unknown }>;
+    };
+    if (!parsed?.error || typeof parsed.error.title !== 'string') return null;
+    const detail = typeof parsed.error.detail === 'string' ? stripCloneDir(parsed.error.detail, cloneDir) : '';
+    const suggestion =
+      typeof parsed.error.suggestion === 'string' ? stripCloneDir(parsed.error.suggestion, cloneDir) : undefined;
+    const warnings = (parsed.warnings ?? [])
+      .filter((w): w is { code: string; message: string } => typeof w?.code === 'string' && typeof w?.message === 'string')
+      .map((w) => ({ code: w.code, message: stripCloneDir(w.message, cloneDir) }));
+    return {
+      error: {
+        title: stripCloneDir(parsed.error.title, cloneDir),
+        detail,
+        ...(suggestion ? { suggestion } : {}),
+      },
+      warnings,
+    };
+  } catch {
+    return null;
+  }
 }
 
 interface Hosted {
@@ -123,6 +242,13 @@ async function reconcile(deps: HostingDeps): Promise<void> {
       running.child.kill('SIGTERM');
     }
     await fs.rm(path.join(ROOT, id), { recursive: true, force: true });
+    await raw
+      .mutation(api.repoUpdates.setHostedDevServer, {
+        serviceToken,
+        designSystemId: id as Id<'designSystems'>,
+        devServer: null,
+      })
+      .catch(() => {});
     log.info('hosting: removed a design system that is no longer connected', { designSystemId: id });
   }
 
@@ -144,10 +270,14 @@ async function reconcile(deps: HostingDeps): Promise<void> {
     }
     if (!(await manifestHasDevServer(manifest))) continue;
     try {
-      await startDevServer(deps, ds.designSystemId, ds.slug, manifest);
-      log.info('hosting: dev server started', { designSystemId: ds.designSystemId });
+      const record = await startDevServer(deps, ds.designSystemId, ds.slug, manifest, cloneDir);
+      if (record.status === 'running') {
+        log.info('hosting: dev server started', { designSystemId: ds.designSystemId });
+      } else {
+        log.warn('hosting: dev server did not start', { designSystemId: ds.designSystemId, title: record.error.title });
+      }
     } catch (err) {
-      log.errorWithCause('hosting: dev server did not start', err, { designSystemId: ds.designSystemId });
+      log.errorWithCause('hosting: dev server start failed unexpectedly', err, { designSystemId: ds.designSystemId });
     }
   }
 }
@@ -233,7 +363,8 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
 
     // The new clone is published, so it can serve. Move the dev server over.
     await fs.writeFile(readyMarker(cloneDir), commit);
-    let devServer: DevServerRecord | null = null;
+    let devServer: DevServerRecord | null | undefined = undefined;
+    let devServerRunning = false;
     if (!(await manifestHasDevServer(manifest))) {
       // No `build.bundler`, so no dev server. One from the previous clone
       // cannot keep running once that clone is removed below.
@@ -242,18 +373,47 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
         hosted.delete(designSystemId);
         running.child.kill('SIGTERM');
       }
+      devServer = null;
       log.info('hosting: no dev server, because the manifest sets no build.bundler', { designSystemId });
     } else {
+      // Stop any server from the previous clone before removing that clone below.
+      const previous = hosted.get(designSystemId);
+      if (previous) {
+        hosted.delete(designSystemId);
+        previous.child.kill('SIGTERM');
+      }
       try {
-        devServer = await startDevServer(deps, designSystemId, slug, manifest);
+        const started = await startDevServer(deps, designSystemId, slug, manifest, cloneDir);
+        devServerRunning = started.status === 'running';
+        // `startDevServer` already wrote the record via `setHostedDevServer`
+        // and attached live warning/exit handlers, so omit `devServer` from
+        // `finish` to avoid overwriting a newer live update.
       } catch (err) {
         // The bundle is published, so frames still work without a dev server.
         log.errorWithCause('hosting: dev server did not start', err, { designSystemId });
+        devServer = {
+          status: 'failed',
+          startedAtMs: Date.now(),
+          error: {
+            title: 'The dev server did not start',
+            detail: stripCloneDir(err instanceof Error ? err.message : String(err), cloneDir),
+          },
+        };
       }
     }
-    await finish({ ok: true, commit, tokenIdToRevoke: tokenId, devServer });
+    await finish({
+      ok: true,
+      commit,
+      tokenIdToRevoke: tokenId,
+      ...(devServer !== undefined ? { devServer } : {}),
+    });
     await removeOtherClones(ROOT, designSystemId, cloneDir);
-    log.info('hosting: update done', { designSystemId, slug, commit, devServer: Boolean(devServer) });
+    log.info('hosting: update done', {
+      designSystemId,
+      slug,
+      commit,
+      devServer: devServerRunning,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log.errorWithCause('hosting: update failed', err, { designSystemId });
@@ -293,12 +453,117 @@ async function manifestHasDevServer(manifest: string): Promise<boolean> {
  * Start the dev server for a clone, replacing any running one for the same
  * design system, and record it in Convex.
  */
+export interface StartupStdoutState {
+  lineBuf: string;
+  failureLines: string;
+}
+
+export type StartupChunkOutcome =
+  | { kind: 'waiting' }
+  | {
+      kind: 'ready';
+      origin: string;
+      entry: string;
+      peers: Array<{ specifier: string; path: string }>;
+      preambles: string[];
+      warnings: DevServerWarning[];
+      remainingStdout: string;
+    }
+  | { kind: 'malformed_ready'; detail: string };
+
+/**
+ * Feed one stdout chunk during dev-server startup. Only complete
+ * newline-terminated lines are parsed so a JSON line split across two pipe
+ * chunks never throws or crashes the worker.
+ */
+export function consumeStartupStdoutChunk(
+  state: StartupStdoutState,
+  chunk: string,
+  cloneDir: string,
+): StartupChunkOutcome {
+  state.lineBuf += chunk;
+  if (!state.lineBuf.includes('\n')) {
+    if (state.lineBuf.length > 262_144) {
+      state.lineBuf = state.lineBuf.slice(-131_072);
+    }
+    return { kind: 'waiting' };
+  }
+  const lines = state.lineBuf.split('\n');
+  state.lineBuf = lines.pop() ?? '';
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith(FAILED_PREFIX)) {
+      state.failureLines = `${line}\n`;
+      continue;
+    }
+    if (!line.startsWith(READY_PREFIX)) continue;
+    const remainingStdout = [...lines.slice(i + 1), state.lineBuf].join('\n');
+    state.lineBuf = '';
+    try {
+      const info = JSON.parse(line.slice(READY_PREFIX.length)) as {
+        origin?: unknown;
+        entry?: unknown;
+        peers?: unknown;
+        preambles?: unknown;
+        warnings?: Array<{ code?: unknown; message?: unknown }>;
+      };
+      if (
+        !info ||
+        typeof info.origin !== 'string' ||
+        typeof info.entry !== 'string' ||
+        !info.peers ||
+        typeof info.peers !== 'object' ||
+        !Array.isArray(info.preambles)
+      ) {
+        return { kind: 'malformed_ready', detail: 'The dev server emitted an incomplete ready record.' };
+      }
+      const warnings = (info.warnings ?? [])
+        .filter((w): w is { code: string; message: string } => typeof w?.code === 'string' && typeof w?.message === 'string')
+        .map((w) => ({ code: w.code, message: stripCloneDir(w.message, cloneDir) }));
+      return {
+        kind: 'ready',
+        origin: info.origin,
+        entry: info.entry,
+        peers: Object.entries(info.peers as Record<string, unknown>)
+          .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+          .map(([specifier, p]) => ({ specifier, path: p })),
+        preambles: info.preambles.filter((p): p is string => typeof p === 'string'),
+        warnings,
+        remainingStdout,
+      };
+    } catch (err) {
+      return {
+        kind: 'malformed_ready',
+        detail: `Could not parse dev server ready line: ${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+  return { kind: 'waiting' };
+}
+
 async function startDevServer(
   deps: HostingDeps,
   designSystemId: Id<'designSystems'>,
   slug: string,
   manifest: string,
+  cloneDir = path.dirname(manifest),
 ): Promise<DevServerRecord> {
+  lastStartAt.set(designSystemId, Date.now());
+  const recordFailure = async (error: DevServerError, warnings: DevServerWarning[] = []): Promise<DevServerRecord> => {
+    const failed: DevServerRecord = {
+      status: 'failed',
+      startedAtMs: Date.now(),
+      error,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+    await deps.raw.mutation(api.repoUpdates.setHostedDevServer, {
+      serviceToken: deps.serviceToken,
+      designSystemId,
+      devServer: failed,
+    });
+    return failed;
+  };
+
   const args = ['design-system', 'serve', '--manifest', manifest, '--slug', slug, '--design-system-id', designSystemId];
   // Behind the team server's proxy, the port is part of a path Convex signs,
   // so pick it first.
@@ -310,7 +575,12 @@ async function startDevServer(
       designSystemId,
       port,
     });
-    if (!signed) throw new Error('This server has no DEV_SERVER_ACCESS_SECRET, so it cannot proxy dev servers.');
+    if (!signed) {
+      return recordFailure({
+        title: 'The dev server did not start',
+        detail: 'This server has no DEV_SERVER_ACCESS_SECRET, so it cannot proxy dev servers.',
+      });
+    }
     basePath = signed;
     args.push('--port', String(port), '--base', basePath);
   }
@@ -321,57 +591,181 @@ async function startDevServer(
     env: buildChildEnv({ STATECRAFT_NON_INTERACTIVE: '1' }),
   });
 
-  const ready = await new Promise<Omit<DevServerRecord, 'startedAtMs' | 'basePath'>>((resolve, reject) => {
-    let out = '';
-    let err = '';
-    const timer = setTimeout(() => {
-      child.kill('SIGTERM');
-      reject(new Error(`The dev server did not start within 2 minutes. ${tail(err)}`));
-    }, SERVE_START_TIMEOUT_MS);
-    child.stderr?.on('data', (c: Buffer) => {
-      err = (err + c.toString('utf8')).slice(-8000);
-    });
-    child.stdout?.on('data', (c: Buffer) => {
-      out += c.toString('utf8');
-      const line = out.split('\n').find((l) => l.startsWith(READY_PREFIX));
-      if (!line) return;
-      clearTimeout(timer);
-      const info = JSON.parse(line.slice(READY_PREFIX.length)) as {
+  type StartupResult =
+    | {
+        ok: true;
         origin: string;
         entry: string;
-        peers: Record<string, string>;
+        peers: Array<{ specifier: string; path: string }>;
         preambles: string[];
+        warnings: DevServerWarning[];
+        remainingStdout: string;
+      }
+    | {
+        ok: false;
+        error: DevServerError;
+        warnings: DevServerWarning[];
       };
+
+  let recentErr = '';
+  child.stderr?.on('data', (c: Buffer) => {
+    recentErr = (recentErr + c.toString('utf8')).slice(-8000);
+  });
+
+  const startup = await new Promise<StartupResult>((resolve) => {
+    const stdoutState: StartupStdoutState = { lineBuf: '', failureLines: '' };
+    let settled = false;
+    const finishFailure = (fallbackDetail: string) => {
+      if (settled) return;
+      settled = true;
+      child.stdout?.removeListener('data', onStdout);
+      const combined = `${stdoutState.failureLines}\n${stdoutState.lineBuf}`;
+      const parsed = parseServeFailureLine(combined, cloneDir);
+      if (parsed) {
+        resolve({ ok: false, error: parsed.error, warnings: parsed.warnings });
+        return;
+      }
       resolve({
-        origin: info.origin,
-        entry: info.entry,
-        peers: Object.entries(info.peers).map(([specifier, p]) => ({ specifier, path: p })),
-        preambles: info.preambles,
+        ok: false,
+        error: {
+          title: 'The dev server did not start',
+          detail: stripCloneDir(tail(recentErr) || fallbackDetail, cloneDir),
+        },
+        warnings: [],
       });
-    });
-    child.on('exit', (code) => {
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      finishFailure('The dev server did not start within 2 minutes.');
+    }, SERVE_START_TIMEOUT_MS);
+    const onStdout = (c: Buffer) => {
+      const outcome = consumeStartupStdoutChunk(stdoutState, c.toString('utf8'), cloneDir);
+      if (outcome.kind === 'waiting') return;
       clearTimeout(timer);
-      reject(new Error(`The dev server stopped with code ${code}. ${tail(err)}`));
+      child.stdout?.removeListener('data', onStdout);
+      if (outcome.kind === 'malformed_ready') {
+        child.kill('SIGTERM');
+        finishFailure(outcome.detail);
+        return;
+      }
+      if (settled) return;
+      settled = true;
+      resolve({
+        ok: true,
+        origin: outcome.origin,
+        entry: outcome.entry,
+        peers: outcome.peers,
+        preambles: outcome.preambles,
+        warnings: outcome.warnings,
+        remainingStdout: outcome.remainingStdout,
+      });
+    };
+    child.stdout?.on('data', onStdout);
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      finishFailure(`The dev server stopped with code ${code ?? 'unknown'}.`);
     });
   });
 
+  if (!startup.ok) {
+    return recordFailure(startup.error, startup.warnings);
+  }
+
   const previous = hosted.get(designSystemId);
-  hosted.set(designSystemId, { child, cloneDir: path.dirname(manifest) });
+  hosted.set(designSystemId, { child, cloneDir });
   previous?.child.kill('SIGTERM');
 
-  const record: DevServerRecord = { ...ready, startedAtMs: Date.now(), ...(basePath ? { basePath } : {}) };
-  // If it stops later, clear the record so frames use the published bundle.
+  const warnings: DevServerWarning[] = [...startup.warnings];
+  let runtimeFailure: { error: DevServerError; warnings: DevServerWarning[] } | null = null;
+  const startedAtMs = Date.now();
+  const buildRunningRecord = (): DevServerRecord => ({
+    status: 'running',
+    origin: startup.origin,
+    entry: startup.entry,
+    peers: startup.peers,
+    preambles: startup.preambles,
+    startedAtMs,
+    ...(basePath ? { basePath } : {}),
+    ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
+  });
+
+  let liveBuf = startup.remainingStdout;
+  const handleLiveChunk = (text: string, flushTrailing = false) => {
+    liveBuf = (liveBuf + text).slice(-65_536);
+    const lines = liveBuf.split('\n');
+    liveBuf = flushTrailing ? '' : (lines.pop() ?? '');
+    let changed = false;
+    for (const line of lines) {
+      if (line.startsWith(FAILED_PREFIX)) {
+        const parsed = parseServeFailureLine(`${line}\n`, cloneDir);
+        if (parsed) runtimeFailure = parsed;
+        continue;
+      }
+      if (!line.startsWith(WARNING_PREFIX)) continue;
+      try {
+        const w = JSON.parse(line.slice(WARNING_PREFIX.length)) as { code?: unknown; message?: unknown };
+        if (typeof w?.code === 'string' && typeof w?.message === 'string') {
+          changed =
+            upsertDevServerWarning(warnings, {
+              code: w.code,
+              message: stripCloneDir(w.message, cloneDir),
+            }) || changed;
+        }
+      } catch {
+        // Ignore malformed lines.
+      }
+    }
+    if (changed && hosted.get(designSystemId)?.child === child && !deps.isShuttingDown()) {
+      void deps.raw
+        .mutation(api.repoUpdates.setHostedDevServer, {
+          serviceToken: deps.serviceToken,
+          designSystemId,
+          devServer: buildRunningRecord(),
+        })
+        .catch(() => {});
+    }
+  };
+  if (liveBuf.includes('\n')) {
+    const initial = liveBuf;
+    liveBuf = '';
+    handleLiveChunk(initial);
+  }
+  child.stdout?.on('data', (c: Buffer) => handleLiveChunk(c.toString('utf8')));
+
+  // If it stops unexpectedly later, record the failure so the settings page
+  // explains why live editing stopped while frames use the published bundle.
   child.removeAllListeners('exit');
   child.on('exit', (code) => {
     if (hosted.get(designSystemId)?.child !== child) return;
     hosted.delete(designSystemId);
+    if (liveBuf) handleLiveChunk('', true);
     log.warn('hosting: dev server stopped', { designSystemId, code });
     if (!deps.isShuttingDown()) {
+      for (const w of runtimeFailure?.warnings ?? []) {
+        upsertDevServerWarning(warnings, w);
+      }
+      const stoppedRecord: DevServerRecord = {
+        status: 'failed',
+        startedAtMs: Date.now(),
+        error: runtimeFailure?.error ?? {
+          title: 'The dev server stopped',
+          detail: stripCloneDir(
+            tail(recentErr) || `The dev server exited with code ${code ?? 'unknown'}.`,
+            cloneDir,
+          ),
+        },
+        ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
+      };
       void deps.raw
-        .mutation(api.repoUpdates.setHostedDevServer, { serviceToken: deps.serviceToken, designSystemId, devServer: null })
+        .mutation(api.repoUpdates.setHostedDevServer, {
+          serviceToken: deps.serviceToken,
+          designSystemId,
+          devServer: stoppedRecord,
+        })
         .catch(() => {});
     }
   });
+  const record = buildRunningRecord();
   await deps.raw.mutation(api.repoUpdates.setHostedDevServer, {
     serviceToken: deps.serviceToken,
     designSystemId,

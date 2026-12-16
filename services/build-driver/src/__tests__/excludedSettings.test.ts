@@ -87,3 +87,29 @@ test("the settings an excluded plugin adds are read from the repo's own Vite, wi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('an excluded plugin whose config hook throws does not prevent reading other excluded settings', async () => {
+  const dir = mkdtempSync(path.join(repoRoot, 'node_modules', '.statecraft-test-'));
+  try {
+    writeFileSync(
+      path.join(dir, 'vite.config.mjs'),
+      [
+        "const broken = { name: 'sentry-upload', config() { throw new Error('SENTRY_AUTH_TOKEN missing'); } };",
+        "const framework = { name: 'app-framework', config: () => ({ esbuild: { jsx: 'automatic' }, resolve: { dedupe: ['react'] } }) };",
+        'export default { plugins: [broken, framework] };',
+      ].join('\n'),
+    );
+    const input = {
+      configRoot: dir,
+      configFile: null,
+      pluginExclude: ['sentry-upload', 'app-framework'],
+    } as unknown as DriverInput;
+    const settings = await readExcludedSettings(input);
+    assert.deepEqual(settings, {
+      esbuild: { jsx: 'automatic' },
+      resolve: { dedupe: ['react'] },
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

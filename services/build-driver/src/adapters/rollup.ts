@@ -26,7 +26,7 @@ import { pickConfig } from '../pickConfig';
 import { majorOf } from '../resolvePackage';
 import type { ServeInput } from '../serve';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
-import { warn } from '../failure';
+import { setUserPlugins, warn } from '../failure';
 import { vueFlagDefaults, vueFlagsRollupPlugin } from '../vueFlags';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -138,6 +138,7 @@ export function prepareRollup(input: DriverInput, user: any, frameFolders: strin
     if (input.pluginExclude.includes(pluginName(p))) dropped.push(pluginName(p));
     else kept.push(p);
   }
+  setUserPlugins(kept.map(pluginName));
 
   // Rollup has no defines of its own. React picks its production build from
   // `process.env.NODE_ENV`.
@@ -421,9 +422,12 @@ export async function serveWithRollup(input: ServeInput): Promise<void> {
       Promise.resolve(watcher?.close()).then(done, done);
     },
   });
+  let started = false;
   let markReady: () => void = () => {};
-  const firstBuild = new Promise<void>((resolve) => {
+  let failFirstBuild: (err: unknown) => void = () => {};
+  const firstBuild = new Promise<void>((resolve, reject) => {
     markReady = resolve;
+    failFirstBuild = reject;
   });
   watcher = loaded.rollup.watch({
     ...prepared.options,
@@ -444,16 +448,29 @@ export async function serveWithRollup(input: ServeInput): Promise<void> {
         await writeOutput(event.result, prepared.options.output, prepared.outDir);
       } catch (err) {
         failed = true;
+        await event.result?.close?.();
+        if (!started) {
+          await Promise.resolve(watcher?.close()).catch(() => {});
+          failFirstBuild(rollupError(err));
+          return;
+        }
         console.error(`Statecraft: the build failed. Frames keep the last good build.\n${rollupError(err).detail}`);
+        return;
       }
       await event.result?.close?.();
     }
     if (event.code === 'ERROR') {
       failed = true;
       await event.result?.close?.();
+      if (!started) {
+        await Promise.resolve(watcher?.close()).catch(() => {});
+        failFirstBuild(rollupError(event.error));
+        return;
+      }
       console.error(`Statecraft: the build failed. Frames keep the last good build.\n${rollupError(event.error).detail}`);
     }
     if (event.code === 'END' && !failed) {
+      started = true;
       server.built();
       markReady();
     }

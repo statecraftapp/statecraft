@@ -5433,7 +5433,7 @@ impl RepoWriteProbe {
     ///
     /// Leaves out `node_modules`, `.git` and Statecraft's own `.statecraft*`
     /// folders, which hold the build folder.
-    fn written_since_start(&self) -> Vec<String> {
+    pub(crate) fn written_since_start(&self) -> Vec<String> {
         let top = git_top_level(&self.repo_root).unwrap_or_else(|| self.repo_root.clone());
         let mut out: BTreeSet<String> = files_changed_since(&top, self.started).into_iter().collect();
         out.extend(self.newly_dirty());
@@ -5611,6 +5611,34 @@ pub(crate) fn build_repo_write_warning(probe: &RepoWriteProbe, plugins: &[String
         "repo_modified_by_build",
         format!(
             "The build wrote {} path(s) into your repo: {}. Statecraft writes only to its \
+             own build folder, so one of the repo's plugins wrote them. {which}",
+            paths.len(),
+            repo_write_list(&paths),
+        ),
+    ))
+}
+
+/// A warning when the dev server wrote into the repo during start-up.
+pub(crate) fn dev_server_repo_write_warning(probe: &RepoWriteProbe, plugins: &[String]) -> Option<BuildWarning> {
+    let paths = probe.written_since_start();
+    if paths.is_empty() {
+        return None;
+    }
+    let which = if plugins.is_empty() {
+        "If that plugin is only needed by the app, add its name to `build.pluginFilter.exclude` in \
+         statecraft.yaml."
+            .to_string()
+    } else {
+        format!(
+            "The dev server ran these plugins from your config: {}. Add the one that wrote the files to \
+             `build.pluginFilter.exclude` in statecraft.yaml.",
+            plugins.join(", "),
+        )
+    };
+    Some(BuildWarning::new(
+        "repo_modified_by_dev_server",
+        format!(
+            "The dev server wrote {} path(s) into your repo: {}. Statecraft writes only to its \
              own build folder, so one of the repo's plugins wrote them. {which}",
             paths.len(),
             repo_write_list(&paths),

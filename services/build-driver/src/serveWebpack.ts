@@ -108,9 +108,12 @@ export async function serveWithWebpack(input: ServeInput, kind: WebpackKind): Pr
     ignoredJs: (rel) => rel === scanOutput || HOT_UPDATE.test(rel),
   });
 
+  let started = false;
   let markReady: () => void = () => {};
-  const firstBuild = new Promise<void>((resolve) => {
+  let failFirstBuild: (err: unknown) => void = () => {};
+  const firstBuild = new Promise<void>((resolve, reject) => {
     markReady = resolve;
+    failFirstBuild = reject;
   });
   const watchOptions = {
     ...(user.watchOptions ?? {}),
@@ -144,6 +147,13 @@ export async function serveWithWebpack(input: ServeInput, kind: WebpackKind): Pr
           repoRoot: realPath(input.repoRoot),
           externals: user.externals,
         });
+      if (!started) {
+        scan?.close();
+        panda?.close();
+        if (watching) watching.close(() => failFirstBuild(e));
+        else failFirstBuild(e);
+        return;
+      }
       console.error(`Statecraft: the build failed. Frames keep the last good build.\n${(e as Error).message ?? e}`);
       return;
     }
@@ -152,6 +162,7 @@ export async function serveWithWebpack(input: ServeInput, kind: WebpackKind): Pr
       unoChecked = true;
       unoMissing = !loadsUnocss(stats);
     }
+    started = true;
     server.built();
     markReady();
   };

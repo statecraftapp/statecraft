@@ -26,13 +26,34 @@ import { flattenPlugins, type PreloadedViteConfig, type ViteModule } from './ada
 import { devPeerFacadePlugin, planPeers } from './peers';
 import { importFromRepo, majorOf } from './resolvePackage';
 import { excludedPluginSettings, excludedSettingsPlugin, isExcluded } from './excludedSettings';
-import { DriverError, TOO_OLD_SUGGESTION, type DriverInput } from './types';
+import { setUserPlugins, takeWarnings, userPluginNames, warn } from './failure';
+import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverWarning } from './types';
 import { loadsUnocssStylesheet, noUnocssStylesheet, readSmall, unocssContext, unocssFrames, type UnocssFrames } from './unocssFrames';
 import { pandaFramesCss, startPandaFrames } from './pandaFrames';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 export const SERVE_READY_PREFIX = 'STATECRAFT_SERVE_READY ';
+export const SERVE_WARNING_PREFIX = 'STATECRAFT_SERVE_WARNING ';
+
+let onServeReadyWarnings: (() => DriverWarning[]) | null = null;
+
+/** Register extra startup warnings (command-line reads, initial repo writes) to flush with `STATECRAFT_SERVE_READY`. */
+export function registerServeReadyHook(hook: () => DriverWarning[]): void {
+  onServeReadyWarnings = hook;
+}
+
+/** Emit `STATECRAFT_SERVE_READY` with collected warnings and active user plugin names attached. */
+export function emitServeReady(ready: ServeReady): void {
+  const plugins = ready.plugins ?? userPluginNames();
+  const warnings = [...takeWarnings(), ...(onServeReadyWarnings ? onServeReadyWarnings() : []), ...(ready.warnings ?? [])];
+  const payload: ServeReady = {
+    ...ready,
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(plugins ? { plugins } : {}),
+  };
+  process.stdout.write(`\n${SERVE_READY_PREFIX}${JSON.stringify(payload)}\n`);
+}
 
 /** Largest frame the `/__statecraft/frame` endpoint accepts. */
 const MAX_FRAME_BYTES = 1_000_000;
@@ -62,6 +83,10 @@ export interface ServeReady {
   peers: Record<string, string>;
   /** Paths of scripts a frame must run before anything else, in order. */
   preambles: string[];
+  /** Non-fatal findings collected during server startup. */
+  warnings?: DriverWarning[];
+  /** Names of plugins from the repo's config that the dev server runs. */
+  plugins?: string[];
 }
 
 /**
@@ -160,10 +185,16 @@ export async function serveWithVite(input: ServeInput, preloaded?: PreloadedVite
   const excluded = (name: unknown) => isExcluded(input.pluginExclude, name);
   const allPlugins = await flattenPlugins(user.plugins);
   const userPlugins = allPlugins.filter((p) => !excluded(p?.name) && !preloaded?.leaveOut?.some((l) => l.name === p?.name));
+  setUserPlugins(userPlugins.map((p) => String(p?.name ?? 'unnamed')));
   // Settings the excluded plugins add, such as the JSX runtime.
-  const keptSettings = excludedPluginSettings(input, allPlugins.some((p) => excluded(p?.name)), !!preloaded);
+  const keptSettings = excludedPluginSettings(input, allPlugins.some((p) => excluded(p?.name)), !!preloaded, 'dev server');
   // Written to stderr directly: a repo's config can restyle console output, such as labelling it `ERROR`.
-  if (keptSettings) process.stderr.write(`[statecraft] ${keptSettings.note}\n`);
+  if (keptSettings) {
+    process.stderr.write(`[statecraft] ${keptSettings.note}\n`);
+    if (keptSettings.settings === null) {
+      warn({ code: 'excluded_plugin_settings_unreadable', message: keptSettings.note });
+    }
+  }
 
   // Panda: the stylesheet for frames goes after the repo's own.
   const pandaCss = input.classScanner?.tool === 'panda' ? pandaFramesCss(input.scratch) : null;
@@ -416,7 +447,7 @@ export async function serveWithVite(input: ServeInput, preloaded?: PreloadedVite
     peers: peerPaths,
     preambles: [`${base}@vite/client`, ...(await reactRefreshPreamble(server, input.scratch, base))],
   };
-  process.stdout.write(`\n${SERVE_READY_PREFIX}${JSON.stringify(ready)}\n`);
+  emitServeReady(ready);
 
   const stop = async () => {
     panda?.close();
