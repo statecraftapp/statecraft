@@ -304,6 +304,7 @@ async fn run_git_step(
     let mut pending = String::new();
     let mut tail: Vec<String> = Vec::new();
     let mut last_emit = 0.0;
+    let mut cancel_closed = false;
     loop {
         tokio::select! {
             read = tokio::io::AsyncReadExt::read(&mut stderr, &mut buf) => {
@@ -344,8 +345,10 @@ async fn run_git_step(
                     }
                 }
             }
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
+            changed = cancel_rx.changed(), if !cancel_closed => {
+                if changed.is_err() {
+                    cancel_closed = true;
+                } else if *cancel_rx.borrow() {
                     let _ = child.kill().await;
                     bail!("Cancelled.");
                 }
@@ -726,6 +729,23 @@ async fn stop_cancelled_agent(
     out
 }
 
+/// Stop a cancelled agent working on a handoff copy without marking the shared
+/// snapshot cancelled yet, so `note_discarded_copy` can count any discarded
+/// changes before the UI stops polling.
+async fn stop_cancelled_copy_agent(
+    child: &mut tokio::process::Child,
+    own_process_group: bool,
+    snapshot: &Arc<Mutex<LocalAgentRunSnapshot>>,
+) -> LocalAgentRunSnapshot {
+    stop_agent(child, own_process_group).await;
+    let mut out = lock_recover(snapshot).clone();
+    out.state = LocalAgentRunState::Cancelled;
+    out.headline = "Cancelled.".to_string();
+    out.detail = None;
+    out.updated_at_ms = now_ms();
+    out
+}
+
 /// Stop every other process in this process's group, and this process with
 /// them, when it leads the group. Does nothing otherwise.
 ///
@@ -879,6 +899,14 @@ struct PromptAgent<'a> {
     git_by_statecraft: bool,
 }
 
+impl PromptAgent<'_> {
+    /// Whether Statecraft opens another app (Cursor or Claude Desktop) and ends
+    /// the run at once, rather than running a CLI subprocess it can follow up.
+    fn is_external(&self) -> bool {
+        matches!(self.label, "Cursor" | "Claude Desktop")
+    }
+}
+
 fn build_task_prompt(
     workspace_ref: Option<&str>,
     task: &LocalAgentTaskOptions,
@@ -1026,11 +1054,19 @@ fn build_task_prompt(
             let ws_arg = ws
                 .map(|w| format!(", \"workspaceId\": \"{w}\""))
                 .unwrap_or_default();
-            // When Statecraft knows which edits the agent ports, it clears
-            // them itself after the publish, with the times it read. The
-            // agent then clears nothing.
+            // For CLI agents, Statecraft clears the ported edits itself after
+            // the publish, with the times it read before the run. External
+            // apps (Cursor, Claude Desktop) carry on after Statecraft returns,
+            // so their prompt passes `clearPendingEditsFor` directly.
             let clear = task.clear_pending_edits.unwrap_or(true);
             let clear_flag = match &task.clear_pending_edits_for {
+                Some(edits) if !edits.is_empty() && agent.is_external() && clear => {
+                    let names: Vec<&str> = edits.iter().map(|e| e.name.as_str()).collect();
+                    format!(
+                        ", \"clearPendingEditsFor\": {}",
+                        serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string())
+                    )
+                }
                 Some(edits) if !edits.is_empty() => String::new(),
                 _ if clear => ", \"clearPendingEdits\": true".to_string(),
                 _ => String::new(),
@@ -1432,7 +1468,7 @@ pub fn start(
                     );
                 }
                 note_skipped_edits(&snap_for_task, on_update.as_ref(), &sources);
-                sources.apply_to(&mut task);
+                sources.apply_to_for(&mut task, external);
                 prompt = build_task_prompt(
                     workspace_ref.as_deref(),
                     &task,
@@ -1513,12 +1549,13 @@ pub fn start(
         let after_copy = copy.as_ref().map(|_| (Arc::clone(&snap_for_task), on_update.clone(), cancel_rx.clone()));
         let worker_run = is_worker_task(task_kind)
             .then(|| task.statecraft_run_id.as_deref().map(str::trim).unwrap_or_default().to_string());
+        let clears_edits = clear_after.is_some() && task.design_system_id.is_some();
         let out = run_cli_subprocess(
             &client_id,
             task_kind,
             worker_run.as_deref(),
             is_scratch,
-            git_by_statecraft || copy.is_some(),
+            git_by_statecraft || copy.is_some() || clears_edits,
             copy.as_ref().map(|c| c.root()),
             cli_bin.as_deref().expect("CLI agents have a binary"),
             &statecraft_cmd,
@@ -1533,10 +1570,28 @@ pub fn start(
         if let (Some(copy), Some((snapshot, on_update, cancel_rx))) = (copy, after_copy) {
             // The copy is deleted when this returns. A copy that holds
             // changes goes to review, even when the agent ended with an error.
-            if !copy_goes_to_review(out.state, &copy) {
-                return note_discarded_copy(out, &copy, &snapshot, on_update.as_ref());
+            // Check off-thread so hashing a large tree does not block Tokio.
+            let out_state = out.state;
+            let (copy, goes_to_review) = tokio::task::spawn_blocking(move || {
+                let review = copy_goes_to_review(out_state, &copy);
+                (copy, review)
+            })
+            .await
+            .expect("checking handoff copy changes");
+            if !goes_to_review {
+                if out.state == LocalAgentRunState::Cancelled {
+                    return note_discarded_copy(out, &copy, &snapshot, on_update.as_ref());
+                }
+                return finish_snapshot(
+                    &snapshot,
+                    on_update.as_ref(),
+                    LocalAgentRunState::Failed,
+                    out.headline,
+                    out.error,
+                );
             }
             if out.state == LocalAgentRunState::Failed {
+                lock_recover(&snapshot).error = out.error;
                 review_after_agent_error(&snapshot, on_update.as_ref());
             }
             return finish_handoff_copy(
@@ -1551,7 +1606,7 @@ pub fn start(
             .await;
         }
         if let (Some(clear), Some(ds_id)) = (&clear_after, task.design_system_id.as_deref()) {
-            if out.state == LocalAgentRunState::Succeeded {
+            if out.state == LocalAgentRunState::Running || out.state == LocalAgentRunState::Succeeded {
                 return clear_ported_edits(ds_id, clear, &snap_for_clear, on_update_for_clear.as_ref()).await;
             }
         }
@@ -1641,6 +1696,7 @@ async fn clear_ported_edits(
     };
     let mut snap = lock_recover(snapshot);
     let at = now_ms();
+    snap.state = LocalAgentRunState::Succeeded;
     snap.updated_at_ms = at;
     snap.activities.push(LocalAgentActivity {
         id: "pending-edits-cleared".to_string(),
@@ -1706,7 +1762,12 @@ impl ComponentSources {
     /// Tell the agent which file each edit changes, and which edits to leave
     /// alone. The agent clears only the edits it ported when it publishes, so
     /// a skipped edit, and any edit made during the run, stays pending.
+    #[cfg(test)]
     fn apply_to(&self, task: &mut LocalAgentTaskOptions) {
+        self.apply_to_for(task, false);
+    }
+
+    fn apply_to_for(&self, task: &mut LocalAgentTaskOptions, external: bool) {
         if !self.found.is_empty() {
             task.clear_pending_edits_for = Some(
                 self.found
@@ -1720,7 +1781,9 @@ impl ComponentSources {
         }
         let mut note = String::new();
         if !self.found.is_empty() {
-            note.push_str("Do not clear the pending component edits when you publish. Statecraft clears the ones you port. ");
+            if !external {
+                note.push_str("Do not clear the pending component edits when you publish. Statecraft clears the ones you port. ");
+            }
             let files: Vec<String> = self.found.iter().map(|(name, path)| format!("{name}: `{path}`")).collect();
             let top = self.repository.as_deref().map(|r| format!(", relative to `{r}`")).unwrap_or_default();
             note.push_str(&format!("The source files on this computer{top} are: {}.", files.join("; ")));
@@ -1810,23 +1873,25 @@ fn note_discarded_copy(
         return out;
     }
     let changed = copy.changed_file_count();
-    if changed == 0 {
-        return out;
-    }
     let mut snap = lock_recover(snapshot);
     let at = now_ms();
+    snap.state = LocalAgentRunState::Cancelled;
+    snap.headline = "Cancelled.".to_string();
+    snap.detail = None;
     snap.updated_at_ms = at;
-    snap.activities.push(LocalAgentActivity {
-        id: "copy-discarded".to_string(),
-        kind: "tool".to_string(),
-        at,
-        text: format!(
-            "Statecraft discarded the agent's changes to {changed} file{} because the run was cancelled. No files in your folder were changed.",
-            if changed == 1 { "" } else { "s" }
-        ),
-        detail: None,
-        icon: Some("x".to_string()),
-    });
+    if changed > 0 {
+        snap.activities.push(LocalAgentActivity {
+            id: "copy-discarded".to_string(),
+            kind: "tool".to_string(),
+            at,
+            text: format!(
+                "Statecraft discarded the agent's changes to {changed} file{} because the run was cancelled. No files in your folder were changed.",
+                if changed == 1 { "" } else { "s" }
+            ),
+            detail: None,
+            icon: Some("x".to_string()),
+        });
+    }
     let out = snap.clone();
     drop(snap);
     if let Some(cb) = on_update {
@@ -2766,13 +2831,20 @@ async fn run_cli_subprocess(
     // A cancel from any Statecraft page reaches the agent through this.
     let (remote_cancel_tx, mut remote_cancel_rx) = tokio::sync::mpsc::channel::<()>(1);
     let _watch = watch_run_for_cancel(worker_run.map(str::to_owned), Arc::clone(&snapshot), remote_cancel_tx);
+    let mut cancel_closed = false;
 
     loop {
         tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_ok() && *cancel_rx.borrow() {
+            changed = cancel_rx.changed(), if !cancel_closed => {
+                if changed.is_err() {
+                    cancel_closed = true;
+                } else if *cancel_rx.borrow() {
                     list_unfinished_calls(&mut lock_recover(&snapshot), &mut parser_state);
-                    let out = stop_cancelled_agent(&mut child, own_process_group, &snapshot, on_update.as_ref()).await;
+                    let out = if confine.is_some() {
+                        stop_cancelled_copy_agent(&mut child, own_process_group, &snapshot).await
+                    } else {
+                        stop_cancelled_agent(&mut child, own_process_group, &snapshot, on_update.as_ref()).await
+                    };
                     if let Some(run) = worker_run {
                         let msg = format!("{} was stopped on this computer. Start the run again.", out.client_label);
                         let _ = report_worker_agent_ended(run, Some(&msg)).await;
@@ -2783,6 +2855,9 @@ async fn run_cli_subprocess(
             Some(()) = remote_cancel_rx.recv() => {
                 // Statecraft already knows: the run was cancelled there.
                 list_unfinished_calls(&mut lock_recover(&snapshot), &mut parser_state);
+                if confine.is_some() {
+                    return stop_cancelled_copy_agent(&mut child, own_process_group, &snapshot).await;
+                }
                 return stop_cancelled_agent(&mut child, own_process_group, &snapshot, on_update.as_ref()).await;
             }
             status = child.wait(), if agent_group.is_some() && exited.is_none() => {
@@ -2840,12 +2915,28 @@ async fn run_cli_subprocess(
         None => None,
     };
 
+    let has_copy = confine.is_some();
     let exit_clean;
+    let mut emit_final = true;
     let mut final_snap = {
         let mut snap = lock_recover(&snapshot);
         list_unfinished_calls(&mut snap, &mut parser_state);
         if snap.state == LocalAgentRunState::Cancelled {
-            return snap.clone();
+            snap.updated_at_ms = now_ms();
+            let mut cancelled = snap.clone();
+            if has_copy {
+                // Keep the shared snapshot `Running` until `note_discarded_copy`
+                // records whether files in the copy were discarded.
+                snap.state = LocalAgentRunState::Running;
+                cancelled.state = LocalAgentRunState::Cancelled;
+                drop(snap);
+            } else {
+                drop(snap);
+                if let Some(cb) = on_update.as_ref() {
+                    cb(&cancelled);
+                }
+            }
+            return cancelled;
         }
         snap.updated_at_ms = now_ms();
         if let Some(full) = parser_state.last_full_text.take() {
@@ -2859,12 +2950,20 @@ async fn run_cli_subprocess(
         exit_clean = exit_ok && parser_state.explicit_error.is_none();
 
         if let Some(err_msg) = parser_state.explicit_error.take() {
-            snap.state = LocalAgentRunState::Failed;
-            snap.headline = "Agent run failed.".to_string();
-            snap.error = Some(err_msg);
+            if has_copy {
+                emit_final = false;
+                let mut failed = snap.clone();
+                failed.state = LocalAgentRunState::Failed;
+                failed.headline = "Agent run failed.".to_string();
+                failed.error = Some(err_msg);
+                failed
+            } else {
+                snap.state = LocalAgentRunState::Failed;
+                snap.headline = "Agent run failed.".to_string();
+                snap.error = Some(err_msg);
+                snap.clone()
+            }
         } else if !exit_ok {
-            snap.state = LocalAgentRunState::Failed;
-            snap.headline = "Agent exited with an error.".to_string();
             // A signal says more than the agent's last words: those were
             // written before it was stopped.
             let by_signal = exit_status.and_then(|s| exit_signal_message(&snap.client_label, s));
@@ -2872,9 +2971,21 @@ async fn run_cli_subprocess(
                 .or_else(|| parser_state.last_agent_text.clone().filter(|s| !s.is_empty()))
                 .or_else(|| (!stderr_text.trim().is_empty()).then(|| stderr_text.trim().to_string()))
                 .unwrap_or_else(|| exit_message(&snap.client_label, exit_status));
-            snap.error = Some(fallback);
+            if has_copy {
+                emit_final = false;
+                let mut failed = snap.clone();
+                failed.state = LocalAgentRunState::Failed;
+                failed.headline = "Agent exited with an error.".to_string();
+                failed.error = Some(fallback);
+                failed
+            } else {
+                snap.state = LocalAgentRunState::Failed;
+                snap.headline = "Agent exited with an error.".to_string();
+                snap.error = Some(fallback);
+                snap.clone()
+            }
         } else {
-            parser_state.diff_decides = more_steps;
+            parser_state.diff_decides = task_kind == LocalAgentTaskKind::HandoffCode && more_steps;
             parser_state.tree_changed = match (&tree_before, &tree_after) {
                 (Some(before), Some(after)) => Some(before != after),
                 _ => None,
@@ -2883,8 +2994,8 @@ async fn run_cli_subprocess(
             if more_steps && snap.state == LocalAgentRunState::Succeeded {
                 snap.state = LocalAgentRunState::Running;
             }
+            snap.clone()
         }
-        snap.clone()
     };
 
     // Ask Statecraft whether the run still has work for the agent, rather
@@ -2901,8 +3012,10 @@ async fn run_cli_subprocess(
         final_snap = snap.clone();
     }
 
-    if let Some(cb) = on_update.as_ref() {
-        cb(&final_snap);
+    if emit_final {
+        if let Some(cb) = on_update.as_ref() {
+            cb(&final_snap);
+        }
     }
     final_snap
 }
@@ -6589,6 +6702,112 @@ mod tests {
         // A run that keeps every edit clears none.
         task.clear_pending_edits = Some(false);
         assert!(!build_task_prompt(None, &task, None, false, &agent).contains("clearPendingEdits"));
+
+        // External apps (Cursor, Claude Desktop) continue after Statecraft
+        // returns, so they clear the resolved component names themselves.
+        let mut ext_task = LocalAgentTaskOptions {
+            kind: LocalAgentTaskKind::ComponentEdits,
+            design_system_id: Some("ds1".into()),
+            ..Default::default()
+        };
+        sources.apply_to_for(&mut ext_task, true);
+        assert!(
+            !ext_task.prompt.as_deref().unwrap_or_default().contains("Do not clear the pending component edits"),
+            "{:?}",
+            ext_task.prompt
+        );
+        for label in ["Cursor", "Claude Desktop"] {
+            let ext_agent = PromptAgent { label, folder_name: "acme", git_by_statecraft: false };
+            let ext_msg = build_task_prompt(None, &ext_task, None, false, &ext_agent);
+            assert!(
+                ext_msg.contains(r#""clearPendingEditsFor": ["Button","UiButton","Badge"]"#),
+                "{label}: {ext_msg}"
+            );
+        }
+        ext_task.clear_pending_edits = Some(false);
+        let ext_agent = PromptAgent { label: "Cursor", folder_name: "acme", git_by_statecraft: false };
+        assert!(!build_task_prompt(None, &ext_task, None, false, &ext_agent).contains("clearPendingEdits"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn copy_and_post_clear_runs_keep_snapshot_running_until_post_steps_finish() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let copy = tmp.path().join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+
+        // 1. Failed subprocess on a copy does not emit Failed before copy review checks run.
+        let fail_bin = tmp.path().join("fail-agent");
+        std::fs::write(&fail_bin, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let snapshot = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::HandoffCode)));
+        let emitted: Arc<Mutex<Vec<LocalAgentRunState>>> = Arc::new(Mutex::new(Vec::new()));
+        let emitted_cb = Arc::clone(&emitted);
+        let cb: OnUpdate = Arc::new(move |s| lock_recover(&emitted_cb).push(s.state));
+        let (_cancel_tx, cancel_rx) = watch::channel(false);
+        let out = run_cli_subprocess(
+            "claude-code",
+            LocalAgentTaskKind::HandoffCode,
+            None,
+            false,
+            true,
+            Some(&copy),
+            &fail_bin,
+            "statecraft",
+            &copy,
+            "go",
+            Arc::clone(&snapshot),
+            cancel_rx,
+            Some(cb),
+            false,
+        )
+        .await;
+        assert_eq!(out.state, LocalAgentRunState::Failed);
+        assert_eq!(
+            lock_recover(&snapshot).state,
+            LocalAgentRunState::Running,
+            "shared snapshot stays Running until copy_goes_to_review decides"
+        );
+        assert!(
+            !lock_recover(&emitted).contains(&LocalAgentRunState::Failed),
+            "on_update must not emit Failed before copy check"
+        );
+
+        // 2. Successful component-edits subprocess with post-clear keeps snapshot Running.
+        let ok_bin = tmp.path().join("ok-agent");
+        std::fs::write(
+            &ok_bin,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__statecraft__publish_local_design_system\",\"input\":{}}]}}'\nprintf '%s\\n' '{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":\"Published\",\"is_error\":false}]}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let ce_snap = Arc::new(Mutex::new(blank_snapshot(LocalAgentTaskKind::ComponentEdits)));
+        let ce_emitted: Arc<Mutex<Vec<LocalAgentRunState>>> = Arc::new(Mutex::new(Vec::new()));
+        let ce_emitted_cb = Arc::clone(&ce_emitted);
+        let ce_cb: OnUpdate = Arc::new(move |s| lock_recover(&ce_emitted_cb).push(s.state));
+        let (_cancel_tx2, cancel_rx2) = watch::channel(false);
+        let ce_out = run_cli_subprocess(
+            "claude-code",
+            LocalAgentTaskKind::ComponentEdits,
+            None,
+            false,
+            true,
+            None,
+            &ok_bin,
+            "statecraft",
+            &copy,
+            "go",
+            Arc::clone(&ce_snap),
+            cancel_rx2,
+            Some(ce_cb),
+            false,
+        )
+        .await;
+        assert_eq!(ce_out.state, LocalAgentRunState::Running, "stays Running until clear_ported_edits finishes");
+        assert!(!lock_recover(&ce_emitted).contains(&LocalAgentRunState::Succeeded));
     }
 
     #[test]

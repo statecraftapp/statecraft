@@ -1,10 +1,15 @@
 import { useEffect, useState } from 'react';
+import { Link } from '@tanstack/react-router';
+import { useQuery } from 'convex/react';
 import { UpdateIcon } from '@radix-ui/react-icons';
+import { api } from '../../convex/_generated/api';
 import { AccountLayout } from './AccountLayout';
 import { McpCodingAgentsCard } from '../components/account/McpCodingAgentsCard';
+import { useAnthropicKeyReady } from '../components/account/useAnthropicKeyReady';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
-import { isDesktop } from '../lib/desktop';
+import { desktopAppLink, isDesktop } from '../lib/desktop';
+import { isMacPlatform } from '../lib/platformKeys';
 import {
   canManageLocalMachine,
   chooseFolder,
@@ -23,6 +28,10 @@ import { runtimeConfig } from '../lib/runtimeConfig';
 import {
   Button,
   Card,
+  CopyField,
+  Divider,
+  List,
+  ListItem,
   Page,
   PageHeader,
   Row,
@@ -142,20 +151,19 @@ export function AccountDesktopRoute() {
         <PageHeader
           title={title}
           description={
-            <>
-              Settings for running Statecraft on {desktop ? 'this Mac' : 'this computer'} —
-              where projects sync to disk, the command-line tool, and background file sync.
-            </>
+            available ? (
+              <>
+                Settings for running Statecraft on {desktop ? 'this Mac' : 'this computer'} —
+                where projects sync to disk, the command-line tool, and background file sync.
+              </>
+            ) : (
+              'What works directly in this browser, what the command-line tool and your coding agent add on your computer, and when an Anthropic API key or the macOS desktop app is needed.'
+            )
           }
         />
 
         {!available ? (
-          <Stack paddingY={6}>
-            <Text as="p" size="sm" tone="secondary">
-              Local machine settings are available in the Statecraft desktop app or when
-              running <code>statecraft local start</code> on this computer.
-            </Text>
-          </Stack>
+          <BrowserTeamServerGuide />
         ) : (
           <Stack gap={4}>
             {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
@@ -380,5 +388,151 @@ export function AccountDesktopRoute() {
         )}
       </Page>
     </AccountLayout>
+  );
+}
+
+// Shown when opening a team server in a regular web browser (`!canManageLocalMachine()`).
+// Explains what works in the browser as-is, what the `statecraft` CLI + MCP add on
+// macOS and Linux without an Anthropic API key, and when an Anthropic API key or
+// the macOS desktop app is needed for in-app agent screens.
+function BrowserTeamServerGuide() {
+  const connection = useQuery(api.agentRuns.myConnection, {});
+  const { loading: keyLoading, ready: keyReady } = useAnthropicKeyReady();
+  const origin = runtimeConfig().editorOrigin ?? window.location.origin;
+  const connectCmd = `statecraft login --server ${origin} && statecraft mcp install`;
+  const syncCmd = 'statecraft sync ~/Statecraft';
+  const mac = isMacPlatform();
+
+  return (
+    <Stack>
+      <SettingsSection
+        title="In this browser"
+        help="Works in any browser with no local install and no Anthropic API key."
+      >
+        <Card tone="quiet" paddingX={4} paddingY={3.5}>
+          <List size="sm" tone="secondary" loose>
+            <ListItem>
+              Edit frames on the canvas, adjust typed component props, wire transitions, and click
+              through flows in Play mode.
+            </ListItem>
+            <ListItem>
+              Pin comments to components, review version history, and share projects across
+              workspaces.
+            </ListItem>
+            <ListItem>
+              Import a design system or user journey through a coding agent on your computer
+              (started from the Import screen with a terminal command).
+            </ListItem>
+          </List>
+        </Card>
+      </SettingsSection>
+
+      <SettingsSection
+        title="Command line & coding agents"
+        help="Works on macOS and Linux with your own Claude Code, Codex, Cursor or Claude Desktop sign-in — no Anthropic API key needed on this server."
+      >
+        <Stack gap={3}>
+          {connection ? (
+            <ControlRow>
+              <Row grow gap={2}>
+                <StatusDot tone="success">{null}</StatusDot>
+                <Text size="sm">A coding agent on your computer has connected to this server</Text>
+              </Row>
+            </ControlRow>
+          ) : null}
+
+          <Card tone="quiet" paddingX={4} paddingY={3.5}>
+            <Stack gap={3}>
+              <CopyField
+                size="sm"
+                label="1. Sign in from the terminal and connect your coding agents"
+                value={connectCmd}
+              />
+              <CopyField
+                size="sm"
+                label="2. Mirror projects to editable .jsx or .vue files on disk"
+                value={syncCmd}
+              />
+              <Divider />
+              <List size="sm" tone="secondary" loose>
+                <ListItem>
+                  Import design systems and journeys, write implementation plans, or apply project
+                  and component edits in a local checkout by asking your coding agent over{' '}
+                  <code>statecraft mcp</code>.
+                </ListItem>
+                <ListItem>
+                  Build and watch a local design system with <code>statecraft live register</code>,
+                  connect component sources with <code>statecraft design-system connect --folder</code>,
+                  or preview branch changes with <code>statecraft pr-review</code>.
+                </ListItem>
+              </List>
+            </Stack>
+          </Card>
+        </Stack>
+      </SettingsSection>
+
+      <SettingsSection
+        title="AI features in the editor"
+        help="AI chat, handoffs (pull requests, merge requests, issues, Linear, Notion, Markdown plans), Trace a page, Import from Figma, and editing components from source."
+      >
+        <Stack gap={3}>
+          <Card tone="quiet" paddingX={4} paddingY={3.5}>
+            <Stack gap={3}>
+              <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
+                A web browser cannot launch Claude Code or Codex on your computer automatically. To
+                use these features directly in Statecraft, pick either option below:
+              </Text>
+
+              <Divider />
+
+              <Row justify="between" gap={3} wrap>
+                <Stack grow gap={1} minWidth={220}>
+                  <Row gap={2}>
+                    {!keyLoading && (
+                      <StatusDot tone={keyReady ? 'success' : 'neutral'}>{null}</StatusDot>
+                    )}
+                    <Text size="sm" weight="medium">
+                      Use this browser
+                    </Text>
+                  </Row>
+                  <Text size="xs" tone="secondary" lineHeight="normal">
+                    {keyLoading
+                      ? 'Checking Anthropic API key…'
+                      : keyReady
+                        ? 'Ready — an Anthropic API key is configured, so every AI feature works in this browser.'
+                        : 'Needs an Anthropic API key (yours under Integrations, or a shared key set on this server).'}
+                  </Text>
+                </Stack>
+                {!keyLoading && !keyReady ? (
+                  <Button asChild size="sm" variant="primary">
+                    <Link to="/account/integrations">Add Anthropic API key</Link>
+                  </Button>
+                ) : null}
+              </Row>
+
+              <Divider />
+
+              <Row justify="between" gap={3} wrap>
+                <Stack grow gap={1} minWidth={220}>
+                  <Text size="sm" weight="medium">
+                    Use the macOS desktop app
+                  </Text>
+                  <Text size="xs" tone="secondary" lineHeight="normal">
+                    On a Mac with Apple silicon, the Statecraft desktop app joins this server, runs
+                    these features through local Claude Code or Codex with no Anthropic API key, and
+                    connects local folders without the terminal.
+                  </Text>
+                </Stack>
+                {mac ? (
+                  <Button asChild size="sm" variant="secondary">
+                    <a href={desktopAppLink('/account/desktop')}>Open in the desktop app</a>
+                  </Button>
+                ) : null}
+              </Row>
+            </Stack>
+          </Card>
+        </Stack>
+      </SettingsSection>
+    </Stack>
   );
 }

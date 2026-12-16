@@ -89,7 +89,7 @@ export function ComponentEditControl({
       <Text
         size="xs"
         tone="secondary"
-        title="This design system's source lives in a local folder. Run Statecraft locally or open the desktop app on the machine that has this folder."
+        title="This design system's source lives in a local folder. Open the desktop app or run statecraft component edit on the computer that has this folder."
       >
         Local only
       </Text>

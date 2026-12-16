@@ -68,6 +68,7 @@ const MIN_NODE_MAJOR = 22;
 // the container's environment is the whole truth. See `.env.example`.
 const OPERATOR_ENV = [
   'ANTHROPIC_API_KEY',
+  'ANTHROPIC_MODEL',
   'SIGN_UP_EMAILS',
   'ADMIN_EMAILS',
   'AUTH_GITHUB_ID',

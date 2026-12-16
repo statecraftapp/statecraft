@@ -411,8 +411,12 @@ export function makeDsTools(ctx: DsToolContext) {
         .describe(
           "Inline entry module source, written into the build scratch. Use this when the repo has NO component barrel to point `entry` at — an app whose components are scattered, or a library like @nuxt/ui that ships only individual .vue files. Write the re-exports yourself: `export { default as UButton } from '@nuxt/ui/components/Button.vue'` and so on. Prefer this over generating a barrel into the repo from `workspaceBuildCommand`: a repo plus its statecraft.yaml should be a complete description of the build, and you must not write files into a repo you were handed. Relative imports are written against the REPO ROOT and rewritten for you; bare specifiers resolve from the repo's own node_modules. This module is STAR-re-exported by the bundle barrel, so it wants NAMED exports and no default. Watch for collisions: a name that two `export *` lines both carry is DROPPED, not merged — per the ESM spec an ambiguous star re-export is excluded — so `export * from '<ui-lib>'` beside `export * from './src/components/…'` silently loses the wrapper you wanted. When both a library and a local module export the same name, re-export that name EXPLICITLY from the one you want (`export { useModal } from './src/components/Modal';`); the star lines can stay, a named re-export shadows them.",
         ),
-      installCwd: z.string().optional().describe('Where to run `npm install` (default: repo root)'),
-      packageManager: z.enum(['npm', 'yarn', 'pnpm']).optional(),
+      installCwd: z.string().optional().describe('Where to run package install (default: repo root)'),
+      packageManager: z
+        .string()
+        .regex(/^(npm|pnpm|yarn|bun)(@[A-Za-z0-9.+-]+)?$/, 'Expected npm, pnpm, yarn or bun, optionally with @<version> (e.g. pnpm@9.15.0)')
+        .optional()
+        .describe('Declared package manager (`npm`, `pnpm`, `yarn` or `bun`, optionally with `@<version>` such as `pnpm@9.15.0`). Statecraft never guesses from lockfiles; set this whenever package.json has no `packageManager` field, and include `@<version>` for pnpm so CI runners know which version to install.'),
       installCommand: z.string().optional().describe('Verbatim install command (overrides packageManager)'),
       skipInstall: z.boolean().optional(),
       runInstallScripts: z
@@ -423,6 +427,19 @@ export function makeDsTools(ctx: DsToolContext) {
         .string()
         .optional()
         .describe('Shell command run after install, before vite build (monorepos that must build workspace siblings first, e.g. `pnpm -r build`).'),
+      verifyCommand: z
+        .string()
+        .optional()
+        .describe('Optional verification command (`install.verifyCommand`) run after coding-agent handoffs, such as `pnpm run typecheck`. Set only when the repo clearly declares a typecheck/build check.'),
+      nodeVersion: z
+        .string()
+        .regex(/^\d+(\.\d+){0,2}$/, 'Expected a numeric Node version such as "22.12.0" (all 3 parts required when nodeManager is set)')
+        .optional()
+        .describe('Node version written to `node.version` in statecraft.yaml (always quoted, e.g. "22.12.0"). Statecraft does not auto-read `.nvmrc` or `engines.node`; set this when the repo pins a specific Node version.'),
+      nodeManager: z
+        .enum(['nvm', 'fnm', 'volta'])
+        .optional()
+        .describe('Optional Node version manager (`node.manager`). Use `fnm` when the build must switch to `nodeVersion` via fnm; requires a 3-part `nodeVersion` such as "22.12.0".'),
       registry: z
         .record(z.string(), z.string())
         .optional()

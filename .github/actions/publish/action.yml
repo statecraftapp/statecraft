@@ -159,6 +159,11 @@ runs:
         node-version: ${{ steps.tc.outputs.node-version }}
         cache: ${{ steps.tc.outputs.pkg-manager }}
 
+    - name: Enable Corepack for Yarn
+      if: steps.tc.outputs.pkg-manager == 'yarn'
+      shell: bash
+      run: corepack enable
+
     - name: Install statecraft CLI
       shell: bash
       env:

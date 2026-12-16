@@ -677,6 +677,54 @@ function reExports(program) {
   }
   return out;
 }
+function explicitValueExports(program) {
+  const names = /* @__PURE__ */ new Set();
+  const addPattern = (pat) => {
+    if (!pat) return;
+    if (pat.type === "Identifier") {
+      const n = nameOf(pat);
+      if (n) names.add(n);
+    } else if (pat.type === "AssignmentPattern") {
+      addPattern(pat.left);
+    } else if (pat.type === "RestElement") {
+      addPattern(pat.argument);
+    } else if (pat.type === "ObjectPattern") {
+      for (const prop of pat.properties ?? []) {
+        addPattern(prop.value ?? prop.argument);
+      }
+    } else if (pat.type === "ArrayPattern") {
+      for (const el of pat.elements ?? []) addPattern(el);
+    }
+  };
+  const body = Array.isArray(program?.body) ? program.body : [];
+  for (const node of body) {
+    if (node.exportKind === "type") continue;
+    if (node.type === "ExportAllDeclaration") {
+      const ns = nameOf(node.exported);
+      if (ns) names.add(ns);
+      continue;
+    }
+    if (node.type === "ExportDefaultDeclaration") {
+      names.add("default");
+      continue;
+    }
+    if (node.type !== "ExportNamedDeclaration") continue;
+    for (const spec of node.specifiers ?? []) {
+      if (spec.exportKind === "type") continue;
+      const exported = nameOf(spec.exported) ?? nameOf(spec.local);
+      if (exported) names.add(exported);
+    }
+    const decl = node.declaration;
+    if (!decl) continue;
+    if (decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") {
+      const id = nameOf(decl.id);
+      if (id) names.add(id);
+    } else if (decl.type === "VariableDeclaration") {
+      for (const d of decl.declarations ?? []) addPattern(d.id);
+    }
+  }
+  return names;
+}
 async function findPackageExports(ctx, entryFile) {
   const found = {};
   const unread = [];
@@ -712,35 +760,50 @@ async function findPackageExports(ctx, entryFile) {
     return program;
   };
   const seen = /* @__PURE__ */ new Set();
-  const walk = async (id, wanted, depth) => {
+  const walk = async (id, wanted, shadowed, depth) => {
+    const wantedKey = wanted ? [...wanted].map(([inner, outer]) => `${inner}>${outer}`).join(",") : `*!${[...shadowed].sort().join(",")}`;
     const key = `${id}
-${wanted ? [...wanted].map(([inner, outer]) => `${inner}>${outer}`).join(",") : "*"}`;
+${wantedKey}`;
     if (depth > 8 || seen.has(key)) return;
     seen.add(key);
     const program = programOf(id);
     if (!program) return;
+    const explicit = explicitValueExports(program);
     for (const edge of reExports(program)) {
       let outer;
       if (edge.exported !== void 0) {
-        if (wanted && !wanted.has(edge.exported)) continue;
-        outer = wanted ? wanted.get(edge.exported) : edge.exported;
+        if (wanted) {
+          if (!wanted.has(edge.exported)) continue;
+          outer = wanted.get(edge.exported);
+        } else {
+          if (shadowed.has(edge.exported)) continue;
+          outer = edge.exported;
+        }
       }
       const resolved = await ctx.resolve(edge.source, id).catch(() => null);
       if (!resolved || resolved.external) continue;
       const installed = isInstalledFile(resolved.id);
       if (edge.exported === void 0) {
-        if (!installed) await walk(resolved.id, wanted, depth + 1);
+        if (!installed) {
+          if (wanted) {
+            const nextWanted = new Map([...wanted].filter(([inner]) => !explicit.has(inner)));
+            if (nextWanted.size > 0) await walk(resolved.id, nextWanted, shadowed, depth + 1);
+          } else {
+            const nextShadowed = explicit.size > 0 ? /* @__PURE__ */ new Set([...shadowed, ...explicit]) : shadowed;
+            await walk(resolved.id, void 0, nextShadowed, depth + 1);
+          }
+        }
         continue;
       }
       if (installed) {
         const pkg = installedPackageName(resolved.id, names);
         if (pkg) found[outer] = pkg;
       } else if (edge.imported !== "*") {
-        await walk(resolved.id, /* @__PURE__ */ new Map([[edge.imported, outer]]), depth + 1);
+        await walk(resolved.id, /* @__PURE__ */ new Map([[edge.imported, outer]]), shadowed, depth + 1);
       }
     }
   };
-  for (const entry of entries) await walk(entry, void 0, 0);
+  for (const entry of entries) await walk(entry, void 0, /* @__PURE__ */ new Set(), 0);
   return { found, unread };
 }
 function packageExportsPlugin(scratch, repoRoot, entryFile) {
@@ -768,6 +831,36 @@ function packageExportsPlugin(scratch, repoRoot, entryFile) {
       }
     }
   };
+}
+function writeWebpackPackageExports(stats, scratch) {
+  const file = path.join(scratch, PACKAGE_EXPORTS_FILE);
+  rmSync(file, { force: true });
+  const found = {};
+  try {
+    const comp = stats?.compilation;
+    const graph = comp?.moduleGraph;
+    const deps = comp?.entries?.get?.("bundle")?.dependencies ?? [];
+    const names = /* @__PURE__ */ new Map();
+    for (const dep of deps) {
+      const entryMod = graph?.getModule?.(dep);
+      if (!entryMod || typeof graph?.getExportsInfo !== "function") continue;
+      const exportsInfo = graph.getExportsInfo(entryMod);
+      for (const exp of exportsInfo?.exports ?? []) {
+        const name = exp?.name;
+        if (typeof name !== "string" || !name || name.startsWith("__statecraft_")) continue;
+        if (typeof exp.getTarget !== "function") continue;
+        const target2 = exp.getTarget(graph);
+        const res = target2?.module?.resource ?? target2?.module?.rootModule?.resource;
+        if (typeof res === "string" && isInstalledFile(res)) {
+          const pkg = installedPackageName(res, names);
+          if (pkg) found[name] = pkg;
+        }
+      }
+    }
+    if (Object.keys(found).length > 0) writeFileSync(file, JSON.stringify(found));
+  } catch {
+  }
+  return found;
 }
 function vendorUrl(name, version, file = "index") {
   return `/vendor/${name}@${version}/${file}.js`;
@@ -3435,6 +3528,7 @@ async function buildWithWebpack(input, kind) {
     externals: loaded.config?.externals
   });
   const warnings = [...prepared.warnings];
+  writeWebpackPackageExports(stats, input.scratch);
   const hasCss = writeBundleCss(stats, prepared.outDir, loaded.cssUrlPrefixes);
   if (!existsSync(path.join(prepared.outDir, "bundle.js"))) {
     throw new DriverError("Bundle output missing", `${LABEL[kind]} finished but did not write ${path.join(prepared.outDir, "bundle.js")}.`);
@@ -5086,6 +5180,7 @@ async function main() {
   return result;
 }
 async function build(input, bundler) {
+  rmSync(path.join(input.scratch, PACKAGE_EXPORTS_FILE), { force: true });
   switch (bundler) {
     case "vite":
       return buildWithVite(input);

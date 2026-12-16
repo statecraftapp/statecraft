@@ -8225,7 +8225,8 @@ pub fn scratch_dir_for(
         }
         None => repo_root.to_path_buf(),
     };
-    anchor.join(base).join(slug)
+    let folder = if slug.trim().is_empty() { "_build" } else { slug };
+    anchor.join(base).join(folder)
 }
 
 /// Lexically normalise a repo-relative join, collapsing `.` and `..` without
@@ -8633,6 +8634,9 @@ pub async fn build_live_bundle(
         entry_abs: real_path(&spec.entry_abs),
         ..spec
     };
+    // Clear any prior build's npm export record so switching away from a
+    // bundler that writes `package-exports.json` never republishes stale data.
+    let _ = std::fs::remove_file(spec.scratch.join("package-exports.json"));
     // Worked out before the build, which may install.
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref()).ok();
     let hint = install_cwd
@@ -9595,11 +9599,25 @@ fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
 
 pub(super) fn ensure_local_scratch_dir(scratch: &Path) -> std::io::Result<()> {
     fs::create_dir_all(scratch)?;
-    if let Some(parent) = scratch.parent() {
+    let is_scratch_base = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == LIVE_SCRATCH_DIR || n == CI_SCRATCH_DIR)
+    };
+    let gi_dir = if scratch.parent().is_some_and(is_scratch_base) {
+        scratch.parent()
+    } else if is_scratch_base(scratch) {
+        Some(scratch)
+    } else {
+        None
+    };
+    if let Some(dir) = gi_dir {
         // `*` also ignores this `.gitignore`, so the folder never shows in
         // `git status`. A file holding the earlier seed (`*` then
         // `!.gitignore`, which kept the folder visible) is rewritten.
-        let gi = parent.join(".gitignore");
+        // Only Statecraft's own `.statecraft-*-build` folder ever receives `*`:
+        // an external `--scratch-dir /tmp/out` must never write `/tmp/.gitignore`.
+        let gi = dir.join(".gitignore");
         let seeded = fs::read_to_string(&gi).ok();
         if seeded.is_none() || seeded.as_deref() == Some("*\n!.gitignore\n") {
             let _ = fs::write(&gi, "*\n");
@@ -14385,6 +14403,24 @@ mod tests {
         let nested = tmp.path().join("client").join(LIVE_SCRATCH_DIR).join("acme");
         ensure_local_scratch_dir(&nested).unwrap();
         assert!(tmp.path().join("client").join(LIVE_SCRATCH_DIR).join(".gitignore").exists());
+
+        // Slugless `--build-only` runs pass `slug = ""`; `scratch_dir_for` still
+        // nests under `_build` so `.gitignore` lands in `.statecraft-ci-build/`
+        // and never in the package folder itself.
+        let slugless = scratch_dir_for(tmp.path(), None, "", CI_SCRATCH_DIR);
+        assert_eq!(slugless, tmp.path().join(CI_SCRATCH_DIR).join("_build"));
+        let pkg = tmp.path().join("subpkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let pkg_scratch = scratch_dir_for(&pkg, None, "", CI_SCRATCH_DIR);
+        ensure_local_scratch_dir(&pkg_scratch).unwrap();
+        assert!(!pkg.join(".gitignore").exists(), "must never gitignore the user's package folder");
+        assert_eq!(std::fs::read_to_string(pkg.join(CI_SCRATCH_DIR).join(".gitignore")).unwrap(), "*\n");
+
+        // An explicit `--scratch-dir` outside `.statecraft-*-build` never writes
+        // a `.gitignore` into its parent folder.
+        let custom_parent = tmp.path().join("custom-parent");
+        ensure_local_scratch_dir(&custom_parent.join("out")).unwrap();
+        assert!(!custom_parent.join(".gitignore").exists());
     }
 
     #[test]

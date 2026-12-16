@@ -55,3 +55,16 @@ test('git connects to the checked address and follows no redirect when a token g
   assert.deepEqual((await checkHttpTokenHost('http://10.0.0.5:8080', fails)).gitOpts, ['-c', 'http.followRedirects=false']);
   assert.deepEqual(await checkHttpTokenHost('https://git.example.com', fails), { refusal: null, gitOpts: [] });
 });
+
+test('a token never goes over http to cloud metadata or link-local addresses even when private hosts are allowed', async () => {
+  for (const [host, resolve] of [
+    ['http://169.254.169.254', fails],
+    ['http://git.corp', resolvesTo(['169.254.169.254'])],
+    ['http://git.corp', resolvesTo(['10.0.0.5', '169.254.169.254'])],
+    ['http://git.corp', resolvesTo(['fe80::1'])],
+  ] as const) {
+    const checked = await checkHttpTokenHost(host, resolve, { allowPrivate: true });
+    assert.ok(checked.refusal, `expected refusal for ${host}`);
+    assert.deepEqual(checked.gitOpts, []);
+  }
+});

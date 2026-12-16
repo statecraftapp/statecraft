@@ -982,7 +982,8 @@ impl HandoffCopy {
     /// conflicts with the user's folder. Files the agent deleted are left
     /// alone: Statecraft never deletes.
     pub fn plan(&self) -> Result<WriteBackPlan> {
-        let mut seen: Vec<String> = crate::folder_serve::visible_files_without_git(&self.root).into_iter().collect();
+        let mut seen: Vec<String> =
+            crate::folder_serve::visible_files_for_copy(&self.root, &self.source).into_iter().collect();
         seen.sort();
         let mut files = Vec::new();
         let mut unreadable = Vec::new();
@@ -1036,7 +1037,8 @@ impl HandoffCopy {
     /// no checks applied. Used to say what a cancelled run discards. A file
     /// that cannot be read counts as changed.
     pub fn changed_file_count(&self) -> usize {
-        let seen: HashSet<String> = crate::folder_serve::visible_files_without_git(&self.root).into_iter().collect();
+        let seen: HashSet<String> =
+            crate::folder_serve::visible_files_for_copy(&self.root, &self.source).into_iter().collect();
         let mut count = 0;
         for rel in &seen {
             let path = self.root.join(rel);
@@ -1221,6 +1223,46 @@ mod tests {
 
     fn read(p: &Path) -> Vec<u8> {
         fs::read(p).unwrap()
+    }
+
+    #[test]
+    fn monorepo_parent_gitignore_and_git_exclude_apply_to_copy_plan_without_reading_temp_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mono = dir.path().join("mono");
+        let pkg = mono.join("packages/web");
+        let base = dir.path().join("tmp");
+        fs::create_dir_all(mono.join(".git/info")).unwrap();
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&base).unwrap();
+
+        // Stray .gitignore in the temp parent must not hide `.tsx` files in the copy.
+        fs::write(base.join(".gitignore"), b"*.tsx\n").unwrap();
+        // Monorepo root .gitignore and .git/info/exclude.
+        fs::write(
+            mono.join(".gitignore"),
+            b"*.gen.ts\n.turbo/\n/packages/web/generated/\n/root-only.txt\n",
+        )
+        .unwrap();
+        fs::write(mono.join(".git/info/exclude"), b"*.exclude.ts\n").unwrap();
+        // Package .gitignore un-ignores one specific `.gen.ts` file.
+        fs::write(pkg.join(".gitignore"), b"!keep.gen.ts\n").unwrap();
+        fs::write(pkg.join("src/App.tsx"), b"v1").unwrap();
+
+        let copy = HandoffCopy::create_in(&base, &pkg, "mono-gi").unwrap();
+        fs::write(copy.root().join("src/App.tsx"), b"v2").unwrap();
+        fs::write(copy.root().join("types.gen.ts"), b"export type X = 1;").unwrap();
+        fs::write(copy.root().join("keep.gen.ts"), b"export const keep = 1;").unwrap();
+        fs::create_dir_all(copy.root().join(".turbo")).unwrap();
+        fs::write(copy.root().join(".turbo/cache.json"), b"{}").unwrap();
+        fs::create_dir_all(copy.root().join("generated")).unwrap();
+        fs::write(copy.root().join("generated/schema.ts"), b"export {}").unwrap();
+        fs::write(copy.root().join("root-only.txt"), b"allowed in subpackage").unwrap();
+        fs::write(copy.root().join("scratch.exclude.ts"), b"export {}").unwrap();
+
+        let plan = copy.plan().unwrap();
+        let rels: Vec<&str> = plan.files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(rels, vec!["keep.gen.ts", "root-only.txt", "src/App.tsx"]);
+        assert_eq!(copy.changed_file_count(), 3);
     }
 
     #[test]

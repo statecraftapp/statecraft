@@ -22,6 +22,7 @@ import { pickConfig } from '../pickConfig';
 import { loadNextBundler, loadNextConfig } from './nextjs';
 import { DriverError, TOO_OLD_SUGGESTION, type DriverInput, type DriverSuccess, type DriverWarning } from '../types';
 import { warn } from '../failure';
+import { writeWebpackPackageExports } from '../packageExports';
 import { liveExportFixPlugin } from './webpackLiveExportFix';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -556,6 +557,7 @@ export async function buildWithWebpack(input: DriverInput, kind: WebpackKind): P
   });
 
   const warnings = [...prepared.warnings];
+  writeWebpackPackageExports(stats, input.scratch);
   const hasCss = writeBundleCss(stats, prepared.outDir, loaded.cssUrlPrefixes);
   if (!existsSync(path.join(prepared.outDir, 'bundle.js'))) {
     throw new DriverError('Bundle output missing', `${LABEL[kind]} finished but did not write ${path.join(prepared.outDir, 'bundle.js')}.`);

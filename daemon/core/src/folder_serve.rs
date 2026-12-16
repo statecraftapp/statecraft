@@ -635,19 +635,114 @@ pub fn visible_files(root: &Path) -> HashSet<String> {
 }
 
 /// As [`visible_files`], for a folder with no `.git` of its own, such as a
-/// handoff copy. Its `.gitignore` files still apply, so files that the
-/// agent's build makes and the repository ignores are not offered for
-/// write-back.
+/// handoff copy. Its `.gitignore` files still apply, without climbing into
+/// unrelated parent folders (such as `/tmp`).
 pub fn visible_files_without_git(root: &Path) -> HashSet<String> {
-    build_manifest_with(root, false).allowed
+    build_manifest_with(root, false, false).allowed
+}
+
+/// As [`visible_files_without_git`], also applying ignore rules from `source`'s
+/// enclosing git repository (parent `.gitignore` / `.ignore` files up to `.git`
+/// and `.git/info/exclude`) so build artefacts ignored at a monorepo root are
+/// not offered for write-back from a package subfolder copy.
+pub fn visible_files_for_copy(copy_root: &Path, source: &Path) -> HashSet<String> {
+    let mut allowed = build_manifest_with(copy_root, false, false).allowed;
+    if let Some(ancestor_gi) = ancestor_git_ignores(source) {
+        let local_gi = copy_local_ignores(copy_root);
+        allowed.retain(|rel| {
+            if let Some(local) = &local_gi {
+                if local.matched_path_or_any_parents(copy_root.join(rel), false).is_whitelist() {
+                    return true;
+                }
+            }
+            !ancestor_gi.matched_path_or_any_parents(source.join(rel), false).is_ignore()
+        });
+    }
+    allowed
+}
+
+/// Ignore rules that sit outside `source` inside its git repository:
+/// `.git/info/exclude` plus `.gitignore` / `.ignore` files in ancestor folders
+/// from the repository root down to `source`'s parent.
+fn ancestor_git_ignores(source: &Path) -> Option<ignore::gitignore::Gitignore> {
+    let git_top = source.ancestors().find(|d| d.join(".git").exists())?;
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(git_top);
+    let mut any = false;
+
+    let exclude = git_top.join(".git").join("info").join("exclude");
+    if exclude.is_file() {
+        let _ = builder.add(exclude);
+        any = true;
+    }
+
+    // Add outer-to-inner so deeper parent folders override shallower ones.
+    let mut parents: Vec<&Path> = source
+        .ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(git_top))
+        .collect();
+    parents.reverse();
+    for dir in parents {
+        for name in [".gitignore", ".ignore"] {
+            let file = dir.join(name);
+            if file.is_file() {
+                let _ = builder.add(file);
+                any = true;
+            }
+        }
+    }
+
+    if !any {
+        return None;
+    }
+    builder.build().ok()
+}
+
+/// Ignore rules inside `copy_root` itself, used so `!pattern` whitelists in a
+/// package `.gitignore` still override a parent monorepo `.gitignore`.
+fn copy_local_ignores(copy_root: &Path) -> Option<ignore::gitignore::Gitignore> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    collect_ignore_files(copy_root, copy_root, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by_key(|p| p.components().count());
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(copy_root);
+    for f in files {
+        let _ = builder.add(f);
+    }
+    builder.build().ok()
+}
+
+fn collect_ignore_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    for name in [".gitignore", ".ignore"] {
+        let candidate = dir.join(name);
+        if matches!(std::fs::symlink_metadata(&candidate), Ok(m) if m.is_file()) {
+            out.push(candidate);
+        }
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(root) {
+            if is_pruned_rel(rel) {
+                continue;
+            }
+        }
+        collect_ignore_files(root, &path, out);
+    }
 }
 
 /// Walk the root through the filter and build the manifest.
 fn build_manifest(root: &Path) -> FolderManifest {
-    build_manifest_with(root, true)
+    build_manifest_with(root, true, true)
 }
 
-fn build_manifest_with(root: &Path, require_git: bool) -> FolderManifest {
+fn build_manifest_with(root: &Path, require_git: bool, climb_parents: bool) -> FolderManifest {
     let mut out: Vec<(String, u64)> = Vec::new();
     let mut allowed: HashSet<String> = HashSet::new();
 
@@ -660,7 +755,7 @@ fn build_manifest_with(root: &Path, require_git: bool) -> FolderManifest {
         // Include dotfiles/dirs (e.g. `.storybook`); the deny-list and
         // IGNORED_DIR_NAMES handle the dangerous ones explicitly.
         .hidden(false)
-        .parents(true)
+        .parents(climb_parents)
         // Prune the hardcoded deny-list directories (node_modules, .git, build
         // output, …) regardless of .gitignore, as belt and suspenders.
         .filter_entry({

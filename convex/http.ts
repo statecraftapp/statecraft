@@ -4,6 +4,7 @@ import { httpAction } from './_generated/server';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { auth } from './auth';
+import { configuredAnthropicModelFrom, resolveAnthropicModel } from './lib/anthropicModel';
 import { isAppErrorData } from './lib/appErrors';
 import { MIN_BINARY_VERSION, SYNC_ROOT_AGENTS_MD } from './agentDocs';
 import { ERROR_CODES, parseErrorCode, type ErrorCode } from './prReviewRuns';
@@ -905,14 +906,9 @@ http.route({
 //   502 { error }          — upstream Anthropic error
 // -----------------------------------------------------------------------------
 
-// The models the chat's prompts and tools are tuned for. Anything else falls
-// back to the default.
-const EDITOR_CHAT_MODELS = new Set([
-  'claude-opus-5',
-  'claude-opus-4-8',
-  'claude-sonnet-4-6',
-]);
-const DEFAULT_EDITOR_CHAT_MODEL = 'claude-opus-5';
+// Accepted client model-echo pattern so multi-turn tool loops stay locked to
+// the exact model ID turn 1 resolved (signed `thinking` blocks are model-bound).
+const CLIENT_CLAUDE_MODEL_RE = /^claude-[a-z0-9.-]{1,64}$/;
 // Thinking shares this budget with the response text (see the `thinking` param
 // below), so it is no longer a pure output-length cap. Raised from 16k when
 // the default model moved to Opus 5. The request streams, so the larger
@@ -950,6 +946,7 @@ function editorChatCorsHeaders(req: Request): Record<string, string> {
       'access-control-allow-origin': origin,
       'access-control-allow-methods': 'POST, OPTIONS',
       'access-control-allow-headers': 'authorization, content-type',
+      'access-control-expose-headers': 'x-statecraft-model',
       'access-control-max-age': '86400',
       vary: 'Origin',
     };
@@ -1006,10 +1003,10 @@ http.route({
     if (!Array.isArray(body.tools)) {
       return jsonResponse(400, { error: 'tools (array) is required' });
     }
-    const model =
-      typeof body.model === 'string' && EDITOR_CHAT_MODELS.has(body.model)
+    const requestedModel =
+      typeof body.model === 'string' && CLIENT_CLAUDE_MODEL_RE.test(body.model)
         ? body.model
-        : DEFAULT_EDITOR_CHAT_MODEL;
+        : null;
     const workspaceId = body.workspaceId as Id<'workspaces'>;
 
     // Gate: auth + membership. Throws AppErrors we map.
@@ -1038,6 +1035,12 @@ http.route({
         action: 'add-byo-key',
       });
     }
+
+    const operatorEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL };
+    const model =
+      configuredAnthropicModelFrom(operatorEnv) ??
+      requestedModel ??
+      (await resolveAnthropicModel({ apiKey, env: operatorEnv }));
 
     let upstream: Response;
     try {
@@ -1095,6 +1098,7 @@ http.route({
         headers: {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache, no-transform',
+          'x-statecraft-model': model,
         },
       }),
     );

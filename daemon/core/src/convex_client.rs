@@ -2109,6 +2109,7 @@ impl ConvexHttpClient {
         // editor's source-of-truth view. Optional for back-compat.
         manifest_yaml: Option<&str>,
         bundle_exports: &[String],
+        package_exports: &[crate::importer::bundler::PackageExport],
         has_frame: bool,
         // Repo-relative manifest path — see `push_live_manifest`.
         manifest_path: Option<&str>,
@@ -2118,6 +2119,7 @@ impl ConvexHttpClient {
             "designSystemId": design_system_id,
             "yaml": yaml,
             "bundleExports": bundle_exports,
+            "packageExports": package_exports,
             "hasFrame": has_frame,
         });
         if let Some(m) = manifest_yaml {
@@ -2126,9 +2128,17 @@ impl ConvexHttpClient {
         if let Some(p) = manifest_path {
             args["manifestPath"] = json!(p);
         }
-        self.mutation("designSystems:updateManifestViaToken", args)
-            .await?;
-        Ok(())
+        match self.mutation("designSystems:updateManifestViaToken", args.clone()).await {
+            Ok(_) => Ok(()),
+            Err(err) if is_unknown_argument_error(&format!("{err:#}"), "packageExports") => {
+                if let Some(obj) = args.as_object_mut() {
+                    obj.remove("packageExports");
+                }
+                self.mutation("designSystems:updateManifestViaToken", args).await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Create a new workspace-scoped API token. The returned `token` plaintext

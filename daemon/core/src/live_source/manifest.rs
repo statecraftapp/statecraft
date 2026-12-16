@@ -2966,6 +2966,7 @@ pub fn strip_ci_only_blocks(yaml: &str) -> String {
         "repo",
         // Build-only: the editor's YAML schema has no notion of it, and
         // nothing on the canvas needs it.
+        "node",
     ];
     let mut out = yaml.to_string();
     for key in CI_ONLY {

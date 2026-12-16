@@ -76,6 +76,8 @@ import {
   TextLink,
 } from '../../ui'
 import { formatRelativeTime } from '../../lib/relativeTime'
+import { desktopAppLink } from '../../lib/desktop'
+import { isMacPlatform } from '../../lib/platformKeys'
 import { runtimeConfig } from '../../lib/runtimeConfig'
 import { RevertToLiveButton } from './ComponentsEditList'
 import { PreviewBuildConfirm, DiscardPreviewConfirm } from './PreviewBuildConfirm'
@@ -363,7 +365,7 @@ export function PendingEditsSection({
               canvas Live⇄Preview switcher, a real product interaction. The live
               component render further down the page is the one renamed (to
               "Viewer"), so the word means exactly one thing on this page. */}
-          {localMachine && (
+          {localMachine ? (
             <>
               <Divider />
               <Row align="start" justify="between" gap={4} paddingY={4} paddingX={4.5}>
@@ -387,6 +389,48 @@ export function PendingEditsSection({
                     Apply with coding agent…
                   </Button>
                 </Stack>
+              </Row>
+            </>
+          ) : (
+            <>
+              <Divider />
+              <Row align="start" justify="between" gap={4} paddingY={4} paddingX={4.5}>
+                <Stack grow gap={2}>
+                  <Stack gap={1}>
+                    <Text as="div" size="base" weight="medium">
+                      Apply &amp; publish locally
+                    </Text>
+                    <Text as="p" size="sm" tone="secondary">
+                      To apply {editRows.length === 1 ? 'this edit' : `all ${editRows.length} edits`} directly
+                      in a local checkout without an Anthropic API key, ask your coding agent over{' '}
+                      <code>statecraft mcp</code>
+                      {isMacPlatform() ? ' or open the desktop app' : ''}.
+                    </Text>
+                  </Stack>
+                  <Disclosure summary="Apply from a terminal coding agent">
+                    <Stack gap={2} paddingTop={2}>
+                      <Text as="p" size="xs" tone="secondary" lineHeight="normal">
+                        Connect once with{' '}
+                        <code>
+                          statecraft login --server {runtimeConfig().editorOrigin ?? window.location.origin} &amp;&amp; statecraft mcp install
+                        </code>
+                        , then run in your repository:
+                      </Text>
+                      <CopyField
+                        size="sm"
+                        label="Ask your coding agent"
+                        value={`Apply pending Statecraft component edits for designSystemId ${designSystemId} and republish with clearPendingEdits: true`}
+                      />
+                    </Stack>
+                  </Disclosure>
+                </Stack>
+                {isMacPlatform() ? (
+                  <Stack noShrink>
+                    <Button asChild variant="secondary" size="sm">
+                      <a href={desktopAppLink(window.location.pathname)}>Open in the desktop app</a>
+                    </Button>
+                  </Stack>
+                ) : null}
               </Row>
             </>
           )}

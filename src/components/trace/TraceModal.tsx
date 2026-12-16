@@ -11,6 +11,7 @@ import { ErrorBanner } from '../ErrorBanner';
 import { OutboundModalShell } from '../outbound/OutboundModalShell';
 import { Button, Field, FieldLabel, Input, Row, Select, Stack, Text, Textarea } from '../../ui';
 import { isSelectableDesignSystem } from '../../adapters/designSystemVisibility';
+import { ServerAgentKeyNotice } from '../account/ServerAgentKeyNotice';
 import { useCodingAgentRoute } from '../runs/useCodingAgentRoute';
 
 // Trace (issue #225): capture any live web page and rebuild it as a frame in
@@ -65,10 +66,12 @@ export function TraceModal({
   const [submitting, setSubmitting] = useState(false);
   const { error, handleError, clearError } = useErrorState();
 
+  const needsKey = !agentRoute.loading && agentRoute.route === 'needsKey';
   const urlValid = /^https?:\/\/\S+$/i.test(url.trim());
   const sourceReady = sourceKind === 'url' ? urlValid : html.trim().length > 0;
   const destinationReady = destination === 'existing' ? canAddToProject : !!effectiveDsId;
-  const canSubmit = sourceReady && destinationReady && !submitting;
+  const canSubmit =
+    sourceReady && destinationReady && !agentRoute.loading && !needsKey && !submitting;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -116,6 +119,12 @@ export function TraceModal({
       }
     >
       <Stack as="form" id="trace-form" onSubmit={handleSubmit} gap={4}>
+        {needsKey ? (
+          <ServerAgentKeyNotice
+            featureLabel="tracing a page"
+            desktopPath={window.location.pathname}
+          />
+        ) : null}
         {/* Source */}
         <Stack gap={2}>
           <FieldLabel>What to capture</FieldLabel>

@@ -37,6 +37,10 @@ const doc = {
     framework: 'react',
     frame: 'src/ui/Root/Frame.tsx',
   },
+  install: {
+    packageManager: 'npm',
+    verifyCommand: 'npx tsc -b',
+  },
   docs,
   scope: components.map((c) => c.name),
   typography,

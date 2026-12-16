@@ -216,7 +216,7 @@ const HandoffMenuBody: React.FC<{
             // desktop app to serve the folder over the #223 relay.
             blockedReason={
               (kind === 'local-folder' && !canImportFolder()
-                ? 'Run Statecraft locally or open the desktop app to write to a folder'
+                ? 'Open the desktop app or ask your coding agent over statecraft mcp to write to a folder'
                 : null) ??
               (connections === undefined || gitConnections === undefined
                 ? null

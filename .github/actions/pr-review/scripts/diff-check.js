@@ -107,12 +107,27 @@ function extractEntryPaths(yamlText) {
   return entries;
 }
 
-function entryDirsFromEntries(entries) {
+function hasEntrySource(yamlText) {
+  let inBuild = false;
+  for (const line of yamlText.split('\n')) {
+    if (/^[A-Za-z]/.test(line)) {
+      inBuild = /^build\s*:/.test(line);
+      continue;
+    }
+    if (inBuild && /^\s+entrySource\s*:/.test(line)) return true;
+  }
+  return false;
+}
+
+function entryDirsFromEntries(entries, manifestDir) {
   const dirs = [];
   for (const entry of entries) {
     const trimmed = entry.replace(/^\.\/+/, '').replace(/^\/+/, '');
     if (!trimmed) continue;
-    const dir = path.posix.dirname(trimmed);
+    const joined = path.posix.normalize(
+      manifestDir ? path.posix.join(manifestDir, trimmed) : trimmed,
+    );
+    const dir = path.posix.dirname(joined);
     dirs.push(dir === '.' ? '' : `${dir}/`);
   }
   return dirs;
@@ -132,17 +147,23 @@ function changedFiles(baseSha, headSha, repoRoot) {
 }
 
 function main() {
-  const [, , baseSha, headSha, repoRoot] = process.argv;
+  const [, , baseSha, headSha, repoRoot, rawManifestRel] = process.argv;
   if (!baseSha || !headSha || !repoRoot) {
-    fail('usage: diff-check.js <base-sha> <head-sha> <repo-root>');
+    fail('usage: diff-check.js <base-sha> <head-sha> <repo-root> [manifest-rel-path]');
     return;
   }
 
-  const manifestRel = 'statecraft.yaml';
+  const manifestRel = path.posix
+    .normalize((rawManifestRel || 'statecraft.yaml').replace(/\\/g, '/'))
+    .replace(/^\.\/+/, '');
+  const manifestDir = (() => {
+    const d = path.posix.dirname(manifestRel);
+    return d === '.' ? '' : d;
+  })();
   const manifestAbs = path.join(repoRoot, manifestRel);
   if (!existsSync(manifestAbs)) {
     // Mirrors the worker: no manifest = fail safe, build.
-    emit(true, 'no statecraft.yaml in repo root — failing safe');
+    emit(true, `no manifest at ${manifestRel} — failing safe`);
     return;
   }
   const manifestText = readFileSync(manifestAbs, 'utf8');
@@ -163,9 +184,12 @@ function main() {
     }
   }
 
-  // 2. Entry-dir intersection.
+  // 2. Entry-dir intersection (or manifest directory when `entrySource` is inline).
   const entries = extractEntryPaths(manifestText);
-  const dirs = entryDirsFromEntries(entries);
+  const dirs = entryDirsFromEntries(entries, manifestDir);
+  if (dirs.length === 0 && hasEntrySource(manifestText)) {
+    dirs.push(manifestDir ? `${manifestDir}/` : '');
+  }
   for (const f of files) {
     for (const dir of dirs) {
       if (dir === '' || f.startsWith(dir)) {

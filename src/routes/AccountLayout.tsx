@@ -1,7 +1,7 @@
 import { ReactNode } from 'react';
 import { Link } from '@tanstack/react-router';
 import { AppShell } from '../components/AppShell';
-import { canManageLocalMachine, localSettingsLabel } from '../lib/localMachine';
+import { localSettingsLabel } from '../lib/localMachine';
 import { Stack, TabLink, TabLinks, TabStrip } from '../ui';
 
 export type AccountTab = 'profile' | 'integrations' | 'desktop';
@@ -29,13 +29,11 @@ export function AccountLayout({
                 label="Integrations"
                 active={active === 'integrations'}
               />
-              {canManageLocalMachine() && (
-                <AccountTabLink
-                  to="/account/desktop"
-                  label={localSettingsLabel()}
-                  active={active === 'desktop'}
-                />
-              )}
+              <AccountTabLink
+                to="/account/desktop"
+                label={localSettingsLabel()}
+                active={active === 'desktop'}
+              />
             </TabLinks>
           </Stack>
         </TabStrip>

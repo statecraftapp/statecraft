@@ -27,6 +27,7 @@ test('the API key card names the server on a team server only', () => {
 
 test('the Integrations page names the server on a team server only', () => {
   assert.match(anthropicKeySectionHelp(false), /run on this server/)
+  assert.match(anthropicKeySectionHelp(false), /statecraft mcp/)
   assert.match(platformKeyNote(false), /^This server already has/)
   for (const text of [anthropicKeySectionHelp(true), platformKeyNote(true)]) {
     assert.doesNotMatch(text, TEAM_WORDS)
@@ -63,6 +64,7 @@ test('the Connect menu and dialogs have no team wording in Local mode', () => {
   )
   assert.equal(connectSourceDescriptions(false, true).repo, 'Your team sees new styles straight away')
   assert.equal(connectSourceDescriptions(false, true).folder, 'Only you see new styles straight away')
+  assert.match(connectSourceDescriptions(false, false).folder, /statecraft design-system connect --folder/)
   assert.doesNotMatch(connectRepoSubtitle(true), TEAM_WORDS)
   assert.match(connectRepoSubtitle(false), /your team sees new styles/)
   assert.equal(folderSourceNote(true), 'Pull requests need a repository.')

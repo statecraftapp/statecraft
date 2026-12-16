@@ -78,6 +78,7 @@ import type * as http from "../http.js";
 import type * as integrations from "../integrations.js";
 import type * as journeyImports from "../journeyImports.js";
 import type * as lib_agentRunDecision from "../lib/agentRunDecision.js";
+import type * as lib_anthropicModel from "../lib/anthropicModel.js";
 import type * as lib_appErrors from "../lib/appErrors.js";
 import type * as lib_appUrl from "../lib/appUrl.js";
 import type * as lib_attemptId from "../lib/attemptId.js";
@@ -242,6 +243,7 @@ declare const fullApi: ApiFromModules<{
   integrations: typeof integrations;
   journeyImports: typeof journeyImports;
   "lib/agentRunDecision": typeof lib_agentRunDecision;
+  "lib/anthropicModel": typeof lib_anthropicModel;
   "lib/appErrors": typeof lib_appErrors;
   "lib/appUrl": typeof lib_appUrl;
   "lib/attemptId": typeof lib_attemptId;

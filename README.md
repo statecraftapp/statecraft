@@ -249,8 +249,13 @@ moves to each 1.x release. To upgrade, back up, then pull the new image and
 restart (`docker compose pull && docker compose up -d`). The server updates
 its database on start. Read the
 [release notes](https://github.com/statecraftapp/statecraft/releases) before
-you move to a new major version. To stay on one release, use its full tag, such
-as `ghcr.io/statecraftapp/statecraft:1.0.3`.
+moving to a new release: **1.1.0** requires repositories to declare their
+package manager in `statecraft.yaml` (`install.packageManager`) or
+`package.json` (`packageManager`) instead of guessing from lockfiles, reads Node
+versions only from `node:` in `statecraft.yaml` (never `.nvmrc` or `engines`),
+and removes the `node-version` and `package-manager` inputs from the `publish`
+and `pr-review` GitHub Actions. To stay on one release, use its full tag, such
+as `ghcr.io/statecraftapp/statecraft:1.0.4`.
 
 ## Connect your coding agent
 
@@ -265,18 +270,21 @@ design systems and journeys, write component edits back to your code, hand off
 designs, and power the AI chat.
 
 On a team server, people import design systems and journeys with their own
-coding agent too. Each person runs this once, with the server's address:
+coding agent too. Each person runs this once, with the server's editor address:
 
 ```sh
-statecraft login --server https://statecraft.example.com && statecraft mcp install
+statecraft login --server https://editor.statecraft.example.com && statecraft mcp install
 ```
 
-The server needs no Anthropic API key for these imports.
+The server needs no Anthropic API key for these imports. When connected through
+the macOS desktop app (or `statecraft pr-review` in a local checkout), the other
+AI features — editor chat, handoffs, component edits, Trace and Figma imports —
+also run through local Claude Code or Codex without an Anthropic API key.
 
-Some features use an agent that runs on the Statecraft server instead, and
-need an Anthropic API key. These include imports that run on the server (from
-GitHub, GitLab or Figma), pull request previews, and the other agent features in
-a team server's editor. See
+Features that run on the server without a local coding agent need an Anthropic
+API key: pull request previews in CI, repository imports started with **Import
+on this server instead**, and AI features started in a web browser (such as
+chat, handoffs, Trace and Figma import). See
 [When you need an Anthropic API key](https://statecraftapp.com/docs/anthropic-api-key).
 
 Agents run the code of the repositories they import, on the machine that runs
@@ -297,11 +305,29 @@ build:
   styles:
     - ./src/index.css
   classScanner: tailwind4
+install:
+  packageManager: pnpm@9.15.0
+  verifyCommand: pnpm run typecheck
+node:
+  version: "22.12.0"
 ```
 
 `build.bundler` takes `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`,
 `nuxt`, `astro`, `rollup`, `tsup` or `tsdown`. Statecraft does not work out
-the bundler for you. Without `build.bundler`, it uses its own built-in bundler.
+the bundler, package manager or Node version from lockfiles, `.nvmrc` or
+`engines`:
+
+- **Package manager:** set `install.packageManager` (`npm`, `pnpm`, `yarn` or
+  `bun`, with an optional `@version` such as `pnpm@9.15.0`) or
+  `install.installCommand` in `statecraft.yaml`, or set `packageManager` in
+  `package.json`.
+- **Node version:** optional `node:` block with `version` in quotes (and
+  optional `manager: fnm`, `nvm` or `volta`). Without `node:`, builds use the
+  `node` on `PATH`.
+- **Handoff verification:** optional `install.verifyCommand` declares the
+  typecheck or build command that coding-agent handoffs run to check changes.
+
+Without `build.bundler`, Statecraft uses its own built-in bundler.
 
 On a computer with the repository, Statecraft also keeps your bundler's dev
 server running. A class typed in a frame is styled within 10 to 330 ms,

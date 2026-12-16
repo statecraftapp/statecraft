@@ -433,8 +433,15 @@ pub fn derive_ds_source_tree(root: &Path) -> Option<Vec<String>> {
                 return None;
             }
         };
+        if let Some(ref src) = manifest.build.entry_source {
+            return derive_tree_from_entry_source(root, src, &manifest.aliases);
+        }
         // `entry_abs` is absolute; the guard compares repo-relative paths.
-        let rel = manifest.build.entry_abs.strip_prefix(root).ok()?;
+        let root_canon = root.canonicalize().ok();
+        let rel = root_canon
+            .as_deref()
+            .and_then(|rc| manifest.build.entry_abs.strip_prefix(rc).ok())
+            .or_else(|| manifest.build.entry_abs.strip_prefix(root).ok())?;
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let segments: Vec<&str> = rel_str.split('/').filter(|s| !s.is_empty()).collect();
         if segments.is_empty() {
@@ -458,6 +465,149 @@ pub fn derive_ds_source_tree(root: &Path) -> Option<Vec<String>> {
         root.display()
     );
     None
+}
+
+fn derive_tree_from_entry_source(
+    root: &Path,
+    entry_source: &str,
+    aliases: &[crate::live_source::manifest::ManifestAlias],
+) -> Option<Vec<String>> {
+    let path_aliases: Vec<(&str, &str)> = aliases
+        .iter()
+        .filter_map(|a| match &a.target {
+            crate::importer::bundler::AliasTarget::Path(p) => {
+                let n = a.name.trim();
+                let p = p.trim();
+                (!n.is_empty() && !p.is_empty()).then_some((n, p))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mut top_order: Vec<String> = Vec::new();
+    let mut prefix_by_top: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+
+    for spec in extract_from_specifiers(entry_source) {
+        let mapped = apply_path_aliases(&path_aliases, &spec).unwrap_or(spec);
+        let rel_raw = if mapped.starts_with("./") || mapped.starts_with("../") {
+            mapped
+        } else {
+            continue;
+        };
+        let Some(norm) = normalize_within_root(&rel_raw) else {
+            continue;
+        };
+        let dir_segs: Vec<String> = if root.join(norm.join("/")).is_dir() {
+            norm
+        } else if norm.len() > 1 {
+            norm[..norm.len() - 1].to_vec()
+        } else {
+            continue;
+        };
+        let top = dir_segs[0].clone();
+        match prefix_by_top.get_mut(&top) {
+            Some(existing) => {
+                let common = existing
+                    .iter()
+                    .zip(dir_segs.iter())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                existing.truncate(common);
+            }
+            None => {
+                top_order.push(top.clone());
+                prefix_by_top.insert(top, dir_segs);
+            }
+        }
+    }
+
+    let dirs: Vec<String> = top_order
+        .into_iter()
+        .filter_map(|t| prefix_by_top.remove(&t))
+        .filter(|segs| !segs.is_empty())
+        .map(|segs| segs.join("/"))
+        .collect();
+    (!dirs.is_empty()).then_some(dirs)
+}
+
+fn extract_from_specifiers(source: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i + 5 < bytes.len() {
+        if &bytes[i..i + 4] == b"from"
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_')
+            && (bytes[i + 4].is_ascii_whitespace() || bytes[i + 4] == b'\'' || bytes[i + 4] == b'"')
+        {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                let quote = bytes[j];
+                let start = j + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != quote && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == quote {
+                    if let Ok(s) = std::str::from_utf8(&bytes[start..end]) {
+                        out.push(s.to_string());
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn apply_path_aliases(aliases: &[(&str, &str)], spec: &str) -> Option<String> {
+    aliases
+        .iter()
+        .filter_map(|(name, target)| {
+            let rest = if spec == *name {
+                ""
+            } else if let Some(rest) = spec.strip_prefix(name) {
+                if name.ends_with('/') {
+                    rest
+                } else {
+                    rest.strip_prefix('/')?
+                }
+            } else {
+                return None;
+            };
+            let base = target.trim_end_matches('/');
+            let joined = if rest.is_empty() {
+                base.to_string()
+            } else {
+                format!("{base}/{rest}")
+            };
+            let rel = if joined.starts_with("./") || joined.starts_with("../") {
+                joined
+            } else {
+                format!("./{}", joined.trim_start_matches('/'))
+            };
+            Some((name.len(), rel))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, out)| out)
+}
+
+fn normalize_within_root(rel: &str) -> Option<Vec<String>> {
+    let mut stack: Vec<String> = Vec::new();
+    for part in rel.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                stack.pop()?;
+            }
+            seg => stack.push(seg.to_string()),
+        }
+    }
+    (!stack.is_empty()).then_some(stack)
 }
 
 pub fn vet_plan(
@@ -1148,5 +1298,18 @@ mod tests {
 
         let _ = fs::remove_dir_all(apply_state_dir("apply-backups", "run_create_test").unwrap());
         let _ = fs::remove_file(journal_path("run_create_test").unwrap());
+    }
+
+    #[test]
+    fn derive_ds_source_tree_supports_entry_source_and_aliases() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("src/components/ui")).unwrap();
+        fs::create_dir_all(repo.path().join("src/theme")).unwrap();
+        fs::write(
+            repo.path().join("statecraft.yaml"),
+            "source:\n  live: true\nbuild:\n  framework: react\n  entrySource: |\n    export { StatusPill } from './src/components/ui/status-pill';\n    export { default as CopyTextButton } from '@/theme/docmost-notification';\n    export { Button } from '@mantine/core';\naliases:\n  - name: \"@\"\n    path: ./src\n",
+        )
+        .unwrap();
+        assert_eq!(derive_ds_source_tree(repo.path()), Some(vec!["src".to_string()]));
     }
 }

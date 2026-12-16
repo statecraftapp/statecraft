@@ -23,10 +23,9 @@ import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import type { GeneratedManifest } from './manifest.js';
 import type { ComponentRenderResult } from '../renderHarness.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
-import { ANTHROPIC_MODEL } from '../model.js';
+import { resolveWorkerAnthropicModel } from '../model.js';
 import type { OfferedSetupCommand } from './setupCommand.js';
 
-const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 64_000;
 const MAX_ITERATIONS = 100;
 
@@ -98,6 +97,7 @@ export async function runDsAgent(opts: {
   proposedComponents: DsToolContext['proposedComponents'];
   localFolder?: DsToolContext['localFolder'];
 }): Promise<DsAgentResult> {
+  const model = await resolveWorkerAnthropicModel(opts.anthropicApiKey);
   const anthropic = createAnthropic(opts.anthropicApiKey);
 
   const toolCtx: DsToolContext = {
@@ -232,7 +232,7 @@ export async function runDsAgent(opts: {
     const turnUsage = emptyUsage();
 
     const stream = (await anthropic.beta.messages.create({
-      model: MODEL,
+      model,
       max_tokens: MAX_TOKENS,
       thinking: { type: 'adaptive', display: 'summarized' },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -441,7 +441,7 @@ export async function runDsAgent(opts: {
   return {
     iterations,
     stopReason,
-    model: MODEL,
+    model,
     usage: totalUsage,
     cancelled,
     finalized: toolCtx.finalized.value,

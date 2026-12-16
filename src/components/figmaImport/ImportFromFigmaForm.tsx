@@ -6,6 +6,7 @@ import type { Id } from '../../../convex/_generated/dataModel';
 import { useDesignSystem } from '../../store/DesignSystemContext';
 import { useErrorState } from '../../hooks/useErrorState';
 import { ErrorBanner } from '../ErrorBanner';
+import { ServerAgentKeyNotice } from '../account/ServerAgentKeyNotice';
 import { useCodingAgentRoute } from '../runs/useCodingAgentRoute';
 import { Button, Card, Divider, Field, Input, PageHeader, Row, Select, Stack, Text } from '../../ui';
 
@@ -57,6 +58,7 @@ export function ImportFromFigmaForm({ workspaceId, onCancel }: Props) {
 
   const connectionLoading = connection === undefined;
   const connected = !!connection;
+  const needsKey = !agentRoute.loading && agentRoute.route === 'needsKey';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -106,6 +108,13 @@ export function ImportFromFigmaForm({ workspaceId, onCancel }: Props) {
           Connected to Figma as <strong>{connection.handle}</strong>.
         </Text>
       )}
+
+      {connected && needsKey ? (
+        <ServerAgentKeyNotice
+          featureLabel="importing from Figma"
+          desktopPath={window.location.pathname}
+        />
+      ) : null}
 
       {/* Figma file URL */}
       <Field
@@ -183,6 +192,8 @@ export function ImportFromFigmaForm({ workspaceId, onCancel }: Props) {
               disabled={
                 submitting ||
                 !connected ||
+                agentRoute.loading ||
+                needsKey ||
                 !figmaUrl.trim() ||
                 !designSystemId ||
                 selectableAdapters.length === 0

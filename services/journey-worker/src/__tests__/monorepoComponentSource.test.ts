@@ -80,6 +80,42 @@ test('a sub-folder listing cannot leave the root', async () => {
   assert.deepEqual(await walkAndGlobBounded(repo, 'escape/**'), { paths: [], truncated: false });
 });
 
+test('entrySource resolves kebab-case and default-aliased exports and skips npm package exports', async () => {
+  const pkg = path.join(tmp, 'docmost-client');
+  await fs.mkdir(path.join(pkg, 'src/components/ui'), { recursive: true });
+  await fs.mkdir(path.join(pkg, 'src/components/common'), { recursive: true });
+  await fs.writeFile(
+    path.join(pkg, 'src/components/ui/status-pill.tsx'),
+    'export function StatusPill() { return <span />; }\n',
+  );
+  await fs.writeFile(
+    path.join(pkg, 'src/components/common/copy.tsx'),
+    'export default function Copy() { return <button />; }\n',
+  );
+  await fs.writeFile(
+    path.join(pkg, 'statecraft.yaml'),
+    [
+      'build:',
+      '  framework: react',
+      '  entrySource: |',
+      "    export { StatusPill } from './src/components/ui/status-pill';",
+      "    export { default as CopyTextButton } from '@/components/common/copy';",
+      "    export { Button } from '@mantine/core';",
+      'aliases:',
+      '  - name: "@"',
+      '    path: ./src',
+      '',
+    ].join('\n'),
+  );
+  const src = new LocalFsSource(pkg);
+  const pill = await locateComponentSource(src, 'StatusPill');
+  assert.equal(pill?.path, 'src/components/ui/status-pill.tsx');
+  const copy = await locateComponentSource(src, 'CopyTextButton');
+  assert.equal(copy?.path, 'src/components/common/copy.tsx');
+  const npmBtn = await locateComponentSource(src, 'Button');
+  assert.equal(npmBtn, null);
+});
+
 test('the walk starts at the folder a pattern names before its first wildcard', () => {
   assert.equal(literalDirPrefix('packages/ui/src/**/*.tsx'), 'packages/ui/src');
   assert.equal(literalDirPrefix('./src/*.ts'), 'src');

@@ -388,8 +388,9 @@ const ChatKeyBar: React.FC<{
           </>
         ) : (
           <>
-            To use chat,{' '}
-            <TextLink href="/account/integrations">add an Anthropic API key</TextLink>.
+            Chat in a browser needs an{' '}
+            <TextLink href="/account/integrations">Anthropic API key</TextLink> — or{' '}
+            <TextLink href="/account/desktop">use a coding agent on your computer</TextLink>.
           </>
         )}
       </Text>

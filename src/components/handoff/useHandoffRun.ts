@@ -237,7 +237,7 @@ export function useHandoffRun({
     }
   };
 
-  return { run, submitting, error, clearError };
+  return { run, submitting, error, clearError, agentRoute };
 }
 
 // -- Coordinate shaping (issue #207) -----------------------------------------

@@ -8,7 +8,7 @@
 //
 // Exit codes: 0 when the build succeeds, 1 when it fails.
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, rmSync } from 'node:fs';
 import { failureResult, takeWarnings, userPluginNames } from './failure';
 import { buildWithVite } from './adapters/vite';
 import { buildWithWebpack } from './adapters/webpack';
@@ -26,6 +26,7 @@ import { bundlerCommand, commandLineWarning, setCommandLine, type CommandLine } 
 import { DriverError, type BundlerId, type DriverInput, type DriverResult, type DriverSuccess } from './types';
 import { EXCLUDED_SETTINGS_MODE, printExcludedSettings } from './excludedSettings';
 import { withRealFolders } from './entry';
+import { PACKAGE_EXPORTS_FILE } from './packageExports';
 
 const RESULT_PREFIX = 'STATECRAFT_BUILD_RESULT ';
 
@@ -74,6 +75,8 @@ async function main(): Promise<DriverResult> {
 }
 
 async function build(input: DriverInput, bundler: BundlerId): Promise<DriverSuccess> {
+  // Remove any stale export record from an earlier build with another bundler.
+  rmSync(path.join(input.scratch, PACKAGE_EXPORTS_FILE), { force: true });
   switch (bundler) {
     case 'vite':
       return buildWithVite(input);

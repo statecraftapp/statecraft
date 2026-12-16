@@ -72,32 +72,29 @@ echo "::endgroup::"
 #   `slug: 'foo'`      → foo
 # Indented `slug:` keys (nested under another block) are ignored — only
 # top-level `slug:` is the source of truth.
+repo_root="${STATECRAFT_REPO_ROOT:-$PWD}"
+manifest_rel="${INPUT_MANIFEST:-${STATECRAFT_MANIFEST:-statecraft.yaml}}"
+manifest_rel="${manifest_rel#./}"
+manifest_path="$repo_root/$manifest_rel"
 design_system="${STATECRAFT_DESIGN_SYSTEM:-}"
-manifest_path="${STATECRAFT_REPO_ROOT:-$PWD}/statecraft.yaml"
 if [[ -z "$design_system" && -f "$manifest_path" ]]; then
   raw_slug=$(grep -E '^slug:[[:space:]]+[^[:space:]]' "$manifest_path" | head -n 1 || true)
   if [[ -n "$raw_slug" ]]; then
     # Strip `slug:` prefix, surrounding whitespace, optional quotes.
     design_system=$(printf '%s' "$raw_slug" \
       | sed -E 's/^slug:[[:space:]]+//; s/[[:space:]]+$//; s/^"(.*)"$/\1/; s/^'\''(.*)'\''$/\1/')
-    echo "Resolved design-system slug from statecraft.yaml: $design_system"
+    echo "Resolved design-system slug from $manifest_rel: $design_system"
   fi
 fi
 if [[ -z "$design_system" ]]; then
-  echo "::error::No design-system slug. Either add 'slug: <ds-slug>' to your repo's statecraft.yaml or pass design-system: <slug> as an action input."
+  echo "::error::No design-system slug. Either add 'slug: <ds-slug>' to $manifest_rel or pass design-system: <slug> as an action input."
   exit 1
 fi
 
 # ---------- v2: diff-detect on the runner + optional DS build ----------
-# Mirrors the journey-worker's `detectDsSourceChange` so we can skip the
-# 1-3 min install + publish on the (majority) PRs that don't touch DS
-# source. When the diff DOES touch DS source, we build the ephemeral DS
-# right here on the runner — using the customer's toolchain (their pnpm
-# version, their lockfile, their `.npmrc`) instead of our worker's
-# corepack-bundled pnpm 10. That's the structural fix for the runtime
-# mismatch class of bug.
+# Mirrors the journey-worker's `detectDsSourceChange` so the runner can skip the
+# 1-3 min install + publish on PRs that do not touch design-system source.
 
-repo_root="${STATECRAFT_REPO_ROOT:-$PWD}"
 diff_output=$(mktemp)
 needs_build=false
 diff_reason=""
@@ -106,7 +103,7 @@ diff_reason=""
 # where via STATECRAFT_ACTION_PATH.
 diff_check="${STATECRAFT_ACTION_PATH:+$STATECRAFT_ACTION_PATH/diff-check.js}"
 diff_check="${diff_check:-$GITHUB_ACTION_PATH/scripts/diff-check.js}"
-if node "$diff_check" "$base_sha" "$head_sha" "$repo_root" >"$diff_output" 2>&1; then
+if node "$diff_check" "$base_sha" "$head_sha" "$repo_root" "$manifest_rel" >"$diff_output" 2>&1; then
   needs_build=$(grep -E '^needs_build=' "$diff_output" | head -n 1 | sed -E 's/^needs_build=//')
   diff_reason=$(grep -E '^reason=' "$diff_output" | head -n 1 | sed -E 's/^reason=//')
 else
@@ -154,37 +151,19 @@ if [[ "$needs_build" == "true" ]]; then
   echo "Ephemeral DS: $ephemeral_ds_slug ($ephemeral_ds_id)"
   echo "::endgroup::"
 
-  # The package manager comes from statecraft.yaml or package.json, never a
-  # default. It is empty when `install.installCommand` installs the packages
-  # and nothing declares a package manager. Then `statecraft publish` runs
-  # that command itself.
+  # Let `statecraft publish` install and build from the manifest's own `install:`
+  # block (`installCwd`, `packageManager`, `installCommand`, `registry`,
+  # `workspaceBuildCommand`), the same way `.github/actions/publish` and the
+  # desktop daemon do.
   pushd "$repo_root" >/dev/null
-  publish_install=()
-  if [[ -n "${STATECRAFT_PKG_MANAGER:-}" ]]; then
-    echo "::group::Installing dependencies ($STATECRAFT_PKG_MANAGER)"
-    case "$STATECRAFT_PKG_MANAGER" in
-      pnpm) pnpm install --frozen-lockfile ;;
-      npm)  npm ci ;;
-      yarn) yarn install --immutable ;;
-      *)
-        echo "::error::Unknown package manager: ${STATECRAFT_PKG_MANAGER}"
-        exit 1
-        ;;
-    esac
-    echo "::endgroup::"
-    # The install above has run, so the CLI does not install again.
-    publish_install=(--skip-install)
-  fi
-
   echo "::group::Building + publishing ephemeral design system"
   status_file=$(mktemp)
-  # `--status-file` lets us read a clean JSON outcome regardless of the
-  # CLI's textual log output.
+  # `--status-file` provides a clean JSON outcome regardless of textual logs.
   if ! STATECRAFT_TOKEN="$ephemeral_token" statecraft publish \
+        --non-interactive \
         --url "$base_url" \
         --slug "$ephemeral_ds_slug" \
-        --manifest "$repo_root/statecraft.yaml" \
-        ${publish_install[@]+"${publish_install[@]}"} \
+        --manifest "$manifest_path" \
         --status-file "$status_file"; then
     publish_error=$(jq -r '.error.detail // .error.title // ""' "$status_file" 2>/dev/null || echo "")
     if [[ -z "$publish_error" ]]; then

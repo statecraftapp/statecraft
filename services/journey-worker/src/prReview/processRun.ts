@@ -810,6 +810,7 @@ export async function processPrReviewRun(args: {
         // All done.
         const previewLinks = results
           .map((r) => {
+            if (r.status === 'failed' || r.status === 'cancel_requested') return null;
             const meta = childRunIds.find((c) => c.childRunId === r.runId);
             if (!meta || !r.projectId || !r.projectSlug) return null;
             return {
@@ -846,6 +847,7 @@ export async function processPrReviewRun(args: {
         // Timeout: surface whatever children did complete and stop.
         const previewLinks = results
           .map((r) => {
+            if (r.status === 'failed' || r.status === 'cancel_requested') return null;
             const meta = childRunIds.find((c) => c.childRunId === r.runId);
             if (!meta || !r.projectId || !r.projectSlug) return null;
             return {

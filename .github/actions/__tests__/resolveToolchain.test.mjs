@@ -24,26 +24,31 @@ function repo(t, files) {
 }
 
 function resolve(action, dir, env = {}) {
-  const output = path.join(dir, 'github-output');
-  fs.writeFileSync(output, '');
-  const res = spawnSync('bash', [path.join(actions, action, 'scripts', 'resolve-toolchain.sh')], {
-    cwd: dir,
-    encoding: 'utf8',
-    env: {
-      PATH: process.env.PATH,
-      STATECRAFT_REPO_ROOT: dir,
-      GITHUB_OUTPUT: output,
-      ...env,
-    },
-  });
-  const outputs = Object.fromEntries(
-    fs
-      .readFileSync(output, 'utf8')
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
-  );
-  return { status: res.status, stdout: res.stdout, stderr: res.stderr, outputs };
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-gh-out-'));
+  const output = path.join(outDir, 'github-output');
+  try {
+    fs.writeFileSync(output, '');
+    const res = spawnSync('bash', [path.join(actions, action, 'scripts', 'resolve-toolchain.sh')], {
+      cwd: dir,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        STATECRAFT_REPO_ROOT: dir,
+        GITHUB_OUTPUT: output,
+        ...env,
+      },
+    });
+    const outputs = Object.fromEntries(
+      fs
+        .readFileSync(output, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]),
+    );
+    return { status: res.status, stdout: res.stdout, stderr: res.stderr, outputs };
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
 }
 
 const MANIFEST = 'build:\n  entry: src/index.ts\n  framework: react\n';
@@ -179,3 +184,53 @@ for (const action of COPIES) {
     assert.match(res.stdout, /There is no statecraft\.yaml at .*statecraft\.yaml\./);
   });
 }
+
+test('the repository dogfood statecraft.yaml resolves its declared toolchain cleanly', () => {
+  const repoRoot = path.resolve(actions, '..', '..');
+  for (const action of COPIES) {
+    const res = resolve(action, repoRoot);
+    assert.equal(res.status, 0, `${action}: ${res.stdout}${res.stderr}`);
+    assert.deepEqual(res.outputs, { 'node-version': '', 'pkg-manager': 'npm', 'pnpm-version': '' });
+  }
+});
+
+test('pr-review diff-check resolves entry paths relative to a subfolder manifest', (t) => {
+  const dir = repo(t, {
+    'packages/ui/statecraft.yaml': 'build:\n  entry: ./src/index.ts\n  framework: react\n',
+    'packages/ui/src/Button.tsx': 'export const Button = () => null;\n',
+    'apps/web/src/Page.tsx': 'export const Page = () => null;\n',
+  });
+  const git = (...args) => {
+    const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git('init', '-q');
+  git('config', 'user.email', 'test@example.com');
+  git('config', 'user.name', 'Test');
+  git('add', '.');
+  git('commit', '-q', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+
+  // App-only change outside `packages/ui/src/`: no DS rebuild needed.
+  fs.writeFileSync(path.join(dir, 'apps/web/src/Page.tsx'), 'export const Page = () => "v2";\n');
+  git('commit', '-q', '-am', 'app-only');
+  const appHead = git('rev-parse', 'HEAD');
+  const diffScript = path.join(actions, 'pr-review', 'scripts', 'diff-check.js');
+
+  const appCheck = spawnSync(process.execPath, [diffScript, base, appHead, dir, 'packages/ui/statecraft.yaml'], {
+    encoding: 'utf8',
+  });
+  assert.equal(appCheck.status, 0, appCheck.stderr);
+  assert.match(appCheck.stdout, /^needs_build=false$/m);
+
+  // DS change inside `packages/ui/src/`: rebuild required.
+  fs.writeFileSync(path.join(dir, 'packages/ui/src/Button.tsx'), 'export const Button = () => "v2";\n');
+  git('commit', '-q', '-am', 'ds-change');
+  const dsHead = git('rev-parse', 'HEAD');
+  const dsCheck = spawnSync(process.execPath, [diffScript, appHead, dsHead, dir, 'packages/ui/statecraft.yaml'], {
+    encoding: 'utf8',
+  });
+  assert.equal(dsCheck.status, 0, dsCheck.stderr);
+  assert.match(dsCheck.stdout, /^needs_build=true$/m);
+});

@@ -272,3 +272,18 @@ test('the 7-day sweep keeps the build directory of a run waiting to publish', as
   const left = readdirSync(path.join(cache, 'ds-build')).sort();
   assert.deepEqual(left, ['run_new', 'run_recent', 'run_unreadable', 'run_waiting']);
 });
+
+test('an uninitialized git submodule directory does not recurse infinitely in listFolderFiles', async () => {
+  const root = makeRepo();
+  // Record a submodule gitlink (mode 160000) in the index whose directory on
+  // disk is empty (no `.git`), matching `git clone` without `--recurse-submodules`.
+  mkdirSync(path.join(root, 'apps/server/src/ee'), { recursive: true });
+  execFileSync(
+    'git',
+    ['update-index', '--add', '--cacheinfo', '160000,0123456789abcdef0123456789abcdef01234567,apps/server/src/ee'],
+    { cwd: root },
+  );
+  const src = await LocalFolderSource.open(await resolveLocalFolder(root));
+  const paths = src.entries().map((e) => e.path);
+  assert.ok(!paths.some((p) => p.includes('apps/server/src/ee')), `unexpected submodule paths: ${paths.join(', ')}`);
+});

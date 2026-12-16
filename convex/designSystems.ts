@@ -2829,6 +2829,7 @@ export const updateManifestViaToken = mutation({
     // back to the existing column when absent.
     manifestYaml: v.optional(v.string()),
     bundleExports: v.array(v.string()),
+    packageExports: packageExportsArg,
     // Manifest frame flag, stamped so a frame add/remove on a hash-match
     // (no bundle rotation) publish still propagates to row-only consumers.
     hasFrame: v.optional(v.boolean()),
@@ -2840,7 +2841,7 @@ export const updateManifestViaToken = mutation({
   },
   handler: async (
     ctx,
-    { token, designSystemId, yaml, manifestYaml, bundleExports, hasFrame, manifestPath },
+    { token, designSystemId, yaml, manifestYaml, bundleExports, packageExports, hasFrame, manifestPath },
   ) => {
     const resolved = await resolveBearerToken(ctx, token);
     if (!resolved) {
@@ -2887,6 +2888,7 @@ export const updateManifestViaToken = mutation({
 
     await ctx.db.patch(designSystemId, {
       bundleExports,
+      ...(packageExports !== undefined ? { packageExports } : {}),
       manifestSource: 'ci',
       ...(hasFrame !== undefined ? { hasFrame } : {}),
       ...(manifestPath !== undefined ? { manifestPath } : {}),

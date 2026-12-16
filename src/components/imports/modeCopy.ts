@@ -13,7 +13,7 @@ export function anthropicKeyGateLede(localMode: boolean): string {
 export function anthropicKeySectionHelp(localMode: boolean): string {
   return localMode
     ? 'Statecraft uses your key for agent features, such as the AI chat, handoffs and imports.'
-    : 'Agent features that run on this server use your key, such as the AI chat, handoffs and imports on the server.';
+    : 'Agent features that run on this server use your key, such as browser AI chat, handoffs, Trace and Figma imports. In the desktop app or over statecraft mcp, your local coding agent can run without one.';
 }
 
 /** Note on the Anthropic key panel when Statecraft already has a key of its own. */
@@ -59,7 +59,7 @@ export function connectSourceDescriptions(
     repo: 'Your team sees new styles straight away',
     folder: canUseFolder
       ? 'Only you see new styles straight away'
-      : 'Run Statecraft locally or open the desktop app to connect a folder',
+      : 'Open the desktop app or run statecraft design-system connect --folder to connect a folder',
   };
 }
 

@@ -51,9 +51,11 @@ journey your merge request touches.
      - remote: 'https://raw.githubusercontent.com/statecraftapp/statecraft/v1/ci-templates/gitlab/statecraft-pr-review.yml'
    ```
 
-5. Set `slug:` in your repo's `statecraft.yaml`, or override with
-   `STATECRAFT_DESIGN_SYSTEM` — the run has to know which design system to
-   render against, and it will not guess.
+5. Set `slug:` and `install.packageManager` (for example `pnpm@9.15.0`, `npm`,
+   or `yarn`, unless `package.json` already sets `packageManager`) in
+   `statecraft.yaml`. Override the slug with `STATECRAFT_DESIGN_SYSTEM` if
+   preferred, or set `STATECRAFT_MANIFEST` (for example
+   `packages/ui/statecraft.yaml`) when `statecraft.yaml` sits in a subfolder.
 
 ## Things worth knowing
 

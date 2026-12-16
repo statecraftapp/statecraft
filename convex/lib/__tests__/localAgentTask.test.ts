@@ -8,6 +8,7 @@ import {
   decideAgentTask,
   agentTaskReply,
   agentWorkOpen,
+  MAX_INLINE_MCP_CHARS,
   parseTaskTools,
   pickRunAgent,
 } from '../localAgentTask';
@@ -158,4 +159,24 @@ test('a stopped coding agent reports its own words, not a stock message', () => 
     'The export task asked for a branch, but gh is not signed in.',
   );
   assert.equal(agentStopError({ state: 'succeeded', headline: 'Finished its part of the run.' }), undefined);
+});
+
+test('a large task is paged below Claude Code inline MCP threshold so --tools "" agents read every page inline', () => {
+  const bigTask = {
+    ...task,
+    message: `Pre-read translation bundle:\n${'x'.repeat(MAX_INLINE_MCP_CHARS * 2 + 500)}`,
+  };
+  const view = decideAgentTask({ status: 'building' }, bigTask);
+  if (view.state !== 'task') return assert.fail('expected a task');
+
+  const page0 = String(agentTaskReply(view, { runId: 'p97run', offset: 0 }).content[0].text);
+  assert.ok(page0.length < MAX_INLINE_MCP_CHARS + 400, `page0 too large: ${page0.length}`);
+  assert.match(page0, /Call read_run_task with \{ "runId": "p97run", "offset": 20000 \}/);
+
+  const page1 = String(agentTaskReply(view, { runId: 'p97run', offset: 20_000 }).content[0].text);
+  assert.match(page1, /"offset": 40000/);
+
+  const page2 = String(agentTaskReply(view, { runId: 'p97run', offset: 40_000 }).content[0].text);
+  assert.match(page2, /### commit_state/);
+  assert.match(page2, /End of text:/);
 });

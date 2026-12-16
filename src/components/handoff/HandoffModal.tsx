@@ -23,6 +23,7 @@ import {
   type McpClientStatus,
 } from '../../lib/localMachine';
 import { McpCodingAgentsCard } from '../account/McpCodingAgentsCard';
+import { ServerAgentKeyNotice } from '../account/ServerAgentKeyNotice';
 import { useAnthropicKeyReady } from '../account/useAnthropicKeyReady';
 import { ErrorBanner } from '../ErrorBanner';
 import { LocalAgentImportRunBody } from '../firstUse/LocalAgentImportRunBody';
@@ -91,7 +92,7 @@ export const HandoffModal: React.FC<{
     scope.kind === 'components' ? scope.designSystemId : activeProject?.designSystemId;
   const folderTarget = useFolderTarget(workspaceId, scopedDesignSystemId);
   const folderDesignSystemId = folderTarget?.id;
-  const { run, submitting, error, clearError } = useHandoffRun({
+  const { run, submitting, error, clearError, agentRoute } = useHandoffRun({
     workspaceId,
     projectId,
     folderDesignSystemId,
@@ -386,6 +387,13 @@ export const HandoffModal: React.FC<{
   // message at all when it failed. See issue #207's notes.)
   const repoValid = gitSource ? true : /^[^/\s]+\/[^/\s]+$/.test(repo.trim());
   const coordsReady = kind === 'linear' ? !!teamId : kind === 'notion' ? !!parentId : true;
+  const workerNeedsKey = !agentRoute.loading && agentRoute.route === 'needsKey';
+  const workerMcpPrompt =
+    scope.kind === 'components'
+      ? `${writesCode ? 'Implement' : 'Write an implementation plan for'} pending component edits on Statecraft designSystemId ${scope.designSystemId}`
+      : projectId
+        ? `${writesCode ? 'Implement' : 'Write an implementation plan for'} Statecraft project ${projectId}`
+        : undefined;
   const canSubmit =
     // A local write needs the folder resolved, not merely chosen: the relay is
     // started from `folderDesignSystemId`, so submitting before the lookup lands
@@ -396,6 +404,8 @@ export const HandoffModal: React.FC<{
     coordsReady &&
     !conflict &&
     !assetsFolderInvalid &&
+    !agentRoute.loading &&
+    !workerNeedsKey &&
     !submitting;
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -669,6 +679,13 @@ export const HandoffModal: React.FC<{
         </Stack>
       ) : (
       <Stack as="form" id="handoff-form" onSubmit={handleSubmit} gap={4}>
+        {workerNeedsKey ? (
+          <ServerAgentKeyNotice
+            featureLabel={writesCode ? 'opening a change request' : 'generating and publishing a plan'}
+            desktopPath={window.location.pathname}
+            mcpPrompt={workerMcpPrompt}
+          />
+        ) : null}
         {supportsCodingAgent && canUseWorker ? (
           <SegmentedControl
             label="Runner"

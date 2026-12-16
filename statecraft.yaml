@@ -16,6 +16,9 @@ build:
   entry: src/ui/index.ts
   framework: react
   frame: src/ui/Root/Frame.tsx
+install:
+  packageManager: npm
+  verifyCommand: npx tsc -b
 docs: |-
   Statecraft's own UI library, built from src/ui in the Statecraft repo.
 

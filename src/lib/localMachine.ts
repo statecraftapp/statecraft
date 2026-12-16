@@ -57,9 +57,10 @@ export function canManageLocalMachine(): boolean {
   return isDesktop() || isBrowserLocal()
 }
 
-/** Surface-appropriate settings tab label: "App settings" in the desktop app, "Local settings" in a browser. */
+/** Surface-appropriate settings tab label: "App settings" in the desktop app, "Local settings" in local mode, "On your computer" in a browser on a team server. */
 export function localSettingsLabel(): string {
-  return isDesktop() ? 'App settings' : 'Local settings'
+  if (isDesktop()) return 'App settings'
+  return canManageLocalMachine() ? 'Local settings' : 'On your computer'
 }
 
 /** Surface-appropriate shelf heading: "On this Mac" in the macOS desktop app, "On this computer" in a browser. */

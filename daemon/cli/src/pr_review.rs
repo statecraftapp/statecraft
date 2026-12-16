@@ -278,7 +278,7 @@ async fn start_agent(client: &ConvexHttpClient, run_id: &str, client_id: String)
         statecraft_run_id: Some(run_id.to_string()),
         ..LocalAgentTaskOptions::default()
     };
-    let (_handle, fut) = local_agent_run::start(StartAgentImportSpec {
+    let (handle, fut) = local_agent_run::start(StartAgentImportSpec {
         run_id: None,
         client_id,
         folder: None,
@@ -292,6 +292,7 @@ async fn start_agent(client: &ConvexHttpClient, run_id: &str, client_id: String)
     let client = client.clone();
     let run_id = run_id.to_string();
     tokio::spawn(async move {
+        let _keep_handle = handle;
         let snap = fut.await;
         let error = match snap.state {
             LocalAgentRunState::Succeeded | LocalAgentRunState::LaunchedExternal => None,

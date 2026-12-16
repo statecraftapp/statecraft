@@ -96,6 +96,7 @@ The action does not read `.nvmrc`, `.node-version`, `engines.node` or lockfiles.
 | `statecraft-base-url` | yes | - | Your Statecraft server's editor URL, for example `https://editor.statecraft.example.com`. |
 | `statecraft-web-origin` | no | `statecraft-base-url` | Optional override for the editor URL used to build preview links in the PR comment. |
 | `scope` | no | `""` | Free-text hint passed to the survey agent to narrow what it enumerates. |
+| `manifest` | no | `statecraft.yaml` | Path to `statecraft.yaml`, relative to the repo root (for monorepos). |
 | `design-system` | no | (read from `statecraft.yaml`) | DS slug override. |
 | `poll-timeout-seconds` | no | `1800` | Max seconds to wait for the run to reach a terminal status. |
 | `poll-interval-seconds` | no | `5` | Seconds between status polls. |

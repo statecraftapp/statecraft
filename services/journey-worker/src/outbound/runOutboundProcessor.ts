@@ -56,9 +56,7 @@ import {
   folderPathNotRecorded,
   resolveLocalFolder,
 } from '../localFolder.js';
-import { ANTHROPIC_MODEL } from '../model.js';
-
-const MODEL = ANTHROPIC_MODEL;
+import { ANTHROPIC_MODEL, resolveWorkerAnthropicModel } from '../model.js';
 
 // Was a locally-declared mirror of the Convex action's return union; issue #207
 // made it an alias of the shared contract so the two can't drift.
@@ -568,9 +566,12 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
     let result: AgentRunResult;
     try {
       const localAgent = (await convex.localAgent?.()) ?? null;
+      const model = localAgent
+        ? ANTHROPIC_MODEL
+        : await resolveWorkerAnthropicModel(apiKey);
       result = await runOutboundAgent({
         anthropicApiKey: apiKey,
-        model: MODEL,
+        model,
         localAgent,
         taskTitle: prefix === 'export' ? 'Write the code' : 'Write the plan',
         systemPrompt: desc.buildSystemPrompt(run),

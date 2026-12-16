@@ -1029,9 +1029,13 @@ export function createLocalApi({
             if (line.startsWith('snapshot ')) {
               try {
                 const snap = JSON.parse(line.slice('snapshot '.length));
-                // While stopping, the cancel route sets the final state once
-                // the group has exited.
-                if (record.stopping && settled) continue;
+                // While stopping, keep final activities ("Did not finish: …",
+                // discarded copy notes) emitted during shutdown without
+                // reporting `cancelled` before the process group has exited.
+                if (record.stopping && settled) {
+                  record.snapshot = snap.state === 'cancelled' ? { ...snap, state: 'running' } : snap;
+                  continue;
+                }
                 record.snapshot = snap;
                 settle(() => resolve(snap));
               } catch {

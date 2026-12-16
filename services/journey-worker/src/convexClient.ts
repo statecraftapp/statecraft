@@ -610,11 +610,14 @@ export interface ProposedConfigPatch {
   entry?: string;
   entrySource?: string;
   installCwd?: string;
-  packageManager?: 'npm' | 'yarn' | 'pnpm';
+  packageManager?: string;
   installCommand?: string;
   skipInstall?: boolean;
   runInstallScripts?: boolean;
   workspaceBuildCommand?: string;
+  verifyCommand?: string;
+  nodeVersion?: string;
+  nodeManager?: 'nvm' | 'fnm' | 'volta';
   /** Scope → registry URL (issue #278). `default`/`*` sets the base. */
   registry?: Record<string, string>;
   tailwindMode?: 'v3' | 'v4' | 'none';

@@ -225,8 +225,37 @@ export function formatAgentTask(
 }
 
 /**
+ * Maximum characters returned inline in one `read_run_task`, `call_run_tool`,
+ * or `wait_run_tool` MCP reply.
+ *
+ * Worker-task coding agents run with `--tools ""` (no filesystem `Read` tool).
+ * Claude Code spills large MCP tool outputs (> ~25 KB) to a local scratch file
+ * and shows only a 2 KB preview inline, which an agent without `Read` cannot
+ * open. Paging at 20,000 characters keeps every MCP reply inline.
+ */
+export const MAX_INLINE_MCP_CHARS = 20_000;
+
+export function pageInlineMcpText(
+  full: string,
+  offset: number | undefined,
+  nextCallHint: (nextOffset: number, total: number) => string,
+): string {
+  const start = typeof offset === 'number' && Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : 0;
+  if (full.length <= MAX_INLINE_MCP_CHARS && start === 0) return full;
+  if (start >= full.length) {
+    return `(End of text: offset ${start} is at or past total length ${full.length}.)`;
+  }
+  const end = Math.min(full.length, start + MAX_INLINE_MCP_CHARS);
+  const slice = full.slice(start, end);
+  if (end >= full.length) {
+    return `${slice}\n\n---\n(End of text: characters ${start}..${end} of ${full.length}.)`;
+  }
+  return `${slice}\n\n---\nShowing characters ${start}..${end} of ${full.length}. ${nextCallHint(end, full.length)}`;
+}
+
+/**
  * The `read_run_task` reply for a task: text only, with the tool schemas
- * inside the text.
+ * inside the text, paged to `MAX_INLINE_MCP_CHARS` when needed.
  *
  * The reply has no `structuredContent`. Claude Code passes the model only
  * the structured part of a result that has one, so the agent would never
@@ -234,9 +263,20 @@ export function formatAgentTask(
  * fields because the reply leaves Convex as an action's return value, and
  * Convex rejects a field such as `$schema` or `$ref`.
  */
-export function agentTaskReply(task: Extract<AgentTaskView, { state: 'task' }>): {
+export function agentTaskReply(
+  task: Extract<AgentTaskView, { state: 'task' }>,
+  opts?: { runId?: string; offset?: number },
+): {
   content: Array<Record<string, unknown>>;
 } {
   const { toolsJson, ...rest } = task;
-  return { content: [{ type: 'text', text: formatAgentTask(rest, parseTaskTools(toolsJson)) }] };
+  const full = formatAgentTask(rest, parseTaskTools(toolsJson));
+  const runIdArg = opts?.runId ? `"${opts.runId}"` : '"<runId>"';
+  const paged = pageInlineMcpText(
+    full,
+    opts?.offset,
+    (nextOffset) =>
+      `Call read_run_task with { "runId": ${runIdArg}, "offset": ${nextOffset} } next to read the remaining instructions and tool list before calling any task tools.`,
+  );
+  return { content: [{ type: 'text', text: paged }] };
 }

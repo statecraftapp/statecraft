@@ -6140,6 +6140,19 @@ async fn cmd_component_edit(
     };
     let component = component.as_str();
 
+    if source.is_none() {
+        if let Some(pkg) = ds
+            .package_exports
+            .as_deref()
+            .and_then(|list| list.iter().find(|pe| pe.name == component))
+            .map(|pe| pe.package.as_str())
+        {
+            bail!(
+                "'{component}' comes from {pkg}, an installed package, so its source is not in this repository and cannot be edited here."
+            );
+        }
+    }
+
     let repo_root = resolve_local_checkout(&ds, repo)?;
     let source_path = locate_component_source(&repo_root, component, source)?;
 
@@ -6598,16 +6611,10 @@ fn collect_install_config(inputs: InstallPromptInputs<'_>) -> Result<InstallConf
         let pm_str: String = prompt
             .interact_text()
             .context("reading package manager")?;
-        let trimmed = pm_str.trim().to_lowercase();
-        match trimmed.as_str() {
-            "npm" | "pnpm" | "yarn" | "bun" => Some(trimmed),
-            "" => bail!(
-                "package manager required — pick one of npm | pnpm | yarn | bun"
-            ),
-            other => bail!(
-                "package manager `{other}` is not supported — pick one of npm | pnpm | yarn | bun"
-            ),
+        if pm_str.trim().is_empty() {
+            bail!("package manager required — pick one of npm | pnpm | yarn | bun (optionally with @<version>)");
         }
+        Some(parse_package_manager_flag(&pm_str).map_err(anyhow::Error::msg)?)
     };
 
     // 4. Skip install. Only relevant when install_command isn't set.
@@ -6784,11 +6791,12 @@ struct LiveRegisterArgs {
     /// `--install-cwd` alone.
     #[arg(long)]
     install_command: Option<String>,
-    /// The package manager that installs the repo's packages. Written to
-    /// `install.packageManager`. Without it, the build uses the
+    /// The package manager that installs the repo's packages (`npm`, `pnpm`,
+    /// `yarn` or `bun`, optionally with `@<version>` such as `pnpm@9.15.0`).
+    /// Written to `install.packageManager`. Without it, the build uses the
     /// `packageManager` field in package.json. Statecraft does not read
     /// lockfiles to choose one, so a repo with neither must set this.
-    #[arg(long, value_parser = ["npm", "pnpm", "yarn", "bun"])]
+    #[arg(long, value_parser = parse_package_manager_flag)]
     package_manager: Option<String>,
     /// Skip the daemon's install step entirely. Use when you manage
     /// `node_modules` yourself (CI-style flow, or you run `pnpm dev`
@@ -7019,10 +7027,10 @@ struct LiveRegisterArgs {
     /// time rather than at flag-parse time.
     #[arg(long = "define", value_parser = parse_define_flag)]
     defines: Vec<(String, String)>,
-    /// Skip the interactive prompts that ask for the four install
-    /// fields above when stdin is a TTY. Pass this in scripts where
-    /// you want today's defaults applied silently (no install_cwd,
-    /// lockfile-based PM, no skip).
+    /// Skip the interactive prompts that ask for the install fields above
+    /// when stdin is a TTY. Pass this in scripts where flags or
+    /// `package.json#packageManager` already declare what the build needs
+    /// (Statecraft never guesses from lockfiles).
     #[arg(long)]
     non_interactive: bool,
     /// Block until the daemon's first build reaches a terminal
@@ -7088,6 +7096,35 @@ fn parse_define_flag(raw: &str) -> std::result::Result<(String, String), String>
     // Value is allowed to be empty (`--define FLAG=`) — that's how Vite
     // expresses an empty string substitution. Don't reject it here.
     Ok((k.to_string(), value.to_string()))
+}
+
+/// Value parser for `--package-manager`: accepts `npm`, `pnpm`, `yarn` or
+/// `bun`, with an optional `@<version>` pin such as `pnpm@9.15.0`.
+fn parse_package_manager_flag(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    let (name_raw, ver_opt) = match trimmed.split_once('@') {
+        Some((n, v)) => (n, Some(v)),
+        None => (trimmed, None),
+    };
+    let name = name_raw.to_lowercase();
+    if !matches!(name.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+        return Err(format!(
+            "package manager `{trimmed}` is not supported — pick npm, pnpm, yarn or bun (with an optional @<version>)"
+        ));
+    }
+    if let Some(ver) = ver_opt {
+        if ver.is_empty()
+            || !ver
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-'))
+        {
+            return Err(format!(
+                "invalid package manager version in `{trimmed}` — expected `<name>@<version>`, such as `pnpm@9.15.0`"
+            ));
+        }
+        return Ok(format!("{name}@{ver}"));
+    }
+    Ok(name)
 }
 
 async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
@@ -11366,6 +11403,17 @@ components:
         assert_eq!(target("Auth notice").unwrap().as_deref(), Some("Auth notice"));
         assert_eq!(target("ConfirmDialog").unwrap(), None);
         assert!(target("Nothing").is_err());
+    }
+
+    #[test]
+    fn package_manager_flag_accepts_optional_version_pins() {
+        assert_eq!(parse_package_manager_flag("pnpm").unwrap(), "pnpm");
+        assert_eq!(parse_package_manager_flag("PNPM@9.15.0").unwrap(), "pnpm@9.15.0");
+        assert_eq!(parse_package_manager_flag("yarn@4.5.0-rc.1").unwrap(), "yarn@4.5.0-rc.1");
+        assert_eq!(parse_package_manager_flag("bun@1.1.38").unwrap(), "bun@1.1.38");
+        assert!(parse_package_manager_flag("pnpm@").is_err());
+        assert!(parse_package_manager_flag("pip@1.0").is_err());
+        assert!(parse_package_manager_flag("pnpm@9.15.0;rm").is_err());
     }
 }
 

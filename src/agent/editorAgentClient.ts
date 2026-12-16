@@ -70,6 +70,7 @@ const DEFAULT_MAX_ITERATIONS = 30;
 interface TurnResult {
   blocks: AssistantBlock[];
   stopReason: string | null;
+  resolvedModel?: string;
 }
 
 // One model turn: stream from the proxy and reconstruct the content blocks.
@@ -213,7 +214,8 @@ async function runTurn(
     }
   }
   flushTextOrThinking();
-  return { blocks: finished, stopReason };
+  const resolvedModel = res.headers.get('x-statecraft-model')?.trim() || undefined;
+  return { blocks: finished, stopReason, resolvedModel };
 }
 
 // Drive the multi-turn loop. Returns when the model stops calling tools, an
@@ -221,13 +223,17 @@ async function runTurn(
 export async function runEditorAgentLoop(opts: RunLoopOptions): Promise<void> {
   const messages: AnthropicMessage[] = [...opts.messages];
   const maxIter = opts.maxIterations ?? DEFAULT_MAX_ITERATIONS;
+  let pinnedModel = opts.model;
 
   for (let i = 0; i < maxIter; i++) {
     if (opts.signal?.aborted) return;
 
     let turn: TurnResult;
     try {
-      turn = await runTurn(opts, messages);
+      turn = await runTurn(pinnedModel ? { ...opts, model: pinnedModel } : opts, messages);
+      if (!pinnedModel && turn.resolvedModel) {
+        pinnedModel = turn.resolvedModel;
+      }
     } catch (err) {
       if (opts.signal?.aborted) return;
       if (err instanceof ProxyError) {

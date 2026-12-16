@@ -205,6 +205,56 @@ export function reExports(program: Node): ReExport[] {
   return out;
 }
 
+/** Value names explicitly declared or named-exported by a module, which shadow `export *` in ESM. */
+function explicitValueExports(program: Node): Set<string> {
+  const names = new Set<string>();
+  const addPattern = (pat: Node | null | undefined): void => {
+    if (!pat) return;
+    if (pat.type === 'Identifier') {
+      const n = nameOf(pat);
+      if (n) names.add(n);
+    } else if (pat.type === 'AssignmentPattern') {
+      addPattern((pat as unknown as { left?: Node }).left);
+    } else if (pat.type === 'RestElement') {
+      addPattern((pat as unknown as { argument?: Node }).argument);
+    } else if (pat.type === 'ObjectPattern') {
+      for (const prop of (pat as unknown as { properties?: Node[] }).properties ?? []) {
+        addPattern((prop as unknown as { value?: Node; argument?: Node }).value ?? (prop as unknown as { argument?: Node }).argument);
+      }
+    } else if (pat.type === 'ArrayPattern') {
+      for (const el of (pat as unknown as { elements?: (Node | null)[] }).elements ?? []) addPattern(el);
+    }
+  };
+  const body: Node[] = Array.isArray(program?.body) ? program.body : [];
+  for (const node of body) {
+    if (node.exportKind === 'type') continue;
+    if (node.type === 'ExportAllDeclaration') {
+      const ns = nameOf(node.exported);
+      if (ns) names.add(ns);
+      continue;
+    }
+    if (node.type === 'ExportDefaultDeclaration') {
+      names.add('default');
+      continue;
+    }
+    if (node.type !== 'ExportNamedDeclaration') continue;
+    for (const spec of node.specifiers ?? []) {
+      if (spec.exportKind === 'type') continue;
+      const exported = nameOf(spec.exported) ?? nameOf(spec.local);
+      if (exported) names.add(exported);
+    }
+    const decl = node.declaration as (Node & { id?: Node; declarations?: { id?: Node }[] }) | null | undefined;
+    if (!decl) continue;
+    if (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') {
+      const id = nameOf(decl.id);
+      if (id) names.add(id);
+    } else if (decl.type === 'VariableDeclaration') {
+      for (const d of decl.declarations ?? []) addPattern(d.id);
+    }
+  }
+  return names;
+}
+
 export interface PackageExportsResult {
   /** Export name to package name. */
   found: Record<string, string>;
@@ -263,39 +313,59 @@ export async function findPackageExports(ctx: PluginContextLike, entryFile?: str
   const seen = new Set<string>();
   // `wanted` maps a name this module exports to the name the entry exports it
   // as. `undefined` means every name (the entry itself, or an `export *` chain
-  // from it).
-  const walk = async (id: string, wanted: Map<string, string> | undefined, depth: number): Promise<void> => {
+  // from it), minus `shadowed` outer names already bound by an enclosing module.
+  const walk = async (
+    id: string,
+    wanted: Map<string, string> | undefined,
+    shadowed: ReadonlySet<string>,
+    depth: number,
+  ): Promise<void> => {
     // Both names are in the key: one module can pass the same name on under
     // 2 outer names, as in `export { Chip as Pill }` and `export { Chip as Tag }`.
-    const key = `${id}\n${wanted ? [...wanted].map(([inner, outer]) => `${inner}>${outer}`).join(',') : '*'}`;
+    const wantedKey = wanted ? [...wanted].map(([inner, outer]) => `${inner}>${outer}`).join(',') : `*!${[...shadowed].sort().join(',')}`;
+    const key = `${id}\n${wantedKey}`;
     if (depth > 8 || seen.has(key)) return;
     seen.add(key);
     const program = programOf(id);
     if (!program) return;
+    const explicit = explicitValueExports(program);
     for (const edge of reExports(program)) {
       let outer: string | undefined;
       if (edge.exported !== undefined) {
-        if (wanted && !wanted.has(edge.exported)) continue;
-        outer = wanted ? wanted.get(edge.exported)! : edge.exported;
+        if (wanted) {
+          if (!wanted.has(edge.exported)) continue;
+          outer = wanted.get(edge.exported)!;
+        } else {
+          if (shadowed.has(edge.exported)) continue;
+          outer = edge.exported;
+        }
       }
       const resolved = await ctx.resolve!(edge.source, id).catch(() => null);
       if (!resolved || resolved.external) continue;
       const installed = isInstalledFile(resolved.id);
       if (edge.exported === undefined) {
-        // `export * from …`: the wanted names pass through. A package's names
-        // are not listed, so only the repository's own modules are followed.
-        if (!installed) await walk(resolved.id, wanted, depth + 1);
+        // `export * from …`: the wanted names pass through, except names
+        // explicitly bound in this module, which shadow `export *` in ESM.
+        if (!installed) {
+          if (wanted) {
+            const nextWanted = new Map([...wanted].filter(([inner]) => !explicit.has(inner)));
+            if (nextWanted.size > 0) await walk(resolved.id, nextWanted, shadowed, depth + 1);
+          } else {
+            const nextShadowed = explicit.size > 0 ? new Set([...shadowed, ...explicit]) : shadowed;
+            await walk(resolved.id, undefined, nextShadowed, depth + 1);
+          }
+        }
         continue;
       }
       if (installed) {
         const pkg = installedPackageName(resolved.id, names);
         if (pkg) found[outer!] = pkg;
       } else if (edge.imported !== '*') {
-        await walk(resolved.id, new Map([[edge.imported, outer!]]), depth + 1);
+        await walk(resolved.id, new Map([[edge.imported, outer!]]), shadowed, depth + 1);
       }
     }
   };
-  for (const entry of entries) await walk(entry, undefined, 0);
+  for (const entry of entries) await walk(entry, undefined, new Set(), 0);
   return { found, unread };
 }
 
@@ -329,4 +399,44 @@ export function packageExportsPlugin(scratch: string, repoRoot?: string, entryFi
       }
     },
   };
+}
+
+/**
+ * Write `package-exports.json` from a webpack or Rspack compilation's module
+ * graph (`build.bundler: webpack | nextjs | rspack | rsbuild`).
+ */
+export function writeWebpackPackageExports(
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  stats: any,
+  scratch: string,
+): Record<string, string> {
+  const file = path.join(scratch, PACKAGE_EXPORTS_FILE);
+  rmSync(file, { force: true });
+  const found: Record<string, string> = {};
+  try {
+    const comp = stats?.compilation;
+    const graph = comp?.moduleGraph;
+    const deps: unknown[] = comp?.entries?.get?.('bundle')?.dependencies ?? [];
+    const names = new Map<string, string | undefined>();
+    for (const dep of deps) {
+      const entryMod = graph?.getModule?.(dep);
+      if (!entryMod || typeof graph?.getExportsInfo !== 'function') continue;
+      const exportsInfo = graph.getExportsInfo(entryMod);
+      for (const exp of exportsInfo?.exports ?? []) {
+        const name = exp?.name;
+        if (typeof name !== 'string' || !name || name.startsWith('__statecraft_')) continue;
+        if (typeof exp.getTarget !== 'function') continue;
+        const target = exp.getTarget(graph);
+        const res = target?.module?.resource ?? target?.module?.rootModule?.resource;
+        if (typeof res === 'string' && isInstalledFile(res)) {
+          const pkg = installedPackageName(res, names);
+          if (pkg) found[name] = pkg;
+        }
+      }
+    }
+    if (Object.keys(found).length > 0) writeFileSync(file, JSON.stringify(found));
+  } catch {
+    // Same fallback as packageExportsPlugin: omit package-exports.json when unreadable.
+  }
+  return found;
 }

@@ -25,11 +25,8 @@ import type { FigmaTurnWriter } from './turns.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
 import { runTaskWithLocalAgent, type BridgeChannel } from '../localAgentBridge.js';
-import { ANTHROPIC_MODEL } from '../model.js';
+import { ANTHROPIC_MODEL, resolveWorkerAnthropicModel } from '../model.js';
 
-// Exported so `processRun.ts` records usage against the model that actually
-// ran — the two used to carry the string separately and drifted at the last
-// model launch.
 export const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 32_000;
 const MAX_ITERATIONS = 24;
@@ -193,6 +190,7 @@ export async function runFigmaFrameAgent(opts: {
     return { committed, cancelled: done.cancelled, usage: emptyUsage() };
   }
   const anthropic = opts.anthropic;
+  const model = await resolveWorkerAnthropicModel(anthropic.apiKey);
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
   // Cache markers on the last tool + the system prompt, plus rolling markers on
   // the conversation itself (see cacheBreakpoints.ts). 5m is enough: both tools
@@ -270,7 +268,7 @@ export async function runFigmaFrameAgent(opts: {
     const turnUsage = emptyUsage();
 
     const stream = (await anthropic.beta.messages.create({
-      model: MODEL,
+      model,
       max_tokens: MAX_TOKENS,
       thinking: { type: 'adaptive', display: 'summarized' },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any

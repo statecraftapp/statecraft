@@ -75,15 +75,16 @@ async function ghFetch(
   url: string,
   accessToken: string,
   accept: string,
+  guard: GuardOptions = { ssrf: gitHostOptions(process.env) },
 ): Promise<Response> {
-  const res = await fetch(url, {
+  const res = await guardedFetch(url, {
     headers: {
       'authorization': `Bearer ${accessToken}`,
       'accept': accept,
       'x-github-api-version': '2022-11-28',
       'user-agent': 'statecraft-pr-review-worker',
     },
-  });
+  }, guard);
   if (!res.ok) {
     const body = await res.text().catch(() => '');
     throw new PrApiError(
@@ -100,9 +101,10 @@ async function fetchGithubPrMetadata(args: {
   repo: string;
   prNumber: number;
   accessToken: string;
+  guard?: GuardOptions;
 }): Promise<PrMetadata> {
   const url = `${BASE}/repos/${args.owner}/${args.repo}/pulls/${args.prNumber}`;
-  const res = await ghFetch(url, args.accessToken, 'application/vnd.github+json');
+  const res = await ghFetch(url, args.accessToken, 'application/vnd.github+json', args.guard);
   const json = (await res.json()) as {
     number: number;
     title: string;
@@ -138,9 +140,10 @@ async function fetchGithubPrDiff(args: {
   repo: string;
   prNumber: number;
   accessToken: string;
+  guard?: GuardOptions;
 }): Promise<string> {
   const url = `${BASE}/repos/${args.owner}/${args.repo}/pulls/${args.prNumber}`;
-  const res = await ghFetch(url, args.accessToken, 'application/vnd.github.v3.diff');
+  const res = await ghFetch(url, args.accessToken, 'application/vnd.github.v3.diff', args.guard);
 
   // Cheap pre-check: GitHub returns content-length on diff responses.
   // Also defends against a missing or lying header, since we re-check
@@ -301,14 +304,14 @@ export interface PrSource {
 export function fetchPrMetadata(src: PrSource, guard?: GuardOptions): Promise<PrMetadata> {
   if (src.provider === 'gitlab') return fetchGitlabMrMetadata({ ...src, guard });
   const [owner, repo] = src.repoPath.split('/');
-  return fetchGithubPrMetadata({ owner, repo, prNumber: src.prNumber, accessToken: src.accessToken });
+  return fetchGithubPrMetadata({ owner, repo, prNumber: src.prNumber, accessToken: src.accessToken, guard });
 }
 
 /** `guard` replaces the address checks' options in tests. */
 export function fetchPrDiff(src: PrSource, guard?: GuardOptions): Promise<string> {
   if (src.provider === 'gitlab') return fetchGitlabMrDiff({ ...src, guard });
   const [owner, repo] = src.repoPath.split('/');
-  return fetchGithubPrDiff({ owner, repo, prNumber: src.prNumber, accessToken: src.accessToken });
+  return fetchGithubPrDiff({ owner, repo, prNumber: src.prNumber, accessToken: src.accessToken, guard });
 }
 
 export interface ParsedDiffFile {

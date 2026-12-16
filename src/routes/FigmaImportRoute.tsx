@@ -36,7 +36,11 @@ import {
   whichFigmaPhaseFailed,
 } from '../components/figmaImport/figmaPhases';
 import { useFigmaAccess } from '../components/figmaImport/useFigmaAccess';
+import { ServerAgentKeyNotice } from '../components/account/ServerAgentKeyNotice';
 import { useCodingAgentRoute } from '../components/runs/useCodingAgentRoute';
+import { desktopAppLink } from '../lib/desktop';
+import { canManageLocalMachine } from '../lib/localMachine';
+import { isMacPlatform } from '../lib/platformKeys';
 import { runWasCancelled } from '../../convex/lib/runCancel';
 
 type FigmaRun = RunOf<'figmaImport'>;
@@ -321,6 +325,13 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
   const allSelected = picked.size === run.frames.length;
   const toggleAll = () =>
     setPicked(allSelected ? new Set() : new Set(run.frames.map((f) => f.nodeId)));
+  const localMachine = canManageLocalMachine();
+  const needsDesktopForHandoff = !!handoff && !localMachine;
+  const needsKey = !handoff && !agentRoute.loading && agentRoute.route === 'needsKey';
+  const blocked =
+    handoff === undefined ||
+    needsDesktopForHandoff ||
+    (!handoff && (agentRoute.loading || needsKey));
 
   const submit = async () => {
     if (picked.size === 0) return;
@@ -340,6 +351,27 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
 
   return (
     <Stack gap={3}>
+      {needsDesktopForHandoff ? (
+        <Notice
+          tone="accent"
+          icon="laptop"
+          title={`Open in the desktop app to import with ${handoff.name}`}
+          action={
+            isMacPlatform() ? (
+              <Button asChild size="sm">
+                <a href={desktopAppLink(window.location.pathname)}>Open in the desktop app</a>
+              </Button>
+            ) : undefined
+          }
+        >
+          {`This import uses ${handoff.name} on your computer. A web browser cannot start ${handoff.name}, so open this run in the Statecraft desktop app on that computer to import the selected frames.`}
+        </Notice>
+      ) : needsKey ? (
+        <ServerAgentKeyNotice
+          featureLabel="importing frames from Figma"
+          desktopPath={window.location.pathname}
+        />
+      ) : null}
       <Card
         as="section"
         tone="raised"
@@ -356,7 +388,11 @@ function FigmaFramePicker({ run }: { run: FigmaRun }) {
             <Text as="div" size="sm" tone="tertiary">
               {`${picked.size} of ${run.frames.length} selected`}
             </Text>
-            <Button variant="primary" onClick={submit} disabled={submitting || picked.size === 0}>
+            <Button
+              variant="primary"
+              onClick={submit}
+              disabled={submitting || blocked || picked.size === 0}
+            >
               {submitting ? 'Starting…' : `Import ${picked.size} frame${picked.size === 1 ? '' : 's'}`}
             </Button>
           </>

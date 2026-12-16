@@ -165,9 +165,13 @@ function requestPinned(
   };
   const mod = url.protocol === 'https:' ? https : http;
   // `autoSelectFamily` makes Node ask `lookup` for every address and try each
-  // in turn. It is on by default from Node 20, and missing from older type
-  // definitions.
-  const options: http.RequestOptions & { autoSelectFamily: boolean } = {
+  // in turn. Raise `autoSelectFamilyAttemptTimeout` above Node's 250ms default
+  // so dual-stack self-hosted git servers over corporate VPNs/WANs do not time
+  // out prematurely.
+  const options: http.RequestOptions & {
+    autoSelectFamily: boolean;
+    autoSelectFamilyAttemptTimeout: number;
+  } = {
     method: init.method ?? 'GET',
     headers: init.headers,
     lookup: pinned,
@@ -175,6 +179,7 @@ function requestPinned(
     // an address this request did not check.
     agent: false,
     autoSelectFamily: true,
+    autoSelectFamilyAttemptTimeout: 2500,
     timeout: limits.idleMs,
   };
   return new Promise((resolve, reject) => {

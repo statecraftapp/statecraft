@@ -164,11 +164,22 @@ async function addIfFile(root: string, rel: string, out: FolderEntry[]): Promise
 async function listWithGit(root: string, relDir: string, out: FolderEntry[]): Promise<void> {
   const abs = relDir ? path.join(root, relDir) : root;
   for (const entry of await gitListed(abs)) {
-    const rel = (relDir ? `${relDir}/${entry}` : entry).replace(/\/+$/, '');
+    const trimmed = entry.replace(/\/+$/, '');
+    if (!trimmed || trimmed === '.') continue;
+    const rel = relDir ? `${relDir}/${trimmed}` : trimmed;
     if (isPrunedRel(rel)) continue;
     const kind = await addIfFile(root, rel, out);
-    // A submodule or an untracked nested repository: list it with its own rules.
-    if (kind === 'dir') await listWithGit(root, rel, out);
+    // An initialized submodule or untracked nested repository has its own
+    // `.git`; an uninitialized submodule gitlink has none, and running git
+    // inside it climbs back to the parent repository and prints `./`.
+    if (kind === 'dir') {
+      const hasOwnGit = await fs.lstat(path.join(root, rel, '.git')).then(
+        () => true,
+        () => false,
+      );
+      if (hasOwnGit) await listWithGit(root, rel, out);
+      else await listByWalking(root, rel, out);
+    }
   }
 }
 

@@ -12,9 +12,14 @@
 // classified `forbidden_needs_write`, with a hint for that credential.
 
 import { githubApiUrl } from '../../../../convex/lib/providerUrls.js';
+import { gitHostOptions } from '../../../../convex/lib/ssrfGuard.js';
+import { guardedFetch as guarded } from '../gitHostRequests/guardedFetch.js';
 
 // `GITHUB_API_URL`, so GitHub Enterprise Server works.
 const BASE = githubApiUrl();
+
+const guardedFetch = (url: string, init: { method: string; headers: Record<string, string>; body?: string }) =>
+  guarded(url, init, { ssrf: gitHostOptions(process.env) });
 
 export class GithubApiError extends Error {
   constructor(
@@ -33,7 +38,9 @@ async function ghFetch(
   accessToken: string,
   body?: unknown,
 ): Promise<unknown> {
-  const res = await fetch(url, {
+  // Route through `guardedFetch` so self-hosted `GITHUB_API_URL` endpoints get
+  // the same DNS pinning, redirect refusal and plain-HTTP guards as GitLab.
+  const res = await guardedFetch(url, {
     method,
     headers: {
       authorization: `Bearer ${accessToken}`,

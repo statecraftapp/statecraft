@@ -30,9 +30,8 @@ import { applyConversationCacheBreakpoints } from '../cacheBreakpoints.js';
 import { addTurnUsage, emptyUsage, mergeTurnUsage } from '../streamUsage.js';
 import { pollStatusSafely } from '../pollStatusSafely.js';
 import { convexBridgeChannel, findLocalAgentHandoff, runTaskWithLocalAgent } from '../localAgentBridge.js';
-import { ANTHROPIC_MODEL } from '../model.js';
+import { ANTHROPIC_MODEL, resolveWorkerAnthropicModel } from '../model.js';
 
-const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 32_000;
 const MAX_ITERATIONS = 60;
 const MAX_LIST_RESULTS = 200;
@@ -141,11 +140,12 @@ export async function runPrSurvey(opts: {
       cancelled: done.cancelled && !superseded,
       superseded,
       journeys,
-      model: MODEL,
+      model: ANTHROPIC_MODEL,
       usage: emptyUsage(),
     };
   }
 
+  const model = await resolveWorkerAnthropicModel(opts.anthropicApiKey);
   const anthropic = createAnthropic(opts.anthropicApiKey);
 
   // Cache markers on the last tool + the system prompt, plus rolling markers on
@@ -258,7 +258,7 @@ export async function runPrSurvey(opts: {
     const turnUsage = emptyUsage();
 
     const stream = (await anthropic.beta.messages.create({
-      model: MODEL,
+      model,
       max_tokens: MAX_TOKENS,
       thinking: { type: 'adaptive', display: 'summarized' },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -427,7 +427,7 @@ export async function runPrSurvey(opts: {
     cancelled,
     superseded,
     journeys,
-    model: MODEL,
+    model,
     usage: totalUsage,
   };
 }

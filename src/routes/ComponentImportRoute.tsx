@@ -211,7 +211,7 @@ function RunDetail({
       lead: "Could not reach your folder.",
       text: canServe
         ? reason
-        : `${reason} Run Statecraft locally or open the desktop app on the machine that has this folder, then try again.`,
+        : `${reason} Run statecraft sync or open the desktop app on the computer that has this folder, then try again.`,
     };
     actions = (
       <Row gap={2}>

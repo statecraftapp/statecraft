@@ -13,6 +13,7 @@ import {
   packageExportsPlugin,
   parserLanguage,
   reExports,
+  writeWebpackPackageExports,
 } from '../packageExports';
 
 test('a bare import names its package, and a path or alias does not', () => {
@@ -232,4 +233,89 @@ test('a build with no package exports leaves no file', async (t) => {
   await bundle.generate({ format: 'es' });
   await bundle.close();
   assert.equal(existsSync(path.join(repo, PACKAGE_EXPORTS_FILE)), false);
+});
+
+test('local declarations and local re-exports shadow star re-exports of vendor barrels', async (t) => {
+  const { rollup } = await import('rollup');
+  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), 'sc-package-shadow-')));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const scratch = path.join(repo, 'scratch');
+  mkdirSync(path.join(repo, 'node_modules/@acme/ui'), { recursive: true });
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  writeFileSync(path.join(repo, 'node_modules/@acme/ui/package.json'), '{"name":"@acme/ui"}');
+  writeFileSync(
+    path.join(repo, 'node_modules/@acme/ui/index.js'),
+    'export const Button = 1;\nexport const Card = 2;\nexport const Input = 3;\n',
+  );
+  writeFileSync(
+    path.join(repo, 'src/vendor.js'),
+    "export { Button, Card, Input } from '@acme/ui';\n",
+  );
+  writeFileSync(path.join(repo, 'src/LocalCard.js'), 'export const Card = "local";\n');
+  writeFileSync(
+    path.join(repo, 'src/index.js'),
+    [
+      "export * from './vendor.js';",
+      'export function Button() { return "local"; }',
+      "export { Card } from './LocalCard.js';",
+    ].join('\n'),
+  );
+  const resolver = {
+    name: 'resolve-acme',
+    resolveId(source: string) {
+      if (source === '@acme/ui') return path.join(repo, 'node_modules/@acme/ui/index.js');
+      return null;
+    },
+  };
+  const entry = path.join(repo, 'src/index.js');
+  const bundle = await rollup({
+    input: entry,
+    plugins: [resolver, packageExportsPlugin(scratch, repo, entry)],
+    onwarn: () => {},
+  });
+  await bundle.generate({ format: 'es' });
+  await bundle.close();
+  const recorded = JSON.parse(readFileSync(path.join(scratch, PACKAGE_EXPORTS_FILE), 'utf8'));
+  assert.deepEqual(recorded, { Input: '@acme/ui' });
+});
+
+test('writeWebpackPackageExports records npm re-exports from moduleGraph and ignores local and internal exports', () => {
+  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), 'sc-wp-pkg-exports-')));
+  const scratch = path.join(repo, '.scratch');
+  mkdirSync(path.join(repo, 'node_modules/@umami/react-zen'), { recursive: true });
+  mkdirSync(path.join(repo, 'src'), { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const zenFile = path.join(repo, 'node_modules/@umami/react-zen/index.js');
+  const localFile = path.join(repo, 'src/MetricCard.tsx');
+  writeFileSync(path.join(repo, 'node_modules/@umami/react-zen/package.json'), JSON.stringify({ name: '@umami/react-zen' }));
+  writeFileSync(zenFile, 'export const Button = 1;');
+  writeFileSync(localFile, 'export const MetricCard = 2;');
+
+  const entryDep = {};
+  const entryMod = {};
+  const stats = {
+    compilation: {
+      entries: new Map([['bundle', { dependencies: [entryDep] }]]),
+      moduleGraph: {
+        getModule: (d: unknown) => (d === entryDep ? entryMod : null),
+        getExportsInfo: (m: unknown) =>
+          m === entryMod
+            ? {
+                exports: [
+                  { name: 'Button', getTarget: () => ({ module: { resource: zenFile } }) },
+                  { name: 'MetricCard', getTarget: () => ({ module: { resource: localFile } }) },
+                  { name: '__statecraft_frame', getTarget: () => ({ module: { resource: zenFile } }) },
+                ],
+              }
+            : null,
+      },
+    },
+  };
+
+  const found = writeWebpackPackageExports(stats, scratch);
+  assert.deepEqual(found, { Button: '@umami/react-zen' });
+  assert.deepEqual(JSON.parse(readFileSync(path.join(scratch, PACKAGE_EXPORTS_FILE), 'utf8')), {
+    Button: '@umami/react-zen',
+  });
 });

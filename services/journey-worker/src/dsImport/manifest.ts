@@ -432,6 +432,7 @@ export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
     config.skipInstall !== undefined ||
     config.runInstallScripts !== undefined ||
     config.workspaceBuildCommand ||
+    config.verifyCommand ||
     (config.registry && Object.keys(config.registry).length > 0)
   ) {
     out.push(``, `install:`);
@@ -443,11 +444,13 @@ export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
     // manifest, permanently. `workspaceBuildCommand` below already does this.
     if (config.installCwd) out.push(`  installCwd: ${yamlString(config.installCwd)}`);
     if (config.installCommand) out.push(`  installCommand: ${yamlString(config.installCommand)}`);
-    if (config.packageManager) out.push(`  packageManager: ${config.packageManager}`);
+    if (config.packageManager) out.push(`  packageManager: ${yamlString(config.packageManager)}`);
     if (config.skipInstall) out.push(`  skipInstall: true`);
     if (config.runInstallScripts) out.push(`  runInstallScripts: true`);
     if (config.workspaceBuildCommand)
       out.push(`  workspaceBuildCommand: ${yamlString(config.workspaceBuildCommand)}`);
+    if (config.verifyCommand)
+      out.push(`  verifyCommand: ${yamlString(config.verifyCommand)}`);
     if (config.registry && Object.keys(config.registry).length > 0) {
       out.push(`  registry:`);
       // Sorted, so a re-render of an unchanged config produces an unchanged
@@ -457,6 +460,13 @@ export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
         out.push(`    ${yamlString(scope)}: ${yamlString(config.registry[scope])}`);
       }
     }
+  }
+
+  if (config.nodeVersion) {
+    out.push(``, `node:`);
+    if (config.nodeManager) out.push(`  manager: ${config.nodeManager}`);
+    // Always quoted: unquoted `22.10` parses as float `22.1` and is refused.
+    out.push(`  version: ${yamlQuotedString(config.nodeVersion)}`);
   }
 
   // Tailwind build config is nested under `tailwind.build:`, the only shape the

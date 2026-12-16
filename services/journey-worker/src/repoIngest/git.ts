@@ -247,23 +247,40 @@ export async function httpTokenRefusal(host: string, resolve: Resolve = systemRe
   return (await checkHttpTokenHost(host, resolve)).refusal;
 }
 
+function blockedCloneMessage(host: string, opts: SsrfOptions): string {
+  return opts.allowPrivate
+    ? `Refusing to clone from ${host} — cloud metadata and link-local addresses are always blocked.`
+    : `Refusing to clone from ${host} — it resolves to a private or internal address.`;
+}
+
 /**
  * `httpTokenRefusal`, plus the git options that make git connect to the
  * address that was checked (`http.curloptResolve`) and not follow a redirect
  * elsewhere (`http.followRedirects`). Without them, git would look the name up
  * again, and a name that changed in between could take the token to a public
- * address. The options are empty for https and SSH hosts. Exported for tests.
+ * or metadata address. The options are empty for https and SSH hosts. Exported
+ * for tests.
  */
 export async function checkHttpTokenHost(
   host: string,
   resolve: Resolve = systemResolve,
+  opts: SsrfOptions = SSRF_OPTS,
 ): Promise<{ refusal: string | null; gitOpts: string[] }> {
   const parts = parseGitHost(host);
   if (!parts || parts.transport !== 'http') return { refusal: null, gitOpts: [] };
   const h = parts.hostname.replace(/^\[|\]$/g, '');
+  if (isBlockedHost(h, opts)) {
+    return { refusal: blockedCloneMessage(host, opts), gitOpts: [] };
+  }
   const literal = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':');
   const addresses = literal ? [h] : await resolve(h).catch(() => []);
-  if (addresses.length === 0 || !addresses.every((a) => isPrivateHost(a))) {
+  if (addresses.length === 0) {
+    return { refusal: insecureHttpTokenMessage(parts.hostname), gitOpts: [] };
+  }
+  if (addresses.some((a) => isBlockedHost(a, opts))) {
+    return { refusal: blockedCloneMessage(host, opts), gitOpts: [] };
+  }
+  if (!addresses.every((a) => isPrivateHost(a))) {
     return { refusal: insecureHttpTokenMessage(parts.hostname), gitOpts: [] };
   }
   const gitOpts = ['-c', 'http.followRedirects=false'];
@@ -274,6 +291,57 @@ export async function checkHttpTokenHost(
     gitOpts.push('-c', `http.curloptResolve=${h}:${parts.port || '80'}:${list}`);
   }
   return { refusal: null, gitOpts };
+}
+
+/**
+ * Single-lookup DNS verification and IP pinning before spawning `git`.
+ * Resolves the hostname once, blocks metadata/link-local (and private ranges
+ * when `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`), enforces private-only plain HTTP
+ * for tokens on those same resolved addresses, and pins `http.curloptResolve`
+ * so `git` cannot be redirected via DNS rebinding between check and connect.
+ */
+async function verifyAndPinCloneHost(
+  host: string,
+  hadToken: boolean,
+  opts: SsrfOptions = SSRF_OPTS,
+): Promise<string[]> {
+  if (isSshGitHost(host)) return [];
+  const parts = parseGitHost(host);
+  const h = (parts ? parts.hostname : gitHostName(host)).toLowerCase().replace(/^\[|\]$/g, '');
+  if (isBlockedHost(h, opts)) {
+    throw new RepoCloneError(
+      `Refusing to clone from ${host} — it resolves to a private or internal address.`,
+      'blocked_host',
+    );
+  }
+  const literal = /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':');
+  let addresses: string[];
+  if (literal) {
+    addresses = [h];
+  } else {
+    try {
+      addresses = await systemResolve(h);
+    } catch {
+      addresses = [];
+    }
+    if (addresses.length === 0 || addresses.some((a) => isBlockedHost(a, opts))) {
+      throw new RepoCloneError(
+        `Refusing to clone from ${host} — it resolves to a private or internal address.`,
+        'blocked_host',
+      );
+    }
+  }
+  if (hadToken && parts?.transport === 'http') {
+    const checked = await checkHttpTokenHost(host, async () => addresses, opts);
+    if (checked.refusal) throw new RepoCloneError(checked.refusal, 'blocked_host');
+    return checked.gitOpts;
+  }
+  if (!literal && parts && (parts.transport === 'https' || parts.transport === 'http')) {
+    const port = parts.port || (parts.transport === 'http' ? '80' : '443');
+    const list = addresses.map((a) => (a.includes(':') ? `[${a}]` : a)).join(',');
+    return ['-c', `http.curloptResolve=${h}:${port}:${list}`];
+  }
+  return [];
 }
 
 export async function shallowCloneRepo(args: {
@@ -317,33 +385,16 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
       'unknown',
     );
   }
-  // The DNS re-check, immediately before spawning git. Deliberately here rather
-  // than at the top of the caller, since the window that matters is between the
-  // check and the subprocess.
-  //
-  // SSH hosts skip it. They exist only in Local mode, where private addresses
-  // are allowed, and the name may be an alias from the user's SSH config that
-  // DNS cannot resolve.
-  if (!isSshGitHost(host) && (await hostResolvesPrivate(host))) {
-    throw new RepoCloneError(
-      `Refusing to clone from ${host} — it resolves to a private or internal address.`,
-      'blocked_host',
-    );
-  }
-  // A token goes over http only to loopback and private addresses. Checked on
-  // the addresses the host resolves to now, right before git runs.
-  let pinOpts: string[] = [];
-  if (hadToken) {
-    const checked = await checkHttpTokenHost(host);
-    if (checked.refusal) throw new RepoCloneError(checked.refusal, 'blocked_host');
-    pinOpts = checked.gitOpts;
-  }
+  // Single DNS lookup + SSRF check + curloptResolve pinning immediately before
+  // spawning git, so no second unguarded lookup can rebind to cloud metadata.
+  // SSH hosts skip it (Local mode only, where names may come from ~/.ssh/config).
+  const pinOpts = await verifyAndPinCloneHost(host, hadToken);
 
   const canonicalUrl = canonicalCloneUrl(host, repoPath);
   const cloneUrl = buildCloneUrl({ host, repoPath, credential });
   // With a credential in the URL, keep the user's credential helpers out of it
   // (Local mode), so a helper never stores the token.
-  const tokenOpts = hadToken ? ['-c', 'credential.helper=', ...pinOpts] : [];
+  const tokenOpts = hadToken ? ['-c', 'credential.helper=', ...pinOpts] : pinOpts;
 
   // The kept clone for this repository, when no other run holds it.
   const cached = useCache ? await acquireRepoCheckout(host, repoPath).catch(() => null) : null;

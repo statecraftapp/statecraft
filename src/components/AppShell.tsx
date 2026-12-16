@@ -4,7 +4,7 @@ import { Link, useNavigate, useParams, useRouterState } from '@tanstack/react-ro
 import { useMutation, useQuery } from 'convex/react';
 import { useUnifiedSignOut } from '../lib/useUnifiedSignOut';
 import { isDesktop } from '../lib/desktop';
-import { canManageLocalMachine, localSettingsLabel } from '../lib/localMachine';
+import { localSettingsLabel } from '../lib/localMachine';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { useIsNarrow } from '../hooks/useMediaQuery';
@@ -716,13 +716,11 @@ function UserMenu() {
           Integrations
         </Link>
       </MenuItem>
-      {canManageLocalMachine() && (
-        <MenuItem asChild>
-          <Link to="/account/desktop" onClick={close}>
-            {localSettingsLabel()}
-          </Link>
-        </MenuItem>
-      )}
+      <MenuItem asChild>
+        <Link to="/account/desktop" onClick={close}>
+          {localSettingsLabel()}
+        </Link>
+      </MenuItem>
 
       {isDesktop() && runtimeConfig().localMode && (
         <>

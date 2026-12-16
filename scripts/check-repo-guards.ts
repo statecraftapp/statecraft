@@ -745,6 +745,56 @@ check(
   }
 }
 
+// Dockerfile: every file outside `daemon/` that the CLI compiles in via
+// `include_str!` / `include_bytes!` must be copied into the `cli` stage, and
+// worker node_modules live at `/app/worker/node_modules` (not `/app/node_modules`).
+{
+  const dockerfile = fs.readFileSync('Dockerfile', 'utf8');
+  const cliStage = dockerfile.split(/^FROM\s+node:/m)[0] ?? '';
+  const roots = ['daemon/core/src', 'daemon/cli/src'];
+  const missing: string[] = [];
+
+  const walk = (dir: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.name.endsWith('.rs')) {
+        const src = fs.readFileSync(full, 'utf8');
+        const re = /include_(?:str|bytes)!\(\s*"([^"]+)"\s*\)/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(src)) !== null) {
+          const target = path.posix.normalize(
+            path.posix.join(path.dirname(full).split(path.sep).join('/'), m[1]),
+          );
+          if (!target.startsWith('daemon/')) {
+            const copyLine = `COPY ${target} ${target}`;
+            if (!cliStage.includes(copyLine)) {
+              missing.push(`${full} includes ${target} (missing \`${copyLine}\` in Dockerfile)`);
+            }
+          }
+        }
+      }
+    }
+  };
+  for (const root of roots) {
+    if (fs.existsSync(root)) walk(root);
+  }
+
+  if (dockerfile.includes('/app/node_modules/')) {
+    missing.push(
+      'Dockerfile references `/app/node_modules/` — `scripts/local/build.mjs` installs worker packages at `/app/worker/node_modules/`',
+    );
+  }
+
+  if (missing.length > 0) {
+    failures++;
+    console.error(`  ✗ Dockerfile staging:\n      ${missing.join('\n      ')}`);
+  } else {
+    console.log('  ✓ Dockerfile: CLI external includes and worker node_modules path match');
+  }
+}
+
 if (failures > 0) {
   console.error(`\n${failures} assertion(s) failed.`);
   process.exit(1);

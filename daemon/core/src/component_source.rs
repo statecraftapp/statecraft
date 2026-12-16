@@ -191,6 +191,9 @@ pub fn check_component_source(folder: &Path, source: &str) -> Result<String, Sou
 /// repo. Returns an error rather than guessing when there are several
 /// candidates.
 pub fn find_component_source(repo_root: &Path, component: &str) -> Result<String, String> {
+    if let Some(direct) = find_component_in_manifest_entry(repo_root, component) {
+        return direct;
+    }
     let (scope, mut matches) = component_source_matches(repo_root, component)?;
     match matches.len() {
         1 => Ok(matches.remove(0)),
@@ -204,6 +207,165 @@ pub fn find_component_source(repo_root: &Path, component: &str) -> Result<String
             matches.join("\n  ")
         )),
     }
+}
+
+fn to_kebab_case(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if i > 0 && c.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_lower) {
+                out.push('-');
+            }
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+fn bare_package_name(spec: &str) -> Option<&str> {
+    if spec.starts_with('.') || spec.starts_with('/') || spec.contains(':') {
+        return None;
+    }
+    let mut parts = spec.split('/');
+    let first = parts.next()?;
+    if first.is_empty() || first == "@" {
+        return None;
+    }
+    if first.starts_with('@') {
+        let second = parts.next()?;
+        if second.is_empty() {
+            return None;
+        }
+        Some(&spec[..first.len() + 1 + second.len()])
+    } else {
+        Some(first)
+    }
+}
+
+fn direct_reexport_specifier(barrel: &str, exported_name: &str) -> Option<(String, String)> {
+    let mut rest = barrel;
+    while let Some(exp_idx) = rest.find("export") {
+        let after_exp = &rest[exp_idx + "export".len()..];
+        let trimmed = after_exp.trim_start();
+        if let Some(after_brace) = trimmed.strip_prefix('{') {
+            if let Some(close_idx) = after_brace.find('}') {
+                let list = &after_brace[..close_idx];
+                let after_close = after_brace[close_idx + 1..].trim_start();
+                if let Some(after_from) = after_close.strip_prefix("from") {
+                    let q = after_from.trim_start();
+                    if let Some(quote) = q.chars().next().filter(|&c| c == '\'' || c == '"') {
+                        let body = &q[quote.len_utf8()..];
+                        if let Some(end_q) = body.find(quote) {
+                            let spec = &body[..end_q];
+                            for raw in list.split(',') {
+                                let item = raw.trim().strip_prefix("type ").unwrap_or(raw.trim()).trim();
+                                if item.is_empty() {
+                                    continue;
+                                }
+                                if let Some((inner, outer)) = item.split_once(" as ") {
+                                    let inner = inner.trim();
+                                    let outer = outer.trim();
+                                    if outer == exported_name && !inner.is_empty() {
+                                        return Some((spec.to_string(), inner.to_string()));
+                                    }
+                                } else if item == exported_name {
+                                    return Some((spec.to_string(), exported_name.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        rest = &rest[exp_idx + "export".len()..];
+    }
+    None
+}
+
+fn resolve_entry_candidate(repo_root: &Path, base_rel: &str, inner_name: &str) -> Option<String> {
+    let exts = component_extensions();
+    let rel_of = |p: &Path| {
+        p.strip_prefix(repo_root)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let candidate = repo_root.join(base_rel);
+    if candidate.is_file() {
+        return Some(rel_of(&candidate));
+    }
+    for ext in &exts {
+        let with_ext = repo_root.join(format!("{base_rel}.{ext}"));
+        if with_ext.is_file() {
+            return Some(rel_of(&with_ext));
+        }
+    }
+    if candidate.is_dir() {
+        for stem in [inner_name, "index"] {
+            if stem == "default" {
+                continue;
+            }
+            for ext in &exts {
+                let inside = candidate.join(format!("{stem}.{ext}"));
+                if inside.is_file() {
+                    return Some(rel_of(&inside));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_component_in_manifest_entry(repo_root: &Path, component: &str) -> Option<Result<String, String>> {
+    let manifest_path = ["statecraft.yaml", "statecraft.yml"]
+        .iter()
+        .map(|n| repo_root.join(n))
+        .find(|p| p.is_file())?;
+    let manifest = crate::live_source::manifest::load_manifest(&manifest_path).ok()?;
+    let (barrel_text, barrel_dir) = match manifest.build.entry_source.as_ref() {
+        Some(src) => (src.clone(), repo_root.to_path_buf()),
+        None => {
+            let text = std::fs::read_to_string(&manifest.build.entry_abs).ok()?;
+            let dir = manifest.build.entry_abs.parent().unwrap_or(repo_root).to_path_buf();
+            (text, dir)
+        }
+    };
+    let (spec, inner) = direct_reexport_specifier(&barrel_text, component)?;
+    let aliases = manifest_path_aliases(repo_root);
+    let aliased = apply_manifest_alias(&aliases, &spec);
+    if aliased.is_none() {
+        if let Some(pkg) = bare_package_name(&spec) {
+            return Some(Err(format!(
+                "'{component}' comes from {pkg}, an installed package, so its source is not in this repository and cannot be edited here."
+            )));
+        }
+    }
+    let resolved_rel = match aliased {
+        Some(a) => a.trim_start_matches("./").to_string(),
+        None => {
+            let joined = barrel_dir.join(&spec);
+            let mut norm = PathBuf::new();
+            for c in joined.components() {
+                match c {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        norm.pop();
+                    }
+                    other => norm.push(other.as_os_str()),
+                }
+            }
+            let root_canon = repo_root.canonicalize().ok();
+            norm.strip_prefix(repo_root)
+                .ok()
+                .or_else(|| root_canon.as_deref().and_then(|rc| norm.strip_prefix(rc).ok()))?
+                .to_string_lossy()
+                .replace('\\', "/")
+        }
+    };
+    resolve_entry_candidate(repo_root, &resolved_rel, &inner).map(Ok)
 }
 
 /// The file types a React or Vue component can be written in. One list,
@@ -245,8 +407,8 @@ fn files_git_does_not_ignore(folder: &Path, scope: &str) -> Option<Vec<String>> 
 /// The files under the design system's tree named after the component,
 /// sorted, with the tree searched. See [`find_component_source`].
 fn component_source_matches(repo_root: &Path, component: &str) -> Result<(String, Vec<String>), String> {
-    let scope = crate::folder_apply::derive_ds_source_tree(repo_root)
-        .and_then(|dirs| dirs.into_iter().next())
+    let scopes = crate::folder_apply::derive_ds_source_tree(repo_root)
+        .filter(|dirs| !dirs.is_empty())
         .ok_or_else(|| {
             format!(
                 "Couldn't work out which directory holds this design system's components: \
@@ -254,52 +416,73 @@ fn component_source_matches(repo_root: &Path, component: &str) -> Result<(String
                 repo_root.display()
             )
         })?;
+    let scope_label = scopes.join(", ");
 
     let exts = component_extensions();
-    let is_component = |rel: &str| {
-        let path = Path::new(rel);
-        path.file_stem().is_some_and(|s| s == component)
-            && path.extension().is_some_and(|e| exts.iter().any(|x| e == x.as_str()))
+    let kebab = to_kebab_case(component);
+    let has_ext = |path: &Path| {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.iter().any(|x| x == e))
     };
     // Files in `node_modules` come from a package and cannot be edited.
     let in_packages = |rel: &str| rel.split('/').any(|part| part == "node_modules" || part == ".git");
-    let mut matches: Vec<String> = Vec::new();
-    match files_git_does_not_ignore(repo_root, &scope) {
-        Some(files) => {
-            for rel in files {
-                if is_component(&rel) && !in_packages(&rel) && repo_root.join(&rel).is_file() {
-                    matches.push(rel);
-                }
-            }
-        }
-        // Not a git checkout: every file under the tree.
-        None => {
-            let mut stack = vec![repo_root.join(&scope)];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    let Ok(rel) = path.strip_prefix(repo_root) else {
-                        continue;
-                    };
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if in_packages(&rel) {
+    let mut exact_matches: Vec<String> = Vec::new();
+    let mut kebab_matches: Vec<String> = Vec::new();
+
+    for scope in &scopes {
+        match files_git_does_not_ignore(repo_root, scope) {
+            Some(files) => {
+                for rel in files {
+                    if in_packages(&rel) || !repo_root.join(&rel).is_file() {
                         continue;
                     }
-                    if path.is_dir() {
-                        stack.push(path);
-                    } else if is_component(&rel) {
-                        matches.push(rel);
+                    let path = Path::new(&rel);
+                    if !has_ext(path) {
+                        continue;
+                    }
+                    if path.file_stem().is_some_and(|s| s == component) {
+                        exact_matches.push(rel);
+                    } else if kebab != component && path.file_stem().is_some_and(|s| s == kebab.as_str()) {
+                        kebab_matches.push(rel);
+                    }
+                }
+            }
+            // Not a git checkout: every file under the tree.
+            None => {
+                let mut stack = vec![repo_root.join(scope)];
+                while let Some(dir) = stack.pop() {
+                    let Ok(entries) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let Ok(rel) = path.strip_prefix(repo_root) else {
+                            continue;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if in_packages(&rel) {
+                            continue;
+                        }
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else if has_ext(&path) {
+                            if path.file_stem().is_some_and(|s| s == component) {
+                                exact_matches.push(rel);
+                            } else if kebab != component && path.file_stem().is_some_and(|s| s == kebab.as_str()) {
+                                kebab_matches.push(rel);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
+    let mut matches = if !exact_matches.is_empty() { exact_matches } else { kebab_matches };
     matches.sort();
-    Ok((scope, matches))
+    matches.dedup();
+    Ok((scope_label, matches))
 }
 
 
@@ -687,5 +870,25 @@ mod tests {
             assert!(err.to_string().contains("holds your home folder"), "{err}");
         }
         assert!(check_repository_root(&home.join("code/acme")).is_ok());
+    }
+
+    #[test]
+    fn entry_source_resolves_kebab_case_and_default_aliased_exports_and_refuses_npm_packages() {
+        let (_d, root) = repo();
+        let root = root.canonicalize().unwrap();
+        fs::create_dir_all(root.join("src/components/ui")).unwrap();
+        fs::create_dir_all(root.join("src/components/common")).unwrap();
+        fs::write(root.join("src/components/ui/status-pill.tsx"), "export function StatusPill() {}").unwrap();
+        fs::write(root.join("src/components/common/copy.tsx"), "export default function Copy() {}").unwrap();
+        fs::write(
+            root.join("statecraft.yaml"),
+            "source:\n  live: true\nbuild:\n  framework: react\n  entrySource: |\n    export { StatusPill } from './src/components/ui/status-pill';\n    export { default as CopyTextButton } from '@/components/common/copy';\n    export { Button } from '@mantine/core';\naliases:\n  - name: \"@\"\n    path: ./src\n",
+        )
+        .unwrap();
+
+        assert_eq!(find_component_source(&root, "StatusPill").unwrap(), "src/components/ui/status-pill.tsx");
+        assert_eq!(find_component_source(&root, "CopyTextButton").unwrap(), "src/components/common/copy.tsx");
+        let err = find_component_source(&root, "Button").unwrap_err();
+        assert!(err.contains("@mantine/core"), "{err}");
     }
 }

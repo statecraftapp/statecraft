@@ -757,6 +757,7 @@ pub async fn run_ci_publish(
     // rotation. We still need to push the manifest edits (scope, name,
     // components, providers, …) through, otherwise YAML-only edits silently
     // drop whenever the engineer's bytes happen to be stable.
+    let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
     let js_unchanged = resolved.published_js_hash.as_deref() == Some(js_hash.as_str());
     // CSS must match too. A Tailwind/token/postcss change can leave the JS
     // byte-identical while the CSS bundle changes completely (the dub
@@ -774,6 +775,7 @@ pub async fn run_ci_publish(
                 &upload_yaml,
                 Some(&manifest.yaml),
                 &bundle_exports,
+                &package_exports,
                 has_frame,
                 manifest_rel_path(&spec.manifest_path).as_deref(),
             )
@@ -803,7 +805,6 @@ pub async fn run_ci_publish(
     // still recorded as `bundleStorageId` for legacy readers.
     let ds_id = resolved.design_system_id.as_str();
     let (manifest_yaml, exports_ref) = (manifest.yaml.as_str(), bundle_exports.as_slice());
-    let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
     let package_exports_ref = package_exports.as_slice();
     let (js_hash_ref, css_hash_ref, upload_yaml_ref) =
         (js_hash.as_str(), css_hash.as_deref(), upload_yaml.as_str());

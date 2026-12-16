@@ -28,9 +28,8 @@ import type { ProjectMutator } from './projectMutator.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';
 import { pollStatusSafely } from './pollStatusSafely.js';
 import { convexBridgeChannel, findLocalAgentHandoff, runTaskWithLocalAgent } from './localAgentBridge.js';
-import { ANTHROPIC_MODEL } from './model.js';
+import { ANTHROPIC_MODEL, resolveWorkerAnthropicModel } from './model.js';
 
-const MODEL = ANTHROPIC_MODEL;
 const MAX_TOKENS = 64_000;
 // Safety cap so a misbehaving model cannot run away. Production runs cap out
 // around 15–25 iterations for an extract and 10 for a survey; 200 is far over
@@ -177,13 +176,14 @@ export async function runAgent(opts: {
     return {
       iterations: done.iterations,
       stopReason: done.cancelled ? 'cancelled' : 'end_turn',
-      model: MODEL,
+      model: ANTHROPIC_MODEL,
       usage: emptyUsage(),
       cancelled: done.cancelled,
       summary: done.summary,
     };
   }
 
+  const model = await resolveWorkerAnthropicModel(opts.anthropicApiKey);
   const anthropic = createAnthropic(opts.anthropicApiKey);
 
   // What we send to the Anthropic API: name, description and input_schema
@@ -315,7 +315,7 @@ export async function runAgent(opts: {
     const turnUsage = emptyUsage();
 
     const stream = (await anthropic.beta.messages.create({
-      model: MODEL,
+      model,
       max_tokens: MAX_TOKENS,
       thinking: { type: 'adaptive', display: 'summarized' },
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -562,5 +562,5 @@ export async function runAgent(opts: {
     cacheReadTokens: totalUsage.cache_read_input_tokens,
     cancelled,
   });
-  return { iterations, stopReason, model: MODEL, usage: totalUsage, cancelled };
+  return { iterations, stopReason, model, usage: totalUsage, cancelled };
 }

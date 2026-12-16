@@ -27,15 +27,22 @@ export const proposedConfigFields = {
   // one into the user's working tree. Mutually exclusive with `entry`.
   entrySource: v.optional(v.string()),
   installCwd: v.optional(v.string()),
-  packageManager: v.optional(
-    v.union(v.literal('npm'), v.literal('yarn'), v.literal('pnpm')),
-  ),
+  // Package manager name (`npm`, `yarn`, `pnpm`, `bun`), optionally pinned with
+  // `@<version>` (for example `pnpm@9.15.0`).
+  packageManager: v.optional(v.string()),
   installCommand: v.optional(v.string()),
   skipInstall: v.optional(v.boolean()),
   // Run install lifecycle scripts (postinstall etc.). Off by default.
   runInstallScripts: v.optional(v.boolean()),
   // Shell command run after install, before vite build (monorepos).
   workspaceBuildCommand: v.optional(v.string()),
+  // Declared verification command (`install.verifyCommand`) for code handoffs.
+  verifyCommand: v.optional(v.string()),
+  // Declared Node version (`node.version`) and version manager (`node.manager`).
+  nodeVersion: v.optional(v.string()),
+  nodeManager: v.optional(
+    v.union(v.literal('nvm'), v.literal('fnm'), v.literal('volta')),
+  ),
   // Scope → registry URL (issue #278). `default`/`*` sets the base.
   registry: v.optional(v.record(v.string(), v.string())),
   tailwindMode: v.optional(

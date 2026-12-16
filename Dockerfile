@@ -11,9 +11,10 @@
 FROM rust:1-bookworm AS cli
 WORKDIR /src
 COPY daemon daemon
-# The CLI compiles in two files from outside daemon/.
+# The CLI compiles in three files from outside daemon/.
 COPY src/utils/tailwind/utilitySurface.json src/utils/tailwind/utilitySurface.json
 COPY scripts/validate-ds-loader.mjs scripts/validate-ds-loader.mjs
+COPY services/journey-worker/src/componentImport/componentExtensions.json services/journey-worker/src/componentImport/componentExtensions.json
 RUN cd daemon \
  && cargo build --release --locked -p statecraft \
  && cp target/release/statecraft /statecraft \
@@ -84,7 +85,8 @@ ARG WITH_CHROMIUM=0
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     STATECRAFT_DOCKER_IMAGE=1
 RUN if [ "$WITH_CHROMIUM" = "1" ]; then \
-      node /app/node_modules/playwright/cli.js install --with-deps chromium \
+      node /app/worker/node_modules/playwright/cli.js install --with-deps chromium \
+      && chmod -R a+rX /opt/ms-playwright \
       && rm -rf /var/lib/apt/lists/*; \
     fi
 ENV STATECRAFT_BIN=/usr/local/bin/statecraft \

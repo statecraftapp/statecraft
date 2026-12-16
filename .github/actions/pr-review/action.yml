@@ -44,6 +44,10 @@ inputs:
       `statecraft-token` is scoped to.
     required: false
     default: ''
+  manifest:
+    description: Path to `statecraft.yaml`, relative to the repo root.
+    required: false
+    default: statecraft.yaml
   poll-timeout-seconds:
     description: Max seconds to wait for the run to reach a terminal status.
     required: false
@@ -115,6 +119,7 @@ runs:
       shell: bash
       env:
         STATECRAFT_REPO_ROOT: ${{ github.workspace }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
         INPUT_NODE_VERSION: ${{ inputs.node-version }}
         INPUT_PACKAGE_MANAGER: ${{ inputs.package-manager }}
       run: bash "$GITHUB_ACTION_PATH/scripts/resolve-toolchain.sh"
@@ -136,6 +141,11 @@ runs:
         node-version: ${{ steps.tc.outputs.node-version }}
         cache: ${{ steps.tc.outputs.pkg-manager }}
 
+    - name: Enable Corepack for Yarn
+      if: steps.tc.outputs.pkg-manager == 'yarn'
+      shell: bash
+      run: corepack enable
+
     - name: Install statecraft CLI
       shell: bash
       env:
@@ -151,6 +161,7 @@ runs:
         STATECRAFT_WEB_ORIGIN: ${{ inputs.statecraft-web-origin }}
         STATECRAFT_SCOPE: ${{ inputs.scope }}
         STATECRAFT_DESIGN_SYSTEM: ${{ inputs.design-system }}
+        INPUT_MANIFEST: ${{ inputs.manifest }}
         STATECRAFT_POLL_TIMEOUT: ${{ inputs.poll-timeout-seconds }}
         STATECRAFT_POLL_INTERVAL: ${{ inputs.poll-interval-seconds }}
         GH_TOKEN: ${{ inputs.github-token }}

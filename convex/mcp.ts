@@ -17,7 +17,7 @@ import { stateAuthoringRules } from './lib/stateAuthoring';
 import { auth } from './auth';
 import { WAIT_FOR_USER_MS, WAIT_POLL_MS } from './agentRuns';
 import { throwAppError } from './lib/appErrors';
-import { agentTaskReply } from './lib/localAgentTask';
+import { agentTaskReply, MAX_INLINE_MCP_CHARS, pageInlineMcpText } from './lib/localAgentTask';
 
 const PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 const LIST_LIMIT = 50;
@@ -590,10 +590,13 @@ const TOOLS = [
     name: 'read_run_task',
     title: 'Read the next task of a run',
     description:
-      'For a Statecraft run that the user asked you to carry out, given by runId. Waits up to 20 seconds for the next task. Returns "task" with its instructions and tools, "waiting" (call it again), or "stop" (stop).',
+      'For a Statecraft run that the user asked you to carry out, given by runId. Waits up to 20 seconds for the next task. Returns "task" with its instructions and tools, "waiting" (call it again), or "stop" (stop). Large tasks are paged: pass offset when the reply asks for the next page.',
     inputSchema: {
       type: 'object',
-      properties: { runId: { type: 'string', description: 'The run id the user gave you.' } },
+      properties: {
+        runId: { type: 'string', description: 'The run id the user gave you.' },
+        offset: { type: 'number', description: 'Optional character offset when reading the next page of a large task.' },
+      },
       required: ['runId'],
     },
     annotations: READ_ONLY,
@@ -620,12 +623,14 @@ const TOOLS = [
   {
     name: 'wait_run_tool',
     title: 'Wait for a tool call',
-    description: 'Waits up to 20 seconds more for a call_run_tool call that was still running, and returns its result.',
+    description:
+      'Waits up to 20 seconds more for a call_run_tool call that was still running (or reads the next page of a large tool output when offset is given), and returns its result.',
     inputSchema: {
       type: 'object',
       properties: {
         runId: { type: 'string', description: 'The run id.' },
         callId: { type: 'string', description: 'The callId call_run_tool returned.' },
+        offset: { type: 'number', description: 'Optional character offset when reading the next page of a large tool result.' },
       },
       required: ['runId', 'callId'],
     },
@@ -752,23 +757,26 @@ async function callTool(
   }
 
   if (name === 'read_run_task') {
-    return await readRunTask(ctx, access, str(args.runId));
+    const offset = typeof args.offset === 'number' ? args.offset : undefined;
+    return await readRunTask(ctx, access, str(args.runId), offset);
   }
 
   if (name === 'call_run_tool') {
+    const runId = str(args.runId);
     const r = await ctx.runMutation(internal.localAgentTasks._agentCall, {
       userId: access.userId,
-      runId: str(args.runId),
+      runId,
       taskId: str(args.taskId),
       name: str(args.name),
       input: args.input && typeof args.input === 'object' ? args.input : {},
     });
     if (!r.ok) return toolError(r.error);
-    return await waitRunTool(ctx, access, r.callId);
+    return await waitRunTool(ctx, access, runId, r.callId);
   }
 
   if (name === 'wait_run_tool') {
-    return await waitRunTool(ctx, access, str(args.callId));
+    const offset = typeof args.offset === 'number' ? args.offset : undefined;
+    return await waitRunTool(ctx, access, str(args.runId), str(args.callId), offset);
   }
 
   if (name === 'finish_run_task') {
@@ -1095,7 +1103,7 @@ const MAX_TASK_IMAGE_BYTES = 4_000_000;
 
 // Waits for the next task of a run whose model part the agent carries out,
 // up to WAIT_FOR_USER_MS. See `localAgentTasks.ts`.
-async function readRunTask(ctx: ActionCtx, access: Access, runId: string) {
+async function readRunTask(ctx: ActionCtx, access: Access, runId: string, offset?: number) {
   const deadline = Date.now() + WAIT_FOR_USER_MS;
   for (;;) {
     const view = await ctx.runMutation(internal.localAgentTasks._agentTask, { userId: access.userId, runId });
@@ -1104,8 +1112,8 @@ async function readRunTask(ctx: ActionCtx, access: Access, runId: string) {
       // Text only, in every state. Claude Code shows the model only the
       // `structuredContent` of a result that has one. See `agentTaskReply`.
       if (view.state !== 'task') return { content: text(view.message) };
-      const reply = agentTaskReply(view);
-      const image = view.imageUrl ? await fetchTaskImage(view.imageUrl) : null;
+      const reply = agentTaskReply(view, { runId, offset });
+      const image = !offset && view.imageUrl ? await fetchTaskImage(view.imageUrl) : null;
       if (image) reply.content.push({ type: 'image', data: image.data, mimeType: image.mimeType });
       return reply;
     }
@@ -1134,12 +1142,23 @@ async function fetchTaskImage(url: string): Promise<{ data: string; mimeType: st
 }
 
 // Waits for the worker to run a tool call, up to WAIT_FOR_USER_MS.
-async function waitRunTool(ctx: ActionCtx, access: Access, callId: string) {
+async function waitRunTool(ctx: ActionCtx, access: Access, runId: string, callId: string, offset?: number) {
   const deadline = Date.now() + WAIT_FOR_USER_MS;
   for (;;) {
     const r = await ctx.runQuery(internal.localAgentTasks._agentCallResult, { userId: access.userId, callId });
     if (!r.ok) return toolError(r.error);
-    if (r.done) return { content: text(r.result), isError: r.isError };
+    if (r.done) {
+      const out =
+        r.result.length > MAX_INLINE_MCP_CHARS || (offset && offset > 0)
+          ? pageInlineMcpText(
+              r.result,
+              offset,
+              (nextOffset) =>
+                `Call wait_run_tool with { "runId": "${runId}", "callId": "${callId}", "offset": ${nextOffset} } to read the rest of this tool output.`,
+            )
+          : r.result;
+      return { content: text(out), isError: r.isError };
+    }
     if (Date.now() + RUN_TOOL_POLL_MS > deadline) {
       return {
         // Text only, so Claude Code shows the model the instruction.
@@ -1173,7 +1192,7 @@ async function handle(ctx: ActionCtx, access: Access, msg: Rpc) {
       return ok(msg.id, {
         protocolVersion: PROTOCOL_VERSIONS.includes(asked) ? asked : PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
-        serverInfo: { name: 'statecraft', title: 'Statecraft', version: '1.0.4' },
+        serverInfo: { name: 'statecraft', title: 'Statecraft', version: '1.1.0' },
         instructions: [
           "Statecraft holds design projects: multi-screen journeys (states joined by transitions) built from the user's real design system.",
           'To change a project: list_projects, then read_design_system (the rules and the component catalog), then read_project, then commit_state and commit_transition. Use only components from the catalog.',
