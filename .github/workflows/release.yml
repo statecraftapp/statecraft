@@ -129,7 +129,7 @@ jobs:
 
   macos:
     name: Build macOS CLI + desktop app
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -185,6 +185,8 @@ jobs:
 
       - name: Build macOS CLI binaries
         working-directory: daemon
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
           set -euo pipefail
           cargo build -p statecraft --release --locked --target aarch64-apple-darwin
