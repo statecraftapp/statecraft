@@ -8,43 +8,7 @@ import * as agentKeys from "../agentKeys.js";
 import * as agentRuns from "../agentRuns.js";
 import * as attendance from "../attendance.js";
 import * as auth from "../auth.js";
-import * as builtin_antDesign from "../builtin/antDesign.js";
-import * as builtin_gallery_arcoDesign from "../builtin/gallery/arcoDesign.js";
-import * as builtin_gallery_arkUi from "../builtin/gallery/arkUi.js";
-import * as builtin_gallery_baseWeb from "../builtin/gallery/baseWeb.js";
-import * as builtin_gallery_blueprint from "../builtin/gallery/blueprint.js";
-import * as builtin_gallery_bulmaReact from "../builtin/gallery/bulmaReact.js";
-import * as builtin_gallery_carbon from "../builtin/gallery/carbon.js";
-import * as builtin_gallery_chakraUi from "../builtin/gallery/chakraUi.js";
-import * as builtin_gallery_evergreen from "../builtin/gallery/evergreen.js";
-import * as builtin_gallery_flowbiteReact from "../builtin/gallery/flowbiteReact.js";
-import * as builtin_gallery_fluentUi from "../builtin/gallery/fluentUi.js";
-import * as builtin_gallery_geistUi from "../builtin/gallery/geistUi.js";
-import * as builtin_gallery_gestalt from "../builtin/gallery/gestalt.js";
-import * as builtin_gallery_grommet from "../builtin/gallery/grommet.js";
-import * as builtin_gallery_headlessUi from "../builtin/gallery/headlessUi.js";
-import * as builtin_gallery_heroUi from "../builtin/gallery/heroUi.js";
-import * as builtin_gallery_joyUi from "../builtin/gallery/joyUi.js";
-import * as builtin_gallery_konstaUi from "../builtin/gallery/konstaUi.js";
-import * as builtin_gallery_mantine from "../builtin/gallery/mantine.js";
-import * as builtin_gallery_polaris from "../builtin/gallery/polaris.js";
-import * as builtin_gallery_primeReact from "../builtin/gallery/primeReact.js";
-import * as builtin_gallery_primer from "../builtin/gallery/primer.js";
-import * as builtin_gallery_reactAria from "../builtin/gallery/reactAria.js";
-import * as builtin_gallery_reactBootstrap from "../builtin/gallery/reactBootstrap.js";
-import * as builtin_gallery_reactSpectrum from "../builtin/gallery/reactSpectrum.js";
-import * as builtin_gallery_reactstrap from "../builtin/gallery/reactstrap.js";
-import * as builtin_gallery_reshaped from "../builtin/gallery/reshaped.js";
-import * as builtin_gallery_rsuite from "../builtin/gallery/rsuite.js";
-import * as builtin_gallery_semanticUi from "../builtin/gallery/semanticUi.js";
-import * as builtin_gallery_themeUi from "../builtin/gallery/themeUi.js";
-import * as builtin_gallery_tremor from "../builtin/gallery/tremor.js";
-import * as builtin_materialUi from "../builtin/materialUi.js";
 import * as builtin_plainHtml from "../builtin/plainHtml.js";
-import * as builtin_radixUi from "../builtin/radixUi.js";
-import * as builtin_shadcn from "../builtin/shadcn.js";
-import * as builtinDesignSystems from "../builtinDesignSystems.js";
-import * as builtinGalleryMeta_generated from "../builtinGalleryMeta.generated.js";
 import * as comments from "../comments.js";
 import * as componentEdits from "../componentEdits.js";
 import * as componentImports from "../componentImports.js";
@@ -88,7 +52,6 @@ import * as lib_dsScope from "../lib/dsScope.js";
 import * as lib_figma from "../lib/figma.js";
 import * as lib_figmaAccess from "../lib/figmaAccess.js";
 import * as lib_folderRelay from "../lib/folderRelay.js";
-import * as lib_galleryMeta from "../lib/galleryMeta.js";
 import * as lib_gitConnectionSecrets from "../lib/gitConnectionSecrets.js";
 import * as lib_gitCredential from "../lib/gitCredential.js";
 import * as lib_gitHostLease from "../lib/gitHostLease.js";
@@ -172,43 +135,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "agentRuns": agentRuns,
   "attendance": attendance,
   "auth": auth,
-  "builtin/antDesign": builtin_antDesign,
-  "builtin/gallery/arcoDesign": builtin_gallery_arcoDesign,
-  "builtin/gallery/arkUi": builtin_gallery_arkUi,
-  "builtin/gallery/baseWeb": builtin_gallery_baseWeb,
-  "builtin/gallery/blueprint": builtin_gallery_blueprint,
-  "builtin/gallery/bulmaReact": builtin_gallery_bulmaReact,
-  "builtin/gallery/carbon": builtin_gallery_carbon,
-  "builtin/gallery/chakraUi": builtin_gallery_chakraUi,
-  "builtin/gallery/evergreen": builtin_gallery_evergreen,
-  "builtin/gallery/flowbiteReact": builtin_gallery_flowbiteReact,
-  "builtin/gallery/fluentUi": builtin_gallery_fluentUi,
-  "builtin/gallery/geistUi": builtin_gallery_geistUi,
-  "builtin/gallery/gestalt": builtin_gallery_gestalt,
-  "builtin/gallery/grommet": builtin_gallery_grommet,
-  "builtin/gallery/headlessUi": builtin_gallery_headlessUi,
-  "builtin/gallery/heroUi": builtin_gallery_heroUi,
-  "builtin/gallery/joyUi": builtin_gallery_joyUi,
-  "builtin/gallery/konstaUi": builtin_gallery_konstaUi,
-  "builtin/gallery/mantine": builtin_gallery_mantine,
-  "builtin/gallery/polaris": builtin_gallery_polaris,
-  "builtin/gallery/primeReact": builtin_gallery_primeReact,
-  "builtin/gallery/primer": builtin_gallery_primer,
-  "builtin/gallery/reactAria": builtin_gallery_reactAria,
-  "builtin/gallery/reactBootstrap": builtin_gallery_reactBootstrap,
-  "builtin/gallery/reactSpectrum": builtin_gallery_reactSpectrum,
-  "builtin/gallery/reactstrap": builtin_gallery_reactstrap,
-  "builtin/gallery/reshaped": builtin_gallery_reshaped,
-  "builtin/gallery/rsuite": builtin_gallery_rsuite,
-  "builtin/gallery/semanticUi": builtin_gallery_semanticUi,
-  "builtin/gallery/themeUi": builtin_gallery_themeUi,
-  "builtin/gallery/tremor": builtin_gallery_tremor,
-  "builtin/materialUi": builtin_materialUi,
   "builtin/plainHtml": builtin_plainHtml,
-  "builtin/radixUi": builtin_radixUi,
-  "builtin/shadcn": builtin_shadcn,
-  "builtinDesignSystems": builtinDesignSystems,
-  "builtinGalleryMeta.generated": builtinGalleryMeta_generated,
   "comments": comments,
   "componentEdits": componentEdits,
   "componentImports": componentImports,
@@ -252,7 +179,6 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/figma": lib_figma,
   "lib/figmaAccess": lib_figmaAccess,
   "lib/folderRelay": lib_folderRelay,
-  "lib/galleryMeta": lib_galleryMeta,
   "lib/gitConnectionSecrets": lib_gitConnectionSecrets,
   "lib/gitCredential": lib_gitCredential,
   "lib/gitHostLease": lib_gitHostLease,

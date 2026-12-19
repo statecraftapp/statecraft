@@ -25,8 +25,6 @@ import { AccountDesktopRoute } from './routes/AccountDesktopRoute';
 import { ServerSetupRoute } from './routes/ServerSetupRoute';
 import { GithubInstalledRoute } from './routes/GithubInstalledRoute';
 import { DesignSystemsRoute } from './routes/DesignSystemsRoute';
-import { DesignSystemGalleryRoute } from './routes/DesignSystemGalleryRoute';
-import { DesignSystemGalleryDetailRoute } from './routes/DesignSystemGalleryDetailRoute';
 import { DesignSystemDetailRoute } from './routes/DesignSystemDetailRoute';
 import { DesignSystemYamlRoute } from './routes/DesignSystemYamlRoute';
 import { ActivityRoute } from './routes/ActivityRoute';
@@ -134,19 +132,6 @@ const workspaceDesignSystemsRoute = createRoute({
   component: DesignSystemsRoute,
 });
 
-// Static segment: matches before the sibling dynamic `design-systems/$dsId`.
-const workspaceDesignSystemGalleryRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: 'design-systems/gallery',
-  component: DesignSystemGalleryRoute,
-});
-
-const workspaceDesignSystemGalleryDetailRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: 'design-systems/gallery/$key',
-  component: DesignSystemGalleryDetailRoute,
-});
-
 const workspaceDesignSystemDetailRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'design-systems/$dsId',
@@ -203,17 +188,12 @@ const startSearch = (
   search: Record<string, unknown>,
 ): {
   source?: ImportSource;
-  view?: 'library' | 'approval';
-  preview?: string;
+  view?: 'plain-html' | 'approval';
   run?: string;
 } => ({
   source: isImportSource(search.source) ? search.source : undefined,
   view:
-    search.view === 'library' || search.view === 'approval' ? search.view : undefined,
-  // A gallery template key, previewed inside the flow rather than by leaving it
-  // for `/design-systems/gallery/$key`.
-  preview:
-    typeof search.preview === 'string' && search.preview ? search.preview : undefined,
+    search.view === 'plain-html' || search.view === 'approval' ? search.view : undefined,
   run: typeof search.run === 'string' && search.run ? search.run : undefined,
 });
 
@@ -377,8 +357,6 @@ const routeTree = rootRoute.addChildren([
     workspaceMembersRoute,
     workspaceSettingsRoute,
     workspaceDesignSystemsRoute,
-    workspaceDesignSystemGalleryRoute,
-    workspaceDesignSystemGalleryDetailRoute,
     workspaceDesignSystemDetailRoute,
     workspaceDesignSystemYamlRoute,
     workspaceActivityRoute,

@@ -105,8 +105,7 @@ pub fn npm_template(package: &str, version: &str, name: &str, framework: &str) -
 #     package to `source.external` below, then register an importmap entry
 #     in `index.html` pointing at
 #     `https://esm.sh/<pkg>@<version>{importmap_externals}`.
-#     esm.sh will synthesize the named export from the default. See
-#     `convex/builtin/antDesign.ts` for a working three-package example.
+#     esm.sh will synthesize the named export from the default.
 #
 # "Named export(s) not found in <pkg>: X"
 #     The name you put in `scope` isn't an export of the package. If it

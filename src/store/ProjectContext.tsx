@@ -166,7 +166,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   // Find-or-create a builtin design system in the active workspace, returning
   // its row id. Backs the frictionless onboarding flow
   // (`createBlankScratchProject` / `selectOnboardingDesignSystem`).
-  const ensureBuiltinInstalledMutation = useMutation(api.designSystemGallery.ensureBuiltinInstalled);
+  const ensurePlainHtmlMutation = useMutation(api.designSystemGallery.ensurePlainHtml);
   // One-shot: id of the just-created project whose onboarding window is pending.
   const [pendingOnboardingProjectId, setPendingOnboardingProjectId] = useState<string | null>(null);
   // Snapshot bodies live in Convex storage rather than the synced doc; see
@@ -870,17 +870,11 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   };
 
-  // Find-or-create a builtin design system in the active workspace and return
-  // its Convex row id, the value projects store as `designSystemId`. Built-ins
-  // are resolved by row id, not by key (issue #157), so the bare key is never a
-  // valid `designSystemId`. Idempotent server-side: an unmodified clone of the
-  // template is reused rather than duplicated.
-  const ensureBuiltinInstalled = async (key: string): Promise<string> => {
+  // Find or create the workspace's Plain HTML design system and return its row
+  // id, the value projects store as `designSystemId`.
+  const ensurePlainHtml = async (): Promise<string> => {
     if (!activeWorkspaceId) throw new Error('No active workspace');
-    const { _id } = await ensureBuiltinInstalledMutation({
-      workspaceId: activeWorkspaceId,
-      key,
-    });
+    const { _id } = await ensurePlainHtmlMutation({ workspaceId: activeWorkspaceId });
     return _id;
   };
 
@@ -903,7 +897,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     const inherited = existing
       .slice()
       .sort((a, b) => a._creationTime - b._creationTime)[0];
-    const dsId = inherited ? inherited._id : await ensureBuiltinInstalled('plain-html');
+    const dsId = inherited ? inherited._id : await ensurePlainHtml();
     // The canvas runtime is framework-specific, so the project has to inherit
     // the design system's framework. Binding a React project to a Vue system
     // produces a project that cannot render.
@@ -964,23 +958,15 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [activeProjectId]);
 
   // Apply an onboarding design-system pick to the active project. Same-framework
-  // picks swap live (Y.Doc meta + row column); a different-framework pick (only
-  // an existing Vue design system, since all builtins are React) re-bases the
+  // picks swap live (Y.Doc meta + row column); a different-framework pick
+  // (an existing Vue design system) re-bases the
   // brand-new empty project and reloads so the framework is re-read.
   const selectOnboardingDesignSystem = async (choice: OnboardingDsChoice): Promise<void> => {
     if (!activeProjectId || !activeWorkspaceId) return;
     const project = localProjects.find((p) => p.id === activeProjectId);
     const currentFramework = project?.framework ?? 'react';
 
-    let designSystemId: string;
-    let targetFramework: 'react' | 'vue';
-    if (choice.kind === 'builtin') {
-      designSystemId = await ensureBuiltinInstalled(choice.key);
-      targetFramework = 'react'; // every builtin is React
-    } else {
-      designSystemId = choice.adapterId;
-      targetFramework = choice.framework;
-    }
+    const { adapterId: designSystemId, framework: targetFramework } = choice;
 
     if (targetFramework === currentFramework) {
       updateProject({ designSystemId });

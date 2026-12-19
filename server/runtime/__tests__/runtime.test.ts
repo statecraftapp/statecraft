@@ -81,8 +81,8 @@ test('validators, IDs, and wire codec enforce exact contracts', () => {
   // Proxy function references
   assert.equal(getFunctionName(anyApi.projects.listForWorkspace), 'projects:listForWorkspace');
   assert.equal(
-    getFunctionName(anyApi.builtin.gallery.arcoDesign.meta),
-    'builtin/gallery/arcoDesign:meta',
+    getFunctionName(anyApi.builtin.plainHtml.meta),
+    'builtin/plainHtml:meta',
   );
 });
 

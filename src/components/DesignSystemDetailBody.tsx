@@ -8,9 +8,7 @@ import { resolveTextStyles, type TextStyle } from '../utils/textRoles';
 
 // The shared body of a design-system detail page — a live component preview, a
 // token fingerprint (colour / type / spacing / radius), and the component
-// catalog. Rendered identically by the installed-DS detail route
-// (DesignSystemDetailRoute) and the gallery template preview
-// (DesignSystemGalleryDetailRoute); each supplies its own header/actions. Takes
+// catalog. Rendered by DesignSystemDetailRoute, which supplies the header and actions. Takes
 // an already-resolved adapter — resolution lives with the caller.
 
 // Parse the leading length off a CSS value like "16px" / "1rem" / "0.5em".
