@@ -68,16 +68,9 @@ as you can read them.
 - Design-system bundles, `additionalModules` and state code never run in the
   editor's origin (`editor.<domain>`). The canvas, single-frame previews
   (Play, the component palette and the design-system viewer/gallery) and public
-  `/p/...` share links all run on `canvas.<domain>`, which holds no Convex auth
+  `/p/...` share links all run on `canvas.<domain>`, which holds no auth
   session.
 - Sign-up is invite-only. After the first account, a new account needs an
   email invite, a join link, or an address that matches `SIGN_UP_EMAILS`.
   Setting `SIGN_UP_EMAILS=*` lets anyone who can reach the server sign up and
   start agent runs.
-
-### Known limitations
-
-- **The backend's instance secret is on its command line.** The Convex backend
-  accepts this secret only as a command-line argument. On Linux the launcher
-  overwrites it in the backend's memory once the backend starts. On macOS it
-  cannot, so another account on the same Mac can read the secret with `ps`.

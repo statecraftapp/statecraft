@@ -106,7 +106,7 @@ The CLI bundled inside each `.app` matches — the prod CLI reads/writes
 prod state, the dev CLI reads/writes dev state. Install both `.app`s
 side by side and they'll never clobber each other.
 
-## Convex deployment
+## Backend server
 
 With no server saved in settings, both variants use the one-machine stack
 (`http://127.0.0.1:3290`, `DEFAULT_CONVEX_URL` in

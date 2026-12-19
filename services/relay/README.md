@@ -12,8 +12,8 @@ the same `runId`, authenticate, and the relay bridges their sockets.
 1. A socket connects and sends one `hello` frame:
    - **serve** (folder server): `{ type:'hello', role:'serve', runId, secret }`
    - **worker** (journey worker): `{ type:'hello', role:'worker', runId, serviceToken, attemptId }`
-2. The relay POSTs the presented credentials to Convex
-   `POST /api/folder-relay/verify`. Convex checks the run is a `kind:'folder'`
+2. The relay POSTs the presented credentials to the Statecraft backend
+   `POST /api/folder-relay/verify`. The backend checks the run is a `kind:'folder'`
    run and that:
    - **serve** — `secret` hashes to the run's stored `folderRendezvous` secret
      and hasn't expired (minted by `authorizeFolderServe`);
@@ -24,9 +24,9 @@ the same `runId`, authenticate, and the relay bridges their sockets.
    subsequent frame verbatim between them. Closing either closes both.
 
 The relay **stores nothing** and **holds no secrets**. File bytes pass through
-but are never written to disk, and the only thing that ever touches Convex is
+but are never written to disk, and the only thing that ever touches the backend is
 the one-time per-connection auth check — per-file traffic never does (that's the
-whole reason a direct socket is used instead of Convex as the message bus).
+whole reason a direct socket is used instead of the database as the message bus).
 
 ## The wire protocol (post-pairing)
 
@@ -46,12 +46,12 @@ worker (`services/journey-worker/src/remoteSource.ts`) and daemon
 
 | Env | Required | Default | Meaning |
 |-----|----------|---------|---------|
-| `CONVEX_SITE_URL` | yes | — | Convex HTTP-Actions origin (the `.site` domain) where `/api/folder-relay/verify` lives |
+| `CONVEX_SITE_URL` | yes | — | Statecraft backend HTTP-action origin where `/api/folder-relay/verify` lives |
 | `PORT` | no | `8787` (`8080` in Docker) | Listen port |
 | `PAIR_TIMEOUT_MS` | no | `120000` | How long a first-arriving side waits for its peer |
 
 Also set, elsewhere, so the two ends know where to dial:
-- Convex: `FOLDER_RELAY_URL=wss://<editor-host>/relay` (read by
+- Backend: `FOLDER_RELAY_URL=wss://<editor-host>/relay` (read by
   `authorizeFolderServe` and handed to the daemon).
 - Worker: `FOLDER_RELAY_URL=ws://127.0.0.1:3212` inside the container (read by
   `config.ts`).
@@ -60,7 +60,7 @@ Also set, elsewhere, so the two ends know where to dial:
 
 ```bash
 npm install
-CONVEX_SITE_URL=https://<deployment>.convex.site npm run dev
+CONVEX_SITE_URL=https://editor.statecraft.example.com npm run dev
 ```
 
 ## Deploy

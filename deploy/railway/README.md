@@ -3,7 +3,7 @@
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)
 
 Statecraft needs two distinct browser origins: one for the **editor** (which
-also serves the Convex API, HTTP actions and `/relay` WebSocket) and one for
+also serves the backend API, HTTP actions, Yjs sync, and `/relay` WebSocket) and one for
 the sandboxed **canvas** (which also serves public `/p/...` share links).
 
 Click **Deploy on Railway** above to provision both origins and a persistent

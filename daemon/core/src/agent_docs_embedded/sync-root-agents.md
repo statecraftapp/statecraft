@@ -506,7 +506,7 @@ through the daemon's own reconcile pass (~2 seconds).
     next daemon start. Errors clearly if the slug isn't registered
     locally.
   - `live rm --slug <s> [--workspace <ws>]` —
-    deregister from this machine; doesn't touch the Convex row so
+    deregister from this machine; doesn't touch the server record so
     collaborators keep rendering the last-published bundle.
 
 **Sync + auth:**

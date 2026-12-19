@@ -17,7 +17,7 @@ a `kind: 'client'` trace run (`convex/traceRuns.ts`).
 1. **Sign in** (popup → *Sign in with Statecraft*). A PKCE ticket exchange —
    the exact pattern the desktop tray uses — opens `SITE_URL/auth/extension`,
    you authorize, and the extension redeems a one-shot ticket for its **own**
-   Convex session (independent of any web-app tab). Tokens live in
+   Statecraft backend session (independent of any web-app tab). Tokens live in
    `chrome.storage.local`; they never travel in a URL. See
    `convex/desktopAuth.ts`.
 2. **Pick a destination** in the popup: a new project (framework + design
@@ -102,12 +102,12 @@ work, and the backend must include the Trace pipeline (`traceRuns`).
 
 | File | Role |
 | --- | --- |
-| `src/background.ts` | Service worker: owns the Convex session, answers popup queries, injects the content script, screenshots + crops, creates the `client` run, dispatches the worker. |
+| `src/background.ts` | Service worker: owns the backend session, answers popup queries, injects the content script, screenshots + crops, creates the `client` run, dispatches the worker. |
 | `src/content.ts` | Injected on demand — the hover/↑↓/Enter selection overlay. |
 | `src/digest.ts` | Computed-DOM digest builder (mirrors the worker's `inPageDigest`). |
 | `src/popup.{html,ts}` | Sign-in + workspace/destination pickers + *Start capturing*. |
 | `src/auth.ts` | PKCE sign-in, token storage, refresh, authenticated calls. |
-| `src/convexHttp.ts` | Minimal Convex HTTP client (`/api/{query,mutation,action}`). |
+| `src/convexHttp.ts` | Minimal backend RPC HTTP client (`/api/{query,mutation,action}`). |
 | `manifest.{chrome,firefox}.json` | MV3 manifests (service worker vs event page). |
 | `build.mjs` | esbuild bundling, icon generation, design-token inlining, version stamping, zip packaging (see *Styling*, *Distribution*). |
 | `vendor/` | Committed build inputs from outside this folder: the app's token CSS and the four webfonts (see *Distribution*). |
@@ -124,7 +124,7 @@ work, and the backend must include the Trace pipeline (`traceRuns`).
   path). `sourceUrl` is stored for display only and never dereferenced.
 - Auth is a one-shot PKCE ticket; a leaked redirect URL is useless without the
   `codeVerifier` the extension holds. Minimal permissions: `activeTab`,
-  `scripting`, `storage`, `identity`, and one Convex host — the one
+  `scripting`, `storage`, `identity`, and one backend host — the one
   `STATECRAFT_CONVEX_URL` names.
 
 ## Distribution

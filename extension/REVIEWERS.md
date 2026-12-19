@@ -33,7 +33,7 @@ package.
 2. Substitutes the design tokens and `@font-face` rules into `src/popup.html`,
    which is a template, not a static file.
 3. Copies `manifest.firefox.json` to `manifest.json`, stamping `version` from
-   `package.json` and the Convex host permission from `STATECRAFT_CONVEX_URL`.
+   `package.json` and the backend host permission from `STATECRAFT_CONVEX_URL`.
 4. Generates `icons/icon{16,32,48,128}.png` from the vector geometry in
    `build.mjs` (a small hand-written rasterizer plus PNG encoder — the repo
    ships no prebuilt icon binaries).
