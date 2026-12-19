@@ -1025,12 +1025,20 @@ export function convexAuth(config: ConvexAuthConfig) {
             return { tokens: null };
           }
 
-          // Already rotated: allow 10s grace window for concurrent sibling callers;
-          // outside the grace window treat replay as compromise and destroy session.
+          // Already rotated. Send the same replacement to a caller that raced
+          // another one, or that lost the reply: then nobody has used the
+          // replacement yet. Any other replay ends the session, because the
+          // token may have been stolen.
           if (rtRow.firstUsedTime !== undefined) {
+            const replacementId = normalizeIdForTable(
+              'authRefreshTokens',
+              String(rtRow.replacementToken ?? '').split('|')[0],
+            );
+            const replacement = replacementId && (await ctx.db.get(replacementId));
             if (
-              now - rtRow.firstUsedTime <= REFRESH_REUSE_GRACE_MS &&
-              typeof rtRow.replacementToken === 'string'
+              typeof rtRow.replacementToken === 'string' &&
+              (now - rtRow.firstUsedTime <= REFRESH_REUSE_GRACE_MS ||
+                (replacement && replacement.firstUsedTime === undefined))
             ) {
               const token = signSessionJwt(
                 session.userId,

@@ -227,3 +227,22 @@ test('compaction does not look like an older server', async () => {
   assert.ok((await log(id)).length < rows);
   assert.deepEqual(Y.encodeStateVector(await stored(id)), new Uint8Array(vector));
 });
+
+test('the last change before the upgrade is known unless its row was merged', async () => {
+  const { lastChangeBefore, COMPACTED } = await import('../../../convex/lib/yjsLog.js');
+  const at = async (rows: { clientId: string; _creationTime: number }[]) => {
+    const query = {
+      withIndex: (_name: string, range: (q: unknown) => unknown) => {
+        const q = { eq: () => q, lt: (_f: string, time: number) => void (rows = rows.filter((r) => r._creationTime < time)) };
+        range(q);
+        return query;
+      },
+      order: () => query,
+      first: async () => rows.at(-1) ?? null,
+    };
+    return lastChangeBefore({ db: { query: () => query } } as never, 'p' as never, 100);
+  };
+  assert.equal(await at([{ clientId: COMPACTED, _creationTime: 10 }, { clientId: 'app', _creationTime: 60 }, { clientId: 'app', _creationTime: 140 }]), 60);
+  assert.equal(await at([{ clientId: COMPACTED, _creationTime: 10 }, { clientId: 'app', _creationTime: 140 }]), 100);
+  assert.equal(await at([]), 100);
+});

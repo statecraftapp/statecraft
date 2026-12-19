@@ -6,9 +6,9 @@ Syncing pauses on each computer until it is updated. Files are not changed while
 - **Local mode:** the server and sync update together.
 - **Open browser tabs:** reload them after the server is updated.
 
-If an edit made during the upgrade is missing, look in the project's `_trash` folder.
+If an edit made during the upgrade is missing, look in **Frame history** in the app, then in the project's `_trash` folder.
 
-To go back to version 2, restore a backup. If you have no backup, first restore everything in Trash or delete it for good.
+To go back to version 2, restore a backup. If you have no backup, restore everything you want to keep from Trash before you go back. **Version 2 erases frames that are in Trash.**
 
 ## Deleted projects and frames go to Trash
 
@@ -16,7 +16,8 @@ To go back to version 2, restore a backup. If you have no backup, first restore 
 - Deleting a project folder or a frame's file does the same. The app shows a message with **Undo**.
 - **Restore** brings back the project or frame and its files.
 - **Delete for good** removes it everywhere. You cannot undo it.
-- If a file and the app both changed, the newer change is kept. The other is in **Frame history**.
+- If a frame's code changed in a file and in the app, the newer change is kept. The other is in **Frame history**.
+- If a name, size, transition or sticky note changed in both, the app's version is kept. The file's version is in `_status.md`.
 
 ## Before you upgrade from version 1
 

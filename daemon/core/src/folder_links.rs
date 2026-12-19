@@ -23,7 +23,7 @@ use anyhow::{bail, Context, Result};
 use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
-use crate::serializer::{self, atomic_write, FolderIds};
+use crate::serializer::{self, atomic_write, name_key, FolderIds};
 
 /// The file that marks a sync folder.
 pub const MARKER_FILE: &str = ".statecraft-sync.json";
@@ -61,6 +61,10 @@ struct ProjectLink {
     /// Set when the project is in Trash or deleted for good.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     removal: Option<Removal>,
+    /// Which folder on disk it is, from [`folder_id`]. A copy of the folder has
+    /// the same project ID, and another one of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_id: Option<String>,
 }
 
 /// How far sync is with removing a project's files.
@@ -206,19 +210,19 @@ pub fn linked_folders(root: &Path) -> LinkedFolders {
                     .projects
                     .iter()
                     .filter(|l| l.root_id == marker.id && l.removal != Some(Removal::Done))
-                    .map(|l| l.folder.to_lowercase())
+                    .map(|l| name_key(&l.folder))
                     .collect(),
                 owners: links
                     .projects
                     .into_iter()
                     .filter(|l| l.root_id == marker.id)
-                    .map(|l| (l.folder.to_lowercase(), (l.server_id, l.project_id)))
+                    .map(|l| (name_key(&l.folder), (l.server_id, l.project_id)))
                     .collect(),
                 imported: links
                     .imported
                     .into_iter()
                     .filter(|i| i.root_id == marker.id)
-                    .map(|i| i.folder.to_lowercase())
+                    .map(|i| name_key(&i.folder))
                     .collect(),
             }
         }
@@ -233,7 +237,7 @@ pub fn is_in_use(root: &Path, folder: &Path) -> bool {
         return false;
     };
     folder.strip_prefix(&root).is_ok_and(|rel| {
-        linked_folders(&root).in_use.contains(&rel.display().to_string().to_lowercase())
+        linked_folders(&root).in_use.contains(&name_key(&rel.display().to_string()))
     })
 }
 
@@ -415,8 +419,8 @@ impl FolderLinks {
     /// existing folder is used unless another workspace has it.
     fn free_workspace_name(&self, slug: &str) -> String {
         let taken: HashSet<String> =
-            self.marker.workspaces.iter().map(|w| w.folder.to_lowercase()).collect();
-        numbered(slug).find(|n| !taken.contains(&n.to_lowercase())).expect("endless names")
+            self.marker.workspaces.iter().map(|w| name_key(&w.folder)).collect();
+        numbered(slug).find(|n| !taken.contains(&name_key(n))).expect("endless names")
     }
 
     /// Give each wanted project a folder, and record the link in both places.
@@ -445,10 +449,7 @@ impl FolderLinks {
         for w in wanted {
             let recorded = self.project(w.project_id);
             if let Some(i) = recorded {
-                let path = self.root.join(&self.links.projects[i].folder);
-                if path.is_dir()
-                    && !self.is_foreign(&serializer::read_folder_ids(&path), w.project_id)
-                {
+                if self.is_linked_folder(&self.links.projects[i]) {
                     self.follow_rename(i, w, live);
                     continue;
                 }
@@ -502,6 +503,7 @@ impl FolderLinks {
             }
             serializer::write_folder_ids(&path, &self.server_id, w.project_id)
                 .with_context(|| format!("linking {}", path.display()))?;
+            self.links.projects[i].disk_id = folder_id(&path);
             out.insert(w.project_id.to_string(), path);
         }
         self.save()?;
@@ -541,9 +543,10 @@ impl FolderLinks {
         if !gone.is_empty() {
             let folders = scan(&self.root);
             gone.retain(|l| {
-                !folders.iter().any(|(_, ids)| {
+                !folders.iter().any(|(rel, ids)| {
                     ids.project_id.as_ref() == Some(&l.project_id)
                         && !self.is_foreign(ids, &l.project_id)
+                        && self.is_same_folder(l, rel)
                 })
             });
         }
@@ -577,6 +580,7 @@ impl FolderLinks {
             folder,
             // Files that sync removed are still gone after the folder moves.
             removal: self.project(w.project_id).and_then(|i| self.links.projects[i].removal),
+            disk_id: None,
         };
         match self.project(w.project_id) {
             Some(i) => self.links.projects[i] = link,
@@ -589,17 +593,42 @@ impl FolderLinks {
             || ids.server_id.as_ref().is_some_and(|s| *s != self.server_id)
     }
 
-    /// The folder on disk that names this project. A copy of a project folder
-    /// has the same IDs, so prefer the one with the project's own name.
+    /// Is the folder at the link's path still the project's? A person can delete
+    /// it and make another with the same name. That one is theirs.
+    fn is_linked_folder(&self, link: &ProjectLink) -> bool {
+        let path = self.root.join(&link.folder);
+        if !path.is_dir() {
+            return false;
+        }
+        let ids = serializer::read_folder_ids(&path);
+        if ids.project_id.is_some() || !holds_files(&path) {
+            return !self.is_foreign(&ids, &link.project_id);
+        }
+        match &link.disk_id {
+            Some(id) => folder_id(&path).as_ref() == Some(id),
+            None => link.removal.is_none(),
+        }
+    }
+
+    /// Is the folder at `rel` the one in `link`, after a move? A copy is not, so
+    /// it is left alone when the original is deleted.
+    fn is_same_folder(&self, link: &ProjectLink, rel: &str) -> bool {
+        link.disk_id.is_none() || folder_id(&self.root.join(rel)) == link.disk_id
+    }
+
+    /// The folder on disk that names this project. If there is no link yet, a
+    /// copy could be found too, so prefer the one with the project's own name.
     fn find_by_id(&self, folders: &[(String, FolderIds)], w: &Wanted<'_>) -> Option<String> {
         let usual = format!("{}/{}", self.workspace_name(w), w.slug);
         let linked = self.linked_folders(Some(w.project_id));
+        let link = self.project(w.project_id).map(|i| &self.links.projects[i]);
         folders
             .iter()
             .filter(|(rel, ids)| {
                 ids.project_id.as_deref() == Some(w.project_id)
                     && !self.is_foreign(ids, w.project_id)
-                    && !linked.contains(&rel.to_lowercase())
+                    && !linked.contains(&name_key(rel))
+                    && link.is_none_or(|l| self.is_same_folder(l, rel))
             })
             .map(|(rel, _)| rel)
             .min_by_key(|rel| (**rel != usual, !rel.split('/').all(is_plain_name), rel.len(), rel.as_str()))
@@ -614,7 +643,7 @@ impl FolderLinks {
             .iter()
             .filter(|l| l.root_id == self.marker.id)
             .filter(|l| l.server_id != self.server_id || Some(l.project_id.as_str()) != except)
-            .map(|l| l.folder.to_lowercase())
+            .map(|l| name_key(&l.folder))
             .collect()
     }
 
@@ -629,7 +658,7 @@ impl FolderLinks {
             })
             .map(|name| format!("{parent}/{name}"))
             .find(|rel| {
-                !linked.contains(&rel.to_lowercase()) && !holds_files(&self.root.join(rel))
+                !linked.contains(&name_key(&rel)) && !holds_files(&self.root.join(rel))
             })
             .expect("endless names")
     }
@@ -654,6 +683,24 @@ impl FolderLinks {
             tracing::info!("project {} moved from {} to {to}", w.project_id, link.folder);
             self.links.projects[i].folder = to;
         }
+    }
+}
+
+/// Names a folder on disk. It stays the same when the folder is renamed, and a
+/// copy has another one. `None` where the system has no such ID.
+fn folder_id(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        // Linux gives the number of a deleted folder to a new one.
+        let made = meta.created().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        Some(format!("{}-{}", meta.ino(), made.map_or(0, |d| d.as_nanos())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
     }
 }
 
@@ -1169,6 +1216,63 @@ mod tests {
         assert_eq!(setup.link("server", &projects)[0], "acme/kept");
         let links = setup.open("server").unwrap();
         assert_eq!(links.links.projects[links.project("p1").unwrap()].removal, None);
+    }
+
+    fn copy_folder(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap().flatten() {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_is_left_alone_when_the_original_is_deleted() {
+        let setup = Setup::new();
+        let projects = [("p1", "checkout")];
+        let listed: HashSet<String> = ["p1".to_string()].into();
+        setup.link("server", &projects);
+        let (first, copy) = (setup.root.join("acme/checkout"), setup.root.join("acme/checkout backup"));
+        copy_folder(&first, &copy);
+        std::fs::remove_dir_all(&first).unwrap();
+        assert_eq!(setup.open("server").unwrap().missing(&listed), listed);
+        // A restore makes the folder again, and does not use the copy.
+        assert_eq!(setup.link("server", &projects)[0], "acme/checkout");
+        // A copy put where the original was is the project's folder.
+        std::fs::remove_dir_all(&first).unwrap();
+        copy_folder(&copy, &first);
+        assert!(setup.open("server").unwrap().missing(&listed).is_empty());
+        assert_eq!(setup.link("server", &projects)[0], "acme/checkout");
+        std::fs::rename(&first, setup.root.join("acme/shop")).unwrap();
+        assert_eq!(setup.link("server", &projects)[0], "acme/shop", "a move is still followed");
+    }
+
+    #[test]
+    fn a_restore_does_not_use_another_folder_with_the_same_name() {
+        for removal in [Some(Removal::Done), None] {
+            let setup = Setup::new();
+            let projects = [("p1", "checkout")];
+            setup.link("server", &projects);
+            if let Some(removal) = removal {
+                setup.open("server").unwrap().set_removal(&["p1".to_string()], removal).unwrap();
+            }
+            std::fs::remove_dir_all(setup.root.join("acme/checkout")).unwrap();
+            setup.write("acme/checkout/project.json", r#"{"name":"Mine"}"#);
+            setup.write("acme/checkout/states/cart.jsx", "MINE");
+            assert_eq!(setup.link("server", &projects)[0], "acme/checkout-2");
+            assert_eq!(setup.read("acme/checkout/project.json"), r#"{"name":"Mine"}"#);
+            assert!(!setup.root.join("acme/checkout/.sync-state.json").exists());
+        }
+    }
+
+    #[test]
+    fn a_folder_that_kept_other_files_is_used_again() {
+        let setup = Setup::new();
+        let projects = [("p1", "checkout")];
+        setup.link("server", &projects);
+        setup.write("acme/checkout/notes.txt", "MINE");
+        std::fs::remove_file(setup.root.join("acme/checkout/.sync-state.json")).unwrap();
+        setup.open("server").unwrap().set_removal(&["p1".to_string()], Removal::Done).unwrap();
+        assert_eq!(setup.link("server", &projects)[0], "acme/checkout");
     }
 
     #[test]

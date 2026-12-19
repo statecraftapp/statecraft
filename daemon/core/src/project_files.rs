@@ -25,7 +25,7 @@ use yrs::{Array, Doc, GetString, MapRef, Out, ReadTxn, StateVector, Transact};
 use crate::jsx_sanitize::{collect_pids, sanitize_state_jsx};
 use crate::serializer::{
     dedupe_slug, is_plain_slug, is_state_source_file, map_opt_number, map_to_json,
-    read_json_file, read_project_file, read_sync_state_manifest, slugify, state_file_ext, title_case_from_slug, utc_stamp,
+    name_key, read_json_file, read_project_file, read_sync_state_manifest, slugify, state_file_ext, title_case_from_slug, utc_stamp,
     write_in_folder, write_matched, JsonFile, StateOrderEntry, SyncStateManifest, ORDER_FILE,
 };
 use crate::yjs_schema::{
@@ -403,7 +403,11 @@ fn first_record(
         if !frames.contains_key(id) && taken.insert(slug.to_string()) {
             let other = if app.ext == "vue" { "jsx" } else { "vue" };
             let names = [format!("{slug}.{}", app.ext), format!("{slug}.{other}")];
-            let file = names.iter().find(|n| files.contains(*n)).unwrap_or(&names[0]).clone();
+            let file = names
+                .iter()
+                .find_map(|n| files.get(n).or_else(|| files.iter().find(|f| name_key(f) == name_key(n))))
+                .unwrap_or(&names[0])
+                .clone();
             frames.insert(id.to_string(), FrameFile { file, name: name.to_string(), ..FrameFile::default() });
         }
     };
@@ -522,7 +526,7 @@ pub fn read(
     let app = App::of(doc);
     let mut problems = Vec::new();
     let files = source_files(folder);
-    let order: Option<Vec<StateOrderEntry>> = json_file(folder, ORDER_FILE, &mut problems);
+    let mut order: Option<Vec<StateOrderEntry>> = json_file(folder, ORDER_FILE, &mut problems);
     if record.is_none() && !problems.is_empty() {
         // Without the file there is no telling which frame each file belongs to.
         return None;
@@ -530,6 +534,24 @@ pub fn read(
     let record = record.get_or_insert_with(|| {
         first_record(&app, order.as_deref().unwrap_or_default(), &old.state_slugs, &files)
     });
+
+    for entry in order.iter_mut().flatten() {
+        if entry.width.as_ref().is_none_or(|w| w.is_number() || w == "auto") {
+            continue;
+        }
+        // The server refuses the value, and every other edit sent with it.
+        problems.push(format!(
+            "`{ORDER_FILE}` has the width {} for \"{}\", so that width is not in the app. Use a \
+             number or \"auto\".",
+            entry.width.take().unwrap_or_default(),
+            entry.name
+        ));
+        let before = record.order.iter().flatten().find(|e| e.id == entry.id);
+        entry.width = match before {
+            Some(before) => before.width.clone(),
+            None => app.frame(&entry.id).and_then(|f| f.width.clone()),
+        };
+    }
 
     let older = record.generation.as_deref() == generation
         && record.state_vector.as_ref().is_some_and(|known| {
@@ -542,16 +564,16 @@ pub fn read(
     let owned: HashSet<String> = record.frames.values().map(|f| f.file.clone()).collect();
     for (id, frame) in record.frames.iter_mut().filter(|(_, f)| !files.contains(&f.file)) {
         let Some(entry) = entry_for(id).filter(|e| is_plain_slug(&e.slug)) else { continue };
-        let moved = files.iter().find(|f| stem(f) == entry.slug && !owned.contains(*f));
+        let moved = files.iter().find(|f| name_key(stem(f)) == name_key(&entry.slug) && !owned.contains(*f));
         if let Some(file) = moved {
             frame.file = file.clone();
         }
     }
-    // A Mac treats `cart.jsx` and `Cart.jsx` as 1 file.
+    // A Mac treats `cart.jsx` and `Cart.jsx` as 1 file. See [`name_key`].
     let owned: HashSet<String> = record.frames.values().map(|f| f.file.clone()).collect();
     for frame in record.frames.values_mut().filter(|f| !files.contains(&f.file)) {
-        let name = frame.file.to_lowercase();
-        if let Some(file) = files.iter().find(|f| f.to_lowercase() == name && !owned.contains(*f)) {
+        let name = name_key(&frame.file);
+        if let Some(file) = files.iter().find(|f| name_key(f) == name && !owned.contains(*f)) {
             frame.file = file.clone();
         }
     }
@@ -676,7 +698,7 @@ pub fn read(
             }
             Look::Missing | Look::Same => continue,
         };
-        let entry = order.iter().flatten().find(|e| e.slug == stem(file));
+        let entry = order.iter().flatten().find(|e| name_key(&e.slug) == name_key(stem(file)));
         let id = record.adding.entry(file.clone()).or_insert_with(|| {
             entry
                 .map(|e| e.id.clone())
@@ -853,7 +875,8 @@ pub fn settle(record: &mut Matched, reading: Reading, statuses: &[String]) {
                         }
                     }
                     "keptApp" => after.tell(format!(
-                        "The app had a newer change to `states/{file}`, so that is in the file \
+                        "`states/{file}` and its frame in the app were different. The app's \
+                         version was newer, or the times were not known, so it is in the file \
                          now. The other version is in **Frame history** in the app."
                     )),
                     "keptFile" => after.tell(format!(
@@ -1123,8 +1146,8 @@ pub fn write(
 
     let mut plan = Vec::new();
     let mut taken: HashSet<String> =
-        record.frames.values().map(|f| stem(&f.file).to_lowercase()).collect();
-    taken.extend(source_files(folder).iter().map(|f| stem(f).to_lowercase()));
+        record.frames.values().map(|f| name_key(stem(&f.file))).collect();
+    taken.extend(source_files(folder).iter().map(|f| name_key(stem(f))));
     for frame in &app.frames {
         let Some(code) = &frame.code else { continue };
         if missing.contains(&frame.id) {
@@ -1151,7 +1174,7 @@ pub fn write(
             _ => {
                 if let Some(k) = known.as_ref().filter(|k| !k.file.ends_with(app.ext)) {
                     // The same name with another extension.
-                    taken.remove(&stem(&k.file).to_lowercase());
+                    taken.remove(&name_key(stem(&k.file)));
                 }
                 let slug = dedupe_slug(&frame_slug(frame), &taken);
                 taken.insert(slug.clone());
@@ -1299,9 +1322,9 @@ const REMOVING: &str = ".removing";
 /// Remove the files in `spare` that a person has not changed. A changed one
 /// becomes a new frame in the next pass.
 fn remove_spare(folder: &Path, record: &mut Matched, failed: &mut Option<anyhow::Error>) {
-    let owned: HashSet<String> = record.frames.values().map(|f| f.file.to_lowercase()).collect();
+    let owned: HashSet<String> = record.frames.values().map(|f| name_key(&f.file)).collect();
     record.spare.retain(|file, raw| {
-        if owned.contains(&file.to_lowercase()) {
+        if owned.contains(&name_key(file)) {
             return false;
         }
         let (_, error) = remove_unchanged(folder, &[(format!("states/{file}"), raw.clone())]);
@@ -1355,7 +1378,12 @@ pub fn remove_unchanged(
             }
         }
         if !gone {
-            if let Err(err) = put_back_file(&aside, &path) {
+            // Sync's own text is no save to keep.
+            let back = match std::fs::symlink_metadata(&path) {
+                Ok(_) if holds(&aside, raw) => std::fs::remove_file(&aside).map_err(Into::into),
+                _ => put_back_file(folder, &aside, &path),
+            };
+            if let Err(err) = back {
                 failed.get_or_insert(err);
             }
         }
@@ -1364,11 +1392,20 @@ pub fn remove_unchanged(
     (removed, failed)
 }
 
-/// Move a file back, unless there is a newer one in its place.
-fn put_back_file(aside: &Path, path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
+/// Move a file back. If there is a newer one in its place, move it to `_trash`,
+/// because it can hold a save that is nowhere else.
+fn put_back_file(folder: &Path, aside: &Path, path: &Path) -> Result<()> {
+    let newer = std::fs::symlink_metadata(path).map(|_| std::fs::read(path).ok());
+    match newer {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => std::fs::rename(aside, path),
-        _ => std::fs::remove_file(aside),
+        Ok(Some(now)) if std::fs::read(aside).is_ok_and(|old| old == now) => std::fs::remove_file(aside),
+        _ => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let trash = folder.join("_trash");
+            let to = trash.join(format!("{}-{name}", uuid::Uuid::new_v4()));
+            tracing::warn!("{} was saved twice. The older save is {}", path.display(), to.display());
+            std::fs::create_dir_all(&trash).and_then(|()| std::fs::rename(aside, &to))
+        }
     }
     .with_context(|| format!("putting back {}", path.display()))
 }
@@ -1381,7 +1418,7 @@ pub fn put_back(folder: &Path) -> Result<()> {
             let name = entry.file_name();
             let name = name.to_str().and_then(|n| n.strip_prefix('.')?.strip_suffix(REMOVING));
             if let Some(name) = name {
-                put_back_file(&entry.path(), &dir.join(name))?;
+                put_back_file(folder, &entry.path(), &dir.join(name))?;
             }
         }
     }
@@ -1780,6 +1817,70 @@ mod tests {
     fn restore(p: &Project, id: &str) {
         let frame = p.frame(id);
         frame.remove(&mut p.doc.transact_mut(), "deletedAt");
+    }
+
+    #[test]
+    fn a_name_with_its_accents_stored_another_way_is_the_same_file() {
+        let (one, two) = ("caf\u{e9}", "cafe\u{301}");
+        let mut p = Project::synced(&TWO);
+        p.save(&format!("states/{one}.jsx"), "ONE");
+        p.pass(&["applied"]);
+        let known = |p: &Project| p.record.as_ref().unwrap().frames.len();
+        assert_eq!(known(&p), 3);
+        for (from, to) in [(one, two), (two, one)] {
+            std::fs::remove_file(p.dir.path().join(format!("states/{from}.jsx"))).unwrap();
+            p.save(&format!("states/{to}.jsx"), &format!("SAVED {to}"));
+            let edits = p.pass(&["applied"]);
+            assert!(matches!(&edits[0], Edit::Code { .. }), "{edits:?}");
+            assert_eq!((known(&p), p.files().len()), (3, 3));
+        }
+        assert_eq!(p.pass(&[]), []);
+    }
+
+    #[test]
+    fn a_width_that_the_server_refuses_stops_nothing_else() {
+        for bad in ["true", "\"375\"", r#"{"min":3}"#, "[1]"] {
+            let mut p = Project::synced(&TWO);
+            p.set("a", "width", 800.0);
+            p.pass(&[]);
+            let order = |a: &str, new: &str| {
+                format!(
+                    r#"[{{"id":"a","name":"Cart","slug":"cart","width":{a}}},
+                    {{"id":"b","name":"Pay","slug":"pay"}},
+                    {{"id":"n","name":"New","slug":"new","width":{new}}}]"#
+                )
+            };
+            p.save("states/_order.json", &order(bad, bad));
+            p.save("states/pay.jsx", "EDITED");
+            p.save("states/new.jsx", "NEW");
+            let reading = p.read().unwrap();
+            assert_eq!(reading.problems.len(), 2, "{:?}", reading.problems);
+            assert!(reading.problems[0].contains("\"Cart\""), "{:?}", reading.problems);
+            let edits = p.pass(&["applied", "applied", "applied"]);
+            assert!(matches!(&edits[0], Edit::Code { code, .. } if code == "EDITED"), "{edits:?}");
+            assert!(matches!(&edits[1], Edit::AddFrame { width: None, .. }), "{edits:?}");
+            p.save("states/_order.json", &order("375", "\"auto\""));
+            let edits = p.read().unwrap().edits;
+            assert!(edits.iter().any(|e| matches!(
+                e,
+                Edit::FrameField { field: "width", base, value, .. } if *base == json!(800.0) && *value == json!(375)
+            )), "{edits:?}");
+        }
+    }
+
+    #[test]
+    fn a_late_save_is_kept_when_a_newer_file_is_in_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join("states").join(name);
+        std::fs::create_dir(dir.path().join("states")).unwrap();
+        std::fs::write(at(".cart.jsx.removing"), "LATE").unwrap();
+        std::fs::write(at("cart.jsx"), "NEWER").unwrap();
+        put_back(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(at("cart.jsx")).unwrap(), "NEWER");
+        let kept: Vec<_> = std::fs::read_dir(dir.path().join("_trash")).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(std::fs::read_to_string(kept[0].path()).unwrap(), "LATE");
+        assert!(!at(".cart.jsx.removing").exists());
     }
 
     #[test]

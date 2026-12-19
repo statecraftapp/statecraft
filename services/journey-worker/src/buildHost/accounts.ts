@@ -167,7 +167,7 @@ export class BuildAccounts {
     };
   }
 
-  /** Start a command as `account`. When it ends, so does everything it left running. */
+  /** Start a command as `account`. What it leaves running ends with the account's last command. */
   start(
     account: Account,
     spec: { bin: string; args: string[]; cwd: string; env: Record<string, string | undefined> },
@@ -192,7 +192,12 @@ export class BuildAccounts {
     return command;
   }
 
-  private sweep(account: Account): Promise<void> {
+  /**
+   * Stop what the account's commands left running. A helper that lost its parent
+   * does not say which command started it, so wait until no command is left.
+   */
+  private async sweep(account: Account): Promise<void> {
+    if ((this.live.get(account.uid)?.size ?? 0) > 0) return;
     return killStrayProcesses(
       (uid) => uid === account.uid,
       (pid) => this.live.get(account.uid)?.has(pid) ?? false,

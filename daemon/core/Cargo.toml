@@ -25,6 +25,7 @@ tokio-tungstenite.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 ignore.workspace = true
+icu_normalizer.workspace = true
 globset.workspace = true
 regex.workspace = true
 tracing.workspace = true

@@ -63,6 +63,9 @@ export const COMPACT_TARGET_ROWS = 32;
 /** Start compacting once a log exceeds this. */
 export const COMPACT_TRIGGER_ROWS = 64;
 
+/** `clientId` of a merged row. No client may use it, because clients skip their own rows. */
+export const COMPACTED = 'server:compact';
+
 /**
  * Sampling rate for the append-time compaction trigger: roughly one check per
  * this many appends. Sampling rather than a denormalised row count on the
@@ -373,6 +376,24 @@ export async function yjsRowCountAtLeast(
     .withIndex('by_project', (q) => q.eq('projectId', projectId))
     .take(limit + 1);
   return rows.length > limit;
+}
+
+/**
+ * When the project last changed before `time`, or `time` if that is not known.
+ * Compaction merges rows into the oldest one, so the time of a merged row is
+ * too early to use.
+ */
+export async function lastChangeBefore(
+  ctx: QueryCtx,
+  projectId: Id<'projects'>,
+  time: number,
+): Promise<number> {
+  const last = await ctx.db
+    .query('yjsUpdates')
+    .withIndex('by_project', (q) => q.eq('projectId', projectId).lt('_creationTime', time))
+    .order('desc')
+    .first();
+  return last && last.clientId !== COMPACTED ? last._creationTime : time;
 }
 
 /**

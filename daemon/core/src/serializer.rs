@@ -149,6 +149,12 @@ pub fn title_case_from_slug(slug: &str) -> String {
     }
 }
 
+/// What a Mac compares when it looks for a file. `Café` and `café` are 1 file,
+/// and so are the 2 ways to store an accented letter.
+pub fn name_key(name: &str) -> String {
+    icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(name).to_lowercase()
+}
+
 pub(crate) fn dedupe_slug(base: &str, taken: &HashSet<String>) -> String {
     if !taken.contains(base) {
         return base.into();

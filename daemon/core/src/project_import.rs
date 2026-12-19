@@ -10,7 +10,7 @@ use serde_json::{json, Map, Value};
 
 use crate::confined_fs;
 use crate::folder_links;
-use crate::serializer::{read_folder_ids, scan_source_slugs, StateOrderEntry};
+use crate::serializer::{name_key, read_folder_ids, scan_source_slugs, StateOrderEntry};
 
 const MAX_FRAMES: usize = 500;
 const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -75,10 +75,10 @@ pub fn list(root: &Path) -> Vec<FoundFolder> {
     }
     let mut found: Vec<FoundFolder> = out
         .into_iter()
-        .filter(|(rel, _)| !links.imported.contains(&rel.to_lowercase()))
+        .filter(|(rel, _)| !links.imported.contains(&name_key(&rel)))
         .map(|(rel, path)| {
-            let owner = links.owners.get(&rel.to_lowercase()).cloned();
-            let in_use = links.in_use.contains(&rel.to_lowercase());
+            let owner = links.owners.get(&name_key(&rel)).cloned();
+            let in_use = links.in_use.contains(&name_key(&rel));
             let mut found = describe(rel, &path);
             found.in_use = in_use;
             if let Some((server, project)) = owner {

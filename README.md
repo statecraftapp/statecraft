@@ -156,8 +156,10 @@ everyone.
   computer that is off removes its files when it next connects. If you delete only
   a frame for good, the project's saved versions still contain it.
 
-If a frame changes in the app and in its file, Statecraft keeps the newer change.
-The other one is in **Frame history**.
+If a frame's code changes in the app and in its file, Statecraft keeps the newer
+change. The other one is in **Frame history**. If a frame's name or size, a
+transition or a sticky note changes in both, Statecraft keeps the app's version. The
+file's version is in `_status.md` in the project's folder.
 
 Statecraft never removes:
 

@@ -35,6 +35,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # and the CLI. Direct rather than via `rand`, which is otherwise unused.
 getrandom = "0.2"
 ignore = "0.4"
+# Compares file names that are the same text in two Unicode forms.
+icu_normalizer = "2"
 globset = "0.4"
 regex = "1"
 tracing = "0.1"

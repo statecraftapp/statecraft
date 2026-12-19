@@ -175,9 +175,9 @@ carry over.
 Syncing pauses on each computer until it is updated. Files are not changed while
 syncing is paused.
 
-To go back to version 2, restore the backup. If you have no backup, first restore
-everything in Trash or delete it for good. Version 2 does not have Trash, so
-deleted frames come back and edits to deleted projects are not saved.
+To go back to version 2, restore the backup. If you have no backup, restore every
+project and frame you want to keep from Trash before you go back. **Version 2 erases
+frames that are in Trash.** Projects that are in Trash come back.
 
 ### Move from version 1
 

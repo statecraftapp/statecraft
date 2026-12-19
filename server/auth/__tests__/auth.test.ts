@@ -147,6 +147,27 @@ test('auth engine covers password + OTP verify/reset, credentials, 3-part RS256 
     }>('auth:signIn', { refreshToken: localRes.tokens.refreshToken });
     assert.equal(rGrace.tokens?.refreshToken, r1.tokens.refreshToken);
 
+    // A client that lost the reply can try again later. An older token still ends the session.
+    const lost = await engine.runAction<any>('auth:signIn', {
+      provider: 'local-user',
+      params: { secret: 'local-secret-123' },
+    });
+    const refresh = (refreshToken: string) =>
+      engine.runAction<any>('auth:signIn', { refreshToken });
+    const next = await refresh(lost.tokens.refreshToken);
+    const clock = Date.now;
+    try {
+      Date.now = () => clock() + 60 * 60 * 1000;
+      const again = await refresh(lost.tokens.refreshToken);
+      assert.equal(again.tokens?.refreshToken, next.tokens.refreshToken);
+      const last = await refresh(next.tokens.refreshToken);
+      assert.ok(last.tokens);
+      assert.deepEqual(await refresh(lost.tokens.refreshToken), { tokens: null });
+      assert.deepEqual(await refresh(last.tokens.refreshToken), { tokens: null });
+    } finally {
+      Date.now = clock;
+    }
+
     // Sign out destroys session; next refresh returns HTTP-200 `{ tokens: null }` (Rust `SessionGone` contract!)
     await engine.runAction('auth:signOut', {}, { bearerToken: r1.tokens.token });
     const afterSignOut = await engine.runAction<{ tokens: unknown }>(

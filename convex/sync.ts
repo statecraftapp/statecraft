@@ -17,6 +17,7 @@ import { applySyncEdits, syncEdit, syncStatus } from './lib/syncEdits';
 import { requireSyncVersion, syncVersionArg } from './lib/syncVersion';
 import {
   appendYjsRow,
+  lastChangeBefore,
   loadProjectDoc,
   readYjsGeneration,
   stateVectorOf,
@@ -171,7 +172,9 @@ export const applyEdits = mutation({
     const server = await ctx.db.query('serverIdentity').first();
     const { statuses, replaced } = await applySyncEdits(doc, edits, {
       userId,
-      codeTimesFrom: server?.codeTimesFrom ?? now,
+      // Version 2 kept no edit times. Without this, every edit made in a file
+      // before the upgrade would be older than the app.
+      codeTimesFrom: await lastChangeBefore(ctx, projectId, server?.codeTimesFrom ?? now),
       now,
       clockBehind: now - sentAt,
     });
