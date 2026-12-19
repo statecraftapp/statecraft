@@ -10,7 +10,7 @@
 # statecraft container's port 8080.
 services:
   statecraft:
-    image: ghcr.io/statecraftapp/statecraft:1
+    image: ghcr.io/statecraftapp/statecraft:3
     build: .
     restart: unless-stopped
     env_file: .env

@@ -4,7 +4,7 @@
 //! for binary blobs (`{"$bytes": "<base64>"}`), and multiplexed reactive query
 //! wakeups over `WS /api/sync`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,7 +22,13 @@ use tokio_tungstenite::tungstenite::Message;
 
 use crate::locks::lock_recover;
 
-const CONVEX_CLIENT_HEADER: &str = "rust-statecraft-0.0.1";
+/// The server refuses `rust-statecraft-0.0.1`, which 2.0.1 and earlier send.
+const CONVEX_CLIENT_HEADER: &str = "rust-statecraft-3";
+/// The version of the rules this sync follows. The server refuses a lower
+/// number. Keep it equal to `SYNC_VERSION` in convex/lib/syncVersion.ts.
+pub const SYNC_VERSION: u32 = 4;
+const OLD_SERVER_MESSAGE: &str = "This Statecraft server is an older version. Syncing is paused. \
+     Your files have not been changed. Ask the person who runs the server to update it.";
 
 /// Deserialize a Convex `v.number()` into an integer.
 ///
@@ -404,6 +410,9 @@ impl ConvexHttpClient {
                     .get("errorMessage")
                     .and_then(Value::as_str)
                     .unwrap_or("(no errorMessage)");
+                if msg.contains("extra field `syncVersion`") {
+                    bail!(OLD_SERVER_MESSAGE);
+                }
                 bail!("Convex {path} error: {msg}");
             }
             other => bail!("unexpected status {:?} in response: {text}", other),
@@ -852,12 +861,10 @@ impl ConvexHttpClient {
 
     /// Spawn a background binary Yjs room client against `ws(s)://<base_url>/api/yjs/<project_id>`.
     ///
-    /// Exchanges raw binary Yjs v1 state-vector diffs (`0x01 || sv`) and live
-    /// incremental updates (`0x02 || update`) directly with `YDocRoomManager`
-    /// (`<5ms` latency, zero base64 JSON RPCs). Sets `room_active` to `true`
-    /// while authenticated so `SyncEngine` routes outgoing local updates over
-    /// `out_rx` as raw binary frames, falling back seamlessly to HTTP when
-    /// disconnected.
+    /// Receives live changes (`0x02 || update`) from `YDocRoomManager` and
+    /// applies them to `doc`. It sends no changes. `room_active` is true while
+    /// it is connected. `server_behind` is told when the server's document has
+    /// fewer changes than `doc`.
     pub fn spawn_yjs_room_client(
         &self,
         project_id: String,
@@ -867,7 +874,7 @@ impl ConvexHttpClient {
         room_active: Arc<std::sync::atomic::AtomicBool>,
         generation: Arc<Mutex<Option<String>>>,
         stale: Arc<std::sync::atomic::AtomicBool>,
-        mut out_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        server_behind: Arc<Notify>,
         stop: Arc<Notify>,
     ) {
         use std::sync::atomic::Ordering;
@@ -933,6 +940,7 @@ impl ConvexHttpClient {
                 let mut auth_msg = json!({
                     "type": "auth",
                     "token": current_token,
+                    "syncVersion": SYNC_VERSION,
                     "clientId": client_id,
                     "reqId": 1,
                 });
@@ -960,6 +968,7 @@ impl ConvexHttpClient {
                                         let mut retry = json!({
                                             "type": "auth",
                                             "token": fresh.token,
+                                            "syncVersion": SYNC_VERSION,
                                             "clientId": client_id,
                                             "reqId": 2,
                                         });
@@ -1033,6 +1042,7 @@ impl ConvexHttpClient {
                                     let reauth = json!({
                                         "type": "auth",
                                         "token": fresh.token,
+                                        "syncVersion": SYNC_VERSION,
                                         "clientId": client_id,
                                     });
                                     let _ = ws.send(Message::Text(reauth.to_string().into())).await;
@@ -1040,17 +1050,6 @@ impl ConvexHttpClient {
                             }
                             let ping = json!({ "type": "ping" });
                             if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(out_update) = out_rx.recv() => {
-                            if out_update.is_empty() {
-                                continue;
-                            }
-                            let mut frame = Vec::with_capacity(1 + out_update.len());
-                            frame.push(0x02);
-                            frame.extend_from_slice(&out_update);
-                            if ws.send(Message::Binary(frame.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -1071,19 +1070,19 @@ impl ConvexHttpClient {
                                                 Err(_) => continue,
                                             }
                                         };
-                                        let diff = doc.transact().encode_state_as_update_v1(&sv);
-                                        if !diff.is_empty() {
-                                            let mut reply = Vec::with_capacity(1 + diff.len());
-                                            reply.push(0x02);
-                                            reply.extend_from_slice(&diff);
-                                            if ws.send(Message::Binary(reply.into())).await.is_err() {
-                                                break;
-                                            }
+                                        // Only the server changes this document, so
+                                        // there is nothing to send. If the server
+                                        // has less, it may be an older copy.
+                                        let here = doc.transact().state_vector();
+                                        if !crate::project_files::has_all(&sv, &here) {
+                                            server_behind.notify_one();
                                         }
                                     } else if opcode == 0x02 && !payload.is_empty() {
                                         if let Ok(update) = Update::decode_v1(payload) {
                                             let mut tx = doc.transact_mut_with(remote_origin);
-                                            let _ = tx.apply_update(update);
+                                            if let Err(err) = tx.apply_update(update) {
+                                                tracing::warn!("[sync:{project_id}] a live change could not be applied: {err}");
+                                            }
                                         }
                                     }
                                 }
@@ -1097,7 +1096,10 @@ impl ConvexHttpClient {
                                             }
                                             Some("authError") => {
                                                 let reason = v.get("reason").and_then(Value::as_str);
-                                                if !matches!(reason, Some("forbidden") | Some("project_deleted")) {
+                                                if !matches!(
+                                                    reason,
+                                                    Some("forbidden") | Some("project_deleted") | Some("project_in_trash")
+                                                ) {
                                                     force_refresh = true;
                                                 }
                                                 break;
@@ -1258,9 +1260,19 @@ impl ConvexHttpClient {
 
     pub async fn list_accessible_projects(&self) -> Result<Vec<ProjectSummary>> {
         let v = self
-            .query("projects:listAllAccessible", json!({}))
+            .query("projects:listAllAccessible", json!({ "syncVersion": SYNC_VERSION }))
             .await?;
         serde_json::from_value(v).context("parsing listAllAccessible")
+    }
+
+    /// The server's ID, which sync stores beside each folder link.
+    pub async fn server_id(&self) -> Result<String> {
+        let v = self.query("sync:serverInfo", json!({ "syncVersion": SYNC_VERSION })).await?;
+        v.get("serverId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("sync:serverInfo: no server ID in {v}"))
     }
 
     pub async fn list_yjs_update_ids(
@@ -1268,7 +1280,7 @@ impl ConvexHttpClient {
         project_id: &str,
         since: Option<f64>,
     ) -> Result<Vec<UpdateMeta>> {
-        let mut args = json!({ "projectId": project_id });
+        let mut args = json!({ "projectId": project_id, "syncVersion": SYNC_VERSION });
         if let Some(ts) = since {
             args["since"] = json!(ts);
         }
@@ -1292,7 +1304,7 @@ impl ConvexHttpClient {
         let mut rows = Vec::with_capacity(ids.len());
         for slice in ids.chunks(YJS_BYTES_CHUNK_SIZE) {
             let v = self
-                .query("yjsUpdates:getBytes", json!({ "ids": slice }))
+                .query("yjsUpdates:getBytes", json!({ "ids": slice, "syncVersion": SYNC_VERSION }))
                 .await?;
             let arr = v
                 .as_array()
@@ -1328,33 +1340,88 @@ impl ConvexHttpClient {
         Ok(rows)
     }
 
-    /// Append a merged update, carrying the post-flush doc lengths so the
-    /// `projects` row's denormalised Home-list counts stay current (issue
-    /// #288). This log is the daemon's only content write, so without the two
-    /// counts here nothing the daemon does ever corrects them.
-    pub async fn append_yjs_update(
+    /// What happened to projects that the project list leaves out, in the order
+    /// asked. See `convex/sync.ts`.
+    pub async fn project_states(&self, ids: &[String]) -> Result<Vec<ProjectState>> {
+        let mut states = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(200) {
+            let args = json!({ "projectIds": ids, "syncVersion": SYNC_VERSION });
+            let v = self.query("sync:projectStates", args).await?;
+            let rows = v.as_array().context("projectStates: expected a list")?;
+            for (id, row) in ids.iter().zip(rows) {
+                if row["id"].as_str() != Some(id) {
+                    bail!("projectStates: the answer is for another project");
+                }
+                states.push(match row["state"].as_str() {
+                    Some("live") => ProjectState::Live,
+                    Some("trash") => ProjectState::Trash,
+                    Some("deleted") => ProjectState::Deleted(
+                        row.get("stateVector").map(Self::decode_bytes).transpose()?,
+                    ),
+                    _ => ProjectState::Unknown,
+                });
+            }
+        }
+        if states.len() != ids.len() {
+            bail!("projectStates: the server answered {} of {}", states.len(), ids.len());
+        }
+        Ok(states)
+    }
+
+    /// Move projects and frames to Trash because their folders and files were
+    /// deleted. `frames` has `(project ID, frame ID)`. See `convex/sync.ts`.
+    pub async fn delete_items(
+        &self,
+        batch_id: &str,
+        workspace_id: &str,
+        projects: &[String],
+        frames: &[(String, String)],
+    ) -> Result<DeletedItems> {
+        let frames: Vec<Value> =
+            frames.iter().map(|(p, f)| json!({ "projectId": p, "frameId": f })).collect();
+        let args = json!({
+            "batchId": batch_id,
+            "workspaceId": workspace_id,
+            "projectIds": projects,
+            "frames": frames,
+            "syncVersion": SYNC_VERSION,
+        });
+        let v = self.mutation("sync:deleteItems", args).await?;
+        let text = |v: &Value| v.as_str().map(str::to_string).context("deleteItems: expected text");
+        let list = |key: &str| v[key].as_array().with_context(|| format!("deleteItems: no {key}"));
+        Ok(DeletedItems {
+            repeated: v["repeated"].as_bool().context("deleteItems: repeated")?,
+            projects: list("projectIds")?.iter().map(text).collect::<Result<_>>()?,
+            frames: list("frames")?
+                .iter()
+                .map(|f| Ok((text(&f["projectId"])?, text(&f["frameId"])?)))
+                .collect::<Result<_>>()?,
+            state_vectors: list("stateVectors")?
+                .iter()
+                .map(|s| Ok((text(&s["projectId"])?, Self::decode_bytes(&s["stateVector"])?)))
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// Send edits made in a project's files. See `convex/sync.ts`.
+    pub async fn apply_edits(
         &self,
         project_id: &str,
-        client_id: &str,
-        bytes: &[u8],
-        states_count: u32,
-        transitions_count: u32,
         generation: Option<&str>,
-    ) -> Result<()> {
-        let mut args = json!({
+        edits: &[crate::project_files::Edit],
+    ) -> Result<AppliedEdits> {
+        let args = json!({
             "projectId": project_id,
-            "clientId": client_id,
-            "bytes": Self::encode_bytes(bytes),
-            "statesCount": states_count,
-            "transitionsCount": transitions_count,
+            "syncVersion": SYNC_VERSION,
+            "generation": generation,
+            "edits": edits,
         });
-        // The log generation the doc was built from; the server refuses the
-        // append if the log was reset since (`CONFLICT (stale-generation)`).
-        if let Some(gen) = generation {
-            args["generation"] = json!(gen);
-        }
-        self.mutation("yjsUpdates:append", args).await?;
-        Ok(())
+        let v = self.mutation("sync:applyEdits", args).await?;
+        let state_vector = v.get("stateVector").context("applyEdits: no stateVector")?;
+        Ok(AppliedEdits {
+            statuses: serde_json::from_value(v["statuses"].clone()).context("applyEdits: statuses")?,
+            state_vector: Self::decode_bytes(state_vector)?,
+        })
     }
 
     /// The project's current Yjs log generation (its oldest row id), or `None`
@@ -1363,7 +1430,7 @@ impl ConvexHttpClient {
         let v = self
             .query(
                 "yjsUpdates:latestWatermarkForProject",
-                json!({ "projectId": project_id }),
+                json!({ "projectId": project_id, "syncVersion": SYNC_VERSION }),
             )
             .await?;
         Ok(v.get("generation").and_then(Value::as_str).map(str::to_string))
@@ -1382,6 +1449,7 @@ impl ConvexHttpClient {
                     "projectId": project_id,
                     "clientId": client_id,
                     "bytes": Self::encode_bytes(bytes),
+                    "syncVersion": SYNC_VERSION,
                 }),
             )
             .await?;
@@ -2971,10 +3039,32 @@ impl ConvexHttpClient {
         Ok(())
     }
 
-    pub async fn remove_project(&self, project_id: &str) -> Result<()> {
-        self.mutation("projects:remove", json!({ "projectId": project_id }))
-            .await?;
+    pub async fn move_project_to_trash(&self, project_id: &str) -> Result<()> {
+        self.mutation(
+            "trash:moveToTrash",
+            json!({
+                "projectIds": [project_id],
+                "from": "cli",
+                "batchId": uuid::Uuid::new_v4().to_string(),
+            }),
+        )
+        .await?;
         Ok(())
+    }
+
+    /// The projects in a workspace's Trash, newest first.
+    pub async fn list_trash(&self, workspace_id: &str) -> Result<Vec<TrashedProject>> {
+        let v = self
+            .query("trash:list", json!({ "workspaceId": workspace_id }))
+            .await?;
+        serde_json::from_value(v).context("parsing trash:list")
+    }
+
+    pub async fn restore_project(&self, project_id: &str) -> Result<RestoreResult> {
+        let v = self
+            .mutation("trash:restore", json!({ "projectIds": [project_id] }))
+            .await?;
+        serde_json::from_value(v).context("parsing trash:restore")
     }
 
     /// Record where a design system's source lives (issue #164/#244).
@@ -3360,6 +3450,22 @@ pub struct WorkspaceSummary {
 }
 
 #[derive(Debug, Deserialize, Clone)]
+pub struct TrashedProject {
+    #[serde(rename = "_id")]
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct RestoreResult {
+    // The server sends every number as a float.
+    pub restored: f64,
+    pub gone: f64,
+    /// Component edits that stay in Trash, because the component has another one.
+    pub blocked: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
 pub struct BundleUploadUrls {
     pub js: String,
     pub css: String,
@@ -3538,6 +3644,35 @@ pub struct UpdateMeta {
     #[serde(rename = "clientId")]
     pub client_id: String,
     pub kind: String,
+}
+
+/// The reply to `sync:deleteItems`.
+#[derive(Debug, Clone, Default)]
+pub struct DeletedItems {
+    /// The server had this set already, and changed nothing.
+    pub repeated: bool,
+    pub projects: HashSet<String>,
+    pub frames: HashSet<(String, String)>,
+    pub state_vectors: HashMap<String, Vec<u8>>,
+}
+
+/// Only `Trash` and `Deleted` let sync remove files.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectState {
+    Live,
+    Trash,
+    /// Deleted for good, with the state vector of what the server had.
+    Deleted(Option<Vec<u8>>),
+    /// The server does not have it, or this account cannot open it.
+    Unknown,
+}
+
+/// The reply to `sync:applyEdits`.
+#[derive(Debug, Clone)]
+pub struct AppliedEdits {
+    /// 1 for each edit: `applied`, `same`, `keptApp`, `keptFile` or `unknown`.
+    pub statuses: Vec<String>,
+    pub state_vector: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -4556,10 +4691,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn yjs_room_client_streams_binary_updates_both_ways() {
+    async fn yjs_room_client_receives_updates_and_sends_none() {
         use std::sync::atomic::AtomicBool;
-        use yrs::updates::decoder::Decode;
-        use yrs::{Array, Doc, ReadTxn, StateVector, Transact, Update};
+        use yrs::{Array, Doc, ReadTxn, StateVector, Transact};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -4574,8 +4708,7 @@ mod tests {
             .transact()
             .encode_state_as_update_v1(&StateVector::default());
 
-        let server_full_for_verify = server_full.clone();
-        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<bool>();
 
         let server_task = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
@@ -4603,17 +4736,17 @@ mod tests {
             reply.extend_from_slice(&server_full);
             ws.send(Message::Binary(reply.into())).await.unwrap();
 
-            // 4. Receive client's outgoing `0x02 || local_update`
-            let out_frame = ws.next().await.unwrap().unwrap().into_data();
-            assert_eq!(out_frame[0], 0x02);
-            let _ = received_tx.send(out_frame[1..].to_vec());
+            // 4. The client does not send its own change, even when asked.
+            ws.send(Message::Binary(vec![0x01].into())).await.unwrap();
+            let next = tokio::time::timeout(Duration::from_millis(300), ws.next()).await;
+            let _ = received_tx.send(next.is_err());
 
             let _ = ws.next().await;
         });
 
         let client_doc = Arc::new(Doc::new());
         let room_active = Arc::new(AtomicBool::new(false));
-        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let behind = Arc::new(Notify::new());
         let stop = Arc::new(Notify::new());
 
         let client = ConvexHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
@@ -4625,7 +4758,7 @@ mod tests {
             Arc::clone(&room_active),
             Arc::new(Mutex::new(None)),
             Arc::new(AtomicBool::new(false)),
-            out_rx,
+            Arc::clone(&behind),
             Arc::clone(&stop),
         );
 
@@ -4644,31 +4777,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        // Send a local binary update from client -> server
-        let local_delta = {
-            let before_sv = client_doc.transact().state_vector();
-            {
-                let states = client_doc.get_or_insert_array("states");
-                let mut txn = client_doc.transact_mut();
-                states.push_back(&mut txn, "from-daemon");
-            }
-            client_doc.transact().encode_state_as_update_v1(&before_sv)
-        };
-        out_tx.send(local_delta).await.unwrap();
-
-        let got_bytes = tokio::time::timeout(Duration::from_secs(2), received_rx)
-            .await
-            .unwrap()
-            .unwrap();
-        let verify_doc = Doc::new();
-        {
-            let mut txn = verify_doc.transact_mut();
-            txn.apply_update(Update::decode_v1(&server_full_for_verify).unwrap())
-                .unwrap();
-            txn.apply_update(Update::decode_v1(&got_bytes).unwrap()).unwrap();
-        }
-        let verify_states = verify_doc.get_or_insert_array("states");
-        assert_eq!(verify_states.len(&verify_doc.transact()), 2);
+        let sent_nothing =
+            tokio::time::timeout(Duration::from_secs(2), received_rx).await.unwrap().unwrap();
+        assert!(sent_nothing);
+        // The server said that it has no changes, and this document has some.
+        tokio::time::timeout(Duration::from_secs(2), behind.notified()).await.unwrap();
 
         stop.notify_waiters();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
@@ -4723,7 +4836,6 @@ mod tests {
         }
         let room_active = Arc::new(AtomicBool::new(false));
         let stale = Arc::new(AtomicBool::new(false));
-        let (_out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
         let stop = Arc::new(Notify::new());
 
         let client = ConvexHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
@@ -4735,7 +4847,7 @@ mod tests {
             Arc::clone(&room_active),
             Arc::new(Mutex::new(Some("gen-old".to_string()))),
             Arc::clone(&stale),
-            out_rx,
+            Arc::new(Notify::new()),
             Arc::clone(&stop),
         );
 

@@ -26,7 +26,6 @@ import { isEditableTarget } from '../lib/isEditableTarget';
 import {
   saveProject,
   createProjectFile,
-  deleteProjectFile,
   duplicateProjectFile,
   projectMetaFromRow,
   persistProjectDesignSystem,
@@ -36,11 +35,12 @@ import { useProjectYDoc } from '../collab/useProjectYDoc';
 import { hashSnapshotData } from '../utils/snapshotHash';
 import {
   ORIGIN_LOCAL,
+  frameOrder,
+  setFrameOrder,
   ORIGIN_FROM_CANVAS,
   commentMapFromPlain,
   findCommentIndex,
   findSnapshotIndex,
-  findStateIndex,
   findStateMap,
   findTransitionIndex,
   getComments,
@@ -56,7 +56,12 @@ import {
   findStickyNoteIndex,
   transitionMapFromPlain,
   yDocToProject,
+  restoreFrame,
+  trashFrame,
+  trashedFrames,
 } from '../collab/yjsSchema';
+import { watchCodeEdits } from '../collab/codeEdits';
+import { addFramesTo, freeFrameId, listTrash, replaceFrames, watchFrameDeletes, type TrashedFrame } from '../collab/frameTrash';
 import { applyTextDiff } from '../collab/diffApply';
 import { backfillStatePids } from '../collab/backfillPids';
 import { useWorkspaceRole, canEditRole } from '../hooks/useWorkspaceRole';
@@ -483,8 +488,14 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [remoteProjects]);
 
   // --- Active project Y.Doc + projection ---
+  // The server closes the live document of a project in Trash. Dropping it here
+  // too means a restore opens a new one.
+  const inTrash = !!useQuery(
+    api.trash.forProject,
+    activeProjectId ? { projectId: activeProjectId } : 'skip',
+  );
   const ydocProjectId =
-    activeProjectId && !activeProjectId.startsWith('p-pending-')
+    activeProjectId && !activeProjectId.startsWith('p-pending-') && !inTrash
       ? (activeProjectId as Id<'projects'>)
       : null;
 
@@ -494,13 +505,28 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   });
 
   const [activeProjection, setActiveProjection] = useState<Project | null>(null);
+  const [framesInTrash, setFramesInTrash] = useState<TrashedFrame[]>([]);
+  const [deletedFrameIds, setDeletedFrameIds] = useState<string[]>([]);
   useEffect(() => {
-    if (!ydoc) { setActiveProjection(null); return; }
-    const fire = () => setActiveProjection(yDocToProject(ydoc));
+    setDeletedFrameIds([]);
+    if (!ydoc) { setActiveProjection(null); setFramesInTrash([]); return; }
+    const fire = () => {
+      setActiveProjection(yDocToProject(ydoc));
+      setFramesInTrash(listTrash(ydoc));
+    };
     fire();
     ydoc.on('update', fire);
     return () => { ydoc.off('update', fire); };
   }, [ydoc]);
+
+  useEffect(
+    () => (ydoc ? watchCodeEdits(ydoc, currentUser?._id) : undefined),
+    [ydoc, currentUser?._id],
+  );
+  useEffect(
+    () => (ydoc ? watchFrameDeletes(ydoc, currentUser?._id, setDeletedFrameIds) : undefined),
+    [ydoc, currentUser?._id],
+  );
 
   // --- One-time pid backfill: ensure every element in every state has a data-pid ---
   // `backfillStatePids` reads the framework from the doc, so a Vue project
@@ -525,8 +551,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     if (transitionMigratedRef.current === ydocProjectId) return;
     if (backfilledRef.current !== ydocProjectId) return; // pids must be present first
     const transitions = getTransitions(ydoc);
-    const states = getStates(ydoc);
-    if (states.length === 0) return;
+    // includes-trash: only asks whether the document has loaded.
+    if (getStates(ydoc).length === 0) return;
     transitionMigratedRef.current = ydocProjectId;
 
     const isVue = (activeProjection?.framework ?? 'react') === 'vue';
@@ -587,6 +613,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => {
     if (!ydoc || !ydocProjectId) return;
     if (canvasFoldMigratedRef.current === ydocProjectId) return;
+    // includes-trash: only asks whether the document has loaded, then adds to it.
     const states = getStates(ydoc);
     if (states.length === 0) return; // doc not hydrated yet — wait
     canvasFoldMigratedRef.current = ydocProjectId;
@@ -622,6 +649,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     return new Y.UndoManager(
       [
         getMeta(ydoc),
+        // includes-trash: Undo clears or puts back the mark.
         getStates(ydoc),
         getTransitions(ydoc),
         getSnapshots(ydoc),
@@ -1009,18 +1037,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     await duplicateProjectFile(id, activeWorkspaceId, name, goal);
   };
 
-  const deleteProjectAction = (id: string) => {
-    deleteProjectFile(id).catch(console.error);
-    setLocalProjects((prev) => prev.filter((p) => p.id !== id));
-    if (activeProjectId === id && activeWorkspaceId) {
-      navigate({
-        to: '/w/$workspaceId',
-        params: { workspaceId: activeWorkspaceId },
-        replace: true,
-      });
-    }
-  };
-
   // --- Y.Doc-backed mutations for the active project ---
   // Every yjs write goes through here. It does not gate on `isReadOnly`,
   // because that also covers snapshot view mode, and actions like
@@ -1065,20 +1081,12 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (data.designSystemId !== undefined) meta.set('designSystemId', data.designSystemId);
       meta.set('version', ((meta.get('version') as number) ?? 1) + 1);
 
-      const states = getStates(doc);
-      states.delete(0, states.length);
-      for (const s of data.states) states.push([stateMapFromPlain(s)]);
-
-      const transitions = getTransitions(doc);
-      transitions.delete(0, transitions.length);
-      for (const t of data.transitions) transitions.push([transitionMapFromPlain(t)]);
+      replaceFrames(doc, data.states, data.transitions);
     });
   };
 
   const addState = (state: State) => {
-    withYDoc((doc) => {
-      getStates(doc).push([stateMapFromPlain(state)]);
-    });
+    if (ydoc) addFramesTo(ydoc, [{ ...state, id: freeFrameId(ydoc, state.id) }]);
   };
 
   const updateState = (stateId: string, updates: Partial<State>) => {
@@ -1165,21 +1173,22 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const removeState = (stateId: string) => {
     withYDoc((doc) => {
-      const idx = findStateIndex(doc, stateId);
-      if (idx >= 0) getStates(doc).delete(idx, 1);
-      const transitions = getTransitions(doc);
-      for (let i = transitions.length - 1; i >= 0; i--) {
-        const t = transitions.get(i);
-        if (t.get('fromStateId') === stateId || t.get('toStateId') === stateId) {
-          transitions.delete(i, 1);
-        }
-      }
+      const frame = findStateMap(doc, stateId);
+      if (frame) trashFrame(frame, { at: Date.now() });
     });
     if (activeStateId === stateId && activeProject) {
       const remaining = activeProject.states.filter((s) => s.id !== stateId);
       setActiveStateId(remaining[0]?.id || '');
       setActiveElementId(null);
     }
+  };
+
+  const restoreFrames = (ids: string[]) => {
+    withYDoc((doc) => {
+      for (const frame of trashedFrames(doc)) {
+        if (ids.includes(String(frame.get('id')))) restoreFrame(frame);
+      }
+    });
   };
 
   const addTransition = (transition: Transition) => {
@@ -1304,30 +1313,13 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const reorderStates = (oldIndex: number, newIndex: number) => {
     withYDoc((doc) => {
-      const states = getStates(doc);
+      const order = frameOrder(doc);
       if (oldIndex === newIndex) return;
-      if (oldIndex < 0 || oldIndex >= states.length) return;
-      if (newIndex < 0 || newIndex >= states.length) return;
-      // Moving a Y.Map within a Y.Array requires clone-then-delete, since the
-      // map itself cannot be referenced twice. Clone by serializing to plain and
-      // re-building. Concurrent edits to this state's code during the move
-      // will be lost on the remote side; acceptable for v1.
-      const moved = states.get(oldIndex);
-      const plain = moved.toJSON() as {
-        id: string;
-        name: string;
-        code?: string;
-        width?: number | 'auto';
-      };
-      states.delete(oldIndex, 1);
-      const adjusted = newIndex > oldIndex ? newIndex - 1 : newIndex;
-      states.insert(adjusted, [stateMapFromPlain({
-        id: plain.id,
-        name: plain.name,
-        nodes: [],
-        code: plain.code ?? '',
-        width: plain.width,
-      })]);
+      if (oldIndex < 0 || oldIndex >= order.length) return;
+      if (newIndex < 0 || newIndex >= order.length) return;
+      const [moved] = order.splice(oldIndex, 1);
+      order.splice(newIndex > oldIndex ? newIndex - 1 : newIndex, 0, moved);
+      setFrameOrder(doc, order);
     });
   };
 
@@ -1497,19 +1489,10 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       meta.set('description', body.description ?? body.constraints ?? '');
       meta.set('version', ((meta.get('version') as number) ?? 1) + 1);
 
-      const states = getStates(doc);
-      states.delete(0, states.length);
-      for (const s of body.states) states.push([stateMapFromPlain(s)]);
-
-      const transitions = getTransitions(doc);
-      transitions.delete(0, transitions.length);
-      for (const t of body.transitions) transitions.push([transitionMapFromPlain(t)]);
-
-      // Legacy snapshots stored canvas drafts in a separate array. Fold them
-      // into `states` as frames (drafts are ordinary frames now).
-      for (const el of (body as { canvasElements?: LegacyCanvasElement[] }).canvasElements ?? []) {
-        states.push([stateMapFromPlain(legacyDraftToState(el))]);
-      }
+      // Legacy snapshots stored canvas drafts in a separate array. They are
+      // ordinary frames now.
+      const drafts = (body as { canvasElements?: LegacyCanvasElement[] }).canvasElements ?? [];
+      replaceFrames(doc, [...body.states, ...drafts.map(legacyDraftToState)], body.transitions);
     });
   };
 
@@ -1771,6 +1754,7 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
   const mintFrameId = () => `frame-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const nextFrameOrder = (doc: Y.Doc): number => {
+    // includes-trash: a restored frame keeps its layer.
     const orders = getStates(doc).map((m) => (m.get('order') as number | undefined) ?? 0);
     return orders.length > 0 ? Math.max(0, ...orders) + 1 : 0;
   };
@@ -1786,16 +1770,12 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     order: f.order ?? nextFrameOrder(doc),
   });
   const addFrame = (frame: NewFrame) => {
-    withYDoc((doc) => {
-      getStates(doc).push([stateMapFromPlain(newFrameToState(doc, frame))]);
-    });
+    if (ydoc) addFramesTo(ydoc, [newFrameToState(ydoc, frame)]);
   };
   const addFrames = (frames: NewFrame[]) => {
-    if (frames.length === 0) return;
-    withYDoc((doc) => {
-      const list = getStates(doc);
-      for (const f of frames) list.push([stateMapFromPlain(newFrameToState(doc, f))]);
-    });
+    if (!ydoc || frames.length === 0) return;
+    const first = nextFrameOrder(ydoc);
+    addFramesTo(ydoc, frames.map((f, i) => newFrameToState(ydoc, { order: first + i, ...f })));
   };
 
   // Drag an element out onto empty canvas → spawn a new frame holding that
@@ -1841,26 +1821,26 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     const newId = mintFrameId();
 
-    ydoc.transact(() => {
-      if (mode === 'move' && newSourceCode != null) {
-        // Source frame may end up empty, which is allowed now (it renders the
-        // placeholder).
-        writeFrameCode(ydoc, sourceStateId, newSourceCode);
-      }
-      // Pin explicit width/height to match the source element's measured size,
-      // so the new frame matches the drop preview (auto-fit would measure the
-      // detached snippet in isolation, usually slightly different).
-      getStates(ydoc).push([
-        stateMapFromPlain(newFrameToState(ydoc, {
+    addFramesTo(
+      ydoc,
+      // The same size as the element, so the new frame matches the drop preview.
+      [
+        newFrameToState(ydoc, {
           id: newId,
           x,
           y,
           width: size?.width,
           height: size?.height,
           code: codeForFrame,
-        })),
-      ]);
-    }, ORIGIN_LOCAL);
+        }),
+      ],
+      // The source frame may end up empty. It then shows a placeholder.
+      () => {
+        if (mode === 'move' && newSourceCode != null) {
+          writeFrameCode(ydoc, sourceStateId, newSourceCode);
+        }
+      },
+    );
 
     return newId;
   };
@@ -1905,28 +1885,27 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       return astRemoveMarker(handled, 'data-transition');
     });
 
-    const newIds: string[] = [];
-
-    ydoc.transact(() => {
-      if (mode === 'move' && newSourceCode != null) {
-        writeFrameCode(ydoc, sourceStateId, newSourceCode);
-      }
-      for (let i = 0; i < sources.length; i++) {
-        const src = sources[i];
-        const newId = mintFrameId();
-        getStates(ydoc).push([
-          stateMapFromPlain(newFrameToState(ydoc, {
-            id: newId,
-            x: src.x,
-            y: src.y,
-            width: src.size?.width,
-            height: src.size?.height,
-            code: codes[i],
-          })),
-        ]);
-        newIds.push(newId);
-      }
-    }, ORIGIN_LOCAL);
+    const newIds = sources.map(() => mintFrameId());
+    const first = nextFrameOrder(ydoc);
+    addFramesTo(
+      ydoc,
+      sources.map((src, i) =>
+        newFrameToState(ydoc, {
+          id: newIds[i],
+          x: src.x,
+          y: src.y,
+          width: src.size?.width,
+          height: src.size?.height,
+          code: codes[i],
+          order: first + i,
+        }),
+      ),
+      () => {
+        if (mode === 'move' && newSourceCode != null) {
+          writeFrameCode(ydoc, sourceStateId, newSourceCode);
+        }
+      },
+    );
 
     return newIds;
   };
@@ -1995,7 +1974,6 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       pendingOnboardingProjectId,
       dismissOnboarding,
       selectOnboardingDesignSystem,
-      deleteProject: deleteProjectAction,
       duplicateProject: duplicateProjectAction,
       setActiveStateId,
       setActiveElementId,
@@ -2024,6 +2002,10 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
       updateStateCode,
       updateTwoStateCodes,
       removeState,
+      framesInTrash,
+      deletedFrameIds,
+      dismissDeletedFrames: () => setDeletedFrameIds([]),
+      restoreFrames,
       addTransition,
       removeTransition,
       addNodeToState,
@@ -2057,6 +2039,8 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       projects,
+      framesInTrash,
+      deletedFrameIds,
       activeProjectId,
       activeWorkspaceId,
       activeSnapshotId,

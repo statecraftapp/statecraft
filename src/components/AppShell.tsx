@@ -47,7 +47,8 @@ interface AppShellProps {
   children: ReactNode;
   // 'tabs' (default) shows the section-nav tabs; 'detail' replaces them with a
   // breadcrumb trail for drill-in pages (DS detail, run screens, account root);
-  // 'minimal' keeps only the workspace switcher and the user menu.
+  // 'minimal' keeps only the workspace switcher, the user menu, and the bell
+  // when there is a notification.
   //
   // 'minimal' exists for first use (`FirstUseShell`), which runs before the
   // workspace has a design system. Every section behind those tabs renders
@@ -95,8 +96,7 @@ export function AppShell({ children, chrome = 'tabs', breadcrumb }: AppShellProp
                 workspaceId={workspaceId as Id<'workspaces'>}
               />
             )}
-            {/* Notifications come from other members, and Local mode has none. */}
-            {!minimal && !runtimeConfig().localMode && <NotificationBell />}
+            <NotificationBell hideWhenEmpty={minimal || runtimeConfig().localMode} />
             <UserMenu />
           </>
         }
@@ -458,7 +458,11 @@ function WorkspaceBreadcrumb({ items }: { items: BreadcrumbItem[] }) {
 
 type Notification = FunctionReturnType<typeof api.notifications.listRecent>[number];
 
-function NotificationBell() {
+/**
+ * Most notifications come from other members, so first use and Local mode
+ * usually have none. `hideWhenEmpty` leaves the bell out until there is one.
+ */
+function NotificationBell({ hideWhenEmpty }: { hideWhenEmpty: boolean }) {
   const unread = useQuery(api.notifications.unreadCount) ?? 0;
   const list = useQuery(api.notifications.listRecent);
   const markRead = useMutation(api.notifications.markRead);
@@ -470,6 +474,9 @@ function NotificationBell() {
 
   const handleClick = async (n: Notification) => {
     setOpen(false);
+    // Opened before the wait below, or the browser blocks it as a pop-up.
+    const external = n.href.startsWith('https://');
+    if (external) window.open(n.href, '_blank', 'noopener');
     if (!n.read) {
       try {
         await markRead({ id: n._id });
@@ -477,7 +484,7 @@ function NotificationBell() {
         // Ignore: navigation is the main action.
       }
     }
-    navigate({ to: n.href });
+    if (!external) navigate({ to: n.href });
   };
 
   const handleMarkAll = async () => {
@@ -488,6 +495,8 @@ function NotificationBell() {
       console.error('[app error] markAllRead', err);
     }
   };
+
+  if (hideWhenEmpty && !list?.length) return null;
 
   const bellActive = open || unread > 0;
   const startOfToday = new Date();
@@ -504,7 +513,7 @@ function NotificationBell() {
       icon={n.read ? <Stack as="span" width={6} /> : <StatusDot tone="accent" />}
       description={
         <Stack as="span" gap={0.5}>
-          {n.body && <Text as="span" clamp={2}>{n.body}</Text>}
+          {n.body && <Text as="span" clamp={n.kind === 'upgrade' || n.kind === 'oldSync' ? undefined : 2}>{n.body}</Text>}
           <Text size="2xs" tone="tertiary">
             {formatRelative(n._creationTime)}
           </Text>

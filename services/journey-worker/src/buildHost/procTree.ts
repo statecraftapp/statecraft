@@ -131,3 +131,57 @@ function readPsPairs(): Promise<Array<[number, number]>> {
     });
   });
 }
+
+interface ProcInfo {
+  ppid: number;
+  uid: number;
+}
+
+/** Every process with its parent and account. Empty where there is no /proc. */
+async function readProcInfo(): Promise<Map<number, ProcInfo>> {
+  const out = new Map<number, ProcInfo>();
+  const names = await fs.readdir('/proc').catch(() => [] as string[]);
+  await Promise.all(
+    names.map(async (name) => {
+      if (!/^\d+$/.test(name)) return;
+      const text = await fs.readFile(`/proc/${name}/status`, 'utf8').catch(() => '');
+      const ppid = /^PPid:\s+(\d+)/m.exec(text);
+      const uid = /^Uid:\s+(\d+)/m.exec(text);
+      const ended = /^State:\s+[ZX]/m.test(text);
+      if (ppid && uid && !ended) out.set(Number(name), { ppid: Number(ppid[1]), uid: Number(uid[1]) });
+    }),
+  );
+  return out;
+}
+
+/** A process that keeps starting copies of itself is killed a generation at a time. */
+const MAX_PASSES = 50;
+
+/**
+ * Kill every process of the accounts `owned` matches, except those `isLive`
+ * names and what they started. A process that left its group and lost its
+ * parent is found this way, because its account does not change.
+ */
+export async function killStrayProcesses(
+  owned: (uid: number) => boolean,
+  isLive: (pid: number) => boolean,
+): Promise<void> {
+  if (process.platform !== 'linux') return;
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
+    const all = await readProcInfo();
+    const stray = (start: number): boolean => {
+      for (let pid = start, steps = 0; steps < 1000; steps++) {
+        if (isLive(pid)) return false;
+        const info = all.get(pid);
+        if (!info || info.ppid <= 1) return true;
+        // The runner and the launcher are in no build account.
+        if (pid !== start && !owned(info.uid)) return true;
+        pid = info.ppid;
+      }
+      return true;
+    };
+    const strays = [...all].filter(([pid, info]) => owned(info.uid) && stray(pid)).map(([pid]) => pid);
+    if (strays.length === 0) return;
+    killSurvivors(strays);
+  }
+}

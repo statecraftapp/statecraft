@@ -31,6 +31,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import { requireMembershipForUser } from './workspaces';
+import { getLiveProject } from './lib/liveProject';
 
 // -----------------------------------------------------------------------------
 // Shared: resolve the project's workspace + assert the authed user is a member.
@@ -44,7 +45,7 @@ async function requireProjectMembership(
 ): Promise<{ userId: Id<'users'>; workspaceId: Id<'workspaces'> }> {
   const userId = await auth.getUserId(ctx);
   if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
-  const project = await ctx.db.get(projectId);
+  const project = await getLiveProject(ctx, projectId);
   if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
   const member = await ctx.db
     .query('workspaceMembers')
@@ -196,7 +197,7 @@ export const listThreads = query({
   }> => {
     const userId = await auth.getUserId(ctx);
     if (!userId) return { threads: [], legacyCount: 0 };
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return { threads: [], legacyCount: 0 };
     const member = await ctx.db
       .query('workspaceMembers')
@@ -242,7 +243,7 @@ export const listMessages = query({
     if (!userId) return [];
     const thread = await ctx.db.get(threadId);
     if (!thread) return [];
-    const project = await ctx.db.get(thread.projectId);
+    const project = await getLiveProject(ctx, thread.projectId);
     if (!project) return [];
     const member = await ctx.db
       .query('workspaceMembers')

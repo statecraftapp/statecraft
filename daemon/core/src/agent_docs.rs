@@ -20,7 +20,7 @@ use semver::Version;
 use serde::Deserialize;
 
 use crate::convex_client::{ConvexHttpClient, DesignSystemStatus};
-use crate::serializer::atomic_write;
+use crate::serializer::write_in_folder;
 use crate::state_validator::{ErrorClass, StateError};
 
 /// Version this binary was compiled at. Sent implicitly via fallback logic:
@@ -47,7 +47,7 @@ pub fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
     if current.as_deref() == Some(content) {
         return Ok(false);
     }
-    atomic_write(path, content.as_bytes())
+    write_in_folder(path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
@@ -154,6 +154,9 @@ pub struct WorkspaceSummary<'a> {
 
 #[derive(Clone)]
 pub struct ProjectDocSummary {
+    /// The project's folder, seen from the workspace folder. Not always the
+    /// slug: a name that was in use gets a number.
+    pub folder: String,
     pub slug: String,
     pub name: String,
     /// `"react"` or `"vue"`. Drives the state-file extension the recipes
@@ -205,7 +208,12 @@ this file **before** assuming a YAML edit took effect.\n");
         out.push_str("\n## Projects in this folder\n\n");
         for p in &ws.projects {
             let framework = if p.framework == "vue" { " *(Vue)*" } else { "" };
-            let _ = writeln!(out, "- `{}/` — {}{}", p.slug, p.name, framework);
+            let reference = if p.folder == p.slug {
+                String::new()
+            } else {
+                format!(" (in commands: `{}/{}`)", ws.slug, p.slug)
+            };
+            let _ = writeln!(out, "- `{}/` — {}{}{}", p.folder, p.name, framework, reference);
         }
     }
 
@@ -1270,7 +1278,8 @@ pub struct StateStatusItem {
 /// `ds_status_md`.
 pub fn state_status_md(
     items: &[StateStatusItem],
-    flush_failures: u64,
+    send_failures: u64,
+    notes: &[String],
     hydrated: bool,
     source_ext: &str,
 ) -> String {
@@ -1302,18 +1311,19 @@ describes both formats.\n",
         );
     }
 
-    // Sync-health banner. `flush_failures > 0` means the local doc has edits
-    // the daemon couldn't push to the cloud (the doc→cloud axis), so the file
-    // would otherwise look cleanly synced when it isn't. The daemon retries on
-    // its own; `project resync` is the manual escape hatch for a stuck push.
-    if flush_failures > 0 {
+    if send_failures > 0 {
         let _ = write!(
             out,
-            "\n> ⚠️ **Sync degraded** — {flush_failures} consecutive failure(s) \
-pushing local edits to the cloud. Your work is saved on disk, but the cloud \
-copy is behind. The daemon is retrying automatically. If this persists, run \
-`statecraft project resync <workspace>/<project>`.\n",
+            "\n> ⚠️ **Edits not sent** — the last {send_failures} attempt(s) to send edits from \
+these files to the app failed. The edits are safe in the files, and sync keeps trying. To try \
+now, run `statecraft project resync <workspace>/<project>`.\n",
         );
+    }
+    if !notes.is_empty() {
+        out.push_str("\n## Sync messages\n\n");
+        for note in notes {
+            let _ = writeln!(out, "- {note}");
+        }
     }
 
     // The other direction, and it has to be said out loud rather than left to
@@ -1685,11 +1695,13 @@ mod tests {
             ],
             projects: vec![
                 ProjectDocSummary {
+                    folder: "onboarding".into(),
                     slug: "onboarding".into(),
                     name: "Onboarding flow".into(),
                     framework: "react".into(),
                 },
                 ProjectDocSummary {
+                    folder: "checkout-2".into(),
                     slug: "checkout".into(),
                     name: "Checkout".into(),
                     framework: "vue".into(),
@@ -1704,7 +1716,7 @@ mod tests {
         // A Vue project is marked, and the add-a-state recipe names both
         // extensions — an agent handed `.jsx` prose writes a file the daemon
         // never adopts (issue: 4 July import feedback).
-        assert!(md.contains("`checkout/` — Checkout *(Vue)*"), "got {md}");
+        assert!(md.contains("`checkout-2/` — Checkout *(Vue)* (in commands: `acme/checkout`)"), "got {md}");
         assert!(md.contains("`onboarding/` — Onboarding flow\n"), "got {md}");
         assert!(md.contains("<slug>.vue"), "got {md}");
         assert!(!md.contains("Read-only"));
@@ -2220,13 +2232,13 @@ components:
 
     #[test]
     fn state_status_md_empty_input() {
-        let md = state_status_md(&[], 0, true, "jsx");
+        let md = state_status_md(&[], 0, &[], true, "jsx");
         assert!(md.contains("GENERATED"));
         assert!(md.contains("No states in this project"));
     }
 
     #[test]
-    fn state_status_md_shows_degraded_banner_when_flush_failing() {
+    fn state_status_md_says_when_edits_are_not_sent() {
         let item = StateStatusItem {
             slug: "landing".into(),
             display_name: "landing".into(),
@@ -2237,12 +2249,11 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        // Healthy: no banner even though everything else renders.
-        assert!(!state_status_md(std::slice::from_ref(&item), 0, true, "jsx").contains("Sync degraded"));
-        // Degraded: banner appears and points at the recovery verb.
-        let md = state_status_md(&[item], 3, true, "jsx");
-        assert!(md.contains("Sync degraded"));
-        assert!(md.contains("3 consecutive failure(s)"));
+        assert!(!state_status_md(std::slice::from_ref(&item), 0, &[], true, "jsx").contains("Edits not sent"));
+        let md = state_status_md(&[item], 3, &["A note".into()], true, "jsx");
+        assert!(md.contains("Edits not sent"));
+        assert!(md.contains("the last 3 attempt(s)"));
+        assert!(md.contains("## Sync messages\n\n- A note"));
         assert!(md.contains("statecraft project resync"));
     }
 
@@ -2279,8 +2290,8 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        let md = state_status_md(&[ok_item, fail_item], 0, true, "jsx");
-        assert!(!md.contains("Sync degraded"));
+        let md = state_status_md(&[ok_item, fail_item], 0, &[], true, "jsx");
+        assert!(!md.contains("Edits not sent"));
         assert!(md.contains("## landing  (`states/landing.jsx`)"));
         assert!(md.contains("Status: **OK**"));
         assert!(md.contains("## checkout  (`states/checkout.jsx`)"));
@@ -2321,7 +2332,7 @@ components:
             }),
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx");
         assert!(md.contains("Status: **FAIL** — 2 issues"));
         assert!(md.contains("### unresolved-identifier"));
         assert!(md.contains("(static check (local build))"));
@@ -2354,7 +2365,7 @@ components:
             }),
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx");
         // Stale runtime errors are excluded from the issue count and the
         // body; only the footer note acknowledges them.
         assert!(md.contains("Status: **OK**"));
@@ -2374,7 +2385,7 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx");
         assert!(md.contains("No runtime report from a canvas"));
     }
 

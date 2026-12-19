@@ -14,21 +14,17 @@
 // to match what the Rust daemon parses) and the daemon wires it into the
 // bundle build.
 
-import { spawn } from 'node:child_process';
-import { buildChildEnv } from '../childEnv.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { log } from '../log.js';
-import { collectDescendants, killSurvivors } from './procTree.js';
-import { renderDsComponents, type ComponentRenderResult } from '../renderHarness.js';
-import {
-  applyRuntimeProbe,
-  scanFreeIdentifiers,
-  type FreeIdentifierScan,
-} from './freeIdentifiers.js';
+import { openTree, runBuild, type BuildResult } from '../buildHost/index.js';
+import { checkBundle, readBuildLogs } from '../buildTasks/index.js';
+import { stripAnsi, tailLines } from '../buildTasks/buildLogs.js';
+import type { ComponentRenderResult } from '../renderHarness.js';
+import { applyRuntimeProbe, type FreeIdentifierScan } from './freeIdentifiers.js';
 import { componentInsertSnippet, renderCiBuildBlocks } from './manifest.js';
 import { ignoreLocalScratch, localScratchDir } from '../localFolder.js';
-import { resolveInside } from '../pathInside.js';
+import { resolveInside, writeInside } from '../pathInside.js';
 import { keepOfferedCommand, type OfferedSetupCommand } from './setupCommand.js';
 import type {
   BuildAttemptInput,
@@ -142,7 +138,7 @@ function versionAtLeast(actual: string, required: string): boolean {
 let cliVersionCache: string | null | undefined;
 async function readCliVersion(): Promise<string | null> {
   if (cliVersionCache !== undefined) return cliVersionCache;
-  const out = await spawnAndCollect(BIN, ['--version'], process.cwd(), 30_000);
+  const out = await runStatecraft(['--version'], process.cwd(), 30_000);
   cliVersionCache =
     out.kind === 'ok' && out.exitCode === 0
       ? (/(\d+\.\d+\.\d+[\w.\-+]*)/.exec(`${out.stdout} ${out.stderr}`)?.[1] ?? null)
@@ -235,7 +231,7 @@ export async function runDryBuild(opts: {
   // runDryBuild(...)` makes mid-build cancel feel hung, since the turn-boundary
   // cancel check only fires after the await resolves. The tryBuild tool spawns
   // a parallel status-poller that aborts this signal on `cancel_requested`;
-  // spawnAndCollect listens and SIGTERMs the child immediately, then SIGKILLs
+  // `runBuild` listens and SIGTERMs the build immediately, then SIGKILLs
   // after a 5s grace.
   signal?: AbortSignal;
 }): Promise<DryBuildOutcome> {
@@ -251,13 +247,13 @@ export async function runDryBuild(opts: {
   if (opts.buildDir) await fs.mkdir(opts.buildDir, { recursive: true });
   const manifestAbs = path.join(outDir, manifestRel);
   const manifest = renderMinimalManifest(opts.proposedConfig, opts.proposedComponents);
-  await fs.writeFile(manifestAbs, manifest, 'utf8');
+  await writeInside(outDir, manifestRel, manifest);
 
   // Where `--emit-bundle` drops the built bytes so we can headless-render
   // each component before they are cleaned up below. Lives in the repo root
   // alongside the manifest (ephemeral CI checkout, deleted in `finally`).
-  const bundleJsAbs = path.join(outDir, '_statecraft_import_bundle.js');
-  const bundleCssAbs = path.join(outDir, '_statecraft_import_bundle.css');
+  const bundleJsSource = path.join(outDir, '_statecraft_import_bundle.js');
+  const bundleCssSource = path.join(outDir, '_statecraft_import_bundle.css');
 
   try {
     // Refuse to build against a binary that would drop keys we just wrote. The
@@ -300,8 +296,16 @@ export async function runDryBuild(opts: {
       };
     }
 
-
-    const args = buildCliArgs(manifestAbs, opts.proposedConfig, bundleJsAbs, bundleCssAbs);
+    // The folder the build runs in. In Local mode the build directory is
+    // outside the user's folder, and paths stay as they are.
+    const tree = await openTree(opts.repoRoot);
+    const bundleJsAbs = tree.path(bundleJsSource);
+    const args = buildCliArgs(
+      tree.path(manifestAbs),
+      opts.proposedConfig,
+      bundleJsAbs,
+      tree.path(bundleCssSource),
+    );
     const localScratch = opts.buildDir
       ? localScratchDir(opts.repoRoot, opts.proposedConfig.installCwd)
       : undefined;
@@ -319,12 +323,9 @@ export async function runDryBuild(opts: {
       args,
     });
 
-    const result = await spawnAndCollect(
-      BIN,
-      args,
-      opts.repoRoot,
-      BUILD_TIMEOUT_MS,
-      opts.signal,
+    const result = withSourcePaths(
+      await runStatecraft(args, tree.root, BUILD_TIMEOUT_MS, opts.signal),
+      tree.toSourceText,
     );
     const completedAtMs = Date.now();
     if (localScratch) await ignoreLocalScratch(opts.repoRoot, localScratch).catch(() => false);
@@ -340,9 +341,11 @@ export async function runDryBuild(opts: {
       // We also read whatever the daemon managed to flush to its scratch logs,
       // which the SIGTERM grace window above gives it a chance to write.
       const stderrTail = tailLines(stripAnsi(result.stderr), 50);
-      const scratchLogs = localScratch
-        ? await readScratchLogsIn([localScratch])
-        : await readScratchLogs(opts.repoRoot, opts.proposedConfig.installCwd);
+      const scratchLogs = tree.toSourceText(
+        await readBuildLogs(
+          localScratch ? [localScratch] : scratchDirs(opts.repoRoot, opts.proposedConfig.installCwd).map(tree.path),
+        ),
+      );
       const evidence =
         (stderrTail ? `\n\n--- last 50 lines of subprocess stderr ---\n${stderrTail}` : '') +
         scratchLogs;
@@ -458,25 +461,20 @@ export async function runDryBuild(opts: {
       // halves answer different questions: the scan finds names nothing writes
       // down, and the probe finds which of those the bundle defines itself as
       // it evaluates. Neither is trustworthy alone.
-      const staticScan = await runFreeIdentifierScan(
-        bundleJsAbs,
-        opts.proposedConfig,
-        opts.attemptId,
-      );
-
       const {
+        staticScan,
         renderResults,
         renderSkipped,
         renderBundleError,
         renderBundleModule,
         definedGlobals,
-      } = await runRenderCheck(
-          bundleJsAbs,
-          opts.proposedConfig,
-          opts.proposedComponents,
-          opts.attemptId,
-          staticScan?.free.map((f) => f.name) ?? [],
-        );
+      } = await runBundleChecks(
+        bundleJsAbs,
+        opts.proposedConfig,
+        opts.proposedComponents,
+        opts.attemptId,
+        opts.signal,
+      );
 
       const freeIdentifiers = staticScan
         ? applyRuntimeProbe(staticScan, definedGlobals)
@@ -588,53 +586,25 @@ export async function runDryBuild(opts: {
     // overwrites anyway. The bundle bytes have already been render-checked
     // above by the time this runs.
     await fs.unlink(manifestAbs).catch(() => undefined);
-    await fs.unlink(bundleJsAbs).catch(() => undefined);
-    await fs.unlink(bundleCssAbs).catch(() => undefined);
+    await fs.unlink(bundleJsSource).catch(() => undefined);
+    await fs.unlink(bundleCssSource).catch(() => undefined);
   }
 }
 
-// Static scan of the emitted bundle for names nothing defines. Never throws,
-// for the same reason runRenderCheck does not: an advisory check must not be
-// able to turn a successful build into a failed one.
-async function runFreeIdentifierScan(
-  bundleJsAbs: string,
-  config: ProposedConfigPatch,
-  attemptId: string,
-): Promise<FreeIdentifierScan | undefined> {
-  try {
-    const scan = await scanFreeIdentifiers(bundleJsAbs, {
-      defineKeys: (config.defines ?? []).map((d) => d.key),
-    });
-    log.info('ds: free-identifier scan complete', {
-      attemptId,
-      chunks: scan.chunksScanned,
-      free: scan.free.length,
-      guardedOnly: scan.guardedOnly.length,
-      durationMs: scan.durationMs,
-      skipped: scan.skipped,
-    });
-    return scan;
-  } catch (err) {
-    log.warn('ds: free-identifier scan threw — treating as skipped', {
-      attemptId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-    return undefined;
-  }
-}
-
-// Headless-render each included component against the emitted bundle. Never
+// Scan the emitted bundle for names nothing defines, and headless-render each
+// included component against it. Both run the checks in a child process, in the
+// build's account, because rendering runs the design system's own code. Never
 // throws: a missing emit file (old CLI), an empty catalog, or any harness
 // fault all resolve to a skipped check, so a successful build is never
 // downgraded to a failure on render-validation grounds.
-async function runRenderCheck(
+async function runBundleChecks(
   bundleJsAbs: string,
   config: ProposedConfigPatch,
   components: ProposedComponent[],
   attemptId: string,
-  /** Candidate names from the static scan, probed on the realm after render. */
-  probeGlobals: string[],
+  signal?: AbortSignal,
 ): Promise<{
+  staticScan?: FreeIdentifierScan;
   renderResults?: ComponentRenderResult[];
   renderSkipped?: boolean;
   renderBundleError?: string;
@@ -642,45 +612,49 @@ async function runRenderCheck(
   definedGlobals?: string[];
 }> {
   const included = components.filter((c) => c.included);
-  if (included.length === 0) {
-    return { renderResults: undefined, renderSkipped: true };
-  }
-  // Old CLI with no `--emit-bundle`: the file will not exist. Skip rather than
-  // report a spurious bundle_load_failed for every component.
   try {
-    await fs.access(bundleJsAbs);
-  } catch {
-    log.info('ds: render check skipped — no emitted bundle (old CLI?)', { attemptId });
-    return { renderResults: undefined, renderSkipped: true };
-  }
-  try {
-    const run = await renderDsComponents({
-      framework: config.framework ?? 'react',
-      bundleJsPath: bundleJsAbs,
-      components: included.map((c) => ({ name: c.name, snippet: componentInsertSnippet(c) })),
-      probeGlobals,
-    });
-    const failed = run.results.filter((r) => !r.ok).length;
-    log.info('ds: render check complete', { attemptId, total: run.results.length, failed });
+    const { scan, scanError, render, renderError } = await checkBundle(
+      {
+        bundleJsPath: bundleJsAbs,
+        framework: config.framework ?? 'react',
+        defineKeys: (config.defines ?? []).map((d) => d.key),
+        components: included.map((c) => ({ name: c.name, snippet: componentInsertSnippet(c) })),
+      },
+      signal,
+    );
+    if (scan) {
+      log.info('ds: free-identifier scan complete', {
+        attemptId,
+        chunks: scan.chunksScanned,
+        free: scan.free.length,
+        guardedOnly: scan.guardedOnly.length,
+        durationMs: scan.durationMs,
+        skipped: scan.skipped,
+      });
+    }
+    if (scanError) log.warn('ds: free-identifier scan failed', { attemptId, error: scanError });
+    if (renderError) log.warn('ds: render check failed', { attemptId, error: renderError });
+    if (!render) return { staticScan: scan, renderSkipped: true };
+    const failed = render.results.filter((r) => !r.ok).length;
+    log.info('ds: render check complete', { attemptId, total: render.results.length, failed });
     // `fatal` means the bundle itself could not load, so every component
     // failed from one shared cause, such as an externalized peer the worker
     // cannot resolve. Surface it as a single bundle-level error and keep the
     // per-component results so the badges still populate.
     return {
-      renderResults: run.results,
+      staticScan: scan,
+      renderResults: render.results,
       renderSkipped: false,
-      renderBundleError: run.fatal?.message,
-      renderBundleModule: run.fatal?.module,
-      definedGlobals: run.definedGlobals,
+      renderBundleError: render.fatal?.message,
+      renderBundleModule: render.fatal?.module,
+      definedGlobals: render.definedGlobals,
     };
   } catch (err) {
-    // A harness fault rather than a component render error, so do not penalise
-    // the build. Log it and treat the check as skipped.
-    log.warn('ds: render check threw — treating as skipped', {
+    log.warn('ds: bundle checks did not run', {
       attemptId,
       error: err instanceof Error ? err.message : String(err),
     });
-    return { renderResults: undefined, renderSkipped: true };
+    return { renderSkipped: true };
   }
 }
 
@@ -844,169 +818,33 @@ function pickLastJsonLine(stdout: string): unknown | null {
   return null;
 }
 
-type SpawnResult =
-  | { kind: 'ok'; exitCode: number; stdout: string; stderr: string }
-  | { kind: 'timeout'; stdout: string; stderr: string }
-  | { kind: 'cancelled'; stdout: string; stderr: string }
-  | { kind: 'spawn_failed'; message: string };
-
-// Graceful-shutdown window for SIGTERM → SIGKILL on cancel. 5s is enough for
-// pnpm to drain its in-flight network requests and close cleanly; longer and
-// the user-perceived cancel feels broken.
-const SIGTERM_GRACE_MS = 5_000;
-
-// Graceful window on the timeout path, deliberately longer than the cancel
-// one. It used to be an immediate SIGKILL, on the reasoning that anything past
-// the cap is stuck. That cost us a machine: SIGKILL gives the Rust daemon no
-// chance to reap the install it spawned under `setsid`, and no chance to finish
-// writing `install.log`, which is why every timed-out build reported "(no
-// subprocess stderr captured)". 20s lets the daemon's own SIGTERM handler run
-// its 10s group shutdown and still leaves headroom.
+// Time between SIGTERM and SIGKILL after a timeout. The daemon's own SIGTERM
+// handler takes up to 10 seconds to stop the install it started and write its
+// log, which is the only evidence of what a timed-out build was doing.
 const TIMEOUT_GRACE_MS = 20_000;
 
-function spawnAndCollect(
-  bin: string,
+/** Run the CLI in the build's account. It gets no tokens. */
+function runStatecraft(
   args: string[],
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<SpawnResult> {
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let cancelled = false;
-    let settled = false;
-    // Snapshot of the build's descendants, taken before the first signal. See
-    // procTree.ts: once `statecraft` dies its grandchildren reparent to PID 1
-    // and become unfindable, so the snapshot has to happen first.
-    let descendants: number[] = [];
-
-    const child = spawn(bin, args, {
-      cwd,
-      // The build runs the repository's own code; see childEnv.ts.
-      env: buildChildEnv({ STATECRAFT_NON_INTERACTIVE: '1' }),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      // Put the child in its own process group so `process.kill(-pid)` below
-      // addresses a real group. Without this the child shares the worker's
-      // pgid, `-pid` names a group that does not exist, the call throws ESRCH,
-      // and the catch below silently degrades to killing the one process,
-      // which is how a killed build kept running for 2.5 hours. `detached`
-      // does not detach the pipes (stdout/stderr still stream and `close`
-      // still fires), and we deliberately do not `unref()`: the handle must
-      // stay referenced or this promise never settles.
-      detached: true,
-    });
-
-    const killGroup = (sig: NodeJS.Signals) => {
-      try {
-        if (typeof child.pid === 'number') {
-          process.kill(-child.pid, sig);
-        } else {
-          child.kill(sig);
-        }
-      } catch {
-        try {
-          child.kill(sig);
-        } catch {
-          // the child may already be dead, so swallow this
-        }
-      }
-    };
-
-    // Kill anything that outlived the group signal. The repo install runs under
-    // its own session (the daemon spawns it via `group_spawn`), so the group
-    // signal above provably does not reach it.
-    const sweepSurvivors = (reason: string) => {
-      if (descendants.length === 0) return;
-      const killed = killSurvivors(descendants);
-      if (killed.length > 0) {
-        log.warn('ds: killed orphaned build processes the group signal missed', {
-          reason,
-          pids: killed,
-        });
-      }
-    };
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      resolve({ kind: 'spawn_failed', message: err.message });
-    });
-
-    let timeoutKillTimer: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      void (async () => {
-        // Snapshot first; see the `descendants` declaration above.
-        descendants = await collectDescendants(child.pid ?? -1);
-        // SIGTERM so the daemon can shut down its own build groups and flush
-        // its logs, then SIGKILL, then sweep whatever survived both.
-        killGroup('SIGTERM');
-        timeoutKillTimer = setTimeout(() => {
-          if (!settled) killGroup('SIGKILL');
-          sweepSurvivors('timeout');
-        }, TIMEOUT_GRACE_MS);
-      })();
-    }, timeoutMs);
-
-    // Cancellation path: SIGTERM first, then SIGKILL after the grace window.
-    // It differs from the timeout path because cancel is a user-initiated
-    // graceful stop rather than an "obviously stuck" condition.
-    let onAbort: (() => void) | undefined;
-    let killGraceTimer: NodeJS.Timeout | undefined;
-    if (signal) {
-      onAbort = () => {
-        if (settled || cancelled || timedOut) return;
-        cancelled = true;
-        void (async () => {
-          descendants = await collectDescendants(child.pid ?? -1);
-          killGroup('SIGTERM');
-          killGraceTimer = setTimeout(() => {
-            if (!settled) killGroup('SIGKILL');
-            sweepSurvivors('cancel');
-          }, SIGTERM_GRACE_MS);
-        })();
-      };
-      if (signal.aborted) {
-        onAbort();
-      } else {
-        signal.addEventListener('abort', onAbort, { once: true });
-      }
-    }
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (killGraceTimer) clearTimeout(killGraceTimer);
-      if (timeoutKillTimer) clearTimeout(timeoutKillTimer);
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      // `statecraft` exiting does not mean its install exited, since that runs
-      // in a separate session. Sweep on the way out too, because grandchildren
-      // can be spawned between the snapshot and the group signal.
-      if (timedOut || cancelled) sweepSurvivors('close');
-      if (cancelled) {
-        resolve({ kind: 'cancelled', stdout, stderr });
-      } else if (timedOut) {
-        resolve({ kind: 'timeout', stdout, stderr });
-      } else {
-        resolve({
-          kind: 'ok',
-          exitCode: typeof code === 'number' ? code : -1,
-          stdout,
-          stderr,
-        });
-      }
-    });
+): Promise<BuildResult> {
+  return runBuild({
+    bin: BIN,
+    args,
+    cwd,
+    env: { STATECRAFT_NON_INTERACTIVE: '1' },
+    timeoutMs,
+    graceMs: TIMEOUT_GRACE_MS,
+    signal,
   });
+}
+
+/** The same result, naming the files as the agent knows them. */
+function withSourcePaths(result: BuildResult, toSourceText: (text: string) => string): BuildResult {
+  if (result.kind === 'spawn_failed') return result;
+  return { ...result, stdout: toSourceText(result.stdout), stderr: toSourceText(result.stderr) };
 }
 
 // The daemon's CI build scratch, `<repo>/.statecraft-ci-build/<slug>/`
@@ -1015,13 +853,11 @@ function spawnAndCollect(
 // timeout these files are the only post-mortem there is, but a missing one is
 // not itself an error.
 const CI_SCRATCH_DIR = '.statecraft-ci-build';
-const SCRATCH_LOGS = ['install.log', 'workspace-build.log', 'build.log'] as const;
 
 /**
- * Collect the daemon's build logs out of the scratch tree.
- *
- * Looks in the scratch base and one level down, because the daemon puts them
- * in either place depending on whether the manifest named a slug: the scratch
+ * Where the daemon's build logs can be. `readBuildLogs` looks in each folder and
+ * one level down, because the daemon puts them in either place depending on
+ * whether the manifest named a slug: the scratch
  * is `<repo>/.statecraft-ci-build/<slug>/`, and `renderMinimalManifest` emits
  * no `slug:`, so it collapses to the base directory. Reading only the
  * `<slug>/` level (as this did until 2026-09-01) meant the DS-import path
@@ -1034,14 +870,14 @@ const SCRATCH_LOGS = ['install.log', 'workspace-build.log', 'build.log'] as cons
  * repos this branch set out to support: the same invisible-log failure, one
  * config field along.
  */
-async function readScratchLogs(repoRoot: string, installCwd?: string): Promise<string> {
+function scratchDirs(repoRoot: string, installCwd?: string): string[] {
   const bases = [path.join(repoRoot, CI_SCRATCH_DIR)];
   if (installCwd && installCwd !== '.' && installCwd !== '') {
     // Never read logs from outside the repository.
     const inside = resolveInside(repoRoot, installCwd);
     if (inside) bases.push(path.join(inside, CI_SCRATCH_DIR));
   }
-  return readScratchLogsIn(bases);
+  return bases;
 }
 
 /**
@@ -1065,45 +901,4 @@ export const STATECRAFT_CLONE_FLAG = '--statecraft-clone';
 
 export function localFolderArgs(repoRoot: string, scratch: string): string[] {
   return ['--repo-root', repoRoot, '--scratch-dir', scratch, '--leave-repo-unchanged'];
-}
-
-async function readScratchLogsIn(bases: string[]): Promise<string> {
-  const chunks: string[] = [];
-  const seen = new Set<string>();
-  for (const base of bases) {
-    let dirs: string[];
-    try {
-      const entries = await fs.readdir(base, { withFileTypes: true });
-      dirs = [base, ...entries.filter((e) => e.isDirectory()).map((e) => path.join(base, e.name))];
-    } catch {
-      continue; // this base does not exist; the other one may
-    }
-    for (const dir of dirs) {
-      for (const name of SCRATCH_LOGS) {
-        const file = path.join(dir, name);
-        if (seen.has(file)) continue;
-        seen.add(file);
-        try {
-          const body = await fs.readFile(file, 'utf8');
-          const tail = tailLines(stripAnsi(body), 40);
-          if (tail) chunks.push(`\n\n--- last 40 lines of ${name} ---\n${tail}`);
-        } catch {
-          // log not written for this phase, which is expected; keep going
-        }
-      }
-    }
-  }
-  return chunks.join('');
-}
-
-// Strip ANSI color/cursor escape sequences. pnpm and npm color their output by
-// default, which clutters the captured stderr.
-function stripAnsi(s: string): string {
-  // eslint-disable-next-line no-control-regex
-  return s.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
-}
-
-function tailLines(s: string, n: number): string {
-  const lines = s.split(/\r?\n/);
-  return lines.slice(-n).join('\n').trim();
 }

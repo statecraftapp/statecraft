@@ -718,6 +718,21 @@ enum LocalCmd {
         #[arg(long)]
         folder: PathBuf,
     },
+    /// List the project folders in the sync folder, as JSON.
+    #[command(hide = true)]
+    ProjectFolders,
+    /// Read a project folder for import, as JSON.
+    #[command(hide = true)]
+    ReadProjectFolder {
+        #[arg(long)]
+        folder: PathBuf,
+    },
+    /// Record that a project folder was imported, so it is not offered again.
+    #[command(hide = true)]
+    ProjectFolderImported {
+        #[arg(long)]
+        folder: PathBuf,
+    },
     /// Signal a running local sync daemon to reconcile now, printing the
     /// updated machine-status JSON.
     #[command(hide = true)]
@@ -1292,6 +1307,21 @@ enum ProjectCmd {
         #[arg(long, value_parser = ["react", "vue"])]
         framework: Option<String>,
     },
+    /// Import a project folder as a new project. Brings its frames,
+    /// transitions, sticky notes and comments. The folder does not change.
+    Import {
+        /// The project folder: the one with `project.json` in it.
+        folder: PathBuf,
+        /// Workspace slug or id.
+        #[arg(long)]
+        workspace: String,
+        /// Design system slug or id. It must use the project's framework.
+        #[arg(long = "design-system")]
+        design_system: String,
+        /// Name for the new project. Defaults to the name in the folder.
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// List projects. Without `--workspace`, lists every project you can
     /// access across all your workspaces.
     #[command(alias = "ls")]
@@ -1316,8 +1346,8 @@ enum ProjectCmd {
         #[arg(long = "design-system")]
         design_system: Option<String>,
     },
-    /// Delete a project. Cascades to its snapshots, comments, presence, and
-    /// y.js update history. Asks for confirmation unless `--yes` is given.
+    /// Move a project to Trash. You can restore it. Asks for confirmation
+    /// unless `--yes` is given.
     #[command(alias = "delete")]
     Rm {
         /// Project ref — `<workspace-slug>/<project-slug>` or id.
@@ -1325,6 +1355,17 @@ enum ProjectCmd {
         /// Skip the interactive confirmation prompt.
         #[arg(long)]
         yes: bool,
+    },
+    /// List the projects in Trash.
+    Trash {
+        /// Show 1 workspace. Slug or id.
+        #[arg(long)]
+        workspace: Option<String>,
+    },
+    /// Restore a project from Trash.
+    Restore {
+        /// Project id, from `statecraft project trash`.
+        id: String,
     },
     /// Query per-state render status — daemon Layer 1 parse + DS-scope
     /// errors, plus any Layer 2 runtime errors a browser surfaced. With
@@ -2137,6 +2178,9 @@ async fn run(command: Cmd) -> Result<()> {
                 )
                 .await
             }
+            ProjectCmd::Import { folder, workspace, design_system, name } => {
+                cmd_project_import(&folder, &workspace, &design_system, name.as_deref()).await
+            }
             ProjectCmd::List { workspace } => cmd_project_list(workspace.as_deref()).await,
             ProjectCmd::Update {
                 project,
@@ -2155,6 +2199,8 @@ async fn run(command: Cmd) -> Result<()> {
                 .await
             }
             ProjectCmd::Rm { project, yes } => cmd_project_rm(&project, yes).await,
+            ProjectCmd::Trash { workspace } => cmd_project_trash(workspace.as_deref()).await,
+            ProjectCmd::Restore { id } => cmd_project_restore(&id).await,
             ProjectCmd::Status {
                 project,
                 state,
@@ -2579,6 +2625,24 @@ async fn run(command: Cmd) -> Result<()> {
             }
             LocalCmd::MachineStatus => cmd_local_machine_status(),
             LocalCmd::SetSyncFolder { folder } => cmd_local_set_sync_folder(folder),
+            LocalCmd::ProjectFolders => {
+                let found = statecraft_sync_core::settings::load_sync_folder()
+                    .map(|root| statecraft_sync_core::project_import::list(&root))
+                    .unwrap_or_default();
+                println!("{}", serde_json::to_string(&found)?);
+                Ok(())
+            }
+            LocalCmd::ReadProjectFolder { folder } => {
+                let project = statecraft_sync_core::project_import::read(&folder)?;
+                println!("{}", serde_json::to_string(&project)?);
+                Ok(())
+            }
+            LocalCmd::ProjectFolderImported { folder } => {
+                match statecraft_sync_core::settings::load_sync_folder() {
+                    Some(root) => statecraft_sync_core::folder_links::mark_imported(&root, &folder),
+                    None => Ok(()),
+                }
+            }
             LocalCmd::SyncNow => cmd_local_sync_now(),
             LocalCmd::LiveList => cmd_local_live_list(),
             LocalCmd::LiveRegister {
@@ -3223,7 +3287,7 @@ fn cmd_local_set_sync_folder(raw: PathBuf) -> Result<()> {
     if statecraft_sync_core::folder_serve::is_dangerous_import_root(&canon) {
         bail!("Choose a dedicated sync folder (for example ~/Statecraft), not your home or system root.");
     }
-    statecraft_sync_core::settings::save_sync_folder(&canon)?;
+    statecraft_sync_core::settings::choose_sync_folder(&canon)?;
     signal_running_sync_daemon();
     println!("{}", serde_json::to_string(&build_local_machine_status_json())?);
     Ok(())
@@ -3793,6 +3857,11 @@ fn resolve_sync_folder(folder: Option<PathBuf>, local: bool) -> Result<PathBuf> 
             ),
         },
     };
+    // Only a folder named just now may be created. A saved one that is missing
+    // was moved, or its drive is not connected: sync pauses until it is back.
+    if !persist && !folder.exists() {
+        return Ok(folder);
+    }
     let folder = folder
         .canonicalize()
         .or_else(|_| -> std::io::Result<PathBuf> {
@@ -3801,7 +3870,7 @@ fn resolve_sync_folder(folder: Option<PathBuf>, local: bool) -> Result<PathBuf> 
         })
         .with_context(|| format!("resolving {}", folder.display()))?;
     if persist {
-        if let Err(err) = statecraft_sync_core::settings::save_sync_folder(&folder) {
+        if let Err(err) = statecraft_sync_core::settings::choose_sync_folder(&folder) {
             warn!("persisting sync folder to settings.json failed: {err:#}");
         }
     }
@@ -4021,7 +4090,8 @@ async fn cmd_sync(folder: Option<PathBuf>, opts: SyncOptions) -> Result<()> {
     }
 
     println!("Sync running. Edit files here or in the browser — changes propagate.");
-    println!("Deleting a project/workspace in the browser archives its local folder under `_archived/`.");
+    println!("Deleting a project in the browser removes its files here. Restoring it from Trash brings them back.");
+    println!("Deleting a project folder or a frame's file here moves it to Trash for everyone in the workspace.");
     println!("Press Ctrl+C to stop.");
 
     let reason = (&mut shutdown).await;
@@ -4095,7 +4165,7 @@ fn cmd_config_set(key: &str, value: &str) -> Result<()> {
                     raw.canonicalize()
                 })
                 .with_context(|| format!("resolving {}", raw.display()))?;
-            statecraft_sync_core::settings::save_sync_folder(&folder)?;
+            statecraft_sync_core::settings::choose_sync_folder(&folder)?;
             println!("sync-folder = {}", folder.display());
             Ok(())
         }
@@ -4916,25 +4986,23 @@ async fn cmd_project_create(
     // the CLI, since the project is on the server and only the local mirror is
     // missing until the daemon catches up.
     if let Some(sync_root) = statecraft_sync_core::settings::load_sync_folder() {
-        let project_folder = statecraft_sync_core::folder_claims::project_folder_path(
-            &sync_root,
-            &ws.slug,
-            &created.slug,
-        );
-        if let Err(e) = statecraft_sync_core::serializer::seed_project_json(
-            &project_folder,
-            &created.id,
-            &created.slug,
-            trimmed_name,
-            goal,
-            description,
-            &ds.id,
-            framework,
-        ) {
-            tracing::warn!(
-                "Couldn't seed project.json at {}: {e:#}. Daemon's reconcile will populate it on the next pass.",
-                project_folder.display(),
-            );
+        let seeded =
+            link_new_project(&client, &sync_root, &ws.id, &ws.slug, &created.id, &created.slug)
+                .await
+                .and_then(|project_folder| {
+                    statecraft_sync_core::serializer::seed_project_json(
+                        &project_folder,
+                        &created.id,
+                        &created.slug,
+                        trimmed_name,
+                        goal,
+                        description,
+                        &ds.id,
+                        framework,
+                    )
+                });
+        if let Err(e) = seeded {
+            tracing::warn!("Couldn't make the project's folder: {e:#}. Sync makes it when it next runs.");
         }
     }
 
@@ -4943,6 +5011,84 @@ async fn cmd_project_create(
         trimmed_name, ws.slug, ws.slug, created.slug, created.id, framework, ds.slug
     );
     Ok(())
+}
+
+async fn cmd_project_import(
+    folder: &Path,
+    workspace_ref: &str,
+    design_system_ref: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    use statecraft_sync_core::{folder_links, project_import, settings};
+    let project = project_import::read(folder)?;
+    let name = name.unwrap_or(&project.name).trim();
+    if name.is_empty() {
+        bail!("--name cannot be empty");
+    }
+    let client = signed_in_client()?;
+    let ws = resolve_workspace_summary(&client, workspace_ref).await?;
+    let ds = resolve_design_system_row(&client, &ws.id, design_system_ref).await?;
+    let ds_framework = ds.framework.as_deref().unwrap_or("react");
+    if ds_framework != project.framework {
+        bail!(
+            "This project uses {}, and the design system `{}` uses {}. Choose a design system \
+             that uses {}.",
+            framework_name(&project.framework),
+            ds.slug,
+            framework_name(ds_framework),
+            framework_name(&project.framework),
+        );
+    }
+    let created = client
+        .create_project(
+            &ws.id,
+            name,
+            &project.goal,
+            &project.description,
+            &ds.id,
+            &project.body,
+            Some(&project.framework),
+        )
+        .await?;
+    if let Some(root) = settings::load_sync_folder() {
+        if let Err(err) = folder_links::mark_imported(&root, folder) {
+            tracing::warn!("The folder may be offered for import again: {err:#}");
+        }
+    }
+    println!(
+        "Imported \"{name}\" with {} frames as {}/{}.",
+        project.frames, ws.slug, created.slug
+    );
+    if !project.missing.is_empty() {
+        println!("These frame files were missing: {}.", project.missing.join(", "));
+    }
+    println!("Saved versions, images and frame positions do not come across.");
+    println!("The new project has its own folder. You can delete {}.", folder.display());
+    Ok(())
+}
+
+fn framework_name(framework: &str) -> &'static str {
+    if framework == "vue" { "Vue" } else { "React" }
+}
+
+/// Give a project its folder now, under the same rules as sync.
+async fn link_new_project(
+    client: &ConvexHttpClient,
+    sync_root: &Path,
+    workspace_id: &str,
+    workspace_slug: &str,
+    project_id: &str,
+    slug: &str,
+) -> Result<PathBuf> {
+    use statecraft_sync_core::folder_links::{FolderLinks, Wanted};
+    let server_id = client.server_id().await?;
+    let wanted = Wanted { project_id, workspace_id, workspace_slug, slug };
+    let mut links = FolderLinks::open(sync_root, &server_id)?;
+    links.link_new_workspace(workspace_id, workspace_slug)?;
+    links
+        .link_projects(&[wanted], None)?
+        .remove(project_id)
+        .with_context(|| format!("{slug:?} cannot be a folder name"))
 }
 
 async fn cmd_project_list(workspace_ref: Option<&str>) -> Result<()> {
@@ -5033,8 +5179,7 @@ async fn cmd_project_rm(project_ref: &str, yes: bool) -> Result<()> {
     let project = resolve_project_summary(&client, project_ref).await?;
 
     let prompt = format!(
-        "Delete project '{}' in workspace '{}'? This will remove all states, transitions, \
-         snapshots, and comments. Cannot be undone.",
+        "Move project '{}' in workspace '{}' to Trash? You can restore it.",
         project.name, project.workspace_slug
     );
     if !confirm_destructive(&prompt, yes)? {
@@ -5042,15 +5187,48 @@ async fn cmd_project_rm(project_ref: &str, yes: bool) -> Result<()> {
         std::process::exit(1);
     }
 
-    client.remove_project(&project.id).await?;
+    client.move_project_to_trash(&project.id).await?;
     println!(
-        "Deleted project {}/{}.",
-        project.workspace_slug, project.slug
+        "Moved {}/{} to Trash. To restore it, run `statecraft project restore {}`.",
+        project.workspace_slug, project.slug, project.id
     );
-    println!(
-        "Sync daemon will remove {}/{}/ on next pass.",
-        project.workspace_slug, project.slug
-    );
+    Ok(())
+}
+
+async fn cmd_project_trash(workspace_ref: Option<&str>) -> Result<()> {
+    let client = signed_in_client()?;
+    let workspaces = match workspace_ref {
+        Some(hint) => vec![resolve_workspace_summary(&client, hint).await?],
+        None => client.list_my_workspaces().await?,
+    };
+    let mut found = false;
+    for ws in &workspaces {
+        for p in client.list_trash(&ws.id).await? {
+            found = true;
+            println!("{}  {}  {}", p.id, ws.slug, p.name);
+        }
+    }
+    if !found {
+        println!("There is nothing in Trash.");
+    }
+    Ok(())
+}
+
+async fn cmd_project_restore(id: &str) -> Result<()> {
+    let result = signed_in_client()?.restore_project(id).await?;
+    if let Some(name) = result.blocked.first() {
+        bail!(
+            "\"{name}\" already has a pending edit. Revert or hand off that edit, then restore \
+             this one."
+        );
+    }
+    if result.gone > 0.0 {
+        bail!("This project was deleted for good.");
+    }
+    if result.restored == 0.0 {
+        bail!("This project is not in Trash.");
+    }
+    println!("Project restored.");
     Ok(())
 }
 
@@ -5327,14 +5505,15 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
                 .to_string(),
         )
     };
-    let project_folder = folder.join(&project.workspace_slug).join(&project.slug);
-    if !project_folder.exists() {
+    let Some(project_folder) =
+        statecraft_sync_core::folder_links::find_project_folder(&folder, &project.id)
+    else {
         unavailable(format!(
-            "project folder {} not found. Run `statecraft sync` and let the project \
-             materialise first.",
-            project_folder.display()
+            "{project_ref} has no folder in {}. Run `statecraft sync` and wait for the project \
+             to appear there.",
+            folder.display()
         ))
-    }
+    };
 
     // `read_states_on_disk` answers `Ok(vec![])` for an unreadable `_order.json`,
     // which is the right answer for the `_status.md` writer and exactly the
@@ -5479,18 +5658,9 @@ async fn resolve_project_design_system_slug(
         })
 }
 
-/// Force-push a project's local sync-folder state to the server. Recovery for a
-/// local doc that is ahead of Convex, most often after a burst of state edits
-/// whose merged update exceeded the per-write size limit and was dropped before
-/// the daemon learned to split it (see `SyncEngine::flush_pending`).
-///
-/// Spins a one-shot `SyncEngine`. `start` hydrates the doc from Convex, then
-/// reconciles newer local disk files on top (local wins, #189), so the doc
-/// becomes server history plus local edits. `push_full_state` then appends the
-/// whole doc as one idempotent CRDT update, bringing Convex level. Stops the
-/// engine before returning so the CLI process exits cleanly. Safe to re-run,
-/// and safe to run while the tray daemon is also watching the folder (both
-/// append CRDT-mergeable updates under the same session id).
+/// Send a project's edited files to the server now, and write the app's changes
+/// to the files. Says why if an edit cannot be sent. Safe to run again, and
+/// while the Mac app is syncing the same folder.
 async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
     let client = signed_in_client()?;
     let project = resolve_project_summary(&client, project_ref).await?;
@@ -5499,18 +5669,22 @@ async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
         "No sync folder configured. Run `statecraft sync <folder>` first so there are \
          local files to push.",
     )?;
-    let project_folder = folder.join(&project.workspace_slug).join(&project.slug);
-    if !project_folder.exists() {
+    // Opening the links also checks that the sync folder is the same one.
+    let server_id = client.server_id().await?;
+    drop(statecraft_sync_core::folder_links::FolderLinks::open(&folder, &server_id)?);
+    let Some(project_folder) =
+        statecraft_sync_core::folder_links::find_project_folder(&folder, &project.id)
+    else {
         bail!(
-            "Project folder {} not found — nothing local to resync. Run \
-             `statecraft sync` and let the project materialise first.",
-            project_folder.display()
+            "{project_ref} has no folder in {}, so there is nothing to send. Run \
+             `statecraft sync` and wait for the project to appear there.",
+            folder.display()
         );
-    }
+    };
 
     let session_id = session::load_or_create()?;
     if !json {
-        eprintln!("→ hydrating {project_ref} and reconciling local files…");
+        eprintln!("→ comparing {project_ref} with its files…");
     }
     let engine = SyncEngine::start(
         project.id.clone(),
@@ -5521,11 +5695,17 @@ async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
     .await
     .context("starting one-shot sync engine for resync")?;
 
-    let push_result = engine.push_full_state().await;
-    // Always stop the engine's background loops before returning, even if the
-    // push failed, so the process doesn't leave them running.
+    let pass = engine.sync_files().await;
+    let failed = engine.send_failures() > 0;
+    // Stop the engine before returning, so the process can end.
     engine.stop().await;
-    push_result.context("pushing local doc state to the server")?;
+    pass.context("writing the project's files")?;
+    if failed {
+        bail!(
+            "Some edits in {project_ref} could not be sent. They are still in the files. The \
+             reason is in the log above."
+        );
+    }
 
     if json {
         println!(
@@ -5536,7 +5716,7 @@ async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
             })
         );
     } else {
-        println!("✓ Resynced {project_ref} — local state pushed to the server.");
+        println!("✓ {project_ref} and its files match.");
     }
     Ok(())
 }
@@ -6192,17 +6372,15 @@ async fn cmd_component_edit(
     // output is a folder you're about to work in. The daemon adopts what it
     // finds; nothing here writes content it owns.
     if let Some(sync_root) = statecraft_sync_core::settings::load_sync_folder() {
-        let project_folder = statecraft_sync_core::folder_claims::project_folder_path(
+        let project_folder = link_new_project(
+            &client,
             &sync_root,
+            &ds.workspace_id,
             &ws_slug,
+            &created.project_id,
             &created.slug,
-        );
-        if let Err(e) = std::fs::create_dir_all(&project_folder) {
-            tracing::warn!(
-                "Couldn't create {}: {e:#}. The daemon will materialize it on the next pass.",
-                project_folder.display()
-            );
-        }
+        )
+        .await?;
         if let Err(e) = statecraft_sync_core::serializer::seed_component_json(
             &project_folder,
             &ds.id,
@@ -7312,7 +7490,7 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
     let workspace_id_for_wait = workspace_id.clone();
     let outcome = init_live(InitLiveArgs {
         client: &client,
-        workspace_id,
+        workspace_id: workspace_id.clone(),
         repo_root: repo_root.clone(),
         slug: args.slug,
         manifest: manifest_source,
@@ -7377,8 +7555,11 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
     // Otherwise fall back to the explanatory placeholder form.
     match statecraft_sync_core::settings::load_sync_folder() {
         Some(folder) => {
-            let status_path = folder
-                .join(&workspace_slug)
+            let status_path = statecraft_sync_core::folder_links::find_workspace_folder(
+                &folder,
+                &workspace_id,
+                &workspace_slug,
+            )
                 .join("_design-systems")
                 .join("_status.md");
             println!("  {}", status_path.display());
@@ -8233,6 +8414,14 @@ async fn resolve_project_summary(
             .find(|p| p.workspace_slug == ws && p.slug == ps)
         {
             return Ok(p.clone());
+        }
+        // A folder name, which differs from the slug when the name was in use.
+        if let Some(root) = statecraft_sync_core::settings::load_sync_folder() {
+            let folder = root.join(ws).join(ps);
+            let ids = statecraft_sync_core::serializer::read_folder_ids(&folder);
+            if let Some(p) = projects.iter().find(|p| ids.project_id.as_deref() == Some(&p.id)) {
+                return Ok(p.clone());
+            }
         }
     }
     anyhow::bail!(

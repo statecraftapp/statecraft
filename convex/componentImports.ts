@@ -30,7 +30,7 @@ import { action, internalMutation, internalQuery, mutation, query } from './_gen
 import type { QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import { requireServiceToken, normalizeBearer, peekServiceToken } from './serviceTokens';
+import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
@@ -57,11 +57,13 @@ import {
   listRunTurns,
   listWorkspaceRuns,
   patchRun,
+  requireProjectInRunWorkspace,
   requireRunOfKind,
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
+import { getLiveProject, liveComponentProject } from './lib/liveProject';
 
 // This module is the facade for `runs` rows with `kind: 'componentImport'`.
 // Function names are unchanged; every run id is checked to be this kind.
@@ -94,14 +96,7 @@ export async function findComponentProject(
   designSystemId: Id<'designSystems'>,
   componentName: string,
 ): Promise<Doc<'projects'> | null> {
-  return await ctx.db
-    .query('projects')
-    .withIndex('by_component', (q) =>
-      q
-        .eq('componentContext.designSystemId', designSystemId)
-        .eq('componentContext.componentName', componentName),
-    )
-    .first();
+  return await liveComponentProject(ctx, designSystemId, componentName);
 }
 
 /**
@@ -359,7 +354,7 @@ export const getById = query({
     if (!member) return null;
     // How many frames the component's project has, so a run that failed
     // can say whether it built anything.
-    const project = run.projectId ? await ctx.db.get(run.projectId) : null;
+    const project = run.projectId ? await getLiveProject(ctx, run.projectId) : null;
     return { ...run, frameCount: project?.statesCount ?? 0 };
   },
 });
@@ -409,7 +404,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
 
     // Same transition guard the outbound families use. A cancel that lands
@@ -460,7 +455,10 @@ export const update = mutation({
     if (patch.status !== undefined) merged.status = patch.status;
     if (patch.currentPhase !== undefined) merged.currentPhase = patch.currentPhase;
     if (patch.lastError !== undefined) merged.lastError = patch.lastError;
-    if (patch.projectId !== undefined) merged.projectId = patch.projectId;
+    if (patch.projectId !== undefined) {
+      await requireProjectInRunWorkspace(ctx, row, patch.projectId);
+      merged.projectId = patch.projectId;
+    }
     if (patch.componentSourcePath !== undefined) {
       merged.componentSourcePath = patch.componentSourcePath;
     }
@@ -490,7 +488,7 @@ export const appendTurn = mutation({
     ),
   },
   handler: async (ctx, { serviceToken, runId, turnIndex, role, content, kind }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     await requireRunOfKind(ctx, runId, KIND);
     await appendRunTurn(ctx, runId, { turnIndex, role, content, kind });
   },
@@ -499,7 +497,7 @@ export const appendTurn = mutation({
 export const getTurnsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireComponentScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     if (!(await getRunOfKind(ctx, runId, KIND))) return [];
     return listRunTurns(ctx, runId);
   },
@@ -508,7 +506,7 @@ export const getTurnsForRun = query({
 export const drainQueuedPrompts = mutation({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const { next, drained } = drainPrompts(run.queuedUserPrompts, Date.now());
     if (drained.length > 0) {
@@ -523,7 +521,7 @@ export const drainQueuedPrompts = mutation({
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireComponentScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await getRunOfKind(ctx, runId, KIND);
     if (!run) return { ...VANISHED_RUN_STATUS, attemptId: undefined, projectId: null };
     // `queuedCount` is required: the shared agent loop polls it to notice a
@@ -549,7 +547,7 @@ export const getRunStatus = query({
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireComponentScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     // Throw rather than return null: the shared loop's client types this as
@@ -597,7 +595,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireComponentScope(ctx, serviceToken);
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     // `toRepoRef` returns null for the folder arm, which is correct: a folder
     // design system is served over the #223 relay and needs no credential.
@@ -626,7 +624,7 @@ export const mintProjectForRun = mutation({
     ctx,
     { serviceToken, runId, name, goal, description, componentSourcePath },
   ) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (run.projectId) return { projectId: run.projectId };
 
@@ -689,6 +687,7 @@ export const mintProjectForRun = mutation({
         componentSourcePath: sourcePath!,
       },
     });
+    // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `agent:${runId}`);
     await patchRun(ctx, runId, KIND, {
@@ -703,12 +702,12 @@ export const mintProjectForRun = mutation({
 export const seedYjsForRun = mutation({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) {
       throwAppError('PRECONDITION', { resource: 'component-import', hint: 'no-project-yet' });
     }
-    const project = await ctx.db.get(run.projectId!);
+    const project = await getLiveProject(ctx, run.projectId!);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     if (await hasYjsRows(ctx, project!._id)) return { seeded: false };
     await insertSeedSnapshotRow(ctx, project!, '', `agent:${runId}`);
@@ -719,7 +718,7 @@ export const seedYjsForRun = mutation({
 export const appendYjsUpdate = mutation({
   args: { serviceToken: v.string(), runId: runIdArg, bytes: v.bytes() },
   handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) {
       throwAppError('PRECONDITION', { resource: 'component-import', hint: 'no-project-yet' });
@@ -736,7 +735,7 @@ export const appendYjsUpdate = mutation({
 export const flushProjectBody = mutation({
   args: { serviceToken: v.string(), runId: runIdArg, body: v.string() },
   handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return { flushed: false };
     await ctx.db.patch(run.projectId!, { ...summarizeBody(body), updatedAt: Date.now() });
@@ -747,7 +746,7 @@ export const flushProjectBody = mutation({
 export const listYjsIdsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireComponentScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return [];
     return readYjsIdsForProject(ctx, run.projectId!);
@@ -761,22 +760,12 @@ export const getYjsBytesForRun = query({
     ids: v.array(v.id('yjsUpdates')),
   },
   handler: async (ctx, { serviceToken, runId, ids }) => {
-    await requireComponentScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return [];
     return readYjsBytesForProject(ctx, run.projectId!, ids);
   },
 });
-
-// Shared read-side service-token guard (queries can't mutate lastUsedAt).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function requireComponentScope(ctx: any, serviceToken: string) {
-  const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-  if (!resolved.scopes.includes('journey:run')) {
-    throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-  }
-}
 
 // -----------------------------------------------------------------------------
 // Dev helpers (bypass user auth for `npx convex run` smoke tests).
@@ -910,6 +899,7 @@ export const createLocalEdit = mutation({
         componentSourcePath: sourcePath,
       },
     });
+    // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `cli:${member.userId}`);
     return { alreadyEditing: false as const, projectId, slug, sourcePathChanged: false };

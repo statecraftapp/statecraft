@@ -20,6 +20,7 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { existingFileInside } from '../pathInside.js';
 import { createAnthropic } from '../anthropicClient.js';
 import type { ConvexClientWrapper } from '../convexClient.js';
 import { log } from '../log.js';
@@ -496,7 +497,7 @@ function buildTools(args: BuildToolsArgs): PrSurveyTool[] {
       if (typeof input.path !== 'string') return 'path must be a string';
       const offset = input.offset ?? 0;
       try {
-        const abs = safeResolve(args.repoRoot, input.path);
+        const abs = existingFileInside(args.repoRoot, input.path);
         const stat = await fs.stat(abs);
         if (!stat.isFile()) return `Not a file: ${input.path}`;
         const buf = await fs.readFile(abs, 'utf8');
@@ -639,14 +640,6 @@ function buildTools(args: BuildToolsArgs): PrSurveyTool[] {
 }
 
 // -- Filesystem helpers (inlined; mirror the unexported helpers in tools.ts) --
-
-function safeResolve(repoRoot: string, rel: string): string {
-  const resolved = path.resolve(repoRoot, rel);
-  if (!resolved.startsWith(repoRoot + path.sep) && resolved !== repoRoot) {
-    throw new Error(`path escapes repo root: ${rel}`);
-  }
-  return resolved;
-}
 
 async function walkAndGlob(root: string, pattern: string): Promise<string[]> {
   const regex = globToRegex(pattern);

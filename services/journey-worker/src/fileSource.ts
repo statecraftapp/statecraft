@@ -10,7 +10,7 @@
 //
 //   - `LocalFsSource` (below) is the extract of today's logic, byte-for-byte
 //     the same tool output for github/local runs. It wraps `repoRoot`,
-//     `safeResolve`, the bounded glob walk, the MAX_* caps, and the
+//     the checks in `pathInside.ts`, the bounded glob walk, the MAX_* caps, and the
 //     `wrapUntrusted` presentation.
 //   - `RemoteSocketSource` (remoteSource.ts) turns each call into a relay
 //     frame the daemon answers, and answers list/glob locally from a manifest
@@ -24,6 +24,7 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { existingFileInside, safeResolve } from './pathInside.js';
 import { wrapUntrusted } from './untrusted.js';
 
 // Bounded so the agent can't accidentally drown its own context on a 50K-file
@@ -101,7 +102,7 @@ export class LocalFsSource implements FileSource {
 
   async readFile(relPath: string, offset = 0): Promise<string> {
     try {
-      const abs = safeResolve(this.repoRoot, relPath);
+      const abs = existingFileInside(this.repoRoot, relPath);
       const stat = await fs.stat(abs);
       if (!stat.isFile()) return `Not a file: ${relPath}`;
       const buf = await fs.readFile(abs, 'utf8');
@@ -163,7 +164,7 @@ export class LocalFsSource implements FileSource {
 
   async readRaw(relPath: string): Promise<string | null> {
     try {
-      const abs = safeResolve(this.repoRoot, relPath);
+      const abs = existingFileInside(this.repoRoot, relPath);
       const stat = await fs.stat(abs);
       if (!stat.isFile()) return null;
       return await fs.readFile(abs, 'utf8');
@@ -174,7 +175,7 @@ export class LocalFsSource implements FileSource {
 
   async exists(relPath: string): Promise<boolean> {
     try {
-      await fs.access(safeResolve(this.repoRoot, relPath));
+      existingFileInside(this.repoRoot, relPath);
       return true;
     } catch {
       return false;
@@ -187,14 +188,6 @@ export class LocalFsSource implements FileSource {
 }
 
 // ---- shared file-walking + glob helpers (moved verbatim from tools.ts) ----
-
-export function safeResolve(repoRoot: string, rel: string): string {
-  const resolved = path.resolve(repoRoot, rel);
-  if (!resolved.startsWith(repoRoot + path.sep) && resolved !== repoRoot) {
-    throw new Error(`path escapes repo root: ${rel}`);
-  }
-  return resolved;
-}
 
 /**
  * The most matches one listing collects. A listing that reaches it is cut

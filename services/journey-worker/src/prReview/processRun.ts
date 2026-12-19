@@ -57,6 +57,7 @@ import {
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 import { describeError } from '../errors.js';
 import { recordFailure } from '../failRun.js';
+import { fetchRunKey } from '../runKey.js';
 
 // How long we wait for every spawned child journey-import run to reach a
 // terminal state before declaring the PR-review run done with whatever
@@ -68,7 +69,6 @@ const CHILD_POLL_INTERVAL_MS = 2_000;
 export async function processPrReviewRun(args: {
   client: ConvexClientWrapper;
   serviceToken: string;
-  anthropicApiKey: string;
   workerName: string;
   run: ClaimedPrReviewRun;
   /**
@@ -80,7 +80,7 @@ export async function processPrReviewRun(args: {
    */
   setWaiting?: (waiting: boolean) => void;
 }): Promise<void> {
-  const { client, serviceToken, anthropicApiKey, workerName, run } = args;
+  const { client, serviceToken, workerName, run } = args;
   const setWaiting = args.setWaiting ?? (() => {});
   // Captured at claim time. Every write-side mutation threads this so
   // mid-flight writes get fenced if a newer push re-claims the row. See
@@ -140,24 +140,8 @@ export async function processPrReviewRun(args: {
     return;
   }
 
-  // BYO-key handoff: prefer the triggering user's stored Anthropic key for
-  // the survey. Children spawned later resolve their own override via the
-  // journey-import path. Falls back to the shared key on lookup failure.
-  let runApiKey = anthropicApiKey;
-  try {
-    const override = await client.getKeyOverrideForRun(
-      serviceToken,
-      run._id,
-    );
-    if (override) {
-      runApiKey = override;
-    }
-  } catch (err) {
-    log.error('pr-review byo key lookup failed (using shared key)', {
-      runId: run._id,
-      error: String(err),
-    });
-  }
+  // The run owner's own Anthropic key, or else the server's shared key.
+  const { apiKey: runApiKey } = await fetchRunKey(client, serviceToken, run._id);
 
   let prMetadata: PrMetadata;
   let diffText: string;
@@ -790,6 +774,7 @@ export async function processPrReviewRun(args: {
 
       const results = await client.getPrReviewChildJourneyImportProjects(
         serviceToken,
+        run._id,
         childRunIds.map((c) => c.childRunId),
       );
       const terminalCount = results.filter((r) => terminalStatuses.has(r.status)).length;

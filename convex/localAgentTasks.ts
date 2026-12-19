@@ -26,7 +26,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
 import { auth } from './auth';
-import { normalizeBearer, peekServiceToken, resolveServiceToken } from './serviceTokens';
+import { peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import {
   agentRunOutcome,
@@ -125,21 +125,11 @@ async function oldestOpenTask(ctx: QueryCtx, handoffId: Id<'localAgentHandoffs'>
 
 // ------------------------------------------------------------ worker side
 
-async function requireWorker(ctx: MutationCtx, serviceToken: string) {
-  const resolved = await resolveServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!resolved || resolved.scopes.length === 0) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-}
-
-async function peekWorker(ctx: QueryCtx, serviceToken: string) {
-  const row = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!row) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-}
-
 /** Is the model part of this run carried out by the user's coding agent? */
 export const workerHandoff = query({
   args: { serviceToken: v.string(), runId: v.id('runs') },
   handler: async (ctx, { serviceToken, runId }) => {
-    await peekWorker(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId);
     const handoff = await handoffServing(ctx, runId);
     return handoff ? { handoffId: handoff._id, agentName: handoff.agentName } : null;
   },
@@ -157,7 +147,7 @@ export const workerPublishTask = mutation({
     imageUrl: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireWorker(ctx, args.serviceToken);
+    await requireRunToken(ctx, args.serviceToken, args.runId);
     const handoff = await handoffServing(ctx, args.runId);
     if (!handoff) throwAppError('NOT_FOUND', { resource: 'run', message: 'This run is not handed to a coding agent.' });
     const stale = await ctx.db
@@ -187,9 +177,9 @@ export const workerPublishTask = mutation({
 export const workerPoll = query({
   args: { serviceToken: v.string(), taskId: v.id('localAgentTasks') },
   handler: async (ctx, { serviceToken, taskId }) => {
-    await peekWorker(ctx, serviceToken);
     const task = await ctx.db.get(taskId);
     if (!task) return null;
+    await peekRunToken(ctx, serviceToken, task.runId);
     const handoff = await ctx.db.get(task.handoffId);
     const calls = await ctx.db
       .query('localAgentToolCalls')
@@ -216,9 +206,11 @@ export const workerCompleteCall = mutation({
     isError: v.boolean(),
   },
   handler: async (ctx, { serviceToken, callId, result, isError }) => {
-    await requireWorker(ctx, serviceToken);
     const call = await ctx.db.get(callId);
-    if (!call || call.status === 'done') return;
+    const task = call ? await ctx.db.get(call.taskId) : null;
+    if (!call || !task) return;
+    await requireRunToken(ctx, serviceToken, task.runId);
+    if (call.status === 'done') return;
     await ctx.db.patch(callId, {
       status: 'done',
       result: result.slice(0, MAX_RESULT_CHARS),
@@ -234,9 +226,10 @@ export const workerEndTask = mutation({
     status: v.union(v.literal('finished'), v.literal('cancelled')),
   },
   handler: async (ctx, { serviceToken, taskId, status }) => {
-    await requireWorker(ctx, serviceToken);
     const task = await ctx.db.get(taskId);
-    if (!task || task.status !== 'open') return;
+    if (!task) return;
+    await requireRunToken(ctx, serviceToken, task.runId);
+    if (task.status !== 'open') return;
     await ctx.db.patch(taskId, { status, updatedAt: Date.now() });
   },
 });

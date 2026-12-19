@@ -6,6 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { ConvexHttpClient } from '../browserClient.js';
 import { anyApi } from '../server.js';
+import { SYNC_VERSION } from '../../../convex/lib/syncVersion.js';
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -89,7 +90,7 @@ test('full 163-module Statecraft backend boots on node:sqlite, signs in local-us
 
     const metas = (await client.query(
       anyApi.yjsUpdates.listIdsForProject,
-      { projectId: projId },
+      { projectId: projId, syncVersion: SYNC_VERSION },
     )) as unknown[];
     assert.equal(metas.length, 1);
   } finally {

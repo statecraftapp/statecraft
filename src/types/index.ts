@@ -88,6 +88,10 @@ export interface Comment {
      * every ordinary comment.
      */
     previewComponents?: string[];
+
+    /** Set on a comment from an imported project folder. A file can name any
+     *  author, so the name is shown as a claim. */
+    imported?: boolean;
 }
 
 export interface StickyNote {

@@ -785,6 +785,7 @@ async function resolveRefs(
   const projects = new Map<string, Doc<'projects'>>();
   await Promise.all(
     [...projectIds].map(async (id) => {
+      // includes-trash: the link opens a page that offers Restore.
       const p = await ctx.db.get(id);
       if (p) projects.set(id, p);
     }),

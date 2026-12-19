@@ -354,6 +354,7 @@ jobs:
           gh release create "$TAG" \
             --verify-tag \
             --title "Statecraft $TAG" \
+            --notes-file ../.github/release-notes.md \
             --generate-notes \
             Statecraft-macos-arm64.dmg \
             statecraft-darwin-arm64.tar.gz \

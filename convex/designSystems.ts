@@ -12,7 +12,7 @@ import {
   requireMembership,
   requireMembershipForUser,
 } from './workspaces';
-import { peekBearerToken, resolveBearerToken } from './workspaceApiTokens';
+import { peekBearerToken, requirePublishToken } from './workspaceApiTokens';
 import { deleteProjectCascade } from './projects';
 import { deleteMemberBuildFailures } from './lib/memberBuildFailures';
 import { throwAppError } from './lib/appErrors';
@@ -47,6 +47,7 @@ import {
 } from './lib/devServerAccess';
 import { queueRepoUpdate, repoUpdatesEnabled } from './lib/repoUpdate';
 import { repoSourceFromUrl } from './lib/repoUrl';
+import { checkoutRelativePath } from './lib/prReviewChildSource';
 import {
   BUNDLE_MAX_ASSET_COUNT,
   bundleByteLimits,
@@ -54,6 +55,7 @@ import {
   isLocalMode,
   overCap,
 } from './lib/operatorLimits';
+import { isLive } from './lib/liveProject';
 
 // Inverse of `slugify` for the cosmetic "display name" we stamp on a
 // CI-bootstrapped row when the manifest omits a top-level `name:`. Engineers
@@ -1250,8 +1252,7 @@ export const recordBuildStateViaToken = mutation({
     update: BUILD_STATE_UPDATE_SHAPE,
   },
   handler: async (ctx, { token, designSystemId, update }) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+    const resolved = await requirePublishToken(ctx, token, designSystemId);
     const row = await ctx.db.get(designSystemId);
     if (!row) return;
     if (row.workspaceId !== resolved.workspaceId) {
@@ -1344,6 +1345,7 @@ export const remove = mutation({
       throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-delete' });
     }
 
+    // includes-trash: Trash still uses these.
     const projects = await ctx.db
       .query('projects')
       .withIndex('by_workspace', (q) => q.eq('workspaceId', row.workspaceId))
@@ -1360,7 +1362,7 @@ export const remove = mutation({
     if (referencing.length > 0) {
       const names = referencing
         .slice(0, 3)
-        .map((p) => `"${p.name}"`)
+        .map((p) => (isLive(p) ? `"${p.name}"` : `"${p.name}" (in Trash)`))
         .join(', ');
       const suffix = referencing.length > 3 ? ` and ${referencing.length - 3} more` : '';
       throwAppError('CONFLICT', {
@@ -1858,8 +1860,7 @@ export const publishLocalBundle = mutation({
 export const generateBundleUploadUrlsViaToken = mutation({
   args: { token: v.string() },
   handler: async (ctx, { token }) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+    const resolved = await requirePublishToken(ctx, token);
     await requireMembershipForUser(
       ctx,
       resolved.workspaceId,
@@ -1878,8 +1879,7 @@ export const generateBundleUploadUrlsViaToken = mutation({
 export const generateBundleAssetUploadUrlsViaToken = mutation({
   args: { token: v.string(), count: v.number() },
   handler: async (ctx, { token, count }) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+    const resolved = await requirePublishToken(ctx, token);
     await requireMembershipForUser(
       ctx,
       resolved.workspaceId,
@@ -1942,11 +1942,10 @@ export const publishLocalBundleViaToken = mutation({
       }
     };
 
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) {
+    const resolved = await requirePublishToken(ctx, token, designSystemId).catch(async (err: unknown) => {
       await cleanupNew();
-      throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
-    }
+      throw err;
+    });
 
     const row = await ctx.db.get(designSystemId);
     if (!row) {
@@ -2334,8 +2333,9 @@ export const pushLiveManifest = mutation({
   },
   handler: async (
     ctx,
-    { designSystemId, yaml, manifestYaml, bundleExports, hasFrame, manifestPath },
+    { designSystemId, yaml, manifestYaml, bundleExports, hasFrame, manifestPath: rawManifestPath },
   ) => {
+    const manifestPath = cleanManifestPath(rawManifestPath);
     const row = await ctx.db.get(designSystemId);
     if (!row) {
       throwAppError('NOT_FOUND', { resource: 'design-system' });
@@ -2448,11 +2448,10 @@ export const publishLiveBundleViaToken = mutation({
       }
     };
 
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) {
+    const resolved = await requirePublishToken(ctx, token, designSystemId).catch(async (err: unknown) => {
       await cleanupNew();
-      throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
-    }
+      throw err;
+    });
 
     const row = await ctx.db.get(designSystemId);
     if (!row) {
@@ -2664,11 +2663,10 @@ export const publishLiveManifestViaToken = mutation({
       }
     };
 
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) {
+    const resolved = await requirePublishToken(ctx, token, designSystemId).catch(async (err: unknown) => {
       await cleanupNew();
-      throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
-    }
+      throw err;
+    });
 
     const row = await ctx.db.get(designSystemId);
     if (!row) {
@@ -2681,26 +2679,6 @@ export const publishLiveManifestViaToken = mutation({
       throwAppError('TOKEN_INVALID', {
         hint: 'wrong-workspace',
         message: `Design system '${row.slug}' is not in this token's workspace`,
-      });
-    }
-
-    // PR-review v2 token-scope binding. Tokens minted by
-    // `prReviewRuns._mintEphemeralPublishTokenFromHttp` carry a
-    // `boundDesignSystemId` field tying them to exactly one ephemeral DS row.
-    // Enforce here so a leaked ephemeral token can republish that row and
-    // nothing else; canonical DS rows and other ephemerals are safe. Tokens
-    // without the field set (canonical CI publishes via the customer's
-    // STATECRAFT_TOKEN) keep the same workspace-scoped behaviour as before.
-    const tokenRow = await ctx.db.get(resolved.tokenId);
-    if (!tokenRow?.scopes?.includes('bundle:publish')) {
-      await cleanupNew();
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:bundle:publish' });
-    }
-    if (tokenRow.boundDesignSystemId && tokenRow.boundDesignSystemId !== designSystemId) {
-      await cleanupNew();
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-design-system',
-        message: `Token is bound to design system ${tokenRow.boundDesignSystemId} — refusing to publish to ${designSystemId}`,
       });
     }
 
@@ -2877,12 +2855,10 @@ export const updateManifestViaToken = mutation({
   },
   handler: async (
     ctx,
-    { token, designSystemId, yaml, manifestYaml, bundleExports, packageExports, hasFrame, manifestPath },
+    { token, designSystemId, yaml, manifestYaml, bundleExports, packageExports, hasFrame, manifestPath: rawManifestPath },
   ) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) {
-      throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
-    }
+    const manifestPath = cleanManifestPath(rawManifestPath);
+    const resolved = await requirePublishToken(ctx, token, designSystemId);
 
     const row = await ctx.db.get(designSystemId);
     if (!row) {
@@ -3021,15 +2997,8 @@ export const bootstrapDesignSystemForToken = mutation({
     name: v.optional(v.string()),
   },
   handler: async (ctx, { token, slug, yaml, manifestYaml, framework, name }) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) {
-      throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
-    }
-    const tokenRow = await ctx.db.get(resolved.tokenId);
-    if (!tokenRow?.scopes?.includes('bundle:publish')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:bundle:publish' });
-    }
-    if (tokenRow.boundDesignSystemId) {
+    const resolved = await requirePublishToken(ctx, token);
+    if ((await ctx.db.get(resolved.tokenId))?.boundDesignSystemId) {
       throwAppError('TOKEN_INVALID', {
         hint: 'bound-to-existing-ds',
         message: 'Token is bound to an existing design system — cannot bootstrap a new one.',
@@ -3244,6 +3213,23 @@ function sameRepo(a: RepoSource | undefined, b: RepoSource): boolean {
 }
 
 /**
+ * The manifest's path in its repository. A server joins it to a clone to read
+ * or write the manifest, so one that leads outside the clone is refused.
+ */
+function cleanManifestPath(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const rel = checkoutRelativePath(raw);
+  if (rel === null) {
+    throwAppError('VALIDATION', {
+      resource: 'design-system',
+      hint: 'manifest-path-outside-repo',
+      message: 'The manifest path must be inside the repository.',
+    });
+  }
+  return rel;
+}
+
+/**
  * Make the manifest's `repo:` block the design system's repository, and fetch
  * it when it changed. With no block, a repository the manifest set earlier
  * stays, but the editor may change it again.
@@ -3253,8 +3239,9 @@ async function applyManifestRepo(
   row: Doc<'designSystems'>,
   userId: Id<'users'>,
   repo: { url: string; branch?: string } | null,
-  manifestPath: string | undefined,
+  rawManifestPath: string | undefined,
 ): Promise<void> {
+  const manifestPath = cleanManifestPath(rawManifestPath);
   if (!repo) {
     if (row.repoSourceFromManifest) await ctx.db.patch(row._id, { repoSourceFromManifest: undefined });
     return;
@@ -3294,17 +3281,16 @@ export const setRepoFromManifestViaToken = mutation({
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, { token, designSystemId, repo, manifestPath }) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+    const resolved = await requirePublishToken(ctx, token, designSystemId);
     const row = await ctx.db.get(designSystemId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    if (row!.workspaceId !== resolved!.workspaceId) {
+    if (row!.workspaceId !== resolved.workspaceId) {
       throwAppError('TOKEN_INVALID', {
         hint: 'wrong-workspace',
         message: `Design system '${row!.slug}' is not in this token's workspace`,
       });
     }
-    await requireMembershipForUser(ctx, row!.workspaceId, resolved!.userId, 'editor');
-    await applyManifestRepo(ctx, row!, resolved!.userId, repo, manifestPath);
+    await requireMembershipForUser(ctx, row!.workspaceId, resolved.userId, 'editor');
+    await applyManifestRepo(ctx, row!, resolved.userId, repo, manifestPath);
   },
 });

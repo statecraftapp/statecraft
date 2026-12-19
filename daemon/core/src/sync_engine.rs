@@ -1,38 +1,33 @@
 //! Per-project sync engine.
 //!
 //! Uses HTTP polling of `listIdsForProject`, backing off from `POLL_MIN_MS` to
-//! `POLL_MAX_MS` while idle. Local Y.Doc updates are
-//! batched and flushed to `yjsUpdates.append`.
+//! `POLL_MAX_MS` while idle. The document only changes when the server sends a
+//! change. Edits in the files go to the server with `sync.applyEdits`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, Notify};
-use tokio::time::{sleep, Instant};
+use tokio::time::sleep;
 use tracing::{error, info, warn};
 use yrs::updates::decoder::Decode;
-use yrs::updates::encoder::Encode;
-use yrs::{merge_updates_v1, Array, Doc, ReadTxn, StateVector, Transact, Update};
+use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use crate::convex_client::{
     ConvexHttpClient, QueryWakeSubscription, StateRenderParseErrorPayload, UpdateMeta,
 };
 use crate::locks::lock_recover;
-use crate::serializer::{
-    adopt_orphans_from_disk, apply_meta_from_disk, apply_state_code_from_disk,
-    apply_states_order_from_disk, apply_sticky_notes_from_disk, apply_transitions_from_disk,
-    doc_source_slugs, read_sync_baseline_ms,
-    reconcile_offline_deletions, scan_source_slugs_with_mtime, write_ydoc_to_folder,
-};
+use crate::project_files::{self, has_all, HashCache, Matched};
+use crate::serializer::{read_sync_state_manifest, write_matched, SyncStateManifest};
 use crate::state_status::{
-    validate_and_write_status_file, RuntimeStatusSnapshot, StateValidationResult,
+    validate_for_status_file, write_status_file, RuntimeStatusSnapshot, StateValidationResult,
 };
-use crate::yjs_schema::{get_states, get_transitions, ORIGIN_REMOTE, ORIGIN_SEED};
+use crate::yjs_schema::ORIGIN_REMOTE;
 
 const POLL_MIN_MS: u64 = 2_000;
 // Idle cap for the yjs poll. A teammate's edit reaches this folder within this
@@ -41,7 +36,6 @@ const POLL_MIN_MS: u64 = 2_000;
 const POLL_MAX_MS: u64 = 10_000;
 // After this many consecutive empty polls, double the interval (up to the cap).
 const BACKOFF_AFTER_EMPTY: u32 = 3;
-const FLUSH_MS: u64 = 150;
 const DISK_DEBOUNCE_MS: u64 = 200;
 // Disk-rescan safety net cadence. A low-frequency backstop (issue #178): if
 // the filesystem watcher silently stalls, this loop still re-ingests on-disk
@@ -61,23 +55,17 @@ const RUNTIME_POLL_MIN_MS: u64 = 3_000;
 // changes.
 const RUNTIME_POLL_MAX_MS: u64 = 10_000;
 const RUNTIME_POLL_BACKOFF_AFTER_QUIET: u32 = 3;
-const ECHO_WINDOW_MS: u64 = 800;
 // attendance rows go stale at 60s on the server. We ping at 45s, comfortably
 // under that window so the workspace "Synced" indicator (daemonsForProject /
 // daemonsForWorkspace) stays lit. The park tier stops this loop for idle
 // projects.
 const PRESENCE_PING_MS: u64 = 45_000;
-// Max byte budget for a single `yjsUpdates:append`. With the MIT SQLite engine
-// unconstrained by a 1 MiB document ceiling, batches up to 8 MiB flush in a
-// single append (paired with `MAX_ROW_BYTES = 12 MiB` in `convex/lib/yjsLog.ts`).
-const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
-// Flush-retry backstop cadence. The flush loop only runs when the observer
-// pokes it on a doc change, so a swallowed append failure with no later edit
-// would never retry. This timer re-pokes while `pending` is non-empty,
-// starting tight (recover from a transient blip within ~2s) and backing off
-// toward the poll cap during a sustained outage. Mirrors POLL_MIN/MAX_MS.
-const FLUSH_RETRY_MIN_MS: u64 = 2_000;
-const FLUSH_RETRY_MAX_MS: u64 = 30_000;
+// Most bytes and edits to send in 1 call. The server accepts 1,000 edits.
+const MAX_SEND_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SEND_EDITS: usize = 500;
+// How long to wait before sending again after a failure. Doubles each time.
+const RETRY_MIN_MS: u64 = 2_000;
+const RETRY_MAX_MS: u64 = 30_000;
 // Park idle projects. The daemon runs a sync engine for every accessible
 // project. After a project sees no doc activity (no local edit ingested, no
 // remote update pulled) for `PARK_AFTER_MS`, its loops go dormant. Presence
@@ -90,8 +78,6 @@ const PARK_AFTER_MS: u64 = 5 * 60_000;
 // so a remote edit is noticed and un-parks the engine.
 const PARK_POLL_MS: u64 = 20_000;
 
-pub type WrittenPaths = Arc<Mutex<Vec<(Instant, PathBuf)>>>;
-
 pub struct SyncEngine {
     pub project_id: String,
     pub project_folder: PathBuf,
@@ -103,8 +89,6 @@ pub struct SyncEngine {
     /// Used as the `since` lower bound on future `listIdsForProject` calls so
     /// idle polls are indexed range scans that touch zero rows.
     last_creation_time: Arc<Mutex<Option<f64>>>,
-    pending: Arc<Mutex<Vec<Vec<u8>>>>,
-    written_paths: WrittenPaths,
     /// Canvas-side render status fetched from Convex by the runtime poll
     /// loop. The validate loop reads this snapshot every cycle so disk
     /// triggers (no fresh poll) still merge in the latest known runtime
@@ -116,18 +100,10 @@ pub struct SyncEngine {
     /// loop waits on this so it terminates on `stop()`, before reconcile
     /// archives a removed project's folder, rather than racing the move.
     stop_notify: Arc<Notify>,
-    /// Epoch-ms of the last successful `write_to_disk`. The rescan backstop
-    /// only re-ingests on-disk files whose mtime is *newer* than this, so it
-    /// never reverts a remote edit that's reached the doc but not yet been
-    /// flushed to disk (the ~200ms disk-debounce window). Only genuine
-    /// external edits, whose mtime postdates our own last write, are applied.
-    last_disk_write_ms: Arc<AtomicU64>,
-    /// Consecutive `flush_pending` failures (an append rejected, or the network
-    /// down). `0` = healthy. Surfaced in `_status.md` so a local doc that's
-    /// ahead of Convex shows as degraded instead of cleanly synced, and read by
-    /// the tray's "Sync now" to decide whether a project needs a full-state
-    /// re-push. The flush-retry backstop keeps trying until `pending` drains.
-    flush_failures: Arc<AtomicU64>,
+    /// How many times in a row sending edits has failed. Shown in `_status.md`.
+    send_failures: AtomicU64,
+    /// Asks for another pass over the files.
+    disk_tx: mpsc::Sender<()>,
     /// Last parse status pushed to Convex per `stateId`, so
     /// `push_parse_results_to_convex` can skip re-reporting an unchanged
     /// result. The validate loop re-parses every state on each cycle (fired
@@ -145,7 +121,6 @@ pub struct SyncEngine {
     last_activity: Arc<AtomicU64>,
     hydrated: Arc<AtomicBool>,
     yjs_room_active: Arc<AtomicBool>,
-    yjs_room_tx: mpsc::Sender<Vec<u8>>,
     /// The Yjs log generation (oldest row id) this doc was built from. Sent
     /// with appends and room auth, so the server can refuse a doc built before
     /// a reset (`rebaseFramework`).
@@ -154,7 +129,29 @@ pub struct SyncEngine {
     /// old content and must never be merged again: syncing stops and the
     /// daemon restarts the engine (see [`SyncEngine::needs_restart`]).
     generation_stale: Arc<AtomicBool>,
+    /// A write was skipped because syncing was paused. Done when it resumes.
+    write_skipped: AtomicBool,
+    /// Held for a whole pass over the files. See [`SyncEngine::sync_files`].
+    files: tokio::sync::Mutex<Files>,
+    /// What `_status.md` says about the files, besides errors in the code.
+    notes: Mutex<Vec<String>>,
+    missing: Mutex<MissingFrames>,
+    /// Held while `_status.md` is written, so that nothing is written after
+    /// `stop` returns.
+    stopped: Mutex<bool>,
 }
+
+#[derive(Default)]
+struct Files {
+    record: Option<Matched>,
+    hashes: HashCache,
+    /// The changes that the last reply from `sync.applyEdits` includes. Nothing
+    /// is written until the document has them.
+    waiting_for: Option<StateVector>,
+}
+
+/// Frames whose files are gone, with the file and when that was first seen.
+type MissingFrames = HashMap<String, (String, Instant)>;
 
 /// Milliseconds since the Unix epoch (`0` if the clock is before it).
 fn epoch_ms() -> u64 {
@@ -162,83 +159,6 @@ fn epoch_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// File mtime in epoch milliseconds, `0` when the timestamp can't be read
-/// (missing file / unreadable). Mirrors the conversion in
-/// `serializer::scan_source_slugs_with_mtime` so the rescan's order-file gate
-/// compares against `last_disk_write_ms` on the same scale (#189).
-fn file_mtime_ms(path: &std::path::Path) -> u64 {
-    std::fs::metadata(path)
-        .and_then(|md| md.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// How many updates from the front of `pending` to merge into the next append,
-/// greedily filling up to `max_bytes` (budgeted by the sum of update lengths,
-/// a safe upper bound on the merged size). Always returns at least 1 for a
-/// non-empty slice: a single update can't be split, so an over-budget update
-/// is appended alone (and surfaces the clearest error if it's genuinely too
-/// big for one Convex document). Returns 0 only for an empty slice.
-/// Lock the outbound update queue, treating a poisoned lock as a possible
-/// *loss* of updates.
-///
-/// `pending` is the one mutex here where recovery is not the whole story. Its
-/// contents cannot be structurally corrupt, since `push` and `drain` on a
-/// `Vec<Vec<u8>>` always leave a valid `Vec`, but a `drain` interrupted by a
-/// panic may have taken updates that were never sent. We cannot tell which, so
-/// we assume the worst and bump `flush_failures`, which routes into the existing
-/// repair path: `sync_now` force-pushes full state for any engine with failures,
-/// and a full-state push is the CRDT-correct answer to a possibly-lost delta.
-///
-/// Cheap on the happy path: `is_poisoned` is a relaxed atomic load.
-fn lock_pending<'a>(
-    pending: &'a Mutex<Vec<Vec<u8>>>,
-    flush_failures: &AtomicU64,
-) -> std::sync::MutexGuard<'a, Vec<Vec<u8>>> {
-    if pending.is_poisoned() {
-        warn!(
-            "[sync] outbound queue lock was poisoned — assuming updates may have been \
-             lost and scheduling a full-state push"
-        );
-        flush_failures.fetch_add(1, Ordering::Relaxed);
-    }
-    lock_recover(pending)
-}
-
-fn append_batch_len(pending: &[Vec<u8>], max_bytes: usize) -> usize {
-    let mut budget: usize = 0;
-    let mut count: usize = 0;
-    for upd in pending {
-        if count > 0 && budget + upd.len() > max_bytes {
-            break;
-        }
-        budget += upd.len();
-        count += 1;
-    }
-    count
-}
-
-/// The doc's state and transition counts, ridden along on every append
-/// (issue #288) so the denormalised Home-list numbers on the `projects` row
-/// track what the daemon actually wrote.
-///
-/// **Materialises the root containers before opening the read tx, and that
-/// ordering is the whole function.** `get_states` is `get_or_insert_array`,
-/// whose `transact_mut()` argument is evaluated unconditionally — even when
-/// the container already exists — and that takes the doc store's write lock.
-/// The lock is not reentrant, so calling it while an outer `doc.transact()`
-/// read guard is alive blocks the thread on itself and never returns. Same
-/// rule, same reason, as `serializer::write_ydoc_to_folder`; having it in one
-/// function is what makes it testable.
-fn doc_counts(doc: &Doc) -> (u32, u32) {
-    let states = get_states(doc);
-    let transitions = get_transitions(doc);
-    let txn = doc.transact();
-    (states.len(&txn), transitions.len(&txn))
 }
 
 impl SyncEngine {
@@ -249,6 +169,7 @@ impl SyncEngine {
         session_id: String,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&project_folder)?;
+        project_files::put_back(&project_folder)?;
         // yrs defaults to OffsetKind::Bytes (UTF-8); we override to Utf16 so
         // Text indices match the browser's JS Yjs semantics and the
         // UTF-16-based diff in serializer::apply_text_diff.
@@ -262,69 +183,24 @@ impl SyncEngine {
         // project, and so stop_all can leave them all with a single mutation.
         let client_id = session_id;
         let applied_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let pending: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
-        let written_paths: WrittenPaths = Arc::new(Mutex::new(Vec::new()));
         // F5 activity clock, bumped by the update observer on every doc change.
         let last_activity: Arc<AtomicU64> = Arc::new(AtomicU64::new(epoch_ms()));
-        // Constructed here rather than inline in the struct literal below so the
-        // update observer can share it. See `lock_pending`.
-        let flush_failures: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
-
-        let (flush_tx, mut flush_rx) = mpsc::channel::<()>(32);
         let (disk_tx, mut disk_rx) = mpsc::channel::<()>(32);
         let (validate_tx, mut validate_rx) = mpsc::channel::<()>(32);
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
-        let (yjs_room_tx, yjs_room_rx) = mpsc::channel::<Vec<u8>>(64);
         let yjs_room_active = Arc::new(AtomicBool::new(false));
         let generation: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let generation_stale = Arc::new(AtomicBool::new(false));
 
-        // Hook the doc's update observer to batch outgoing updates and
-        // schedule disk writes.
-        let pending_clone = Arc::clone(&pending);
-        let flush_failures_observer = Arc::clone(&flush_failures);
-        let flush_tx_clone = flush_tx.clone();
+        // Write the files after each change to the document.
         let disk_tx_clone = disk_tx.clone();
         let last_activity_observer = Arc::clone(&last_activity);
         let observer_project_id = project_id.clone();
         let update_sub = doc
-            .observe_update_v1(move |_tx, e| {
-                // Any doc update, whether a local edit ingested from disk, an
-                // in-app write, or a remote row applied, counts as activity for
-                // F5 parking. Bump unconditionally so a parked project wakes on
-                // the first change of any kind.
+            .observe_update_v1(move |_, _| {
+                // A parked project wakes on the first change.
                 last_activity_observer.store(epoch_ms(), Ordering::Relaxed);
-                // e.origin is Option<&Origin>. Skip remote/seed echoes for
-                // the outgoing queue but always ping the disk writer.
-                let origin_bytes = _tx
-                    .origin()
-                    .map(|o| o.as_ref().to_vec())
-                    .unwrap_or_default();
-                let is_remote = origin_bytes == ORIGIN_REMOTE || origin_bytes == ORIGIN_SEED;
-                tracing::debug!(
-                    "[observer] update {} bytes, origin={:?}, is_remote={}",
-                    e.update.len(),
-                    String::from_utf8_lossy(&origin_bytes),
-                    is_remote,
-                );
-                if !is_remote {
-                    lock_pending(&pending_clone, &flush_failures_observer).push(e.update.clone());
-                    // These channels carry a wake-up ping rather than the
-                    // payload, which lives in `pending` and the doc. A `Full`
-                    // error means a ping is already queued and the loop will
-                    // drain everything anyway: benign backpressure, and common
-                    // during the initial seed burst. Only `Closed` means the
-                    // receiving loop is gone and updates have stopped, which is
-                    // the issue #178 silent-stall signal worth warning on.
-                    if let Err(TrySendError::Closed(())) = flush_tx_clone.try_send(()) {
-                        tracing::warn!(
-                            "[observer:{}] flush channel closed — outgoing updates have stopped",
-                            observer_project_id,
-                        );
-                    }
-                }
-                // Same: `Full` is benign (a write is already pending and
-                // coalesces every change); `Closed` means the disk loop died and
+                // `Full` is harmless: a pass is already waiting. `Closed` means the disk loop died and
                 // the folder has silently stopped syncing — the #178 stall path.
                 if let Err(TrySendError::Closed(())) = disk_tx_clone.try_send(()) {
                     tracing::warn!(
@@ -349,31 +225,23 @@ impl SyncEngine {
             client_id: client_id.clone(),
             applied_ids: Arc::clone(&applied_ids),
             last_creation_time: Arc::new(Mutex::new(None)),
-            pending: Arc::clone(&pending),
-            written_paths: Arc::clone(&written_paths),
             runtime_status: Arc::new(Mutex::new(RuntimeStatusSnapshot::default())),
             stop_tx,
             stop_notify: Arc::new(Notify::new()),
-            last_disk_write_ms: Arc::new(AtomicU64::new(0)),
-            flush_failures: Arc::clone(&flush_failures),
+            send_failures: AtomicU64::new(0),
+            disk_tx,
             last_pushed_parse: Arc::new(Mutex::new(HashMap::new())),
             last_activity: Arc::clone(&last_activity),
             hydrated: Arc::new(AtomicBool::new(false)),
             yjs_room_active: Arc::clone(&yjs_room_active),
-            yjs_room_tx,
             generation: Arc::clone(&generation),
             generation_stale: Arc::clone(&generation_stale),
+            write_skipped: AtomicBool::new(false),
+            files: tokio::sync::Mutex::default(),
+            notes: Mutex::default(),
+            missing: Mutex::default(),
+            stopped: Mutex::new(false),
         });
-        // The flush-retry backstop (spawned below) re-pokes the flush loop
-        // while `pending` is non-empty, so clone a sender for it before the
-        // top-level handles are dropped.
-        let flush_tx_retry = flush_tx.clone();
-        // flush_tx / disk_tx fall out of scope here. The observer holds its
-        // own clones (leaked via mem::forget above) so the channels stay
-        // open for the spawned receivers below. validate_tx is kept alive
-        // by the disk loop's clone (below).
-        let _ = (flush_tx, disk_tx);
-
         // Initial sync: pull everything, apply, materialize. If the
         // yjsUpdates table is empty (CLI-created project that no
         // browser client has opened yet), seed it server-side from the
@@ -412,53 +280,7 @@ impl SyncEngine {
                 }
             }
         }
-        // Startup reconcile (#189). The doc has just been hydrated from Convex.
-        // Rather than blindly writing it to disk (cloud-wins, which silently
-        // clobbered newer local files and resurrected local deletions on every
-        // restart-to-recover), reconcile disk against the doc using the
-        // persisted baseline so local work made while the daemon was down wins:
-        //
-        //   1. Load the baseline (epoch-ms of our last disk write) so "newer
-        //      than our last write" is meaningful across restarts. Defaults to
-        //      0 on a missing/old manifest, so everything looks newer and gets
-        //      re-ingested (idempotent when disk == doc), the safe direction.
-        //   2. Adopt never-synced orphan files (issue #178) so the write below
-        //      doesn't archive them away as "removed".
-        //   3. Reconcile offline *deletions*: a previously-synced slug now
-        //      missing from disk is dropped from `_order.json`. Startup-only:
-        //      file-absence is a delete signal only when nothing is mid-write.
-        //   4. Rescan: re-apply files edited after the baseline (local wins) and
-        //      re-apply `_order.json` incl. the just-pruned deletions. `false`
-        //      suppresses the "watcher may have stalled" warning, since a cold
-        //      start finding offline edits is expected, not a stall.
-        //   5. Write the reconciled doc to disk (stamps a fresh baseline).
-        //
-        // Conflict policy: the newer local copy wins. This is a single-user
-        // tool, so the user's last local edit is what they expect to keep, and
-        // any overwritten cloud revision is preserved as immutable
-        // projectSnapshots and agent-turn version checkpoints.
-        engine
-            .last_disk_write_ms
-            .store(read_sync_baseline_ms(&engine.project_folder), Ordering::Relaxed);
-        if let Err(err) = adopt_orphans_from_disk(&engine.doc, &engine.project_folder) {
-            warn!(
-                "[sync:{}] orphan adoption failed: {err:#}",
-                engine.project_id
-            );
-        }
-        match reconcile_offline_deletions(&engine.project_folder) {
-            Ok(n) if n > 0 => info!(
-                "[sync:{}] startup reconcile dropped {n} offline deletion(s)",
-                engine.project_id
-            ),
-            Ok(_) => {}
-            Err(err) => warn!(
-                "[sync:{}] offline-deletion reconcile failed: {err:#}",
-                engine.project_id
-            ),
-        }
-        engine.rescan_disk_inner(false);
-        engine.write_to_disk().context("initial disk write")?;
+        engine.sync_files().await.context("first pass over the files")?;
         // The initial `_status.md` write is *scheduled*, not awaited. See the
         // ping just after the validate loop is spawned. It is two per-state
         // serial loops (a `node` spawn each, then a Convex mutation each, none
@@ -559,6 +381,7 @@ impl SyncEngine {
         // Native binary Yjs room stream (`WS /api/yjs/<project_id>`): exchanges
         // raw Yjs v1 state-vector diffs (`0x01`) and updates (`0x02`) in `<5ms`
         // without base64 JSON encoding.
+        let server_behind = Arc::new(Notify::new());
         engine.client.spawn_yjs_room_client(
             engine.project_id.clone(),
             engine.client_id.clone(),
@@ -567,7 +390,7 @@ impl SyncEngine {
             Arc::clone(&engine.yjs_room_active),
             Arc::clone(&engine.generation),
             Arc::clone(&engine.generation_stale),
-            yjs_room_rx,
+            Arc::clone(&server_behind),
             Arc::clone(&engine.stop_notify),
         );
 
@@ -582,6 +405,7 @@ impl SyncEngine {
                     path: "yjsUpdates:latestWatermarkForProject".to_string(),
                     args: serde_json::json!({
                         "projectId": engine.project_id,
+                        "syncVersion": crate::convex_client::SYNC_VERSION,
                     }),
                     wake: Arc::clone(&yjs_wake),
                 },
@@ -651,26 +475,7 @@ impl SyncEngine {
             }
         });
 
-        // Flush loop: debounce rapid local updates, merge, append.
-        let flush_engine = Arc::clone(&engine);
-        tokio::spawn(async move {
-            loop {
-                match flush_rx.recv().await {
-                    Some(_) => {
-                        sleep(Duration::from_millis(FLUSH_MS)).await;
-                        // drain any further pokes that arrived during the sleep.
-                        while flush_rx.try_recv().is_ok() {}
-                        if let Err(err) = flush_engine.flush_pending().await {
-                            warn!("[sync:{}] flush error: {err:#}", flush_engine.project_id);
-                        }
-                    }
-                    None => break,
-                }
-            }
-        });
-
-        // Disk loop: debounce and rewrite folder on local or remote changes.
-        // After every successful rewrite, ping the validate loop so the
+        // Disk loop: debounce, then send and write files. After every pass, ping the validate loop so the
         // _status.md gets refreshed too.
         let disk_engine = Arc::clone(&engine);
         let validate_tx_for_disk = validate_tx.clone();
@@ -680,7 +485,7 @@ impl SyncEngine {
                     Some(_) => {
                         sleep(Duration::from_millis(DISK_DEBOUNCE_MS)).await;
                         while disk_rx.try_recv().is_ok() {}
-                        match disk_engine.write_to_disk() {
+                        match disk_engine.sync_files().await {
                             Ok(()) => {
                                 let _ = validate_tx_for_disk.try_send(());
                             }
@@ -711,21 +516,31 @@ impl SyncEngine {
                     Some(_) => {
                         sleep(Duration::from_millis(VALIDATE_DEBOUNCE_MS)).await;
                         while validate_rx.try_recv().is_ok() {}
+                        if *lock_recover(&validate_engine.stopped)
+                            || !validate_engine.can_write()
+                        {
+                            continue;
+                        }
                         let snapshot = lock_recover(&validate_engine.runtime_status).clone();
+                        let notes = lock_recover(&validate_engine.notes).clone();
                         let runtime_ref = if snapshot.fetched_at_ms > 0.0 {
                             Some(&snapshot)
                         } else {
                             None
                         };
-                        match validate_and_write_status_file(
+                        match validate_for_status_file(
                             &validate_engine.project_folder,
                             runtime_ref,
-                            validate_engine.flush_failures.load(Ordering::Relaxed),
+                            validate_engine.send_failures(),
+                            &notes,
                             validate_engine.is_hydrated(),
                         )
                         .await
                         {
-                            Ok(results) => {
+                            Ok((results, text)) => {
+                                if !validate_engine.write_status(text.as_deref()) {
+                                    continue;
+                                }
                                 push_parse_results_to_convex(
                                     &validate_engine.client,
                                     &validate_engine.project_id,
@@ -797,13 +612,7 @@ impl SyncEngine {
             }
         });
 
-        // Disk-rescan safety net (issue #178): a low-frequency backstop that
-        // re-ingests on-disk source state directly, bypassing the watcher,
-        // so a silently-stalled watcher can't drop local edits indefinitely.
-        // `rescan_disk` is idempotent, so a healthy project costs nothing.
-        // Stops on `stop()` (before reconcile archives the folder): the pinned
-        // `notified()` future stays registered across iterations so a
-        // `notify_waiters()` fired while we're mid-rescan is never missed.
+        // Check the files now and then, in case the watcher missed a change.
         let rescan_engine = Arc::clone(&engine);
         tokio::spawn(async move {
             let stop = rescan_engine.stop_notify.notified();
@@ -815,41 +624,52 @@ impl SyncEngine {
                         break;
                     }
                     _ = sleep(Duration::from_millis(RESCAN_INTERVAL_MS)) => {
-                        rescan_engine.rescan_disk();
+                        rescan_engine.check_files();
                     }
                 }
             }
         });
 
-        // Flush-retry backstop. The flush loop only advances when the observer
-        // pokes it on a doc change, so a swallowed append failure (an oversized
-        // burst before this fix, a transient 5xx, the network down) with no
-        // subsequent edit would never retry, leaving the edit sitting unsent in
-        // `pending`. This timer re-pokes the flush loop while `pending` is
-        // non-empty, backing off MIN→MAX during a sustained outage and snapping
-        // back to MIN once it drains. Stops on `stop()` like the rescan loop.
+        // Try again while the server does not have every edit.
         let retry_engine = Arc::clone(&engine);
         tokio::spawn(async move {
             let stop = retry_engine.stop_notify.notified();
             tokio::pin!(stop);
-            let mut interval_ms = FLUSH_RETRY_MIN_MS;
+            let mut interval_ms = RETRY_MIN_MS;
             loop {
                 tokio::select! {
-                    _ = &mut stop => {
-                        info!("[sync:{}] flush-retry loop stop", retry_engine.project_id);
-                        break;
-                    }
+                    _ = &mut stop => break,
                     _ = sleep(Duration::from_millis(interval_ms)) => {
-                        let pending_nonempty =
-                            !lock_pending(&retry_engine.pending, &retry_engine.flush_failures).is_empty();
-                        if pending_nonempty {
-                            let _ = flush_tx_retry.try_send(());
-                            interval_ms =
-                                interval_ms.saturating_mul(2).min(FLUSH_RETRY_MAX_MS);
+                        if retry_engine.send_failures() > 0 {
+                            retry_engine.check_files();
+                            interval_ms = interval_ms.saturating_mul(2).min(RETRY_MAX_MS);
                         } else {
-                            interval_ms = FLUSH_RETRY_MIN_MS;
+                            interval_ms = RETRY_MIN_MS;
                         }
                     }
+                }
+            }
+        });
+
+        // The live connection saw fewer changes on the server than here. Either
+        // they are not saved yet, or the server was restored from an older copy.
+        let behind_engine = Arc::clone(&engine);
+        tokio::spawn(async move {
+            let stop = behind_engine.stop_notify.notified();
+            tokio::pin!(stop);
+            loop {
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = server_behind.notified() => {}
+                }
+                sleep(Duration::from_secs(2)).await;
+                match behind_engine.server_is_older().await {
+                    Ok(true) => behind_engine.mark_generation_stale(),
+                    Ok(false) => {}
+                    Err(err) => warn!(
+                        "[sync:{}] comparing with the server failed: {err:#}",
+                        behind_engine.project_id
+                    ),
                 }
             }
         });
@@ -861,138 +681,189 @@ impl SyncEngine {
         Ok(engine)
     }
 
-    /// Re-ingest on-disk source files directly (bypassing the watcher) as a
-    /// backstop against a silently-stalled watcher (issue #178). Idempotent:
-    /// the `apply_*` path no-ops when disk already matches the doc.
-    ///
-    /// - **Creates** (never-synced files dropped while the watcher was deaf)
-    ///   go through `adopt_orphans_from_disk`, which is manifest-guarded so a
-    ///   deliberately-deleted slug is not resurrected.
-    /// - **Modifications** are re-applied only for slugs already in the doc,
-    ///   and only when the on-disk file's mtime is newer than our last disk
-    ///   write. Restricting to `doc_source_slugs` means an on-disk file that is
-    ///   not in the doc (e.g. a remote delete the stalled prune hasn't
-    ///   reached) is never re-minted here. The mtime gate means a remote edit
-    ///   that's landed in the doc but not yet been flushed to disk (the
-    ///   ~200ms debounce window) is never reverted to its stale on-disk copy;
-    ///   only a genuine external edit, whose mtime postdates our last write,
-    ///   is applied.
-    /// - **Deletions / reorders / renames** are reconciled by re-applying
-    ///   `states/_order.json` when its mtime is newer than our last
-    ///   write (#189). `apply_states_order_from_disk` rebuilds the doc's list from
-    ///   the file, so a slug dropped from `_order.json` is dropped from the
-    ///   doc: the canonical deletion path. This runs after the per-slug
-    ///   code re-apply so a freshly-edited `.jsx` is already in the doc when the
-    ///   order rebuild preserves code by id. This reconciles deletions
-    ///   only through the deliberate `_order.json` signal; it must not infer a
-    ///   delete from a missing file, because a normal atomic save (unlink +
-    ///   rename) makes a file transiently absent. The one place file-absence is
-    ///   treated as a delete is the startup-only [`reconcile_offline_deletions`].
-    ///
-    /// A net change to the doc means the watcher missed something, logged as a
-    /// stall signal (suppressed on the cold-start reconcile via `warn_on_change`).
-    /// Mutations run under `ORIGIN_LOCAL`, so the observer flushes them to
-    /// Convex + disk like any local edit.
-    ///
-    /// `pub` so the folder watcher's stall path and the startup reconcile can
-    /// drive it directly (#189).
-    pub fn rescan_disk(&self) {
-        self.rescan_disk_inner(true);
+    /// Ask for a pass over the files. The watcher calls this when a file
+    /// changes. A pass that finds nothing new sends and writes nothing.
+    pub fn check_files(&self) {
+        // `Full` means that a pass is already waiting.
+        let _ = self.disk_tx.try_send(());
     }
 
-    fn rescan_disk_inner(&self, warn_on_change: bool) {
-        let before = self.doc.transact().state_vector().encode_v1();
-
-        // Every disk→doc path below that can *create* doc entries is held back
-        // until the doc provably holds the whole server log. They all answer
-        // "is this on disk but not in the doc?" with "then it is new", and
-        // while the doc is short of history that answer is wrong: the entry
-        // exists server-side and simply has not been downloaded. Acting on it
-        // re-creates the entry with the id read off disk, so the project ends
-        // up holding two of everything under one id. See the `hydrated` field.
-        //
-        // Nothing is lost by waiting. We skip without writing to disk, so
-        // `last_disk_write_ms` does not move and every file here still reads as
-        // newer than our last write — the next rescan after a complete pull
-        // picks up exactly the same set.
-        let hydrated = self.is_hydrated();
-        if !hydrated {
-            info!(
-                "[sync:{}] skipping disk→doc rebuild until the project is fully downloaded",
-                self.project_id
-            );
+    /// Send the edits in the files to the server, then write the document to
+    /// the files. An edit stays in its file until the server has it, and a file
+    /// with an edit that is not sent is never written.
+    ///
+    /// An error means that files could not be written. A failure to send is in
+    /// [`SyncEngine::send_failures`] and is tried again.
+    pub async fn sync_files(&self) -> Result<()> {
+        let mut guard = self.files.lock().await;
+        let files = &mut *guard;
+        // Until the whole project is downloaded, a file that looks new may only
+        // be missing from the document.
+        if !self.is_hydrated() || !self.may_continue() {
+            return Ok(());
+        }
+        if !self.has_reply(files).await {
+            return Ok(());
         }
 
-        if hydrated {
-            if let Err(err) = adopt_orphans_from_disk(&self.doc, &self.project_folder) {
-                warn!("[sync:{}] rescan adopt failed: {err:#}", self.project_id);
-            }
+        let old: SyncStateManifest =
+            read_sync_state_manifest(&self.project_folder).unwrap_or_default();
+        if files.record.is_none() {
+            files.record = old.matched.clone();
         }
-
-        // Only files touched *after* our last disk write are external edits;
-        // anything older is our own write or a not-yet-flushed remote edit.
-        let last_write = self.last_disk_write_ms.load(Ordering::Relaxed);
-        let doc_states = doc_source_slugs(&self.doc);
-        for (slug, mtime) in scan_source_slugs_with_mtime(&self.project_folder.join("states")) {
-            if !doc_states.contains(&slug) || mtime <= last_write {
-                continue;
-            }
-            if let Err(err) = apply_state_code_from_disk(&self.doc, &self.project_folder, &slug) {
-                warn!("[sync:{}] rescan state '{slug}' failed: {err:#}", self.project_id);
-            }
-        }
-
-        // Reconcile order changes (incl. deletions) after the code re-apply.
-        // Gated on the order file's mtime so we never re-apply our own writes
-        // (`write_to_disk` stamps `last_disk_write_ms` *after* rewriting
-        // `_order.json`, so its mtime is always <= last_write).
-        if hydrated
-            && file_mtime_ms(&self.project_folder.join("states").join("_order.json")) > last_write
+        let generation = lock_recover(&self.generation).clone();
+        let Some(reading) = project_files::read(
+            &self.doc,
+            &self.project_folder,
+            &mut files.record,
+            &old,
+            generation.as_deref(),
+            &mut files.hashes,
+        ) else {
+            *lock_recover(&self.notes) = vec![
+                "`states/_order.json` cannot be read. Sync changes nothing in this project until \
+                 it is fixed or removed."
+                    .to_string(),
+            ];
+            return Ok(());
+        };
+        let record = files.record.as_mut().expect("read makes the record");
+        let missing = reading.missing.clone();
         {
-            if let Err(err) = apply_states_order_from_disk(&self.doc, &self.project_folder) {
-                warn!("[sync:{}] rescan states order failed: {err:#}", self.project_id);
+            let mut seen = lock_recover(&self.missing);
+            seen.retain(|id, _| missing.contains(id));
+            for id in &missing {
+                if let Some(file) = record.file_of(id) {
+                    seen.entry(id.clone()).or_insert_with(|| (file.to_string(), Instant::now()));
+                }
             }
         }
-
-        // The project's three top-level JSON files. These used to be reachable
-        // only through the filesystem watcher, so a deaf watcher meant renames,
-        // transition edits and sticky notes never synced at all, while state
-        // code quietly kept working via the loop above, which made the failure
-        // look like a partial glitch rather than a dead watcher. Same mtime
-        // gate as `_order.json`: `write_to_disk` stamps `last_disk_write_ms`
-        // after rewriting them, so our own writes never re-ingest.
-        //
-        // The `bool` is "this one rebuilds its array from scratch, so it needs
-        // a complete doc". `apply_meta_from_disk` is a key-by-key diff and
-        // creates nothing, so it runs either way; the other two drop their
-        // whole array and re-push it from the file, ids included, which is the
-        // transition and sticky-note half of the duplication.
-        type ApplyFromDisk = fn(&Doc, &std::path::Path) -> Result<()>;
-        let top_level: [(&str, ApplyFromDisk, bool); 3] = [
-            ("project.json", apply_meta_from_disk, false),
-            ("transitions.json", apply_transitions_from_disk, true),
-            ("stickyNotes.json", apply_sticky_notes_from_disk, true),
-        ];
-        for (name, apply, rebuilds) in top_level {
-            if rebuilds && !hydrated {
-                continue;
-            }
-            if file_mtime_ms(&self.project_folder.join(name)) <= last_write {
-                continue;
-            }
-            if let Err(err) = apply(&self.doc, &self.project_folder) {
-                warn!("[sync:{}] rescan {name} failed: {err:#}", self.project_id);
-            }
-        }
-
-        let after = self.doc.transact().state_vector().encode_v1();
-        if warn_on_change && before != after {
-            warn!(
-                "[sync:{}] periodic rescan ingested disk changes the watcher missed \
-                 — watcher may have stalled",
-                self.project_id
+        let mut notes = reading.problems.clone();
+        if reading.older {
+            notes.push(
+                "The server was restored from an older copy. Newer files on this computer are \
+                 sent to it."
+                    .to_string(),
             );
         }
+
+        if reading.edits.is_empty() {
+            project_files::settle(record, reading, &[]);
+            self.send_failures.store(0, Ordering::Relaxed);
+        } else {
+            self.last_activity.store(epoch_ms(), Ordering::Relaxed);
+            // The IDs of new files must be on disk before the server has them.
+            write_matched(&self.project_folder, record)?;
+            match send_edits(&self.client, &self.project_id, &reading.edits, generation.as_deref()).await {
+                Ok((statuses, has)) => {
+                    project_files::settle(record, reading, &statuses);
+                    write_matched(&self.project_folder, record)?;
+                    self.send_failures.store(0, Ordering::Relaxed);
+                    files.waiting_for = Some(has);
+                    if !self.has_reply(files).await {
+                        return Ok(());
+                    }
+                }
+                Err(err) if format!("{err:#}").contains("stale-generation") => {
+                    self.mark_generation_stale();
+                    return Ok(());
+                }
+                Err(err) => {
+                    self.send_failures.fetch_add(1, Ordering::Relaxed);
+                    warn!("[sync:{}] sending edits failed: {err:#}", self.project_id);
+                    if reading.older {
+                        *lock_recover(&self.notes) = notes;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // The folder can have gone while the server answered.
+        if !self.may_continue() {
+            return Ok(());
+        }
+        let record = files.record.as_mut().expect("read makes the record");
+        let written = project_files::write(
+            &self.doc,
+            &self.project_folder,
+            record,
+            generation.as_deref(),
+            &mut files.hashes,
+            &missing,
+        );
+        // Save the record even if a write failed part of the way.
+        write_matched(&self.project_folder, record)?;
+        notes.extend(record.messages().iter().cloned());
+        *lock_recover(&self.notes) = notes;
+        written
+    }
+
+    /// Does the document have the changes in the last reply? Gets them if not.
+    async fn has_reply(&self, files: &mut Files) -> bool {
+        let Some(wanted) = &files.waiting_for else { return true };
+        let here = || has_all(&self.doc.transact().state_vector(), wanted);
+        if !here() {
+            if let Err(err) = self.pull_and_apply(true).await {
+                warn!("[sync:{}] getting sent edits back failed: {err:#}", self.project_id);
+            }
+        }
+        // The server merges rows into older ones, which a pull of newer rows
+        // does not list.
+        if !here() {
+            self.forget_pulled();
+            if let Err(err) = self.pull_and_apply(true).await {
+                warn!("[sync:{}] getting sent edits back failed: {err:#}", self.project_id);
+            }
+        }
+        // The change that brings them starts the next pass.
+        let has = here();
+        if has {
+            files.waiting_for = None;
+        }
+        has
+    }
+
+    /// Make the next pull read every row again. Changes that are already in the
+    /// document are skipped.
+    fn forget_pulled(&self) {
+        lock_recover(&self.applied_ids).clear();
+        *lock_recover(&self.last_creation_time) = None;
+    }
+
+    /// Can a pass read and write? Not after a stop or a reset, and not while
+    /// syncing is paused.
+    fn may_continue(&self) -> bool {
+        if *lock_recover(&self.stopped) || self.needs_restart() {
+            return false;
+        }
+        let can = self.can_write();
+        if !can {
+            self.write_skipped.store(true, Ordering::Relaxed);
+        }
+        can
+    }
+
+    /// Is the server's saved document missing changes that are here?
+    async fn server_is_older(&self) -> Result<bool> {
+        let before = self.doc.transact().state_vector();
+        let ids: Vec<String> = self
+            .client
+            .list_yjs_update_ids(&self.project_id, None)
+            .await?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        let rows = self.client.get_yjs_bytes(&ids).await?;
+        if ids.is_empty() || rows.len() < ids.len() {
+            return Ok(false);
+        }
+        let saved = Doc::new();
+        for row in rows {
+            saved.transact_mut().apply_update(Update::decode_v1(&row.bytes)?)?;
+        }
+        let has = saved.transact().state_vector();
+        Ok(!has_all(&has, &before))
     }
 
     /// Fetch `stateRenderStatus` rows for this project, update the cached
@@ -1032,10 +903,13 @@ impl SyncEngine {
     }
 
     pub async fn stop(&self) {
+        *lock_recover(&self.stopped) = true;
         let _ = self.stop_tx.send(()).await;
         // Wake the rescan loop (and any other `stop_notify` waiter) so it
         // exits before the caller archives the folder out from under it.
         self.stop_notify.notify_waiters();
+        // Let a pass finish, so the next engine for this folder starts after it.
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.files.lock()).await;
     }
 
     /// F5: true when the project has seen no doc activity for `PARK_AFTER_MS`.
@@ -1045,16 +919,6 @@ impl SyncEngine {
     fn is_parked(&self) -> bool {
         let last = self.last_activity.load(Ordering::Relaxed);
         epoch_ms().saturating_sub(last) > PARK_AFTER_MS
-    }
-
-    /// Called by the file watcher after handling an event, in case it wants
-    /// to ask whether a path was a self-echo within the suppression window.
-    pub fn is_suppressed(&self, path: &std::path::Path) -> bool {
-        let now = Instant::now();
-        let mut list = lock_recover(&self.written_paths);
-        // Opportunistic GC
-        list.retain(|(t, _)| now.duration_since(*t) < Duration::from_millis(ECHO_WINDOW_MS));
-        list.iter().any(|(_, p)| p == path)
     }
 
     /// Pull the newest Yjs updates from Convex and apply them. Returns
@@ -1231,6 +1095,65 @@ impl SyncEngine {
         self.hydrated.load(Ordering::Relaxed)
     }
 
+    /// Can this engine write? Not when the sync folder or its marker is gone,
+    /// because the drive may be disconnected. Not when the project folder is
+    /// gone either: it may have been moved, and the next pass of the project
+    /// list finds it (see `folder_links`).
+    fn can_write(&self) -> bool {
+        self.project_folder.is_dir() && crate::folder_links::in_sync_folder(&self.project_folder)
+    }
+
+    /// Write `_status.md`. Returns false, and writes nothing, once sync stopped.
+    fn write_status(&self, text: Option<&str>) -> bool {
+        let stopped = lock_recover(&self.stopped);
+        if *stopped || !self.can_write() {
+            return false;
+        }
+        if let Some(Err(err)) = text.map(|t| write_status_file(&self.project_folder, t)) {
+            warn!("[sync:{}] writing _status.md failed: {err:#}", self.project_id);
+        }
+        true
+    }
+
+    /// Frames whose files a person deleted, and how long ago that was noticed.
+    pub fn missing_frames(&self) -> Vec<(String, Duration)> {
+        if !self.can_write() {
+            return Vec::new();
+        }
+        let states = self.project_folder.join("states");
+        lock_recover(&self.missing)
+            .iter()
+            .filter(|(_, (file, _))| !states.join(file).exists())
+            .map(|(id, (_, since))| (id.clone(), since.elapsed()))
+            .collect()
+    }
+
+    /// The server answered about these missing frames. A later pass leaves the
+    /// files of those in Trash, and writes the others again. `reply` is the
+    /// state vector that the document must have first.
+    pub async fn settle_missing(&self, frames: &[String], reply: Option<&[u8]>) -> Result<()> {
+        {
+            let mut files = self.files.lock().await;
+            lock_recover(&self.missing).retain(|id, _| !frames.contains(id));
+            if let Some(wanted) = reply.and_then(|b| StateVector::decode_v1(b).ok()) {
+                files.waiting_for = Some(wanted);
+            }
+            if let Some(record) = files.record.as_mut() {
+                record.forget_files(frames);
+                write_matched(&self.project_folder, record)?;
+            }
+        }
+        self.check_files();
+        Ok(())
+    }
+
+    /// Do the pass that was skipped while syncing was paused.
+    pub fn write_after_pause(&self) {
+        if self.can_write() && self.write_skipped.swap(false, Ordering::Relaxed) {
+            self.check_files();
+        }
+    }
+
     /// True once the project's Yjs log has been reset under this engine (for
     /// example by a framework rebase). The doc holds content from before the
     /// reset, so the engine has stopped syncing; the daemon restarts it, which
@@ -1282,206 +1205,11 @@ impl SyncEngine {
         }
     }
 
-    /// Push queued local updates to Convex, bounded by byte size. A burst
-    /// of edits piles many updates into `pending`; merging them all into one
-    /// blob can exceed Convex's ~1 MiB per-document limit, which the server
-    /// rejects outright. So we greedily form batches whose
-    /// combined size stays under `MAX_APPEND_BYTES` and append each as its own
-    /// row. (A single state's update is always small enough, which is why
-    /// one-by-one edits already worked.)
-    ///
-    /// Non-lossy: we form each batch from the front of `pending` without
-    /// draining, and only remove the updates a batch carried after its append
-    /// succeeds. A failed append leaves everything still-unsent in `pending` and
-    /// returns `Err`, so the flush-retry backstop re-attempts instead of
-    /// silently dropping the edit. `merge_updates_v1` is order-independent (yrs
-    /// merges by CRDT id), so updates the observer pushes during the await are
-    /// safe to keep and merge on the next pass.
-    async fn flush_pending(&self) -> Result<()> {
-        loop {
-            // After a reset nothing from this doc may be sent; the engine is
-            // about to be restarted, which discards `pending` with the doc.
-            if self.needs_restart() {
-                return Ok(());
-            }
-            // Form the next size-bounded batch from the front of `pending`,
-            // without draining (so a failed append loses nothing).
-            let (merged, batch_len) = {
-                let p = lock_pending(&self.pending, &self.flush_failures);
-                if p.is_empty() {
-                    // Fully drained — sync is healthy again.
-                    self.flush_failures.store(0, Ordering::Relaxed);
-                    return Ok(());
-                }
-                let count = append_batch_len(&p, MAX_APPEND_BYTES);
-                let refs: Vec<&[u8]> = p[..count].iter().map(|v| v.as_slice()).collect();
-                tracing::debug!("[flush] merging {count} of {} updates", p.len());
-                (merge_updates_v1(&refs)?, count)
-                // lock dropped here, before the await
-            };
-
-            // Post-flush doc lengths, ridden along on the append (issue #288).
-            // The daemon's only content write is this log, and the log never
-            // touched the `projects` row, so the denormalised Home-list counts
-            // stayed at whatever `create` derived from the starter body: a
-            // project with eight sync-authored states reported "(1 states)".
-            // Cheap to read here — we already hold the doc — and the append's
-            // handler already has the project row loaded, so the patch is free.
-            // Fast-path: stream raw binary update directly over `WS /api/yjs/<project_id>`
-            // when the room socket is authenticated and open (zero base64 HTTP RPC).
-            if self.yjs_room_active.load(Ordering::Relaxed)
-                && self.yjs_room_tx.try_send(merged.clone()).is_ok()
-            {
-                let mut p = lock_pending(&self.pending, &self.flush_failures);
-                let drop_n = batch_len.min(p.len());
-                p.drain(0..drop_n);
-                continue;
-            }
-
-            let (states_count, transitions_count) = doc_counts(&self.doc);
-            let generation = lock_recover(&self.generation).clone();
-
-            tracing::debug!("[flush] appending {} bytes to Convex", merged.len());
-            match self
-                .client
-                .append_yjs_update(
-                    &self.project_id,
-                    &self.client_id,
-                    &merged,
-                    states_count,
-                    transitions_count,
-                    generation.as_deref(),
-                )
-                .await
-            {
-                Ok(()) => {
-                    tracing::debug!("[flush] append ok");
-                    // Drop only the updates this batch carried; anything the
-                    // observer pushed during the await (indices >= batch_len)
-                    // stays for the next pass. Loop to flush the remainder.
-                    let mut p = lock_pending(&self.pending, &self.flush_failures);
-                    let drop_n = batch_len.min(p.len());
-                    p.drain(0..drop_n);
-                }
-                Err(err) if format!("{err:#}").contains("stale-generation") => {
-                    self.mark_generation_stale();
-                    return Ok(());
-                }
-                Err(err) => {
-                    self.flush_failures.fetch_add(1, Ordering::Relaxed);
-                    return Err(err);
-                }
-            }
-        }
+    /// How many times in a row sending edits has failed. 0 means that the
+    /// server has every edit.
+    pub fn send_failures(&self) -> u64 {
+        self.send_failures.load(Ordering::Relaxed)
     }
-
-    /// Force-push the doc's entire current state to Convex as a single CRDT
-    /// update blob. Used by the `project resync` CLI verb and the tray's "Sync
-    /// now" to recover a local doc that's ahead of Convex (e.g. after a burst
-    /// append was dropped before this fix, or a sustained outage).
-    ///
-    /// **Refused unless the doc is hydrated, and that is the whole point.** The
-    /// comment here used to promise "Idempotent: a peer that already has these
-    /// updates merges it to a no-op". That is true only within one CRDT
-    /// lineage. Yjs identifies items by (client, clock), never by content, so a
-    /// doc holding locally-authored copies of states the server already has
-    /// shares no identity with them, and this push appends the lot a second
-    /// time under the same logical ids. It did exactly that to 47 projects on
-    /// 2026-09-09. There is no state-vector exchange here to catch it — git
-    /// refuses a non-fast-forward push for this reason — so the hydration flag
-    /// stands in for the descendant check we do not have.
-    ///
-    /// The compact current-state encoding is typically *smaller* than the sum
-    /// of the incremental updates that produced it (it carries no superseded
-    /// history), so it usually fits in one row even when the original burst
-    /// didn't. If it still exceeds `MAX_APPEND_BYTES` we push it anyway and let
-    /// any rejection surface — splitting a single state blob would need
-    /// `_storage` externalization, out of scope here.
-    pub async fn push_full_state(&self) -> Result<()> {
-        if self.needs_restart() {
-            bail!(
-                "Refusing to push {}: the project's history was reset on the server, so \
-                 this machine's copy is out of date. Sync is restarting to fetch the new \
-                 history.",
-                self.project_id,
-            );
-        }
-        if !self.is_hydrated() {
-            bail!(
-                "Refusing to push {}: this machine has not finished downloading the \
-                 project's history, so its copy is not known to contain everything the \
-                 cloud has. Pushing it would upload a second copy of anything missing. \
-                 Leave the app running and try again once it has caught up.",
-                self.project_id,
-            );
-        }
-        let (states_count, transitions_count) = doc_counts(&self.doc);
-        let full_state = {
-            let txn = self.doc.transact();
-            txn.encode_state_as_update_v1(&StateVector::default())
-        };
-        if full_state.len() > MAX_APPEND_BYTES {
-            warn!(
-                "[sync:{}] full-state resync blob is {} bytes (> {MAX_APPEND_BYTES} budget) \
-                 — pushing anyway; may be rejected if over Convex's ~1 MiB limit",
-                self.project_id,
-                full_state.len(),
-            );
-        }
-        let generation = lock_recover(&self.generation).clone();
-        self.client
-            .append_yjs_update(
-                &self.project_id,
-                &self.client_id,
-                &full_state,
-                states_count,
-                transitions_count,
-                generation.as_deref(),
-            )
-            .await?;
-        self.flush_failures.store(0, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// Consecutive flush failures (`0` = healthy). Read by the tray's "Sync
-    /// now" to decide whether a project needs a full-state re-push, and
-    /// threaded into `_status.md` as a degraded-sync banner.
-    pub fn flush_failures(&self) -> u64 {
-        self.flush_failures.load(Ordering::Relaxed)
-    }
-
-    fn write_to_disk(&self) -> Result<()> {
-        // The doc→disk half of the same rule, and it matters more than it
-        // looks. `write_ydoc_to_folder` prunes: a source file whose slug the
-        // doc does not carry is archived to `_trash/`. Run that against a doc
-        // that is merely short of history and it reads every state we have not
-        // downloaded yet as deleted, and clears the user's folder of them.
-        // Recoverable — that is what `_trash/` is for — but it is the same
-        // mistaken inference as the disk→doc rebuild, pointed the other way.
-        //
-        // Nothing is stalled by waiting. The update observer pings the disk
-        // loop on every update including remote ones, so the very updates that
-        // complete hydration schedule the write that was skipped here.
-        if !self.is_hydrated() {
-            return Ok(());
-        }
-        let written = write_ydoc_to_folder(&self.doc, &self.project_folder)?;
-        // Stamp *after* the write returns, so every file we just wrote has an
-        // mtime <= this value. The rescan backstop compares against it to skip
-        // our own writes (and not-yet-flushed remote edits) while still picking
-        // up genuine external edits, whose mtime postdates this.
-        self.last_disk_write_ms
-            .store(epoch_ms(), Ordering::Relaxed);
-        let now = Instant::now();
-        let mut list = lock_recover(&self.written_paths);
-        for p in written {
-            list.push((now, p));
-        }
-        // Trim old entries opportunistically.
-        list.retain(|(t, _)| now.duration_since(*t) < Duration::from_millis(ECHO_WINDOW_MS * 2));
-        Ok(())
-    }
-
 }
 
 /// Forward per-state Layer 1 parse results to Convex's `stateRenderStatus`
@@ -1545,6 +1273,40 @@ async fn push_parse_results_to_convex(
     }
 }
 
+/// Send `edits`. Returns the result of each, and which changes the server's
+/// document has now.
+pub(crate) async fn send_edits(
+    client: &ConvexHttpClient,
+    project_id: &str,
+    edits: &[project_files::Edit],
+    generation: Option<&str>,
+) -> Result<(Vec<String>, StateVector)> {
+    let mut statuses = Vec::with_capacity(edits.len());
+    let mut has = StateVector::default();
+    let mut rest = edits;
+    while !rest.is_empty() {
+        let mut bytes = 0;
+        let count = rest
+            .iter()
+            .take(MAX_SEND_EDITS)
+            .take_while(|e| {
+                bytes += e.size();
+                bytes <= MAX_SEND_BYTES
+            })
+            .count()
+            .max(1);
+        let (now, later) = rest.split_at(count);
+        let reply = client.apply_edits(project_id, generation, now).await?;
+        if reply.statuses.len() != now.len() {
+            bail!("the server answered {} of {} edits", reply.statuses.len(), now.len());
+        }
+        statuses.extend(reply.statuses);
+        has = StateVector::decode_v1(&reply.state_vector).context("reading the reply")?;
+        rest = later;
+    }
+    Ok((statuses, has))
+}
+
 /// How many of the listed rows are not in the doc.
 ///
 /// The pair to `contiguous_applied_ts`, and they hold each other up. This is
@@ -1584,9 +1346,7 @@ fn contiguous_applied_ts(
 
 #[cfg(test)]
 mod tests {
-    use super::{append_batch_len, contiguous_applied_ts, doc_counts, missing_count};
-    use crate::yjs_schema::{get_states, get_transitions};
-    use yrs::Doc;
+    use super::{contiguous_applied_ts, missing_count};
     use crate::convex_client::UpdateMeta;
     use std::collections::HashSet;
 
@@ -1601,87 +1361,6 @@ mod tests {
 
     fn applied(ids: &[&str]) -> HashSet<String> {
         ids.iter().map(|s| s.to_string()).collect()
-    }
-
-    fn upd(n: usize) -> Vec<u8> {
-        vec![0u8; n]
-    }
-
-    /// `doc_counts` must return. It reads the two root arrays and then opens a
-    /// read transaction; doing those in the other order — `get_states(&doc)`
-    /// evaluated while a `doc.transact()` guard is alive, which is what both
-    /// call sites originally did — takes the store's non-reentrant write lock
-    /// from a thread already holding it as a reader and blocks forever. That
-    /// wedges the flush task for every project and `project resync` with it.
-    ///
-    /// Run on a worker thread against a deadline, so a regression fails the
-    /// suite rather than hanging it.
-    #[test]
-    fn doc_counts_does_not_deadlock_on_its_own_read_txn() {
-        use std::sync::mpsc;
-
-        for (label, doc) in [
-            ("fresh doc", Doc::new()),
-            ("doc with containers already created", {
-                let d = Doc::new();
-                // Materialised once already: the write lock is still taken on
-                // the second call, so an existing container does not save it.
-                let _ = get_states(&d);
-                let _ = get_transitions(&d);
-                d
-            }),
-        ] {
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(doc_counts(&doc));
-            });
-            match rx.recv_timeout(std::time::Duration::from_secs(5)) {
-                Ok(counts) => assert_eq!(counts, (0, 0), "{label}"),
-                Err(_) => panic!("doc_counts did not return within 5s ({label}) — deadlocked"),
-            }
-        }
-    }
-
-    #[test]
-    fn empty_pending_is_zero() {
-        assert_eq!(append_batch_len(&[], 512 * 1024), 0);
-    }
-
-    #[test]
-    fn small_updates_fill_one_batch() {
-        // Ten 1 KB updates fit comfortably under a 512 KB budget.
-        let pending: Vec<Vec<u8>> = (0..10).map(|_| upd(1024)).collect();
-        assert_eq!(append_batch_len(&pending, 512 * 1024), 10);
-    }
-
-    #[test]
-    fn burst_splits_at_the_byte_budget() {
-        // The bug: a burst merged into one oversized append. Two 400 KB updates
-        // exceed a 512 KB budget, so only the first goes in the first batch —
-        // the flush loop then sends the rest in the next pass.
-        let pending = vec![upd(400 * 1024), upd(400 * 1024)];
-        assert_eq!(append_batch_len(&pending, 512 * 1024), 1);
-    }
-
-    #[test]
-    fn always_takes_at_least_one_even_when_oversized() {
-        // A single update larger than the budget can't be split, so it's sent
-        // alone rather than wedging the queue forever.
-        let pending = vec![upd(2 * 1024 * 1024)];
-        assert_eq!(append_batch_len(&pending, 512 * 1024), 1);
-    }
-
-    #[test]
-    fn packs_then_stops_before_exceeding_budget() {
-        // 1 KB + 1 KB + 450 KB = 452 KB fits under 512 KB (count 3); the next
-        // 450 KB would push to 902 KB, so the batch stops at 3.
-        let pending = vec![
-            upd(1024),
-            upd(1024),
-            upd(450 * 1024),
-            upd(450 * 1024),
-        ];
-        assert_eq!(append_batch_len(&pending, 512 * 1024), 3);
     }
 
     #[test]

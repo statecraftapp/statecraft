@@ -2,12 +2,12 @@ import type { Doc, Id } from '../_generated/dataModel';
 
 type Row = Pick<
   Doc<'designSystems'>,
-  '_id' | 'slug' | 'manifestPath' | 'repoUpdate' | 'createdBy' | 'builtinKey' | 'prReviewRunId' | 'previewOfDesignSystemId' | 'isEphemeral'
+  '_id' | 'workspaceId' | 'slug' | 'manifestPath' | 'repoUpdate' | 'createdBy' | 'builtinKey' | 'prReviewRunId' | 'previewOfDesignSystemId' | 'isEphemeral'
 >;
 
 export interface HostingPlan {
   /** Design systems the team server has a clone of: run their dev servers. */
-  serve: Array<{ designSystemId: Id<'designSystems'>; slug: string; manifestPath: string }>;
+  serve: Array<{ designSystemId: Id<'designSystems'>; workspaceId: Id<'workspaces'>; slug: string; manifestPath: string }>;
   /** Design systems with no clone: fetch them, on behalf of `requestedBy`. */
   queue: Array<{ designSystemId: Id<'designSystems'>; requestedBy: Id<'users'> }>;
   /** Every design system that should have a dev server. Clones of any other are deleted. */
@@ -32,7 +32,7 @@ export function planHosting(rows: Row[], cloned: Set<string>, enabled = true): H
   const plan: HostingPlan = { serve: [], queue: [], connected: hosted.map((row) => row._id) };
   for (const row of hosted) {
     if (cloned.has(row._id)) {
-      plan.serve.push({ designSystemId: row._id, slug: row.slug, manifestPath: row.manifestPath ?? 'statecraft.yaml' });
+      plan.serve.push({ designSystemId: row._id, workspaceId: row.workspaceId, slug: row.slug, manifestPath: row.manifestPath ?? 'statecraft.yaml' });
       continue;
     }
     const status = row.repoUpdate?.status;

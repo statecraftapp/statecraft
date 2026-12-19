@@ -24,8 +24,11 @@ import {
   ORIGIN_LOCAL,
   getStates,
   getTransitions,
+  stampAgentCode,
   stateMapFromPlain,
   transitionMapFromPlain,
+  orderedFrames,
+  visibleTransitions,
 } from './yjsLocalSchema.js';
 import type { ConvexClientWrapper, RunMutatorApi } from './convexClient.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';
@@ -156,8 +159,8 @@ export class ProjectMutator {
       runId: this.runId,
       projectId,
       updates: applied,
-      states: getStates(this.doc).length,
-      transitions: getTransitions(this.doc).length,
+      states: orderedFrames(this.doc).length,
+      transitions: visibleTransitions(this.doc).length,
     });
   }
 
@@ -179,6 +182,7 @@ export class ProjectMutator {
     let removedStates = 0;
     let removedTransitions = 0;
     this.doc.transact(() => {
+      // includes-trash: this run owns the project and starts it again.
       const states = getStates(this.doc);
       removedStates = states.length;
       if (removedStates > 0) states.delete(0, removedStates);
@@ -206,9 +210,8 @@ export class ProjectMutator {
     this.guardInitialized();
     this.pendingUpdate = null;
     this.doc.transact(() => {
-      const states = getStates(this.doc);
-      states.push([
-        stateMapFromPlain({
+      getStates(this.doc).push([
+        stampAgentCode(stateMapFromPlain({
           id: state.id,
           name: state.name,
           code: state.jsx,
@@ -218,7 +221,7 @@ export class ProjectMutator {
           y: state.y,
           order: state.order,
           prChange: state.prChange,
-        }),
+        })),
       ]);
     }, ORIGIN_LOCAL);
     await this.flushPending('appendState');
@@ -235,10 +238,9 @@ export class ProjectMutator {
   }
 
   /**
-   * Remove a state by id. Cascades: any transitions whose fromStateId or
-   * toStateId match the removed state are also deleted (the agent shouldn't
-   * have to track and clean those up itself). Returns a summary of what was
-   * removed so the tool can report it back to the agent.
+   * Move a state to Trash by id. Transitions that join it are hidden, and
+   * return if a person restores it. Returns their ids so that the tool can
+   * report them to the agent.
    */
   async removeState(stateId: string): Promise<{
     removed: boolean;
@@ -249,29 +251,15 @@ export class ProjectMutator {
     let removed = false;
     const cascadedTransitions: string[] = [];
     this.doc.transact(() => {
-      const states = getStates(this.doc);
-      const transitions = getTransitions(this.doc);
-      // Find the state by id.
-      const stateArr = states.toArray() as Array<Y.Map<unknown>>;
-      const stateIdx = stateArr.findIndex(
-        (m) => String((m as Y.Map<unknown>).get('id') ?? '') === stateId,
-      );
-      if (stateIdx >= 0) {
-        states.delete(stateIdx, 1);
-        removed = true;
-      }
-      // Cascade: scan transitions back-to-front so index-based deletes
-      // don't shift earlier indices.
-      const transitionArr = transitions.toArray() as Array<Y.Map<unknown>>;
-      for (let i = transitionArr.length - 1; i >= 0; i--) {
-        const m = transitionArr[i];
-        const from = String(m.get('fromStateId') ?? '');
-        const to = String(m.get('toStateId') ?? '');
-        if (from === stateId || to === stateId) {
-          cascadedTransitions.push(String(m.get('id') ?? ''));
-          transitions.delete(i, 1);
+      const frame = orderedFrames(this.doc).find((m) => m.get('id') === stateId);
+      if (!frame) return;
+      for (const t of visibleTransitions(this.doc)) {
+        if (t.get('fromStateId') === stateId || t.get('toStateId') === stateId) {
+          cascadedTransitions.push(String(t.get('id') ?? ''));
         }
       }
+      frame.set('deletedAt', Date.now());
+      removed = true;
     }, ORIGIN_LOCAL);
     await this.flushPending('removeState');
     return { removed, cascadedTransitions };
@@ -334,10 +322,8 @@ export class ProjectMutator {
    */
   bodyJson(): string {
     return JSON.stringify({
-      states: getStates(this.doc).toArray().map((m) => mapToState(m as Y.Map<unknown>)),
-      transitions: getTransitions(this.doc)
-        .toArray()
-        .map((m) => mapToTransition(m as Y.Map<unknown>)),
+      states: orderedFrames(this.doc).map(mapToState),
+      transitions: visibleTransitions(this.doc).map(mapToTransition),
     });
   }
 

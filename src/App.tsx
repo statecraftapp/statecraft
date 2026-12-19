@@ -24,7 +24,6 @@ import { useProject } from './store/ProjectContext'
 import { useDesignSystem } from './store/DesignSystemContext'
 import { adapterScopeNames } from './adapters/resolver'
 import { setRuntimeError, clearRuntimeError } from './utils/runtimeErrorStore'
-import { Stack, Text } from './ui'
 import './App.css'
 
 // The canvas region is rendered by `<CanvasIframe />` in `mode="full"`:
@@ -320,22 +319,6 @@ function App() {
       />
     ) : null
 
-  // Fallback if a project exists but has no states. The Sidebar still
-  // renders so the user can add one.
-  if (activeProject.states.length === 0) {
-    return (
-      <DockProvider>
-        <div className="app-container app-canvas-first">
-          <DetailsCard />
-          <Stack grow align="center" justify="center" padding={8}>
-            <Text tone="secondary">Please add a State to begin.</Text>
-          </Stack>
-          {onboardingWindow}
-        </div>
-      </DockProvider>
-    )
-  }
-
   // Has active project (may or may not be fully hydrated). Mount the
   // iframe immediately so it boots in parallel with the editor's Y.Doc
   // fetch; the CanvasLoadingOverlay sits on top until the iframe posts
@@ -343,7 +326,10 @@ function App() {
   // the Y.Doc body lands the canvas wouldn't have anything to paint
   // even if it tried. Keeping the overlay up through that window
   // avoids visible activity in the iframe's boot shells.
-  const showOverlay = !canvasReady || !isProjectHydrated(activeProject);
+  // With no frames the canvas has nothing to paint, so there is nothing to wait for.
+  const showOverlay = activeProject.states.length === 0
+    ? !canvasBridgePorts
+    : !canvasReady || !isProjectHydrated(activeProject);
 
   // Phased overlay label: each branch maps to a real boot signal so the
   // user sees which step they're waiting on instead of a static spinner.

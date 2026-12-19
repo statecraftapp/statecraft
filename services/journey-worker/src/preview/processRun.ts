@@ -42,11 +42,11 @@ import {
   type PreviewComponentBrief,
 } from './prompts.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
+import { fetchRunKey } from '../runKey.js';
 
 export async function processPreviewRun(
   client: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   workerName: string,
   run: ClaimedPreviewRun,
   folderRelayUrl: string | null,
@@ -110,11 +110,10 @@ export async function processPreviewRun(
     getDs: async () => null,
     getStatus: () =>
       client.raw.query(api.designSystemPreviewRuns.getRunStatus, { serviceToken, runId }),
-    getKeyOverride: () =>
-      client.getKeyOverrideForRun(serviceToken, runId),
+    getKey: () => fetchRunKey(client, serviceToken, runId),
   };
 
-  await runOutboundProcessor(anthropicApiKey, workerName, run, {
+  await runOutboundProcessor(workerName, run, {
     convex,
     kind: 'preview',
     needsWriteMessage:

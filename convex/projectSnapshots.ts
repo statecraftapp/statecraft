@@ -2,6 +2,7 @@ import { v } from '../server/runtime/values';
 import { mutation, query } from './_generated/server';
 import { requireMembership } from './workspaces';
 import { throwAppError } from './lib/appErrors';
+import { getLiveProject } from './lib/liveProject';
 
 // Externalized snapshot bodies (see the `projectSnapshots` table in schema.ts).
 // The synced Y.Doc holds only snapshot metadata; the full project copy for each
@@ -13,7 +14,7 @@ const SNAPSHOT_MAX_BYTES = 16 * 1024 * 1024;
 export const generateUploadUrl = mutation({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, project.workspaceId, 'editor');
     return ctx.storage.generateUploadUrl();
@@ -32,7 +33,7 @@ export const record = mutation({
     createdAt: v.number(),
   },
   handler: async (ctx, { projectId, snapshotId, dataStorageId, dataHash, createdAt }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) {
       // Orphan the just-uploaded blob rather than leak it.
       await ctx.storage.delete(dataStorageId);
@@ -74,7 +75,7 @@ export const record = mutation({
 export const getData = query({
   args: { projectId: v.id('projects'), snapshotId: v.string() },
   handler: async (ctx, { projectId, snapshotId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return null;
     try {
       await requireMembership(ctx, project.workspaceId);
@@ -97,7 +98,7 @@ export const getData = query({
 export const remove = mutation({
   args: { projectId: v.id('projects'), snapshotId: v.string() },
   handler: async (ctx, { projectId, snapshotId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return;
     await requireMembership(ctx, project.workspaceId, 'editor');
     const row = await ctx.db

@@ -1,14 +1,15 @@
 // Read-only repo-exploration tools shared by the outbound families (proposal /
 // export). betaZodTool + list_files / read_file / grep / read_package_json +
-// safeResolve + the glob walker are copied verbatim from `../tools.ts` and
+// the glob walker are copied verbatim from `../tools.ts` and
 // `../dsImport/tools.ts` (the established copy-per-module convention in this
-// codebase). Everything here is repoRoot-relative and path-traversal-guarded;
+// codebase). Reads go through `../pathInside.ts`, which keeps them in the repo;
 // nothing writes.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod/v4';
 import type { OutboundToolDef } from './agentLoop.js';
+import { existingFileInside } from '../pathInside.js';
 import { wrapUntrusted } from '../untrusted.js';
 
 export function betaZodTool(opts: {
@@ -40,16 +41,6 @@ const IGNORE_DIRS = new Set([
   '.git', 'node_modules', 'dist', 'build', '.next', '.turbo', '.cache',
   '.pnpm-store', '.yarn', 'coverage', '.vercel', 'out', '_site',
 ]);
-
-// Path-traversal guard — reject anything resolving outside the repo root.
-// Exported: the export write tools re-use it to gate write_file / move_file.
-export function safeResolve(repoRoot: string, rel: string): string {
-  const resolved = path.resolve(repoRoot, rel);
-  if (!resolved.startsWith(repoRoot + path.sep) && resolved !== repoRoot) {
-    throw new Error(`path escapes repo root: ${rel}`);
-  }
-  return resolved;
-}
 
 export function makeRepoReadTools(repoRoot: string): {
   listFiles: OutboundToolDef;
@@ -83,7 +74,7 @@ export function makeRepoReadTools(repoRoot: string): {
     inputSchema: z.object({ path: z.string(), offset: z.number().int().nonnegative().optional() }),
     run: async ({ path: relPath, offset = 0 }: { path: string; offset?: number }) => {
       try {
-        const abs = safeResolve(repoRoot, relPath);
+        const abs = existingFileInside(repoRoot, relPath);
         const stat = await fs.stat(abs);
         if (!stat.isFile()) return `Not a file: ${relPath}`;
         const buf = await fs.readFile(abs, 'utf8');
@@ -155,7 +146,7 @@ export function makeRepoReadTools(repoRoot: string): {
     inputSchema: z.object({ path: z.string().optional().describe("Defaults to 'package.json'") }),
     run: async ({ path: relPath = 'package.json' }: { path?: string }) => {
       try {
-        const abs = safeResolve(repoRoot, relPath);
+        const abs = existingFileInside(repoRoot, relPath);
         const raw = await fs.readFile(abs, 'utf8');
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const pkg = JSON.parse(raw) as Record<string, any>;

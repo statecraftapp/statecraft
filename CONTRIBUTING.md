@@ -37,10 +37,11 @@ Open the editor at <http://editor.localhost:6310>. Data is kept in
 
 ### Work on the editor with hot reload
 
-Start only the backend:
+Build the bundle once with `npm run build:local`. Then start only the backend,
+with its own data folder:
 
 ```sh
-npm run local -- --backend-only
+npm run local -- --backend-only --data-dir ~/.statecraft-hot-reload
 ```
 
 Then, in `.env.local`:
@@ -52,9 +53,13 @@ VITE_CONVEX_URL=http://127.0.0.1:3290
 And in two more terminals:
 
 ```sh
-npm run dev          # editor, http://127.0.0.1:4200
+npm run dev          # editor
 npm run dev:canvas   # the canvas iframe bundle
 ```
+
+Open <http://editor.localhost:4200> and create an account with any email and
+password. The canvas does not connect from `127.0.0.1:4200`. Sign-up is refused
+if the data folder already has a user, which is why this setup has its own.
 
 ### Regenerate backend types
 
@@ -64,7 +69,7 @@ After changing exported functions or schema in `convex/`:
 node scripts/local/codegen.mjs
 ```
 
-This regenerates `convex/_generated/` offline in under 50 ms.
+This regenerates `convex/_generated/` offline.
 
 ## Check your change
 
@@ -74,13 +79,14 @@ Run the full check suite from the repository root:
 npm run check
 ```
 
-`npm run check` runs ESLint, all six TypeScript checks, the TypeScript test
+`npm run check` runs ESLint, every TypeScript check, the TypeScript test
 suite, the repository guard scripts, and the Rust tests together.
 
 To run individual checks while working:
 
 ```sh
 npx tsc -b                                                  # src, convex and vite.config.ts
+npx tsc --noEmit -p server/tsconfig.json                    # server runtime
 npx tsc --noEmit -p convex/tsconfig.json                    # convex
 npx tsc --noEmit -p services/journey-worker/tsconfig.json   # worker (pass --noEmit)
 npx tsc --noEmit -p services/build-driver/tsconfig.json     # build driver

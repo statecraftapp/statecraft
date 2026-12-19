@@ -17,7 +17,7 @@ import { action, internalMutation, internalQuery, mutation, query } from './_gen
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { auth } from './auth';
-import { normalizeBearer, peekServiceToken } from './serviceTokens';
+import { peekLiveRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { getRunOfKind } from './lib/runs';
 import { encryptSecret, decryptSecret, type SecretBlob } from './lib/secretBox';
@@ -370,7 +370,7 @@ export const resolveNotionPage = action({
 // Worker handoff. After claiming a run the worker fetches the run-owner's
 // decrypted integration token for a given provider (Phase 3 adapters call this).
 // The plaintext travels only over the service-token channel. Mirrors
-// agentKeys.getKeyOverrideForRun. Only proposal runs use it.
+// agentKeys.getAnthropicKeyForRun. Only proposal runs use it.
 // -----------------------------------------------------------------------------
 
 export const _resolveIntegrationBlobForRun = internalQuery({
@@ -380,11 +380,7 @@ export const _resolveIntegrationBlobForRun = internalQuery({
     provider: PROVIDER,
   },
   handler: async (ctx, { serviceToken, runId, provider }): Promise<SecretBlob | null> => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     // Only a proposal run publishes to an integration.
     const run = await getRunOfKind(ctx, runId, 'proposal');
     const userId: Id<'users'> | null = run?.userId ?? null;

@@ -7,15 +7,25 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { checkHttpTokenHost, FULL_CLONE_NOTE, runGitShallow, updateCachedCheckout } from '../repoIngest/git';
+import {
+  checkHttpTokenHost,
+  FULL_CLONE_NOTE,
+  runGitShallow,
+  updateCachedCheckout,
+  withGitCredential,
+} from '../repoIngest/git';
 
 function tempDir(prefix: string): string {
   return mkdtempSync(path.join(tmpdir(), prefix));
 }
 
 /** Serve `root` as plain files, the way a dumb-http git server does. */
-async function serveFiles(root: string): Promise<{ url: string; close: () => Promise<void> }> {
+async function serveFiles(root: string, authorization?: string): Promise<{ url: string; close: () => Promise<void> }> {
   const server = http.createServer((req, res) => {
+    if (authorization && req.headers.authorization !== authorization) {
+      res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="git"' }).end();
+      return;
+    }
     const rel = decodeURIComponent((req.url ?? '/').split('?')[0]);
     const file = path.join(root, path.normalize(rel));
     if (!file.startsWith(root)) {
@@ -131,4 +141,34 @@ test('runGitShallow retries once without --depth when the server is dumb http', 
     ['clone', '--no-tags', 'x', 'y'],
   ]);
   assert.deepEqual(notes, [FULL_CLONE_NOTE]);
+});
+
+test('a clone signs in without the token on a command line', async (t) => {
+  const work = tempDir('sc-auth-work-');
+  execFileSync('git', ['-C', work, 'init', '--quiet', '-b', 'main']);
+  writeFileSync(path.join(work, 'a.txt'), 'private');
+  execFileSync('git', ['-C', work, 'add', '.']);
+  execFileSync('git', ['-C', work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--quiet', '-m', 'one']);
+  const served = tempDir('sc-auth-served-');
+  const bare = path.join(served, 'repo.git');
+  execFileSync('git', ['clone', '--quiet', '--bare', work, bare]);
+  execFileSync('git', ['-C', bare, 'update-server-info']);
+  const token = "t@k:n%/'$x";
+  const server = await serveFiles(served, `Basic ${Buffer.from(`user name:${token}`).toString('base64')}`);
+  t.after(async () => {
+    await server.close();
+    for (const d of [work, served]) rmSync(d, { recursive: true, force: true });
+  });
+  const dir = path.join(tempDir('sc-auth-clone-'), 'checkout');
+  const url = `${server.url}/repo.git`;
+  const authed = url.replace('http://', `http://user%20name:${encodeURIComponent(token)}@`);
+
+  await assert.rejects(updateCachedCheckout(dir, { cloneUrl: url, canonicalUrl: url, ref: 'main', tokenOpts: [] }));
+  await withGitCredential(authed, async (tokenOpts) => {
+    assert.equal(tokenOpts.some((a) => a.includes(token) || a.includes(encodeURIComponent(token))), false);
+    await updateCachedCheckout(dir, { cloneUrl: url, canonicalUrl: url, ref: 'main', tokenOpts });
+  });
+  assert.equal(readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'private');
+  assert.equal(readFileSync(path.join(dir, '.git/config'), 'utf8').includes('t@k'), false);
+  rmSync(path.dirname(dir), { recursive: true, force: true });
 });

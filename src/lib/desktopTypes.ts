@@ -358,3 +358,34 @@ export interface LocalAgentWriteBack {
 
 /** The answer to a code handoff's approval screen. */
 export type LocalAgentWriteBackDecision = 'approve' | 'approve-overwrite' | 'decline'
+
+/** A project folder on this computer. Mirror of `FoundFolder` in
+ * `daemon/core/src/project_import.rs`. */
+export interface ProjectFolder {
+  path: string
+  /** The path from the sync folder, such as `acme/checkout`. */
+  folder: string
+  name: string
+  framework: 'react' | 'vue'
+  frames: number
+  lastChangedMs: number
+  linkedServerId: string | null
+  linkedProjectId: string | null
+  /** A copy of the folder that `linkedProjectId` uses. */
+  isCopy: boolean
+  /** Sync may still change it, or remove it if its project was deleted. */
+  inUse: boolean
+  /** Why it cannot be imported as it is. */
+  problem: string | null
+}
+
+/** A project folder's content. Mirror of `ImportedProject` in the same file. */
+export interface ImportedProject {
+  name: string
+  goal: string
+  description: string
+  framework: 'react' | 'vue'
+  body: string
+  frames: number
+  missing: string[]
+}

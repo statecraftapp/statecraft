@@ -64,6 +64,12 @@ and none of its files will ever reach the canvas. The project has to
 exist on the server first; the folder then materialises on the next sync
 (~2 seconds) and you can author states in it.
 
+A project's folder usually has the project's slug as its name. If that name
+was already in use, the folder has a number, such as `checkout-2`. The
+workspace's `AGENTS.md` lists each folder and its project. Do not delete
+`.statecraft-sync.json` or `.sync-state.json`: they link folders to
+projects.
+
 You have three ways to make that row exist:
 
 - `statecraft project create --workspace <ws-slug> --name "<name>" --design-system <ds-slug>`
@@ -203,13 +209,15 @@ match. Transitions survive that, because `transitions.json` keys off the state
 
 ## Deleting a state
 
-Remove the entry from `_order.json`. That is the delete signal, and the daemon
-archives the source file to `_trash/` on its next write.
+Delete its file. About 10 seconds later the state moves to Trash for everyone in the
+workspace. Restoring it in the app brings back the same file. Until then, a file
+saved with that name is not uploaded. Use another name.
 
-Deleting the file alone does **not** delete the state — the daemon rewrites it
-from the doc. The asymmetry is deliberate: an atomic save is an unlink followed
-by a rename, so a file that is momentarily absent is normal, and inferring a
-delete from it would destroy states people are editing.
+To rename a state, rename its file. Do not change the content in the same step.
+
+Removing its entry in `_order.json` does **not** delete the state. Sync puts the
+entry back. Deleting a project's folder moves the whole project to Trash for
+everyone, so confirm with the user first.
 
 ## Sketches & drafts — just unwired states
 
@@ -413,8 +421,10 @@ Resource refs accept either an id or
 the daemon then adopts — `project.json` at `project create`,
 `_component.json` at `component edit`, and this file at
 `sync` — never content the daemon owns (state source, `_order.json`,
-the mirrors). Server-side creations and deletions reach the folder
-through the daemon's own reconcile pass (~2 seconds).
+the mirrors). New projects reach the folder through the daemon's own
+reconcile pass (~5 seconds). Deleting a project in the app moves it to
+Trash. Sync sends any unsent edits, then removes the project's files.
+Restoring it brings them back. Other files in the folder stay.
 
 **Bringing in a real component library:**
 
@@ -506,7 +516,7 @@ through the daemon's own reconcile pass (~2 seconds).
     next daemon start. Errors clearly if the slug isn't registered
     locally.
   - `live rm --slug <s> [--workspace <ws>]` —
-    deregister from this machine; doesn't touch the server record so
+    deregister from this machine; doesn't touch the Convex row so
     collaborators keep rendering the last-published bundle.
 
 **Sync + auth:**

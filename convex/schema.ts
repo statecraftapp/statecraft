@@ -20,6 +20,14 @@ export const serverSetupReport = v.object({
   parallelRuns: v.number(),
 });
 
+// Where a project was deleted.
+export const TRASHED_FROM = v.union(
+  v.literal('app'),
+  v.literal('folder'),
+  v.literal('cli'),
+  v.literal('agent'),
+);
+
 export default defineSchema({
   ...authTables,
 
@@ -192,8 +200,15 @@ export default defineSchema({
     // component edits run compares it to keep an edit a designer changed
     // during the run.
     contentChangedAt: v.optional(v.number()),
+    // Set while the project is in Trash. See lib/trash.ts.
+    trashedAt: v.optional(v.number()),
+    trashedBy: v.optional(v.id('users')),
+    trashedFrom: v.optional(TRASHED_FROM),
+    // The set it was deleted in, so Undo leaves a later delete alone.
+    trashBatch: v.optional(v.string()),
   })
     .index('by_workspace', ['workspaceId'])
+    .index('by_workspace_trashed', ['workspaceId', 'trashedAt'])
     .index('by_workspace_slug', ['workspaceId', 'slug'])
     .index('by_share_slug', ['shareSlug'])
     // Enforces "one component, one project" (decision 4) and backs the entry
@@ -202,6 +217,48 @@ export default defineSchema({
     // the Components list to pick a winner.
     .index('by_component', ['componentContext.designSystemId', 'componentContext.componentName']),
 
+
+  // One set of deletes, for Undo. Holds IDs only. Kept until the workspace is
+  // deleted, so that repeating a call never deletes a restored item again.
+  trashBatches: defineTable({
+    batchId: v.string(),
+    workspaceId: v.id('workspaces'),
+    userId: v.id('users'),
+    from: TRASHED_FROM,
+    projectIds: v.array(v.id('projects')),
+    /** Frames whose files were deleted on disk. */
+    frames: v.optional(v.array(v.object({ projectId: v.id('projects'), frameId: v.string() }))),
+    undoneAt: v.optional(v.number()),
+  })
+    .index('by_batch', ['batchId'])
+    .index('by_workspace', ['workspaceId']),
+
+  // A frame's history: code that was replaced, so a person can restore it.
+  frameVersions: defineTable({
+    projectId: v.id('projects'),
+    frameId: v.string(),
+    name: v.string(),
+    code: v.string(),
+    // When, by whom and where this code was written, if known.
+    changedAt: v.optional(v.number()),
+    changedBy: v.optional(v.string()),
+    source: v.union(v.literal('app'), v.literal('file'), v.literal('agent')),
+    savedAt: v.number(),
+    /** A newer change to the same frame, or a person restoring another version. */
+    replacedBy: v.union(v.literal('newer'), v.literal('restore')),
+  })
+    .index('by_project', ['projectId'])
+    .index('by_project_frame', ['projectId', 'frameId']),
+
+  // Projects deleted for good. Lets a computer that was off remove its files.
+  deletedProjects: defineTable({
+    projectId: v.id('projects'),
+    workspaceId: v.id('workspaces'),
+    deletedAt: v.number(),
+    stateVector: v.optional(v.bytes()),
+  })
+    .index('by_project', ['projectId'])
+    .index('by_workspace', ['workspaceId']),
 
   // A dev server a desktop app runs for a design system, from the repo on
   // that person's machine. One row per person per computer. Only that
@@ -929,10 +986,18 @@ export default defineSchema({
       v.literal('reply'),
       v.literal('invite'),
       v.literal('run'),
+      // How to bring version 1 projects across. See upgradeNotice.ts.
+      v.literal('upgrade'),
+      // Sync on one of this person's computers is too old. See notifications.ts.
+      v.literal('oldSync'),
+      // Folders or files were deleted on a computer. See sync.deleteItems.
+      v.literal('trash'),
     ),
     title: v.string(),
     body: v.string(),
     href: v.string(),
+    /** For `trash`: the set, for Undo. */
+    batchId: v.optional(v.string()),
     read: v.boolean(),
     readAt: v.optional(v.number()),
   })
@@ -1174,11 +1239,15 @@ export default defineSchema({
     scopes: v.array(
       v.union(v.literal('journey:run'), v.literal('prreview:run')),
     ),
+    // Set on a token minted for one claimed run. It works on that run only.
+    runId: v.optional(v.id('runs')),
     createdAt: v.number(),
     lastUsedAt: v.optional(v.number()),
     expiresAt: v.optional(v.number()),
     revokedAt: v.optional(v.number()),
-  }).index('by_token_hash', ['tokenHash']),
+  })
+    .index('by_token_hash', ['tokenHash'])
+    .index('by_run', ['runId']),
 
   // GitHub App installations. One row per (userId, GitHub installation_id).
   // A user who installs Statecraft on their personal account plus two orgs
@@ -1509,6 +1578,15 @@ export default defineSchema({
     .index('by_user', ['userId'])
     .index('by_user_host', ['userId', 'host'])
     .index('by_user_host_repo', ['userId', 'host', 'repoPath']),
+
+  // One row, made when the server first starts. Sync records the ID beside each
+  // folder link. See convex/sync.ts.
+  serverIdentity: defineTable({
+    serverId: v.string(),
+    // When this server first recorded edit times. A frame without one was last
+    // changed before this.
+    codeTimesFrom: v.optional(v.number()),
+  }),
 
   // One row: the team server's latest setup check, written by the launcher
   // (scripts/local/lib/selfCheck.mjs) and shown on the Server setup page.

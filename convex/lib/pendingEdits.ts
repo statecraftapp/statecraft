@@ -14,6 +14,7 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { deleteDesignSystemBody } from './designSystemBodies';
+import { getLiveProject, liveProjectsIn } from './liveProject';
 
 /**
  * A component edit's source path for an agent to read: the path in
@@ -30,10 +31,7 @@ export async function pendingEditsFor(
   ctx: QueryCtx,
   ds: Doc<'designSystems'>,
 ): Promise<Doc<'projects'>[]> {
-  const projects = await ctx.db
-    .query('projects')
-    .withIndex('by_workspace', (q) => q.eq('workspaceId', ds.workspaceId))
-    .collect();
+  const projects = await liveProjectsIn(ctx, ds.workspaceId);
   return projects
     .filter(
       (p) => p.source === 'component-import' && p.componentContext?.designSystemId === ds._id,
@@ -67,7 +65,7 @@ export async function resolveComponentSetContext(
 > {
   const components = [];
   for (const c of covered) {
-    const project = await ctx.db.get(c.projectId);
+    const project = await getLiveProject(ctx, c.projectId);
     if (!project?.componentContext) continue;
     // The "before" text lives on the import run that minted this project rather
     // than on the project itself. Absent is survivable: the agent is told to

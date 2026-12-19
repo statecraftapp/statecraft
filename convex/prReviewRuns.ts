@@ -37,11 +37,7 @@ import {
 } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import {
-  requireServiceToken,
-  normalizeBearer,
-  peekServiceToken,
-} from './serviceTokens';
+import { normalizeBearer, peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import {
   resolveBearerToken,
   peekBearerToken,
@@ -74,6 +70,7 @@ import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { checkoutRelativePath, prReviewChildSource } from './lib/prReviewChildSource';
 import { keepEndedPreview, keepPreviewAtRunEnd } from './lib/prReviewEphemeral';
 import { readYjsBytesForProject, readYjsIdsForProject } from './lib/yjsRunReads';
+import { getLiveProject, liveProjectsIn } from './lib/liveProject';
 
 // This module is the facade for `runs` rows with `kind: 'prReview'`. Function
 // names are unchanged; every run id is checked to be this kind. Its children
@@ -1129,7 +1126,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'prreview:run');
+    await requireRunToken(ctx, serviceToken, runId, 'prreview:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) throw err(ERROR_CODES.RUN_NOT_FOUND, 'Run not found');
     ensureAttemptId(row, expectedAttemptId);
@@ -1189,7 +1186,7 @@ export const appendTurn = mutation({
     ),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), 'prreview:run');
+    await requireRunToken(ctx, args.serviceToken, args.runId, 'prreview:run');
     const row = await getRunOfKind(ctx, args.runId, KIND);
     if (!row) throw err(ERROR_CODES.RUN_NOT_FOUND, 'Run not found');
     ensureAttemptId(row, args.expectedAttemptId);
@@ -1208,11 +1205,7 @@ export const getRunStatus = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('prreview:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) return { ...VANISHED_RUN_STATUS, attemptId: null, dsBuildStatus: null, dsRowOverrideId: null, lastError: null };
     return {
@@ -1241,14 +1234,6 @@ export const getRunStatus = query({
 // requires membership; the worker has elevated service-token trust and
 // needs this on re-runs to seed `turnIndex` past prior attempts so new
 // turns don't collide at indices 0,1,2…
-async function requirePrReviewReader(ctx: QueryCtx, serviceToken: string) {
-  const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-  if (!resolved.scopes.includes('prreview:run')) {
-    throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
-  }
-}
-
 /**
  * The project, when it is in the run's workspace and uses the run's design
  * system. The component-use check reads only these projects.
@@ -1258,7 +1243,7 @@ async function projectOnRunDesignSystem(
   run: RunOf<typeof KIND>,
   projectId: Id<'projects'>,
 ): Promise<Doc<'projects'> | null> {
-  const project = await ctx.db.get(projectId);
+  const project = await getLiveProject(ctx, projectId);
   if (!project) return null;
   if (project.workspaceId !== run.workspaceId) return null;
   if (project.designSystemId !== String(run.designSystemId)) return null;
@@ -1276,14 +1261,11 @@ export const listDesignSystemJourneys = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requirePrReviewReader(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     const dsYaml = ds ? (await readDesignSystemBody(ctx, ds)).yaml : '';
-    const projects = await ctx.db
-      .query('projects')
-      .withIndex('by_workspace', (q) => q.eq('workspaceId', run.workspaceId))
-      .collect();
+    const projects = await liveProjectsIn(ctx, run.workspaceId);
     return {
       dsYaml,
       journeys: projects
@@ -1307,7 +1289,7 @@ export const listJourneyYjsIds = query({
     projectId: v.id('projects'),
   },
   handler: async (ctx, { serviceToken, runId, projectId }) => {
-    await requirePrReviewReader(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!(await projectOnRunDesignSystem(ctx, run, projectId))) return [];
     return readYjsIdsForProject(ctx, projectId);
@@ -1322,7 +1304,7 @@ export const getJourneyYjsBytes = query({
     ids: v.array(v.id('yjsUpdates')),
   },
   handler: async (ctx, { serviceToken, runId, projectId, ids }) => {
-    await requirePrReviewReader(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!(await projectOnRunDesignSystem(ctx, run, projectId))) return [];
     return readYjsBytesForProject(ctx, projectId, ids);
@@ -1335,11 +1317,7 @@ export const getTurnsForRun = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('prreview:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const turns = await listRunTurns(ctx, runId);
     return turns.map((t) => ({
       _id: t._id,
@@ -1417,11 +1395,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('prreview:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
-    }
+    await peekLiveRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return {
       userId: run.userId,
@@ -1441,11 +1415,7 @@ export const getDsForRun = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('prreview:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
@@ -1511,7 +1481,7 @@ export const spawnJourneyImportChild = mutation({
       designSystemIdOverride,
     },
   ) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'prreview:run');
+    await requireRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await getRunOfKind(ctx, runId, KIND);
     if (!run) throw err(ERROR_CODES.RUN_NOT_FOUND, 'Run not found');
     ensureAttemptId(run, expectedAttemptId);
@@ -1528,7 +1498,7 @@ export const spawnJourneyImportChild = mutation({
     // proceeds and the journey-import worker mints a fresh project.
     let resolvedPreexistingId = preexistingProjectId;
     if (resolvedPreexistingId) {
-      const proj = await ctx.db.get(resolvedPreexistingId);
+      const proj = await getLiveProject(ctx, resolvedPreexistingId);
       if (!proj) {
         console.warn(
           `[prReview.spawnJourneyImportChild] preexistingProjectId ${resolvedPreexistingId} ` +
@@ -1643,7 +1613,7 @@ export const spawnDsBuildChild = mutation({
     expectedAttemptId: v.string(),
   },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'prreview:run');
+    await requireRunToken(ctx, serviceToken, runId, 'prreview:run');
     const run = await getRunOfKind(ctx, runId, KIND);
     if (!run) throw err(ERROR_CODES.RUN_NOT_FOUND, 'Run not found');
     ensureAttemptId(run, expectedAttemptId);
@@ -1723,7 +1693,7 @@ export const cancelChildren = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'prreview:run');
+    await requireRunToken(ctx, serviceToken, runId, 'prreview:run');
     // Journey-import and DS-build children both point back here through
     // `prReviewParentId`.
     const children = await ctx.db
@@ -1788,7 +1758,7 @@ export const cleanupEphemeralDs = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'prreview:run');
+    await requireRunToken(ctx, serviceToken, runId, 'prreview:run');
     const parent = await getRunOfKind(ctx, runId, KIND);
     if (!parent) {
       throw err(ERROR_CODES.RUN_NOT_FOUND, 'Run not found');
@@ -1842,6 +1812,7 @@ export const cleanupEphemeralDs = mutation({
     // patched back to the canonical DS so the editor still has something
     // to render against when the user clicks a sticky-comment preview
     // link after the run terminated.
+    // includes-trash: a restored project needs its design system.
     const wsProjects = await ctx.db
       .query('projects')
       .withIndex('by_workspace', (q) => q.eq('workspaceId', parent.workspaceId))
@@ -2027,6 +1998,7 @@ export const _cleanupEphemeralDsSweep = internalMutation({
           if (keepEndedPreview(dsRow, parent, now)) continue;
         }
       }
+      // includes-trash: a restored project needs its design system.
       const wsProjects = await ctx.db
         .query('projects')
         .withIndex('by_workspace', (q) =>
@@ -2108,14 +2080,11 @@ export const _backfillIsEphemeral = internalMutation({
 export const getChildJourneyImportProjects = query({
   args: {
     serviceToken: v.string(),
+    runId: runIdArg,
     childRunIds: v.array(v.id('runs')),
   },
-  handler: async (ctx, { serviceToken, childRunIds }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('prreview:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:prreview:run' });
-    }
+  handler: async (ctx, { serviceToken, runId, childRunIds }) => {
+    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
     const results: Array<{
       runId: Id<'runs'>;
       status: string;
@@ -2126,7 +2095,8 @@ export const getChildJourneyImportProjects = query({
     }> = [];
     for (const childRunId of childRunIds) {
       const row = await getRunOfKind(ctx, childRunId, 'journeyImport');
-      if (!row) {
+      // A run that another review started counts as missing.
+      if (!row || row.prReviewParentId !== runId) {
         results.push({
           runId: childRunId,
           status: 'missing',
@@ -2140,7 +2110,7 @@ export const getChildJourneyImportProjects = query({
       let projectSlug: string | null = null;
       let projectName: string | null = null;
       if (row.projectId) {
-        const proj = await ctx.db.get(row.projectId);
+        const proj = await getLiveProject(ctx, row.projectId);
         if (proj) {
           projectSlug = proj.slug;
           projectName = proj.name;

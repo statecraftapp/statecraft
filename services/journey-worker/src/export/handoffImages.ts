@@ -6,8 +6,6 @@
 // design at its copy. `open_pr` then commits the copies with the agent's
 // files. See `convex/lib/handoffImages.ts` for how tags and paths are matched.
 
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import {
   findImageRefsInAll,
   planImageCopies,
@@ -15,7 +13,7 @@ import {
   type StoredImage,
 } from '../../../../convex/lib/handoffImages.js';
 import type { ProjectReadout } from '../outbound/readProject.js';
-import { safeResolve } from '../outbound/repoTools.js';
+import { writeInside } from '../pathInside.js';
 
 /** The largest image Statecraft accepts (`convex/projectImages.ts`). */
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -42,23 +40,6 @@ async function downloadImage(url: string): Promise<Buffer> {
   const buf = Buffer.from(await res.arrayBuffer());
   if (buf.byteLength > MAX_IMAGE_BYTES) throw new Error('the image is larger than 10 MB');
   return buf;
-}
-
-/**
- * Write `bytes` to `rel` under `repoRoot`. The repository is untrusted, so a
- * folder or file that is a symbolic link leading elsewhere is refused.
- */
-async function writeInside(repoRoot: string, rel: string, bytes: Buffer): Promise<void> {
-  const abs = safeResolve(repoRoot, rel);
-  await fs.mkdir(path.dirname(abs), { recursive: true });
-  const realRoot = await fs.realpath(repoRoot);
-  const realDir = await fs.realpath(path.dirname(abs));
-  if (realDir !== realRoot && !realDir.startsWith(realRoot + path.sep)) {
-    throw new Error('the folder leads outside the repository');
-  }
-  const existing = await fs.lstat(abs).catch(() => null);
-  if (existing && !existing.isFile()) throw new Error('a link or folder already has this name');
-  await fs.writeFile(abs, bytes);
 }
 
 export async function copyHandoffImages(opts: {

@@ -5,11 +5,19 @@ import { internal } from './_generated/api';
 import { auth } from './auth';
 import { requireMembership, requireMembershipForUser } from './workspaces';
 import { throwAppError } from './lib/appErrors';
+import { requireSyncVersion, syncVersionArg } from './lib/syncVersion';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx } from './_generated/server';
 import { seedYDocFromProject, type Project as YjsProject } from './yjsSchema';
-import { reapPreviewIfNoPendingEdits } from './lib/pendingEdits';
-import { appendYjsRow, deleteYjsMetasForProject, hasYjsRows } from './lib/yjsLog';
+import { moveProjectsToTrash } from './lib/trash';
+import {
+  appendYjsRow,
+  deleteYjsMetasForProject,
+  hasYjsRows,
+  loadProjectDoc,
+  stateVectorOf,
+} from './lib/yjsLog';
+import { getLiveProject, liveProjectsIn } from './lib/liveProject';
 
 // Parse a project body JSON string into its Home-list summary counts. Tolerant
 // of malformed/empty bodies (returns zeros) and never throws.
@@ -117,9 +125,11 @@ export async function findAvailableProjectSlug(
   workspaceId: Id<'workspaces'>,
   base: string,
 ): Promise<string> {
-  let candidate = base || 'project';
-  let counter = 1;
+  const stem = base || 'project';
+  let candidate = stem;
+  let counter = 2;
   while (true) {
+    // includes-trash: the name stays reserved for a restore.
     const existing = await ctx.db
       .query('projects')
       .withIndex('by_workspace_slug', (q) =>
@@ -127,7 +137,7 @@ export async function findAvailableProjectSlug(
       )
       .unique();
     if (!existing) return candidate;
-    candidate = `${base}-${counter++}`;
+    candidate = `${stem}-${counter++}`;
   }
 }
 
@@ -151,6 +161,7 @@ function generateShareSlug(): string {
 export async function mintUniqueShareSlug(ctx: MutationCtx): Promise<string> {
   for (let attempt = 0; attempt < 8; attempt++) {
     const candidate = generateShareSlug();
+    // includes-trash: the name stays reserved for a restore.
     const clash = await ctx.db
       .query('projects')
       .withIndex('by_share_slug', (q) => q.eq('shareSlug', candidate))
@@ -226,10 +237,7 @@ export const listForWorkspace = query({
       )
       .unique();
     if (!member) return null;
-    const rows = await ctx.db
-      .query('projects')
-      .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
-      .collect();
+    const rows = await liveProjectsIn(ctx, workspaceId);
     return rows.map((r) => ({
       _id: r._id,
       slug: r.slug,
@@ -274,8 +282,9 @@ function listCounts(r: {
 }
 
 export const listAllAccessible = query({
-  args: {},
-  handler: async (ctx) => {
+  args: { syncVersion: syncVersionArg },
+  handler: async (ctx, { syncVersion }) => {
+    requireSyncVersion(syncVersion);
     const userId = await auth.getUserId(ctx);
     if (!userId) return [];
     const memberships = await ctx.db
@@ -294,12 +303,7 @@ export const listAllAccessible = query({
       }
     }
     const results = await Promise.all(
-      memberships.map((m) =>
-        ctx.db
-          .query('projects')
-          .withIndex('by_workspace', (q) => q.eq('workspaceId', m.workspaceId))
-          .collect(),
-      ),
+      memberships.map((m) => liveProjectsIn(ctx, m.workspaceId)),
     );
     return results.flat().map((r) => ({
       _id: r._id,
@@ -332,7 +336,7 @@ export const listAllAccessible = query({
 export const get = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const row = await ctx.db.get(projectId);
+    const row = await getLiveProject(ctx, projectId);
     if (!row) return null;
     await requireMembership(ctx, row.workspaceId);
     // The body is no longer read at bootstrap (issue #196); content comes from
@@ -423,6 +427,7 @@ export async function createProjectForUser(
     // consumer ever has to fall back to the body, including a project that's
     // created then never opened in a browser. Re-read the row so the seed
     // carries the freshly-stamped slug / shareSlug / counts.
+    // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(_id);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, args.body, 'server:seed');
     return { _id, slug, shareSlug };
@@ -448,7 +453,7 @@ export async function createProjectForUser(
 export const seedYjsFromBodyIfEmpty = mutation({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const row = await ctx.db.get(projectId);
+    const row = await getLiveProject(ctx, projectId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, row.workspaceId, 'editor');
     if (await hasYjsRows(ctx, projectId)) return { seeded: false };
@@ -479,7 +484,7 @@ export const update = mutation({
     framework: v.optional(v.union(v.literal('react'), v.literal('vue'))),
   },
   handler: async (ctx, args) => {
-    const row = await ctx.db.get(args.projectId);
+    const row = await getLiveProject(ctx, args.projectId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, row.workspaceId, 'editor');
     // When the design system or framework changes, re-run the cross-framework
@@ -555,7 +560,7 @@ export const rebaseFramework = mutation({
     body: v.string(),
   },
   handler: async (ctx, args) => {
-    const row = await ctx.db.get(args.projectId);
+    const row = await getLiveProject(ctx, args.projectId);
     if (!row) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, row.workspaceId, 'editor');
     await resolveDsAndAssertFramework(
@@ -593,6 +598,7 @@ export const rebaseFramework = mutation({
     await ctx.scheduler.runAfter(0, internal.yjsLogSweep.sweepProject, {
       projectId: args.projectId,
     });
+    // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(args.projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, args.body, 'server:seed');
   },
@@ -609,7 +615,15 @@ export const rebaseFramework = mutation({
 export async function deleteProjectCascade(
   ctx: MutationCtx,
   projectId: Id<'projects'>,
+  {
+    tellSync = true,
+  }: {
+    /** False when the whole workspace goes. Synced computers then keep the folder. */
+    tellSync?: boolean;
+  } = {},
 ): Promise<void> {
+  if (tellSync) await recordDeletedProject(ctx, projectId);
+
   // The log is swept in bounded batches behind the project row rather than
   // deleted inline: a body must be read to be deleted, so a large log exceeds
   // the 16 MB per-execution cap. Until issue #266 this threw on exactly the
@@ -667,31 +681,49 @@ export async function deleteProjectCascade(
     await ctx.db.delete(img._id);
   }
 
+  for (const table of ['stateRenderStatus', 'editorAgentMessages', 'editorAgentThreads', 'frameVersions'] as const) {
+    const rows = await ctx.db
+      .query(table)
+      .withIndex('by_project', (q) => q.eq('projectId', projectId))
+      .collect();
+    for (const r of rows) await ctx.db.delete(r._id);
+  }
+
   await ctx.db.delete(projectId);
 }
 
+/**
+ * Leave a record for computers that are off, so they can remove their files.
+ * A computer compares `stateVector` with what it last synced. With no vector it
+ * keeps the folder, because it may hold a change that the server never had.
+ */
+async function recordDeletedProject(ctx: MutationCtx, projectId: Id<'projects'>): Promise<void> {
+  // includes-trash: a project is deleted for good from Trash.
+  const project = await ctx.db.get(projectId);
+  if (!project) return;
+  const doc = await loadProjectDoc(ctx, projectId);
+  const stateVector = doc && stateVectorOf(doc);
+  await ctx.db.insert('deletedProjects', {
+    projectId,
+    workspaceId: project.workspaceId,
+    deletedAt: Date.now(),
+    ...(stateVector ? { stateVector } : {}),
+  });
+}
+
+/** Moves the project to Trash. `trash.deleteForever` deletes it for good. */
 export const remove = mutation({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const row = await ctx.db.get(projectId);
+    const row = await getLiveProject(ctx, projectId);
     if (!row) return;
-    await requireMembership(ctx, row.workspaceId, 'editor');
-
-    await deleteProjectCascade(ctx, projectId);
-
-    // A component project's existence is its pending edit (`lib/pendingEdits`
-    // derives the set from `source: 'component-import'`), so deleting one here
-    // clears an edit just as surely as `componentEdits.revertToLive` does, and
-    // has to reap the preview row for the same reason. Without this the last
-    // component project can be deleted from Home, the CLI, or by removing its
-    // folder (the daemon calls this same mutation) and the preview survives with
-    // nothing behind it: `PendingEditsSection` renders nothing at zero edits, so
-    // the Discard button is gone while `PreviewSwitcher` still offers a bundle
-    // built from edits that no longer exist. Observed in dev before this fix.
-    if (row.source === 'component-import' && row.componentContext) {
-      const ds = await ctx.db.get(row.componentContext.designSystemId);
-      if (ds) await reapPreviewIfNoPendingEdits(ctx, ds);
-    }
+    const { userId } = await requireMembership(ctx, row.workspaceId, 'editor');
+    await moveProjectsToTrash(ctx, {
+      projects: [row],
+      userId,
+      from: 'app',
+      batchId: crypto.randomUUID(),
+    });
   },
 });
 
@@ -704,6 +736,7 @@ export const remove = mutation({
 export const migrateConstraintsToDescription = internalMutation({
   args: {},
   handler: async (ctx) => {
+    // includes-trash: upkeep of every row.
     const rows = await ctx.db.query('projects').collect();
     let migrated = 0;
     for (const row of rows) {
@@ -727,6 +760,7 @@ export const migrateConstraintsToDescription = internalMutation({
 export const migrateAddShareSlug = internalMutation({
   args: {},
   handler: async (ctx) => {
+    // includes-trash: upkeep of every row.
     const rows = await ctx.db.query('projects').collect();
     let migrated = 0;
     for (const row of rows) {

@@ -4,11 +4,7 @@ import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import {
-  requireServiceToken,
-  normalizeBearer,
-  peekServiceToken,
-} from './serviceTokens';
+import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
@@ -33,11 +29,13 @@ import {
   listRunTurns,
   listWorkspaceRuns,
   patchRun,
+  requireProjectInRunWorkspace,
   requireRunOfKind,
   type RunOf,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
+import { getLiveProject } from './lib/liveProject';
 
 // This module is the facade for `runs` rows with `kind: 'journeyImport'`.
 // Function names are unchanged; every run id is checked to be this kind.
@@ -520,7 +518,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
 
     // Status-transition guards. The worker should never bring a row back
@@ -557,7 +555,10 @@ export const update = mutation({
     if (patch.status !== undefined) merged.status = patch.status;
     if (patch.currentPhase !== undefined) merged.currentPhase = patch.currentPhase;
     if (patch.lastError !== undefined) merged.lastError = patch.lastError;
-    if (patch.projectId !== undefined) merged.projectId = patch.projectId;
+    if (patch.projectId !== undefined) {
+      await requireProjectInRunWorkspace(ctx, row, patch.projectId);
+      merged.projectId = patch.projectId;
+    }
     if (patch.journeys !== undefined) merged.journeys = patch.journeys;
     if (patch.queuedUserPrompts !== undefined)
       merged.queuedUserPrompts = patch.queuedUserPrompts;
@@ -576,11 +577,7 @@ export const getDsForRun = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
@@ -663,11 +660,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return { userId: run.userId, repoRef: toRepoRef(run.repoSource) };
   },
@@ -706,7 +699,7 @@ export const drainQueuedPrompts = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     const now = Date.now();
     const drained = row.queuedUserPrompts.filter((p) => p.consumedAt === undefined);
@@ -735,11 +728,7 @@ export const getRunStatus = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) return { ...VANISHED_RUN_STATUS };
     return {
@@ -767,11 +756,7 @@ export const listYjsIdsForRun = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return [];
     return readYjsIdsForProject(ctx, run.projectId);
@@ -785,11 +770,7 @@ export const getYjsBytesForRun = query({
     ids: v.array(v.id('yjsUpdates')),
   },
   handler: async (ctx, { serviceToken, runId, ids }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return [];
     return readYjsBytesForProject(ctx, run.projectId, ids);
@@ -806,11 +787,7 @@ export const getTurnsForRun = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const turns = await listRunTurns(ctx, runId);
     return turns.map((t) => ({
       _id: t._id,
@@ -846,7 +823,7 @@ export const appendTurn = mutation({
     ),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), 'journey:run');
+    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
     await requireRunOfKind(ctx, args.runId, KIND);
     await appendRunTurn(ctx, args.runId, {
       turnIndex: args.turnIndex,
@@ -879,7 +856,7 @@ export const mintProjectForRun = mutation({
     description: v.string(),
   },
   handler: async (ctx, { serviceToken, runId, name, goal, description }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (run.projectId) {
       // Idempotent on retry: if the worker already minted a project for
@@ -958,6 +935,7 @@ export const mintProjectForRun = mutation({
     // mint, so this is an empty (but valid) snapshot; the worker's subsequent
     // `appendYjsUpdate` calls build on top of it. `seedYjsForRun` then becomes
     // an idempotent no-op (its empty-log guard sees this row).
+    // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `agent:${runId}`);
     // Patch the run so subsequent worker calls and the frontend can find
@@ -979,10 +957,10 @@ export const seedYjsForRun = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) throwAppError('PRECONDITION', { resource: 'journey-import', hint: 'no-project-yet' });
-    const project = await ctx.db.get(run.projectId);
+    const project = await getLiveProject(ctx, run.projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     if (await hasYjsRows(ctx, project._id)) return { seeded: false };
 
@@ -1002,7 +980,7 @@ export const appendYjsUpdate = mutation({
     bytes: v.bytes(),
   },
   handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) throwAppError('PRECONDITION', { resource: 'journey-import', hint: 'no-project-yet' });
     await appendYjsRow(ctx, {
@@ -1030,7 +1008,7 @@ export const flushProjectBody = mutation({
     body: v.string(),
   },
   handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return { flushed: false };
     await ctx.db.patch(run.projectId, {

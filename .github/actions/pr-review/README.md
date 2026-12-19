@@ -112,11 +112,9 @@ The action does not read `.nvmrc`, `.node-version`, `engines.node` or lockfiles.
 
 ## Event support
 
-Only the `pull_request` event is supported. We intentionally do **not**
-accept `pull_request_target`: it exposes secrets to fork PRs while
-defaulting to a base-branch checkout, and is a common security footgun.
-If you need a fork-PR variant, wrap your own workflow around the action
-with informed consent.
+Only the `pull_request` event is supported. The action refuses
+`pull_request_target`, because that event gives code from forks access to the
+repository's secrets.
 
 ## Cancellation
 

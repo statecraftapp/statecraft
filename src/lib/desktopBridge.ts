@@ -13,11 +13,13 @@
 import type { UnlistenFn } from '@tauri-apps/api/event'
 import type {
   CliInstallStatus,
+  ImportedProject,
   LiveDsRow,
   LiveInitResult,
   LocalAgentRunSnapshot,
   LocalUnregisterResult,
   McpSetupStatus,
+  ProjectFolder,
   SetupCommandRun,
   SetupCommandTarget,
 } from './desktopTypes'
@@ -211,6 +213,19 @@ export function pickSyncFolder(): Promise<string | null> {
  * path such as `/` or `$HOME`. Returns the canonical path, or null on cancel. */
 export function pickImportFolder(): Promise<string | null> {
   return tauriInvoke<string | null>('pick_import_folder')
+}
+
+export function listProjectFolders(): Promise<ProjectFolder[]> {
+  return tauriInvoke<ProjectFolder[]>('list_project_folders')
+}
+
+/** Reads only a folder in the sync folder, or one from `pickImportFolder`. */
+export function readProjectFolder(path: string): Promise<ImportedProject> {
+  return tauriInvoke<ImportedProject>('read_project_folder', { path })
+}
+
+export function projectFolderImported(path: string): Promise<void> {
+  return tauriInvoke<void>('project_folder_imported', { path })
 }
 
 /** Pick a `statecraft.yaml` to register as a local design system. */

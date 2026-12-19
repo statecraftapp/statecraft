@@ -9,8 +9,7 @@
 import { v } from '../server/runtime/values';
 import { paginationOptsValidator } from '../server/runtime/server';
 import { mutation, query } from './_generated/server';
-import { normalizeBearer, peekServiceToken, requireServiceToken } from './serviceTokens';
-import { throwAppError } from './lib/appErrors';
+import { peekWorkerToken, requireWorkerToken } from './serviceTokens';
 import { isLocalMode } from './lib/operatorLimits';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { designSystemStatusValidator, yamlIsLiveSource } from './designSystems';
@@ -26,10 +25,7 @@ const SCOPE = 'journey:run';
 export const listForHealthCheck = query({
   args: { serviceToken: v.string(), paginationOpts: paginationOptsValidator },
   handler: async (ctx, { serviceToken, paginationOpts }) => {
-    const token = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!token || !token.scopes.includes(SCOPE)) {
-      throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    }
+    await peekWorkerToken(ctx, serviceToken, SCOPE);
     const result = await ctx.db.query('designSystems').paginate(paginationOpts);
     const page = [];
     for (const row of result.page) {
@@ -37,6 +33,7 @@ export const listForHealthCheck = query({
       const { yaml } = await readDesignSystemBody(ctx, row);
       page.push({
         _id: row._id,
+        workspaceId: row.workspaceId,
         yaml,
         previousOk: row.status?.ok ?? null,
         live: yamlIsLiveSource(yaml),
@@ -58,7 +55,7 @@ export const recordHealthStatus = mutation({
     status: designSystemStatusValidator,
   },
   handler: async (ctx, { serviceToken, designSystemId, status }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     if (isLocalMode()) return;
     const row = await ctx.db.get(designSystemId);
     if (!row) return;

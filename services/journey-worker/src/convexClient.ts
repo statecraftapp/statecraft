@@ -54,6 +54,12 @@ export interface ConvexClientWrapper {
   // is empty.
   claimAny(token: string): Promise<ClaimedAny | null>;
 
+  // Delete a run token once its run's processor has finished.
+  releaseRunToken(runToken: string): Promise<void>;
+
+  // A run's status, or null when it does not exist. Takes the worker token.
+  getAnyRunStatus(token: string, runId: string): Promise<string | null>;
+
   updateRun(
     token: string,
     runId: Id<'runs'>,
@@ -358,6 +364,7 @@ export interface ConvexClientWrapper {
   // worker can assemble `previewLinks` when they all complete.
   getPrReviewChildJourneyImportProjects(
     token: string,
+    runId: Id<'runs'>,
     childRunIds: Array<Id<'runs'>>,
   ): Promise<
     Array<{
@@ -393,12 +400,12 @@ export interface ConvexClientWrapper {
     },
   ): Promise<void>;
 
-  // Fetch the run-owner's decrypted BYO Anthropic key (or null). Called once
-  // after claim; the worker uses `override ?? config.anthropicApiKey`.
-  getKeyOverrideForRun(
+  // The Anthropic key for one run, fetched with the run's own token: the run
+  // owner's own key, or else the server's shared key. Use `fetchRunKey`.
+  getAnthropicKeyForRun(
     token: string,
     runId: string,
-  ): Promise<string | null>;
+  ): Promise<{ apiKey: string | null; byoKey: boolean }>;
 }
 
 // Worker-side usage shape (Anthropic's snake_case) plus the model and BYO
@@ -955,8 +962,9 @@ export interface ClaimedComponentImportRun {
 // Tagged union returned by `claimAny`. `kind` tells the poll loop which
 // processor to route the row to. `ds` and `publish` both carry a
 // `ClaimedDsRun` but flow to different processors (analyze loop vs publish
-// step).
-export type ClaimedAny =
+// step). `runToken` is the service token for this run. Every call a processor
+// makes uses it, because the worker's own token is refused there.
+export type ClaimedAny = { runToken: string } & (
   | { kind: 'journey'; run: ClaimedRun }
   | { kind: 'ds'; run: ClaimedDsRun }
   | { kind: 'publish'; run: ClaimedDsRun }
@@ -966,7 +974,8 @@ export type ClaimedAny =
   | { kind: 'figma'; run: ClaimedFigmaRun }
   | { kind: 'trace'; run: ClaimedTraceRun }
   | { kind: 'componentImport'; run: ClaimedComponentImportRun }
-  | { kind: 'previewBuild'; run: ClaimedPreviewRun };
+  | { kind: 'previewBuild'; run: ClaimedPreviewRun }
+);
 
 export interface RunPatch {
   status?: 'building' | 'surveying' | 'awaiting_pick' | 'idle' | 'done' | 'failed';
@@ -1042,6 +1051,14 @@ export function makeConvexClient(url: string): ConvexClientWrapper {
     async claimAny(token) {
       const claimed = await raw.mutation(api.workerClaims.claimAny, { serviceToken: token });
       return claimed as ClaimedAny | null;
+    },
+
+    async releaseRunToken(runToken) {
+      await raw.mutation(api.serviceTokens.releaseRunToken, { serviceToken: runToken });
+    },
+
+    async getAnyRunStatus(token, runId) {
+      return raw.query(api.workerSession.runStatus, { serviceToken: token, runId });
     },
 
     async updateRun(token, runId, patch) {
@@ -1324,10 +1341,10 @@ export function makeConvexClient(url: string): ConvexClientWrapper {
       });
     },
 
-    async getPrReviewChildJourneyImportProjects(token, childRunIds) {
+    async getPrReviewChildJourneyImportProjects(token, runId, childRunIds) {
       const result = await raw.query(
         api.prReviewRuns.getChildJourneyImportProjects,
-        { serviceToken: token, childRunIds },
+        { serviceToken: token, runId, childRunIds },
       );
       return result as Array<{
         runId: Id<'runs'>;
@@ -1351,12 +1368,8 @@ export function makeConvexClient(url: string): ConvexClientWrapper {
       });
     },
 
-    async getKeyOverrideForRun(token, runId) {
-      const result = await raw.action(api.agentKeys.getKeyOverrideForRun, {
-        serviceToken: token,
-        runId,
-      });
-      return (result as { apiKey: string | null }).apiKey;
+    async getAnthropicKeyForRun(token, runId) {
+      return raw.action(api.agentKeys.getAnthropicKeyForRun, { serviceToken: token, runId });
     },
   };
 }

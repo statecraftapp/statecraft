@@ -9,8 +9,8 @@
 //
 //   - the serve side (the user's daemon) authenticates with a short-lived
 //     rendezvous secret minted per run (user-JWT gated, run-ownership checked);
-//   - the worker side authenticates with its `journey:run` service token + the
-//     run's current `attemptId`.
+//   - the worker side authenticates with the service token minted for this run +
+//     the run's current `attemptId`.
 //
 // The relay calls `_verifyFolderRelay` (via `POST /api/folder-relay/verify`) for
 // each side and only bridges a serve+worker pair that name the same run and each
@@ -22,7 +22,7 @@
 
 import type { QueryCtx } from '../_generated/server';
 import type { Id } from '../_generated/dataModel';
-import { normalizeBearer, peekServiceToken, type ServiceTokenScope } from '../serviceTokens';
+import { peekRunToken } from '../serviceTokens';
 import { throwAppError } from './appErrors';
 import { localSingleUserEnabled } from '../localUser';
 
@@ -101,6 +101,7 @@ export type FolderServeMode = 'read' | 'apply';
 // The subset of a folder-serve run row this module needs. Every run kind
 // that can be folder-served satisfies it structurally.
 export interface FolderRunRow {
+  _id: Id<'runs'>;
   repoSource?: { kind: string };
   status: string;
   folderRendezvous?: { secretHash: string; expiresAt: number; mode?: FolderServeMode };
@@ -232,19 +233,12 @@ export async function verifyFolderRow(
     serviceToken?: string;
     attemptId?: string;
   },
-  // The scope the worker side must hold. `journey:run` is correct for every
-  // folder-servable kind today, since they are processed by the same
-  // journey-worker under the same service token. Naming it here rather than
-  // burying it in the check means a separately-deployed worker would pass its
-  // own scope instead of inheriting one it should not have.
-  opts: { requiredScope?: ServiceTokenScope } = {},
 ): Promise<{
   ok: boolean;
   workspaceId?: Id<'workspaces'>;
   reason?: string;
   mode?: FolderServeMode;
 }> {
-  const requiredScope = opts.requiredScope ?? 'journey:run';
   if (!row) return { ok: false, reason: 'run-not-found' };
   if (row.repoSource?.kind !== 'folder') {
     return { ok: false, reason: 'not-a-folder-run' };
@@ -263,8 +257,10 @@ export async function verifyFolderRow(
   }
   // worker side
   if (!args.serviceToken) return { ok: false, reason: 'no-token' };
-  const resolved = await peekServiceToken(ctx, normalizeBearer(args.serviceToken));
-  if (!resolved || !resolved.scopes.includes(requiredScope)) {
+  try {
+    // Every kind that can be served from a folder runs under `journey:run`.
+    await peekRunToken(ctx, args.serviceToken, row._id, 'journey:run');
+  } catch {
     return { ok: false, reason: 'bad-token' };
   }
   // attemptId fences the socket to the current claim of this run, so a stale

@@ -14,6 +14,8 @@ export function layout(dataDir) {
     state: path.join(dataDir, 'stack.json'),
     convexDir: path.join(dataDir, 'convex'),
     sqlite: path.join(dataDir, 'convex', 'statecraft.sqlite3'),
+    // Left by version 1. Version 2 never opens or deletes it.
+    sqliteV1: path.join(dataDir, 'convex', 'convex_local_backend.sqlite3'),
     storage: path.join(dataDir, 'convex', 'storage'),
     binDir: path.join(dataDir, 'bin'),
     logs: path.join(dataDir, 'logs'),
@@ -24,6 +26,13 @@ export function layout(dataDir) {
     // Each stack has its own, so a Local stack and a team server on the same
     // machine never share clones.
     cache: path.join(dataDir, 'cache'),
+    // Team server only. The worker's temp folder, emptied on start. Builds
+    // cannot reach it, as they could a folder in the system's temp folder.
+    tmp: path.join(dataDir, 'tmp'),
+    // Team server only. The build accounts' folders, and the folder for the
+    // socket the worker asks for builds on.
+    build: path.join(dataDir, 'build'),
+    buildSocketDir: path.join(dataDir, 'build-socket'),
   };
 }
 

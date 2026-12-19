@@ -65,6 +65,8 @@ export interface DocUpdateMessage {
   kind: 'update'
   bytes: Uint8Array
   origin: DocOrigin
+  /** Adds a frame that is still in Trash. Undo does not track it. See `addFramesTo`. */
+  addsFrame?: boolean
 }
 
 /** Sent once after handshake to request a full state-vector dump. */

@@ -197,6 +197,7 @@ export const compactProject = internalMutation({
 export const sweepAll = internalMutation({
   args: { cursor: v.optional(v.string()) },
   handler: async (ctx, { cursor }) => {
+    // includes-trash: Trash still uses these.
     const page = await ctx.db
       .query('projects')
       .paginate({ cursor: cursor ?? null, numItems: 32 });

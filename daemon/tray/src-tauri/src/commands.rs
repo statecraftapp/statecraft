@@ -860,6 +860,44 @@ pub async fn pick_import_folder(
     Ok(Some(canon.to_string_lossy().to_string()))
 }
 
+/// The project folders in the sync folder, for the Import page.
+#[tauri::command]
+pub async fn list_project_folders(
+) -> Result<Vec<statecraft_sync_core::project_import::FoundFolder>, String> {
+    Ok(statecraft_sync_core::settings::load_sync_folder()
+        .map(|root| statecraft_sync_core::project_import::list(&root))
+        .unwrap_or_default())
+}
+
+/// Read a project folder for import. Only one that `list_project_folders`
+/// offers, or that the user picked in the folder dialog.
+#[tauri::command]
+pub async fn read_project_folder(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+) -> Result<statecraft_sync_core::project_import::ImportedProject, String> {
+    use statecraft_sync_core::{project_import, settings};
+    let listed = settings::load_sync_folder()
+        .is_some_and(|root| project_import::is_listed(&root, std::path::Path::new(&path)));
+    let folder = if listed {
+        PathBuf::from(&path)
+    } else {
+        resolve_picked_root(&state, Some(&path)).await?
+    };
+    project_import::read(&folder).map_err(|e| format!("{e:#}"))
+}
+
+/// Record that a folder was imported, so it is not offered again.
+#[tauri::command]
+pub async fn project_folder_imported(path: String) -> Result<(), String> {
+    use statecraft_sync_core::{folder_links, settings};
+    match settings::load_sync_folder() {
+        Some(root) => folder_links::mark_imported(&root, std::path::Path::new(&path))
+            .map_err(|e| format!("{e:#}")),
+        None => Ok(()),
+    }
+}
+
 /// Folder import (issue #223): begin serving a locally-picked folder's files to
 /// the import worker for `run_id`. The editor creates the `kind:'folder'` run via
 /// Convex (it holds the user JWT), then hands us the run id + the local path over

@@ -23,17 +23,18 @@ import { runAgent } from '../agentLoop.js';
 import { LocalFsSource } from '../fileSource.js';
 import { ProjectMutator } from '../projectMutator.js';
 import { parseDs, type ParsedDs } from '../yamlScope.js';
-import { renderStates, type StateRenderResult } from '../renderHarness.js';
+import { renderStates } from '../buildTasks/index.js';
+import type { StateRenderResult } from '../renderHarness.js';
 import { log } from '../log.js';
 import { capturePage, CaptureError, MAX_MODEL_IMAGE_BASE64 } from './capture.js';
 import { buildTracePrompt, buildTraceRefinementPrompt } from './prompts.js';
 import { traceOutcome } from './outcome.js';
 import { recordFailure } from '../failRun.js';
+import { fetchRunKey } from '../runKey.js';
 
 export async function processTraceRun(
   base: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   workerName: string,
   run: ClaimedTraceRun,
 ): Promise<void> {
@@ -74,18 +75,8 @@ export async function processTraceRun(
     return;
   }
 
-  // -- BYO key handoff --------------------------------------------------------
-  let runApiKey = anthropicApiKey;
-  let runByoKey = false;
-  try {
-    const override = await base.getKeyOverrideForRun(serviceToken, run._id);
-    if (override) {
-      runApiKey = override;
-      runByoKey = true;
-    }
-  } catch (err) {
-    log.error('trace byo key lookup failed (using shared key)', { runId: run._id, error: String(err) });
-  }
+  // The run owner's own Anthropic key, or else the server's shared key.
+  const { apiKey: runApiKey, byoKey: runByoKey } = await fetchRunKey(base, serviceToken, run._id);
 
   // -- Load DS scope ----------------------------------------------------------
   let parsedDs: ParsedDs | null = null;

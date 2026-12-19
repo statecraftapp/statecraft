@@ -386,7 +386,7 @@ ${wrapUntrusted('user refinement request', args.refinementText.trim(), { max: 40
 Use the file-system tools (\`list_files\`, \`read_file\`, \`grep\`) if you need to re-check the repo for the requested change. For the change itself:
 - **Add** a new state: \`commit_state\` with a new name. The system assigns a new id.
 - **Add** a new transition: \`commit_transition\` with the existing fromState/toState names and a new label.
-- **Remove** a state: \`delete_state\` with its id (transitions touching the state cascade out automatically).
+- **Remove** a state: \`delete_state\` with its id (it moves to Trash, and transitions touching it are hidden).
 - **Remove** a transition: \`delete_transition\` with its id.
 - **Rename / re-route** a transition: \`update_transition\` with its id and any subset of \`label\` / \`fromStateName\` / \`toStateName\`.
 - **Layout / chrome changes**: if the user points out missing, inaccurate, or over-applied chrome (e.g. "the nav should appear here," "this modal shouldn't have a sidebar behind it," "the logged-out states show a different header"), re-read the relevant layout file(s) in the repo and update the affected states' markup to match what the user really sees. Chrome questions are usually cross-state — fix every state the layout change applies to in the same pass, not just one in isolation. Use the file-system tools liberally to ground the chrome in the real layout source.

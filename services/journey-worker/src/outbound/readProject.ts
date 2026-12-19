@@ -8,7 +8,11 @@
 // silently breaks doc reads (the two-instance trap). `code` is a Y.Text.
 
 import * as Y from 'yjs';
-import { getStates, getTransitions, getMeta } from '../yjsLocalSchema.js';
+import {
+  getMeta,
+  orderedFrames,
+  visibleTransitions,
+} from '../yjsLocalSchema.js';
 
 export interface ProjectState {
   id: string;
@@ -103,12 +107,8 @@ export async function readProjectFromYjs(source: YjsHydrationSource): Promise<Pr
       if (!bytes) continue;
       Y.applyUpdate(doc, new Uint8Array(bytes));
     }
-    const states = getStates(doc)
-      .toArray()
-      .map((m) => mapState(m as Y.Map<unknown>));
-    const transitions = getTransitions(doc)
-      .toArray()
-      .map((m) => mapTransition(m as Y.Map<unknown>));
+    const states = orderedFrames(doc).map(mapState);
+    const transitions = visibleTransitions(doc).map(mapTransition);
     let meta: Record<string, unknown> = {};
     try {
       meta = getMeta(doc).toJSON() as Record<string, unknown>;

@@ -29,7 +29,7 @@ import { mutation, query } from './_generated/server';
 import type { QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership, requireMembershipForUser } from './workspaces';
-import { resolveBearerToken } from './workspaceApiTokens';
+import { requirePublishToken } from './workspaceApiTokens';
 import { throwAppError } from './lib/appErrors';
 import { checkLocalPath, mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { readDesignSystemBody } from './lib/designSystemBodies';
@@ -43,6 +43,7 @@ import {
   slugify,
 } from './projects';
 import { assertComponentInRepository } from './componentImports';
+import { liveComponentProject, liveProjectsIn } from './lib/liveProject';
 
 export type ComponentEditRow = {
   componentName: string;
@@ -88,10 +89,7 @@ async function pendingEditProjects(
   designSystemId: Id<'designSystems'>,
   workspaceId: Id<'workspaces'>,
 ): Promise<Doc<'projects'>[]> {
-  const projects = await ctx.db
-    .query('projects')
-    .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
-    .collect();
+  const projects = await liveProjectsIn(ctx, workspaceId);
   return projects.filter(
     (p) => p.source === 'component-import' && p.componentContext?.designSystemId === designSystemId,
   );
@@ -126,14 +124,7 @@ export const getForComponent = query({
     const ds = await ctx.db.get(designSystemId);
     if (!ds) return null;
     await requireMembership(ctx, ds.workspaceId);
-    const project = await ctx.db
-      .query('projects')
-      .withIndex('by_component', (q) =>
-        q
-          .eq('componentContext.designSystemId', designSystemId)
-          .eq('componentContext.componentName', componentName),
-      )
-      .first();
+    const project = await liveComponentProject(ctx, designSystemId, componentName);
     return project ? rowFor(project) : null;
   },
 });
@@ -164,14 +155,7 @@ export const revertToLive = mutation({
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     await requireMembership(ctx, ds!.workspaceId, 'editor');
 
-    const project = await ctx.db
-      .query('projects')
-      .withIndex('by_component', (q) =>
-        q
-          .eq('componentContext.designSystemId', designSystemId)
-          .eq('componentContext.componentName', componentName),
-      )
-      .first();
+    const project = await liveComponentProject(ctx, designSystemId, componentName);
     // Idempotent: reverting a component with no pending edit is a no-op rather
     // than an error. Two people hitting Revert on the same row is a normal race
     // given that edits are workspace-wide, and the second should see success.
@@ -265,18 +249,17 @@ export const clearAllForDesignSystem = mutation({
 export const clearAllViaToken = mutation({
   args: { token: v.string(), designSystemId: v.id('designSystems') },
   handler: async (ctx, { token, designSystemId }) => {
-    const resolved = await resolveBearerToken(ctx, token);
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+    const resolved = await requirePublishToken(ctx, token, designSystemId);
 
     const ds = await ctx.db.get(designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    if (ds!.workspaceId !== resolved!.workspaceId) {
+    if (ds!.workspaceId !== resolved.workspaceId) {
       throwAppError('TOKEN_INVALID', {
         hint: 'wrong-workspace',
         message: `Design system '${ds!.slug}' is not in this token's workspace`,
       });
     }
-    await requireMembershipForUser(ctx, ds!.workspaceId, resolved!.userId, 'editor');
+    await requireMembershipForUser(ctx, ds!.workspaceId, resolved.userId, 'editor');
 
     const projects = await pendingEditProjects(ctx, designSystemId, ds!.workspaceId);
     const cleared = projects.map((p) => p.componentContext!.componentName).sort();
@@ -537,14 +520,7 @@ export const openFromCatalog = mutation({
     }
     assertComponentInRepository(ds!, name);
 
-    const existing = await ctx.db
-      .query('projects')
-      .withIndex('by_component', (q) =>
-        q
-          .eq('componentContext.designSystemId', designSystemId)
-          .eq('componentContext.componentName', name),
-      )
-      .first();
+    const existing = await liveComponentProject(ctx, designSystemId, name);
     if (existing) {
       return { alreadyEditing: true as const, projectId: existing._id };
     }
@@ -583,6 +559,7 @@ export const openFromCatalog = mutation({
         componentSourcePath,
       },
     });
+    // includes-trash: the row was just made or is being seeded.
     const seedRow = await ctx.db.get(projectId);
     if (seedRow) {
       await insertSeedSnapshotRow(

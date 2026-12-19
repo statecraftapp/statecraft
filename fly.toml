@@ -14,7 +14,7 @@
 primary_region = "iad"
 
 [build]
-  image = "ghcr.io/statecraftapp/statecraft:1"
+  image = "ghcr.io/statecraftapp/statecraft:3"
 
 [env]
   PORT = "8080"

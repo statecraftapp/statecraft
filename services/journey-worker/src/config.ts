@@ -1,6 +1,7 @@
 // Strict env-var loading. Throws at boot if anything required is missing, so
 // the worker dies loudly on config errors rather than silently mis-polling.
 
+import { closeSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -40,7 +41,6 @@ function optionalNonNegativeInt(name: string, fallback: number): number {
 export interface WorkerConfig {
   convexUrl: string;
   serviceToken: string;
-  anthropicApiKey: string;
   // How often "Update from repo" checks for requests, and how often a failing
   // claim retries.
   pollIntervalMs: number;
@@ -96,14 +96,27 @@ export function workerCacheDir(): string {
   return v && v.trim() !== '' ? v.trim() : path.join(os.tmpdir(), 'statecraft-worker-cache');
 }
 
+let tokenFromLauncher: string | undefined;
+
+/**
+ * The worker token. The launcher sends it through an open file rather than in
+ * the environment, where a process's `/proc` entry would show it. A worker
+ * started without the launcher reads `CONVEX_SERVICE_TOKEN`.
+ */
+function readServiceToken(): string {
+  const fd = process.env.STATECRAFT_SERVICE_TOKEN_FD;
+  if (!fd) return required('CONVEX_SERVICE_TOKEN');
+  if (tokenFromLauncher === undefined) {
+    tokenFromLauncher = readFileSync(Number(fd), 'utf8').trim();
+    closeSync(Number(fd));
+  }
+  return tokenFromLauncher;
+}
+
 export function loadConfig(): WorkerConfig {
   return {
     convexUrl: required('CONVEX_URL'),
-    serviceToken: required('CONVEX_SERVICE_TOKEN'),
-    // Optional: a local install has no shared key, and each run uses the key
-    // its owner saved in Account → Integrations. `createAnthropic` fails the
-    // run with a readable message when neither exists.
-    anthropicApiKey: optional('ANTHROPIC_API_KEY', ''),
+    serviceToken: readServiceToken(),
     pollIntervalMs: optionalInt('POLL_INTERVAL_MS', 2000),
     claimFallbackMs: optionalInt('CLAIM_FALLBACK_MS', 30_000),
     maxParallelRuns: optionalInt('MAX_PARALLEL_RUNS', 1),

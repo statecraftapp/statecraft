@@ -89,7 +89,8 @@ test('eviction removes old and excess checkouts, but not one in use', async () =
 test('git sees the user credentials in Local mode only', () => {
   const env = { PATH: '/bin', HOME: '/h', SSH_AUTH_SOCK: '/s', GIT_CONFIG_GLOBAL: '/g', ANTHROPIC_API_KEY: 'k' };
   const team = gitEnv(env, false);
-  assert.deepEqual(Object.keys(team).sort(), ['GIT_TERMINAL_PROMPT', 'HOME', 'PATH']);
+  assert.deepEqual(Object.keys(team).sort(), ['GIT_CONFIG_GLOBAL', 'GIT_TERMINAL_PROMPT', 'HOME', 'PATH']);
+  assert.equal(team.GIT_CONFIG_GLOBAL, '/dev/null');
   const local = gitEnv(env, true);
   assert.equal(local.SSH_AUTH_SOCK, '/s');
   assert.equal(local.GIT_CONFIG_GLOBAL, '/g');
@@ -121,6 +122,16 @@ test('a kept checkout moves to the new commit and keeps node_modules until a loc
   assert.equal(readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'two');
   assert.ok(existsSync(path.join(dir, 'node_modules', 'x')));
   assert.equal(existsSync(path.join(dir, 'leftover.txt')), false);
+
+  // With a separate build account, packages belong in its copy instead.
+  process.env.STATECRAFT_BUILD_SOCKET = '/nonexistent/runner.sock';
+  try {
+    await updateCachedCheckout(dir, urls);
+  } finally {
+    delete process.env.STATECRAFT_BUILD_SOCKET;
+  }
+  assert.equal(existsSync(path.join(dir, 'node_modules')), false);
+  mkdirSync(path.join(dir, 'node_modules', 'x'), { recursive: true });
 
   writeFileSync(path.join(origin, 'package-lock.json'), '{"v":2}');
   git('commit', '--quiet', '-am', 'three');

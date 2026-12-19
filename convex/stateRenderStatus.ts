@@ -1,8 +1,9 @@
 import { v } from '../server/runtime/values';
 import { mutation, query } from './_generated/server';
 import { requireMembership } from './workspaces';
-import { normalizeBearer, requireServiceToken } from './serviceTokens';
+import { requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
+import { getLiveProject } from './lib/liveProject';
 
 /**
  * Per-(project, state) render-status row. Written by browsers when react-live
@@ -48,7 +49,7 @@ export const report = mutation({
     clientVersion: v.string(),
   },
   handler: async (ctx, { projectId, stateId, parseError, runtimeError, clientVersion }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return;
     const member = await requireMembership(ctx, project.workspaceId, 'editor');
 
@@ -111,7 +112,7 @@ export const reportParse = mutation({
     clientVersion: v.string(),
   },
   handler: async (ctx, { projectId, stateId, parseError, clientVersion }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return;
     const member = await requireMembership(ctx, project.workspaceId, 'editor');
 
@@ -198,11 +199,11 @@ export const reportFromAgent = mutation({
     ctx,
     { serviceToken, runId, projectId, stateId, parseError, runtimeError, clientVersion },
   ) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
 
     const run = await ctx.db.get(runId);
     if (!run) throwAppError('NOT_FOUND', { resource: 'state-render-run' });
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return;
     if (project.workspaceId !== run.workspaceId) {
       throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'project' });
@@ -246,7 +247,7 @@ export const reportFromAgent = mutation({
 export const clear = mutation({
   args: { projectId: v.id('projects'), stateId: v.string() },
   handler: async (ctx, { projectId, stateId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return;
     await requireMembership(ctx, project.workspaceId, 'editor');
     const existing = await ctx.db
@@ -280,7 +281,7 @@ export const listForProject = query({
     sinceMs: v.optional(v.number()),
   },
   handler: async (ctx, { projectId, sinceMs }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return { rows: [], hasFreshPresence: false };
     await requireMembership(ctx, project.workspaceId);
 

@@ -7,11 +7,7 @@ import type { Id } from './_generated/dataModel';
 import { hasMembership, requireMembership } from './workspaces';
 import { auth } from './auth';
 import { isDsImportAwaitingReview } from './lib/dsImportPublish';
-import {
-  requireServiceToken,
-  normalizeBearer,
-  peekServiceToken,
-} from './serviceTokens';
+import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { repoSourceFromUrl } from './lib/repoUrl';
 import { throwAppError } from './lib/appErrors';
 import { parseOwnerRepo } from './lib/repoPath';
@@ -530,7 +526,7 @@ export const prepareImportDesignSystemRow = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     if (row.status !== 'publishing') {
       throwAppError('CONFLICT', {
@@ -667,7 +663,7 @@ export const mintPublishTokenForRun = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     if (row.status !== 'publishing') {
       throwAppError('CONFLICT', {
@@ -675,6 +671,9 @@ export const mintPublishTokenForRun = mutation({
         hint: 'mint-token-wrong-status',
         message: `Run is in ${row.status} (must be publishing).`,
       });
+    }
+    if (!row.finalDesignSystemId) {
+      throwAppError('PRECONDITION', { resource: 'design-system-import', hint: 'design-system-not-prepared' });
     }
 
     // Inline the token-minting logic from workspaceApiTokens:create
@@ -709,6 +708,9 @@ export const mintPublishTokenForRun = mutation({
       scopes: ['bundle:publish'],
       createdAt: now,
       expiresAt: now + 45 * 60 * 1000,
+      // The build runs the repository's code with this token in its
+      // environment, so it can publish to this one design system only.
+      boundDesignSystemId: row.finalDesignSystemId,
     });
     return { token: plaintext, tokenId };
   },
@@ -732,7 +734,7 @@ export const completePublishRun = mutation({
     ctx,
     { serviceToken, runId, designSystemId, tokenIdToRevoke },
   ) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     // Confirm the DS row exists and belongs to this run's workspace before
     // claiming success. A mismatched id here would be a worker bug or a
@@ -801,7 +803,7 @@ export const failPublishRun = mutation({
     ctx,
     { serviceToken, runId, lastError, classifiedHint, setupCommand, tokenIdToRevoke, attemptId },
   ) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     const now = Date.now();
     // A worker from an earlier publish attempt must not fail the current one.
@@ -967,7 +969,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     if (patch.status !== undefined) {
       const terminal = row.status === 'done' || row.status === 'failed';
@@ -1026,7 +1028,7 @@ export const setProposedConfig = mutation({
     patch: v.object(proposedConfigFields),
   },
   handler: async (ctx, { serviceToken, runId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     const merged = { ...(row.proposedConfig ?? {}), ...patch };
     await patchRun(ctx, runId, KIND, {
@@ -1092,7 +1094,7 @@ export const setProposedComponents = mutation({
     ),
   },
   handler: async (ctx, { serviceToken, runId, components }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     await requireRunOfKind(ctx, runId, KIND);
     await patchRun(ctx, runId, KIND, {
       proposedComponents: components,
@@ -1127,7 +1129,7 @@ export const recordBuildAttempt = mutation({
     setLastSuccessfulConfig: v.optional(v.boolean()),
   },
   handler: async (ctx, { serviceToken, runId, attempt, setLastSuccessfulConfig }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     const existing = row.buildAttempts ?? [];
     const next = existing.concat(attempt);
@@ -1167,7 +1169,7 @@ export const recordComponentRenderStatus = mutation({
     ),
   },
   handler: async (ctx, { serviceToken, runId, statuses }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     await requireRunOfKind(ctx, runId, KIND);
     await patchRun(ctx, runId, KIND, {
       componentRenderStatus: statuses,
@@ -1205,7 +1207,7 @@ export const markReadyForPublish = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, generatedManifest }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     // If the user already published this run, refuse to stage a new
     // manifest — the run is terminal and a refinement would have been
@@ -1249,7 +1251,7 @@ export const appendTurn = mutation({
     ),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), 'journey:run');
+    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
     await requireRunOfKind(ctx, args.runId, KIND);
     await appendRunTurn(ctx, args.runId, {
       turnIndex: args.turnIndex,
@@ -1266,7 +1268,7 @@ export const drainQueuedPrompts = mutation({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     const now = Date.now();
     const drained = row.queuedUserPrompts.filter((p) => p.consumedAt === undefined);
@@ -1292,11 +1294,7 @@ export const getRunStatus = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) return { ...VANISHED_RUN_STATUS };
     return {
@@ -1312,11 +1310,7 @@ export const getTurnsForRun = query({
     runId: runIdArg,
   },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const turns = await listRunTurns(ctx, runId);
     return turns.map((t) => ({
       _id: t._id,
@@ -1355,11 +1349,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return { userId: run.userId, repoRef: toRepoRef(run.repoSource) };
   },

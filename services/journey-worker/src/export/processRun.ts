@@ -9,7 +9,7 @@
 
 import { githubAppConfigured } from '../githubRemedy.js';
 import { readFileSync } from 'node:fs';
-import nodePath from 'node:path';
+import { existingFileInside } from '../pathInside.js';
 import { log } from '../log.js';
 import { readProjectFromYjs } from '../outbound/readProject.js';
 import { readComponentSet, type ComponentBrief } from '../outbound/readComponentSet.js';
@@ -32,6 +32,7 @@ import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { convexBridgeChannel, findLocalAgentHandoff } from '../localAgentBridge.js';
 import { DEFAULT_ASSETS_FOLDER } from '../../../../convex/lib/handoffImages.js';
 import { copyHandoffImages, type CopiedImage } from './handoffImages.js';
+import { fetchRunKey } from '../runKey.js';
 
 /**
  * Does this run end without opening a pull request?
@@ -53,7 +54,6 @@ function hasNoPr(r: ClaimedExportRun): boolean {
 export async function processExportRun(
   client: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   workerName: string,
   run: ClaimedExportRun,
   folderRelayUrl: string | null,
@@ -107,12 +107,12 @@ export async function processExportRun(
       });
       return drained.map((p) => p.text);
     },
-    getKeyOverride: () => client.getKeyOverrideForRun(serviceToken, runId),
+    getKey: () => fetchRunKey(client, serviceToken, runId),
     localAgent: async () =>
       (await findLocalAgentHandoff(client, serviceToken, runId)) ? convexBridgeChannel(client, serviceToken, runId) : null,
   };
 
-  await runOutboundProcessor(anthropicApiKey, workerName, run, {
+  await runOutboundProcessor(workerName, run, {
     kind: 'export',
     needsWriteMessage:
       'The Statecraft GitHub App cannot write to this repository yet. Open Account → Integrations → GitHub access, select Manage on GitHub and approve the updated permissions. Then retry.',
@@ -438,7 +438,7 @@ export async function processExportRun(
 function resolveDsSourceTree(repoRoot: string, runId: string): string[] | undefined {
   for (const candidate of ['statecraft.yaml', 'statecraft.yml']) {
     try {
-      const text = readFileSync(nodePath.join(repoRoot, candidate), 'utf8');
+      const text = readFileSync(existingFileInside(repoRoot, candidate), 'utf8');
       const match = /^\s{2,}entry:\s*['"]?([^'"\n#]+)/m.exec(text);
       const tree = dsSourceTreeFromEntry(match?.[1]?.trim());
       if (tree) {

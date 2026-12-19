@@ -24,6 +24,12 @@ const MONTHS = [
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
 
+/** A date in GOV.UK style, in the reader's time zone: "15 December 2026". */
+export function formatDate(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
+
 /**
  * A date and time in GOV.UK style, in the reader's time zone:
  * "15 December 2026 at 10:51am", with "midnight" and "midday" for 12am and
@@ -31,7 +37,7 @@ const MONTHS = [
  */
 export function formatDateTime(ts: number): string {
   const d = new Date(ts);
-  const date = `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+  const date = formatDate(ts);
   if (d.getMinutes() === 0 && d.getHours() % 12 === 0) {
     return `${date} at ${d.getHours() === 0 ? 'midnight' : 'midday'}`;
   }

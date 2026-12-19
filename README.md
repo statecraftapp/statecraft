@@ -40,13 +40,14 @@ infinite canvas mounted directly against the React (18 or 19) or Vue 3
 components your engineers already ship.
 
 Statecraft runs locally on your computer or on a self-hosted server you run for
-your team. There is no hosted service, no account to create, and no extra API
-key required on your own machine.
+your team. There is no hosted service. On your own computer, you do not need an
+account or an API key.
 
-Statecraft's own code is under the MIT licence. Projects and files are stored
-locally in SQLite (via Node's built-in `node:sqlite`) and plain files on disk,
-running on your own machine or server with no external telemetry or phone-home
-connections.
+Statecraft's own code is under the MIT licence. Projects are stored in SQLite
+(Node's built-in `node:sqlite`) and in plain files, on your own machine or
+server. Statecraft sends no telemetry. It does use the network for the packages,
+repositories and AI providers you use, and some design systems load packages
+from `esm.sh`.
 
 ## How Statecraft compares
 
@@ -57,16 +58,14 @@ connections.
 - **Figma** draws pictures of components. Statecraft renders your real
   components with their real props, so every screen is one your engineers can
   build. You can also hand the screens off as code.
-- **Live DOM visual editors** such as **Onlook** and **Tempo** inspect and tweak
-  one running screen at a time. Statecraft maps multi-screen state graphs —
-  happy paths, edge cases, and failure branches — across an infinite canvas so
-  the whole journey is visible at once.
-- **Visual builders and component-sync tools** such as **Plasmic**,
-  **Subframe**, and **UXPin Merge** either build against their own studio
-  primitives and codegen runtime or host synced components in a cloud service.
-  Statecraft mounts the components and bundler already in your repository, syncs
-  every screen to plain `.jsx` or `.vue` files on disk, and runs locally or
-  self-hosted under MIT.
+- **Visual code editors** such as **Onlook** and **Tempo** edit your app's code.
+  Statecraft keeps each screen in its own file and links the screens into a
+  flow, including edge cases and failure branches. Your app's code changes when
+  you hand the work off.
+- **Visual builders** such as **Plasmic**, **Subframe** and **UXPin Merge** also
+  work with React components. Statecraft builds the components in your
+  repository with your own bundler, keeps every screen as a plain `.jsx` or
+  `.vue` file, and runs on your computer or your server.
 - **Coding agents** such as **Claude Code**, **Cursor**, and **Codex** can build
   screens, but you review them one route at a time in a browser. Statecraft
   connects to your agent over MCP, shows its work as a map of the whole journey,
@@ -88,11 +87,11 @@ connections.
 - **Interactive Play mode.** Wire transitions between components and click
   through happy paths, confirmation steps, and error states end to end.
 - **Hand off working code.** Apply production code straight to a local
-  repository or open a pull request, verified against your own typecheck and
-  lint, or export a structured spec to Linear, GitHub Issues, Notion, or
-  Markdown.
+  repository or open a pull request. Statecraft checks the change with the
+  `install.verifyCommand` you set. You can also export a structured spec to
+  Linear, GitHub Issues, Notion or Markdown.
 - **Team server.** Run one Docker server to share projects, pin comments to
-  exact components, and post affected flow previews on every pull request.
+  exact components, and post previews of the flows a pull request affects.
 
 ## How it works on disk
 
@@ -128,8 +127,8 @@ with no imports, module boilerplate or custom AST:
 </Card>
 ```
 
-`transitions.json` links states — and specific trigger elements via
-`data-transition` — into happy paths, validation guards and failure branches:
+`transitions.json` links states into happy paths, validation guards and failure
+branches. `data-transition` names the element that triggers a link:
 
 ```json
 [
@@ -144,6 +143,31 @@ with no imports, module boilerplate or custom AST:
 - **Sandboxed frames:** every frame mounts on an isolated `canvas` origin, and
   the state validator checks tags against `scope:` while rejecting globals such
   as `fetch`, `window` and `localStorage` so states stay pure views.
+
+## Delete and restore
+
+Deleting a project or frame moves it to **Trash**. You can delete it in the app, or
+delete its folder or file in your sync folder. In a team, it moves to Trash for
+everyone.
+
+- **Restore** brings back the same project or frame, with the same files.
+- **Undo** brings back everything from 1 delete.
+- **Delete for good** removes it from the app and from every computer that syncs. A
+  computer that is off removes its files when it next connects. If you delete only
+  a frame for good, the project's saved versions still contain it.
+
+If a frame changes in the app and in its file, Statecraft keeps the newer change.
+The other one is in **Frame history**.
+
+Statecraft never removes:
+
+- a file with changes that the server does not have
+- a file that is not part of the project
+- a folder it does not recognise, which you can import as a new project
+
+Deleting a workspace is permanent. Its folders stay on your computers.
+
+If your whole sync folder is missing, syncing pauses and nothing is deleted.
 
 ## Get started
 
@@ -189,9 +213,9 @@ To build from source instead, see [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 ### Team server
 
 Run a shared server on **Railway**, **Render**, **Fly.io**, or any Linux host
-with **Docker Compose** using `ghcr.io/statecraftapp/statecraft:1`. The first
+with **Docker Compose** using `ghcr.io/statecraftapp/statecraft:3`. The first
 person to sign up becomes the server admin; after that, sign-up requires an
-invite, a join link, or an email domain matching `SIGN_UP_EMAILS`.
+invite, a join link, or an email address that matches `SIGN_UP_EMAILS`.
 
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/statecraft)
 [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/statecraftapp/statecraft)
@@ -209,6 +233,31 @@ See [`deploy/README.md`](./deploy/README.md) and
 [`.env.example`](./.env.example) for Fly.io, reverse-proxy setups, private
 GitHub Enterprise and GitLab servers, usage limits, health checks, backups and
 upgrades.
+
+## Move from version 1
+
+Statecraft does not read the version 1 database. Your version 1 projects are
+still saved as files in your sync folder, which is `~/Statecraft` unless you
+changed it. You can import each one as a new project.
+
+1. Import your design systems.
+2. Go to **Projects**, select **Import**, then **Project folder**.
+3. Select **Import** beside a project, then choose its design system.
+
+On a team server, do this in the Mac app. You can also use the command line:
+
+```sh
+statecraft project import ~/Statecraft/acme/checkout --workspace acme --design-system acme-ui
+```
+
+Import brings a project's name, goal, description, frames, transitions, sticky
+notes and comments. It does not change the old folder. The new project gets its
+own folder.
+
+Saved versions, images, frame positions, accounts and members do not come
+across. They are still in the version 1 database, which Statecraft does not
+change. To open it, stop Statecraft and run
+[version 1.1.2](https://github.com/statecraftapp/statecraft/releases/tag/v1.1.2).
 
 ## Connect your coding agent
 
@@ -229,10 +278,9 @@ coding agent too. Each person runs this once, with the server's editor address:
 statecraft login --server https://editor.statecraft.example.com && statecraft mcp install
 ```
 
-The server needs no Anthropic API key for these imports. When connected through
-the macOS desktop app (or `statecraft pr-review` in a local checkout), the other
-AI features — editor chat, handoffs, component edits, Trace and Figma imports —
-also run through local Claude Code or Codex without an Anthropic API key.
+The server needs no Anthropic API key for these imports. In the macOS desktop
+app, editor chat, handoffs, component edits, Trace and Figma imports also run
+through Claude Code or Codex on your computer, without an Anthropic API key.
 
 Features that run on the server without a local coding agent need an Anthropic
 API key: pull request previews in CI, repository imports started with **Import
@@ -284,12 +332,11 @@ rather than guessing from lockfiles, `.nvmrc` or `engines` (your coding agent or
 Without `build.bundler`, Statecraft uses its own built-in bundler.
 
 On a computer with the repository, Statecraft also keeps your bundler's dev
-server running. A class typed in a frame is styled within 10 to 330 ms,
-depending on the bundler. A component edit shows in the frame without a page
-reload. Next.js frames still
-reload on a component edit.
+server running. A class typed in a frame is styled without a new build. A
+component edit shows in the frame without a page reload, except in Next.js
+frames, which reload.
 
-Run `statecraft mcp`, then ask your coding agent to call
+Run `statecraft mcp install`, then ask your coding agent to call
 `design_system_guide`. It lists every `statecraft.yaml` field.
 
 ## Contributing

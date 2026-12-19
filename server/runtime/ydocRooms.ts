@@ -23,6 +23,8 @@ import {
   type StatecraftSqliteEngine,
   type WriteSet,
 } from './sqliteEngine.js';
+import { SYNC_VERSION } from '../../convex/lib/syncVersion.js';
+import { orderedFrames, visibleTransitions } from '../../convex/yjsSchema.js';
 
 export const YJS_WS_OP_SYNC_STEP_1 = 0x01; // 0x01 || stateVectorBytes
 export const YJS_WS_OP_UPDATE = 0x02; // 0x02 || updateBytes
@@ -31,6 +33,7 @@ const ORIGIN_DB_SYNC = Symbol('ydoc-room-db-sync');
 const DEFAULT_FLUSH_DEBOUNCE_MS = 50;
 const DEFAULT_IDLE_EVICT_MS = 60_000;
 const DEFAULT_ACCESS_RECHECK_MS = 60_000;
+const SAVE_RETRY_MS = 1000;
 const MAX_YJS_WS_PAYLOAD = 32 * 1024 * 1024; // 32 MiB
 
 /** Close code sent with a reset, so clients can tell it from a network drop. */
@@ -75,6 +78,7 @@ interface RoomAccess {
   canWrite: boolean;
   isEmpty: boolean;
   projectExists: boolean;
+  inTrash: boolean;
   workspaceId: string | null;
 }
 
@@ -101,6 +105,8 @@ interface ActiveProjectRoom {
   flushPromise: Promise<void> | null;
   idleEvictTimer: ReturnType<typeof setTimeout> | null;
   selfWritingCount: number;
+  /** Commits that touched the project row during this room's current save. */
+  projectCommitsWhileSaving: number;
   /** `yjsUpdates` ids named in commits since the last sync (inserts, patches, deletes). */
   candidateIds: Set<string>;
   syncRunning: boolean;
@@ -108,6 +114,8 @@ interface ActiveProjectRoom {
   syncPromise: Promise<void> | null;
   accessRecheckRunning: boolean;
   accessRecheckDirty: boolean;
+  /** In Trash: takes no more edits, and closes once everything is saved. */
+  closing: boolean;
   closed: boolean;
 }
 
@@ -251,12 +259,14 @@ export class YDocRoomManager {
       flushPromise: null,
       idleEvictTimer: null,
       selfWritingCount: 0,
+      projectCommitsWhileSaving: 0,
       candidateIds: new Set(),
       syncRunning: false,
       syncDirty: false,
       syncPromise: null,
       accessRecheckRunning: false,
       accessRecheckDirty: false,
+      closing: false,
       closed: false,
     };
     this.bindRoomDocObserver(room, doc);
@@ -356,13 +366,14 @@ export class YDocRoomManager {
     const batch = room.pendingUpdates;
     room.pendingUpdates = [];
     const merged = batch.length === 1 ? batch[0]! : Y.mergeUpdates(batch);
-    const statesCount = room.doc.getArray('states').length;
-    const transitionsCount = room.doc.getArray('transitions').length;
+    const statesCount = orderedFrames(room.doc).length;
+    const transitionsCount = visibleTransitions(room.doc).length;
     const generation = room.generation;
 
     const run = (async () => {
       room.selfWritingCount++;
-      let result: FlushResult;
+      room.projectCommitsWhileSaving = 0;
+      let result: FlushResult | null = null;
       try {
         result = await this.engine.runMutation<FlushResult>(
           'yjsUpdates:persistRoomFlush',
@@ -383,6 +394,8 @@ export class YDocRoomManager {
         return;
       } finally {
         room.selfWritingCount = Math.max(0, room.selfWritingCount - 1);
+        const own = result?.status === 'ok' ? 1 : 0;
+        if (room.projectCommitsWhileSaving > own) this.scheduleAccessRecheck(room);
       }
 
       if (result.status === 'ok') {
@@ -438,13 +451,14 @@ export class YDocRoomManager {
       if (room.closed) continue;
 
       // 2. Access changes: membership/role edits, or the project row changing
-      // (deleted, moved to another workspace). The room's own flush patches
-      // the project row; that patch is skipped here and the flush itself
-      // reports a deleted project.
+      // (deleted, moved to Trash or to another workspace). The room's own save
+      // patches the project row, so commits during a save are counted here and
+      // `flushRoom` checks access if there was one more than its own.
+      const projectChanged = writeSet.docs.has(`projects:${room.projectId}`);
+      if (projectChanged && room.selfWritingCount > 0) room.projectCommitsWhileSaving++;
       if (
         room.peers.size > 0 &&
-        (membershipChanged ||
-          (writeSet.docs.has(`projects:${room.projectId}`) && room.selfWritingCount === 0))
+        (membershipChanged || (projectChanged && room.selfWritingCount === 0))
       ) {
         this.scheduleAccessRecheck(room);
       }
@@ -629,6 +643,10 @@ export class YDocRoomManager {
         this.closeRoom(room, 'project_deleted');
         return;
       }
+      if (access.inTrash) {
+        await this.saveAndClose(room);
+        return;
+      }
       if (!access.canRead) {
         this.kickPeer(peer, 'forbidden');
         continue;
@@ -638,6 +656,23 @@ export class YDocRoomManager {
         this.sendJson(peer.ws, { type: 'access', canWrite: access.canWrite });
       }
     }
+  }
+
+  /**
+   * The project is in Trash. Save what the room holds, then close it, so a
+   * restore brings back every edit. If a save fails, keep the room and try again.
+   */
+  private async saveAndClose(room: ActiveProjectRoom): Promise<void> {
+    // Edits that have already arrived still count.
+    await Promise.all([...room.peers].map((peer) => peer.opChain));
+    room.closing = true;
+    await this.flushRoom(room);
+    if (room.closed) return;
+    if (room.pendingUpdates.length > 0) {
+      setTimeout(() => this.scheduleAccessRecheck(room), SAVE_RETRY_MS).unref?.();
+      return;
+    }
+    this.closeRoom(room, 'project_in_trash');
   }
 
   /** Remove `peer` from its room without closing anything else. */
@@ -653,7 +688,10 @@ export class YDocRoomManager {
     }
   }
 
-  private kickPeer(peer: RoomPeer, reason: 'session_revoked' | 'forbidden' | 'project_deleted'): void {
+  private kickPeer(
+    peer: RoomPeer,
+    reason: 'session_revoked' | 'forbidden' | 'project_deleted' | 'project_in_trash',
+  ): void {
     peer.identity = null;
     peer.sessionId = null;
     this.sendJson(peer.ws, { type: 'authError', reason });
@@ -661,7 +699,7 @@ export class YDocRoomManager {
   }
 
   /** Tear a room down: kick every peer and drop all unwritten state. */
-  private closeRoom(room: ActiveProjectRoom, reason: 'project_deleted'): void {
+  private closeRoom(room: ActiveProjectRoom, reason: 'project_deleted' | 'project_in_trash'): void {
     if (room.closed) return;
     room.closed = true;
     if (room.flushTimer) clearTimeout(room.flushTimer);
@@ -796,7 +834,7 @@ export class YDocRoomManager {
     }
 
     if (opcode === YJS_WS_OP_UPDATE) {
-      if (!peer.canWrite || payload.byteLength === 0) return;
+      if (!peer.canWrite || room.closing || payload.byteLength === 0) return;
       Y.applyUpdate(room.doc, payload, peer);
     }
   }
@@ -810,6 +848,13 @@ export class YDocRoomManager {
       typeof msg.generation === 'string' ? msg.generation : msg.generation === null ? null : undefined;
     if (typeof msg.clientId === 'string' && msg.clientId) {
       peer.clientId = msg.clientId;
+    }
+    // An older app or sync. `forbidden` stops it without asking it to rebuild,
+    // which would throw away edits it has not sent.
+    if (typeof msg.syncVersion !== 'number' || msg.syncVersion < SYNC_VERSION) {
+      this.sendJson(peer.ws, { type: 'authError', reason: 'forbidden', hint: 'old-version', reqId });
+      this.detachPeer(peer, YJS_WS_CLOSE_FORBIDDEN, 'old-version');
+      return;
     }
     const id = await this.verifyJwt(token);
     if (!id) {
@@ -833,7 +878,11 @@ export class YDocRoomManager {
       peer.canWrite = false;
       this.sendJson(peer.ws, {
         type: 'authError',
-        reason: access.projectExists ? 'forbidden' : 'project_deleted',
+        reason: access.inTrash
+          ? 'project_in_trash'
+          : access.projectExists
+            ? 'forbidden'
+            : 'project_deleted',
         reqId,
       });
       this.detachPeer(peer, YJS_WS_CLOSE_FORBIDDEN, 'forbidden');
@@ -844,6 +893,13 @@ export class YDocRoomManager {
     await this.ensureRoomHydrated(room);
     // Pick up any log write that landed between hydration and now.
     if (room.syncPromise) await room.syncPromise;
+
+    // The project was deleted while this peer was joining.
+    if (room.closed || room.closing) {
+      this.sendJson(peer.ws, { type: 'authError', reason: 'project_in_trash', reqId });
+      this.detachPeer(peer, YJS_WS_CLOSE_FORBIDDEN, 'project_in_trash');
+      return;
+    }
 
     // A peer whose doc came from a different generation holds content from
     // before a reset; it must rebuild before it may exchange updates.
@@ -874,6 +930,8 @@ export class YDocRoomManager {
 
     // Initiate the mutual state-vector handshake on initial room join.
     if (!wasAuthenticated) {
+      // A delete after the check above, with nobody in the room, went unseen.
+      this.scheduleAccessRecheck(room);
       const sv = Y.encodeStateVector(room.doc);
       this.sendBinary(peer.ws, prefixFrame(YJS_WS_OP_SYNC_STEP_1, sv));
     }

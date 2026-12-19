@@ -31,34 +31,6 @@ Drop your master SVGs here. The generation pipeline (`npm run generate:icons`) r
 2. Run `npm run generate:icons` from the repo root. The script installs its own deps under `scripts/node_modules`, then writes every platform asset.
 3. Apply the follow-up config edits below.
 
-## Follow-up config edits (after first successful run)
-
-These edits are held back from automation because they reference files that don't exist until generation runs — applying them early would leave the site with 404ing favicons.
-
-- **`index.html`** — replace `<link rel="icon" type="image/svg+xml" href="/vite.svg" />` with:
-  ```html
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-  <link rel="alternate icon" href="/favicon.ico" />
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-  <link rel="manifest" href="/site.webmanifest" />
-  <meta name="theme-color" content="#121316" />
-  <meta property="og:image" content="/og-image.png" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:image" content="/og-image.png" />
-  ```
-- **`daemon/tray/src-tauri/tauri.conf.json`** — expand `bundle.icon` to:
-  ```json
-  "icon": [
-    "icons/32x32.png",
-    "icons/128x128.png",
-    "icons/128x128@2x.png",
-    "icons/icon.icns",
-    "icons/icon.ico"
-  ]
-  ```
-- **`src/marketing/Landing.tsx`** — optional: swap the inline `Logo()` component for `<img src="/logo-wordmark.svg" alt="statecraft" />` so the wordmark lives in one place.
-- **Cleanup** — delete `public/vite.svg` and `src/assets/react.svg` once nothing references them.
-
 ## Safe-area insets the pipeline applies
 
 | Target | Inset per side |

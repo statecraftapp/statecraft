@@ -19,15 +19,6 @@
 //! | `last_creation_time` (poll high-water mark) | one wider range scan |
 //! | `runtime_status` (UI/telemetry snapshot) | a stale status line |
 //! | `routes` (folder → engine map) | none: every holder only inserts/removes/clears/clones |
-//! | `pending` (outbound update queue) | possible loss, though not corruption; see below |
-//!
-//! `pending` is the one that needs more than recovery. `push` and
-//! `drain(..)` on a `Vec<Vec<u8>>` cannot leave an invalid `Vec`, so the
-//! structure is always sound, but a `drain` interrupted by a panic may have
-//! dropped updates that were never sent. Callers recovering that lock bump
-//! `flush_failures`, which routes into the existing repair path: `sync_now`
-//! force-pushes full state for any engine with failures, and a full-state push
-//! is the CRDT-correct answer to a possibly-lost delta.
 //!
 //! Scope: `std::sync::Mutex` only. `tokio::sync::Mutex` doesn't poison and its
 //! `.lock().await` sites are deliberately left alone.

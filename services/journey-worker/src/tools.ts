@@ -511,9 +511,9 @@ export function makeTools(ctx: ToolContext) {
         }
         const cascadeNote =
           result.cascadedTransitions.length > 0
-            ? ` Also removed ${result.cascadedTransitions.length} transition(s) touching this state: ${result.cascadedTransitions.join(', ')}.`
+            ? ` Also hid ${result.cascadedTransitions.length} transition(s) touching this state: ${result.cascadedTransitions.join(', ')}.`
             : '';
-        return `Removed state ${input.stateId}.${cascadeNote}`;
+        return `Moved state ${input.stateId} to Trash.${cascadeNote}`;
       } catch (err) {
         return `Failed to remove state ${input.stateId}: ${err instanceof Error ? err.message : String(err)}`;
       }

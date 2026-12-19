@@ -22,6 +22,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -296,11 +297,101 @@ function shareWorkerDirsWithWorker(p) {
     const stat = fs.lstatSync(file);
     if (!stat.isSymbolicLink()) fs.chmodSync(file, stat.mode & 0o700);
   }
+  fs.rmSync(p.tmp, { recursive: true, force: true });
+  fs.mkdirSync(p.tmp);
+  own.add(p.tmp);
   for (const dir of own) {
     fs.chownSync(dir, worker.uid, worker.gid);
     fs.chmodSync(dir, 0o700);
   }
   fs.chmodSync(p.dataDir, 0o711);
+}
+
+/**
+ * The accounts repository code runs as, one for each workspace, as
+ * `20000-21999`. Null when the server runs without separate accounts.
+ */
+function buildAccounts() {
+  return process.env.STATECRAFT_BUILD_UIDS?.trim() || null;
+}
+
+/**
+ * A team server runs code from repositories its users choose, so it starts
+ * only when the worker, the relay and builds each have accounts of their own.
+ * The Docker image sets them.
+ */
+function checkAccounts() {
+  const problems = [];
+  const worker = workerIdentity().uid;
+  const relay = relayIdentity().uid;
+  if (process.getuid?.() !== 0) problems.push('The server must start as root, which starts each part as its own account.');
+  if (!(worker > 0)) problems.push('Set STATECRAFT_WORKER_UID and STATECRAFT_WORKER_GID.');
+  if (!(relay > 0)) problems.push('Set STATECRAFT_RELAY_UID and STATECRAFT_RELAY_GID.');
+  if (worker > 0 && worker === relay) problems.push('The worker and the relay must have different accounts.');
+  const range = /^(\d+)-(\d+)$/.exec(buildAccounts() ?? '');
+  const [first, last] = range ? [Number(range[1]), Number(range[2])] : [0, 0];
+  if (first < 1000 || last < first) {
+    problems.push('Set STATECRAFT_BUILD_UIDS to a range of unused accounts, such as 20000-21999.');
+  } else if ([worker, relay].some((uid) => uid >= first && uid <= last)) {
+    problems.push('STATECRAFT_BUILD_UIDS must not include the accounts of the worker or the relay.');
+  }
+  if (problems.length === 0) return true;
+  if (process.env.STATECRAFT_ALLOW_SHARED_ACCOUNT?.trim() === 'true') {
+    log(`Code from repositories can read this server's secrets. ${problems.join(' ')}`);
+    return false;
+  }
+  fail(
+    `Builds run code from repositories, so a team server needs separate accounts. ${problems.join(' ')} ` +
+      'To run without them, set STATECRAFT_ALLOW_SHARED_ACCOUNT=true. Code from any repository can then read the server\'s secrets.',
+  );
+}
+
+/** Make the build runner's folder, and one for its socket that only the worker can open. */
+function shareBuildDirs(p) {
+  fs.mkdirSync(p.build, { recursive: true });
+  fs.chmodSync(p.build, 0o711);
+  fs.mkdirSync(p.buildSocketDir, { recursive: true });
+  fs.chownSync(p.buildSocketDir, 0, workerIdentity().gid);
+  fs.chmodSync(p.buildSocketDir, 0o750);
+}
+
+const PING_EVERY_MS = 30_000;
+const PING_TIMEOUT_MS = 10_000;
+
+/** Ask the build runner to answer. See `services/journey-worker/src/buildHost/protocol.ts`. */
+function buildRunnerAnswers(socketPath) {
+  return new Promise((resolve) => {
+    const body = Buffer.from(JSON.stringify({ op: 'ping' }));
+    const header = Buffer.alloc(5);
+    header.writeUInt32BE(body.length, 1);
+    const socket = net.connect(socketPath);
+    const finish = (ok) => {
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), PING_TIMEOUT_MS);
+    socket.on('error', () => finish(false));
+    socket.on('close', () => finish(false));
+    socket.on('connect', () => socket.write(Buffer.concat([header, body])));
+    socket.on('data', () => finish(true));
+  });
+}
+
+/** Restart the build runner when it stops answering. */
+function watchBuildRunner(socketPath) {
+  let missed = 0;
+  let checking = false;
+  setInterval(async () => {
+    if (checking || shuttingDown) return;
+    checking = true;
+    missed = (await buildRunnerAnswers(socketPath)) ? 0 : missed + 1;
+    checking = false;
+    if (missed < 3) return;
+    missed = 0;
+    log('The build runner is not answering. Restarting it.');
+    children.get('build')?.kill('SIGKILL');
+  }, PING_EVERY_MS).unref();
 }
 
 function relayIdentity() {
@@ -310,7 +401,7 @@ function relayIdentity() {
   return { uid, gid, home: '/nonexistent' };
 }
 
-function startChild(name, command, args, { cwd, env, logsDir, restart, identity = {}, match }) {
+function startChild(name, command, args, { cwd, env, logsDir, restart, identity = {}, match, secret }) {
   let attempts = 0;
   const run = () => {
     if (shuttingDown) return;
@@ -319,8 +410,17 @@ function startChild(name, command, args, { cwd, env, logsDir, restart, identity 
       cwd,
       env: { ...baseEnv(), ...(identity.home ? { HOME: identity.home } : {}), ...env },
       ...(identity.uid !== undefined ? { uid: identity.uid, gid: identity.gid } : {}),
-      stdio: mirrorChildLogs ? ['ignore', 'pipe', 'pipe'] : ['ignore', out.fd, out.fd],
+      stdio: [
+        'ignore',
+        ...(mirrorChildLogs ? ['pipe', 'pipe'] : [out.fd, out.fd]),
+        ...(secret !== undefined ? ['pipe'] : []),
+      ],
     });
+    if (secret !== undefined) {
+      // The child may stop before it reads.
+      child.stdio[3]?.on('error', () => {});
+      child.stdio[3]?.end(secret);
+    }
     if (mirrorChildLogs) {
       mirror(name, child.stdout, out);
       mirror(name, child.stderr, out);
@@ -480,7 +580,9 @@ async function main() {
   fs.mkdirSync(p.convexDir, { recursive: true });
   fs.chmodSync(p.dataDir, 0o700);
   for (const dir of workerDirs(p)) fs.mkdirSync(dir, { recursive: true });
+  const build = opts.server && checkAccounts();
   if (opts.server) shareWorkerDirsWithWorker(p);
+  if (build) shareBuildDirs(p);
 
   if (fs.existsSync(p.state)) {
     let prev = {};
@@ -533,6 +635,7 @@ async function main() {
   applyBackendEnv({
     LOCAL_SINGLE_USER: server ? null : '1',
     LOCAL_SIGNIN_SECRET: server ? null : secrets.localSignInSecret,
+    STATECRAFT_HAS_V1_DATA: fs.existsSync(p.sqliteV1) ? '1' : null,
     JWT_PRIVATE_KEY: secrets.jwtPrivateKey,
     JWKS: secrets.jwks,
     SITE_URL: editorOrigin,
@@ -572,6 +675,10 @@ async function main() {
     cleanBuildText: () => backend.runMutation('designSystems:_cleanStoredBuildText', {}),
     log,
   });
+
+  await backend.runMutation('upgradeNotice:send', {}).catch((err) =>
+    log(`Could not check for version 1 data: ${err?.message ?? err}`),
+  );
 
   if (server) {
     await backend.runMutation('passwordAccounts:exemptAllWhileEmailOff', {}).catch((err) =>
@@ -617,17 +724,37 @@ async function main() {
       });
     }
     const workerDir = path.join(bundle, 'worker', 'services', 'journey-worker');
+    const buildSocket = path.join(p.buildSocketDir, 'runner.sock');
+    if (build) {
+      startChild('build', process.execPath, ['--import', exitWithParent, '--import', 'tsx', 'src/buildHost/main.ts'], {
+        cwd: workerDir,
+        env: {
+          STATECRAFT_BUILD_SOCKET: buildSocket,
+          STATECRAFT_BUILD_SOCKET_GID: String(workerIdentity().gid),
+          STATECRAFT_BUILD_DIR: p.build,
+          STATECRAFT_BUILD_UIDS: buildAccounts(),
+          NODE_ENV: 'production',
+        },
+        logsDir: p.logs,
+        restart: true,
+        // Root, because only root can start a build as another account.
+        match: `${exitWithParent} --import tsx src/buildHost/main.ts`,
+      });
+      watchBuildRunner(buildSocket);
+    }
     startChild('worker', process.execPath, ['--import', exitWithParent, '--import', 'tsx', 'src/boot.ts'], {
       cwd: workerDir,
       env: {
         CONVEX_URL: internalConvexUrl,
-        CONVEX_SERVICE_TOKEN: minted.token,
+        STATECRAFT_SERVICE_TOKEN_FD: '3',
         MAX_PARALLEL_RUNS: parallelRuns,
         WORKER_NAME: server ? 'server' : 'local',
         ...(server ? { FOLDER_RELAY_URL: internalRelayUrl } : {}),
         STATECRAFT_APP_URL: editorOrigin,
         STATECRAFT_BIN: process.env.STATECRAFT_BIN ?? 'statecraft',
         ...workerDirEnv(p),
+        ...(build ? { STATECRAFT_BUILD_SOCKET: buildSocket } : {}),
+        ...(server && workerIdentity().uid !== undefined ? { TMPDIR: p.tmp } : {}),
         NODE_ENV: 'production',
         ...(server ? { STATECRAFT_DEV_SERVER_PROXY: '1' } : {}),
         ...(allowPrivateHosts ? { STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' } : {}),
@@ -642,11 +769,11 @@ async function main() {
               LOCAL_SINGLE_USER: '1',
               ...localUserEnv({ server }),
             }),
-        ...(process.env.ANTHROPIC_API_KEY ? { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY } : {}),
         ...(process.env.ANTHROPIC_MODEL ? { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL } : {}),
       },
       logsDir: p.logs,
       restart: true,
+      secret: minted.token,
       identity: server ? workerIdentity() : {},
       match: `${exitWithParent} --import tsx src/boot.ts`,
     });
@@ -692,7 +819,12 @@ async function main() {
           } catch {
             // Not answering.
           }
-          return { backend: backendOk, worker: running('worker'), relay: running('relay') };
+          return {
+            backend: backendOk,
+            worker: running('worker'),
+            relay: running('relay'),
+            ...(build ? { build: running('build') && (await buildRunnerAnswers(path.join(p.buildSocketDir, 'runner.sock'))) } : {}),
+          };
         },
         routes: {
           [routeKey(editorUrl)]: createServerEditorRoute({

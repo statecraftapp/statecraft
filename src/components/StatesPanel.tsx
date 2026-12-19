@@ -22,12 +22,12 @@ import { Pencil1Icon, TrashIcon } from "@radix-ui/react-icons";
 import { Stack } from "../ui/Stack/Stack";
 import { Button } from "../ui/Button/Button";
 import { Input } from "../ui/Field/Field";
+import { FrameTrash } from "./trash/FrameTrash";
 import { PanelFooter, StateChip, StateChipAction, StateChipInput } from "../ui/Editor/Panels";
 
 interface SortableStateItemProps {
   state: import("../types").State;
   isActive: boolean;
-  isRemovable: boolean;
   onClick: () => void;
   onRemove: (e: React.MouseEvent) => void;
   onRename: (name: string) => void;
@@ -36,7 +36,6 @@ interface SortableStateItemProps {
 const SortableStateItem: React.FC<SortableStateItemProps> = ({
   state,
   isActive,
-  isRemovable,
   onClick,
   onRemove,
   onRename,
@@ -104,7 +103,7 @@ const SortableStateItem: React.FC<SortableStateItemProps> = ({
       actions={editing ? null : (
         <>
           <StateChipAction
-            label="Rename state"
+            label="Rename frame"
             onClick={(e) => {
               e.stopPropagation();
               setDraftName(state.name);
@@ -113,11 +112,9 @@ const SortableStateItem: React.FC<SortableStateItemProps> = ({
           >
             <Pencil1Icon width={12} height={12} />
           </StateChipAction>
-          {isRemovable && (
-            <StateChipAction label="Delete state" onClick={onRemove}>
-              <TrashIcon width={12} height={12} />
-            </StateChipAction>
-          )}
+          <StateChipAction label="Delete frame" onClick={onRemove}>
+            <TrashIcon width={12} height={12} />
+          </StateChipAction>
         </>
       )}
     />
@@ -203,7 +200,6 @@ export const StatesPanel: React.FC<{
                 key={state.id}
                 state={state}
                 isActive={activeStateId === state.id}
-                isRemovable={currentDataSource.states.length > 1}
                 onClick={() => {
                   if (activeStateId !== state.id) {
                     setActiveStateId(state.id);
@@ -227,10 +223,12 @@ export const StatesPanel: React.FC<{
           type="text"
           value={newStateName}
           onChange={(e) => setNewStateName(e.target.value)}
-          placeholder="New state name..."
+          aria-label="New frame name"
+          placeholder="New frame name"
         />
-        <Button type="submit">+</Button>
+        <Button type="submit" aria-label="Add frame">+</Button>
       </PanelFooter>
+      <FrameTrash projectId={project.id} />
     </Stack>
   );
 };

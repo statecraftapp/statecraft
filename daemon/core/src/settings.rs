@@ -43,6 +43,13 @@ pub fn save_sync_folder(folder: &Path) -> Result<()> {
     set_key("folder", Some(serde_json::json!(folder.to_string_lossy())))
 }
 
+/// The person chose this sync folder just now. Saves it, and lets sync use it
+/// even if an earlier sync folder at the same place had a marker that is gone.
+pub fn choose_sync_folder(folder: &Path) -> Result<()> {
+    save_sync_folder(folder)?;
+    crate::folder_links::accept_folder(folder)
+}
+
 /// Read one top-level key. `None` for a missing file, malformed file or
 /// missing key, since settings are advisory.
 pub fn load_key(key: &str) -> Option<serde_json::Value> {

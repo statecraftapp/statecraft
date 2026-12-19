@@ -12,6 +12,7 @@
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { throwAppError } from './appErrors';
+import { getLiveProject } from './liveProject';
 
 export type RunDoc = Doc<'runs'>;
 export type RunKind = RunDoc['kind'];
@@ -167,6 +168,21 @@ export async function patchRun<K extends RunKind>(
   patch: RunPatch<K>,
 ): Promise<void> {
   await ctx.db.patch(runId, patch as Partial<RunDoc>);
+}
+
+/**
+ * Refuse a project from another workspace. The worker can set a run's project,
+ * and the run's token then reads and writes that project.
+ */
+export async function requireProjectInRunWorkspace(
+  ctx: QueryCtx,
+  run: Pick<RunDoc, 'workspaceId'>,
+  projectId: Id<'projects'>,
+): Promise<void> {
+  const project = await getLiveProject(ctx, projectId);
+  if (project?.workspaceId !== run.workspaceId) {
+    throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'project' });
+  }
 }
 
 /** A workspace's runs of one kind, newest first. */

@@ -3,7 +3,7 @@ resolver = "2"
 members = ["core", "cli", "tray/src-tauri"]
 
 [workspace.package]
-version = "2.0.1"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -21,7 +21,6 @@ rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-similar = "2"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "io-util", "io-std", "process", "net"] }
@@ -51,7 +50,7 @@ uuid = { version = "1", features = ["v4"] }
 # WHATWG URL parsing, the same standard as JavaScript `new URL`, so the git
 # address rules read input the same way in Rust and TypeScript.
 url = "2"
-yrs = "0.23"
+yrs = "0.26"
 keyring = "3"
 tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-build = { version = "2", features = [] }

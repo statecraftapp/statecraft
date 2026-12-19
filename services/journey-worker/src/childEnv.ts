@@ -3,8 +3,7 @@
 // Design-system builds, preview builds, publishes and export verification all
 // execute code the repository controls: bundler and lint configs, install
 // commands, `workspaceBuildCommand`, package scripts. The worker's own
-// environment carries its service token and the deployment's Anthropic key, so
-// a child must never inherit it. Each child is built from this allow-list of
+// environment carries its service token, so a child must never inherit it. Each child is built from this allow-list of
 // non-secret variables plus the few values it is handed explicitly.
 //
 // Toolchain variables matter, not just incidentally. `pnpm`/`yarn` are corepack

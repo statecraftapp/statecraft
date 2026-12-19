@@ -64,6 +64,7 @@ import * as exportRuns from "../exportRuns.js";
 import * as figma from "../figma.js";
 import * as figmaImports from "../figmaImports.js";
 import * as folderRelay from "../folderRelay.js";
+import * as frames from "../frames.js";
 import * as gitConnections from "../gitConnections.js";
 import * as gitHostRequests from "../gitHostRequests.js";
 import * as gitRefs from "../gitRefs.js";
@@ -88,6 +89,7 @@ import * as lib_dsScope from "../lib/dsScope.js";
 import * as lib_figma from "../lib/figma.js";
 import * as lib_figmaAccess from "../lib/figmaAccess.js";
 import * as lib_folderRelay from "../lib/folderRelay.js";
+import * as lib_frameVersions from "../lib/frameVersions.js";
 import * as lib_galleryMeta from "../lib/galleryMeta.js";
 import * as lib_gitConnectionSecrets from "../lib/gitConnectionSecrets.js";
 import * as lib_gitCredential from "../lib/gitCredential.js";
@@ -96,6 +98,7 @@ import * as lib_gitHostProbes from "../lib/gitHostProbes.js";
 import * as lib_githubApp from "../lib/githubApp.js";
 import * as lib_handoffImages from "../lib/handoffImages.js";
 import * as lib_hostingPlan from "../lib/hostingPlan.js";
+import * as lib_liveProject from "../lib/liveProject.js";
 import * as lib_localAgentTask from "../lib/localAgentTask.js";
 import * as lib_memberBuildFailures from "../lib/memberBuildFailures.js";
 import * as lib_oauthState from "../lib/oauthState.js";
@@ -116,12 +119,15 @@ import * as lib_runCancel from "../lib/runCancel.js";
 import * as lib_runs from "../lib/runs.js";
 import * as lib_secretBox from "../lib/secretBox.js";
 import * as lib_serverAdmin from "../lib/serverAdmin.js";
-import * as lib_serviceTokenGate from "../lib/serviceTokenGate.js";
 import * as lib_serviceTokenUse from "../lib/serviceTokenUse.js";
+import * as lib_sharedDoc from "../lib/sharedDoc.js";
 import * as lib_signInConfig from "../lib/signInConfig.js";
 import * as lib_ssrfGuard from "../lib/ssrfGuard.js";
 import * as lib_stateAuthoring from "../lib/stateAuthoring.js";
+import * as lib_syncEdits from "../lib/syncEdits.js";
+import * as lib_syncVersion from "../lib/syncVersion.js";
 import * as lib_textDiff from "../lib/textDiff.js";
+import * as lib_trash from "../lib/trash.js";
 import * as lib_yjsLog from "../lib/yjsLog.js";
 import * as lib_yjsRunReads from "../lib/yjsRunReads.js";
 import * as localAgentTasks from "../localAgentTasks.js";
@@ -152,7 +158,10 @@ import * as signInOptions from "../signInOptions.js";
 import * as smtp from "../smtp.js";
 import * as stateRenderStatus from "../stateRenderStatus.js";
 import * as storageSweep from "../storageSweep.js";
+import * as sync from "../sync.js";
 import * as traceRuns from "../traceRuns.js";
+import * as trash from "../trash.js";
+import * as upgradeNotice from "../upgradeNotice.js";
 import * as users from "../users.js";
 import * as workerClaims from "../workerClaims.js";
 import * as workerSession from "../workerSession.js";
@@ -228,6 +237,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "figma": figma,
   "figmaImports": figmaImports,
   "folderRelay": folderRelay,
+  "frames": frames,
   "gitConnections": gitConnections,
   "gitHostRequests": gitHostRequests,
   "gitRefs": gitRefs,
@@ -252,6 +262,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/figma": lib_figma,
   "lib/figmaAccess": lib_figmaAccess,
   "lib/folderRelay": lib_folderRelay,
+  "lib/frameVersions": lib_frameVersions,
   "lib/galleryMeta": lib_galleryMeta,
   "lib/gitConnectionSecrets": lib_gitConnectionSecrets,
   "lib/gitCredential": lib_gitCredential,
@@ -260,6 +271,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/githubApp": lib_githubApp,
   "lib/handoffImages": lib_handoffImages,
   "lib/hostingPlan": lib_hostingPlan,
+  "lib/liveProject": lib_liveProject,
   "lib/localAgentTask": lib_localAgentTask,
   "lib/memberBuildFailures": lib_memberBuildFailures,
   "lib/oauthState": lib_oauthState,
@@ -280,12 +292,15 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/runs": lib_runs,
   "lib/secretBox": lib_secretBox,
   "lib/serverAdmin": lib_serverAdmin,
-  "lib/serviceTokenGate": lib_serviceTokenGate,
   "lib/serviceTokenUse": lib_serviceTokenUse,
+  "lib/sharedDoc": lib_sharedDoc,
   "lib/signInConfig": lib_signInConfig,
   "lib/ssrfGuard": lib_ssrfGuard,
   "lib/stateAuthoring": lib_stateAuthoring,
+  "lib/syncEdits": lib_syncEdits,
+  "lib/syncVersion": lib_syncVersion,
   "lib/textDiff": lib_textDiff,
+  "lib/trash": lib_trash,
   "lib/yjsLog": lib_yjsLog,
   "lib/yjsRunReads": lib_yjsRunReads,
   "localAgentTasks": localAgentTasks,
@@ -316,7 +331,10 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "smtp": smtp,
   "stateRenderStatus": stateRenderStatus,
   "storageSweep": storageSweep,
+  "sync": sync,
   "traceRuns": traceRuns,
+  "trash": trash,
+  "upgradeNotice": upgradeNotice,
   "users": users,
   "workerClaims": workerClaims,
   "workerSession": workerSession,

@@ -35,7 +35,7 @@ STATECRAFT_PASSWORD=… statecraft login --email you@example.com
 statecraft sync ~/Statecraft
 
 # Connect a coding agent such as Claude Code, Cursor or Codex
-statecraft mcp
+statecraft mcp install
 ```
 
 Run `statecraft --help` to see every command.
@@ -71,17 +71,60 @@ the browser and from files on disk merge without conflicts.
 
 It runs 2 loops:
 
-- **Project sync.** Each open project polls the backend for new edits and
-  writes them to disk. It also pushes changes from disk to the backend. Idle
-  projects poll less often: at most every 10 seconds on a local backend.
-- **Project discovery.** Every 8 seconds (5 seconds on a local backend), the
-  daemon checks which projects you can access. It starts syncing new ones and
+- **Project sync.** Each open project gets new edits over a WebSocket and writes
+  them to disk. It also pushes changes from disk to the backend. If the
+  WebSocket is down, it polls over HTTP every 2 to 10 seconds.
+- **Project discovery.** Every 5 seconds, the daemon checks which projects you can access. It starts syncing new ones and
   stops syncing ones you can no longer see.
 
-When a project disappears, the daemon moves its folder to
-`<sync folder>/_archived/` with a timestamp. It does not delete anything. If a
-check returns no projects at all, the daemon does not archive anything, in
-case the empty result is an error.
+If you lose access to a project, or its workspace is deleted, the daemon stops
+syncing it. Its folder stays where it is.
+
+### When a project is deleted
+
+The daemon asks the server about each linked project that is missing from the
+project list (`core/src/folder_removal.rs`). It removes files only if the server
+says that the project is in Trash or was deleted for good.
+
+- **In Trash.** The daemon sends any unsent edits, then removes the project's
+  files. Restoring the project brings them back to the same folder.
+- **Deleted for good.** The daemon removes files that match what the server had.
+  It keeps files with later edits, and you can import them as a new project.
+
+Other files in the folder are left alone.
+
+### When a folder or file is deleted on disk
+
+A project folder or frame file that is missing for 10 seconds moves to Trash. The
+daemon waits until nothing else has gone missing in that time, for up to 60 seconds.
+It then sends everything in 1 call to `sync.deleteItems`, so 1 **Undo** brings it
+all back.
+
+- A file that is renamed without other changes stays the same frame.
+- A project folder that is moved within the sync folder is followed.
+- If the sync folder or its `.statecraft-sync.json` file is missing, nothing is
+  deleted.
+- A viewer cannot delete anything, so the files come back.
+
+### Which folder belongs to a project
+
+The daemon links each folder to a project by ID (`core/src/folder_links.rs`). The
+link is kept in 2 places, and either can repair the other:
+
+- `.sync-state.json` in the project's folder
+- `sync-folders.json` in the settings folder
+
+These rules follow:
+
+- **You can rename or move a project's folder** within the sync folder. The
+  daemon finds it by ID.
+- **A folder the daemon does not know is never changed.** If its name is needed,
+  the project gets the next one, such as `checkout-2`.
+- **2 servers can share a sync folder.** Each link includes the server's ID.
+
+The sync folder has a hidden file, `.statecraft-sync.json`. If that file goes
+missing, the folder was replaced or emptied, and syncing pauses. To carry on, put
+the folder back or choose it again.
 
 ## How design systems are built
 
@@ -122,7 +165,7 @@ daemon/
 
 Useful starting points in `core/src/`:
 
-- `convex_client.rs` calls the backend over HTTP.
+- `convex_client.rs` calls the backend over HTTP and WebSocket.
 - `sync_engine.rs` syncs 1 project.
 - `sync_daemon.rs` finds projects and starts or stops their sync.
 - `serializer.rs` converts between project folders and Yjs documents.

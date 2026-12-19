@@ -335,19 +335,19 @@ fn build_runtime_status(
 }
 
 /// Run the static validator over every state on disk for this project,
-/// merge in any runtime info from Convex (via `runtime`), then rewrite
-/// `<project>/_status.md` if the rendered output differs from the current
-/// contents. No-op for empty projects (no `_status.md` written).
+/// merge in any runtime info from Convex (via `runtime`), and return the text
+/// for `<project>/_status.md`. A project with no states has no text.
 ///
 /// `runtime: None` means "no Convex poll has happened yet", and the renderer
 /// emits the no-canvas-report footer for every state. Pass a real snapshot
 /// once the poll loop has fetched at least once.
-pub async fn validate_and_write_status_file(
+pub async fn validate_for_status_file(
     project_folder: &Path,
     runtime: Option<&RuntimeStatusSnapshot>,
-    flush_failures: u64,
+    send_failures: u64,
+    notes: &[String],
     hydrated: bool,
-) -> Result<Vec<StateValidationResult>> {
+) -> Result<(Vec<StateValidationResult>, Option<String>)> {
     // Per-project framework drives the on-disk file extension and which
     // parser Layer 1 uses: Babel for JSX, `@vue/compiler-dom` for a
     // `<template>`. Both frameworks get the full static check; Layer 2
@@ -360,7 +360,7 @@ pub async fn validate_and_write_status_file(
     if states.is_empty() {
         // Don't blank or write a file for an empty project; the file just
         // won't exist until the project has at least one state.
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let workspace_dir = project_folder
         .parent()
@@ -418,10 +418,12 @@ pub async fn validate_and_write_status_file(
     // Items already follow _order.json ordering (read_states_on_disk
     // preserves it); no resort needed here.
 
-    let md = state_status_md(&items, flush_failures, hydrated, source_ext);
-    let status_path = project_folder.join("_status.md");
-    write_if_changed(&status_path, &md)?;
-    Ok(results)
+    let md = state_status_md(&items, send_failures, notes, hydrated, source_ext);
+    Ok((results, Some(md)))
+}
+
+pub fn write_status_file(project_folder: &Path, text: &str) -> Result<()> {
+    write_if_changed(&project_folder.join("_status.md"), text).map(|_| ())
 }
 
 /// Compress a vector of `StateError`s into the Convex `parseError`
@@ -452,6 +454,18 @@ pub fn index_runtime_rows(rows: &[StateRenderStatusRow]) -> HashMap<&str, &State
 
 #[cfg(test)]
 mod tests {
+    async fn validate_and_write_status_file(
+        folder: &Path,
+        runtime: Option<&RuntimeStatusSnapshot>,
+        send_failures: u64,
+        notes: &[String],
+        hydrated: bool,
+    ) -> Result<()> {
+        let (_, text) =
+            validate_for_status_file(folder, runtime, send_failures, notes, hydrated).await?;
+        text.map_or(Ok(()), |text| write_status_file(folder, &text))
+    }
+
     use super::*;
     use tempfile::tempdir;
 
@@ -514,7 +528,7 @@ mod tests {
         std::fs::write(states.join("_order.json"), serde_json::to_string(&order)?)?;
         std::fs::write(states.join("landing.jsx"), "<div><Button /></div>")?;
 
-        validate_and_write_status_file(&project, None, 0, true).await?;
+        validate_and_write_status_file(&project, None, 0, &[], true).await?;
 
         let status = std::fs::read_to_string(project.join("_status.md"))?;
         assert!(status.contains("## Landing  (`states/landing.jsx`)"));
@@ -542,7 +556,7 @@ mod tests {
         std::fs::write(states.join("_order.json"), serde_json::to_string(&order)?)?;
         std::fs::write(states.join("broken.jsx"), "<div><Buton /></div>")?;
 
-        validate_and_write_status_file(&project, None, 0, true).await?;
+        validate_and_write_status_file(&project, None, 0, &[], true).await?;
 
         let status = std::fs::read_to_string(project.join("_status.md"))?;
         assert!(status.contains("Status: **FAIL**"));
@@ -584,7 +598,7 @@ mod tests {
             has_fresh_presence: true,
             fetched_at_ms: now_ms(),
         };
-        validate_and_write_status_file(&project, Some(&runtime), 0, true).await?;
+        validate_and_write_status_file(&project, Some(&runtime), 0, &[], true).await?;
         let status = std::fs::read_to_string(project.join("_status.md"))?;
         assert!(status.contains("Status: **FAIL**"));
         assert!(status.contains("### runtime"));
@@ -617,7 +631,7 @@ mod tests {
             has_fresh_presence: true,
             fetched_at_ms: now_ms(),
         };
-        validate_and_write_status_file(&project, Some(&runtime), 0, true).await?;
+        validate_and_write_status_file(&project, Some(&runtime), 0, &[], true).await?;
         let status = std::fs::read_to_string(project.join("_status.md"))?;
         assert!(status.contains("Status: **OK**"));
         assert!(status.contains("runtime fresh from canvas"));
@@ -648,7 +662,7 @@ mod tests {
             has_fresh_presence: false,
             fetched_at_ms: now_ms(),
         };
-        validate_and_write_status_file(&project, Some(&runtime), 0, true).await?;
+        validate_and_write_status_file(&project, Some(&runtime), 0, &[], true).await?;
         let status = std::fs::read_to_string(project.join("_status.md"))?;
         assert!(status.contains("No runtime report from a canvas"));
         Ok(())
@@ -659,7 +673,7 @@ mod tests {
         let dir = tempdir()?;
         let project = dir.path().join("p1");
         std::fs::create_dir_all(&project)?;
-        validate_and_write_status_file(&project, None, 0, true).await?;
+        validate_and_write_status_file(&project, None, 0, &[], true).await?;
         assert!(!project.join("_status.md").exists());
         Ok(())
     }
@@ -699,7 +713,7 @@ mod tests {
             "<template><div>Hello, Vue &amp; friends!</div></template>",
         )?;
 
-        validate_and_write_status_file(&project, None, 0, true).await?;
+        validate_and_write_status_file(&project, None, 0, &[], true).await?;
 
         let status = std::fs::read_to_string(project.join("_status.md"))?;
         assert!(

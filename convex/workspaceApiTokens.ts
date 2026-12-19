@@ -154,3 +154,29 @@ export async function peekBearerToken(
   if (row.expiresAt !== undefined && row.expiresAt < Date.now()) return null;
   return row;
 }
+
+/**
+ * Require a token that may publish `designSystemId`. Every function that takes
+ * a publish token for a design system calls this, so a token made for one
+ * build reaches only that build's design system. Leave `designSystemId` out
+ * for a step that names none, such as getting upload addresses.
+ */
+export async function requirePublishToken(
+  ctx: MutationCtx,
+  bearer: string,
+  designSystemId?: Id<'designSystems'>,
+): Promise<ResolvedToken> {
+  const resolved = await resolveBearerToken(ctx, bearer);
+  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'revoked-or-unknown' });
+  const row = await ctx.db.get(resolved.tokenId);
+  if (!row?.scopes?.includes('bundle:publish')) {
+    throwAppError('TOKEN_INVALID', { hint: 'missing-scope:bundle:publish' });
+  }
+  if (designSystemId && row.boundDesignSystemId && row.boundDesignSystemId !== designSystemId) {
+    throwAppError('TOKEN_INVALID', {
+      hint: 'wrong-design-system',
+      message: `Token is bound to design system ${row.boundDesignSystemId} — refusing to publish to ${designSystemId}`,
+    });
+  }
+  return resolved;
+}

@@ -34,7 +34,6 @@ import {
   folderPathNotRecorded,
   listFolderFiles,
   localBuildDir,
-  dsRunStatusReader,
   removeLocalBuildDirIfEnded,
   localFolderPathFor,
   resolveLocalFolder,
@@ -43,14 +42,15 @@ import { workerCacheDir } from '../config.js';
 import type { DsToolContext } from './tools.js';
 import type { OfferedSetupCommand } from './setupCommand.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
+import { fetchRunKey } from '../runKey.js';
 
 export async function processDsRun(
   client: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   workerName: string,
   folderRelayUrl: string | null,
   run: ClaimedDsRun,
+  readRunStatus: (runId: string) => Promise<string | null>,
 ): Promise<void> {
   log.info('ds: claimed run', {
     runId: run._id,
@@ -95,23 +95,8 @@ export async function processDsRun(
     return;
   }
 
-  // BYO-key handoff: prefer the run owner's stored Anthropic key. Falls back
-  // to the shared worker key on any lookup failure.
-  let runApiKey = anthropicApiKey;
-  try {
-    const override = await client.getKeyOverrideForRun(
-      serviceToken,
-      run._id,
-    );
-    if (override) {
-      runApiKey = override;
-    }
-  } catch (err) {
-    log.error('ds: byo key lookup failed (using shared key)', {
-      runId: run._id,
-      error: String(err),
-    });
-  }
+  // The run owner's own Anthropic key, or else the server's shared key.
+  const { apiKey: runApiKey } = await fetchRunKey(client, serviceToken, run._id);
 
   // -- Refinement detection ---------------------------------------------------
   // A re-claimed run with prior proposedConfig is a refinement. The frontend's
@@ -144,7 +129,7 @@ export async function processDsRun(
       const visible = new Set((await listFolderFiles(root)).map((f) => f.path));
       localFolder = {
         visible: (rel) => visible.has(rel),
-        buildDir: await localBuildDir(workerCacheDir(), run._id, dsRunStatusReader(client, serviceToken)),
+        buildDir: await localBuildDir(workerCacheDir(), run._id, readRunStatus),
       };
       cloned = { repoRoot: root, cleanup: async () => undefined };
     } catch (err) {

@@ -17,6 +17,7 @@
 // nothing outside this file touches either table
 // directly, which is the only defence that catches a site added later.
 
+import * as Y from 'yjs';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { internal } from '../_generated/api';
@@ -102,6 +103,7 @@ export async function appendYjsRow(
   // A component edit records when its content changed on its own row. The
   // log's times do not do: compaction merges rows into the oldest one. Only
   // component edits are patched, so other projects' rows stay cold.
+  // includes-trash: a room may still be saving.
   const project = await ctx.db.get(args.projectId);
   if (project?.source === 'component-import') {
     await ctx.db.patch(args.projectId, { contentChangedAt: Date.now() });
@@ -419,4 +421,52 @@ export async function readLatestYjsWatermarkForProject(
     lastId: latest ? latest._id : null,
     generation: await readYjsGeneration(ctx, projectId),
   };
+}
+
+/**
+ * The project's whole document, or null if its log cannot be read in full. The
+ * caller destroys it.
+ */
+export async function loadProjectDoc(
+  ctx: QueryCtx,
+  projectId: Id<'projects'>,
+): Promise<Y.Doc | null> {
+  const ids = (await readYjsMetasForProject(ctx, projectId)).map((m) => m._id);
+  const rows = await readYjsBytesByIds(ctx, ids);
+  if (rows.length < ids.length) return null;
+  const doc = new Y.Doc();
+  for (const row of rows) Y.applyUpdate(doc, new Uint8Array(row.bytes));
+  return doc;
+}
+
+/** Which changes `doc` holds, as bytes that can be stored. */
+export function stateVectorOf(doc: Y.Doc): ArrayBuffer {
+  return new Uint8Array(Y.encodeStateVector(doc)).buffer;
+}
+
+/**
+ * Replace the log with `doc` as it is now, so text deleted from it is gone from
+ * the database. Merging rows keeps deleted text, and encoding the document does
+ * not. The first row keeps its ID, because a new one tells clients that the
+ * project was reset. The new last row holds everything, so a client that had
+ * not read the removed rows still gets them.
+ */
+export async function rewriteYjsLog(
+  ctx: MutationCtx,
+  projectId: Id<'projects'>,
+  clientId: string,
+  doc: Y.Doc,
+): Promise<void> {
+  const [head, ...rest] = await readYjsMetasForProject(ctx, projectId);
+  for (const row of rest) await deleteYjsRow(ctx, row._id);
+  const body = head && (await readYjsBodyRow(ctx, head._id));
+  if (body) {
+    const empty = new Y.Doc();
+    const bytes = new Uint8Array(Y.encodeStateAsUpdate(empty)).buffer;
+    empty.destroy();
+    await ctx.db.patch(body._id, { bytes });
+    await ctx.db.patch(head._id, { byteLength: bytes.byteLength });
+  }
+  const bytes = new Uint8Array(Y.encodeStateAsUpdate(doc)).buffer;
+  await appendYjsRow(ctx, { projectId, clientId, bytes, kind: 'update' });
 }

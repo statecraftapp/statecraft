@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-project-folder"
+description = "Enables the read_project_folder command without any pre-configured scope."
+commands.allow = ["read_project_folder"]
+
+[[permission]]
+identifier = "deny-read-project-folder"
+description = "Denies the read_project_folder command without any pre-configured scope."
+commands.deny = ["read_project_folder"]

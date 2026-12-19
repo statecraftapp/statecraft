@@ -25,11 +25,11 @@ import { readProjectFromYjs } from '../outbound/readProject.js';
 import { readComponentSet, type ComponentBrief } from '../outbound/readComponentSet.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
 import { convexBridgeChannel, findLocalAgentHandoff } from '../localAgentBridge.js';
+import { fetchRunKey } from '../runKey.js';
 
 export async function processProposalRun(
   client: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   workerName: string,
   run: ClaimedProposalRun,
 ): Promise<void> {
@@ -75,12 +75,12 @@ export async function processProposalRun(
       });
       return drained.map((p) => p.text);
     },
-    getKeyOverride: () => client.getKeyOverrideForRun(serviceToken, runId),
+    getKey: () => fetchRunKey(client, serviceToken, runId),
     localAgent: async () =>
       (await findLocalAgentHandoff(client, serviceToken, runId)) ? convexBridgeChannel(client, serviceToken, runId) : null,
   };
 
-  await runOutboundProcessor(anthropicApiKey, workerName, run, {
+  await runOutboundProcessor(workerName, run, {
     kind: 'proposal',
     needsWriteMessage:
       'The Statecraft GitHub App cannot open issues on this repository yet. Open Account → Integrations → GitHub access, select Manage on GitHub and approve the updated permissions. Then retry.',

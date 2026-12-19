@@ -49,7 +49,7 @@ import { shallowCloneRepo, RepoCloneError, cloneTargetFor, credentialFrom } from
 import { toRepoRef, type RepoCredential } from '../../../../convex/lib/repoCredential.js';
 import { ProjectMutator } from '../projectMutator.js';
 import { parseDs, type ParsedDs } from '../yamlScope.js';
-import { renderStates } from '../renderHarness.js';
+import { renderStates } from '../buildTasks/index.js';
 import { log } from '../log.js';
 import { LocalAgentStoppedError } from '../localAgentBridge.js';
 import { locateComponentSource } from './locate.js';
@@ -64,6 +64,7 @@ import {
   buildComponentInlineUserMessage,
   formatTokenTable,
 } from './prompts.js';
+import { fetchRunKey } from '../runKey.js';
 
 // Supporting files worth handing the agent alongside the component itself: a
 // co-located stylesheet, the theme it reads tokens from, its stories. Bounded
@@ -75,7 +76,6 @@ const SUPPORTING_SUFFIXES = ['.css', '.scss', '.module.css', '.stories.tsx', '.s
 export async function processComponentImportRun(
   base: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   workerName: string,
   run: ClaimedComponentImportRun,
   // Passed in rather than read from a module-level config, matching the DS
@@ -117,19 +117,8 @@ export async function processComponentImportRun(
     return;
   }
 
-  // -- BYO key handoff --------------------------------------------------------
-  let runApiKey = anthropicApiKey;
-  try {
-    const override = await base.getKeyOverrideForRun(serviceToken, run._id);
-    if (override) {
-      runApiKey = override;
-    }
-  } catch (err) {
-    log.error('component-import byo key lookup failed (using shared key)', {
-      runId: run._id,
-      error: String(err),
-    });
-  }
+  // The run owner's own Anthropic key, or else the server's shared key.
+  const { apiKey: runApiKey } = await fetchRunKey(base, serviceToken, run._id);
 
   // -- Load DS scope ----------------------------------------------------------
   let parsedDs: ParsedDs | null = null;

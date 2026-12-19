@@ -44,7 +44,6 @@ RUN apt-get update \
 # package manager it uses, and its pinned Node via Volta (BSD-2-Clause) if it pins one.
 ENV COREPACK_HOME=/opt/corepack COREPACK_DEFAULT_TO_LATEST=0
 RUN corepack enable && corepack install -g pnpm@11.23.0 yarn@4.18.0
-ENV VOLTA_HOME=/opt/volta
 ARG VOLTA_VERSION=2.0.2
 RUN ARCH="$(dpkg --print-architecture)"; \
     case "$ARCH" in \
@@ -56,17 +55,20 @@ RUN ARCH="$(dpkg --print-architecture)"; \
  && echo "$SHA  /tmp/volta.tar.gz" | sha256sum -c - \
  && tar -xzf /tmp/volta.tar.gz -C /usr/local/bin volta volta-shim volta-migrate \
  && chmod +x /usr/local/bin/volta /usr/local/bin/volta-shim /usr/local/bin/volta-migrate \
- && rm /tmp/volta.tar.gz \
- && /usr/local/bin/volta install node@22
-# The worker and relay run as separate unprivileged users. Repository builds
-# execute the repository's code as `statecraft-worker`, so that user must not
-# be able to read `/data` (secrets.json, the database) or the relay's
-# environment (`FOLDER_RELAY_VERIFY_SECRET`). The launcher stays root and
-# spawns each with its own uid/gid.
+ && rm /tmp/volta.tar.gz
+# The worker, the relay and repository builds run as separate unprivileged
+# users. Builds run the repository's own code as `build-<uid>`, one account for
+# each workspace, up to 2000. They can read neither `/data` (secrets.json, the
+# database, the worker's clones), each other's files, nor the worker's or
+# relay's environment. The launcher and the build runner stay root and start
+# each with its own uid/gid.
 RUN useradd --system --uid 1500 --user-group --create-home --home-dir /home/statecraft-worker statecraft-worker \
  && useradd --system --uid 1501 --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin statecraft-relay \
- && mkdir -p /data /opt/volta && chmod 700 /data \
- && chown -R statecraft-worker:statecraft-worker /opt/volta /opt/corepack
+ && seq 20000 21999 | awk '{print "build-" $1 ":x:" $1 ":" $1 "::/nonexistent:/usr/sbin/nologin"}' >> /etc/passwd \
+ && seq 20000 21999 | awk '{print "build-" $1 ":x:" $1 ":"}' >> /etc/group \
+ && chmod 700 /home/statecraft-worker \
+ && mkdir -p /data && chmod 700 /data \
+ && chmod -R a+rX /opt/corepack
 COPY --from=cli /statecraft /usr/local/bin/statecraft
 COPY --from=bundle /bundle /app
 # Optional: Chromium for Trace's "trace from a web address". Off by default to
@@ -87,6 +89,7 @@ ENV STATECRAFT_BIN=/usr/local/bin/statecraft \
     STATECRAFT_WORKER_HOME=/home/statecraft-worker \
     STATECRAFT_RELAY_UID=1501 \
     STATECRAFT_RELAY_GID=1501 \
+    STATECRAFT_BUILD_UIDS=20000-21999 \
     PORT=8080
 EXPOSE 8080
 ENTRYPOINT ["tini", "--"]

@@ -49,6 +49,7 @@ import {
   type RunPatch,
 } from './lib/runs';
 import { decideForAgent, feedbackSince, type WaitDecision as AgentWaitDecision } from './lib/agentRunDecision';
+import { getLiveProject } from './lib/liveProject';
 
 type DsRun = RunOf<'dsImport'>;
 type JourneyRun = RunOf<'journeyImport'>;
@@ -405,7 +406,7 @@ export const _linkProjectToRun = internalMutation({
     if (!owned.ok) return owned;
     const run = owned.run;
     if (run.kind !== 'journeyImport') return { ok: false, error: 'That runId is a design-system import.' };
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project || project.workspaceId !== run.workspaceId) {
       return { ok: false, error: 'The project is not in the run’s workspace.' };
     }

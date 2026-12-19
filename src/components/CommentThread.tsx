@@ -2,7 +2,7 @@ import React, { useState, useRef, useEffect } from 'react';
 import type { Comment } from '../types';
 import { Button, Divider, IconButton, PopoverSurface, Row, Stack, Text, Textarea } from '../ui';
 import { CommentEntry } from '../ui/Chat/Comment';
-import { runtimeConfig } from '../lib/runtimeConfig';
+import { commentAuthor } from '../utils/commentAuthor';
 
 interface CommentThreadProps {
     elementId: string;
@@ -13,9 +13,6 @@ interface CommentThreadProps {
     onAddComment: (text: string, parentId?: string) => void;
     onResolve: (commentId: string) => void;
 }
-
-// Local mode has one user, so every comment is theirs and the author line is noise.
-const localMode = runtimeConfig().localMode;
 
 function timeAgo(timestamp: number): string {
     const seconds = Math.floor((Date.now() - timestamp) / 1000);
@@ -133,7 +130,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
                         {rootComments.map(root => (
                             <div key={root.id}>
                                 <CommentEntry
-                                    author={localMode ? null : root.author}
+                                    author={commentAuthor(root)}
                                     time={timeAgo(root.timestamp)}
                                     actions={
                                         <>
@@ -154,7 +151,7 @@ export const CommentThread: React.FC<CommentThreadProps> = ({
                                     <CommentEntry
                                         key={reply.id}
                                         variant="reply"
-                                        author={localMode ? null : reply.author}
+                                        author={commentAuthor(reply)}
                                         time={timeAgo(reply.timestamp)}
                                     >
                                         {reply.text}

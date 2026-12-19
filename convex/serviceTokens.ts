@@ -3,6 +3,7 @@ import { internalMutation, mutation } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { throwAppError } from './lib/appErrors';
+import { isTerminal } from './lib/runs';
 import { shouldTouchLastUsed } from './lib/serviceTokenUse';
 
 const TOKEN_PREFIX = 'sct_';
@@ -74,61 +75,28 @@ export const revoke = internalMutation({
 
 export type ServiceTokenScope = 'journey:run' | 'prreview:run';
 
-export interface ResolvedServiceToken {
-  tokenId: Id<'serviceTokens'>;
-  scopes: ServiceTokenScope[];
-}
-
-// Resolves a plaintext bearer token to its (tokenId, scopes). Returns null on
-// any failure mode (unknown, revoked, expired). Patches `lastUsedAt` as a
-// side-effect, so read-only callers should use `peekServiceToken` instead.
+// There are two kinds of service token.
 //
-// Callers also need to verify the token carries the scope they require, e.g.
-//   const resolved = await requireServiceToken(ctx, args.serviceToken, 'journey:run');
-// see `requireServiceToken` below for the canonical entry point.
-export async function resolveServiceToken(
-  ctx: MutationCtx,
-  bearer: string,
-): Promise<ResolvedServiceToken | null> {
-  if (!bearer.startsWith(TOKEN_PREFIX)) return null;
-  const tokenHash = await sha256Hex(bearer);
-  const row = await ctx.db
-    .query('serviceTokens')
-    .withIndex('by_token_hash', (q) => q.eq('tokenHash', tokenHash))
-    .unique();
-  if (!row) return null;
-  if (row.revokedAt !== undefined) return null;
-  if (row.expiresAt !== undefined && row.expiresAt < Date.now()) return null;
-  // At most once a minute. See `serviceTokenUse.ts`.
-  const now = Date.now();
-  if (shouldTouchLastUsed(row.lastUsedAt, now)) await ctx.db.patch(row._id, { lastUsedAt: now });
-  return { tokenId: row._id, scopes: row.scopes };
-}
+// - The worker token has no `runId`. The stack mints one when it starts. It
+//   claims work, and runs the jobs that belong to the whole server: "Update
+//   from repo", the health check and the boot sweep.
+// - A run token has a `runId`. `claimAny` mints one for each run it hands out.
+//   It works only on that run, so it cannot read or change anyone else's work.
+//
+// Neither kind is accepted where the other is expected. Every function that
+// takes a service token calls one of the four checks below. `resolve` and
+// `peek` are private to this file, so a check cannot leave out which kind it
+// wants.
 
-// Throws with a generic message ("Service token not recognized") on any
-// failure, so the auth surface never leaks which way it failed (revoked vs
-// expired vs unknown). These tokens are intended for backend services with no
-// user-facing recovery path. Verifies the required scope is present.
-export async function requireServiceToken(
-  ctx: MutationCtx,
-  bearer: string,
-  requiredScope: ServiceTokenScope,
-): Promise<ResolvedServiceToken> {
-  const resolved = await resolveServiceToken(ctx, bearer);
-  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-  if (!resolved.scopes.includes(requiredScope)) {
-    throwAppError('TOKEN_INVALID', { hint: `missing-scope:${requiredScope}` });
-  }
-  return resolved;
-}
+/**
+ * How long a run token works. Longer than the longest run limit
+ * (`RUN_TIMEOUT_MS` in the worker's `runEnvelope.ts`). The worker deletes the
+ * token when the run ends, so this covers a worker that stopped.
+ */
+export const RUN_TOKEN_TTL_MS = 3 * 60 * 60 * 1000;
 
-// Read-only variant for queries. Skips the lastUsedAt side-effect. v1 doesn't
-// expose any query-shaped worker endpoints, but the helper is here so the
-// lookup logic lives in one place if Phase 2 needs it.
-export async function peekServiceToken(
-  ctx: QueryCtx | MutationCtx,
-  bearer: string,
-): Promise<Doc<'serviceTokens'> | null> {
+async function peek(ctx: QueryCtx | MutationCtx, raw: string): Promise<Doc<'serviceTokens'> | null> {
+  const bearer = normalizeBearer(raw);
   if (!bearer.startsWith(TOKEN_PREFIX)) return null;
   const tokenHash = await sha256Hex(bearer);
   const row = await ctx.db
@@ -139,6 +107,132 @@ export async function peekServiceToken(
   if (row.revokedAt !== undefined) return null;
   if (row.expiresAt !== undefined && row.expiresAt < Date.now()) return null;
   return row;
+}
+
+async function resolve(ctx: MutationCtx, raw: string): Promise<Doc<'serviceTokens'> | null> {
+  const row = await peek(ctx, raw);
+  if (!row) return null;
+  const now = Date.now();
+  if (shouldTouchLastUsed(row.lastUsedAt, now)) await ctx.db.patch(row._id, { lastUsedAt: now });
+  return row;
+}
+
+/** `null` for `runId` asks for the worker token. */
+function check(
+  row: Doc<'serviceTokens'> | null,
+  runId: string | null,
+  scope: ServiceTokenScope | undefined,
+): Doc<'serviceTokens'> {
+  if (!row) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
+  if (runId === null && row.runId !== undefined) throwAppError('TOKEN_INVALID', { hint: 'not-a-worker-token' });
+  if (runId !== null && row.runId !== runId) throwAppError('TOKEN_INVALID', { hint: 'wrong-run' });
+  if (scope !== undefined && !row.scopes.includes(scope)) {
+    throwAppError('TOKEN_INVALID', { hint: `missing-scope:${scope}` });
+  }
+  return row;
+}
+
+/** Require the token minted for `runId`. For mutations. */
+export async function requireRunToken(
+  ctx: MutationCtx,
+  serviceToken: string,
+  runId: string,
+  scope?: ServiceTokenScope,
+): Promise<void> {
+  check(await resolve(ctx, serviceToken), runId, scope);
+}
+
+/** Require the token minted for `runId`. For queries, so it writes nothing. */
+export async function peekRunToken(
+  ctx: QueryCtx | MutationCtx,
+  serviceToken: string,
+  runId: string,
+  scope?: ServiceTokenScope,
+): Promise<void> {
+  check(await peek(ctx, serviceToken), runId, scope);
+}
+
+/**
+ * Require the token minted for `runId`, and that the run has not ended. For
+ * the queries that hand out a key or a credential.
+ */
+export async function peekLiveRunToken(
+  ctx: QueryCtx | MutationCtx,
+  serviceToken: string,
+  runId: string,
+  scope?: ServiceTokenScope,
+): Promise<void> {
+  await peekRunToken(ctx, serviceToken, runId, scope);
+  const id = ctx.db.normalizeId('runs', runId);
+  const run = id ? await ctx.db.get(id) : null;
+  if (!run || isTerminal(run.status)) throwAppError('TOKEN_INVALID', { hint: 'run-ended' });
+}
+
+/** Require the worker token. For mutations. */
+export async function requireWorkerToken(
+  ctx: MutationCtx,
+  serviceToken: string,
+  scope?: ServiceTokenScope,
+): Promise<{ scopes: ServiceTokenScope[] }> {
+  return { scopes: check(await resolve(ctx, serviceToken), null, scope).scopes };
+}
+
+/** Require the worker token. For queries, so it writes nothing. */
+export async function peekWorkerToken(
+  ctx: QueryCtx | MutationCtx,
+  serviceToken: string,
+  scope?: ServiceTokenScope,
+): Promise<{ scopes: ServiceTokenScope[] }> {
+  return { scopes: check(await peek(ctx, serviceToken), null, scope).scopes };
+}
+
+/** Mint the token for one claimed run. The plaintext is returned only here. */
+export async function mintRunToken(
+  ctx: MutationCtx,
+  runId: Id<'runs'>,
+  scope: ServiceTokenScope,
+): Promise<string> {
+  // A run claimed again gets a new token, and the one from its last attempt
+  // stops working.
+  for (const old of await ctx.db
+    .query('serviceTokens')
+    .withIndex('by_run', (q) => q.eq('runId', runId))
+    .collect()) {
+    await ctx.db.delete(old._id);
+  }
+  const token = newPlaintextToken();
+  const now = Date.now();
+  await ctx.db.insert('serviceTokens', {
+    name: 'run',
+    tokenHash: await sha256Hex(token),
+    scopes: [scope],
+    runId,
+    createdAt: now,
+    expiresAt: now + RUN_TOKEN_TTL_MS,
+  });
+  return token;
+}
+
+/**
+ * Delete a run token. The worker calls this with the token itself when the
+ * run's processor has finished. A token that is already gone is not an error.
+ */
+export const releaseRunToken = mutation({
+  args: { serviceToken: v.string() },
+  handler: async (ctx, { serviceToken }) => {
+    const row = await peek(ctx, serviceToken);
+    if (row?.runId !== undefined) await ctx.db.delete(row._id);
+  },
+});
+
+/** Delete up to `limit` run tokens. The boot sweep calls this, when no run is held. */
+export async function deleteRunTokens(ctx: MutationCtx, limit: number): Promise<number> {
+  const rows = await ctx.db
+    .query('serviceTokens')
+    .withIndex('by_run', (q) => q.gt('runId', undefined))
+    .take(limit);
+  for (const row of rows) await ctx.db.delete(row._id);
+  return rows.length;
 }
 
 // Convenience: take a free-form bearer string off an HTTP-style header and
@@ -163,11 +257,7 @@ export function normalizeBearer(raw: string): string {
 export const validate = mutation({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }) => {
-    const resolved = await resolveServiceToken(
-      ctx,
-      normalizeBearer(serviceToken),
-    );
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
+    const resolved = await requireWorkerToken(ctx, serviceToken);
     if (resolved.scopes.length === 0) {
       throwAppError('TOKEN_INVALID', { hint: 'no-scopes' });
     }

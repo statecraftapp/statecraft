@@ -157,7 +157,7 @@ ${wrapUntrusted('user refinement request', args.refinementText.trim(), { max: 40
 ## How to work
 - **Edit** a state: \`commit_state\` overwriting is not supported — instead use \`delete_state\` on the old id then \`commit_state\` with the corrected markup, OR (for small tweaks) just \`commit_state\` a new state and \`delete_state\` the old one.
 - **Add** a state / transition: \`commit_state\` / \`commit_transition\` as usual.
-- **Remove**: \`delete_state\` (transitions cascade) / \`delete_transition\`.
+- **Remove**: \`delete_state\` (it moves to Trash, and its transitions are hidden) / \`delete_transition\`.
 - **Re-route / rename** a transition: \`update_transition\`.
 - States/transitions already present stay unless the user asked to remove them.
 

@@ -13,8 +13,10 @@ import * as Y from 'yjs';
 import {
   ORIGIN_LOCAL,
   getStates,
+  stampAgentCode,
   stateMapFromPlain,
   type StateInput,
+  orderedFrames,
 } from '../yjsLocalSchema.js';
 import type { ConvexClientWrapper } from '../convexClient.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
@@ -70,7 +72,7 @@ export class FigmaProjectMutator {
       order: state.order,
     };
     this.doc.transact(() => {
-      getStates(this.doc).push([stateMapFromPlain(input)]);
+      getStates(this.doc).push([stampAgentCode(stateMapFromPlain(input))]);
     }, ORIGIN_LOCAL);
     await this.flushPending();
   }
@@ -78,10 +80,8 @@ export class FigmaProjectMutator {
   // Refresh the Home-list counts from the current projection. Best-effort.
   async flushBody(): Promise<void> {
     const body = JSON.stringify({
-      states: getStates(this.doc)
-        .toArray()
-        .map((m) => {
-          const map = m as Y.Map<unknown>;
+      states: orderedFrames(this.doc)
+        .map((map) => {
           const code = map.get('code');
           return {
             id: String(map.get('id') ?? ''),

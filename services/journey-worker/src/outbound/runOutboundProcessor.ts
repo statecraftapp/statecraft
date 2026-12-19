@@ -21,6 +21,8 @@ import { noGithubCredentialMessage } from '../githubRemedy.js';
 import { githubHost } from '../../../../convex/lib/providerUrls.js';
 import { gitHostName, insecureHttpTokenMessage } from '../../../../convex/lib/ssrfGuard.js';
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { log } from '../log.js';
 import { unexpectedRunErrorMessage } from '../errors.js';
 import { isStaleAttemptError, isCancelStateError } from '../convexClient.js';
@@ -57,6 +59,7 @@ import {
   resolveLocalFolder,
 } from '../localFolder.js';
 import { ANTHROPIC_MODEL, resolveWorkerAnthropicModel } from '../model.js';
+import { type RunKey } from '../runKey.js';
 
 // Was a locally-declared mirror of the Convex action's return union; issue #207
 // made it an alias of the shared contract so the two can't drift.
@@ -95,7 +98,7 @@ export interface OutboundRunConvex {
   hydration?: YjsHydrationSource;
   getStatus(): Promise<{ status: string } | null>;
   drainQueued(): Promise<string[]>;
-  getKeyOverride(): Promise<string | null>;
+  getKey(): Promise<RunKey>;
   /**
    * The channel to the user's coding agent when it carries out this run's
    * model part, or null to use an Anthropic key. See `localAgentBridge.ts`.
@@ -258,7 +261,6 @@ export function isSignInCloneError(err: unknown): boolean {
 }
 
 export async function runOutboundProcessor<Run extends { _id: string; attemptId?: string }>(
-  anthropicApiKey: string,
   workerName: string,
   run: Run,
   desc: OutboundProcessorDescriptor<Run>,
@@ -319,9 +321,8 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
       content: JSON.stringify({ phase: 'worker_claimed', worker: workerName }),
     });
 
-    // BYO-key handoff.
-    const byoKey = await convex.getKeyOverride();
-    const apiKey = byoKey ?? anthropicApiKey;
+    // The run owner's own Anthropic key, or else the server's shared key.
+    const { apiKey } = await convex.getKey();
 
     // -- Resolve the tree: folder materialize (#244) or GitHub clone ---------
     //
@@ -637,7 +638,7 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
     }
     // Belt-and-braces temp wipe.
     try {
-      await fs.rm(`/tmp/journey-cache/${prefix}-${runId}`, { recursive: true, force: true });
+      await fs.rm(path.join(os.tmpdir(), 'journey-cache', `${prefix}-${runId}`), { recursive: true, force: true });
     } catch {
       /* ignore */
     }

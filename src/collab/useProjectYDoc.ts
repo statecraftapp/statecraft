@@ -4,11 +4,13 @@ import { useAuthToken, useConvex, useMutation, useQuery } from '../../server/run
 import { api } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
 import type { Project } from '../types'
+import { ORIGIN_ADD_FRAME_FROM_CANVAS } from './frameTrash'
 import { ORIGIN_FROM_CANVAS, ORIGIN_REMOTE, ORIGIN_SEED, seedYDocFromProject } from './yjsSchema'
 import { subscribeCanvasPorts, type CanvasBridgePorts } from '../bridge/parentBridge'
 import { translateError } from '../utils/errorMessages'
 import { onPortMessage, postOnPort, type DocPortMessage } from '../bridge/protocol'
 import { chunk, YJS_BYTES_CHUNK_SIZE } from './chunk'
+import { SYNC_VERSION } from '../../convex/lib/syncVersion'
 
 const FLUSH_MS = 100
 const YJS_WS_OP_SYNC_STEP_1 = 0x01
@@ -56,7 +58,7 @@ async function fetchBytesChunked(
 ): Promise<YjsBytesRow[]> {
   const out: YjsBytesRow[] = []
   for (const slice of chunk(ids, YJS_BYTES_CHUNK_SIZE)) {
-    const rows = await convex.query(api.yjsUpdates.getBytes, { ids: slice })
+    const rows = await convex.query(api.yjsUpdates.getBytes, { ids: slice, syncVersion: SYNC_VERSION })
     for (const r of rows) out.push(r as YjsBytesRow)
   }
   return out
@@ -229,6 +231,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
           projectId: pid,
           clientId: clientIdRef.current,
           bytes: u8ToBuffer(merged),
+          syncVersion: SYNC_VERSION,
           ...(typeof generationRef.current === 'string'
             ? { generation: generationRef.current as Id<'yjsUpdates'> }
             : {}),
@@ -296,6 +299,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       try {
         const metas = await convex.query(api.yjsUpdates.listIdsForProject, {
           projectId,
+          syncVersion: SYNC_VERSION,
         })
         if (cancelled) return
 
@@ -343,7 +347,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
               // of whatever actually landed, with no clientId coin-flip.
               const canonical = await convex.query(
                 api.yjsUpdates.listIdsForProject,
-                { projectId },
+                { projectId, syncVersion: SYNC_VERSION },
               )
               if (cancelled) return
               if (canonical.length > 0) {
@@ -370,6 +374,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             projectId,
             clientId: clientIdRef.current,
             bytes: u8ToBuffer(bytes),
+            syncVersion: SYNC_VERSION,
           }).catch((err) => {
             logCollabError('seedIfEmpty', err)
             return null
@@ -383,7 +388,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
             // actually landed and stay a causal descendant of the persisted log.
             const canonical = await convex.query(
               api.yjsUpdates.listIdsForProject,
-              { projectId },
+              { projectId, syncVersion: SYNC_VERSION },
             )
             if (cancelled) return
             if (canonical.length > 0) {
@@ -445,6 +450,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
         ws.send(
           JSON.stringify({
             type: 'auth',
+            syncVersion: SYNC_VERSION,
             token,
             clientId: clientIdRef.current,
             // The generation the doc was built from, so the room can refuse it
@@ -507,8 +513,13 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
           } else if (msg.type === 'authError') {
             roomWsAuthedRef.current = false
             setRoomWsLive(false)
-            if (msg.reason === 'forbidden' || msg.reason === 'project_deleted') {
-              // Access is gone: do not keep reconnecting.
+            if (
+              msg.reason === 'forbidden' ||
+              msg.reason === 'project_deleted' ||
+              msg.reason === 'project_in_trash'
+            ) {
+              // Access is gone: do not keep reconnecting. After a restore the
+              // project page mounts again and connects.
               disposed = true
             } else {
               // Expired or revoked token: refresh it, then reconnect (onclose).
@@ -603,6 +614,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       ws.send(
         JSON.stringify({
           type: 'auth',
+          syncVersion: SYNC_VERSION,
           token: authToken,
           clientId: clientIdRef.current,
           ...(generationRef.current !== undefined
@@ -619,7 +631,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
   // the doc is rebuilt rather than merged with the new log.
   const watermark = useQuery(
     api.yjsUpdates.latestWatermarkForProject,
-    projectId && ydoc ? { projectId } : 'skip',
+    projectId && ydoc ? { projectId, syncVersion: SYNC_VERSION } : 'skip',
   )
   useEffect(() => {
     const gen = watermark?.generation
@@ -640,8 +652,8 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     api.yjsUpdates.listIdsForProject,
     projectId && ydoc && !roomWsLive
       ? (sinceTs !== undefined
-          ? { projectId, since: sinceTs }
-          : { projectId })
+          ? { projectId, since: sinceTs, syncVersion: SYNC_VERSION }
+          : { projectId, syncVersion: SYNC_VERSION })
       : 'skip',
   )
 
@@ -775,8 +787,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       // 1. Inbound from canvas.
       onPortMessage<DocPortMessage>(p.docPort, (msg) => {
         if (msg.kind === 'update') {
+          const origin = msg.addsFrame ? ORIGIN_ADD_FRAME_FROM_CANVAS : ORIGIN_FROM_CANVAS
           try {
-            Y.applyUpdate(doc, msg.bytes, ORIGIN_FROM_CANVAS)
+            Y.applyUpdate(doc, msg.bytes, origin)
           } catch (err) {
             console.error('[bridge] failed to apply canvas update', err)
           }
@@ -797,7 +810,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       // 2. Outbound to canvas. Echo guard via origin.
       docUpdateHandler = (bytes, origin) => {
         if (!ports) return
-        if (origin === ORIGIN_FROM_CANVAS) return // don't echo
+        if (origin === ORIGIN_FROM_CANVAS || origin === ORIGIN_ADD_FRAME_FROM_CANVAS) return // don't echo
         const tag: 'parent' | 'remote' =
           origin === ORIGIN_REMOTE || origin === ORIGIN_SEED ? 'remote' : 'parent'
         postOnPort<DocPortMessage>(ports.docPort, {
@@ -841,6 +854,7 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
           projectId,
           clientId: clientIdRef.current,
           bytes: u8ToBuffer(merged),
+          syncVersion: SYNC_VERSION,
           ...(typeof generationRef.current === 'string'
             ? { generation: generationRef.current as Id<'yjsUpdates'> }
             : {}),

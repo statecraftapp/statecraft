@@ -5,10 +5,9 @@
 // re-validates every staged path before building the commit). Repo-read tools
 // come from ../outbound/repoTools.
 
-import { promises as fs } from 'node:fs';
-import path from 'node:path';
 import { z } from 'zod/v4';
-import { betaZodTool, makeRepoReadTools, safeResolve } from '../outbound/repoTools.js';
+import { readInside, removeInside, writeInside } from '../pathInside.js';
+import { betaZodTool, makeRepoReadTools } from '../outbound/repoTools.js';
 import type { OutboundToolDef } from '../outbound/agentLoop.js';
 import type { ProjectReadout } from '../outbound/readProject.js';
 import type { ParsedDs } from '../yamlScope.js';
@@ -145,14 +144,11 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
     run: async ({ path: relPath, content }: { path: string; content: string }) => {
       const reason = gate(relPath);
       if (reason) return JSON.stringify({ ok: false, error: 'write_rejected', path: relPath, hint: reason });
-      let abs: string;
       try {
-        abs = safeResolve(ctx.repoRoot, relPath);
+        await writeInside(ctx.repoRoot, relPath, content);
       } catch (err) {
         return JSON.stringify({ ok: false, error: 'write_rejected', path: relPath, hint: String(err) });
       }
-      await fs.mkdir(path.dirname(abs), { recursive: true });
-      await fs.writeFile(abs, content, 'utf8');
       ctx.staged.set(canonicalizeRel(relPath), { content });
       ctx.lastVerifyOk.value = false; // a change invalidates the last verify
       return JSON.stringify({ ok: true, path: relPath, bytes: content.length });
@@ -167,8 +163,7 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
       const reason = gate(relPath);
       if (reason) return JSON.stringify({ ok: false, error: 'delete_rejected', path: relPath, hint: reason });
       try {
-        const abs = safeResolve(ctx.repoRoot, relPath);
-        await fs.rm(abs, { force: true });
+        await removeInside(ctx.repoRoot, relPath);
       } catch (err) {
         return JSON.stringify({ ok: false, error: 'delete_rejected', path: relPath, hint: String(err) });
       }
@@ -188,12 +183,9 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
       const rt = gate(to);
       if (rt) return JSON.stringify({ ok: false, error: 'move_rejected', path: to, hint: rt });
       try {
-        const absFrom = safeResolve(ctx.repoRoot, from);
-        const absTo = safeResolve(ctx.repoRoot, to);
-        const content = await fs.readFile(absFrom, 'utf8');
-        await fs.mkdir(path.dirname(absTo), { recursive: true });
-        await fs.writeFile(absTo, content, 'utf8');
-        await fs.rm(absFrom, { force: true });
+        const content = await readInside(ctx.repoRoot, from);
+        await writeInside(ctx.repoRoot, to, content);
+        await removeInside(ctx.repoRoot, from);
         ctx.staged.set(canonicalizeRel(to), { content });
         ctx.staged.set(canonicalizeRel(from), { deleted: true });
         ctx.lastVerifyOk.value = false;

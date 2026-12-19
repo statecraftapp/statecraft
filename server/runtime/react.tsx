@@ -22,6 +22,7 @@ import type {
   FunctionReturnType,
   OptionalRestArgs,
 } from './server.js';
+import { getFunctionName } from './server.js';
 
 // ---------------------------------------------------------------------------
 // `ConvexReactClient`
@@ -600,16 +601,23 @@ export interface ReactMutation<Mutation extends FunctionReference<'mutation', 'p
   withOptimisticUpdate(optimisticUpdate: (...args: any[]) => void): ReactMutation<Mutation>;
 }
 
+/**
+ * The function is the same one on every render, so it is safe in an effect's
+ * dependencies. `api.x.y` is a new object each time it is read, so the name
+ * is what identifies it.
+ */
 export function useMutation<Mutation extends FunctionReference<'mutation', 'public'>>(
   mutation: Mutation,
 ): ReactMutation<Mutation> {
   const client = useConvex();
+  const name = getFunctionName(mutation);
   return useMemo(() => {
+    const ref = name as unknown as Mutation;
     const fn = ((...args: OptionalRestArgs<Mutation>) =>
-      client.mutation(mutation, ...args)) as ReactMutation<Mutation>;
+      client.mutation(ref, ...args)) as ReactMutation<Mutation>;
     fn.withOptimisticUpdate = () => fn;
     return fn;
-  }, [client, mutation]);
+  }, [client, name]);
 }
 
 export interface ReactAction<Action extends FunctionReference<'action', 'public'>> {
@@ -620,9 +628,10 @@ export function useAction<Action extends FunctionReference<'action', 'public'>>(
   action: Action,
 ): ReactAction<Action> {
   const client = useConvex();
+  const name = getFunctionName(action);
   return useMemo(
-    () => (...args: OptionalRestArgs<Action>) => client.action(action, ...args),
-    [client, action],
+    () => (...args: OptionalRestArgs<Action>) => client.action(name as unknown as Action, ...args),
+    [client, name],
   );
 }
 

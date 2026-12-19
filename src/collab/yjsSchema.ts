@@ -37,6 +37,14 @@ export {
   getStickyNotes,
   getCanvasElements,
   stateMapFromPlain,
+  findFrame as findStateMap,
+  frameOrder,
+  orderedFrames,
+  restoreFrame,
+  setFrameOrder,
+  trashFrame,
+  trashedFrames,
+  visibleTransitions,
   transitionMapFromPlain,
   snapshotMapFromPlain,
   stickyNoteMapFromPlain,
@@ -48,11 +56,12 @@ export {
 // the various `find*Index` walkers) can use them.
 import {
   getMeta,
-  getStates,
+  orderedFrames,
   getTransitions,
   getSnapshots,
   getComments,
   getStickyNotes,
+  visibleTransitions,
 } from '../../convex/yjsSchema'
 
 export function findStickyNoteIndex(ydoc: Y.Doc, noteId: string): number {
@@ -93,7 +102,7 @@ function dedupeById<T extends { id: string }>(items: T[]): T[] {
 
 export function yDocToProject(ydoc: Y.Doc): Project {
   const meta = getMeta(ydoc)
-  const states: State[] = getStates(ydoc).map((m) => ({
+  const states: State[] = orderedFrames(ydoc).map((m) => ({
     id: (m.get('id') as string) ?? '',
     name: (m.get('name') as string) ?? '',
     nodes: [],
@@ -105,7 +114,7 @@ export function yDocToProject(ydoc: Y.Doc): Project {
     order: m.get('order') as number | undefined,
     prChange: m.get('prChange') as State['prChange'],
   }))
-  const transitions: Transition[] = getTransitions(ydoc).map((m) => ({
+  const transitions: Transition[] = visibleTransitions(ydoc).map((m) => ({
     id: m.get('id') as string,
     fromStateId: m.get('fromStateId') as string,
     toStateId: m.get('toStateId') as string,
@@ -144,6 +153,7 @@ export function yDocToProject(ydoc: Y.Doc): Project {
     snapshotId: (m.get('snapshotId') as string | null | undefined) ?? null,
     parentId: m.get('parentId') as string | undefined,
     previewComponents: m.get('previewComponents') as string[] | undefined,
+    imported: m.get('imported') as boolean | undefined,
   }))
   const stickyNotes: StickyNote[] = getStickyNotes(ydoc).map((m) => ({
     id: m.get('id') as string,
@@ -182,26 +192,6 @@ export function yDocToProject(ydoc: Y.Doc): Project {
     comments,
     stickyNotes: dedupeById(stickyNotes),
   }
-}
-
-export function findStateMap(
-  ydoc: Y.Doc,
-  stateId: string,
-): Y.Map<unknown> | null {
-  const states = getStates(ydoc)
-  for (let i = 0; i < states.length; i++) {
-    const m = states.get(i)
-    if (m.get('id') === stateId) return m
-  }
-  return null
-}
-
-export function findStateIndex(ydoc: Y.Doc, stateId: string): number {
-  const states = getStates(ydoc)
-  for (let i = 0; i < states.length; i++) {
-    if (states.get(i).get('id') === stateId) return i
-  }
-  return -1
 }
 
 export function findTransitionIndex(ydoc: Y.Doc, transitionId: string): number {

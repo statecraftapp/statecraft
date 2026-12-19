@@ -34,7 +34,7 @@ use crate::convex_client::{
 };
 use crate::locks::lock_recover;
 use crate::live_source::build_loop;
-use crate::serializer::atomic_write;
+use crate::serializer::write_in_folder;
 use crate::validator::{self, Outcome, ValidateOptions, ValidatorSource};
 
 const POLL_MIN_MS: u64 = 2_000;
@@ -1306,6 +1306,9 @@ impl WorkspaceSyncEngine {
     /// `.yaml` extension so it'll drop the event regardless, but stamping
     /// keeps it obviously a daemon write for any future routing logic.
     pub fn write_reference_md(&self) -> Result<()> {
+        if !crate::folder_links::in_sync_folder(&self.ds_folder) {
+            return Ok(());
+        }
         let items = self.ds_snapshot();
         let frameworks: std::collections::HashMap<String, String> = lock_recover(&self.known)
             .iter()
@@ -1323,6 +1326,9 @@ impl WorkspaceSyncEngine {
     /// whether a DS they just edited actually renders. Same idempotency
     /// story as `write_reference_md`.
     pub fn write_status_md(&self) -> Result<()> {
+        if !crate::folder_links::in_sync_folder(&self.ds_folder) {
+            return Ok(());
+        }
         let items = self.ds_snapshot();
         let dev_servers = lock_recover(&self.dev_servers).clone();
         let md = ds_status_md_with_dev_servers(&items, &dev_servers);
@@ -1349,6 +1355,10 @@ impl WorkspaceSyncEngine {
     /// of slugs that need an initial build; caller schedules them once it
     /// has an `Arc<Self>`.
     async fn pull_and_apply(self: &Arc<Self>) -> Result<bool> {
+        // With the sync folder gone, writing would make a second one.
+        if !crate::folder_links::in_sync_folder(&self.ds_folder) {
+            return Ok(false);
+        }
         let metas = self
             .client
             .list_design_systems_meta_for_workspace(&self.workspace_id)
@@ -1416,7 +1426,7 @@ impl WorkspaceSyncEngine {
         for row in rows {
             let path = self.ds_folder.join(format!("{}.yaml", row.slug));
             self.stamp_written(path.clone());
-            atomic_write(&path, row.yaml.as_bytes())
+            write_in_folder(&path, row.yaml.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
 
             // Sibling `<slug>.exports.txt` carries the bundle's named
@@ -1443,7 +1453,7 @@ impl WorkspaceSyncEngine {
                         body.push_str(name);
                         body.push('\n');
                     }
-                    if let Err(err) = atomic_write(&exports_path, body.as_bytes()) {
+                    if let Err(err) = write_in_folder(&exports_path, body.as_bytes()) {
                         warn!(
                             "[ws:{}] failed to write {}: {err:#}",
                             self.workspace_id,

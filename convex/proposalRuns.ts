@@ -23,7 +23,7 @@ import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import { requireServiceToken, normalizeBearer } from './serviceTokens';
+import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import {
   readYjsIdsForProject,
@@ -35,7 +35,6 @@ import {
   coveredComponentsFrom,
   resolveComponentSetContext,
 } from './lib/pendingEdits';
-import { requireJourneyRunPeek } from './lib/serviceTokenGate';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
@@ -63,6 +62,7 @@ import {
   proposalRepoSourceValidator,
   queuedUserPromptValidator,
 } from './runFields';
+import { getLiveProject } from './lib/liveProject';
 
 // This module is the facade for `runs` rows with `kind: 'proposal'`. Function
 // names are unchanged; every run id is checked to be this kind.
@@ -116,7 +116,7 @@ export const create = mutation({
   handler: async (ctx, { workspaceId, sourceProjectId, exportUnit, repoSource, destination, brief: rawBrief, codingAgent }) => {
     const member = await requireMembership(ctx, workspaceId, 'editor');
 
-    const project = await ctx.db.get(sourceProjectId);
+    const project = await getLiveProject(ctx, sourceProjectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     if (project.workspaceId !== workspaceId) {
       throwAppError('VALIDATION', { resource: 'proposal', hint: 'project-workspace-mismatch' });
@@ -371,7 +371,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     ensureAttemptId(row, expectedAttemptId);
     assertStatusTransition(row.status, patch.status, 'proposal');
@@ -393,7 +393,7 @@ export const update = mutation({
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) return { ...VANISHED_RUN_STATUS, attemptId: undefined };
     return {
@@ -407,7 +407,7 @@ export const getRunStatus = query({
 export const getTurnsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     if (!(await getRunOfKind(ctx, runId, KIND))) return [];
     const turns = await listRunTurns(ctx, runId);
     return turns.map((t) => ({
@@ -431,7 +431,7 @@ export const appendTurn = mutation({
     kind: v.union(v.literal('message'), v.literal('tool_use'), v.literal('tool_result'), v.literal('phase')),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), 'journey:run');
+    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
     const row = await requireRunOfKind(ctx, args.runId, KIND);
     ensureAttemptId(row, args.expectedAttemptId);
     await appendRunTurn(ctx, args.runId, {
@@ -446,7 +446,7 @@ export const appendTurn = mutation({
 export const drainQueuedPrompts = mutation({
   args: { serviceToken: v.string(), runId: runIdArg, expectedAttemptId: v.string() },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     ensureAttemptId(row, expectedAttemptId);
     const now = Date.now();
@@ -463,7 +463,7 @@ export const drainQueuedPrompts = mutation({
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return loadDsProjectionForRun(ctx, run.designSystemId);
   },
@@ -506,7 +506,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return {
       userId: run.userId,
@@ -524,7 +524,7 @@ export const _resolveRunForRepoCredential = internalQuery({
 export const getComponentSetForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.coveredComponents?.length) return null;
     const ds = run.designSystemId ? await ctx.db.get(run.designSystemId) : null;
@@ -542,7 +542,7 @@ export const listYjsIdsForRun = query({
     projectId: v.optional(v.id('projects')),
   },
   handler: async (ctx, { serviceToken, runId, projectId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return readYjsIdsForProject(
       ctx,
@@ -559,7 +559,7 @@ export const getYjsBytesForRun = query({
     projectId: v.optional(v.id('projects')),
   },
   handler: async (ctx, { serviceToken, runId, ids, projectId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return readYjsBytesForProject(
       ctx,
@@ -583,7 +583,7 @@ export const _devCreateRun = internalMutation({
     destination: v.optional(DESTINATION_VALIDATOR),
   },
   handler: async (ctx, { workspaceId, userId, sourceProjectId, exportUnit, repoSource, destination }) => {
-    const project = await ctx.db.get(sourceProjectId);
+    const project = await getLiveProject(ctx, sourceProjectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     const resolvedRepoSource = await resolveOutboundRepoSource(ctx, userId, repoSource, {
       resource: 'proposal',

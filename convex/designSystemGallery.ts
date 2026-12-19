@@ -232,6 +232,7 @@ export const uninstallGalleryEntry = mutation({
       throwAppError('CONFLICT', { resource: 'design-system', hint: 'user-authored-uninstall' });
     }
 
+    // includes-trash: Trash still uses these.
     const projects = await ctx.db
       .query('projects')
       .withIndex('by_workspace', (q) => q.eq('workspaceId', row.workspaceId))

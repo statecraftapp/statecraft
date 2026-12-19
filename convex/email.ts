@@ -4,6 +4,7 @@ import { internalAction, internalQuery, type ActionCtx } from './_generated/serv
 import { inviteTemplate, commentTemplate, runFinishedTemplate } from './emailTemplates';
 import { throwAppError } from './lib/appErrors';
 import { getRunOfKind } from './lib/runs';
+import { getLiveProject } from './lib/liveProject';
 
 function siteUrl(): string {
   const url = process.env.SITE_URL;
@@ -129,7 +130,7 @@ export const _loadCommentPayload = internalQuery({
       .unique();
     if (prefs && !prefs.commentNotifications) return null;
 
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return null;
     const workspace = await ctx.db.get(project.workspaceId);
     const author = await ctx.db.get(authorUserId);

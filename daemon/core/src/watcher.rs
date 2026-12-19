@@ -28,13 +28,9 @@ use anyhow::{Context, Result};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, FileIdMap};
 use tokio::time::sleep;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::locks::lock_recover;
-use crate::serializer::{
-    apply_meta_from_disk, apply_state_code_from_disk, apply_states_order_from_disk,
-    apply_sticky_notes_from_disk, apply_transitions_from_disk,
-};
 use crate::sync_engine::SyncEngine;
 
 type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, FileIdMap>>>;
@@ -284,7 +280,7 @@ fn build_debouncer(
                     for engine in engines {
                         let id = engine.project_id.clone();
                         guard_panic(&panics, &format!("rescan of {id}"), || {
-                            engine.rescan_disk()
+                            engine.check_files()
                         });
                     }
                     continue;
@@ -316,7 +312,7 @@ fn build_debouncer(
                         // through `apply_text_diff` can leave a half-applied edit in
                         // the doc. Disk is authoritative for source, so re-reading it
                         // is the repair.
-                        guard_panic(&panics, "post-panic rescan", || engine.rescan_disk());
+                        guard_panic(&panics, "post-panic rescan", || engine.check_files());
                     }
                 }
             }
@@ -438,7 +434,7 @@ fn recover_stalled(
     // the lock, then rescan without holding it.
     let engines: Vec<Arc<SyncEngine>> = lock_recover(routes).values().cloned().collect();
     for engine in engines {
-        engine.rescan_disk();
+        engine.check_files();
     }
     // Then try to restore low-latency syncing by rebuilding the stream.
     match build_debouncer(
@@ -514,12 +510,6 @@ fn handle_path(engine: &SyncEngine, path: &Path) -> Result<()> {
         }
     }
     tracing::debug!("[watcher] event: {}", path.display());
-    // Self-echo suppression: ignore paths we just wrote.
-    if engine.is_suppressed(path) {
-        tracing::debug!("[watcher] suppressed (self-echo): {}", path.display());
-        return Ok(());
-    }
-    tracing::debug!("[watcher] dispatching: {}", path.display());
     let rel = match path.strip_prefix(&engine.project_folder) {
         Ok(r) => r,
         Err(_) => return Ok(()),
@@ -531,30 +521,7 @@ fn handle_path(engine: &SyncEngine, path: &Path) -> Result<()> {
     if components.is_empty() {
         return Ok(());
     }
-    match components.as_slice() {
-        [one] if one == "project.json" => {
-            apply_meta_from_disk(&engine.doc, &engine.project_folder)?;
-        }
-        [one] if one == "transitions.json" => {
-            apply_transitions_from_disk(&engine.doc, &engine.project_folder)?;
-        }
-        [one] if one == "stickyNotes.json" => {
-            apply_sticky_notes_from_disk(&engine.doc, &engine.project_folder)?;
-        }
-        [dir, file] if dir == "states" && file == "_order.json" => {
-            apply_states_order_from_disk(&engine.doc, &engine.project_folder)?;
-        }
-        [dir, file] if dir == "states" && (file.ends_with(".jsx") || file.ends_with(".vue")) => {
-            let slug = file
-                .trim_end_matches(".jsx")
-                .trim_end_matches(".vue")
-                .to_string();
-            apply_state_code_from_disk(&engine.doc, &engine.project_folder, &slug)?;
-        }
-        _ => {
-            debug!("watcher: ignoring {}", rel.display());
-        }
-    }
+    engine.check_files();
     Ok(())
 }
 

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-project-folder-imported"
+description = "Enables the project_folder_imported command without any pre-configured scope."
+commands.allow = ["project_folder_imported"]
+
+[[permission]]
+identifier = "deny-project-folder-imported"
+description = "Denies the project_folder_imported command without any pre-configured scope."
+commands.deny = ["project_folder_imported"]

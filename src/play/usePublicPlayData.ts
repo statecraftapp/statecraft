@@ -3,7 +3,6 @@ import { useConvex } from '../../server/runtime/react';
 import * as Y from 'yjs';
 import { api } from '../../convex/_generated/api';
 import { yDocToProject } from '../collab/yjsSchema';
-import { chunk, YJS_BYTES_CHUNK_SIZE } from '../collab/chunk';
 import { parseDesignSystemYaml } from '../adapters/yamlSchema';
 import { resolveCustomAdapter, type BundleUrlFetcher } from '../adapters/resolver';
 import type { DesignSystemAdapter } from '../types/designSystem';
@@ -72,71 +71,17 @@ export function usePublicPlayData(shareSlug: string | null): PublicPlayState {
         }
 
         setState({ kind: 'loading', phase: 'history' });
-        const metas = await convex.query(api.play.listYjsIds, { shareSlug });
+        const bytes = await convex.query(api.play.getSharedDoc, { shareSlug });
         if (cancelled) return;
-
-        let project: Project;
-        if (metas.length === 0) {
-          // Empty yjs log. Since issue #196 every project is seeded with a
-          // non-empty log at creation (and legacy projects were backfilled by
-          // `migrateSeedYjsLog`), so this branch is effectively unreachable for
-          // a persisted project. It is a graceful empty-render fallback rather
-          // than a body read. `project.id` stays empty: the play wire format
-          // deliberately omits the Convex `_id`, and every play action is
-          // shareSlug-scoped, so the viewer never needs to address the project
-          // by database key.
-          project = {
-            id: '',
-            slug: bundle.project.slug,
-            name: bundle.project.name,
-            goal: bundle.project.goal,
-            description: bundle.project.description,
-            // The play viewer never re-resolves the design system from
-            // `project.designSystemId` (we already have the resolved
-            // payload). Leave the field empty rather than echoing the
-            // editor-side id, which would re-leak what the share slug
-            // exists to hide.
-            designSystemId: '',
-            version: bundle.project.version,
-            states: [],
-            transitions: [],
-            snapshots: [],
-            comments: [],
-            stickyNotes: [],
-            framework: bundle.project.framework,
-          };
-        } else {
-          const byteRows: Array<{
-            _id: (typeof metas)[number]['_id'];
-            bytes: ArrayBuffer;
-          }> = [];
-          for (const slice of chunk(metas.map((m) => m._id), YJS_BYTES_CHUNK_SIZE)) {
-            const part = await convex.query(api.play.getYjsBytes, {
-              shareSlug,
-              ids: slice,
-            });
-            if (cancelled) return;
-            for (const r of part) byteRows.push(r);
-          }
-          if (cancelled) return;
-          const byId = new Map(byteRows.map((r) => [r._id, r] as const));
-          const doc = new Y.Doc();
-          for (const meta of metas) {
-            const row = byId.get(meta._id);
-            if (!row) continue;
-            try {
-              Y.applyUpdate(doc, new Uint8Array(row.bytes));
-            } catch (err) {
-              console.error('[play] failed to apply yjs update', meta._id, err);
-            }
-          }
-          project = yDocToProject(doc);
-          doc.destroy();
-          // yDocToProject is the source of truth for project content; the
-          // wire-side `project.id` is intentionally empty (see above).
-          project.id = '';
-          if (!project.framework) project.framework = bundle.project.framework;
+        if (!bytes) {
+          setState({ kind: 'not-found' });
+          return;
         }
+        const doc = new Y.Doc();
+        Y.applyUpdate(doc, new Uint8Array(bytes));
+        const project: Project = yDocToProject(doc);
+        doc.destroy();
+        if (!project.framework) project.framework = bundle.project.framework;
 
         const ds = bundle.designSystem;
         const parsedYaml = parseDesignSystemYaml(ds.yaml);

@@ -15,7 +15,7 @@ import { action, internalAction, internalMutation, internalQuery, mutation, quer
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { auth } from './auth';
-import { normalizeBearer, peekServiceToken } from './serviceTokens';
+import { peekLiveRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { assertFigmaAccess, figmaAccessAllowed, figmaConfigured } from './lib/figmaAccess';
 import { getRunOfKind } from './lib/runs';
@@ -331,11 +331,7 @@ export const disconnectFigma = mutation({
 export const _resolveConnectionForRun = internalQuery({
   args: { serviceToken: v.string(), runId: v.id('runs') },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await getRunOfKind(ctx, runId, 'figmaImport');
     const userId: Id<'users'> | null = run?.userId ?? null;
     if (!userId) return null;

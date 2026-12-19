@@ -15,7 +15,7 @@ import {
 import { runAgent } from './agentLoop.js';
 import { type FileSource, LocalFsSource } from './fileSource.js';
 import { RemoteSocketSource } from './remoteSource.js';
-import {
+import { runStatusReader,
   FOLDER_PATH_NOT_RECORDED_MESSAGE,
   LocalFolderMissingError,
   LocalFolderSource,
@@ -28,7 +28,8 @@ import { buildExtractPrompt, buildRefinementPrompt, buildSurveyPrompt } from './
 import { parseDs, type ParsedDs } from './yamlScope.js';
 import { fetchDsClassNames, effectiveStylingMode } from './dsCssClasses.js';
 import { ProjectMutator } from './projectMutator.js';
-import { renderStates, type StateRenderResult } from './renderHarness.js';
+import { renderStates } from './buildTasks/index.js';
+import type { StateRenderResult } from './renderHarness.js';
 import type { ProposedJourney } from './tools.js';
 import {
   RepoCloneError,
@@ -53,8 +54,10 @@ import { describeError } from './errors.js';
 import { recordFailure } from './failRun.js';
 import { clearLocalHostingState, removeLeftoverClones, runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
 import { subscribeToQueue, Wakeup } from './claimSignal.js';
+import { withBuildOwner } from './buildHost/index.js';
 import { runDsHealthChecks } from './dsHealth.js';
 import { shouldExitIdle } from './idleExit.js';
+import { fetchRunKey } from './runKey.js';
 
 // How long the claim has to keep failing before it is worth an alert.
 const CLAIM_ESCALATE_AFTER_MS = 5 * 60_000;
@@ -203,6 +206,10 @@ async function main() {
   // succeeds. Escalating on the first failure filed STATECRAFT-56 and -57 for
   // two 60-second hiccups, so track how long the failure has been going on and
   // alert on the streak.
+  // Finding old build folders means looking up other runs, which a run token
+  // cannot do.
+  const readRunStatus = runStatusReader(convex, config.serviceToken);
+
   let claimFailingSince: number | null = null;
   let claimFailureCount = 0;
   let claimFailureEscalated = false;
@@ -249,22 +256,30 @@ async function main() {
         const attemptId = (claimed.run as { attemptId?: string }).attemptId;
         const track = (kind: RunKind, work: () => Promise<void>) =>
           startTrackedRun(
-            { client: convex, serviceToken: config.serviceToken, kind, runId, attemptId, onDone },
-            work,
+            {
+              client: convex,
+              serviceToken: config.serviceToken,
+              runToken: claimed.runToken,
+              kind,
+              runId,
+              attemptId,
+              onDone,
+            },
+            () => withBuildOwner(claimed.run.workspaceId, work),
           );
         switch (claimed.kind) {
           case 'journey':
-            track('journey', () => processRun(convex, claimed.run));
+            track('journey', () => processRun(convex, claimed.runToken, claimed.run));
             break;
           case 'ds':
             track('ds', () =>
               processDsRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 config.folderRelayUrl,
                 claimed.run,
+                readRunStatus,
               ),
             );
             break;
@@ -275,9 +290,10 @@ async function main() {
             track('publish', () =>
               processPublishRun(
                 convex,
-                config.serviceToken,
+                claimed.runToken,
                 config.folderRelayUrl,
                 claimed.run,
+                readRunStatus,
               ),
             );
             break;
@@ -290,8 +306,7 @@ async function main() {
             track('prReview', () =>
               processPrReviewRun({
                 client: convex,
-                serviceToken: config.serviceToken,
-                anthropicApiKey: config.anthropicApiKey,
+                serviceToken: claimed.runToken,
                 workerName: config.workerName,
                 run: claimed.run,
                 setWaiting: (waiting) => {
@@ -310,8 +325,7 @@ async function main() {
             track('proposal', () =>
               processProposalRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 claimed.run,
               ),
@@ -323,8 +337,7 @@ async function main() {
             track('export', () =>
               processExportRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 claimed.run,
                 config.folderRelayUrl,
@@ -337,8 +350,7 @@ async function main() {
             track('trace', () =>
               processTraceRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 claimed.run,
               ),
@@ -351,8 +363,7 @@ async function main() {
             track('componentImport', () =>
               processComponentImportRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 claimed.run,
                 config.folderRelayUrl,
@@ -367,8 +378,7 @@ async function main() {
             track('previewBuild', () =>
               processPreviewRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 claimed.run,
                 config.folderRelayUrl,
@@ -383,8 +393,7 @@ async function main() {
             track('figma', () =>
               processFigmaRun(
                 convex,
-                config.serviceToken,
-                config.anthropicApiKey,
+                claimed.runToken,
                 config.workerName,
                 claimed.run,
               ),
@@ -476,7 +485,7 @@ async function main() {
   process.exit(0);
 }
 
-async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise<void> {
+async function processRun(client: ConvexClientWrapper, serviceToken: string, run: ClaimedRun): Promise<void> {
   log.info('claimed run', {
     runId: run._id,
     status: run.status,
@@ -494,7 +503,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   // second pass strictly appended.
   let nextTurnIndex = 0;
   try {
-    const priorTurns = await client.listTurnsForRun(config.serviceToken, run._id);
+    const priorTurns = await client.listTurnsForRun(serviceToken, run._id);
     if (priorTurns.length > 0) {
       const maxIdx = priorTurns.reduce((m, t) => (t.turnIndex > m ? t.turnIndex : m), -1);
       nextTurnIndex = maxIdx + 1;
@@ -506,7 +515,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
 
   // Boot turn so the frontend sees the worker picked up the row.
   try {
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -520,26 +529,8 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     throw err; // The run envelope fails the run.
   }
 
-  // BYO-key handoff: if the run's owner stored an Anthropic key, use it for
-  // every model call on this run and write usage events uncounted. Falls back
-  // to the worker's shared key on any lookup failure.
-  let runApiKey = config.anthropicApiKey;
-  let runByoKey = false;
-  try {
-    const override = await client.getKeyOverrideForRun(
-      config.serviceToken,
-      run._id,
-    );
-    if (override) {
-      runApiKey = override;
-      runByoKey = true;
-    }
-  } catch (err) {
-    log.error('byo key lookup failed (using shared key)', {
-      runId: run._id,
-      error: String(err),
-    });
-  }
+  // The run owner's own Anthropic key, or else the server's shared key.
+  const { apiKey: runApiKey, byoKey: runByoKey } = await fetchRunKey(client, serviceToken, run._id);
 
   // Survey mode: parent rows that have no targetedJourney and no parent of
   // their own. After the agent enumerates journeys, the row transitions to
@@ -579,6 +570,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     } catch (err) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         err instanceof LocalFolderMissingError ? 'folder_missing' : 'folder_read_failed',
@@ -594,12 +586,13 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     repoRoot = run.repoSource.label?.trim() || 'your local folder';
     // Local mode reads folders directly, and this run has no recorded path.
     if (folderPathNotRecorded(run)) {
-      await fail(client, run._id, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
+      await fail(client, serviceToken, run._id, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
       return;
     }
     if (!config.folderRelayUrl) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'folder_relay_unconfigured',
@@ -612,6 +605,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       // on it, so bail loudly rather than dial with an empty fence.
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'folder_missing_attempt',
@@ -619,8 +613,8 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       );
       return;
     }
-    await client.updateRun(config.serviceToken, run._id, { currentPhase: 'connecting_folder' });
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.updateRun(serviceToken, run._id, { currentPhase: 'connecting_folder' });
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -630,13 +624,14 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       source = await RemoteSocketSource.connect({
         relayUrl: config.folderRelayUrl,
         runId: run._id,
-        serviceToken: config.serviceToken,
+        serviceToken,
         attemptId: run.attemptId,
         log,
       });
     } catch (err) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'folder_connect_failed',
@@ -655,6 +650,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     if (!target) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'invalid_repo',
@@ -664,10 +660,11 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     }
     let credentialResult: Awaited<ReturnType<typeof client.getRepoCredentialForRun>>;
     try {
-      credentialResult = await client.getRepoCredentialForRun(config.serviceToken, run._id);
+      credentialResult = await client.getRepoCredentialForRun(serviceToken, run._id);
     } catch (err) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'repo_credential_fetch_failed',
@@ -680,10 +677,10 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     // A private repo then 404s on the anonymous clone, where `classifyCloneError`
     // points the user at the right remedy for that host.
     const credential = credentialFrom(credentialResult);
-    await client.updateRun(config.serviceToken, run._id, {
+    await client.updateRun(serviceToken, run._id, {
       currentPhase: 'cloning_repo',
     });
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -705,6 +702,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       const kind = err instanceof RepoCloneError ? err.kind : 'unknown';
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         `repo_clone_${kind}`,
@@ -717,7 +715,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     cleanupRepo = cloned.cleanup;
     log.info('cloned repo', { runId: run._id, host: target.host, repo: target.repoPath, repoRoot });
     for (const note of cloned.notes ?? []) {
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'message',
@@ -728,7 +726,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     // the agent has no way to tell that hole from "this repo has no layout".
     // Put it in the transcript so a thin extraction is explicable afterwards.
     if (cloned.submodules) {
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'phase',
@@ -744,7 +742,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   // -- Load DS YAML + parse scope --------------------------------------------
   let parsedDs: ParsedDs;
   try {
-    const ds = await client.getDsForRun(config.serviceToken, run._id);
+    const ds = await client.getDsForRun(serviceToken, run._id);
     parsedDs = parseDs(ds);
     log.info('loaded ds', {
       runId: run._id,
@@ -755,7 +753,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       dsFramework: parsedDs.framework,
     });
   } catch (err) {
-    await fail(client, run._id, turnIndex, 'ds_fetch_failed', `Failed to load design system: ${String(err)}`);
+    await fail(client, serviceToken, run._id, turnIndex, 'ds_fetch_failed', `Failed to load design system: ${String(err)}`);
     return;
   }
   const scope = parsedDs.scope;
@@ -785,6 +783,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   if (dsFramework !== run.framework) {
     await fail(
       client,
+      serviceToken,
       run._id,
       turnIndex,
       'framework_mismatch',
@@ -807,10 +806,10 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   // tools wired to a ProjectMutator.
 
   if (isSurvey) {
-    await client.updateRun(config.serviceToken, run._id, {
+    await client.updateRun(serviceToken, run._id, {
       currentPhase: 'surveying',
     });
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -833,13 +832,13 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
         userMessage,
         source,
         client,
-        serviceToken: config.serviceToken,
+        serviceToken,
         runId: run._id,
         turnIndex,
         journeyCollector,
       });
 
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'phase',
@@ -859,6 +858,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
         // the user can retry with a tighter prompt / different repo.
         await fail(
           client,
+          serviceToken,
           run._id,
           turnIndex,
           result.cancelled ? 'cancelled_before_journeys' : 'survey_no_journeys',
@@ -873,7 +873,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       // mid-survey, the journeys we have are still useful, so surface the
       // picker. The phase content above flags `cancelled: true` so the
       // frontend can label the banner appropriately.
-      await client.updateRun(config.serviceToken, run._id, {
+      await client.updateRun(serviceToken, run._id, {
         status: 'awaiting_pick',
         currentPhase: result.cancelled ? 'awaiting_pick_after_cancel' : 'awaiting_pick',
         journeys: journeyCollector.entries.map((j) => ({
@@ -893,7 +893,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       });
     } catch (err) {
       log.errorWithCause('survey loop error', err, { runId: run._id });
-      await fail(client, run._id, turnIndex, 'survey_error', `Survey loop failed: ${String(err)}`);
+      await fail(client, serviceToken, run._id, turnIndex, 'survey_error', `Survey loop failed: ${String(err)}`);
     } finally {
       if (cleanupRepo) {
         try {
@@ -918,6 +918,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     if (!run.targetedJourney) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'missing_targeted_journey',
@@ -932,13 +933,14 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     // Pluck the refinement prompt (the most recent user/message turn).
     let refinementText: string;
     try {
-      const turns = await client.listTurnsForRun(config.serviceToken, run._id);
+      const turns = await client.listTurnsForRun(serviceToken, run._id);
       const lastUser = [...turns]
         .reverse()
         .find((t) => t.role === 'user' && t.kind === 'message');
       if (!lastUser) {
         await fail(
           client,
+          serviceToken,
           run._id,
           turnIndex,
           'refinement_prompt_missing',
@@ -951,6 +953,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     } catch (err) {
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'refinement_prompt_fetch_failed',
@@ -960,13 +963,13 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       return;
     }
 
-    const mutator = new ProjectMutator(client, config.serviceToken, run._id);
+    const mutator = new ProjectMutator(client, serviceToken, run._id);
     try {
       await mutator.attachExistingProject(projectId);
-      await client.updateRun(config.serviceToken, run._id, {
+      await client.updateRun(serviceToken, run._id, {
         currentPhase: 'refinement_hydrated',
       });
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'phase',
@@ -976,6 +979,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       mutator.destroy();
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'refinement_hydrate_failed',
@@ -1001,11 +1005,11 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     // ordinals that don't collide with existing ones.
     const baseStateCount = currentProject.states.length;
 
-    await client.updateRun(config.serviceToken, run._id, {
+    await client.updateRun(serviceToken, run._id, {
       status: 'building',
       currentPhase: 'agent_running',
     });
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -1042,7 +1046,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
         userMessage,
         source,
         client,
-        serviceToken: config.serviceToken,
+        serviceToken,
         runId: run._id,
         turnIndex,
         mutator,
@@ -1052,7 +1056,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
         isRefinement: true,
       });
 
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'phase',
@@ -1066,7 +1070,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
         }),
       });
 
-      await client.updateRun(config.serviceToken, run._id, {
+      await client.updateRun(serviceToken, run._id, {
         status: 'idle',
         currentPhase: result.cancelled ? 'refinement_cancelled' : 'agent_complete',
       });
@@ -1079,6 +1083,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       log.error('refinement agent error', { runId: run._id, error: String(err) });
       await fail(
         client,
+        serviceToken,
         run._id,
         turnIndex,
         'refinement_agent_error',
@@ -1110,6 +1115,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   if (!run.targetedJourney) {
     await fail(
       client,
+      serviceToken,
       run._id,
       turnIndex,
       'missing_targeted_journey',
@@ -1119,7 +1125,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     return;
   }
   const targeted = run.targetedJourney;
-  const mutator = new ProjectMutator(client, config.serviceToken, run._id);
+  const mutator = new ProjectMutator(client, serviceToken, run._id);
   try {
     if (run.preexistingProjectId) {
       // PR-review re-push path: a prior push for this PR already minted a
@@ -1128,13 +1134,13 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       // comment's preview URLs stable across pushes. We patch run.projectId
       // first so attachExistingProject's yjsUpdates lookup (by projectId)
       // finds the prior project's update history.
-      await client.updateRun(config.serviceToken, run._id, {
+      await client.updateRun(serviceToken, run._id, {
         projectId: run.preexistingProjectId,
         currentPhase: 'attaching_existing_project',
       });
       await mutator.attachExistingProject(run.preexistingProjectId);
       const cleared = await mutator.clearAllContent();
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'phase',
@@ -1151,11 +1157,11 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
         goal: targeted.summary,
         description: describeImportSource(run.repoSource),
       });
-      await client.updateRun(config.serviceToken, run._id, {
+      await client.updateRun(serviceToken, run._id, {
         projectId,
         currentPhase: 'project_minted',
       });
-      await client.appendTurn(config.serviceToken, run._id, {
+      await client.appendTurn(serviceToken, run._id, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'phase',
@@ -1166,6 +1172,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     mutator.destroy();
     await fail(
       client,
+      serviceToken,
       run._id,
       turnIndex,
       run.preexistingProjectId ? 'project_attach_failed' : 'project_mint_failed',
@@ -1176,10 +1183,10 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
   }
 
   // -- Run the agent ---------------------------------------------------------
-  await client.updateRun(config.serviceToken, run._id, {
+  await client.updateRun(serviceToken, run._id, {
     currentPhase: 'agent_running',
   });
-  await client.appendTurn(config.serviceToken, run._id, {
+  await client.appendTurn(serviceToken, run._id, {
     turnIndex: turnIndex.next++,
     role: 'system',
     kind: 'phase',
@@ -1206,7 +1213,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     appRoots,
   });
   if (preread.readPaths.length > 0) {
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -1242,7 +1249,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       userMessage,
       source,
       client,
-      serviceToken: config.serviceToken,
+      serviceToken,
       runId: run._id,
       turnIndex,
       mutator,
@@ -1251,7 +1258,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       prChangedFiles: run.prChangedFiles,
     });
 
-    await client.appendTurn(config.serviceToken, run._id, {
+    await client.appendTurn(serviceToken, run._id, {
       turnIndex: turnIndex.next++,
       role: 'system',
       kind: 'phase',
@@ -1271,7 +1278,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       try {
         const renderOutcome = await runRenderCheckAndMaybeRefine({
           client,
-          serviceToken: config.serviceToken,
+          serviceToken,
           runId: run._id,
           run,
           turnIndex,
@@ -1296,7 +1303,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
           for (const f of failed) {
             try {
               await client.reportStateRenderErrorFromAgent(
-                config.serviceToken,
+                serviceToken,
                 run._id,
                 projectId,
                 f.stateId,
@@ -1316,7 +1323,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
       }
     }
 
-    await client.updateRun(config.serviceToken, run._id, {
+    await client.updateRun(serviceToken, run._id, {
       status: 'idle',
       currentPhase: result.cancelled ? 'cancelled' : 'agent_complete',
     });
@@ -1327,7 +1334,7 @@ async function processRun(client: ConvexClientWrapper, run: ClaimedRun): Promise
     });
   } catch (err) {
     log.errorWithCause('agent loop error', err, { runId: run._id });
-    await fail(client, run._id, turnIndex, 'agent_error', `Agent loop failed: ${String(err)}`);
+    await fail(client, serviceToken, run._id, turnIndex, 'agent_error', `Agent loop failed: ${String(err)}`);
   } finally {
     // Flush projects.body before destroying the doc: bodyJson() reads
     // from this.doc, so order matters. Fixes the Home list showing
@@ -1572,6 +1579,7 @@ function buildAutoRefinementText(
 
 async function fail(
   client: ConvexClientWrapper,
+  serviceToken: string,
   runId: ClaimedRun['_id'],
   turnIndex: { next: number },
   phase: string,
@@ -1582,13 +1590,13 @@ async function fail(
     runId,
     phase,
     writeStatus: () =>
-      client.updateRun(config.serviceToken, runId, {
+      client.updateRun(serviceToken, runId, {
         status: 'failed',
         currentPhase: phase,
         lastError: message,
       }),
     writeTranscript: () =>
-      client.appendTurn(config.serviceToken, runId, {
+      client.appendTurn(serviceToken, runId, {
         turnIndex: turnIndex.next++,
         role: 'system',
         kind: 'message',

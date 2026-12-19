@@ -24,7 +24,9 @@ import * as Y from 'yjs';
  *               frameBackground?, frameBorderColor?>
  *   (Live docs created before the rename may still carry a legacy
  *   `constraints` key in meta — frontend reads it as a fallback.)
- *   states: Y.Array<Y.Map<id, name, width?, height?, x?, y?, code: Y.Text>>
+ *   states: Y.Array<Y.Map<id, name, width?, height?, x?, y?, code: Y.Text,
+ *           codeChangedAt?, codeChangedBy?, codeSource?, listPosition?,
+ *           deletedAt?, deletedBy?, deletedBatch?>>
  *   transitions: Y.Array<Y.Map<id, fromStateId, toStateId, label>>
  *   snapshots: Y.Array<Y.Map<...>>  (immutable; data stored as plain JSON)
  *   comments: Y.Array<Y.Map<...>>
@@ -104,6 +106,8 @@ export interface Comment {
   /** Component edits in view when written, if written while previewing them
    *  (issue #164, decision 6). Mirror of `src/types/index.ts::Comment`. */
   previewComponents?: string[];
+  /** From an imported project folder. */
+  imported?: boolean;
 }
 
 export interface StickyNote {
@@ -140,6 +144,11 @@ export interface Project {
 export function getMeta(ydoc: Y.Doc): Y.Map<unknown> {
   return ydoc.getMap('meta');
 }
+/**
+ * Every frame, with those in Trash. To read the frames that people see, use
+ * `orderedFrames` or `findFrame`. `scripts/check-live-frame-guard.ts` fails on a
+ * read through here that does not give a reason.
+ */
 export function getStates(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
   return ydoc.getArray('states');
 }
@@ -160,6 +169,95 @@ export function getStickyNotes(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
 // clear pre-unification drafts. No new code writes here.
 export function getCanvasElements(ydoc: Y.Doc): Y.Array<Y.Map<unknown>> {
   return ydoc.getArray('canvasElements');
+}
+
+export type CodeSource = 'app' | 'file' | 'agent';
+
+/** Record who changed a frame's code, when and where. The newest change wins. */
+export function stampCode(
+  frame: Y.Map<unknown>,
+  by: { at: number; userId?: string; source: CodeSource },
+): void {
+  frame.set('codeChangedAt', by.at);
+  if (by.userId !== undefined) frame.set('codeChangedBy', by.userId);
+  else frame.delete('codeChangedBy');
+  frame.set('codeSource', by.source);
+}
+
+/**
+ * A deleted frame stays in the document with `deletedAt`, so a restore brings
+ * back the same frame, with any edit that arrived since.
+ */
+export function inTrash(frame: Y.Map<unknown>): boolean {
+  return frame.get('deletedAt') !== undefined;
+}
+
+/** `batchId` is the set it was deleted in, when its file was deleted on disk. */
+export function trashFrame(
+  frame: Y.Map<unknown>,
+  by: { at: number; userId?: string; batchId?: string },
+): void {
+  frame.set('deletedAt', by.at);
+  if (by.userId !== undefined) frame.set('deletedBy', by.userId);
+  else frame.delete('deletedBy');
+  if (by.batchId !== undefined) frame.set('deletedBatch', by.batchId);
+  else frame.delete('deletedBatch');
+}
+
+export function restoreFrame(frame: Y.Map<unknown>): void {
+  frame.delete('deletedAt');
+  frame.delete('deletedBy');
+  frame.delete('deletedBatch');
+}
+
+/** An entry of another type is a fault in the document, and must not stop a save. */
+const maps = (list: Y.Array<Y.Map<unknown>>) => list.toArray().filter((m) => m instanceof Y.Map);
+
+/**
+ * Live frames in the order that people see them. Moving a frame sets
+ * `listPosition` and leaves the frame where it is in the array, so an edit made
+ * at the same time is kept. A frame without one uses its place in the array.
+ */
+export function orderedFrames(ydoc: Y.Doc): Y.Map<unknown>[] {
+  // includes-trash: the place in the array counts every frame.
+  return maps(getStates(ydoc))
+    .map((frame, at) => ({ frame, at, position: (frame.get('listPosition') as number) ?? at }))
+    .filter(({ frame }) => !inTrash(frame))
+    .sort((a, b) => a.position - b.position || a.at - b.at)
+    .map(({ frame }) => frame);
+}
+
+/** Frames in Trash, the last deleted first. */
+export function trashedFrames(ydoc: Y.Doc): Y.Map<unknown>[] {
+  // includes-trash: these are the frames in Trash.
+  return maps(getStates(ydoc))
+    .filter(inTrash)
+    .sort((a, b) => Number(b.get('deletedAt')) - Number(a.get('deletedAt')));
+}
+
+/** The live frame with this ID. */
+export function findFrame(ydoc: Y.Doc, id: string): Y.Map<unknown> | null {
+  // includes-trash: filtered here.
+  return maps(getStates(ydoc)).find((m) => m.get('id') === id && !inTrash(m)) ?? null;
+}
+
+/** Transitions, without those that join a frame in Trash. They return with it. */
+export function visibleTransitions(ydoc: Y.Doc): Y.Map<unknown>[] {
+  const hidden = new Set(trashedFrames(ydoc).map((m) => m.get('id')));
+  return maps(getTransitions(ydoc))
+    .filter((t) => !hidden.has(t.get('fromStateId')) && !hidden.has(t.get('toStateId')));
+}
+
+export function frameOrder(ydoc: Y.Doc): string[] {
+  return orderedFrames(ydoc).map((m) => String(m.get('id')));
+}
+
+/** `ids` must name every live frame. */
+export function setFrameOrder(ydoc: Y.Doc, ids: string[]): void {
+  for (const frame of orderedFrames(ydoc)) {
+    const at = ids.indexOf(String(frame.get('id')));
+    if (at >= 0 && frame.get('listPosition') !== at) frame.set('listPosition', at);
+  }
 }
 
 export function stateMapFromPlain(state: State): Y.Map<unknown> {
@@ -237,6 +335,7 @@ export function commentMapFromPlain(c: Comment): Y.Map<unknown> {
   // Plain array, not a Y.Array: it is written once and never edited, so there
   // is nothing for two people to merge.
   if (c.previewComponents !== undefined) map.set('previewComponents', c.previewComponents);
+  if (c.imported !== undefined) map.set('imported', c.imported);
   return map;
 }
 
@@ -261,6 +360,7 @@ export function seedYDocFromProject(ydoc: Y.Doc, project: Project): void {
     if (project.frameBackground !== undefined) meta.set('frameBackground', project.frameBackground);
     if (project.frameBorderColor !== undefined) meta.set('frameBorderColor', project.frameBorderColor);
 
+    // includes-trash: the document is new, so nothing is in Trash.
     const states = getStates(ydoc);
     for (const s of project.states) states.push([stateMapFromPlain(s)]);
     const transitions = getTransitions(ydoc);

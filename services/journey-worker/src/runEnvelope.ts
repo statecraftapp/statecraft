@@ -53,7 +53,10 @@ export const RUN_TIMEOUT_MS: Record<RunKind, number> = {
 
 export interface TrackedRunOpts {
   client: ConvexClientWrapper;
+  /** The worker token. `failRun` takes it, so a run can be failed after its own token has gone. */
   serviceToken: string;
+  /** The run's own token, deleted when the processor has finished. */
+  runToken: string;
   kind: RunKind;
   runId: string;
   /** The claim's attempt. The failure write is fenced on it. */
@@ -65,7 +68,7 @@ export interface TrackedRunOpts {
  * Start a claimed run. Fire-and-forget: the poll loop must not block on it.
  */
 export function startTrackedRun(opts: TrackedRunOpts, work: () => Promise<void>): void {
-  const { client, serviceToken, kind, runId, attemptId, onDone } = opts;
+  const { client, serviceToken, runToken, kind, runId, attemptId, onDone } = opts;
   const timeoutMs = RUN_TIMEOUT_MS[kind];
 
   let settled = false;
@@ -89,6 +92,12 @@ export function startTrackedRun(opts: TrackedRunOpts, work: () => Promise<void>)
     }
   };
 
+  // The token expires by itself if this does not land.
+  const releaseToken = () =>
+    client.releaseRunToken(runToken).catch((err: unknown) => {
+      log.warn('could not delete the run token', { kind, runId, error: describeError(err) });
+    });
+
   const timer = setTimeout(() => {
     if (!settle()) return;
     log.error('run timed out', { kind, runId, timeoutMs });
@@ -96,6 +105,8 @@ export function startTrackedRun(opts: TrackedRunOpts, work: () => Promise<void>)
       `This run did not finish within ${Math.round(timeoutMs / MINUTE)} minutes, so Statecraft stopped it. Start a new run to try again.`,
       'timed_out',
     );
+    // The processor may still be running, and must not go on using the token.
+    void releaseToken();
   }, timeoutMs);
 
   void work()
@@ -112,5 +123,6 @@ export function startTrackedRun(opts: TrackedRunOpts, work: () => Promise<void>)
     })
     .finally(() => {
       settle();
+      void releaseToken();
     });
 }

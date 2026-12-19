@@ -17,6 +17,7 @@ export const ORIGIN_LOCAL = 'local';
 export function getMeta(doc: Y.Doc): Y.Map<unknown> {
   return doc.getMap('meta');
 }
+/** Every frame, with those in Trash. See `getStates` in convex/yjsSchema.ts. */
 export function getStates(doc: Y.Doc): Y.Array<Y.Map<unknown>> {
   return doc.getArray('states');
 }
@@ -38,6 +39,38 @@ export interface StateInput {
   // Set only by PR-review render children when this frame was built from a file
   // the PR changed. Presence == "changed in this PR"; `summary` is a one-line note.
   prChange?: { summary: string };
+}
+
+/** As `stampCode` in convex/yjsSchema.ts, for code that an agent run wrote. */
+export function stampAgentCode(frame: Y.Map<unknown>): Y.Map<unknown> {
+  frame.set('codeChangedAt', Date.now());
+  frame.set('codeSource', 'agent');
+  return frame;
+}
+
+/** As in convex/yjsSchema.ts. */
+export function inTrash(frame: Y.Map<unknown>): boolean {
+  return frame.get('deletedAt') !== undefined;
+}
+
+/** As `visibleTransitions` in convex/yjsSchema.ts. */
+export function visibleTransitions(doc: Y.Doc): Y.Map<unknown>[] {
+  // includes-trash: finds the frames in Trash.
+  const hidden = new Set(getStates(doc).toArray().filter(inTrash).map((m) => m.get('id')));
+  return getTransitions(doc)
+    .toArray()
+    .filter((t) => !hidden.has(t.get('fromStateId')) && !hidden.has(t.get('toStateId')));
+}
+
+/** As `orderedFrames` in convex/yjsSchema.ts. */
+export function orderedFrames(doc: Y.Doc): Y.Map<unknown>[] {
+  // includes-trash: the place in the array counts every frame.
+  return getStates(doc)
+    .toArray()
+    .map((frame, at) => ({ frame, at, position: (frame.get('listPosition') as number) ?? at }))
+    .filter(({ frame }) => !inTrash(frame))
+    .sort((a, b) => a.position - b.position || a.at - b.at)
+    .map(({ frame }) => frame);
 }
 
 export interface TransitionInput {

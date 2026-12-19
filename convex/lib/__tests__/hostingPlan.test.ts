@@ -6,11 +6,11 @@ import { planHosting } from '../hostingPlan';
 const user = 'user1' as Id<'users'>;
 const other = 'user2' as Id<'users'>;
 const row = (id: string, extra: Record<string, unknown> = {}) =>
-  ({ _id: id as Id<'designSystems'>, slug: id, createdBy: user, ...extra }) as Parameters<typeof planHosting>[0][number];
+  ({ _id: id as Id<'designSystems'>, workspaceId: 'ws1', slug: id, createdBy: user, ...extra }) as Parameters<typeof planHosting>[0][number];
 
 test('a design system with a clone is served, and one without is fetched', () => {
   const plan = planHosting([row('a', { manifestPath: 'packages/ui/statecraft.yaml' }), row('b')], new Set(['a']));
-  assert.deepEqual(plan.serve, [{ designSystemId: 'a', slug: 'a', manifestPath: 'packages/ui/statecraft.yaml' }]);
+  assert.deepEqual(plan.serve, [{ designSystemId: 'a', workspaceId: 'ws1', slug: 'a', manifestPath: 'packages/ui/statecraft.yaml' }]);
   assert.deepEqual(plan.queue, [{ designSystemId: 'b', requestedBy: user }]);
   assert.deepEqual(plan.connected, ['a', 'b']);
 });

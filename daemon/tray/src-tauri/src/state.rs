@@ -791,7 +791,7 @@ async fn bootstrap_team_server(state: &Arc<AppState>) -> Result<()> {
 }
 
 pub fn save_folder(folder: &std::path::Path) -> Result<()> {
-    statecraft_sync_core::settings::save_sync_folder(folder)
+    statecraft_sync_core::settings::choose_sync_folder(folder)
 }
 
 impl AppState {

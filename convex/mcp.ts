@@ -18,6 +18,7 @@ import { auth } from './auth';
 import { WAIT_FOR_USER_MS, WAIT_POLL_MS } from './agentRuns';
 import { throwAppError } from './lib/appErrors';
 import { agentTaskReply, MAX_INLINE_MCP_CHARS, pageInlineMcpText } from './lib/localAgentTask';
+import { getLiveProject, liveProjectsIn } from './lib/liveProject';
 
 const PROTOCOL_VERSIONS = ['2026-07-28', '2025-11-25', '2025-06-18', '2025-03-26'];
 const LIST_LIMIT = 50;
@@ -46,10 +47,7 @@ export const _listProjectsForUser = internalQuery({
     for (const m of memberships) {
       const ws = await ctx.db.get(m.workspaceId);
       if (!ws) continue;
-      const rows = await ctx.db
-        .query('projects')
-        .withIndex('by_workspace', (q) => q.eq('workspaceId', m.workspaceId))
-        .collect();
+      const rows = await liveProjectsIn(ctx, m.workspaceId);
       for (const r of rows) {
         // Component-editing and PR-preview projects are machinery, not the
         // user's work (Home hides them for the same reason).
@@ -76,7 +74,7 @@ export const _projectForUser = internalQuery({
   handler: async (ctx, { userId, projectId }) => {
     const id = ctx.db.normalizeId('projects', projectId);
     if (!id) return null;
-    const row = await ctx.db.get(id);
+    const row = await getLiveProject(ctx, id);
     if (!row) return null;
     try {
       await requireMembershipForUser(ctx, row.workspaceId, userId);
@@ -334,7 +332,7 @@ const TOOLS = [
   {
     name: 'delete_state',
     title: 'Delete a state',
-    description: 'Deletes a state and every transition into or out of it.',
+    description: 'Moves a state to Trash and hides every transition into or out of it. A person can restore it in the app.',
     inputSchema: {
       type: 'object',
       properties: { ...projectIdProp, stateId: { type: 'string', description: 'The state to delete.' } },

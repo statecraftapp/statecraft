@@ -119,10 +119,14 @@ build:
     WITH_CHROMIUM: "1"
 ```
 
-In Local mode, Trace uses the Google Chrome installed on the Mac.
+In Local mode, Trace uses the Google Chrome installed on your computer.
 
 ## Check a running server
 
+- The container must start as root. The server then runs the worker, the relay
+  and each workspace's builds as separate unprivileged users. It does not start
+  on a host that forces another user. `SECURITY.md` lists the users and the
+  setting that turns this check off.
 - The first account on the server opens **Server setup** (`/server`) after it
   signs in. Server admins also find it in the workspace menu. It shows which
   settings are set up, with the URLs to paste into GitHub, Google, GitLab and
@@ -132,8 +136,9 @@ In Local mode, Trace uses the Google Chrome installed on the Mac.
   address that does not point at it.
 - `/healthz` answers `ok` while the server accepts requests. Platforms use it to
   restart a stuck server.
-- `/healthz?deep=1` also checks the database, the worker that runs imports, and
-  the folder relay. It answers `503` and names the part that is down.
+- `/healthz?deep=1` also checks the database, the worker that runs imports, the
+  build runner and the folder relay. It answers `503` and names the part that is
+  down.
 
 ## Back up and upgrade
 
@@ -151,16 +156,36 @@ docker compose start statecraft
 
 On Railway, Render and Fly, use the platform's volume snapshots.
 
-The deploy files use the `ghcr.io/statecraftapp/statecraft:1` image, which moves
-to each 1.x release. To upgrade, back up, then pull the new image and restart
+The deploy files use the `ghcr.io/statecraftapp/statecraft:3` image, which moves
+to each 3.x release. To upgrade, back up, then pull the new image and restart
 (`docker compose pull && docker compose up -d`). The server updates its database
 on start.
 
+### Move from version 2 to version 3
+
+The `statecraft:2` image does not move to version 3. Your projects and accounts
+carry over.
+
+1. Back up the server.
+2. Change the image tag from `:2` to `:3` in your copy of the deploy file.
+3. Pull the new image and restart.
+4. Update the Mac app or command line tool on each computer.
+5. Reload any browser tabs that were open.
+
+Syncing pauses on each computer until it is updated. Files are not changed while
+syncing is paused.
+
+To go back to version 2, restore the backup. If you have no backup, first restore
+everything in Trash or delete it for good. Version 2 does not have Trash, so
+deleted frames come back and edits to deleted projects are not saved.
+
+### Move from version 1
+
+**Statecraft does not read a version 1 database.** A server moved from 1.x starts
+empty, with no accounts or projects. The 1.x database stays in `/data`, and the
+`statecraft:1` image can still open it. People who synced projects to their
+computers can [import the folders](../README.md#move-from-version-1).
+
 Read the [release notes](https://github.com/statecraftapp/statecraft/releases)
-before moving to a new release: **1.1.0** requires repositories to declare their
-package manager in `statecraft.yaml` (`install.packageManager`) or
-`package.json` (`packageManager`) instead of guessing from lockfiles, reads Node
-versions only from `node:` in `statecraft.yaml` (never `.nvmrc` or `engines`),
-and removes the `node-version` and `package-manager` inputs from the `publish`
-and `pr-review` GitHub Actions. To stay on one release, use its full tag, such
-as `ghcr.io/statecraftapp/statecraft:1.1.0`.
+before moving to a new release. To stay on one release, use its full tag, such
+as `ghcr.io/statecraftapp/statecraft:3.0.0`.

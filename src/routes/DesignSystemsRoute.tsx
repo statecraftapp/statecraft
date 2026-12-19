@@ -355,6 +355,14 @@ function CustomRowItem({
   // it a second time here tied this list to the YAML bodies.
   const parseStatus = customErrors.find((e) => e.id === row._id) ?? null;
 
+  const trashed = useQuery(
+    api.trash.list,
+    confirmKind === "delete" ? { workspaceId: row.workspaceId } : "skip",
+  );
+  const editsInTrash = (trashed ?? [])
+    .filter((p) => p.editsDesignSystem === row._id)
+    .map((p) => p.name);
+
   const closeConfirm = () => {
     if (deleting) return;
     setConfirmKind(null);
@@ -464,7 +472,14 @@ function CustomRowItem({
       {confirmKind === "delete" && (
         <ConfirmDangerModal
           title="Delete design system"
-          description={`Permanently removes "${row.name}" from this workspace. Projects referencing it must be removed first. This cannot be undone.`}
+          description={[
+            `Deletes "${row.name}" from this workspace for good.`,
+            "Delete the projects that use it first, including those in Trash.",
+            ...(editsInTrash.length > 0
+              ? [`Its component edits in Trash will also be deleted: ${editsInTrash.join(", ")}.`]
+              : []),
+            "You cannot undo this.",
+          ].join(" ")}
           confirmName={row.name}
           confirmLabel="Delete permanently"
           pendingLabel="Deleting…"
