@@ -353,9 +353,8 @@ export default defineSchema({
     // of how to write complex design systems in YAML. Users can still edit
     // the body to customize tokens/components in their own workspace.
     builtinKey: v.optional(v.string()),
-    // Provenance tag stamped at install time when a row is a dated clone of a
-    // gallery built-in (`installBuiltinTemplate` sets it to the template key,
-    // e.g. 'grommet'). Classification only, never used for adapter
+    // Where a row came from: 'plain-html', or the key of a template from the
+    // gallery that earlier versions had, such as 'grommet'. Classification only, never used for adapter
     // resolution (installs still resolve by row `_id`; this does not
     // reintroduce the `builtinKey` resolution path #157 removed). The
     // new-project DS picker keys off this to tell an installed clone

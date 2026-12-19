@@ -33,12 +33,12 @@ function pathBasename(p: string): string {
 export function ConnectAFolder({
   workspaceId,
   onBack,
-  onPickLibrary,
+  onUsePlainHtml,
   onStarted,
 }: {
   workspaceId: Id<'workspaces'>;
   onBack: () => void;
-  onPickLibrary?: () => void;
+  onUsePlainHtml?: () => void;
   onStarted: (runId: string) => void;
 }) {
   const create = useMutation(api.designSystemImports.create);
@@ -116,7 +116,7 @@ export function ConnectAFolder({
 
         <InlineAnthropicKeyGate
           workspaceId={workspaceId}
-          onPickLibrary={onPickLibrary}
+          onUsePlainHtml={onUsePlainHtml}
         />
 
         <Stack gap={4}>

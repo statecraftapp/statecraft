@@ -45,7 +45,7 @@ const RESOLVE_ERROR_HINTS: Array<{
         `This is the CJS→ESM conversion gap where dynamic re-exports are invisible to static analysis. ` +
         `Add the owning package to \`source.external\` in your YAML, then register an importmap entry for it ` +
         `in \`index.html\` with \`?exports=${m[1]}\` appended — esm.sh will synthesize the named export from ` +
-        `the default. (See \`convex/builtin/antDesign.ts\` for a working example.)`,
+        `the default.`,
     }),
   },
   {

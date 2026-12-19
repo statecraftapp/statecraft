@@ -13389,7 +13389,7 @@ const RESOLVE_ERROR_HINTS = [
     pattern: /doesn't provide an export named:\s*['"]?([\w$]+)['"]?/,
     build: (m) => ({
       title: `esm.sh cannot see a named export for \`${m[1]}\` on one of your transitive dependencies.`,
-      suggestion: `This is the CJS→ESM conversion gap where dynamic re-exports are invisible to static analysis. Add the owning package to \`source.external\` in your YAML, then register an importmap entry for it in \`index.html\` with \`?exports=${m[1]}\` appended — esm.sh will synthesize the named export from the default. (See \`convex/builtin/antDesign.ts\` for a working example.)`
+      suggestion: `This is the CJS→ESM conversion gap where dynamic re-exports are invisible to static analysis. Add the owning package to \`source.external\` in your YAML, then register an importmap entry for it in \`index.html\` with \`?exports=${m[1]}\` appended — esm.sh will synthesize the named export from the default.`
     })
   },
   {

@@ -19,8 +19,8 @@ import { buildFailureLabel } from '../components/buildFailureText';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
 // system, covering its status, a token fingerprint (colour / type / rhythm),
-// and the component catalog. The preview / tokens / catalog body is shared
-// with the gallery template preview via `DesignSystemDetailBody`. Editing
+// and the component catalog. The preview / tokens / catalog body is
+// `DesignSystemDetailBody`. Editing
 // still happens in the YAML editor, reached via the "Edit YAML" action (the
 // child `design-systems/$dsId/yaml` route).
 

@@ -19,6 +19,10 @@ To go back to version 2, restore a backup. If you have no backup, restore everyt
 - If a frame's code changed in a file and in the app, the newer change is kept. The other is in **Frame history**.
 - If a name, size, transition or sticky note changed in both, the app's version is kept. The file's version is in `_status.md`.
 
+## The template gallery is gone
+
+Statecraft comes with Plain HTML only. To use other components, [import your own design system](https://github.com/statecraftapp/statecraft#build-a-design-system-with-your-own-bundler). Design systems that are already in your workspace stay, and projects that use them still work. If you uninstall one, you cannot add it again.
+
 ## Before you upgrade from version 1
 
 This version starts with an empty database. It does not delete your version 1 data.

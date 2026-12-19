@@ -218,7 +218,7 @@ const TOOLS = [
     name: 'list_workspaces',
     title: 'List workspaces and design systems',
     description:
-      "Lists the user's Statecraft workspaces and the design systems installed in each. Use this before create_project. A workspace with no design system needs one: see list_libraries.",
+      "Lists the user's Statecraft workspaces and the design systems installed in each. Use this before create_project. A workspace with no design system needs one: call start_design_system_import, or ask the user to choose Start with plain HTML in Statecraft.",
     inputSchema: { type: 'object', properties: {} },
     annotations: READ_ONLY,
     ...READ,
@@ -236,30 +236,6 @@ const TOOLS = [
     },
     annotations: READ_ONLY,
     ...READ,
-  },
-  {
-    name: 'list_libraries',
-    title: 'List component libraries',
-    description:
-      'Lists the component libraries that can be installed into a workspace as its design system, for a user who has none. Install one with install_library.',
-    inputSchema: { type: 'object', properties: {} },
-    annotations: READ_ONLY,
-    ...READ,
-  },
-  {
-    name: 'install_library',
-    title: 'Install a component library',
-    description: 'Installs a component library from list_libraries into a workspace as a design system.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        workspaceId: { type: 'string', description: 'The workspace id, from list_workspaces.' },
-        key: { type: 'string', description: 'The library key, from list_libraries.' },
-      },
-      required: ['workspaceId', 'key'],
-    },
-    annotations: WRITES,
-    ...WRITE,
   },
   {
     name: 'create_project',
@@ -701,12 +677,6 @@ async function callTool(
     return { content: text(lines.length ? lines.join('\n') : 'The user has no workspaces.'), structuredContent: { workspaces } };
   }
 
-  if (name === 'list_libraries') {
-    const libraries = await ctx.runQuery(internal.designSystemGallery._listGalleryForMcp, {});
-    const lines = libraries.map((l) => `- ${l.name} (key ${l.key}, ${l.framework})${l.description ? `: ${l.description}` : ''}`);
-    return { content: text(lines.join('\n')), structuredContent: { libraries } };
-  }
-
   if (name === 'read_design_system') {
     const projectId = str(args.projectId);
     const r = await ctx.runAction(internal.mcpWrite.readDesignSystem, { userId: access.userId, projectId });
@@ -849,29 +819,6 @@ async function callTool(
       ? `Cleared ${r.cleared.length} pending component edit(s): ${r.cleared.join(', ')}.`
       : 'No pending component edits remained to clear.';
     return { content: text(summary), structuredContent: r };
-  }
-
-  if (name === 'install_library') {
-    const workspaceId = str(args.workspaceId);
-    const libraries = await ctx.runQuery(internal.designSystemGallery._listGalleryForMcp, {});
-    const lib = libraries.find((l) => l.key === str(args.key));
-    if (!lib) return toolError('No library with that key. Call list_libraries.');
-    const workspaces = await ctx.runQuery(internal.mcp._listWorkspacesForUser, { userId: access.userId });
-    const ws = workspaces.find((w) => w.workspaceId === workspaceId);
-    if (!ws) return toolError('No workspace with that id. Call list_workspaces.');
-    try {
-      const r = await ctx.runMutation(internal.designSystemGallery._installForUser, {
-        userId: access.userId,
-        workspaceId: ws.workspaceId,
-        key: lib.key,
-      });
-      return {
-        content: text(`Installed ${lib.name} in ${ws.name}. Its designSystemId is ${r._id}.`),
-        structuredContent: { designSystemId: r._id },
-      };
-    } catch {
-      return toolError('The library was not installed. The user must be an editor of the workspace.');
-    }
   }
 
   if (name === 'create_project') {
@@ -1195,7 +1142,7 @@ async function handle(ctx: ActionCtx, access: Access, msg: Rpc) {
           "Statecraft holds design projects: multi-screen journeys (states joined by transitions) built from the user's real design system.",
           'To change a project: list_projects, then read_design_system (the rules and the component catalog), then read_project, then commit_state and commit_transition. Use only components from the catalog.',
           'When commit_state returns errors, fix them and call it again. The editor shows every change live; give the user the editor_link if they want to watch. Call get_render_errors after changes.',
-          'For a new project: list_workspaces, then create_project with a workspace and one of its design systems. To import an existing flow from a repository into Statecraft, call journey_import_guide first. To import a repository\'s components as a design system, call start_design_system_import first and follow what it says. To continue an import, call resume_import with its runId. For handoff (implementation plans or production code), call read_handoff_context. To port visual component edits back into repository files, call list_pending_component_edits, update the component files, run check_local_design_system, and publish_local_design_system with clearPendingEdits: true. When a workspace has no design system yet and a component repository is checked out locally, prefer importing those components with start_design_system_import; use list_libraries and install_library only when no local repository is available. When the user asks you to carry out a Statecraft run by its runId, call read_run_task with it and follow what it says.',
+          'For a new project: list_workspaces, then create_project with a workspace and one of its design systems. To import an existing flow from a repository into Statecraft, call journey_import_guide first. To import a repository\'s components as a design system, call start_design_system_import first and follow what it says. To continue an import, call resume_import with its runId. For handoff (implementation plans or production code), call read_handoff_context. To port visual component edits back into repository files, call list_pending_component_edits, update the component files, run check_local_design_system, and publish_local_design_system with clearPendingEdits: true. When a workspace has no design system yet and a component repository is checked out locally, import those components with start_design_system_import. When no local repository is available, ask the user to open Statecraft and choose Start with plain HTML. When the user asks you to carry out a Statecraft run by its runId, call read_run_task with it and follow what it says.',
         ].join(' '),
       });
     }

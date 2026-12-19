@@ -267,8 +267,8 @@ stripped from your source.
 The workspace's YAML files in `<workspace-slug>/_design-systems/` define
 which components are in scope for every state. You can edit them in place to
 add components, change props, or tune tokens — the canvas picks up the
-change. Built-in systems (shadcn, Ant Design, Material UI, Radix, plain
-HTML) are **read-only** locally: the app rewrites them on workspace load.
+change. Systems listed as built-in are **read-only** locally: the app
+rewrites them.
 
 **Editing a `<slug>.yaml` changes *which* components are in scope, their
 catalog snippets, and their tokens — it does NOT change what a component

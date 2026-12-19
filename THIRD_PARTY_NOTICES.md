@@ -74,8 +74,7 @@ canvas build, and are not committed. React and ReactDOM are MIT, copyright
 Facebook, Inc. and its affiliates. React Router is MIT, copyright React
 Training LLC, Remix Software Inc. and Shopify Inc. wouter is under the Unlicense.
 
-Built-in design systems listed in `convex/builtin/` load their packages from
-`esm.sh` at runtime. Statecraft does not redistribute them.
+Design systems that name an npm package load it from `esm.sh` at runtime. Statecraft does not redistribute them.
 
 ## Full dependency lists
 

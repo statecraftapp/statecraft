@@ -29,11 +29,6 @@ import {
   writeDesignSystemBody,
 } from './lib/designSystemBodies';
 import { deletePreviewRowsFor } from './lib/pendingEdits';
-// Nothing here may import `./builtinDesignSystems`: it carries 1.58 MB of
-// built-in YAML, and Convex evaluates a module's whole import graph (against the
-// 1 s budget) before the first handler in it runs. That import was what timed
-// out `listForWorkspace`. The gallery functions that need the corpus live
-// in `convex/designSystemGallery.ts`.
 import { findBySlug, slugify } from './lib/designSystemNaming';
 import type { Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';

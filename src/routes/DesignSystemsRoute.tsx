@@ -3,7 +3,7 @@ import type { TranslatedError } from "../utils/errorMessages";
 import type { SharedBuildFailure } from "../../convex/lib/buildFailure";
 import type { DevServerNotice } from "../../convex/lib/devServerAccess";
 import { useMutation, useQuery } from "../../server/runtime/react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { AppShell } from "../components/AppShell";
@@ -141,16 +141,6 @@ export function DesignSystemsRoute() {
           actions={
             <>
               {!readOnly && (
-                <Button asChild>
-                  <Link
-                    to="/w/$workspaceId/design-systems/gallery"
-                    params={{ workspaceId: wsId }}
-                  >
-                    Browse gallery
-                  </Link>
-                </Button>
-              )}
-              {!readOnly && (
                 <ImportSourceMenuButton
                   label="Import"
                   variant="primary"
@@ -175,8 +165,8 @@ export function DesignSystemsRoute() {
                   Installed from gallery
                 </Text>
                 <Text as="p" size="sm" tone="secondary">
-                  Gallery-installed design systems stay in sync with the source
-                  YAML. Uninstall here or browse more via "Browse gallery" above.
+                  These design systems came from the template gallery, which is no
+                  longer available. If you uninstall one, you cannot add it again.
                 </Text>
               </Stack>
               <Stack>
@@ -492,7 +482,7 @@ function CustomRowItem({
       {confirmKind === "uninstall" && (
         <ConfirmDangerModal
           title={`Uninstall "${row.name}"?`}
-          description="Projects referencing it must be reassigned first. You can reinstall anytime from the gallery."
+          description="Projects referencing it must be reassigned first. You cannot add it again."
           confirmLabel="Uninstall"
           pendingLabel="Uninstalling…"
           pending={deleting}

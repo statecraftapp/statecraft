@@ -23,7 +23,7 @@ export function FirstUseShell({
   width = 560,
   children,
 }: {
-  /** Omit when the body carries its own — the library preview does. */
+  /** Omit when the body carries its own. */
   heading?: string;
   lede?: ReactNode;
   onBack?: () => void;

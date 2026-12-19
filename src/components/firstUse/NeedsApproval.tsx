@@ -14,16 +14,16 @@ import { Button, Card, Eyebrow, Row, Stack, Text } from '../../ui';
  * `/apps/<slug>/installations/new`, and not via Marketplace, so that is the link
  * in the message.
  *
- * The primary action is the library rather than the wait, because a first-use
+ * The primary action is plain HTML rather than the wait, because a first-use
  * flow ending in "check back in two days" delivers nothing.
  */
 export function NeedsApproval({
   onBack,
-  onPickLibrary,
+  onUsePlainHtml,
   onUsePublicRepo,
 }: {
   onBack: () => void;
-  onPickLibrary: () => void;
+  onUsePlainHtml: () => void;
   onUsePublicRepo: () => void;
 }) {
   const appMeta = useQuery(api.users.githubAppMeta);
@@ -89,8 +89,8 @@ export function NeedsApproval({
         <Stack gap={3}>
           <Eyebrow>While you wait</Eyebrow>
           <Row gap={2} wrap>
-            <Button variant="primary" onClick={onPickLibrary}>
-              Choose a library
+            <Button variant="primary" onClick={onUsePlainHtml}>
+              Start with plain HTML
             </Button>
             <Button onClick={onUsePublicRepo}>
               Use a public repository

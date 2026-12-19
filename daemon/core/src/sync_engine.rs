@@ -1363,6 +1363,23 @@ mod tests {
         ids.iter().map(|s| s.to_string()).collect()
     }
 
+    /// A deleted field whose delete was merged with an older one must be gone.
+    #[test]
+    fn every_delete_in_a_merged_update_is_applied() {
+        use yrs::{updates::decoder::Decode, Array, Doc, Map, Out, Transact, Update};
+        let bytes: Vec<u8> = "010507000701067374617465730128000700026964017701612100070003776173010001280007000964656c657465644174017d010107010203"
+            .as_bytes()
+            .chunks(2)
+            .map(|h| u8::from_str_radix(std::str::from_utf8(h).unwrap(), 16).unwrap())
+            .collect();
+        let doc = Doc::new();
+        doc.transact_mut().apply_update(Update::decode_v1(&bytes).unwrap()).unwrap();
+        let states = doc.get_or_insert_array("states");
+        let tx = doc.transact();
+        let Some(Out::YMap(frame)) = states.get(&tx, 0) else { panic!("the frame is missing") };
+        assert!(frame.get(&tx, "deletedAt").is_none());
+    }
+
     #[test]
     fn watermark_is_none_when_nothing_applied() {
         let metas = vec![meta("a", 1.0), meta("b", 2.0)];

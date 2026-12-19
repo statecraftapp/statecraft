@@ -19,14 +19,10 @@ import type {
 import type { SnapshotViewBody } from '../bridge/protocol';
 
 /**
- * A design-system pick made from the new-project onboarding window. `builtin`
- * keys come from the gallery (always React); `adapter` references a design
- * system already in the workspace (which may be Vue, triggering a framework
- * re-base).
+ * A design system from the workspace, picked in the new-project window. A Vue
+ * one re-bases the new project's framework.
  */
-export type OnboardingDsChoice =
-  | { kind: 'builtin'; key: string }
-  | { kind: 'adapter'; adapterId: string; framework: 'react' | 'vue' };
+export type OnboardingDsChoice = { adapterId: string; framework: 'react' | 'vue' };
 
 export interface ProjectContextType {
   projects: Project[];

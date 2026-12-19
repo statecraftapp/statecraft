@@ -1172,8 +1172,7 @@ canvas renders correctly without a frame wrapper.",
                 out,
                 "\n**Fix:** open `_design-systems/{}.yaml` and add a `components:` block. \
                  Each entry needs `label`, `tagName`, `category`, `snippet`, and an \
-                 optional `props` schema. See `_reference.md` for the schema and the \
-                 built-in design systems for examples (e.g. `_design-systems/shadcn.yaml`).",
+                 optional `props` schema. See `_reference.md` for the schema.",
                 slug,
             );
         }
