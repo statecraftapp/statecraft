@@ -153,9 +153,33 @@ function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {
     cwd: root,
     env: { ...process.env, PATH: cleanPath, PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1' },
   });
-  const expectedEsbuild = path.join(root, 'node_modules', '@esbuild', `${workerOs}-${workerCpu}`);
-  if (!fs.existsSync(expectedEsbuild)) {
-    throw new Error(`Expected target esbuild package missing after npm ci: ${expectedEsbuild}`);
+  // npm may nest esbuild under the package that needs it (for example
+  // node_modules/tsx/node_modules/@esbuild), so search every node_modules level.
+  const esbuildTarget = `${workerOs}-${workerCpu}`;
+  const findEsbuild = (dir) => {
+    const candidate = path.join(dir, '@esbuild', esbuildTarget);
+    if (fs.existsSync(candidate)) return candidate;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === '.bin') continue;
+      const pkgDirs = entry.name.startsWith('@')
+        ? fs.readdirSync(path.join(dir, entry.name), { withFileTypes: true })
+            .filter((e) => e.isDirectory())
+            .map((e) => path.join(dir, entry.name, e.name))
+        : [path.join(dir, entry.name)];
+      for (const pkgDir of pkgDirs) {
+        const nested = path.join(pkgDir, 'node_modules');
+        if (fs.existsSync(nested)) {
+          const found = findEsbuild(nested);
+          if (found) return found;
+        }
+      }
+    }
+    return null;
+  };
+  if (!findEsbuild(path.join(root, 'node_modules'))) {
+    throw new Error(
+      `Expected target esbuild package @esbuild/${esbuildTarget} missing under ${path.join(root, 'node_modules')} after npm ci`,
+    );
   }
   const finalizeModules = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
