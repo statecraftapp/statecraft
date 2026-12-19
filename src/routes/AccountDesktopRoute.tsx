@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useQuery } from 'convex/react';
+import { useQuery } from '../../server/runtime/react';
 import { UpdateIcon } from '@radix-ui/react-icons';
 import { api } from '../../convex/_generated/api';
 import { AccountLayout } from './AccountLayout';

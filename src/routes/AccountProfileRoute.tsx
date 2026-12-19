@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { runtimeConfig } from '../lib/runtimeConfig';
-import { useAction, useMutation, useQuery } from 'convex/react';
+import { useAction, useMutation, useQuery } from '../../server/runtime/react';
 import { useUnifiedSignOut } from '../lib/useUnifiedSignOut';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';

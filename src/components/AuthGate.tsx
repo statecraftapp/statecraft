@@ -1,6 +1,6 @@
 import { ReactNode, useEffect, useRef } from 'react'
-import { Authenticated, Unauthenticated, AuthLoading } from 'convex/react'
-import { useAuthActions } from '@convex-dev/auth/react'
+import { Authenticated, Unauthenticated, AuthLoading } from '../../server/runtime/react'
+import { useAuthActions } from '../../server/runtime/react'
 import { SignInScreen } from './SignInScreen'
 import { JoinSignIn } from './JoinSignIn'
 import { InviteSignIn } from './InviteSignIn'

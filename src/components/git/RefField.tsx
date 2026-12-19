@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useAction } from 'convex/react';
+import { useAction } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { parseRepoPath } from '../../../convex/lib/repoPath';

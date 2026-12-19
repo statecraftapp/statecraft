@@ -1,5 +1,5 @@
 import React from 'react';
-import { useQuery } from 'convex/react';
+import { useQuery } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import { useProject } from '../../store/ProjectContext';
 import { isDesktop } from '../../lib/desktop';

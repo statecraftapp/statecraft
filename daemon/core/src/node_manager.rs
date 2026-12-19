@@ -7,7 +7,12 @@
 //! `.node-version`, `volta.node` or `engines.node`: a repo's setup comes from
 //! `statecraft.yaml`, never from guesses about the repo's files.
 //!
-//! Statecraft never installs Node and never searches for a version manager.
+//! Statecraft never installs Node and never searches for a version manager,
+//! with one opt-in exception: when `STATECRAFT_NODE_AUTO_FETCH=1` (set by the
+//! team-server container image, where nobody can run an install command by
+//! hand) and `node.manager` is `volta` with an exact `major.minor.patch`
+//! version, a missing version is fetched with `volta fetch`, which downloads
+//! the official Node build without changing any default.
 //!
 //!   1. [`choose_node`] decides. With no `node:` block the running Node is
 //!      used. With one, the running Node is used when it is that version.
@@ -359,7 +364,36 @@ pub fn choose_node_for(install_cwd: &Path) -> Result<NodeChoice, NodeProblem> {
         return Ok(NodeChoice::Running);
     };
     let running = current_node_version(install_cwd);
-    choose_node(running.as_deref(), Some(&block), version_installed)
+    choose_node(running.as_deref(), Some(&block), |setting| {
+        let have = version_installed(setting)?;
+        if have || !auto_fetch_permitted(setting) {
+            return Ok(have);
+        }
+        fetch_version(setting)?;
+        version_installed(setting)
+    })
+}
+
+/// Opt-in on-demand fetch, for the container image only. See the module docs.
+fn auto_fetch_permitted(setting: &NodeSetting) -> bool {
+    std::env::var("STATECRAFT_NODE_AUTO_FETCH").is_ok_and(|v| v.trim() == "1")
+        && setting.manager == VersionManager::Volta
+        && is_full_version(&setting.version)
+}
+
+/// `volta fetch node@<version>`: downloads that exact version into the Volta
+/// home without making it anyone's default.
+fn fetch_version(setting: &NodeSetting) -> Result<(), String> {
+    let status = std::process::Command::new("volta")
+        .args(["fetch", &format!("node@{}", setting.version)])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| format!("`volta fetch` could not start: {e}"))?;
+    if !status.success() {
+        return Err(format!("`volta fetch node@{}` exited with {status}", setting.version));
+    }
+    Ok(())
 }
 
 /// Whether `corepack` runs under the Node [`build_command`] selects for

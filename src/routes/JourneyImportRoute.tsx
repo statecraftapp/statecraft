@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react';
 import { RunActivity } from '../components/runs/RunActivity';
 import { CodingAgentStatus } from '../components/runs/CodingAgentStatus';
 import { RunErrorNotice } from '../components/runs/RunErrorNotice';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation, useQuery } from '../../server/runtime/react';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';

@@ -15,7 +15,7 @@
 // kept accurate, and people act on a status.
 
 import { useState } from 'react'
-import { useMutation, useQuery } from 'convex/react'
+import { useMutation, useQuery } from '../../../server/runtime/react'
 import { api } from '../../../convex/_generated/api'
 import type { Id } from '../../../convex/_generated/dataModel'
 import { useErrorState } from '../../hooks/useErrorState'

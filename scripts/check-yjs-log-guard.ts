@@ -155,21 +155,55 @@ expectWindow('an unknown head is skipped like an oversized one', [m(undefined), 
   end: 3,
 });
 
-if (findings.length === 0 && helperProblems.length === 0 && windowProblems.length === 0) {
+// --- YDocRoomManager flush coverage -------------------------------------------
+// Live editor edits sit in the room manager's memory for a short flush window.
+// `server/entry.ts` flushes them before any RPC into a module that reads the
+// Yjs log; a reader module missing from that list would read stale content.
+// Scheduled-only modules (compaction, sweeps) run in-process and are exempt.
+const FLUSH_EXEMPT = new Set(['yjsCompaction', 'yjsLogSweep']);
+const entrySource = fs.readFileSync(path.join(REPO_ROOT, 'server/entry.ts'), 'utf8');
+const readerSetMatch = /YJS_LOG_READER_MODULES[^=]*=\s*new Set\(\[([\s\S]*?)\]\)/.exec(entrySource);
+const flushListed = new Set(
+  readerSetMatch ? [...readerSetMatch[1]!.matchAll(/'([^']+)'/g)].map((mm) => mm[1]!) : [],
+);
+const flushProblems: string[] = [];
+if (!readerSetMatch) {
+  flushProblems.push('server/entry.ts no longer declares YJS_LOG_READER_MODULES');
+}
+for (const file of walk(CONVEX_DIR)) {
+  const rel = path.relative(CONVEX_DIR, file);
+  if (rel.includes(path.sep) || isAllowed(rel)) continue; // top-level modules only
+  const mod = rel.replace(/\.ts$/, '');
+  if (FLUSH_EXEMPT.has(mod)) continue;
+  const src = fs.readFileSync(file, 'utf8');
+  if (/from '\.\/lib\/(yjsLog|yjsRunReads)'/.test(src) && !flushListed.has(mod)) {
+    flushProblems.push(
+      `convex/${rel} reads the Yjs log but is missing from YJS_LOG_READER_MODULES in server/entry.ts`,
+    );
+  }
+}
+
+if (
+  findings.length === 0 &&
+  helperProblems.length === 0 &&
+  windowProblems.length === 0 &&
+  flushProblems.length === 0
+) {
   console.log(
     'check-yjs-log-guard: ok — the yjs log tables are only touched through convex/lib/yjsLog.ts, ' +
-      'and findMergeWindow holds',
+      'findMergeWindow holds, and every log reader flushes live room edits first',
   );
   process.exit(0);
 }
 
 for (const p of helperProblems) console.error(`✗ ${p}`);
 for (const p of windowProblems) console.error(`✗ ${p}`);
+for (const p of flushProblems) console.error(`✗ ${p}`);
 for (const f of findings) {
   console.error(`✗ convex/${f.file}:${f.line}\n    ${f.text}\n    ${f.why}`);
 }
 console.error(
-  `\n${findings.length + helperProblems.length + windowProblems.length} problem(s). ` +
+  `\n${findings.length + helperProblems.length + windowProblems.length + flushProblems.length} problem(s). ` +
     'Route it through convex/lib/yjsLog.ts, or add the file to ALLOWED in scripts/check-yjs-log-guard.ts if it genuinely owns the raw rows.',
 );
 process.exit(1);

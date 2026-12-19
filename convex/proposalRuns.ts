@@ -16,7 +16,7 @@
 // mutations + Y.Doc reads) and `prReviewRuns.ts` (attemptId fencing +
 // mandatory-install gate). See .claude/docs/proposal.md.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';

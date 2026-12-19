@@ -3,7 +3,7 @@
 // Sends one email over SMTP. Runs in Node, because the default Convex runtime
 // cannot open a TCP connection. `sendMail` in email.ts calls this when the
 // server has SMTP_URL set.
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import nodemailer from 'nodemailer';
 import { internalAction } from './_generated/server';
 import { throwAppError } from './lib/appErrors';

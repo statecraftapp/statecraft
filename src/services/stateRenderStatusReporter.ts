@@ -12,7 +12,7 @@
 // project switch.
 
 import { useEffect, useRef } from 'react';
-import { useConvex } from 'convex/react';
+import { useConvex } from '../../server/runtime/react';
 import type { Id } from '../../convex/_generated/dataModel';
 import { api } from '../../convex/_generated/api';
 import {

@@ -510,10 +510,21 @@ async function managerHasVersion(manager: VersionManagerName, version: string, c
     return listed(res.stdout, `v${version}`);
   }
   if (manager === 'volta') {
-    const res = await spawnAndCollect('volta', ['list', 'node', '--format', 'plain'], cwd, 30_000);
-    if (res.kind === 'spawn_failed') return { error: `\`volta list\` could not start: ${res.message}` };
-    if (res.kind !== 'ok' || res.exitCode !== 0) return { error: '`volta list` failed' };
-    return listed(res.stdout, `node@${version}`);
+    const listVolta = async (): Promise<boolean | { error: string }> => {
+      const res = await spawnAndCollect('volta', ['list', 'node', '--format', 'plain'], cwd, 30_000);
+      if (res.kind === 'spawn_failed') return { error: `\`volta list\` could not start: ${res.message}` };
+      if (res.kind !== 'ok' || res.exitCode !== 0) return { error: '`volta list` failed' };
+      return listed(res.stdout, `node@${version}`);
+    };
+    const have = await listVolta();
+    // Opt-in for the team-server container image only, where nobody can run
+    // an install command by hand: fetch an exact pinned version on demand.
+    // `volta fetch` downloads it without changing any default.
+    if (have === false && process.env.STATECRAFT_NODE_AUTO_FETCH === '1' && /^\d+\.\d+\.\d+$/.test(version)) {
+      const fetched = await spawnAndCollect('volta', ['fetch', `node@${version}`], cwd, 300_000);
+      if (fetched.kind === 'ok' && fetched.exitCode === 0) return listVolta();
+    }
+    return have;
   }
   const script = `${NVM_LOAD} || exit 3; nvm which ${shellQuote(version)} >/dev/null 2>&1`;
   const res = await spawnAndCollect('bash', ['-c', script], cwd, 30_000);

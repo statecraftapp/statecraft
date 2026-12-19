@@ -7,7 +7,7 @@ import {
   useParams,
 } from '@tanstack/react-router';
 import { runtimeConfig } from './lib/runtimeConfig';
-import { useQuery } from 'convex/react';
+import { useQuery } from '../server/runtime/react';
 import { api } from '../convex/_generated/api';
 import type { Id } from '../convex/_generated/dataModel';
 import { ProjectProvider } from './store/ProjectContext';

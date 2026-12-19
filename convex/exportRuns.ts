@@ -17,7 +17,7 @@
 // than in the token. Copy-from-precedent of journeyImports.ts + prReviewRuns.ts
 // + proposalRuns.ts (issue #208).
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { getFunctionName } from 'convex/server';
+import { getFunctionName } from '../../../server/runtime/server';
 import type { ActionCtx, QueryCtx } from '../../_generated/server';
 import type { Id } from '../../_generated/dataModel';
 import { findServerInstallationForOwner, resolveRepoCredential } from '../gitCredential';

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useAction, useMutation, useQuery } from 'convex/react';
+import { useAction, useMutation, useQuery } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { ErrorBanner } from '../ErrorBanner';

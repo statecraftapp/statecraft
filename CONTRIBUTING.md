@@ -2,10 +2,8 @@
 
 ## What you need
 
-- Node.js 22 or later, on an even-numbered major version (22, 24 or 26). The
-  Convex backend refuses odd-numbered versions for its Node actions.
+- Node.js 22.13 or later (22.13+, 24 or 26), for built-in `node:sqlite`.
 - Rust (stable), for the `statecraft` CLI, the sync daemon and the desktop app.
-- `unzip`, to unpack the Convex backend on first start.
 - macOS or Linux. The desktop app builds on macOS only.
 
 ## Run from source
@@ -35,8 +33,7 @@ npm run local         # runs the backend, worker, relay and editor
 ```
 
 Open the editor at <http://editor.localhost:6310>. Data is kept in
-`~/.statecraft/local/`. The first start downloads the Convex backend (about
-60 MB) from GitHub.
+`~/.statecraft/local/`.
 
 ### Work on the editor with hot reload
 
@@ -59,18 +56,15 @@ npm run dev          # editor, http://127.0.0.1:4200
 npm run dev:canvas   # the canvas iframe bundle
 ```
 
-### Regenerate Convex types
+### Regenerate backend types
 
-After you change anything in `convex/`:
+After changing exported functions or schema in `convex/`:
 
 ```sh
 node scripts/local/codegen.mjs
 ```
 
-This regenerates `convex/_generated/` against a throwaway local backend.
-
-Never point codegen or `convex dev` at a shared deployment. Pushing functions
-to a deployment replaces the functions that are already there.
+This regenerates `convex/_generated/` offline in under 50 ms.
 
 ## Check your change
 

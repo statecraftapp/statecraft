@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import type { TranslatedError } from "../utils/errorMessages";
 import type { SharedBuildFailure } from "../../convex/lib/buildFailure";
 import type { DevServerNotice } from "../../convex/lib/devServerAccess";
-import { useMutation, useQuery } from "convex/react";
+import { useMutation, useQuery } from "../../server/runtime/react";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";

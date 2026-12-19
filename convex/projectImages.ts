@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalQuery, mutation, query, type QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { auth } from './auth';

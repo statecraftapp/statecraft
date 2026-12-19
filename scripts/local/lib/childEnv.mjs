@@ -16,6 +16,8 @@ export const INHERITED_ENV = [
   'PLAYWRIGHT_BROWSERS_PATH',
   // Set by the Docker image, so messages can name its build arguments.
   'STATECRAFT_DOCKER_IMAGE',
+  // Set by the Docker image: builds may fetch an exact pinned Node via Volta.
+  'STATECRAFT_NODE_AUTO_FETCH',
   // Set by a parent that already enriched PATH, so `statecraft sync` skips
   // the login-shell probe on every restart.
   'STATECRAFT_PATH_ENRICHED',

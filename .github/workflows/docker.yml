@@ -20,6 +20,7 @@ on:
       - 'tsconfig*.json'
       - 'src/**'
       - 'public/**'
+      - 'server/**'
       - 'convex/**'
       - 'scripts/**'
       - 'services/**'

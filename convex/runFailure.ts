@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internal } from './_generated/api';
 import { internalMutation, type MutationCtx } from './_generated/server';
 import { CANCEL_REQUESTED, isTerminal, isWorkerHeld, type RunDoc } from './lib/runs';

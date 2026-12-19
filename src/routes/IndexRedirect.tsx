@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation, useQuery } from '../../server/runtime/react';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import { runtimeConfig } from '../lib/runtimeConfig';

@@ -7,8 +7,8 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { useMutation } from 'convex/react';
-import { useAuthToken } from '@convex-dev/auth/react';
+import { useMutation } from '../../server/runtime/react';
+import { useAuthToken } from '../../server/runtime/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { useProject } from './ProjectContext';

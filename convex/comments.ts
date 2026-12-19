@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { action, internalQuery } from './_generated/server';
 import { internal } from './_generated/api';
 import { auth } from './auth';

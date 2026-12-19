@@ -1,4 +1,4 @@
-import { ConvexProvider } from 'convex/react';
+import { ConvexProvider } from '../../server/runtime/react';
 import {
   createRootRoute,
   createRoute,

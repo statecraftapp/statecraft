@@ -27,7 +27,7 @@
 // The MCP tools themselves are in `mcp.ts`. The CLI's local tools call the
 // public mutations at the end of this file.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';

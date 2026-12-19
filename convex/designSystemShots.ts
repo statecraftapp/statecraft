@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { mutation, query } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import type { MutationCtx } from './_generated/server';

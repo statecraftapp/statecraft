@@ -20,7 +20,7 @@
 // All fields here are optional, so adding them to a table's existing
 // `v.object({...})` validates every stored row unchanged.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 
 export const gitRepoSourceFields = {
   // Set only for kind: 'git'. Canonical host: `host`, `host:port`,

@@ -1,6 +1,6 @@
 import { FormEvent, ReactNode, useEffect, useRef, useState } from 'react'
-import { useAuthActions } from '@convex-dev/auth/react'
-import { useQuery } from 'convex/react'
+import { useAuthActions } from '../../server/runtime/react'
+import { useQuery } from '../../server/runtime/react'
 import { api } from '../../convex/_generated/api'
 import { isDesktop } from '../lib/desktop'
 import { GithubMark } from './icons/HostMarks'

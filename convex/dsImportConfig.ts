@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 
 // Single source of truth for the DS-import agent's `proposedConfig` field set.
 //

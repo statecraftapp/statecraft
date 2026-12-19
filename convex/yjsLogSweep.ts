@@ -8,7 +8,7 @@
 // single mutation. Before issue #266 that made a project too big to open also
 // too big to delete or rebase.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalMutation } from './_generated/server';
 import { internal } from './_generated/api';
 import { sweepOrphanBodies } from './lib/yjsLog';

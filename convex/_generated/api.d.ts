@@ -1,11 +1,7 @@
 /* eslint-disable */
 /**
- * Generated `api` utility.
- *
- * THIS CODE IS AUTOMATICALLY GENERATED.
- *
- * To regenerate, run `npx convex dev`.
- * @module
+ * Generated `api` utility for the MIT Statecraft backend runtime.
+ * Regenerate via `node scripts/local/codegen.mjs`.
  */
 
 import type * as activity from "../activity.js";
@@ -50,6 +46,7 @@ import type * as builtin_plainHtml from "../builtin/plainHtml.js";
 import type * as builtin_radixUi from "../builtin/radixUi.js";
 import type * as builtin_shadcn from "../builtin/shadcn.js";
 import type * as builtinDesignSystems from "../builtinDesignSystems.js";
+import type * as builtinGalleryMeta_generated from "../builtinGalleryMeta.generated.js";
 import type * as comments from "../comments.js";
 import type * as componentEdits from "../componentEdits.js";
 import type * as componentImports from "../componentImports.js";
@@ -82,6 +79,7 @@ import type * as lib_anthropicModel from "../lib/anthropicModel.js";
 import type * as lib_appErrors from "../lib/appErrors.js";
 import type * as lib_appUrl from "../lib/appUrl.js";
 import type * as lib_attemptId from "../lib/attemptId.js";
+import type * as lib_buildFailure from "../lib/buildFailure.js";
 import type * as lib_bundlePeers from "../lib/bundlePeers.js";
 import type * as lib_componentNaming from "../lib/componentNaming.js";
 import type * as lib_connectedFolder from "../lib/connectedFolder.js";
@@ -103,11 +101,14 @@ import type * as lib_githubApp from "../lib/githubApp.js";
 import type * as lib_handoffImages from "../lib/handoffImages.js";
 import type * as lib_hostingPlan from "../lib/hostingPlan.js";
 import type * as lib_localAgentTask from "../lib/localAgentTask.js";
+import type * as lib_memberBuildFailures from "../lib/memberBuildFailures.js";
 import type * as lib_oauthState from "../lib/oauthState.js";
 import type * as lib_operatorLimits from "../lib/operatorLimits.js";
 import type * as lib_outboundRun from "../lib/outboundRun.js";
+import type * as lib_packageExports from "../lib/packageExports.js";
 import type * as lib_pendingEdits from "../lib/pendingEdits.js";
 import type * as lib_prReviewChildSource from "../lib/prReviewChildSource.js";
+import type * as lib_prReviewEphemeral from "../lib/prReviewEphemeral.js";
 import type * as lib_prReviewKey from "../lib/prReviewKey.js";
 import type * as lib_providerUrls from "../lib/providerUrls.js";
 import type * as lib_refAdvertisement from "../lib/refAdvertisement.js";
@@ -148,6 +149,7 @@ import type * as repoUpdates from "../repoUpdates.js";
 import type * as runFailure from "../runFailure.js";
 import type * as runFields from "../runFields.js";
 import type * as runSweep from "../runSweep.js";
+import type * as schema from "../schema.js";
 import type * as serverPeople from "../serverPeople.js";
 import type * as serverSetup from "../serverSetup.js";
 import type * as serviceTokens from "../serviceTokens.js";
@@ -170,7 +172,7 @@ import type {
   ApiFromModules,
   FilterApi,
   FunctionReference,
-} from "convex/server";
+} from "../../server/runtime/server.js";
 
 declare const fullApi: ApiFromModules<{
   activity: typeof activity;
@@ -215,6 +217,7 @@ declare const fullApi: ApiFromModules<{
   "builtin/radixUi": typeof builtin_radixUi;
   "builtin/shadcn": typeof builtin_shadcn;
   builtinDesignSystems: typeof builtinDesignSystems;
+  "builtinGalleryMeta.generated": typeof builtinGalleryMeta_generated;
   comments: typeof comments;
   componentEdits: typeof componentEdits;
   componentImports: typeof componentImports;
@@ -247,6 +250,7 @@ declare const fullApi: ApiFromModules<{
   "lib/appErrors": typeof lib_appErrors;
   "lib/appUrl": typeof lib_appUrl;
   "lib/attemptId": typeof lib_attemptId;
+  "lib/buildFailure": typeof lib_buildFailure;
   "lib/bundlePeers": typeof lib_bundlePeers;
   "lib/componentNaming": typeof lib_componentNaming;
   "lib/connectedFolder": typeof lib_connectedFolder;
@@ -268,11 +272,14 @@ declare const fullApi: ApiFromModules<{
   "lib/handoffImages": typeof lib_handoffImages;
   "lib/hostingPlan": typeof lib_hostingPlan;
   "lib/localAgentTask": typeof lib_localAgentTask;
+  "lib/memberBuildFailures": typeof lib_memberBuildFailures;
   "lib/oauthState": typeof lib_oauthState;
   "lib/operatorLimits": typeof lib_operatorLimits;
   "lib/outboundRun": typeof lib_outboundRun;
+  "lib/packageExports": typeof lib_packageExports;
   "lib/pendingEdits": typeof lib_pendingEdits;
   "lib/prReviewChildSource": typeof lib_prReviewChildSource;
+  "lib/prReviewEphemeral": typeof lib_prReviewEphemeral;
   "lib/prReviewKey": typeof lib_prReviewKey;
   "lib/providerUrls": typeof lib_providerUrls;
   "lib/refAdvertisement": typeof lib_refAdvertisement;
@@ -313,6 +320,7 @@ declare const fullApi: ApiFromModules<{
   runFailure: typeof runFailure;
   runFields: typeof runFields;
   runSweep: typeof runSweep;
+  schema: typeof schema;
   serverPeople: typeof serverPeople;
   serverSetup: typeof serverSetup;
   serviceTokens: typeof serviceTokens;
@@ -332,32 +340,14 @@ declare const fullApi: ApiFromModules<{
   yjsUpdates: typeof yjsUpdates;
 }>;
 
-/**
- * A utility for referencing Convex functions in your app's public API.
- *
- * Usage:
- * ```js
- * const myFunctionReference = api.myModule.myFunction;
- * ```
- */
 export declare const api: FilterApi<
   typeof fullApi,
   FunctionReference<any, "public">
 >;
 
-/**
- * A utility for referencing Convex functions in your app's internal API.
- *
- * Usage:
- * ```js
- * const myFunctionReference = internal.myModule.myFunction;
- * ```
- */
 export declare const internal: FilterApi<
   typeof fullApi,
   FunctionReference<any, "internal">
 >;
 
-export declare const components: {
-  rateLimiter: import("@convex-dev/rate-limiter/_generated/component.js").ComponentApi<"rateLimiter">;
-};
+export declare const components: Record<string, any>;

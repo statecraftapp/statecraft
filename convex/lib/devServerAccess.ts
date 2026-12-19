@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../../server/runtime/values';
 import type { Doc } from '../_generated/dataModel';
 import { cleanBuildDetail, cleanBuildError, cleanSharedText } from './buildFailure';
 // Signed paths to design systems' dev servers on a team server.

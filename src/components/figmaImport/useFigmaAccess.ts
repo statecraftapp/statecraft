@@ -1,4 +1,4 @@
-import { useQuery } from 'convex/react';
+import { useQuery } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 
 // Whether this server can import from Figma (`convex/lib/figmaAccess.ts`).

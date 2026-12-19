@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useAction } from 'convex/react';
+import { useAction } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';

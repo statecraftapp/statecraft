@@ -1,5 +1,5 @@
-import { httpRouter } from 'convex/server';
-import { ConvexError } from 'convex/values';
+import { httpRouter } from '../server/runtime/server';
+import { ConvexError } from '../server/runtime/values';
 import { httpAction } from './_generated/server';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';

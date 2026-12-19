@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { bundlePeerUrls } from './lib/bundlePeers';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { readYjsBytesByIds, readYjsMetasForProject } from './lib/yjsLog';

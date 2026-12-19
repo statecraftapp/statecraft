@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { useQuery } from 'convex/react'
+import { useQuery } from '../../server/runtime/react'
 import { api } from '../../convex/_generated/api'
 import { SignInScreen } from './SignInScreen'
 import { rememberAutoAccept } from '../lib/inviteLinks'

@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { useQuery } from 'convex/react';
+import { useQuery } from '../../../server/runtime/react';
 import { GlobeIcon, LaptopIcon } from '@radix-ui/react-icons';
 import { api } from '../../../convex/_generated/api';
 import { canImportFolder, folderImportPlace } from '../../lib/folderImport';

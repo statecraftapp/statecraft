@@ -24,7 +24,7 @@
 // Element ids (`data-pid`) are not added here: the editor backfills them when
 // it mounts a project, which the journey worker already relies on.
 import * as Y from 'yjs';
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalAction, internalMutation, internalQuery } from './_generated/server';
 import type { ActionCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';

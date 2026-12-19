@@ -43,13 +43,10 @@ Statecraft runs locally on your computer or on a self-hosted server you run for
 your team. There is no hosted service, no account to create, and no extra API
 key required on your own machine.
 
-Statecraft's own code is under the MIT licence. It stores projects in the
-source-available [Convex backend](https://github.com/get-convex/convex-backend)
-(FSL-1.1-Apache-2.0; see [`THIRD_PARTY_NOTICES.md`](./THIRD_PARTY_NOTICES.md)),
-running on your own machine or server. The first time you start Statecraft, it
-downloads a pinned release of the backend from GitHub and checks its SHA-256
-hash before running it. Statecraft turns off the backend's usage reporting, so
-it sends nothing to Convex.
+Statecraft's own code is under the MIT licence. Projects and files are stored
+locally in SQLite (via Node's built-in `node:sqlite`) and plain files on disk,
+running on your own machine or server with no external telemetry or phone-home
+connections.
 
 ## How Statecraft compares
 
@@ -178,8 +175,7 @@ drag `Statecraft.app` to `Applications` and open it.
    ln -sf ~/.local/statecraft/statecraft ~/.local/bin/statecraft
    ```
 
-2. Start Statecraft locally from any folder (needs Node.js 22, 24 or 26, and
-   `unzip`):
+1. Start Statecraft locally from any folder (needs Node.js 22.13+, 24 or 26):
 
    ```sh
    statecraft local start

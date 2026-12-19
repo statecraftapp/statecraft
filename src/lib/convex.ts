@@ -1,4 +1,4 @@
-import { ConvexReactClient } from 'convex/react'
+import { ConvexReactClient } from '../../server/runtime/react'
 import { runtimeConfig } from './runtimeConfig'
 
 const url = runtimeConfig().convexUrl

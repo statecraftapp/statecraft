@@ -15,7 +15,7 @@
 // the right place for that weight. Keep it that way: nothing in this file should
 // be imported by `designSystems.ts`.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import { hasMembership, requireMembership, requireMembershipForUser } from './workspaces';

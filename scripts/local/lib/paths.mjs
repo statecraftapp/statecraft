@@ -13,7 +13,7 @@ export function layout(dataDir) {
     secrets: path.join(dataDir, 'secrets.json'),
     state: path.join(dataDir, 'stack.json'),
     convexDir: path.join(dataDir, 'convex'),
-    sqlite: path.join(dataDir, 'convex', 'convex_local_backend.sqlite3'),
+    sqlite: path.join(dataDir, 'convex', 'statecraft.sqlite3'),
     storage: path.join(dataDir, 'convex', 'storage'),
     binDir: path.join(dataDir, 'bin'),
     logs: path.join(dataDir, 'logs'),

@@ -16,7 +16,7 @@
 //   page cannot read either.
 
 import { internalMutation } from './_generated/server';
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { throwAppError } from './lib/appErrors';
 
 export const LOCAL_USER_EMAIL = 'you@statecraft.local';

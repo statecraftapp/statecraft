@@ -30,6 +30,7 @@ use tracing::{info, warn};
 use crate::agent_docs::{ds_reference_md, ds_status_md_with_dev_servers, write_if_changed};
 use crate::convex_client::{
     ConvexHttpClient, DesignSystemMeta, DesignSystemStatus, LastBuild, PublishedBundle,
+    QueryWakeSubscription,
 };
 use crate::locks::lock_recover;
 use crate::live_source::build_loop;
@@ -406,14 +407,32 @@ impl WorkspaceSyncEngine {
             }
         });
 
-        // Poll loop with exponential back-off (mirrors SyncEngine).
+        // Reactive WebSocket wakeup (`WS /api/sync`) for `<20ms` design-system
+        // metadata/YAML updates, paired with exponential HTTP poll fallback.
+        let ds_wake = Arc::new(Notify::new());
+        engine.client.spawn_query_wake_listener(
+            vec![QueryWakeSubscription {
+                path: "designSystems:listMetaForWorkspace".to_string(),
+                args: serde_json::json!({ "workspaceId": engine.workspace_id }),
+                wake: Arc::clone(&ds_wake),
+            }],
+            Arc::clone(&stop_notify),
+        );
+
+        // Poll loop with reactive WS wakeup + exponential back-off (mirrors SyncEngine).
         let poll_engine = Arc::clone(&engine);
+        let ds_wake_for_poll = Arc::clone(&ds_wake);
         tokio::spawn(async move {
             let mut interval_ms: u64 = POLL_MIN_MS;
             let mut empty_streak: u32 = 0;
             loop {
                 tokio::select! {
-                    _ = sleep(Duration::from_millis(interval_ms)) => {
+                    _ = async {
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(interval_ms)) => {}
+                            _ = ds_wake_for_poll.notified() => {}
+                        }
+                    } => {
                         match poll_engine.pull_and_apply().await {
                             Ok(true) => {
                                 interval_ms = POLL_MIN_MS;

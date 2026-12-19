@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useAction } from 'convex/react';
+import { useAction } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import { useErrorState } from '../../hooks/useErrorState';
 import { desktopAppLink } from '../../lib/desktop';

@@ -12,7 +12,7 @@
 // "a host, a path, and maybe a token", the same line `repoIngest/git.ts` draws
 // on the worker side.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { action } from './_generated/server';
 import { internal } from './_generated/api';
 import { fetchRefs, type AdvertisedRef, type RefFetchError, type RefsResult } from './lib/refAdvertisement';

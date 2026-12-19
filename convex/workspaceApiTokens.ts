@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { mutation, query } from './_generated/server';
 import { requireMembership } from './workspaces';
 import { throwAppError } from './lib/appErrors';

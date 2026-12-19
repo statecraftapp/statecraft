@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { useAction, useQuery } from 'convex/react';
+import { useAction, useQuery } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import type { RepoComboboxEntry } from './RepoCombobox';
 

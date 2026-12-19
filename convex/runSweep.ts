@@ -18,7 +18,7 @@
 // ends a held row, so after `MAX_HELD_PASSES` the sweep deletes whatever is
 // left: no worker is running it.
 
-import { v, type Infer } from 'convex/values';
+import { v, type Infer } from '../server/runtime/values';
 import { internalMutation, type MutationCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';

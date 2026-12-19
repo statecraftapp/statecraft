@@ -13,8 +13,8 @@
 // linking still treat the address as unproved.
 //
 // It also holds changing your own password, from Account > Profile.
-import { v } from 'convex/values';
-import { modifyAccountCredentials, retrieveAccount } from '@convex-dev/auth/server';
+import { v } from '../server/runtime/values';
+import { invalidateSessions, modifyAccountCredentials, retrieveAccount } from '../server/auth/index';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery } from './_generated/server';
 import { auth } from './auth';
@@ -34,9 +34,10 @@ export const exemptNewAccount = internalMutation({
   args: { email: v.string() },
   handler: async (ctx, { email }) => {
     if (emailConfigured()) return;
+    const normalized = email.trim().toLowerCase();
     const account = await ctx.db
       .query('authAccounts')
-      .withIndex('providerAndAccountId', (q) => q.eq('provider', 'password').eq('providerAccountId', email))
+      .withIndex('providerAndAccountId', (q) => q.eq('provider', 'password').eq('providerAccountId', normalized))
       .unique();
     if (account) await exempt(ctx, account);
   },
@@ -63,11 +64,12 @@ export const _myPasswordAccount = internalQuery({
   handler: async (ctx) => {
     const userId = await auth.getUserId(ctx);
     if (!userId) return null;
+    const sessionId = await auth.getSessionId(ctx);
     const account = await ctx.db
       .query('authAccounts')
       .withIndex('userIdAndProvider', (q) => q.eq('userId', userId).eq('provider', 'password'))
       .unique();
-    return account ? { userId, email: account.providerAccountId } : null;
+    return account ? { userId, sessionId, email: account.providerAccountId } : null;
   },
 });
 
@@ -82,9 +84,17 @@ export const changePassword = action({
     }
     try {
       await retrieveAccount(ctx, { provider: 'password', account: { id: mine.email, secret: currentPassword } });
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/TooManyFailedAttempts/.test(msg)) {
+        throwAppError('RATE_LIMIT', { message: 'Too many failed password attempts. Try again later.' });
+      }
       throwAppError('VALIDATION', { message: 'Your current password is incorrect.' });
     }
     await modifyAccountCredentials(ctx, { provider: 'password', account: { id: mine.email, secret: newPassword } });
+    await invalidateSessions(ctx, {
+      userId: mine.userId,
+      ...(mine.sessionId ? { except: [mine.sessionId] } : {}),
+    });
   },
 });

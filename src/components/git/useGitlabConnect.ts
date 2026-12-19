@@ -1,4 +1,4 @@
-import { useAction } from 'convex/react';
+import { useAction } from '../../../server/runtime/react';
 import { useState } from 'react';
 import { api } from '../../../convex/_generated/api';
 import { useErrorState } from '../../hooks/useErrorState';

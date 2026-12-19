@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useMutation } from 'convex/react';
+import { useMutation } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { InlineAnthropicKeyGate } from '../account/InlineAnthropicKeyGate';

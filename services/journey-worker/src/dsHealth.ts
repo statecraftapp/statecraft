@@ -7,8 +7,8 @@
 
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import type { ConvexHttpClient } from 'convex/browser';
-import type { FunctionReturnType } from 'convex/server';
+import type { ConvexHttpClient } from '../../../server/runtime/browserClient.js';
+import type { FunctionReturnType } from '../../../server/runtime/server.js';
 import { api } from '../../../convex/_generated/api.js';
 import { buildChildEnv } from './childEnv.js';
 import { pickLastJsonLine } from './dsImport/processPublishRun.js';

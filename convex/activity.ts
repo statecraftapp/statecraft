@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { query } from './_generated/server';
 import { hasMembership } from './workspaces';
 import { resolveImageUrl } from './users';

@@ -13,7 +13,7 @@
 // Nothing updates on its own. The worker only acts on a request.
 
 import { planHosting } from './lib/hostingPlan';
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internal } from './_generated/api';
 import { action, internalQuery, mutation, query } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';

@@ -19,7 +19,9 @@ use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::Encode;
 use yrs::{merge_updates_v1, Array, Doc, ReadTxn, StateVector, Transact, Update};
 
-use crate::convex_client::{ConvexHttpClient, StateRenderParseErrorPayload, UpdateMeta};
+use crate::convex_client::{
+    ConvexHttpClient, QueryWakeSubscription, StateRenderParseErrorPayload, UpdateMeta,
+};
 use crate::locks::lock_recover;
 use crate::serializer::{
     adopt_orphans_from_disk, apply_meta_from_disk, apply_state_code_from_disk,
@@ -65,15 +67,10 @@ const ECHO_WINDOW_MS: u64 = 800;
 // daemonsForWorkspace) stays lit. The park tier stops this loop for idle
 // projects.
 const PRESENCE_PING_MS: u64 = 45_000;
-// Max byte budget for a single `yjsUpdates:append`. Update bytes land inline
-// in a Convex document (`v.bytes()`), which is hard-capped at ~1 MiB; we stay
-// well under that, even after the wire's base64 inflation, so a burst of
-// edits splits across several rows instead of being fused into one oversized
-// append that Convex rejects (and which the flush loop used to silently drop).
-// Budgeted against the sum of the individual update lengths, a safe upper
-// bound on the merged size (a merge only ever dedups). A single state's update
-// is always far smaller, which is why one-by-one edits always worked.
-const MAX_APPEND_BYTES: usize = 512 * 1024;
+// Max byte budget for a single `yjsUpdates:append`. With the MIT SQLite engine
+// unconstrained by a 1 MiB document ceiling, batches up to 8 MiB flush in a
+// single append (paired with `MAX_ROW_BYTES = 12 MiB` in `convex/lib/yjsLog.ts`).
+const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
 // Flush-retry backstop cadence. The flush loop only runs when the observer
 // pokes it on a doc change, so a swallowed append failure with no later edit
 // would never retry. This timer re-pokes while `pending` is non-empty,
@@ -146,27 +143,17 @@ pub struct SyncEngine {
     /// Seeded to "now" at construction so a freshly-started engine has its
     /// full startup window before it can park.
     last_activity: Arc<AtomicU64>,
-    /// Has a pull ever delivered **every** row Convex listed for this project?
-    ///
-    /// Not a convenience flag — it is what separates "this project has no such
-    /// state" from "I haven't downloaded that state yet", and the daemon used
-    /// to treat those as the same thing. `pull_and_apply` can under-deliver
-    /// silently: `getBytes` drops ids from a batch when it would exceed the
-    /// server's read budget (`convex/lib/yjsLog.ts`), and the client note in
-    /// `convex_client.rs` says those rows are simply re-requested next poll.
-    /// That is true for the long-running loop and false for `start`, which
-    /// pulls once and then runs the disk→doc rebuild.
-    ///
-    /// With the doc short of history, `apply_states_order_from_disk` sees
-    /// `_order.json` listing states the doc lacks, concludes they are new, and
-    /// re-creates them — **reusing the ids it read off disk**. The result is a
-    /// second CRDT copy of every state under the same logical id, which is how
-    /// 47 projects came to hold everything twice on 2026-09-09.
-    ///
-    /// So: no rebuild from disk and no full-state push until this is true. The
-    /// cost is stated rather than hidden — a project whose log will not fully
-    /// fetch stops picking up folder edits, and `_status.md` has to say so.
     hydrated: Arc<AtomicBool>,
+    yjs_room_active: Arc<AtomicBool>,
+    yjs_room_tx: mpsc::Sender<Vec<u8>>,
+    /// The Yjs log generation (oldest row id) this doc was built from. Sent
+    /// with appends and room auth, so the server can refuse a doc built before
+    /// a reset (`rebaseFramework`).
+    generation: Arc<Mutex<Option<String>>>,
+    /// Set once the log has been reset under this engine. The doc holds the
+    /// old content and must never be merged again: syncing stops and the
+    /// daemon restarts the engine (see [`SyncEngine::needs_restart`]).
+    generation_stale: Arc<AtomicBool>,
 }
 
 /// Milliseconds since the Unix epoch (`0` if the clock is before it).
@@ -287,6 +274,10 @@ impl SyncEngine {
         let (disk_tx, mut disk_rx) = mpsc::channel::<()>(32);
         let (validate_tx, mut validate_rx) = mpsc::channel::<()>(32);
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
+        let (yjs_room_tx, yjs_room_rx) = mpsc::channel::<Vec<u8>>(64);
+        let yjs_room_active = Arc::new(AtomicBool::new(false));
+        let generation: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let generation_stale = Arc::new(AtomicBool::new(false));
 
         // Hook the doc's update observer to batch outgoing updates and
         // schedule disk writes.
@@ -368,6 +359,10 @@ impl SyncEngine {
             last_pushed_parse: Arc::new(Mutex::new(HashMap::new())),
             last_activity: Arc::clone(&last_activity),
             hydrated: Arc::new(AtomicBool::new(false)),
+            yjs_room_active: Arc::clone(&yjs_room_active),
+            yjs_room_tx,
+            generation: Arc::clone(&generation),
+            generation_stale: Arc::clone(&generation_stale),
         });
         // The flush-retry backstop (spawned below) re-pokes the flush loop
         // while `pending` is non-empty, so clone a sender for it before the
@@ -561,57 +556,97 @@ impl SyncEngine {
             }
         });
 
-        // Poll loop with exponential back-off. Idle polls still touch the
-        // server (for reactivity if WebSocket isn't in use), but after a few
-        // consecutive empty rounds the interval doubles up to POLL_MAX_MS so
-        // we don't keep hammering Convex for projects no one is editing.
+        // Native binary Yjs room stream (`WS /api/yjs/<project_id>`): exchanges
+        // raw Yjs v1 state-vector diffs (`0x01`) and updates (`0x02`) in `<5ms`
+        // without base64 JSON encoding.
+        engine.client.spawn_yjs_room_client(
+            engine.project_id.clone(),
+            engine.client_id.clone(),
+            Arc::clone(&engine.doc),
+            ORIGIN_REMOTE,
+            Arc::clone(&engine.yjs_room_active),
+            Arc::clone(&engine.generation),
+            Arc::clone(&engine.generation_stale),
+            yjs_room_rx,
+            Arc::clone(&engine.stop_notify),
+        );
+
+        // Reactive WebSocket wakeup listener (`WS /api/sync`) using the constant-size
+        // (~48-byte) `yjsUpdates:latestWatermarkForProject` query (zero `O(N²)`
+        // traffic amplification) + `stateRenderStatus:listForProject`.
+        let yjs_wake = Arc::new(Notify::new());
+        let runtime_wake = Arc::new(Notify::new());
+        engine.client.spawn_query_wake_listener(
+            vec![
+                QueryWakeSubscription {
+                    path: "yjsUpdates:latestWatermarkForProject".to_string(),
+                    args: serde_json::json!({
+                        "projectId": engine.project_id,
+                    }),
+                    wake: Arc::clone(&yjs_wake),
+                },
+                QueryWakeSubscription {
+                    path: "stateRenderStatus:listForProject".to_string(),
+                    args: serde_json::json!({
+                        "projectId": engine.project_id,
+                    }),
+                    wake: Arc::clone(&runtime_wake),
+                },
+            ],
+            Arc::clone(&engine.stop_notify),
+        );
+
+        // Poll loop with reactive WS wakeup + exponential HTTP back-off fallback.
+        // While the binary Yjs room WS is live, skip redundant 2s HTTP polls and
+        // run `pull_and_apply` only on explicit watermark wakeups (e.g. external
+        // server-side `mcpWrite` / worker mutations) or slow safety backstop.
         let poll_engine = Arc::clone(&engine);
+        let yjs_wake_for_poll = Arc::clone(&yjs_wake);
         tokio::spawn(async move {
             let mut interval_ms: u64 = POLL_MIN_MS;
             let mut empty_streak: u32 = 0;
             loop {
-                // F5: a parked project polls only on the slow wake cadence.
-                // This is the one loop that keeps touching Convex while parked:
-                // a remote row applied here bumps `last_activity` (via the
-                // observer) and un-parks the engine, at which point the reset
-                // below drops back to POLL_MIN_MS.
-                let effective_interval = if poll_engine.is_parked() {
+                let room_live = poll_engine.yjs_room_active.load(Ordering::Relaxed);
+                let effective_interval = if poll_engine.is_parked() || room_live {
                     PARK_POLL_MS
                 } else {
                     interval_ms
                 };
+                let woke_by_ws;
                 tokio::select! {
-                    _ = sleep(Duration::from_millis(effective_interval)) => {
-                        match poll_engine.pull_and_apply(false).await {
-                            Ok(true) => {
-                                // Reset on any applied row so we react
-                                // immediately to bursts of activity.
-                                interval_ms = POLL_MIN_MS;
-                                empty_streak = 0;
+                    w = async {
+                        tokio::select! {
+                            _ = sleep(Duration::from_millis(effective_interval)) => false,
+                            _ = yjs_wake_for_poll.notified() => true,
+                        }
+                    } => { woke_by_ws = w; }
+                    _ = stop_rx.recv() => { info!("[sync:{}] stop", poll_engine.project_id); break; }
+                }
+                if room_live && !woke_by_ws {
+                    continue;
+                }
+                match poll_engine.pull_and_apply(false).await {
+                    Ok(true) => {
+                        interval_ms = POLL_MIN_MS;
+                        empty_streak = 0;
+                    }
+                    Ok(false) => {
+                        empty_streak = empty_streak.saturating_add(1);
+                        if empty_streak >= BACKOFF_AFTER_EMPTY {
+                            let next = (interval_ms.saturating_mul(2)).min(POLL_MAX_MS);
+                            if next != interval_ms {
+                                tracing::debug!(
+                                    "[sync:{}] idle, backing off poll {}ms → {}ms",
+                                    poll_engine.project_id, interval_ms, next
+                                );
                             }
-                            Ok(false) => {
-                                empty_streak = empty_streak.saturating_add(1);
-                                if empty_streak >= BACKOFF_AFTER_EMPTY {
-                                    let next = (interval_ms.saturating_mul(2)).min(POLL_MAX_MS);
-                                    if next != interval_ms {
-                                        tracing::debug!(
-                                            "[sync:{}] idle, backing off poll {}ms → {}ms",
-                                            poll_engine.project_id, interval_ms, next
-                                        );
-                                    }
-                                    interval_ms = next;
-                                }
-                            }
-                            Err(err) => {
-                                warn!("[sync:{}] poll error: {err:#}", poll_engine.project_id);
-                                // Treat errors like empty: don't hammer a
-                                // broken endpoint harder than we would a
-                                // quiet one.
-                                empty_streak = empty_streak.saturating_add(1);
-                            }
+                            interval_ms = next;
                         }
                     }
-                    _ = stop_rx.recv() => { info!("[sync:{}] stop", poll_engine.project_id); break; }
+                    Err(err) => {
+                        warn!("[sync:{}] poll error: {err:#}", poll_engine.project_id);
+                        empty_streak = empty_streak.saturating_add(1);
+                    }
                 }
             }
         });
@@ -720,16 +755,21 @@ impl SyncEngine {
         // (presence freshness is driven separately by the attendance loop).
         let runtime_engine = Arc::clone(&engine);
         let validate_tx_for_runtime = validate_tx.clone();
+        let runtime_wake_for_poll = Arc::clone(&runtime_wake);
         tokio::spawn(async move {
+            let stop = runtime_engine.stop_notify.notified();
+            tokio::pin!(stop);
             let mut interval_ms: u64 = RUNTIME_POLL_MIN_MS;
             let mut quiet_streak: u32 = 0;
             loop {
-                sleep(Duration::from_millis(interval_ms)).await;
-                // F5: pause runtime-status polling while parked. Canvas runtime
-                // errors only matter when someone has the project open, and an
-                // untouched project has no live canvas. Resumes on the next
-                // tick once the engine un-parks.
-                if runtime_engine.is_parked() {
+                let woke_by_ws = tokio::select! {
+                    _ = &mut stop => break,
+                    _ = sleep(Duration::from_millis(interval_ms)) => false,
+                    _ = runtime_wake_for_poll.notified() => true,
+                };
+                // F5: pause timer-based runtime-status polling while parked,
+                // unless an explicit reactive WS invalidation just arrived.
+                if runtime_engine.is_parked() && !woke_by_ws {
                     continue;
                 }
                 match runtime_engine.poll_runtime_status().await {
@@ -1030,7 +1070,26 @@ impl SyncEngine {
     /// Re-applying is an idempotent CRDT no-op and uses ORIGIN_REMOTE, which
     /// the observer ignores, so it never re-flushes.
     async fn pull_and_apply(&self, apply_own: bool) -> Result<bool> {
+        if self.needs_restart() {
+            return Ok(false);
+        }
         let since = *lock_recover(&self.last_creation_time);
+        // An incremental pull would apply a reseeded log on top of the old
+        // doc. Check the generation first; a full pull (no `since`) learns it
+        // from the oldest row below.
+        if since.is_some() {
+            if let Some(current) = self.client.yjs_generation(&self.project_id).await? {
+                let known = lock_recover(&self.generation).clone();
+                match known {
+                    Some(g) if g != current => {
+                        self.mark_generation_stale();
+                        return Ok(false);
+                    }
+                    None => *lock_recover(&self.generation) = Some(current),
+                    _ => {}
+                }
+            }
+        }
         let mut metas = self
             .client
             .list_yjs_update_ids(&self.project_id, since)
@@ -1043,6 +1102,20 @@ impl SyncEngine {
                 .partial_cmp(&b.creation_time)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        if since.is_none() {
+            if let Some(first) = metas.first() {
+                let mut gen = lock_recover(&self.generation);
+                match gen.as_deref() {
+                    Some(g) if g != first.id => {
+                        drop(gen);
+                        self.mark_generation_stale();
+                        return Ok(false);
+                    }
+                    None => *gen = Some(first.id.clone()),
+                    _ => {}
+                }
+            }
+        }
 
         let to_fetch: Vec<String> = {
             let applied = lock_recover(&self.applied_ids);
@@ -1158,6 +1231,25 @@ impl SyncEngine {
         self.hydrated.load(Ordering::Relaxed)
     }
 
+    /// True once the project's Yjs log has been reset under this engine (for
+    /// example by a framework rebase). The doc holds content from before the
+    /// reset, so the engine has stopped syncing; the daemon restarts it, which
+    /// rebuilds the doc from the current log and rewrites the folder.
+    pub fn needs_restart(&self) -> bool {
+        self.generation_stale.load(Ordering::Relaxed)
+    }
+
+    fn mark_generation_stale(&self) {
+        if !self.generation_stale.swap(true, Ordering::Relaxed) {
+            self.yjs_room_active.store(false, Ordering::Relaxed);
+            info!(
+                "[sync:{}] the project's history was reset on the server; \
+                 restarting sync to rebuild this folder from the new history",
+                self.project_id,
+            );
+        }
+    }
+
     /// Pull once, now, outside the poll loop's cadence.
     ///
     /// The poll backs off to `POLL_MAX_MS` and a parked project stretches to
@@ -1207,6 +1299,11 @@ impl SyncEngine {
     /// safe to keep and merge on the next pass.
     async fn flush_pending(&self) -> Result<()> {
         loop {
+            // After a reset nothing from this doc may be sent; the engine is
+            // about to be restarted, which discards `pending` with the doc.
+            if self.needs_restart() {
+                return Ok(());
+            }
             // Form the next size-bounded batch from the front of `pending`,
             // without draining (so a failed append loses nothing).
             let (merged, batch_len) = {
@@ -1230,7 +1327,19 @@ impl SyncEngine {
             // project with eight sync-authored states reported "(1 states)".
             // Cheap to read here — we already hold the doc — and the append's
             // handler already has the project row loaded, so the patch is free.
+            // Fast-path: stream raw binary update directly over `WS /api/yjs/<project_id>`
+            // when the room socket is authenticated and open (zero base64 HTTP RPC).
+            if self.yjs_room_active.load(Ordering::Relaxed)
+                && self.yjs_room_tx.try_send(merged.clone()).is_ok()
+            {
+                let mut p = lock_pending(&self.pending, &self.flush_failures);
+                let drop_n = batch_len.min(p.len());
+                p.drain(0..drop_n);
+                continue;
+            }
+
             let (states_count, transitions_count) = doc_counts(&self.doc);
+            let generation = lock_recover(&self.generation).clone();
 
             tracing::debug!("[flush] appending {} bytes to Convex", merged.len());
             match self
@@ -1241,6 +1350,7 @@ impl SyncEngine {
                     &merged,
                     states_count,
                     transitions_count,
+                    generation.as_deref(),
                 )
                 .await
             {
@@ -1252,6 +1362,10 @@ impl SyncEngine {
                     let mut p = lock_pending(&self.pending, &self.flush_failures);
                     let drop_n = batch_len.min(p.len());
                     p.drain(0..drop_n);
+                }
+                Err(err) if format!("{err:#}").contains("stale-generation") => {
+                    self.mark_generation_stale();
+                    return Ok(());
                 }
                 Err(err) => {
                     self.flush_failures.fetch_add(1, Ordering::Relaxed);
@@ -1284,6 +1398,14 @@ impl SyncEngine {
     /// any rejection surface — splitting a single state blob would need
     /// `_storage` externalization, out of scope here.
     pub async fn push_full_state(&self) -> Result<()> {
+        if self.needs_restart() {
+            bail!(
+                "Refusing to push {}: the project's history was reset on the server, so \
+                 this machine's copy is out of date. Sync is restarting to fetch the new \
+                 history.",
+                self.project_id,
+            );
+        }
         if !self.is_hydrated() {
             bail!(
                 "Refusing to push {}: this machine has not finished downloading the \
@@ -1306,6 +1428,7 @@ impl SyncEngine {
                 full_state.len(),
             );
         }
+        let generation = lock_recover(&self.generation).clone();
         self.client
             .append_yjs_update(
                 &self.project_id,
@@ -1313,6 +1436,7 @@ impl SyncEngine {
                 &full_state,
                 states_count,
                 transitions_count,
+                generation.as_deref(),
             )
             .await?;
         self.flush_failures.store(0, Ordering::Relaxed);

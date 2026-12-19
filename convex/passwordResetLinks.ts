@@ -7,8 +7,8 @@
 // A link works once and for 24 hours. Making a new one replaces the old one.
 // Only a hash of the token is stored, so a copy of the database cannot be
 // used to reset anyone's password.
-import { v } from 'convex/values';
-import { invalidateSessions, modifyAccountCredentials } from '@convex-dev/auth/server';
+import { v } from '../server/runtime/values';
+import { invalidateSessions, modifyAccountCredentials } from '../server/auth/index';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { action, internalMutation, internalQuery, query, type MutationCtx, type QueryCtx } from './_generated/server';

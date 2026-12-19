@@ -5,8 +5,8 @@
 // `guardedFetch` and writes back what it found. The result holds no token, and
 // nothing here logs one.
 
-import { ConvexClient, type ConvexHttpClient } from 'convex/browser';
-import type { FunctionReturnType } from 'convex/server';
+import { ConvexClient, type ConvexHttpClient } from '../../../../server/runtime/browserClient.js';
+import type { FunctionReturnType } from '../../../../server/runtime/server.js';
 import WebSocket from 'ws';
 import { api } from '../../../../convex/_generated/api.js';
 import {

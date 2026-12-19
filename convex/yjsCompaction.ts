@@ -34,7 +34,7 @@
 // Convex mutations are serializable transactions, so no reader ever observes an
 // intermediate state within a merge.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import * as Y from 'yjs';
 import { internalMutation } from './_generated/server';
 import { internal } from './_generated/api';

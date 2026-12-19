@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { StorageReader } from 'convex/server';
+import type { StorageReader } from '../../../server/runtime/server';
 import { bundleAssetUrlBuilder, bundleUrlsForWorker } from '../bundlePeers';
 import type { Id } from '../../_generated/dataModel';
 

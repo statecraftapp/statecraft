@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ConvexError } from 'convex/values';
+import { ConvexError } from '../../../server/runtime/values';
 import { repoSourceFromUrl, scpToSshUrl } from '../repoUrl';
 
 function rejects(url: string, from: 'manifest' | 'connect' = 'connect'): string {

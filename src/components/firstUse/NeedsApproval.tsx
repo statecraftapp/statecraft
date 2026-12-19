@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useQuery } from 'convex/react';
+import { useQuery } from '../../../server/runtime/react';
 import { api } from '../../../convex/_generated/api';
 import { FirstUseShell } from './FirstUseShell';
 import { Button, Card, Eyebrow, Row, Stack, Text } from '../../ui';

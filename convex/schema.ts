@@ -1,6 +1,6 @@
-import { defineSchema, defineTable } from 'convex/server';
-import { v } from 'convex/values';
-import { authTables } from '@convex-dev/auth/server';
+import { defineSchema, defineTable } from '../server/runtime/server';
+import { v } from '../server/runtime/values';
+import { authTables } from '../server/auth/index';
 import { gitRepoSourceFields } from './repoSourceFields';
 import { runsTableValidator, runTurnFields } from './runFields';
 

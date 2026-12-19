@@ -1,4 +1,4 @@
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalMutation, mutation, query } from './_generated/server';
 import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';

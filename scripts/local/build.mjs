@@ -1,30 +1,24 @@
 #!/usr/bin/env node
 // Builds `dist-local/`, everything `stack.mjs` needs to run Statecraft on one
-// machine with no source tree, no Convex CLI and no network after the first
-// backend download:
+// machine or a team server with no source tree and no external database download:
 //
 //   editor/              vite build, with no deployment URL baked in
 //   canvas/              vite build of the cross-origin canvas
-//   functions/push.json  the Convex deploy, recorded as a push request
+//   backend/backend.mjs  the MIT Statecraft SQLite + HTTP/WS backend, bundled
 //   worker/              services/journey-worker plus the shared files it imports
 //   relay/relay.mjs      services/relay, bundled
 //   stack.mjs            the launcher, bundled with its dependencies
 //   exit-with-parent.mjs preloaded into the worker and relay
-//   backend.lock.json    the pinned backend binary and its digests
 //   manifest.json        version + functionsHash
 //
 // Usage: node scripts/local/build.mjs [--out DIR] [--from DIR] [--os OS] [--cpu CPU] [--skip-web] [--skip-worker]
-import { execFileSync, spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build as esbuild } from 'esbuild';
-import { issueAdminKey } from './lib/adminKey.mjs';
-import { ensureBackendBinary } from './lib/backendBinary.mjs';
-import { waitForBackend } from './lib/convexApi.mjs';
+import { generateConvexBindings } from '../../server/runtime/codegen.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repo = path.resolve(here, '../..');
@@ -79,17 +73,6 @@ function blankViteEnv() {
   return env;
 }
 
-function freePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-  });
-}
-
 async function buildWeb() {
   const env = blankViteEnv();
   step('Building the design-system bundles the canvas ships with');
@@ -103,66 +86,32 @@ async function buildWeb() {
   });
 }
 
-// `convex deploy --write-push-request` records the exact request the CLI would
-// send, then stops. It has to be recorded against an EMPTY backend: against
-// one that already holds the code, the CLI sends only hashes of unchanged
-// modules, and replaying that on a fresh install fails with "Failed to
-// download source package".
-async function buildFunctions() {
-  step('Recording the Convex deploy');
-  const lock = JSON.parse(fs.readFileSync(path.join(here, 'backend.lock.json'), 'utf8'));
-  const cacheBin = path.join(os.homedir(), '.statecraft', 'local', 'bin');
-  const exe = await ensureBackendBinary(cacheBin, lock, (m) => process.stderr.write(`${m}\n`));
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'statecraft-functions-'));
-  const secret = randomBytes(32).toString('hex');
-  const port = await freePort();
-  const sitePort = await freePort();
-  const backend = spawn(
-    exe,
-    [
-      '--interface', '127.0.0.1',
-      '--port', String(port),
-      '--site-proxy-port', String(sitePort),
-      '--instance-name', 'statecraft-build',
-      '--instance-secret', secret,
-      '--local-storage', path.join(tmp, 'storage'),
-      '--disable-beacon',
-      path.join(tmp, 'db.sqlite3'),
-    ],
-    { cwd: tmp, stdio: 'ignore' },
-  );
-  try {
-    const url = `http://127.0.0.1:${port}`;
-    await waitForBackend(url);
-    const adminKey = issueAdminKey('statecraft-build', secret);
-    fs.mkdirSync(path.join(out, 'functions'), { recursive: true });
-    const target = path.join(out, 'functions', 'push');
-    // CONVEX_DEPLOYMENT from .env.local would point the CLI at a developer's own
-    // deployment. --url/--admin-key must be the only target it sees.
-    // Set to empty rather than deleted: the CLI loads .env.local itself, and
-    // dotenv only fills keys that are absent.
-    const env = { ...process.env, CONVEX_DEPLOYMENT: '' };
-    run('npx', ['convex', 'deploy', '--url', url, '--admin-key', adminKey, '-y', '--typecheck', 'disable', '--write-push-request', target], {
-      env,
-    });
-    const file = `${target}.json`;
-    const request = JSON.parse(fs.readFileSync(file, 'utf8'));
-    // The recorded key belongs to the throwaway backend. The launcher fills in
-    // its own.
-    request.adminKey = '';
-    const body = JSON.stringify(request);
-    fs.writeFileSync(file, body);
-    return createHash('sha256').update(body).digest('hex');
-  } finally {
-    backend.kill('SIGTERM');
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+async function buildBackend() {
+  step('Generating backend bindings and bundling the MIT SQLite runtime');
+  generateConvexBindings(repo);
+  const outfile = path.join(out, 'backend', 'backend.mjs');
+  fs.mkdirSync(path.dirname(outfile), { recursive: true });
+  await esbuild({
+    entryPoints: [path.join(repo, 'server/entry.ts')],
+    outfile,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node22',
+    external: ['node:sqlite', 'bufferutil', 'utf-8-validate'],
+    banner: {
+      js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url); if (typeof process !== 'undefined' && process.versions?.node) { Object.defineProperty(globalThis, 'localStorage', { value: undefined, configurable: true, writable: true }); }",
+    },
+    logLevel: 'warning',
+  });
+  const body = fs.readFileSync(outfile);
+  return createHash('sha256').update(body).digest('hex');
 }
 
 // Stage the worker by copying the repo paths `bundle-files.json` lists to the
 // same relative paths, so the worker's imports that reach out of its package
-// (convex/_generated, scripts/, src/adapters) resolve as they do in the repo.
-// scripts/check-worker-image-files.mjs checks the list covers them.
+// (convex/_generated, server/runtime, scripts/, src/adapters) resolve as they
+// do in the repo. scripts/check-worker-image-files.mjs checks the list covers them.
 function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {}) {
   const crossPlatform = workerOs !== process.platform || workerCpu !== process.arch;
   step(`Staging the agent worker (${workerOs}-${workerCpu})`);
@@ -181,8 +130,7 @@ function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {
   // Install at the bundle root rather than inside the package, with no
   // symlinks: the desktop app copies this tree as a Tauri resource, which
   // does not keep symlinks. Node resolves by walking up, so the worker package and
-  // the shared files beside it (convex/_generated, scripts/, src/adapters)
-  // all reach worker/node_modules.
+  // the shared files beside it all reach worker/node_modules.
   for (const f of ['package.json', 'package-lock.json']) {
     const src = path.join(repo, 'services/journey-worker', f);
     if (fs.existsSync(src)) {
@@ -190,16 +138,6 @@ function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {
       fs.copyFileSync(src, path.join(root, 'services/journey-worker', f));
     }
   }
-  // Optional deps are kept: they carry the platform binaries (esbuild's, for
-  // one). Playwright's own browser is not installed. In Local mode Trace's URL
-  // capture uses the Google Chrome installed on the Mac, and the Docker image
-  // installs Chromium only when built with WITH_CHROMIUM=1. Pasted HTML works
-  // through jsdom either way. PATH drops every node_modules/.bin, because
-  // `npm run` puts the repo's own (different) esbuild first and esbuild's
-  // install script validates whichever binary it finds.
-  // When cross-staging for another OS or CPU, `--os`/`--cpu` select the target
-  // optional dependencies and `--ignore-scripts` skips host-arch postinstall
-  // checks in esbuild.
   const cleanPath = (process.env.PATH ?? '')
     .split(path.delimiter)
     .filter((d) => !d.includes(`${path.sep}node_modules${path.sep}.bin`))
@@ -219,10 +157,6 @@ function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {
   if (!fs.existsSync(expectedEsbuild)) {
     throw new Error(`Expected target esbuild package missing after npm ci: ${expectedEsbuild}`);
   }
-  // npm's `.bin` folders are the only symlinks left, and nothing uses them:
-  // the launcher starts the worker with `node --import tsx`, which resolves
-  // the package, not the shim. Also ensure native `@esbuild/*/bin/esbuild`
-  // binaries carry executable permissions when `--ignore-scripts` is used.
   const finalizeModules = (dir) => {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
@@ -249,7 +183,6 @@ async function buildRelay() {
     platform: 'node',
     format: 'esm',
     target: 'node22',
-    // ws loads these native speed-ups if present and works without them.
     external: ['bufferutil', 'utf-8-validate'],
     banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
     logLevel: 'warning',
@@ -265,14 +198,13 @@ async function buildLauncher() {
     platform: 'node',
     format: 'esm',
     target: 'node22',
+    external: ['node:sqlite'],
     logLevel: 'warning',
   });
-  fs.copyFileSync(path.join(here, 'backend.lock.json'), path.join(out, 'backend.lock.json'));
   fs.copyFileSync(path.join(here, 'exit-with-parent.mjs'), path.join(out, 'exit-with-parent.mjs'));
 }
 
 function version() {
-  // The Docker build has no .git, so it passes its version in.
   if (process.env.STATECRAFT_VERSION) return process.env.STATECRAFT_VERSION;
   try {
     const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: repo }).toString().trim();
@@ -291,13 +223,13 @@ function copySharedFromBundle(baseDir) {
     throw new Error(`--from ${baseDir} is not a built local bundle (missing stack.mjs or manifest.json)`);
   }
   step(`Copying platform-independent bundle assets from ${baseDir}`);
-  for (const dir of ['editor', 'canvas', 'functions', 'relay']) {
+  for (const dir of ['editor', 'canvas', 'backend', 'relay']) {
     const src = path.join(baseDir, dir);
     const dst = path.join(out, dir);
     fs.rmSync(dst, { recursive: true, force: true });
     if (fs.existsSync(src)) copyDir(src, dst);
   }
-  for (const file of ['stack.mjs', 'backend.lock.json', 'exit-with-parent.mjs', 'manifest.json']) {
+  for (const file of ['stack.mjs', 'exit-with-parent.mjs', 'manifest.json']) {
     fs.copyFileSync(path.join(baseDir, file), path.join(out, file));
   }
 }
@@ -310,8 +242,8 @@ async function main() {
     step(`Done: ${out}`);
     return;
   }
+  const functionsHash = await buildBackend();
   if (!flag('--skip-web')) await buildWeb();
-  const functionsHash = await buildFunctions();
   if (!flag('--skip-worker')) buildWorker();
   await buildRelay();
   await buildLauncher();

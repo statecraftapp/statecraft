@@ -1,6 +1,6 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
-import { ConvexAuthProvider } from '@convex-dev/auth/react'
+import { ConvexAuthProvider } from '../server/runtime/react'
 import { RouterProvider } from '@tanstack/react-router'
 import { DesignSystemProvider } from './store/DesignSystemContext.tsx'
 import { MissingConvexConfig } from './components/MissingConvexConfig.tsx'

@@ -7,8 +7,7 @@
 #
 # Caddy gets the HTTPS certificates. If something else already handles HTTPS
 # in front of this server, remove the caddy service and send both names to the
-# statecraft container's port 8080. The container must still be able to open
-# its own editor address, because sign-in depends on it.
+# statecraft container's port 8080.
 services:
   statecraft:
     image: ghcr.io/statecraftapp/statecraft:1
@@ -35,10 +34,8 @@ services:
       - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
-    # The backend checks sign-in tokens by fetching its own public editor URL.
-    # These aliases send that request (and any other the container makes to
-    # its own names) straight to Caddy, instead of out to the public IP and
-    # back, which some networks do not route.
+    # Route the container's own self-check probes straight to Caddy on the
+    # internal Docker network rather than out to the public IP and back.
     networks:
       default:
         aliases:

@@ -6,8 +6,8 @@
 // for everyone, through these two functions, so members' daemons do not each
 // run it and overwrite each other's results.
 
-import { v } from 'convex/values';
-import { paginationOptsValidator } from 'convex/server';
+import { v } from '../server/runtime/values';
+import { paginationOptsValidator } from '../server/runtime/server';
 import { mutation, query } from './_generated/server';
 import { normalizeBearer, peekServiceToken, requireServiceToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';

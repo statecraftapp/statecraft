@@ -10,7 +10,7 @@
 // what happened. Same nav contract as the other five run pages.
 
 import type { ReactNode } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation, useQuery } from '../../server/runtime/react';
 import { Link, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';

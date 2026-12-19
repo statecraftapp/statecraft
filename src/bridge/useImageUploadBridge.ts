@@ -14,8 +14,8 @@
  */
 
 import { useEffect, useRef } from 'react'
-import { useConvex } from 'convex/react'
-import { ConvexError } from 'convex/values'
+import { useConvex } from '../../server/runtime/react'
+import { ConvexError } from '../../server/runtime/values'
 import { api } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
 import type { CanvasBridgePorts } from './parentBridge'

@@ -1,4 +1,4 @@
-import { ConvexError } from 'convex/values';
+import { ConvexError } from '../../server/runtime/values';
 
 export type AppErrorCode =
   | 'UNAUTHENTICATED'

@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { useMutation } from 'convex/react'
+import { useMutation } from '../../server/runtime/react'
 import { api } from '../../convex/_generated/api'
 import { isDesktop } from '../lib/desktop'
 

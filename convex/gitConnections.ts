@@ -14,7 +14,7 @@
 // are scoped per-repo per-permission. See `lib/gitCredential.ts`, which
 // dispatches between the two.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import {
   action,
   internalAction,

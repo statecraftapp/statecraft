@@ -7,7 +7,7 @@
 // name. `provider` distinguishes the rows; absent ⇒ github, so every row that
 // predates this validates unchanged.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalMutation } from './_generated/server';
 import { OAUTH_STATE_MAX_AGE_MS } from './lib/oauthState';
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation } from '../../server/runtime/react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button, Callout, Row, Stack, Text } from '../ui';

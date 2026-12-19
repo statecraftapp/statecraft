@@ -1,8 +1,17 @@
-import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { v } from '../server/runtime/values';
+import { internalMutation, internalQuery, mutation, query } from './_generated/server';
+import { auth } from './auth';
 import { requireMembership } from './workspaces';
 import { throwAppError } from './lib/appErrors';
-import { appendYjsRow, deleteYjsRow, hasYjsRows, readYjsBytesByIds, readYjsMetasForProject } from './lib/yjsLog';
+import {
+  appendYjsRow,
+  deleteYjsRow,
+  hasYjsRows,
+  readLatestYjsWatermarkForProject,
+  readYjsBytesByIds,
+  readYjsGeneration,
+  readYjsMetasForProject,
+} from './lib/yjsLog';
 
 export const seedIfEmpty = mutation({
   args: {
@@ -78,11 +87,22 @@ export const append = mutation({
     // #196 exists to prevent: this list must never materialise a doc.
     statesCount: v.optional(v.number()),
     transitionsCount: v.optional(v.number()),
+    // The log generation the caller's doc was built from (its oldest row id).
+    // Optional for older clients. When given and the log has since been reset,
+    // the append is refused so content from before the reset is never merged
+    // back in; the caller must rebuild its doc from the current log.
+    generation: v.optional(v.union(v.id('yjsUpdates'), v.null())),
   },
-  handler: async (ctx, { projectId, clientId, bytes, statesCount, transitionsCount }) => {
+  handler: async (ctx, { projectId, clientId, bytes, statesCount, transitionsCount, generation }) => {
     const project = await ctx.db.get(projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, project.workspaceId, 'editor');
+    if (typeof generation === 'string') {
+      const current = await readYjsGeneration(ctx, projectId);
+      if (current !== generation) {
+        throwAppError('CONFLICT', { resource: 'yjs-update', hint: 'stale-generation' });
+      }
+    }
     await appendYjsRow(ctx, { projectId, clientId, bytes, kind: 'update' });
     if (statesCount !== undefined || transitionsCount !== undefined) {
       const patch: { statesCount?: number; transitionsCount?: number } = {};
@@ -160,5 +180,135 @@ export const getBytes = query({
       projectCache.set(row.projectId, allowed);
       return allowed;
     });
+  },
+});
+
+/**
+ * Constant-size reactive watermark for `projectId`, with the log generation.
+ * Replaces static-`since` `listIdsForProject` subscriptions on `WS /api/sync`
+ * so reactive wakeups perform two `LIMIT 1` index seeks with zero `O(N²)`
+ * bandwidth amplification, and observers learn about log resets.
+ */
+export const latestWatermarkForProject = query({
+  args: { projectId: v.id('projects') },
+  handler: async (ctx, { projectId }) => {
+    const empty = { latestCreationTime: 0, lastId: null, generation: null };
+    const project = await ctx.db.get(projectId);
+    if (!project) return empty;
+    try {
+      await requireMembership(ctx, project.workspaceId);
+    } catch {
+      return empty;
+    }
+    return await readLatestYjsWatermarkForProject(ctx, projectId);
+  },
+});
+
+/** Internal room-access check for `YDocRoomManager` (`WS /api/yjs/:projectId`). */
+export const roomAccessForProject = internalQuery({
+  args: { projectId: v.id('projects') },
+  handler: async (ctx, { projectId }) => {
+    const denied = {
+      canRead: false,
+      canWrite: false,
+      isEmpty: true,
+      projectExists: false,
+      workspaceId: null as string | null,
+    };
+    const project = await ctx.db.get(projectId);
+    if (!project) return denied;
+    const base = { ...denied, projectExists: true, workspaceId: project.workspaceId as string };
+    const userId = await auth.getUserId(ctx);
+    if (!userId) return base;
+    try {
+      await requireMembership(ctx, project.workspaceId);
+    } catch {
+      return base;
+    }
+    let canWrite = false;
+    try {
+      await requireMembership(ctx, project.workspaceId, 'editor');
+      canWrite = true;
+    } catch {
+      canWrite = false;
+    }
+    const nonEmpty = await hasYjsRows(ctx, projectId);
+    return { ...base, canRead: true, canWrite, isEmpty: !nonEmpty };
+  },
+});
+
+/**
+ * Internal log reader for `YDocRoomManager` hydration and external-commit sync.
+ *
+ * `since` makes the read incremental. Rows written by `excludeClientId` (the
+ * room's own flushes, already in its doc) are listed as metadata so the room
+ * can advance its watermark, but their bytes are not read. Always returns the
+ * current generation so the room can detect a reset.
+ */
+export const readRoomLog = internalQuery({
+  args: {
+    projectId: v.id('projects'),
+    since: v.optional(v.number()),
+    excludeClientId: v.optional(v.string()),
+  },
+  handler: async (ctx, { projectId, since, excludeClientId }) => {
+    const generation = await readYjsGeneration(ctx, projectId);
+    const metas = await readYjsMetasForProject(ctx, projectId, since);
+    if (metas.length === 0) return { generation, metas: [], rows: [] };
+    const wanted = metas
+      .filter((m) => excludeClientId === undefined || m.clientId !== excludeClientId)
+      .map((m) => m._id);
+    const rows = wanted.length > 0 ? await readYjsBytesByIds(ctx, wanted) : [];
+    return {
+      generation,
+      metas: metas.map((m) => ({
+        _id: m._id,
+        _creationTime: m._creationTime,
+        clientId: m.clientId,
+      })),
+      rows: rows.map((r) => ({ _id: r._id, bytes: r.bytes })),
+    };
+  },
+});
+
+/**
+ * Internal persistence flush for `YDocRoomManager` (`WS /api/yjs/:projectId`).
+ *
+ * Refuses to write when the project is gone (`missing`) or the log has been
+ * reset since the room hydrated (`stale`), so an in-memory edit made before a
+ * rebase can never land in the new log.
+ */
+export const persistRoomFlush = internalMutation({
+  args: {
+    projectId: v.id('projects'),
+    clientId: v.string(),
+    bytes: v.bytes(),
+    generation: v.union(v.id('yjsUpdates'), v.null()),
+    statesCount: v.optional(v.number()),
+    transitionsCount: v.optional(v.number()),
+  },
+  handler: async (
+    ctx,
+    { projectId, clientId, bytes, generation, statesCount, transitionsCount },
+  ) => {
+    const project = await ctx.db.get(projectId);
+    if (!project) return { status: 'missing' as const };
+    const current = await readYjsGeneration(ctx, projectId);
+    // An empty log the room hydrated (null) may have been seeded by someone
+    // else since; that seed is a new generation the room has not merged.
+    if (current !== generation) return { status: 'stale' as const };
+    const updateId = await appendYjsRow(ctx, {
+      projectId,
+      clientId,
+      bytes,
+      kind: 'update',
+    });
+    if (statesCount !== undefined || transitionsCount !== undefined) {
+      const patch: { statesCount?: number; transitionsCount?: number } = {};
+      if (statesCount !== undefined) patch.statesCount = statesCount;
+      if (transitionsCount !== undefined) patch.transitionsCount = transitionsCount;
+      await ctx.db.patch(projectId, patch);
+    }
+    return { status: 'ok' as const, updateId };
   },
 });

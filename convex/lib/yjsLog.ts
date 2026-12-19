@@ -39,27 +39,22 @@ export type YjsBytesRow = {
 };
 
 /**
- * Defensive ceiling on total bytes returned by one byte-read call. Convex hard-
- * caps a single function execution at 16 MB of reads, so we stop well short.
+ * Defensive ceiling on total bytes returned by one byte-read call.
  *
- * This is a guardrail rather than the mechanism. Callers chunk their id lists
- * (8 ids per call — `src/collab/chunk.ts`, `daemon/core/src/convex_client.rs`)
- * and each body is at most ~1 MB, so a single call never reaches it. It exists
- * so a future caller that forgets to chunk degrades to a truncated,
- * re-fetchable response instead of a hard "Too many bytes read" error.
+ * Callers chunk their id lists (8 ids per call — `src/collab/chunk.ts`,
+ * `daemon/core/src/convex_client.rs`) and each body is up to `MAX_ROW_BYTES`
+ * (12 MiB), so 128 MiB comfortably accommodates a full 8-row chunk while still
+ * bounding an unchunked caller to a re-fetchable response.
  */
-export const YJS_BYTES_BUDGET = 15_000_000;
+export const YJS_BYTES_BUDGET = 128 * 1024 * 1024;
 
 /**
- * Ceiling on a compacted row.
+ * Ceiling on a compacted row (12 MiB).
  *
- * Convex hard-caps a document at ~1 MiB; 700 KB leaves headroom for the row's
- * other fields and encoding overhead. It also has to exceed the daemon's
- * `MAX_APPEND_BYTES` (512 KB, `daemon/core/src/sync_engine.rs`). Otherwise a
- * maximally-sized daemon append could never be merged with a neighbour and the
- * log would stall on exactly the rows the daemon writes.
+ * Exceeds the daemon's `MAX_APPEND_BYTES` (8 MiB, `daemon/core/src/sync_engine.rs`)
+ * so large daemon appends can still be merged with neighbours during compaction.
  */
-export const MAX_ROW_BYTES = 700_000;
+export const MAX_ROW_BYTES = 12 * 1024 * 1024;
 
 /** Compact down to this many rows. */
 export const COMPACT_TARGET_ROWS = 32;
@@ -376,4 +371,52 @@ export async function yjsRowCountAtLeast(
     .withIndex('by_project', (q) => q.eq('projectId', projectId))
     .take(limit + 1);
   return rows.length > limit;
+}
+
+/**
+ * The log's generation: the id of its oldest metadata row, or null when empty.
+ *
+ * Compaction merges rows into a surviving head row and never deletes the
+ * oldest row, so the generation is stable across compaction. A reset
+ * (`rebaseFramework`, or anything that drops the whole log and reseeds it)
+ * replaces the oldest row, so the generation changes. Clients record the
+ * generation they hydrated from, and writes stamped with an older generation
+ * are refused, so content from before a reset can never be merged back in.
+ */
+export async function readYjsGeneration(
+  ctx: QueryCtx,
+  projectId: Id<'projects'>,
+): Promise<Id<'yjsUpdates'> | null> {
+  const oldest = await ctx.db
+    .query('yjsUpdates')
+    .withIndex('by_project', (q) => q.eq('projectId', projectId))
+    .order('asc')
+    .first();
+  return oldest ? oldest._id : null;
+}
+
+/**
+ * Constant-size (`O(1)` index seeks, ~80 bytes wire payload) watermark for
+ * reactive wakeup subscriptions so `WS /api/sync` observers never
+ * re-serialize `O(N)` metadata rows per keystroke. Carries the generation so
+ * observers also learn about resets.
+ */
+export async function readLatestYjsWatermarkForProject(
+  ctx: QueryCtx,
+  projectId: Id<'projects'>,
+): Promise<{
+  latestCreationTime: number;
+  lastId: Id<'yjsUpdates'> | null;
+  generation: Id<'yjsUpdates'> | null;
+}> {
+  const latest = await ctx.db
+    .query('yjsUpdates')
+    .withIndex('by_project', (q) => q.eq('projectId', projectId))
+    .order('desc')
+    .first();
+  return {
+    latestCreationTime: latest ? latest._creationTime : 0,
+    lastId: latest ? latest._id : null,
+    generation: await readYjsGeneration(ctx, projectId),
+  };
 }

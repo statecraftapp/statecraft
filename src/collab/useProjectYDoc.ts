@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import * as Y from 'yjs'
-import { useConvex, useMutation, useQuery } from 'convex/react'
+import { useAuthToken, useConvex, useMutation, useQuery } from '../../server/runtime/react'
 import { api } from '../../convex/_generated/api'
 import type { Id } from '../../convex/_generated/dataModel'
 import type { Project } from '../types'
@@ -11,6 +11,25 @@ import { onPortMessage, postOnPort, type DocPortMessage } from '../bridge/protoc
 import { chunk, YJS_BYTES_CHUNK_SIZE } from './chunk'
 
 const FLUSH_MS = 100
+const YJS_WS_OP_SYNC_STEP_1 = 0x01
+const YJS_WS_OP_UPDATE = 0x02
+
+function toYjsRoomWebSocketUrl(httpBaseUrl: string, projectId: string): string {
+  const trimmed = httpBaseUrl.replace(/\/+$/, '')
+  const wsBase = trimmed.startsWith('https://')
+    ? `wss://${trimmed.slice('https://'.length)}`
+    : trimmed.startsWith('http://')
+      ? `ws://${trimmed.slice('http://'.length)}`
+      : trimmed
+  return `${wsBase}/api/yjs/${encodeURIComponent(projectId)}`
+}
+
+function prefixYjsBinaryFrame(opcode: number, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(1 + payload.byteLength)
+  out[0] = opcode
+  out.set(payload, 1)
+  return out
+}
 
 function u8ToBuffer(u8: Uint8Array): ArrayBuffer {
   const copy = new Uint8Array(u8.byteLength)
@@ -90,8 +109,14 @@ interface Options {
  */
 export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | null {
   const convex = useConvex()
+  const authToken = useAuthToken()
+  const authTokenRef = useRef<string | null>(authToken)
+  authTokenRef.current = authToken
   const [ydoc, setYDoc] = useState<Y.Doc | null>(null)
   const ydocRef = useRef<Y.Doc | null>(null)
+  const roomWsRef = useRef<WebSocket | null>(null)
+  const roomWsAuthedRef = useRef(false)
+  const [roomWsLive, setRoomWsLive] = useState(false)
   const appliedIdsRef = useRef<Set<string>>(new Set())
   const fetchingIdsRef = useRef<Set<string>>(new Set())
   const pendingRef = useRef<Uint8Array[]>([])
@@ -100,6 +125,18 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
   const clientIdRef = useRef<string>('')
   if (!clientIdRef.current) clientIdRef.current = crypto.randomUUID()
   const compactingRef = useRef(false)
+  // The log generation (oldest row id) the live doc was built from. `undefined`
+  // until loaded; `null` when built from an empty log or this tab's own seed (adopted
+  // from the server's watermark once known). Writes carry it so the server can
+  // refuse content from before a log reset.
+  const generationRef = useRef<string | null | undefined>(undefined)
+  // Bumped to throw the doc away and rebuild it from the current log, after a
+  // reset (`rebaseFramework`) replaced the log under this tab.
+  const [reloadNonce, setReloadNonce] = useState(0)
+  const requestRebuildRef = useRef<() => void>(() => {})
+  requestRebuildRef.current = () => setReloadNonce((n) => n + 1)
+  const isStaleGenerationError = (err: unknown) =>
+    /stale-generation/.test(err instanceof Error ? err.message : String(err ?? ''))
 
   const append = useMutation(api.yjsUpdates.append)
   const seedIfEmpty = useMutation(api.yjsUpdates.seedIfEmpty)
@@ -138,20 +175,40 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     }
     phaseRef.current = 'idle'
     compactingRef.current = false
+    generationRef.current = undefined
+    roomWsAuthedRef.current = false
+    setRoomWsLive(false)
+    if (roomWsRef.current) {
+      try {
+        roomWsRef.current.close()
+      } catch {
+        // ignore
+      }
+      roomWsRef.current = null
+    }
     setSinceTs(undefined)
     setYDoc(null)
-  }, [projectId])
+  }, [projectId, reloadNonce])
 
-  // Refs for the local-update handler. We use refs so a single handler
-  // captures the live mutation/pid without recreating itself on every
-  // render (which would churn the init effect).
+  // Refs for the local-update handler.
   const appendRef = useRef(append)
   useEffect(() => { appendRef.current = append }, [append])
 
-  // Wire the ydoc's local-update handler: batches outgoing appends.
+  // Wire the ydoc's local-update handler: streams raw binary frames over
+  // `WS /api/yjs/:projectId` immediately when connected (`<5ms`, zero base64),
+  // falling back to batched `yjsUpdates:append` mutations only while offline.
   const attachLocalHandler = (doc: Y.Doc, pid: Id<'projects'>) => {
     doc.on('update', (bytes: Uint8Array, origin: unknown) => {
       if (origin === ORIGIN_REMOTE || origin === ORIGIN_SEED) return
+      const ws = roomWsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN && roomWsAuthedRef.current) {
+        try {
+          ws.send(prefixYjsBinaryFrame(YJS_WS_OP_UPDATE, bytes))
+          return
+        } catch {
+          // Fall through to pending buffer on transient send error
+        }
+      }
       pendingRef.current.push(bytes)
       if (flushTimerRef.current) return
       flushTimerRef.current = setTimeout(() => {
@@ -159,11 +216,31 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
         if (pendingRef.current.length === 0) return
         const merged = Y.mergeUpdates(pendingRef.current)
         pendingRef.current = []
+        const liveWs = roomWsRef.current
+        if (liveWs && liveWs.readyState === WebSocket.OPEN && roomWsAuthedRef.current) {
+          try {
+            liveWs.send(prefixYjsBinaryFrame(YJS_WS_OP_UPDATE, merged))
+            return
+          } catch {
+            // Fall through to HTTP append
+          }
+        }
         appendRef.current({
           projectId: pid,
           clientId: clientIdRef.current,
           bytes: u8ToBuffer(merged),
-        }).catch((err) => logCollabError('append', err))
+          ...(typeof generationRef.current === 'string'
+            ? { generation: generationRef.current as Id<'yjsUpdates'> }
+            : {}),
+        }).catch((err) => {
+          if (isStaleGenerationError(err)) {
+            // The log was reset under this tab: these edits belong to the old
+            // content. Rebuild from the current log instead of retrying.
+            requestRebuildRef.current()
+            return
+          }
+          logCollabError('append', err)
+        })
       }, FLUSH_MS)
     })
   }
@@ -207,6 +284,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
           }
         }
         attachLocalHandler(doc, projectId)
+        // The log is listed oldest first, so the first row is its generation.
+        const ordered = [...metaRows].sort((a, b) => a._creationTime - b._creationTime)
+        generationRef.current = ordered[0]?._id ?? null
         ydocRef.current = doc
         phaseRef.current = 'ready'
         if (maxTs > 0) setSinceTs(maxTs)
@@ -341,17 +421,224 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
     return () => {
       cancelled = true
     }
-  }, [projectId, seedProject, convex, seedIfEmpty, seedFromBody])
+  }, [projectId, seedProject, convex, seedIfEmpty, seedFromBody, reloadNonce])
 
-  // --- Live subscription to the update log ---
-  // Brings in every remote write: a person editing alongside, and the daemon
-  // writing a file edited in an editor or by a coding agent. It runs whenever
-  // the doc is open, because a parked daemon stops reporting presence until
-  // its next ping. The `since` watermark keeps each re-run an indexed range
-  // scan, and the bytes are fetched in chunks.
+  // --- Native binary room sync (`WS /api/yjs/:projectId`) ---
+  useEffect(() => {
+    if (!projectId || !ydoc) return
+    if (typeof WebSocket === 'undefined') return
+    const doc = ydoc
+    let disposed = false
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+    let pingTimer: ReturnType<typeof setInterval> | null = null
+    let backoffMs = 300
+
+    const connectRoom = () => {
+      if (disposed) return
+      const wsUrl = toYjsRoomWebSocketUrl(convex.url, projectId)
+      const ws = new WebSocket(wsUrl)
+      ws.binaryType = 'arraybuffer'
+      roomWsRef.current = ws
+      roomWsAuthedRef.current = false
+
+      const sendAuth = (token: string | null) => {
+        ws.send(
+          JSON.stringify({
+            type: 'auth',
+            token,
+            clientId: clientIdRef.current,
+            // The generation the doc was built from, so the room can refuse it
+            // if the log has been reset since.
+            ...(generationRef.current !== undefined
+              ? { generation: generationRef.current }
+              : {}),
+            reqId: 1,
+          }),
+        )
+      }
+
+      ws.onopen = () => {
+        if (disposed || roomWsRef.current !== ws) return
+        backoffMs = 300
+        sendAuth(authTokenRef.current)
+        pingTimer = setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }))
+          }
+        }, 25_000)
+      }
+
+      ws.onmessage = (ev: MessageEvent) => {
+        if (disposed || roomWsRef.current !== ws) return
+        if (typeof ev.data === 'string') {
+          let msg: { type?: string; ok?: boolean; reason?: string; generation?: string | null }
+          try {
+            msg = JSON.parse(ev.data)
+          } catch {
+            return // ignore malformed control frame
+          }
+          if (msg.type === 'authAck' && msg.ok) {
+            if (generationRef.current === null && typeof msg.generation === 'string') {
+              generationRef.current = msg.generation
+            }
+            roomWsAuthedRef.current = true
+            setRoomWsLive(true)
+            const sv = Y.encodeStateVector(doc)
+            ws.send(prefixYjsBinaryFrame(YJS_WS_OP_SYNC_STEP_1, sv))
+            if (pendingRef.current.length > 0) {
+              const merged = Y.mergeUpdates(pendingRef.current)
+              pendingRef.current = []
+              ws.send(prefixYjsBinaryFrame(YJS_WS_OP_UPDATE, merged))
+            }
+          } else if (msg.type === 'reset') {
+            // The log was reset (for example by a framework rebase). This doc
+            // holds the old content: never merge it again. Stop syncing and
+            // rebuild from the current log.
+            disposed = true
+            roomWsAuthedRef.current = false
+            setRoomWsLive(false)
+            pendingRef.current = []
+            try {
+              ws.close()
+            } catch {
+              // ignore
+            }
+            requestRebuildRef.current()
+          } else if (msg.type === 'authError') {
+            roomWsAuthedRef.current = false
+            setRoomWsLive(false)
+            if (msg.reason === 'forbidden' || msg.reason === 'project_deleted') {
+              // Access is gone: do not keep reconnecting.
+              disposed = true
+            } else {
+              // Expired or revoked token: refresh it, then reconnect (onclose).
+              void convex.requestAuthRefresh?.()
+            }
+            try {
+              ws.close()
+            } catch {
+              // ignore
+            }
+          }
+          return
+        }
+
+        if (ev.data instanceof ArrayBuffer) {
+          const buf = new Uint8Array(ev.data)
+          if (buf.byteLength < 1) return
+          const opcode = buf[0]
+          const payload = buf.subarray(1)
+          if (opcode === YJS_WS_OP_SYNC_STEP_1) {
+            const diff =
+              payload.byteLength > 0
+                ? Y.encodeStateAsUpdate(doc, payload)
+                : Y.encodeStateAsUpdate(doc)
+            if (diff.byteLength > 0 && ws.readyState === WebSocket.OPEN) {
+              ws.send(prefixYjsBinaryFrame(YJS_WS_OP_UPDATE, diff))
+            }
+          } else if (opcode === YJS_WS_OP_UPDATE && payload.byteLength > 0) {
+            try {
+              Y.applyUpdate(doc, payload, ORIGIN_REMOTE)
+            } catch (err) {
+              console.error('[collab] failed to apply binary room update', err)
+            }
+          }
+        }
+      }
+
+      ws.onclose = (ev: CloseEvent) => {
+        if (pingTimer) {
+          clearInterval(pingTimer)
+          pingTimer = null
+        }
+        if (roomWsRef.current === ws) {
+          roomWsRef.current = null
+          roomWsAuthedRef.current = false
+          setRoomWsLive(false)
+        }
+        if (ev?.code === 4000 && !disposed) {
+          // Reset close without the control frame arriving first.
+          disposed = true
+          pendingRef.current = []
+          requestRebuildRef.current()
+          return
+        }
+        if (ev?.code === 4003) disposed = true
+        if (!disposed) {
+          const wait = backoffMs
+          backoffMs = Math.min(5_000, Math.floor(backoffMs * 1.8))
+          reconnectTimer = setTimeout(connectRoom, wait)
+        }
+      }
+
+      ws.onerror = () => {
+        // Handled by onclose
+      }
+    }
+
+    connectRoom()
+
+    return () => {
+      disposed = true
+      if (reconnectTimer) clearTimeout(reconnectTimer)
+      if (pingTimer) clearInterval(pingTimer)
+      const ws = roomWsRef.current
+      roomWsRef.current = null
+      roomWsAuthedRef.current = false
+      setRoomWsLive(false)
+      if (ws) {
+        try {
+          ws.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }, [projectId, ydoc, convex.url])
+
+  // Re-authenticate active binary room socket whenever the JWT rotates.
+  useEffect(() => {
+    const ws = roomWsRef.current
+    if (ws && ws.readyState === WebSocket.OPEN && authToken) {
+      ws.send(
+        JSON.stringify({
+          type: 'auth',
+          token: authToken,
+          clientId: clientIdRef.current,
+          ...(generationRef.current !== undefined
+            ? { generation: generationRef.current }
+            : {}),
+        }),
+      )
+    }
+  }, [authToken])
+
+  // --- Log reset detection (works with or without the room socket) ---
+  // A constant-size watermark that carries the log generation. A generation
+  // different from the one this doc was built from means the log was reset;
+  // the doc is rebuilt rather than merged with the new log.
+  const watermark = useQuery(
+    api.yjsUpdates.latestWatermarkForProject,
+    projectId && ydoc ? { projectId } : 'skip',
+  )
+  useEffect(() => {
+    const gen = watermark?.generation
+    if (typeof gen !== 'string') return
+    if (generationRef.current === undefined) return
+    if (generationRef.current === null) {
+      generationRef.current = gen
+      return
+    }
+    if (generationRef.current !== gen) {
+      pendingRef.current = []
+      requestRebuildRef.current()
+    }
+  }, [watermark])
+
+  // --- Fallback subscription when binary room WS is disconnected ---
   const updateIdsLive = useQuery(
     api.yjsUpdates.listIdsForProject,
-    projectId && ydoc
+    projectId && ydoc && !roomWsLive
       ? (sinceTs !== undefined
           ? { projectId, since: sinceTs }
           : { projectId })
@@ -554,6 +841,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
           projectId,
           clientId: clientIdRef.current,
           bytes: u8ToBuffer(merged),
+          ...(typeof generationRef.current === 'string'
+            ? { generation: generationRef.current as Id<'yjsUpdates'> }
+            : {}),
         }).catch(() => {})
       }
     }

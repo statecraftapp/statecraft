@@ -1,6 +1,6 @@
 // Helpers for bundles built with the repo's own bundler.
 
-import type { StorageReader } from 'convex/server';
+import type { StorageReader } from '../../server/runtime/server';
 import type { Id } from '../_generated/dataModel';
 
 /**

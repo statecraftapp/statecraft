@@ -1,5 +1,5 @@
 import { useCallback } from 'react'
-import { useAuthActions } from '@convex-dev/auth/react'
+import { useAuthActions } from '../../server/runtime/react'
 import { isDesktop } from './desktop'
 
 // Unified sign-out (issue #221). Inside the desktop shell there are two

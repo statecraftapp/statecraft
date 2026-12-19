@@ -13,7 +13,7 @@
 //   2. an entry in every `Record<RunKind, ...>` in `convex/lib/runs.ts`, which
 //      TypeScript enforces.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { gitRepoSourceFields } from './repoSourceFields';
 import { proposedConfigFields } from './dsImportConfig';
 

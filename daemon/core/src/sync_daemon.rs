@@ -1337,6 +1337,50 @@ impl SyncDaemon {
             }
         }
 
+        // --- History resets ---------------------------------------------------
+        // An engine whose project history was reset on the server (for example
+        // by a framework rebase) holds content from before the reset and has
+        // stopped syncing it (`SyncEngine::needs_restart`). Restart each on its
+        // own folder: a fresh engine rebuilds its doc from the current history
+        // and rewrites the folder from it. Same lock discipline as the reslug
+        // restart above: pull out under the lock, stop and start outside it.
+        let reset_engines: Vec<Arc<SyncEngine>> = {
+            let mut g = self.inner.lock().await;
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < g.engines.len() {
+                if g.engines[i].needs_restart() {
+                    let engine = g.engines.remove(i);
+                    lock_recover(&g.routes).remove(&engine.project_folder);
+                    out.push(engine);
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        };
+        for engine in reset_engines {
+            let pid = engine.project_id.clone();
+            let project_folder = engine.project_folder.clone();
+            engine.stop().await;
+            match SyncEngine::start(pid.clone(), project_folder, client.clone(), session_id.clone())
+                .await
+            {
+                Ok(eng) => {
+                    tracing::info!(
+                        "reconcile: restarted engine for project {pid} after its history was reset"
+                    );
+                    reslug_engines.push(eng);
+                }
+                // Dropped from the pool: the next reconcile sees the project as
+                // new and starts it again.
+                Err(err) => tracing::warn!(
+                    "reconcile: restarting engine for project {pid} after a history reset \
+                     failed: {err:#}"
+                ),
+            }
+        }
+
         // --- Additions phase A: workspaces ----------------------------------
         // Design-system sync, and with it `WorkspaceFolderWatcher`, the only
         // thing that hears a build request. There is no IPC: both `statecraft

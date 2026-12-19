@@ -7,7 +7,7 @@ import React, {
     useEffect,
     useRef,
 } from 'react';
-import { useConvex, useMutation, useQuery } from 'convex/react';
+import { useConvex, useMutation, useQuery } from '../../server/runtime/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DesignSystemAdapter, ThemeMode } from '../types/designSystem';

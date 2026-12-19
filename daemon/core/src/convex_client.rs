@@ -1,11 +1,10 @@
-//! Minimal Convex HTTP client.
+//! Statecraft HTTP + reactive WebSocket (`/api/sync`) client.
 //!
-//! Only covers the three endpoints we need (/api/query, /api/mutation and
-//! /api/action) plus the Convex-encoded JSON format for binary blobs
-//! (`{"$bytes": "<base64>"}`).
-//!
-//! No WebSocket or reactive subscriptions; the sync engine polls.
+//! Covers `/api/query`, `/api/mutation`, `/api/action`, the encoded JSON format
+//! for binary blobs (`{"$bytes": "<base64>"}`), and multiplexed reactive query
+//! wakeups over `WS /api/sync`.
 
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,8 +13,12 @@ use base64::{
     engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64_URL},
     Engine as _,
 };
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use tokio::sync::Notify;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
 
 use crate::locks::lock_recover;
 
@@ -578,6 +581,563 @@ impl ConvexHttpClient {
         self.call("api/action", path, args).await
     }
 
+    /// Spawn a background WebSocket task against `ws(s)://<base_url>/api/sync`
+    /// that subscribes to one or more queries and triggers each item's
+    /// [`Notify`] handle whenever the server pushes a reactive invalidation
+    /// batch (`<20ms` end-to-end wakeup).
+    ///
+    /// Reconnects automatically with exponential backoff on disconnects,
+    /// refreshes expired JWTs via [`Self::refresh_tokens`], and exits cleanly
+    /// as soon as `stop.notify_waiters()` fires.
+    pub fn spawn_query_wake_listener(
+        &self,
+        subs: Vec<QueryWakeSubscription>,
+        stop: Arc<Notify>,
+    ) {
+        if subs.is_empty() {
+            return;
+        }
+        let Some(ws_url) = ws_sync_url(&self.base_url) else {
+            return;
+        };
+        let client = self.clone();
+        tokio::spawn(async move {
+            let stop_fut = stop.notified();
+            tokio::pin!(stop_fut);
+
+            let mut backoff_ms: u64 = 1_000;
+            let mut has_connected_before = false;
+
+            loop {
+                if client.has_refresh_token()
+                    && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
+                {
+                    if let Err(err) = client.refresh_tokens().await {
+                        if is_session_gone(&err) {
+                            tracing::debug!("[ws-sync] session gone; stopping wake listener");
+                            return;
+                        }
+                    }
+                }
+
+                let connect_res = tokio::select! {
+                    _ = &mut stop_fut => return,
+                    res = tokio::time::timeout(Duration::from_secs(10), connect_async(&ws_url)) => res,
+                };
+
+                let mut ws = match connect_res {
+                    Ok(Ok((stream, _resp))) => stream,
+                    Ok(Err(err)) => {
+                        tracing::debug!("[ws-sync] connect {ws_url} failed: {err:#}");
+                        tokio::select! {
+                            _ = &mut stop_fut => return,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                        continue;
+                    }
+                    Err(_) => {
+                        tracing::debug!("[ws-sync] connect {ws_url} timed out");
+                        tokio::select! {
+                            _ = &mut stop_fut => return,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                        continue;
+                    }
+                };
+
+                // Authenticate if this client holds a bearer JWT.
+                let mut auth_ok = true;
+                let current_token = lock_recover(&client.token).clone();
+                if let Some(tok) = current_token {
+                    let auth_msg = json!({
+                        "type": "auth",
+                        "token": tok,
+                        "reqId": 1,
+                    });
+                    if ws
+                        .send(Message::Text(auth_msg.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        auth_ok = false;
+                    } else {
+                        match wait_for_ws_auth_reply(&mut ws, &mut stop_fut).await {
+                            WsAuthOutcome::Stopped => return,
+                            WsAuthOutcome::Ack => {}
+                            WsAuthOutcome::Rejected => {
+                                if client.has_refresh_token() {
+                                    match client.refresh_tokens().await {
+                                        Ok(fresh) => {
+                                            let retry_msg = json!({
+                                                "type": "auth",
+                                                "token": fresh.token,
+                                                "reqId": 2,
+                                            });
+                                            if ws
+                                                .send(Message::Text(retry_msg.to_string().into()))
+                                                .await
+                                                .is_ok()
+                                            {
+                                                match wait_for_ws_auth_reply(&mut ws, &mut stop_fut)
+                                                    .await
+                                                {
+                                                    WsAuthOutcome::Stopped => return,
+                                                    WsAuthOutcome::Ack => {}
+                                                    WsAuthOutcome::Rejected
+                                                    | WsAuthOutcome::Reset
+                                                    | WsAuthOutcome::Disconnected => {
+                                                        auth_ok = false;
+                                                    }
+                                                }
+                                            } else {
+                                                auth_ok = false;
+                                            }
+                                        }
+                                        Err(err) if is_session_gone(&err) => {
+                                            tracing::debug!(
+                                                "[ws-sync] session gone on authError; stopping"
+                                            );
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            auth_ok = false;
+                                        }
+                                    }
+                                } else {
+                                    auth_ok = false;
+                                }
+                            }
+                            WsAuthOutcome::Disconnected | WsAuthOutcome::Reset => {
+                                auth_ok = false;
+                            }
+                        }
+                    }
+                }
+
+                if !auth_ok {
+                    tokio::select! {
+                        _ = &mut stop_fut => return,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                    continue;
+                }
+
+                // Register each subscription id (1-based) on the multiplexed socket.
+                let mut sub_state: HashMap<u64, (bool, bool, Arc<Notify>)> =
+                    HashMap::with_capacity(subs.len());
+                let mut send_failed = false;
+                for (idx, sub) in subs.iter().enumerate() {
+                    let sub_id = (idx + 1) as u64;
+                    let has_since_arg = sub.args.get("since").is_some();
+                    sub_state.insert(sub_id, (false, has_since_arg, Arc::clone(&sub.wake)));
+                    let frame = json!({
+                        "type": "sub",
+                        "id": sub_id,
+                        "path": sub.path,
+                        "args": sub.args,
+                    });
+                    if ws
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        send_failed = true;
+                        break;
+                    }
+                }
+
+                if send_failed {
+                    tokio::select! {
+                        _ = &mut stop_fut => return,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                    continue;
+                }
+
+                // Connection and subscription handshake succeeded.
+                backoff_ms = 1_000;
+                let is_reconnect = has_connected_before;
+                has_connected_before = true;
+
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+                ping_interval.tick().await; // consume immediate tick
+
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_fut => {
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        _ = ping_interval.tick() => {
+                            if client.has_refresh_token()
+                                && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
+                            {
+                                if let Ok(fresh) = client.refresh_tokens().await {
+                                    let reauth = json!({
+                                        "type": "auth",
+                                        "token": fresh.token,
+                                    });
+                                    let _ = ws.send(Message::Text(reauth.to_string().into())).await;
+                                }
+                            }
+                            let ping = json!({ "type": "ping" });
+                            if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_msg = ws.next() => {
+                            match maybe_msg {
+                                Some(Ok(Message::Text(txt))) => {
+                                    let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) else {
+                                        continue;
+                                    };
+                                    match v.get("type").and_then(Value::as_str) {
+                                        Some("batch") => {
+                                            if let Some(updates) = v.get("updates").and_then(Value::as_array) {
+                                                for item in updates {
+                                                    let Some(id) = item.get("id").and_then(Value::as_u64) else {
+                                                        continue;
+                                                    };
+                                                    let Some((seen_initial, has_since_arg, wake)) = sub_state.get_mut(&id) else {
+                                                        continue;
+                                                    };
+                                                    if !*seen_initial {
+                                                        *seen_initial = true;
+                                                        let non_empty_since_delta = *has_since_arg
+                                                            && item
+                                                                .get("value")
+                                                                .and_then(Value::as_array)
+                                                                .is_some_and(|arr| !arr.is_empty());
+                                                        if is_reconnect || non_empty_since_delta {
+                                                            wake.notify_one();
+                                                        }
+                                                    } else {
+                                                        wake.notify_one();
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some("authError") => {
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Some(Ok(Message::Ping(payload))) => {
+                                    if ws.send(Message::Pong(payload)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                tokio::select! {
+                    _ = &mut stop_fut => return,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+            }
+        });
+    }
+
+    /// Spawn a background binary Yjs room client against `ws(s)://<base_url>/api/yjs/<project_id>`.
+    ///
+    /// Exchanges raw binary Yjs v1 state-vector diffs (`0x01 || sv`) and live
+    /// incremental updates (`0x02 || update`) directly with `YDocRoomManager`
+    /// (`<5ms` latency, zero base64 JSON RPCs). Sets `room_active` to `true`
+    /// while authenticated so `SyncEngine` routes outgoing local updates over
+    /// `out_rx` as raw binary frames, falling back seamlessly to HTTP when
+    /// disconnected.
+    pub fn spawn_yjs_room_client(
+        &self,
+        project_id: String,
+        client_id: String,
+        doc: Arc<yrs::Doc>,
+        remote_origin: &'static [u8],
+        room_active: Arc<std::sync::atomic::AtomicBool>,
+        generation: Arc<Mutex<Option<String>>>,
+        stale: Arc<std::sync::atomic::AtomicBool>,
+        mut out_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        stop: Arc<Notify>,
+    ) {
+        use std::sync::atomic::Ordering;
+        use yrs::updates::decoder::Decode;
+        use yrs::updates::encoder::Encode;
+        use yrs::{ReadTxn, StateVector, Transact, Update};
+
+        let Some(ws_url) = ws_yjs_room_url(&self.base_url, &project_id) else {
+            return;
+        };
+        let client = self.clone();
+        tokio::spawn(async move {
+            let stop_fut = stop.notified();
+            tokio::pin!(stop_fut);
+
+            let mut backoff_ms: u64 = 1_000;
+            // Set when the room rejects the token, so the next attempt refreshes
+            // it first instead of retrying the same rejected token forever.
+            let mut force_refresh = false;
+            // The room told this doc its log generation is gone (a reset). The
+            // doc must never be merged again: stop and let the engine restart.
+            let mark_stale = |room_active: &Arc<std::sync::atomic::AtomicBool>| {
+                stale.store(true, Ordering::Relaxed);
+                room_active.store(false, Ordering::Relaxed);
+            };
+
+            loop {
+                room_active.store(false, Ordering::Relaxed);
+                if stale.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                if client.has_refresh_token()
+                    && (force_refresh || client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER))
+                {
+                    force_refresh = false;
+                    if let Err(err) = client.refresh_tokens().await {
+                        if is_session_gone(&err) {
+                            return;
+                        }
+                    }
+                }
+
+                let connect_res = tokio::select! {
+                    _ = &mut stop_fut => return,
+                    res = tokio::time::timeout(Duration::from_secs(10), connect_async(&ws_url)) => res,
+                };
+
+                let mut ws = match connect_res {
+                    Ok(Ok((stream, _resp))) => stream,
+                    _ => {
+                        tokio::select! {
+                            _ = &mut stop_fut => return,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                        continue;
+                    }
+                };
+
+                let current_token = lock_recover(&client.token).clone();
+                let current_generation = lock_recover(&generation).clone();
+                let mut auth_msg = json!({
+                    "type": "auth",
+                    "token": current_token,
+                    "clientId": client_id,
+                    "reqId": 1,
+                });
+                if let Some(gen) = &current_generation {
+                    auth_msg["generation"] = json!(gen);
+                }
+                let mut auth_ok = false;
+                if ws
+                    .send(Message::Text(auth_msg.to_string().into()))
+                    .await
+                    .is_ok()
+                {
+                    match wait_for_ws_auth_reply(&mut ws, &mut stop_fut).await {
+                        WsAuthOutcome::Stopped => return,
+                        WsAuthOutcome::Ack => auth_ok = true,
+                        WsAuthOutcome::Reset => {
+                            mark_stale(&room_active);
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        WsAuthOutcome::Rejected => {
+                            if client.has_refresh_token() {
+                                match client.refresh_tokens().await {
+                                    Ok(fresh) => {
+                                        let mut retry = json!({
+                                            "type": "auth",
+                                            "token": fresh.token,
+                                            "clientId": client_id,
+                                            "reqId": 2,
+                                        });
+                                        if let Some(gen) = &current_generation {
+                                            retry["generation"] = json!(gen);
+                                        }
+                                        if ws
+                                            .send(Message::Text(retry.to_string().into()))
+                                            .await
+                                            .is_ok()
+                                        {
+                                            match wait_for_ws_auth_reply(&mut ws, &mut stop_fut)
+                                                .await
+                                            {
+                                                WsAuthOutcome::Stopped => return,
+                                                WsAuthOutcome::Ack => auth_ok = true,
+                                                WsAuthOutcome::Reset => {
+                                                    mark_stale(&room_active);
+                                                    let _ = ws.close(None).await;
+                                                    return;
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Err(err) if is_session_gone(&err) => return,
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        WsAuthOutcome::Disconnected => {}
+                    }
+                }
+
+                if !auth_ok {
+                    tokio::select! {
+                        _ = &mut stop_fut => return,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                    continue;
+                }
+
+                // Send Sync Step 1 (`0x01 || local_state_vector`).
+                let local_sv = doc.transact().state_vector().encode_v1();
+                let mut step1 = Vec::with_capacity(1 + local_sv.len());
+                step1.push(0x01);
+                step1.extend_from_slice(&local_sv);
+                if ws.send(Message::Binary(step1.into())).await.is_err() {
+                    continue;
+                }
+
+                backoff_ms = 1_000;
+                room_active.store(true, Ordering::Relaxed);
+
+                let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+                ping_interval.tick().await;
+
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_fut => {
+                            room_active.store(false, Ordering::Relaxed);
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        _ = ping_interval.tick() => {
+                            if client.has_refresh_token()
+                                && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
+                            {
+                                if let Ok(fresh) = client.refresh_tokens().await {
+                                    let reauth = json!({
+                                        "type": "auth",
+                                        "token": fresh.token,
+                                        "clientId": client_id,
+                                    });
+                                    let _ = ws.send(Message::Text(reauth.to_string().into())).await;
+                                }
+                            }
+                            let ping = json!({ "type": "ping" });
+                            if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(out_update) = out_rx.recv() => {
+                            if out_update.is_empty() {
+                                continue;
+                            }
+                            let mut frame = Vec::with_capacity(1 + out_update.len());
+                            frame.push(0x02);
+                            frame.extend_from_slice(&out_update);
+                            if ws.send(Message::Binary(frame.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        maybe_msg = ws.next() => {
+                            match maybe_msg {
+                                Some(Ok(Message::Binary(bytes))) => {
+                                    if bytes.is_empty() {
+                                        continue;
+                                    }
+                                    let opcode = bytes[0];
+                                    let payload = &bytes[1..];
+                                    if opcode == 0x01 {
+                                        let sv = if payload.is_empty() {
+                                            StateVector::default()
+                                        } else {
+                                            match StateVector::decode_v1(payload) {
+                                                Ok(sv) => sv,
+                                                Err(_) => continue,
+                                            }
+                                        };
+                                        let diff = doc.transact().encode_state_as_update_v1(&sv);
+                                        if !diff.is_empty() {
+                                            let mut reply = Vec::with_capacity(1 + diff.len());
+                                            reply.push(0x02);
+                                            reply.extend_from_slice(&diff);
+                                            if ws.send(Message::Binary(reply.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    } else if opcode == 0x02 && !payload.is_empty() {
+                                        if let Ok(update) = Update::decode_v1(payload) {
+                                            let mut tx = doc.transact_mut_with(remote_origin);
+                                            let _ = tx.apply_update(update);
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Text(txt))) => {
+                                    if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                                        match v.get("type").and_then(Value::as_str) {
+                                            Some("reset") => {
+                                                mark_stale(&room_active);
+                                                let _ = ws.close(None).await;
+                                                return;
+                                            }
+                                            Some("authError") => {
+                                                let reason = v.get("reason").and_then(Value::as_str);
+                                                if !matches!(reason, Some("forbidden") | Some("project_deleted")) {
+                                                    force_refresh = true;
+                                                }
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Some(Ok(Message::Ping(p))) => {
+                                    if ws.send(Message::Pong(p)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Some(Ok(Message::Close(frame))) => {
+                                    // 4000: the log was reset and this doc is stale.
+                                    if frame.as_ref().map(|f| u16::from(f.code)) == Some(4000) {
+                                        mark_stale(&room_active);
+                                        return;
+                                    }
+                                    break;
+                                }
+                                None | Some(Err(_)) => {
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+
+                room_active.store(false, Ordering::Relaxed);
+                tokio::select! {
+                    _ = &mut stop_fut => return,
+                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                }
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+            }
+        });
+    }
+
     /// Download a file Statecraft stores, such as an image, from the address
     /// a query returned. Refuses a body larger than `max_bytes`.
     pub async fn download(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -779,19 +1339,34 @@ impl ConvexHttpClient {
         bytes: &[u8],
         states_count: u32,
         transitions_count: u32,
+        generation: Option<&str>,
     ) -> Result<()> {
-        self.mutation(
-            "yjsUpdates:append",
-            json!({
-                "projectId": project_id,
-                "clientId": client_id,
-                "bytes": Self::encode_bytes(bytes),
-                "statesCount": states_count,
-                "transitionsCount": transitions_count,
-            }),
-        )
-        .await?;
+        let mut args = json!({
+            "projectId": project_id,
+            "clientId": client_id,
+            "bytes": Self::encode_bytes(bytes),
+            "statesCount": states_count,
+            "transitionsCount": transitions_count,
+        });
+        // The log generation the doc was built from; the server refuses the
+        // append if the log was reset since (`CONFLICT (stale-generation)`).
+        if let Some(gen) = generation {
+            args["generation"] = json!(gen);
+        }
+        self.mutation("yjsUpdates:append", args).await?;
         Ok(())
+    }
+
+    /// The project's current Yjs log generation (its oldest row id), or `None`
+    /// for an empty log or a project this account cannot read.
+    pub async fn yjs_generation(&self, project_id: &str) -> Result<Option<String>> {
+        let v = self
+            .query(
+                "yjsUpdates:latestWatermarkForProject",
+                json!({ "projectId": project_id }),
+            )
+            .await?;
+        Ok(v.get("generation").and_then(Value::as_str).map(str::to_string))
     }
 
     pub async fn seed_yjs_if_empty(
@@ -3387,11 +3962,11 @@ pub struct LastBuildError {
 }
 
 /// Where a deployment serves its HTTP routes (`convex/http.ts`), given the
-/// URL its functions are called on. Convex serves the two on different
-/// origins: `<name>.convex.cloud` and `<name>.convex.site`, and on its own
-/// backend the next port up (the local stack's 3290/3291). A team server
-/// routes them by name, `api.<domain>` and `site.<domain>`. Anything else is
-/// returned unchanged.
+/// URL its functions are called on. The embedded MIT Statecraft backend serves
+/// both RPC (`/api/query`, `/api/mutation`, `/api/action`) and custom HTTP
+/// routes on the exact same single port, so loopback and single-origin URLs
+/// remain unchanged. Split-origin team servers (`api.<domain>` -> `site.<domain>`)
+/// and legacy `.convex.cloud` -> `.convex.site` hosts continue to map cleanly.
 pub fn http_actions_base(api_url: &str) -> String {
     let trimmed = api_url.trim_end_matches('/');
     let Ok(mut url) = reqwest::Url::parse(trimmed) else {
@@ -3402,14 +3977,96 @@ pub fn http_actions_base(api_url: &str) -> String {
     };
     if let Some(name) = host.strip_suffix(".convex.cloud") {
         let _ = url.set_host(Some(&format!("{name}.convex.site")));
-    } else if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
-        if let Some(port) = url.port().and_then(|p| p.checked_add(1)) {
-            let _ = url.set_port(Some(port));
-        }
     } else if let Some(domain) = host.strip_prefix("api.") {
         let _ = url.set_host(Some(&format!("site.{domain}")));
     }
     url.as_str().trim_end_matches('/').to_string()
+}
+
+/// Reactive query wakeup descriptor passed to
+/// [`ConvexHttpClient::spawn_query_wake_listener`].
+#[derive(Clone)]
+pub struct QueryWakeSubscription {
+    pub path: String,
+    pub args: Value,
+    pub wake: Arc<Notify>,
+}
+
+enum WsAuthOutcome {
+    Ack,
+    Rejected,
+    /// The Yjs room refused the peer's log generation: its doc must be rebuilt.
+    Reset,
+    Disconnected,
+    Stopped,
+}
+
+async fn wait_for_ws_auth_reply<S, F>(ws: &mut S, stop_fut: &mut F) -> WsAuthOutcome
+where
+    S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + futures_util::Sink<Message>
+        + Unpin,
+    F: std::future::Future<Output = ()> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        tokio::select! {
+            _ = &mut *stop_fut => return WsAuthOutcome::Stopped,
+            _ = tokio::time::sleep_until(deadline) => return WsAuthOutcome::Disconnected,
+            maybe_msg = ws.next() => {
+                match maybe_msg {
+                    Some(Ok(Message::Text(txt))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                            match v.get("type").and_then(Value::as_str) {
+                                Some("authAck") => return WsAuthOutcome::Ack,
+                                Some("authError") => return WsAuthOutcome::Rejected,
+                                Some("reset") => return WsAuthOutcome::Reset,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = ws.send(Message::Pong(p)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                        return WsAuthOutcome::Disconnected;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// Derive the multiplexed WebSocket sync endpoint (`ws(s)://<host>/api/sync`)
+/// from an HTTP API base URL.
+pub fn ws_sync_url(api_url: &str) -> Option<String> {
+    let trimmed = api_url.trim_end_matches('/');
+    let mut url = reqwest::Url::parse(trimmed).ok()?;
+    let next_scheme = match url.scheme() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => return None,
+    };
+    url.set_scheme(next_scheme).ok()?;
+    let base_path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{base_path}/api/sync"));
+    Some(url.to_string())
+}
+
+/// Derive the binary Yjs room WebSocket endpoint (`ws(s)://<host>/api/yjs/<project_id>`).
+pub fn ws_yjs_room_url(api_url: &str, project_id: &str) -> Option<String> {
+    let trimmed = api_url.trim_end_matches('/');
+    let mut url = reqwest::Url::parse(trimmed).ok()?;
+    let next_scheme = match url.scheme() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => return None,
+    };
+    url.set_scheme(next_scheme).ok()?;
+    let base_path = url.path().trim_end_matches('/');
+    url.set_path(&format!("{base_path}/api/yjs/{project_id}"));
+    Some(url.to_string())
 }
 
 #[cfg(test)]
@@ -3418,8 +4075,9 @@ mod tests {
     fn http_actions_base_follows_each_deployment_shape() {
         use super::http_actions_base as f;
         assert_eq!(f("https://happy-otter-1.convex.cloud"), "https://happy-otter-1.convex.site");
-        assert_eq!(f("http://127.0.0.1:3290"), "http://127.0.0.1:3291");
-        assert_eq!(f("http://127.0.0.1:3290/"), "http://127.0.0.1:3291");
+        assert_eq!(f("http://127.0.0.1:3290"), "http://127.0.0.1:3290");
+        assert_eq!(f("http://127.0.0.1:3290/"), "http://127.0.0.1:3290");
+        assert_eq!(f("http://localhost:8080"), "http://localhost:8080");
         assert_eq!(f("https://api.statecraft.example.org"), "https://site.statecraft.example.org");
         assert_eq!(f("https://convex.internal:8443"), "https://convex.internal:8443");
     }
@@ -3800,5 +4458,308 @@ mod tests {
         }))
         .unwrap();
         assert!(msg.starts_with("Install Statecraft's GitHub App"));
+    }
+
+    #[test]
+    fn ws_sync_url_converts_http_and_https_origins() {
+        assert_eq!(
+            ws_sync_url("http://127.0.0.1:3290"),
+            Some("ws://127.0.0.1:3290/api/sync".to_string())
+        );
+        assert_eq!(
+            ws_sync_url("http://127.0.0.1:3290/"),
+            Some("ws://127.0.0.1:3290/api/sync".to_string())
+        );
+        assert_eq!(
+            ws_sync_url("https://api.statecraft.example.org"),
+            Some("wss://api.statecraft.example.org/api/sync".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn query_wake_listener_authenticates_subscribes_and_notifies_on_batch() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // 1. Expect auth frame
+            let auth_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let auth_val: Value = serde_json::from_str(&auth_frame).unwrap();
+            assert_eq!(auth_val["type"], "auth");
+            assert_eq!(auth_val["token"], "test-jwt");
+            ws.send(Message::Text(
+                json!({ "type": "authAck", "ok": true, "reqId": 1 })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. Expect sub frame
+            let sub_frame = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let sub_val: Value = serde_json::from_str(&sub_frame).unwrap();
+            assert_eq!(sub_val["type"], "sub");
+            assert_eq!(sub_val["id"], 1);
+            assert_eq!(sub_val["path"], "yjsUpdates:listIdsForProject");
+
+            // 3. Initial empty baseline batch (should not trigger wake)
+            ws.send(Message::Text(
+                json!({
+                    "type": "batch",
+                    "updates": [{ "id": 1, "status": "success", "value": [] }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            tokio::time::sleep(Duration::from_millis(25)).await;
+
+            // 4. Subsequent mutation invalidation batch (must wake subscriber immediately)
+            ws.send(Message::Text(
+                json!({
+                    "type": "batch",
+                    "updates": [{ "id": 1, "status": "success", "value": [{ "_id": "u1" }] }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Keep socket open until client closes on stop_notify
+            let _ = ws.next().await;
+        });
+
+        let wake = Arc::new(Notify::new());
+        let stop = Arc::new(Notify::new());
+        let client = ConvexHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
+        client.spawn_query_wake_listener(
+            vec![QueryWakeSubscription {
+                path: "yjsUpdates:listIdsForProject".to_string(),
+                args: json!({ "projectId": "p1", "since": 100.0 }),
+                wake: Arc::clone(&wake),
+            }],
+            Arc::clone(&stop),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), wake.notified())
+            .await
+            .expect("wake notification must arrive on invalidation batch");
+
+        stop.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn yjs_room_client_streams_binary_updates_both_ways() {
+        use std::sync::atomic::AtomicBool;
+        use yrs::updates::decoder::Decode;
+        use yrs::{Array, Doc, ReadTxn, StateVector, Transact, Update};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_doc = Doc::new();
+        {
+            let states = server_doc.get_or_insert_array("states");
+            let mut txn = server_doc.transact_mut();
+            states.push_back(&mut txn, "from-server");
+        }
+        let server_full = server_doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let server_full_for_verify = server_full.clone();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // 1. Expect auth frame
+            let auth_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let auth_json: Value = serde_json::from_str(&auth_txt).unwrap();
+            assert_eq!(auth_json["type"], "auth");
+            ws.send(Message::Text(
+                json!({ "type": "authAck", "ok": true, "canWrite": true })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. Expect binary `0x01 || client_sv`
+            let step1 = ws.next().await.unwrap().unwrap().into_data();
+            assert_eq!(step1[0], 0x01);
+
+            // 3. Push binary `0x02 || server_full`
+            let mut reply = Vec::with_capacity(1 + server_full.len());
+            reply.push(0x02);
+            reply.extend_from_slice(&server_full);
+            ws.send(Message::Binary(reply.into())).await.unwrap();
+
+            // 4. Receive client's outgoing `0x02 || local_update`
+            let out_frame = ws.next().await.unwrap().unwrap().into_data();
+            assert_eq!(out_frame[0], 0x02);
+            let _ = received_tx.send(out_frame[1..].to_vec());
+
+            let _ = ws.next().await;
+        });
+
+        let client_doc = Arc::new(Doc::new());
+        let room_active = Arc::new(AtomicBool::new(false));
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+        let stop = Arc::new(Notify::new());
+
+        let client = ConvexHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
+        client.spawn_yjs_room_client(
+            "proj-1".to_string(),
+            "daemon-1".to_string(),
+            Arc::clone(&client_doc),
+            b"remote",
+            Arc::clone(&room_active),
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            out_rx,
+            Arc::clone(&stop),
+        );
+
+        // Wait for server update (`"from-server"`) to apply to `client_doc`
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let len = {
+                let states = client_doc.get_or_insert_array("states");
+                let txn = client_doc.transact();
+                states.len(&txn)
+            };
+            if len == 1 && room_active.load(Ordering::Relaxed) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for server Yjs sync");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Send a local binary update from client -> server
+        let local_delta = {
+            let before_sv = client_doc.transact().state_vector();
+            {
+                let states = client_doc.get_or_insert_array("states");
+                let mut txn = client_doc.transact_mut();
+                states.push_back(&mut txn, "from-daemon");
+            }
+            client_doc.transact().encode_state_as_update_v1(&before_sv)
+        };
+        out_tx.send(local_delta).await.unwrap();
+
+        let got_bytes = tokio::time::timeout(Duration::from_secs(2), received_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        let verify_doc = Doc::new();
+        {
+            let mut txn = verify_doc.transact_mut();
+            txn.apply_update(Update::decode_v1(&server_full_for_verify).unwrap())
+                .unwrap();
+            txn.apply_update(Update::decode_v1(&got_bytes).unwrap()).unwrap();
+        }
+        let verify_states = verify_doc.get_or_insert_array("states");
+        assert_eq!(verify_states.len(&verify_doc.transact()), 2);
+
+        stop.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    /// R2-C1: the room client reports its doc's log generation, and when the
+    /// room answers `reset` it marks the engine stale, stops syncing, and
+    /// applies nothing from the new log onto the old doc.
+    #[tokio::test]
+    async fn yjs_room_client_stops_and_marks_stale_on_reset() {
+        use std::sync::atomic::AtomicBool;
+        use yrs::{Array, Doc, ReadTxn, StateVector, Transact};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (gen_tx, gen_rx) = tokio::sync::oneshot::channel::<Value>();
+
+        let new_doc = Doc::new();
+        {
+            let states = new_doc.get_or_insert_array("states");
+            let mut txn = new_doc.transact_mut();
+            states.push_back(&mut txn, "vue-clean-starter");
+        }
+        let new_full = new_doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let auth_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let auth_json: Value = serde_json::from_str(&auth_txt).unwrap();
+            let _ = gen_tx.send(auth_json["generation"].clone());
+            // The doc came from an older generation: reset, then (as an
+            // out-of-order server might) push the new log anyway.
+            ws.send(Message::Text(
+                json!({ "type": "reset", "generation": "gen-new" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            let mut frame = vec![0x02];
+            frame.extend_from_slice(&new_full);
+            let _ = ws.send(Message::Binary(frame.into())).await;
+            let _ = ws.next().await;
+        });
+
+        let old_doc = Arc::new(Doc::new());
+        {
+            let states = old_doc.get_or_insert_array("states");
+            let mut txn = old_doc.transact_mut();
+            states.push_back(&mut txn, "react-initial-1");
+        }
+        let room_active = Arc::new(AtomicBool::new(false));
+        let stale = Arc::new(AtomicBool::new(false));
+        let (_out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+        let stop = Arc::new(Notify::new());
+
+        let client = ConvexHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
+        client.spawn_yjs_room_client(
+            "proj-1".to_string(),
+            "daemon-1".to_string(),
+            Arc::clone(&old_doc),
+            b"remote",
+            Arc::clone(&room_active),
+            Arc::new(Mutex::new(Some("gen-old".to_string()))),
+            Arc::clone(&stale),
+            out_rx,
+            Arc::clone(&stop),
+        );
+
+        let sent_generation = tokio::time::timeout(Duration::from_secs(2), gen_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent_generation, json!("gen-old"));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !stale.load(Ordering::Relaxed) {
+            assert!(tokio::time::Instant::now() < deadline, "reset never marked the doc stale");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!room_active.load(Ordering::Relaxed));
+        let states: Vec<String> = {
+            let arr = old_doc.get_or_insert_array("states");
+            let txn = old_doc.transact();
+            arr.iter(&txn).map(|v| v.to_string(&txn)).collect()
+        };
+        assert_eq!(states, vec!["react-initial-1".to_string()]);
+
+        stop.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

@@ -20,7 +20,7 @@
 // The MCP tools are in `mcp.ts`. The worker side is
 // `services/journey-worker/src/localAgentBridge.ts`.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -39,8 +39,8 @@ import {
 
 const MAX_AGENT_NAME = 60;
 const MAX_SUMMARY = 2_000;
-const MAX_INPUT_CHARS = 400_000;
-const MAX_RESULT_CHARS = 400_000;
+const MAX_INPUT_CHARS = 8_000_000;
+const MAX_RESULT_CHARS = 8_000_000;
 const MAX_ERROR_CHARS = 4_000;
 
 type Fail = { ok: false; error: string };

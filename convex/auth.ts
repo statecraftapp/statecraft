@@ -1,10 +1,10 @@
-import { convexAuth } from '@convex-dev/auth/server';
-import { Password } from '@convex-dev/auth/providers/Password';
-import { Email } from '@convex-dev/auth/providers/Email';
-import { ConvexCredentials } from '@convex-dev/auth/providers/ConvexCredentials';
-import GitHub from '@auth/core/providers/github';
-import Google from '@auth/core/providers/google';
-import type { GenericMutationCtx } from 'convex/server';
+import { convexAuth } from '../server/auth/index';
+import { Password } from '../server/auth/index';
+import { Email } from '../server/auth/index';
+import { ConvexCredentials } from '../server/auth/index';
+import { GitHub } from '../server/auth/index';
+import { Google } from '../server/auth/index';
+import type { GenericMutationCtx } from '../server/runtime/server';
 import type { DataModel, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { sendMail } from './email';
@@ -30,9 +30,19 @@ const CODE_LENGTH = 8;
 // email alongside the code, so a short code is secure enough: Convex Auth
 // rate-limits failed attempts to 10/hour by default.
 async function generateNumericCode(): Promise<string> {
-  const bytes = new Uint8Array(CODE_LENGTH);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => (b % 10).toString()).join('');
+  const digits: string[] = [];
+  const buf = new Uint8Array(16);
+  while (digits.length < CODE_LENGTH) {
+    crypto.getRandomValues(buf);
+    for (const b of buf) {
+      // Reject >= 250 so 0..249 maps onto 0..9 with exact 25/250 uniformity (zero modulo bias).
+      if (b < 250) {
+        digits.push((b % 10).toString());
+        if (digits.length === CODE_LENGTH) break;
+      }
+    }
+  }
+  return digits.join('');
 }
 
 // @convex-dev/auth passes the action context as a second argument that its
@@ -193,8 +203,9 @@ export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth({
       profile: (params) => {
         const name = typeof params.name === 'string' ? params.name.trim() : '';
         const token = typeof params.signUpToken === 'string' ? params.signUpToken.trim() : '';
+        const email = typeof params.email === 'string' ? params.email.trim().toLowerCase() : String(params.email ?? '').trim().toLowerCase();
         return {
-          email: params.email as string,
+          email,
           ...(name ? { name } : {}),
           ...(token ? { signUpToken: token } : {}),
         };
@@ -233,7 +244,7 @@ export const { auth, signIn, signOut, store, isAuthenticated } = convexAuth({
       // table typechecks.
       const ctx = ctxArg as unknown as GenericMutationCtx<DataModel>;
       const isEmailVerified = profile.emailVerified === true || type === 'oauth';
-      const email = typeof profile.email === 'string' ? profile.email : undefined;
+      const email = typeof profile.email === 'string' ? profile.email.trim().toLowerCase() : undefined;
       const profileName = typeof profile.name === 'string' ? profile.name : undefined;
       const profileImage = typeof profile.image === 'string' ? profile.image : undefined;
 

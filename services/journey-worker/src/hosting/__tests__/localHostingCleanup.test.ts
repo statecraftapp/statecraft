@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { getFunctionName } from 'convex/server';
+import { getFunctionName } from '../../../../../server/runtime/server.js';
 import { clearLocalHostingState } from '../repoUpdates';
 
 test('a Local mode worker asks Convex to clear what an older stack left', async () => {

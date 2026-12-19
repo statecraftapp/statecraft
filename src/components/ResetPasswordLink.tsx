@@ -1,6 +1,6 @@
 import { FormEvent, useState } from 'react'
-import { useAction, useQuery } from 'convex/react'
-import { useAuthActions } from '@convex-dev/auth/react'
+import { useAction, useQuery } from '../../server/runtime/react'
+import { useAuthActions } from '../../server/runtime/react'
 import { api } from '../../convex/_generated/api'
 import { Button, Card, Field, Input, Stack, Text } from '../ui'
 

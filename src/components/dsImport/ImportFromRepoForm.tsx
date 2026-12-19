@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation } from '../../../server/runtime/react';
 import { useNavigate } from '@tanstack/react-router';
 import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';

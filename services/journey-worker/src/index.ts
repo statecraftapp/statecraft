@@ -54,7 +54,6 @@ import { recordFailure } from './failRun.js';
 import { clearLocalHostingState, removeLeftoverClones, runHosting, stopAllDevServers } from './hosting/repoUpdates.js';
 import { subscribeToQueue, Wakeup } from './claimSignal.js';
 import { runDsHealthChecks } from './dsHealth.js';
-import { runGitHostRequests } from './gitHostRequests/processor.js';
 import { shouldExitIdle } from './idleExit.js';
 
 // How long the claim has to keep failing before it is worth an alert.
@@ -179,20 +178,9 @@ async function main() {
   // exiting, giving `convex run` callers time to seed a run after starting
   // the worker.
   let lastNonIdleAt = Date.now();
-  let gitHostRequestsInFlight = 0;
-
-  // Requests that carry a git access token, which Convex queues for the
-  // worker because only the worker can check a host's addresses first.
-  const gitHostRequests = runGitHostRequests({
-    convexUrl: config.convexUrl,
-    raw: convex.raw,
-    serviceToken: config.serviceToken,
-    isShuttingDown: () => shutdown,
-    onActiveChange: (active) => {
-      gitHostRequestsInFlight = active;
-      lastNonIdleAt = Date.now();
-    },
-  }).catch((err) => log.errorWithCause('git host requests stopped', err));
+  // Git host probes now execute directly in-process on the Node backend
+  // (`server/runtime/guardedGitFetch.ts`) without queuing for the worker.
+  const gitHostRequestsInFlight = 0;
 
   // Wake the claim loop when the queue changes, a run finishes, or a shutdown
   // signal arrives. `claimFallbackMs` bounds the wait if none of these fire.
@@ -483,7 +471,7 @@ async function main() {
     );
   }
   stopAllDevServers();
-  await Promise.race([Promise.all([hosting, dsHealth, gitHostRequests]), sleep(1000)]);
+  await Promise.race([Promise.all([hosting, dsHealth]), sleep(1000)]);
   log.info('exit');
   process.exit(0);
 }

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from 'react'
-import { ConvexAuthProvider, useAuthActions } from '@convex-dev/auth/react'
-import { Authenticated, AuthLoading, Unauthenticated, useMutation, useQuery } from 'convex/react'
+import { ConvexAuthProvider, useAuthActions } from '../../server/runtime/react'
+import { Authenticated, AuthLoading, Unauthenticated, useMutation, useQuery } from '../../server/runtime/react'
 import { api } from '../../convex/_generated/api'
 import { convexClient } from '../lib/convex'
 import { MissingConvexConfig } from '../components/MissingConvexConfig'

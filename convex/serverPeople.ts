@@ -1,7 +1,7 @@
 // The People section of the Server setup page: every account on a team
 // server, for its admins. An admin can delete an account, or make a reset
 // link when the server cannot send reset emails (convex/passwordResetLinks.ts).
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import type { Id } from './_generated/dataModel';
 import { mutation, query, type QueryCtx } from './_generated/server';
 import { auth } from './auth';

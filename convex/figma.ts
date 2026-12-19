@@ -10,7 +10,7 @@
 // encrypted (never handed to the SPA in a URL fragment) and refreshed on
 // expiry via the stored refresh token (Figma access tokens are ~90d-lived).
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { action, internalAction, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';

@@ -12,7 +12,7 @@
 // resolves its owner's credential. Phase 3 adds the per-provider PublishTarget
 // adapters that consume getIntegrationTokenForRun.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';

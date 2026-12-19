@@ -18,6 +18,9 @@ const ALLOWLIST = [
   'TERM', 'USER', 'LOGNAME', 'NODE_PATH',
   'COREPACK_HOME', 'COREPACK_DEFAULT_TO_LATEST',
   'FNM_DIR', 'NVM_DIR', 'VOLTA_HOME',
+  // Lets the `statecraft` CLI fetch an exact pinned Node through Volta in the
+  // team-server image (see daemon/core/src/node_manager.rs).
+  'STATECRAFT_NODE_AUTO_FETCH',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR',
 ] as const;

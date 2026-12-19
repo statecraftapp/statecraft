@@ -5,7 +5,7 @@
 // changes, and the claim loop then claims at once. The loop also wakes when a
 // run finishes, and on a slow fallback timer in case the subscription drops.
 
-import { ConvexClient } from 'convex/browser';
+import { ConvexClient } from '../../../server/runtime/browserClient.js';
 import WebSocket from 'ws';
 import { api } from '../../../convex/_generated/api.js';
 import { log } from './log.js';

@@ -28,7 +28,7 @@
 //                          ├─ failed
 //                          └─ cancel_requested → idle | failed
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';

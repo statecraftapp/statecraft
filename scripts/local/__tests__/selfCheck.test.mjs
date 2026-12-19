@@ -69,16 +69,3 @@ test('runSelfCheck warns when anyone can sign up', async () => {
   assert.match(lines[0], /anyone who can open https:\/\/editor\.acme\.com can create an account/);
   assert.match(lines[1], /both reach this server/);
 });
-
-test('interestingLines keeps warnings, errors and failed background jobs', async () => {
-  const { interestingLines } = await import('../lib/functionLogs.mjs');
-  assert.deepEqual(
-    interestingLines([
-      { kind: 'Progress', identifier: 'smtp:send', logLines: ["[ERROR] '[email] SMTP send failed'", '[LOG] fine'] },
-      { kind: 'Completion', identifier: 'crons:sweep', caller: 'Cron', error: 'Boom\n at x', logLines: [] },
-      { kind: 'Completion', identifier: 'users:me', caller: 'HttpApi', error: 'Not signed in', logLines: [] },
-      { kind: 'Completion', identifier: 'a:b', logLines: [{ level: 'WARN', messages: ['careful'] }] },
-    ]),
-    ["smtp:send: [ERROR] '[email] SMTP send failed'", 'crons:sweep: [ERROR] Boom', 'a:b: [WARN] careful'],
-  );
-});

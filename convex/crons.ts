@@ -4,7 +4,7 @@
 // file lean — long-running logic belongs in the referenced internal function,
 // not inline here.
 
-import { cronJobs } from 'convex/server';
+import { cronJobs } from '../server/runtime/server';
 import { internal } from './_generated/api';
 
 const crons = cronJobs();

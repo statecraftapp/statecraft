@@ -8,7 +8,7 @@ import React, {
   useState,
 } from 'react';
 import * as Y from 'yjs';
-import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
+import { useAction, useConvex, useMutation, useQuery } from '../../server/runtime/react';
 import { useNavigate, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';

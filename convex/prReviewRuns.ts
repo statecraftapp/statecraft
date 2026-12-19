@@ -21,7 +21,7 @@
 //                                                ↘ failed
 // cancel_requested is permitted from any non-terminal state.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
 import { localSingleUserEnabled } from './localUser';
 import { cancelRunRow } from './runFailure';

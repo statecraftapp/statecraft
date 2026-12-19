@@ -1,4 +1,4 @@
-import { RateLimiter, HOUR, DAY } from '@convex-dev/rate-limiter';
+import { RateLimiter, HOUR, DAY } from '../server/runtime/rateLimiter';
 import { components } from './_generated/api';
 import type { MutationCtx, ActionCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';

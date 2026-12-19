@@ -439,7 +439,7 @@ export function makeDsTools(ctx: DsToolContext) {
       nodeManager: z
         .enum(['nvm', 'fnm', 'volta'])
         .optional()
-        .describe('Optional Node version manager (`node.manager`). Use `fnm` when the build must switch to `nodeVersion` via fnm; requires a 3-part `nodeVersion` such as "22.12.0".'),
+        .describe('Optional Node version manager (`node.manager`). Use `volta` on team/container servers (Volta is preinstalled there and fetches an exact pinned version on first use) or `fnm`/`nvm` when available on the host; requires a 3-part `nodeVersion` such as "22.12.0".'),
       registry: z
         .record(z.string(), z.string())
         .optional()

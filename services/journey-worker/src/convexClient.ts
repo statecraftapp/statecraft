@@ -6,7 +6,7 @@
 // packages must have compatible `convex` versions in their package.json (we
 // pin to ^1.35.1 to match the main app).
 
-import { ConvexHttpClient } from 'convex/browser';
+import { ConvexHttpClient } from '../../../server/runtime/browserClient.js';
 import type { RepoCredential } from '../../../convex/lib/repoCredential.js';
 import { api } from '../../../convex/_generated/api.js';
 import type { Id } from '../../../convex/_generated/dataModel.js';

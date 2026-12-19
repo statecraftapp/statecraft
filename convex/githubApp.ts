@@ -5,7 +5,7 @@
 // query/action surface. See `convex/lib/githubApp.ts` for the network + crypto
 // primitives.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { internalAction, internalMutation, internalQuery } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';

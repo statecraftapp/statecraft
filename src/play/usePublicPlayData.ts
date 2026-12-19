@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useConvex } from 'convex/react';
+import { useConvex } from '../../server/runtime/react';
 import * as Y from 'yjs';
 import { api } from '../../convex/_generated/api';
 import { yDocToProject } from '../collab/yjsSchema';

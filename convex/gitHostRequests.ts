@@ -26,15 +26,17 @@
 // row again. The worker ends every job within `GIT_HOST_JOB_DEADLINE_MS`, and
 // the action waits long enough for a second claim to finish.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { action, internalMutation, internalQuery, mutation, query, type ActionCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { normalizeBearer, peekServiceToken, requireServiceToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
-import { decryptConnectionToken, encryptConnectionSecret } from './lib/gitConnectionSecrets';
+import { decryptConnectionToken } from './lib/gitConnectionSecrets';
 import type { GitHostJob, GitHostJobResult } from './lib/gitHostProbes';
-import { GIT_HOST_WAIT_MS, leaseExpired, noAnswerError } from './lib/gitHostLease';
+import { GIT_HOST_WAIT_MS, leaseExpired } from './lib/gitHostLease';
+import { gitHostOptions } from './lib/ssrfGuard';
+import { executeGitHostJob } from '../server/runtime/guardedGitFetch';
 
 const KIND = v.union(
   v.literal('verify'),
@@ -196,29 +198,16 @@ export const _remove = internalMutation({
  * refused or one that did not answer within the job deadline, comes back as
  * `{ ok: false, reason, message }`.
  */
-export async function runOnWorker(ctx: ActionCtx, job: GitHostJob): Promise<GitHostJobResult> {
-  const { token, ...rest } = job;
-  const { ciphertext, iv } = await encryptConnectionSecret(token);
-  const id: Id<'gitHostRequests'> = await ctx.runMutation(internal.gitHostRequests._enqueue, {
-    ...rest,
-    ciphertext,
-    iv,
-  });
-  const deadline = Date.now() + WAIT_MS;
-  let delay = 100;
-  let last: { status: 'queued' | 'running' | 'done'; claimedAt?: number; result: unknown } | null = null;
-  try {
-    while (Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      delay = Math.min(delay * 2, 1000);
-      last = await ctx.runQuery(internal.gitHostRequests._get, { id });
-      if (last?.status === 'done') return last.result as GitHostJobResult;
-    }
-  } finally {
-    await ctx.runMutation(internal.gitHostRequests._remove, { id });
-  }
-  const { hint, message } = noAnswerError(last);
-  return throwAppError('EXTERNAL_SERVICE', { resource: 'git-connection', hint, message });
+/**
+ * Execute `job` directly in-process via DNS-pinned, SSRF-guarded `node:dns` +
+ * `node:http(s)` without bouncing through the database `gitHostRequests` queue.
+ */
+export async function runOnWorker(_ctx: ActionCtx, job: GitHostJob): Promise<GitHostJobResult> {
+  return executeGitHostJob(
+    job,
+    { ssrf: gitHostOptions(process.env) },
+    WAIT_MS,
+  );
 }
 
 /** Throw the failure the worker reported, as an error the page can show. */

@@ -4,7 +4,7 @@
 // forwards each JSON-RPC message to the `rpc` action below, signed in as the
 // CLI's user. The tools work on the user's own projects with the same
 // membership checks as the editor; the editor shows their changes live.
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { action, internalMutation, internalQuery } from './_generated/server';
 import type { ActionCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';

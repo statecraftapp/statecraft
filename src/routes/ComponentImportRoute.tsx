@@ -13,7 +13,7 @@
 // where the user already is when it happens.
 
 import { useState, type ReactNode } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation, useQuery } from '../../server/runtime/react';
 import { Link, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';

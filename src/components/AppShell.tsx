@@ -1,7 +1,7 @@
 import { Fragment, ReactNode, useRef, useState } from 'react';
 import { runtimeConfig } from '../lib/runtimeConfig';
 import { Link, useNavigate, useParams, useRouterState } from '@tanstack/react-router';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation, useQuery } from '../../server/runtime/react';
 import { useUnifiedSignOut } from '../lib/useUnifiedSignOut';
 import { isDesktop } from '../lib/desktop';
 import { localSettingsLabel } from '../lib/localMachine';
@@ -10,7 +10,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { useIsNarrow } from '../hooks/useMediaQuery';
 import { useErrorState } from '../hooks/useErrorState';
 import { ErrorBanner } from './ErrorBanner';
-import type { FunctionReturnType } from 'convex/server';
+import type { FunctionReturnType } from '../../server/runtime/server';
 import { SyncIndicator } from '../collab/SyncIndicator';
 import {
   AccountAvatar,

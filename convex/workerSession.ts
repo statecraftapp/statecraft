@@ -12,7 +12,7 @@
 //
 // See `.claude/docs/run-lifecycle.md`.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { mutation, type MutationCtx } from './_generated/server';
 import { resolveServiceToken, normalizeBearer } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';

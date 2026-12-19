@@ -21,7 +21,7 @@
 // See .claude/docs/design-systems.md + agent-security.md; the outbound half
 // (preview + PR) lives in `designSystemPreviewRuns.ts` and `exportRuns.ts`.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import { componentPackage } from './lib/packageExports';
 import { openLocalAgentHandoff } from './localAgentTasks';
 import { cancelRunRow } from './runFailure';

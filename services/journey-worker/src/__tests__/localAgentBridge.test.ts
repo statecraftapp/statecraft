@@ -7,7 +7,7 @@ import {
   type BridgePoll,
   type BridgeTool,
 } from '../localAgentBridge.js';
-import { convexToJson, type Value } from 'convex/values';
+import { convexToJson, type Value } from '../../../../server/runtime/values.js';
 import { agentTaskReply, decideAgentTask } from '../../../../convex/lib/localAgentTask.js';
 
 /** A channel that plays back a list of polls and records what the worker sent. */

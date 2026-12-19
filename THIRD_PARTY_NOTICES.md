@@ -6,37 +6,11 @@ keeps in this repository, and the licence each one is under. It does not
 repeat every npm package and Rust crate. See
 [Full dependency lists](#full-dependency-lists) for how to generate those.
 
-## Convex backend
-
-- **What:** `convex-local-backend`, the database and function runtime behind
-  every Statecraft install.
-- **Source:** <https://github.com/get-convex/convex-backend>. The version is
-  pinned in [`scripts/local/backend.lock.json`](./scripts/local/backend.lock.json)
-  (tag and sha256 digest for each platform).
-- **Licence:** Functional Source License 1.1, Apache 2.0 Future License
-  (FSL-1.1-Apache-2.0), copyright Convex, Inc. Full text:
-  <https://github.com/get-convex/convex-backend/blob/main/LICENSE.md>.
-- **How it reaches you:**
-  - It is not in this repository.
-  - The desktop app and `statecraft local start` download it from the
-    project's GitHub releases on first start, check its digest, and keep it in
-    `~/.statecraft/local/bin/`.
-  - The Docker image built from [`Dockerfile`](./Dockerfile) downloads it at
-    build time and copies it into the image, with the licence text from the
-    same tag beside it at `/opt/statecraft/backend/<tag>/LICENSE.md`.
-- The FSL is not an open-source licence. It governs your use of the backend,
-  not your use of Statecraft's code. Read it before you build a commercial
-  product or service on it.
-
-`scripts/local/lib/adminKey.mjs` reimplements the backend's admin-key format
-(`crates/keybroker`) so a local install can mint its own admin key without a
-network connection. It is written for this repository and contains no code
-copied from the backend.
-
 ## Node.js
 
-- **What:** the Node.js runtime inside the macOS desktop app, so the app runs
-  on a Mac with no Node installed.
+- **What:** the Node.js runtime inside the macOS desktop app (including its
+  built-in `node:sqlite` SQLite engine), so the app runs on a Mac with no Node
+  installed.
 - **Version:** pinned in [`scripts/local/node.lock.json`](./scripts/local/node.lock.json).
 - **Licence:** MIT, plus the licences of the components Node.js bundles. The
   desktop app keeps Node's own `LICENSE` file beside the runtime
@@ -50,14 +24,11 @@ copied from the backend.
 [`Dockerfile`](./Dockerfile) and publishes `ghcr.io/statecraftapp/statecraft`.
 The image is based on `node:24-bookworm-slim` (Debian) and includes:
 
-- **Statecraft** under the MIT licence in [`LICENSE`](./LICENSE).
-- **`convex-local-backend`** under FSL-1.1-Apache-2.0, with its licence text at
-  `/opt/statecraft/backend/<tag>/LICENSE.md` in the image.
-- **fnm** (<https://github.com/Schniz/fnm>, pinned by `FNM_VERSION` in
-  `Dockerfile`) under GPL-3.0 (text at `/usr/share/common-licenses/GPL-3` in the
-  Debian base image, source at the matching tag on GitHub). It is a separate
-  program that design-system builds call to install a repository's pinned Node
-  version. Statecraft does not link to it.
+- **Statecraft** (including its built-in SQLite + HTTP/WebSocket backend) under
+  the MIT licence in [`LICENSE`](./LICENSE).
+- **Volta** (<https://github.com/volta-cli/volta>, pinned by `VOLTA_VERSION` in
+  `Dockerfile`) under BSD-2-Clause. It is a separate program that design-system
+  builds call to run a repository's pinned Node version.
 - **Node.js, corepack (pnpm and Yarn), and Debian packages** (`git`, `curl`,
   `unzip`, `python3`, `make`, `g++`, `tini`), which carry their own licences
   under `/usr/share/doc/*/copyright` in the image.

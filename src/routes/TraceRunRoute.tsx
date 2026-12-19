@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
-import type { FunctionReturnType } from 'convex/server';
+import { useMutation, useQuery } from '../../server/runtime/react';
+import type { FunctionReturnType } from '../../server/runtime/server';
 import { Link, useParams } from '@tanstack/react-router';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';

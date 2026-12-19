@@ -17,7 +17,7 @@
 // runs only inside the httpAction's server scope. A user's own key wins; the
 // deployment's ANTHROPIC_API_KEY, if the operator set one, is the fallback.
 
-import { v } from 'convex/values';
+import { v } from '../server/runtime/values';
 import {
   internalAction,
   internalQuery,
