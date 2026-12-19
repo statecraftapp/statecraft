@@ -162,3 +162,28 @@ test('reordering keeps an edit made to the same frame elsewhere', async () => {
   assert.deepEqual((await applySyncEdits(doc, added, by)).statuses, ['applied', 'applied']);
   assert.deepEqual(frameOrder(doc), ['new', 'b', 'a', 'c']);
 });
+
+test('the newest edit stays when the clocks differ', async () => {
+  const HOUR = 3_600_000;
+  const now = 10 * HOUR;
+  // The app edit is at 5:00 and the file edit 10 minutes before or after it.
+  for (const clockBehind of [0, HOUR, -HOUR]) {
+    for (const [minutes, kept] of [[10, 'keptFile'], [-10, 'keptApp']] as const) {
+      const doc = project();
+      typeInApp(doc, 'APP', 5 * HOUR);
+      const fileTime = 5 * HOUR + minutes * 60_000 - clockBehind;
+      const { statuses } = await applySyncEdits(
+        doc,
+        [{ kind: 'code', frameId: 'a', baseHash: await sha256Hex('<p>a</p>'), code: 'FILE', fileTime }],
+        { userId: 'priya', codeTimesFrom: 0, now, clockBehind },
+      );
+      assert.deepEqual(statuses, [kept], `${clockBehind} ${minutes}`);
+    }
+  }
+});
+
+test('an app time in the future does not win for ever', async () => {
+  const doc = project();
+  typeInApp(doc, 'APP', by.now + 1);
+  assert.deepEqual((await save(doc, 2000)).statuses, ['keptFile']);
+});

@@ -143,13 +143,15 @@ export const applyEdits = mutation({
     syncVersion: syncVersionArg,
     /** The log the files came from. Refused if the project was reset since. */
     generation: v.union(v.id('yjsUpdates'), v.null()),
+    /** The time on the sender's clock. Its file times are from the same clock. */
+    sentAt: v.number(),
     edits: v.array(syncEdit),
   },
   returns: v.object({
     statuses: v.array(syncStatus),
     stateVector: v.bytes(),
   }),
-  handler: async (ctx, { projectId, syncVersion, generation, edits }) => {
+  handler: async (ctx, { projectId, syncVersion, generation, sentAt, edits }) => {
     requireSyncVersion(syncVersion);
     // includes-trash: unsent edits reach the copy in Trash before files go.
     const project = await ctx.db.get(projectId);
@@ -171,6 +173,7 @@ export const applyEdits = mutation({
       userId,
       codeTimesFrom: server?.codeTimesFrom ?? now,
       now,
+      clockBehind: now - sentAt,
     });
     for (const version of replaced) await saveFrameVersion(ctx, projectId, 'newer', version);
     if (statuses.some((s) => s === 'applied' || s === 'keptFile')) {

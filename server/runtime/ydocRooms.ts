@@ -631,6 +631,8 @@ export class YDocRoomManager {
   }
 
   private async recheckRoomAccess(room: ActiveProjectRoom): Promise<void> {
+    // The project may have been restored since the last check.
+    room.closing = false;
     for (const peer of [...room.peers]) {
       if (room.closed) return;
       if (!peer.authenticated || !peer.identity) continue;
@@ -660,7 +662,8 @@ export class YDocRoomManager {
 
   /**
    * The project is in Trash. Save what the room holds, then close it, so a
-   * restore brings back every edit. If a save fails, keep the room and try again.
+   * restore brings back every edit. If a save fails, or another edit arrives,
+   * keep the room and check again.
    */
   private async saveAndClose(room: ActiveProjectRoom): Promise<void> {
     // Edits that have already arrived still count.
@@ -834,7 +837,7 @@ export class YDocRoomManager {
     }
 
     if (opcode === YJS_WS_OP_UPDATE) {
-      if (!peer.canWrite || room.closing || payload.byteLength === 0) return;
+      if (!peer.canWrite || payload.byteLength === 0) return;
       Y.applyUpdate(room.doc, payload, peer);
     }
   }
@@ -925,6 +928,7 @@ export class YDocRoomManager {
       canWrite: access.canWrite,
       isEmpty: roomIsEmpty,
       generation: room.generation,
+      now: Date.now(),
       reqId,
     });
 

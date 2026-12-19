@@ -124,6 +124,7 @@ const send = async (projectId: string, edits: object[]) =>
     projectId,
     syncVersion: SYNC_VERSION,
     generation: (await log(projectId))[0]._id,
+    sentAt: Date.now(),
     edits,
   });
 

@@ -59,6 +59,7 @@ export class BuildAccounts {
     private readonly dir: string,
     private readonly range: AccountRange,
     private readonly env: NodeJS.ProcessEnv,
+    private readonly sharedDirs = ['/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue'],
   ) {}
 
   /** Open the accounts in `dir`, and stop anything an earlier runner left running. */
@@ -74,6 +75,7 @@ export class BuildAccounts {
     await killStrayProcesses((uid) => uid >= range.first && uid <= range.last, () => false);
     for (const { uid } of accounts.saved.values()) {
       await accounts.empty(accounts.at(uid), accounts.at(uid).tmp);
+      await accounts.emptyShared(accounts.at(uid));
     }
     return accounts;
   }
@@ -198,7 +200,7 @@ export class BuildAccounts {
   }
 
   /** Run a short command as `account`. A failure is logged. */
-  private async run(account: Account, bin: string, args: string[]): Promise<void> {
+  private async run(account: Account, bin: string, args: string[], quiet = false): Promise<void> {
     const { child } = this.start(account, { bin, args, cwd: '/', env: { PATH: this.env.PATH } });
     let stderr = '';
     child.stdout!.resume();
@@ -209,7 +211,7 @@ export class BuildAccounts {
       child.once('error', () => resolve(null));
       child.once('close', resolve);
     });
-    if (code !== 0) log.warn('build runner: command failed', { bin, uid: account.uid, code, stderr });
+    if (code !== 0 && !quiet) log.warn('build runner: command failed', { bin, uid: account.uid, code, stderr });
   }
 
   /** Remove a folder of the account, as the account. */
@@ -221,6 +223,18 @@ export class BuildAccounts {
     return this.run(account, 'find', [dir, '-mindepth', '1', '-delete']);
   }
 
+  /**
+   * Remove the account's files from the folders that every account can write to.
+   * A build can ignore TMPDIR, and the next workspace to get the account could
+   * read what it left there.
+   */
+  private async emptyShared(account: Account): Promise<void> {
+    for (const dir of this.sharedDirs) {
+      if (!(await fs.lstat(dir).catch(() => null))?.isDirectory()) continue;
+      await this.run(account, 'find', [dir, '-xdev', '-mindepth', '1', '-user', String(account.uid), '-delete'], true);
+    }
+  }
+
   /** Give back the accounts of workspaces that have not built anything for `maxAgeMs`. */
   async retire(maxAgeMs: number): Promise<void> {
     await this.change(async () => {
@@ -229,6 +243,7 @@ export class BuildAccounts {
         const account = this.at(uid);
         for (const dir of [account.home, account.tmp, account.trees]) await this.empty(account, dir);
         await this.sweep(account);
+        await this.emptyShared(account);
         // Only empty folders are left, and nothing runs as the account.
         await fs.rm(path.dirname(account.home), { recursive: true, force: true });
         this.saved.delete(owner);

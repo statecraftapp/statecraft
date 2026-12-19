@@ -174,14 +174,16 @@ function mergeOrder(doc: Y.Doc, base: string[], value: string[]): SyncStatus {
 async function mergeCode(
   frame: Y.Map<unknown>,
   edit: { frameId: string; baseHash?: string; code: string; fileTime: number },
-  by: { userId: string; codeTimesFrom: number },
+  by: { userId: string; codeTimesFrom: number; now: number },
   replaced: ReplacedCode[],
 ): Promise<SyncStatus> {
   const text = frame.get('code');
   const now = text instanceof Y.Text ? text.toString() : '';
   if (now === edit.code) return 'same';
   const unchanged = edit.baseHash !== undefined && (await sha256Hex(now)) === edit.baseHash;
-  const appTime = (frame.get('codeChangedAt') as number | undefined) ?? by.codeTimesFrom;
+  const changedAt = frame.get('codeChangedAt') as number | undefined;
+  // A time in the future came from a wrong clock, so it says nothing.
+  const appTime = changedAt !== undefined && changedAt <= by.now ? changedAt : by.codeTimesFrom;
   const name = String(frame.get('name') ?? '');
   if (!unchanged && edit.fileTime <= appTime) {
     replaced.push({
@@ -214,7 +216,8 @@ async function mergeCode(
 export async function applySyncEdits(
   doc: Y.Doc,
   edits: SyncEdit[],
-  by: { userId: string; codeTimesFrom: number; now: number },
+  /** `clockBehind` is how far the sender's clock is behind this server's. */
+  by: { userId: string; codeTimesFrom: number; now: number; clockBehind?: number },
 ): Promise<{ statuses: SyncStatus[]; replaced: ReplacedCode[] }> {
   const statuses: SyncStatus[] = [];
   const replaced: ReplacedCode[] = [];
@@ -222,8 +225,7 @@ export async function applySyncEdits(
   const states = getStates(doc);
   for (const edit of edits) {
     if (edit.kind === 'code' || edit.kind === 'addFrame') {
-      // A clock that is ahead must not win for ever.
-      const fileTime = Math.min(edit.fileTime, by.now);
+      const fileTime = Math.min(edit.fileTime + (by.clockBehind ?? 0), by.now);
       const frame = find(states, edit.frameId);
       if (frame) {
         // An added frame that is already here means an earlier reply was lost.

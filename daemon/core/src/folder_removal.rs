@@ -119,15 +119,19 @@ fn left(folder: &Path, files: Vec<String>, why: &str) -> Result<Removed> {
     Ok(Removed::Left(files))
 }
 
+fn remove_unchanged(folder: &Path, files: &[(String, String)]) -> Result<()> {
+    project_files::remove_unchanged(folder, files).1.map_or(Ok(()), Err)
+}
+
 /// Remove every file that holds what `record` says. If a frame's file has to
 /// stay, so do the files that describe the project.
 fn remove_matched(folder: &Path, record: &Matched, why: &str) -> Result<Removed> {
-    project_files::remove_unchanged(folder, &project_files::matched_frame_files(record))?;
+    remove_unchanged(folder, &project_files::matched_frame_files(record))?;
     let (frames, _) = project_files::editable_files(folder);
     if !frames.is_empty() {
         return left(folder, frames, why);
     }
-    project_files::remove_unchanged(folder, &project_files::matched_json_files(folder, record))?;
+    remove_unchanged(folder, &project_files::matched_json_files(folder, record))?;
     let (frames, json) = project_files::editable_files(folder);
     if !frames.is_empty() || !json.is_empty() {
         return left(folder, frames.into_iter().chain(json).collect(), why);

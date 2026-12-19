@@ -113,6 +113,11 @@ pub struct Matched {
     /// IDs given to new files before the server was told, by file name. The
     /// same ID is sent again if the reply is lost.
     adding: BTreeMap<String, String>,
+    /// Files that sync made or is replacing, and that no frame has, with their
+    /// hashes. Sync removes them. They are never new frames, even if sync
+    /// stopped part of the way through a rename.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    spare: BTreeMap<String, String>,
     project: Option<Entry>,
     order: Option<Vec<StateOrderEntry>>,
     transitions: Option<BTreeMap<String, Entry>>,
@@ -542,6 +547,14 @@ pub fn read(
             frame.file = file.clone();
         }
     }
+    // A Mac treats `cart.jsx` and `Cart.jsx` as 1 file.
+    let owned: HashSet<String> = record.frames.values().map(|f| f.file.clone()).collect();
+    for frame in record.frames.values_mut().filter(|f| !files.contains(&f.file)) {
+        let name = frame.file.to_lowercase();
+        if let Some(file) = files.iter().find(|f| f.to_lowercase() == name && !owned.contains(*f)) {
+            frame.file = file.clone();
+        }
+    }
     find_renamed(&app, folder, record, &files, cache);
 
     let mut missing = Vec::new();
@@ -654,6 +667,8 @@ pub fn read(
     record.adding.retain(|file, _| files.contains(file) && !owned.contains(file));
     for file in files.iter().filter(|f| !owned.contains(*f)) {
         let (text, raw, time) = match look(cache, folder, file, None) {
+            // Sync's own file. The next write removes it.
+            Look::Changed { raw, .. } if record.spare.get(file) == Some(&raw) => continue,
             Look::Changed { text, raw, time } => (text, raw, time),
             Look::Unreadable(why) => {
                 problems.push(format!("`states/{file}` cannot be read, so it is not in the app: {why}"));
@@ -938,6 +953,13 @@ fn put(folder: &Path, rel: &str, expected: Option<&str>, text: &str) -> Result<P
     // A new file, because the last one can still be open in an editor.
     let _ = std::fs::remove_file(&tmp);
     std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+    let rename = |done| match std::fs::rename(&tmp, &path) {
+        Ok(()) => Ok(done),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(err).with_context(failed)
+        }
+    };
     let Some(expected) = expected else {
         // A link fails if the file is there.
         let made = std::fs::hard_link(&tmp, &path);
@@ -945,8 +967,7 @@ fn put(folder: &Path, rel: &str, expected: Option<&str>, text: &str) -> Result<P
             std::fs::remove_file(&tmp).with_context(failed)?;
             return Ok(if made.is_ok() { Put::Done } else { Put::Refused });
         }
-        std::fs::rename(&tmp, &path).with_context(failed)?;
-        return Ok(Put::Done);
+        return rename(Put::Done);
     };
     if !std::fs::read(&path).is_ok_and(|now| now == expected.as_bytes()) {
         let _ = std::fs::remove_file(&tmp);
@@ -967,10 +988,7 @@ fn put(folder: &Path, rel: &str, expected: Option<&str>, text: &str) -> Result<P
             Ok(Put::Refused)
         }
         // The disk cannot swap files, such as some network drives.
-        Err(_) => {
-            std::fs::rename(&tmp, &path).with_context(failed)?;
-            Ok(Put::Done)
-        }
+        Err(_) => rename(Put::Done),
     }
 }
 
@@ -1034,9 +1052,23 @@ fn write_json<T: serde::de::DeserializeOwned, M: PartialEq>(
     Ok(())
 }
 
+/// A frame's file that [`write`] is about to make or change.
+struct Planned<'a> {
+    frame: &'a Frame,
+    code: &'a str,
+    code_hash: String,
+    known: Option<FrameFile>,
+    file: String,
+    /// The file gets a new name.
+    moved: bool,
+    /// There is no file with this name yet.
+    create: bool,
+}
+
 /// Write the document to the files. Leaves every file that has an edit the
 /// server does not have yet, and does not bring back the files of `missing`
-/// frames.
+/// frames. A file that cannot be written does not stop the others: the first
+/// error is returned at the end, and the next pass tries again.
 pub fn write(
     doc: &Doc,
     folder: &Path,
@@ -1053,6 +1085,9 @@ pub fn write(
         }
         _ => {}
     }
+
+    let mut failed: Option<anyhow::Error> = None;
+    remove_spare(folder, record, &mut failed);
 
     // A frame that was deleted in the app. Its file goes only if it is unchanged.
     // While the frame is in Trash the record stays, to keep the file name.
@@ -1075,7 +1110,8 @@ pub fn write(
         }
     }
     let (ids, files): (Vec<_>, Vec<_>) = unchanged.into_iter().unzip();
-    let removed = remove_unchanged(folder, &files)?;
+    let (removed, error) = remove_unchanged(folder, &files);
+    failed = failed.or(error);
     gone.extend(ids.into_iter().zip(removed).filter(|(_, removed)| *removed).map(|(id, _)| id));
     for id in gone {
         if app.in_trash(&id) {
@@ -1085,8 +1121,10 @@ pub fn write(
         }
     }
 
-    let mut swapped = Vec::new();
-    let mut old_names = Vec::new();
+    let mut plan = Vec::new();
+    let mut taken: HashSet<String> =
+        record.frames.values().map(|f| stem(&f.file).to_lowercase()).collect();
+    taken.extend(source_files(folder).iter().map(|f| stem(f).to_lowercase()));
     for frame in &app.frames {
         let Some(code) = &frame.code else { continue };
         if missing.contains(&frame.id) {
@@ -1111,42 +1149,66 @@ pub fn write(
         let file = match &known {
             Some(k) if keeps_name => k.file.clone(),
             _ => {
-                let mut taken: HashSet<String> =
-                    record.frames.values().map(|f| stem(&f.file).to_string()).collect();
-                taken.extend(source_files(folder).iter().map(|f| stem(f).to_string()));
                 if let Some(k) = known.as_ref().filter(|k| !k.file.ends_with(app.ext)) {
                     // The same name with another extension.
-                    taken.remove(stem(&k.file));
+                    taken.remove(&stem(&k.file).to_lowercase());
                 }
-                format!("{}.{}", dedupe_slug(&frame_slug(frame), &taken), app.ext)
+                let slug = dedupe_slug(&frame_slug(frame), &taken);
+                taken.insert(slug.clone());
+                format!("{slug}.{}", app.ext)
             }
         };
-        let moved = known.as_ref().filter(|k| k.file != file && matches!(state, Look::Same));
-        let written = if moved.is_some() || matches!(state, Look::Missing) {
-            replace(folder, &format!("states/{file}"), None, code)?
+        let moved = matches!(state, Look::Same) && known.as_ref().is_some_and(|k| k.file != file);
+        let create = moved || matches!(state, Look::Missing);
+        if create {
+            record.spare.insert(file.clone(), code_hash.clone());
+        }
+        plan.push(Planned { frame, code, code_hash, known, file, moved, create });
+    }
+    if plan.iter().any(|p| p.create) {
+        // If sync stops after it makes a file, the file must not become a frame.
+        crate::serializer::write_matched(folder, record)?;
+    }
+
+    let mut swapped = Vec::new();
+    for Planned { frame, code, code_hash, known, file, moved, create } in plan {
+        let result = if create {
+            replace(folder, &format!("states/{file}"), None, code)
         } else if known.as_ref().and_then(|k| k.raw.as_ref()) == Some(&code_hash) {
-            true
+            Ok(true)
         } else {
             let rel = format!("states/{file}");
             match read_project_file(folder, &rel) {
                 Ok(now) if Some(hash(now.as_bytes())) == known.as_ref().and_then(|k| k.raw.clone()) => {
-                    match put(folder, &rel, Some(&now), code)? {
+                    put(folder, &rel, Some(&now), code).map(|done| match done {
                         Put::Refused => false,
                         Put::Done => true,
                         Put::Swapped(old) => {
                             swapped.push((frame.id.clone(), known.clone(), old));
                             true
                         }
-                    }
+                    })
                 }
-                _ => false,
+                _ => Ok(false),
             }
         };
-        if !written {
-            continue;
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                // Someone made a file with this name in the meantime.
+                if create {
+                    record.spare.remove(&file);
+                }
+                continue;
+            }
+            Err(err) => {
+                failed.get_or_insert(err);
+                continue;
+            }
         }
-        if let Some(old) = moved {
-            old_names.extend(old.raw.clone().map(|raw| (format!("states/{}", old.file), raw)));
+        record.spare.remove(&file);
+        if let Some(old) = known.filter(|_| moved) {
+            record.spare.extend(old.raw.map(|raw| (old.file, raw)));
         }
         record.frames.insert(
             frame.id.clone(),
@@ -1161,16 +1223,27 @@ pub fn write(
         );
     }
 
-    remove_unchanged(folder, &old_names)?;
+    if !record.spare.is_empty() {
+        // The new names are saved before the old files go, or a stop between the
+        // two looks like a person deleted the files.
+        match crate::serializer::write_matched(folder, record) {
+            Ok(()) => remove_spare(folder, record, &mut failed),
+            Err(err) => {
+                failed.get_or_insert(err);
+            }
+        }
+    }
     if !swapped.is_empty() {
         // Let editors that were part of the way through a save finish.
         std::thread::sleep(SAVE_TIME);
     }
     for (id, known, old) in swapped {
-        if !old.settle()? {
-            if let Some(known) = known {
-                record.frames.insert(id, known);
-            }
+        let same = old.settle().unwrap_or_else(|err| {
+            failed.get_or_insert(err);
+            false
+        });
+        if let Some(known) = known.filter(|_| !same) {
+            record.frames.insert(id, known);
         }
     }
 
@@ -1213,6 +1286,9 @@ pub fn write(
         }
     }
 
+    if let Some(err) = failed {
+        return Err(err);
+    }
     record.generation = generation.map(str::to_string);
     record.state_vector = Some(B64.encode(doc.transact().state_vector().encode_v1()));
     Ok(())
@@ -1220,23 +1296,47 @@ pub fn write(
 
 const REMOVING: &str = ".removing";
 
-/// Remove each file that still has its hash. Says which were removed. A file is
-/// moved to a hidden name before it is checked, so a save made in the meantime
-/// is a new file and is kept. A save by an editor that already had the file open
-/// puts it back.
-pub fn remove_unchanged(folder: &Path, files: &[(String, String)]) -> Result<Vec<bool>> {
+/// Remove the files in `spare` that a person has not changed. A changed one
+/// becomes a new frame in the next pass.
+fn remove_spare(folder: &Path, record: &mut Matched, failed: &mut Option<anyhow::Error>) {
+    let owned: HashSet<String> = record.frames.values().map(|f| f.file.to_lowercase()).collect();
+    record.spare.retain(|file, raw| {
+        if owned.contains(&file.to_lowercase()) {
+            return false;
+        }
+        let (_, error) = remove_unchanged(folder, &[(format!("states/{file}"), raw.clone())]);
+        let Some(err) = error else { return false };
+        failed.get_or_insert(err);
+        true
+    });
+}
+
+/// Remove each file that still has its hash. Says which were removed, with the
+/// first error. One failure does not stop the others. A file is moved to a
+/// hidden name before it is checked, so a save made in the meantime is a new file
+/// and is kept. A save by an editor that already had the file open puts it back.
+pub fn remove_unchanged(
+    folder: &Path,
+    files: &[(String, String)],
+) -> (Vec<bool>, Option<anyhow::Error>) {
     let holds = |path: &Path, raw: &str| std::fs::read(path).is_ok_and(|now| hash(&now) == raw);
+    let mut failed: Option<anyhow::Error> = None;
     let mut moved = Vec::with_capacity(files.len());
     for (rel, raw) in files {
+        let path = folder.join(rel);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let aside = path.with_file_name(format!(".{name}{REMOVING}"));
         if !read_project_file(folder, rel).is_ok_and(|now| hash(now.as_bytes()) == *raw) {
             moved.push(None);
             continue;
         }
-        let path = folder.join(rel);
-        let name = path.file_name().context("a project file has a name")?.to_string_lossy();
-        let aside = path.with_file_name(format!(".{name}{REMOVING}"));
-        std::fs::rename(&path, &aside).with_context(|| format!("removing {rel}"))?;
-        moved.push(Some((aside, path)));
+        match std::fs::rename(&path, &aside) {
+            Ok(()) => moved.push(Some((aside, path))),
+            Err(err) => {
+                failed.get_or_insert(anyhow::Error::new(err).context(format!("removing {rel}")));
+                moved.push(None);
+            }
+        }
     }
     if moved.iter().any(Option::is_some) {
         std::thread::sleep(SAVE_TIME);
@@ -1247,15 +1347,21 @@ pub fn remove_unchanged(folder: &Path, files: &[(String, String)]) -> Result<Vec
             removed.push(false);
             continue;
         };
-        let same = holds(&aside, raw);
-        if same {
-            std::fs::remove_file(&aside).with_context(|| format!("removing {rel}"))?;
-        } else {
-            put_back_file(&aside, &path)?;
+        let mut gone = holds(&aside, raw);
+        if gone {
+            if let Err(err) = std::fs::remove_file(&aside) {
+                failed.get_or_insert(anyhow::Error::new(err).context(format!("removing {rel}")));
+                gone = false;
+            }
         }
-        removed.push(same);
+        if !gone {
+            if let Err(err) = put_back_file(&aside, &path) {
+                failed.get_or_insert(err);
+            }
+        }
+        removed.push(gone);
     }
-    Ok(removed)
+    (removed, failed)
 }
 
 /// Move a file back, unless there is a newer one in its place.
@@ -1412,7 +1518,7 @@ mod tests {
                 editor.set_len(0).unwrap();
                 editor.write_all(b"saved").unwrap();
             });
-            remove_unchanged(dir.path(), &[("a.jsx".to_string(), hash(b"base"))]).unwrap()
+            remove_unchanged(dir.path(), &[("a.jsx".to_string(), hash(b"base"))]).0
         });
         assert_eq!(removed, [false]);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "saved");
@@ -1434,6 +1540,109 @@ mod tests {
         let tx = doc.transact();
         let Some(Out::YMap(frame)) = states.get(&tx, 0) else { panic!("the frame is missing") };
         assert!(!in_trash(&tx, &frame));
+    }
+
+    /// Stops a file from being written or removed, as a lock does.
+    fn block(p: &Project, hidden: &str) {
+        std::fs::create_dir_all(p.dir.path().join("states").join(hidden).join("x")).unwrap();
+    }
+    fn unblock(p: &Project, hidden: &str) {
+        std::fs::remove_dir_all(p.dir.path().join("states").join(hidden)).unwrap();
+    }
+
+    /// Write as sync does: the record is saved even if a write fails.
+    fn try_write(p: &mut Project) -> Result<()> {
+        let record = p.record.as_mut().unwrap();
+        let result = write(&p.doc, p.dir.path(), record, Some("g"), &mut p.cache, &[]);
+        crate::serializer::write_matched(p.dir.path(), record).unwrap();
+        result
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_does_not_stop_a_rename() {
+        let mut p = Project::synced(&[("a", "Cart", "A"), ("b", "Pay", "B"), ("c", "Done", "C")]);
+        p.set("a", "name", "Basket");
+        p.set_code("b", "NEW B");
+        p.set_code("c", "NEW C");
+        block(&p, ".pay.jsx.tmp");
+        assert!(try_write(&mut p).is_err());
+        assert_eq!(p.files(), ["basket.jsx", "done.jsx", "pay.jsx"]);
+        assert_eq!(p.file("states/done.jsx").as_deref(), Some("NEW C"));
+        assert_eq!(p.read().unwrap().edits, [], "no frame is added");
+
+        unblock(&p, ".pay.jsx.tmp");
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.file("states/pay.jsx").as_deref(), Some("NEW B"));
+    }
+
+    #[test]
+    fn an_old_name_that_cannot_be_removed_is_not_a_new_frame() {
+        let mut p = Project::synced(&TWO);
+        let old = p.files()[0].clone();
+        let id = p.record.as_ref().unwrap().frames.iter().find(|(_, f)| f.file == old).unwrap().0.clone();
+        p.set(&id, "name", "Other");
+        let hidden = format!(".{old}{REMOVING}");
+        block(&p, &hidden);
+        assert!(try_write(&mut p).is_err());
+        assert_eq!(p.files().len(), 3);
+        assert_eq!(p.read().unwrap().edits, []);
+        unblock(&p, &hidden);
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files().len(), 2);
+        assert!(!p.files().contains(&old));
+    }
+
+    #[test]
+    fn a_stop_during_a_rename_makes_no_frame() {
+        let mut p = Project::synced(&TWO);
+        let before = p.files();
+        p.set("a", "name", "Other");
+        p.add("new", "Extra", "E");
+        // The record on disk is from before the first file was made.
+        let mut known = p.record.clone().unwrap();
+        known.spare.insert("other.jsx".into(), hash(p.file(&format!("states/{}", before[0])).unwrap().as_bytes()));
+        known.spare.insert("extra.jsx".into(), hash(b"E"));
+        let code = p.file(&format!("states/{}", known.frames["a"].file)).unwrap();
+        known.spare.insert("other.jsx".into(), hash(code.as_bytes()));
+        p.save("states/other.jsx", &code);
+        p.save("states/extra.jsx", "E");
+        p.record = Some(known);
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files().len(), 3);
+        assert!(p.files().contains(&"other.jsx".to_string()) && p.files().contains(&"extra.jsx".to_string()));
+        assert!(p.record.as_ref().unwrap().spare.is_empty());
+    }
+
+    #[test]
+    fn one_file_that_cannot_be_removed_leaves_the_others_right() {
+        let mut p = Project::synced(&[("a", "Cart", "A"), ("b", "Pay", "B"), ("c", "Done", "C")]);
+        for id in ["a", "b", "c"] {
+            trash(&p, id);
+        }
+        block(&p, ".pay.jsx.removing");
+        assert!(try_write(&mut p).is_err());
+        assert_eq!(p.files(), ["pay.jsx"]);
+        unblock(&p, ".pay.jsx.removing");
+        for id in ["a", "b", "c"] {
+            restore(&p, id);
+        }
+        assert!(p.read().unwrap().missing.is_empty(), "sync removed them, not a person");
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files(), ["cart.jsx", "done.jsx", "pay.jsx"]);
+    }
+
+    #[test]
+    fn a_name_with_other_capitals_is_the_same_file() {
+        let mut p = Project::synced(&[("a", "Cart", "A")]);
+        std::fs::rename(p.dir.path().join("states/cart.jsx"), p.dir.path().join("states/Cart.jsx")).unwrap();
+        p.save("states/Cart.jsx", "EDITED");
+        let edits = p.pass(&["applied"]);
+        assert!(matches!(&edits[0], Edit::Code { frame_id, code, .. } if frame_id == "a" && code == "EDITED"));
+        assert_eq!(p.files(), ["Cart.jsx"]);
+        // A new frame does not take the name either.
+        p.add("b", "Cart", "B");
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files(), ["Cart.jsx", "cart-2.jsx"]);
     }
 
     /// A project folder and the app's document. `pass` does what the engine

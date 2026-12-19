@@ -309,6 +309,42 @@ test('edits that arrive while a project is being deleted are there after a resto
   }
 });
 
+test('an open editor keeps working after an undo, even if a save failed in between', async () => {
+  const id = await create('Undone');
+  const editor = await open(id);
+  const engine = backend.engine as any;
+  const run = engine.runMutation;
+  let failures = 0;
+  engine.runMutation = function (name: string, ...rest: unknown[]) {
+    if (name === 'yjsUpdates:persistRoomFlush') {
+      failures++;
+      return Promise.reject(new Error('disk full'));
+    }
+    return run.call(this, name, ...rest);
+  };
+  const until = async (done: () => boolean | Promise<boolean>) => {
+    for (const end = Date.now() + 10_000; !(await done()); ) {
+      assert.ok(Date.now() < end, 'timed out');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  };
+  try {
+    editor.edit('before');
+    await until(() => failures > 0);
+    const seen = failures;
+    await move([id], 'undone');
+    await until(() => failures > seen);
+    editor.edit('during');
+    await undo('undone');
+  } finally {
+    engine.runMutation = run;
+  }
+  editor.edit('after');
+  await until(async () => (await storedDoc(id)).getMap('test').size === 3);
+  assert.equal(editor.ws.readyState, WebSocket.OPEN);
+  editor.ws.close();
+});
+
 test('deleting for good refuses a live project, removes its rows and records its last edit', async () => {
   const id = await create('Finished');
   await assert.rejects(deleteForever([id]));

@@ -28,8 +28,6 @@ use crate::serializer::{self, atomic_write, FolderIds};
 /// The file that marks a sync folder.
 pub const MARKER_FILE: &str = ".statecraft-sync.json";
 const LINKS_FILE: &str = "sync-folders.json";
-/// How far below the sync folder a project folder can be. The usual place is 2.
-const MAX_DEPTH: usize = 3;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -226,6 +224,17 @@ pub fn linked_folders(root: &Path) -> LinkedFolders {
         }
         _ => LinkedFolders::default(),
     }
+}
+
+/// Is `folder` the folder of a project that syncs? Deleting it would move that
+/// project to Trash.
+pub fn is_in_use(root: &Path, folder: &Path) -> bool {
+    let (Ok(root), Ok(folder)) = (root.canonicalize(), folder.canonicalize()) else {
+        return false;
+    };
+    folder.strip_prefix(&root).is_ok_and(|rel| {
+        linked_folders(&root).in_use.contains(&rel.display().to_string().to_lowercase())
+    })
 }
 
 /// `folder` became a new project. A folder outside the sync folder is never
@@ -566,7 +575,8 @@ impl FolderLinks {
             project_id: w.project_id.to_string(),
             slug: w.slug.to_string(),
             folder,
-            removal: None,
+            // Files that sync removed are still gone after the folder moves.
+            removal: self.project(w.project_id).and_then(|i| self.links.projects[i].removal),
         };
         match self.project(w.project_id) {
             Some(i) => self.links.projects[i] = link,
@@ -592,7 +602,7 @@ impl FolderLinks {
                     && !linked.contains(&rel.to_lowercase())
             })
             .map(|(rel, _)| rel)
-            .min_by_key(|rel| (**rel != usual, rel.len(), rel.as_str()))
+            .min_by_key(|rel| (**rel != usual, !rel.split('/').all(is_plain_name), rel.len(), rel.as_str()))
             .cloned()
     }
 
@@ -705,15 +715,16 @@ fn rename_folder(from: &Path, to: &Path) -> bool {
     }
 }
 
-/// Every project folder under `root`, with the IDs it holds. Skips links, hidden
-/// folders, and names that start with `_`.
+/// Every project folder under `root`, however deep and whatever its name, so a
+/// folder that a person moved is found by its ID. Skips the folders where
+/// earlier versions kept copies, and the bins of other disks.
 fn scan(root: &Path) -> Vec<(String, FolderIds)> {
-    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut Vec<(String, FolderIds)>) {
+    fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, FolderIds)>) {
         let Ok(entries) = std::fs::read_dir(dir) else { return };
         for entry in entries.flatten() {
             let Ok(name) = entry.file_name().into_string() else { continue };
-            if !is_plain_name(&name)
-                || name == "node_modules"
+            if matches!(&*name, "_trash" | "_archived" | "_design-systems" | ".git" | "node_modules")
+                || name.starts_with(".Trash")
                 || !entry.file_type().is_ok_and(|t| t.is_dir())
             {
                 continue;
@@ -723,13 +734,13 @@ fn scan(root: &Path) -> Vec<(String, FolderIds)> {
             let ids = serializer::read_folder_ids(&path);
             if ids.project_id.is_some() {
                 out.push((rel, ids));
-            } else if depth < MAX_DEPTH {
-                walk(&path, &rel, depth + 1, out);
+            } else {
+                walk(&path, &rel, out);
             }
         }
     }
     let mut out = Vec::new();
-    walk(root, "", 1, &mut out);
+    walk(root, "", &mut out);
     out.sort_by(|a, b| a.0.cmp(&b.0));
     out
 }
@@ -1113,6 +1124,51 @@ mod tests {
         let links = setup.open("server").unwrap();
         assert!(!links.needs_link("p1", "checkout") && links.needs_link("p1", "basket"));
         assert_eq!(links.unlisted(&HashSet::new()).len(), 1);
+    }
+
+    #[test]
+    fn a_moved_folder_is_followed_however_deep_or_hidden() {
+        let setup = Setup::new();
+        let projects = [("p1", "checkout")];
+        let listed: HashSet<String> = ["p1".to_string()].into();
+        let mut at = setup.link("server", &projects)[0].clone();
+        for to in ["acme/2026/q4/october/checkout", "_old/checkout", ".hold/checkout"] {
+            std::fs::create_dir_all(setup.root.join(to).parent().unwrap()).unwrap();
+            std::fs::rename(setup.root.join(&at), setup.root.join(to)).unwrap();
+            assert!(setup.open("server").unwrap().missing(&listed).is_empty(), "{to}");
+            assert_eq!(setup.link("server", &projects)[0], to);
+            at = to.to_string();
+        }
+        assert!(is_in_use_of(&setup, &at));
+        // A copy that an earlier version kept, or a bin, is not a move.
+        for to in ["_trash/checkout", "_archived/checkout", ".Trash-1000/checkout"] {
+            std::fs::create_dir_all(setup.root.join(to).parent().unwrap()).unwrap();
+            std::fs::rename(setup.root.join(&at), setup.root.join(to)).unwrap();
+            assert_eq!(setup.open("server").unwrap().missing(&listed), listed, "{to}");
+            at = to.to_string();
+        }
+    }
+
+    fn is_in_use_of(setup: &Setup, folder: &str) -> bool {
+        setup.open("server").unwrap().links.projects.iter().any(|l| l.folder == folder)
+    }
+
+    #[test]
+    fn files_that_sync_removed_are_not_missing_after_the_folder_moves() {
+        let setup = Setup::new();
+        let projects = [("p1", "checkout")];
+        setup.link("server", &projects);
+        setup.open("server").unwrap().set_removal(&["p1".to_string()], Removal::Done).unwrap();
+        std::fs::rename(setup.root.join("acme/checkout"), setup.root.join("acme/kept")).unwrap();
+        let mut links = setup.open("server").unwrap();
+        let w = wanted(&projects);
+        links.set_folder(&w[0], "acme/kept".to_string());
+        let i = links.project("p1").unwrap();
+        assert_eq!(links.links.projects[i].removal, Some(Removal::Done));
+        drop(links);
+        assert_eq!(setup.link("server", &projects)[0], "acme/kept");
+        let links = setup.open("server").unwrap();
+        assert_eq!(links.links.projects[links.project("p1").unwrap()].removal, None);
     }
 
     #[test]

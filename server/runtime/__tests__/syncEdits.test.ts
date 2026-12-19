@@ -98,11 +98,12 @@ after(async () => {
 const log = (projectId: string) =>
   client.query<any>(anyApi.yjsUpdates.listIdsForProject, { projectId, syncVersion: SYNC_VERSION });
 
-async function send(projectId: string, edits: object[], generation?: string) {
+async function send(projectId: string, edits: object[], generation?: string, sentAt = Date.now()) {
   return client.mutation<any>(anyApi.sync.applyEdits, {
     projectId,
     syncVersion: SYNC_VERSION,
     generation: generation ?? (await log(projectId))[0]._id,
+    sentAt,
     edits,
   });
 }
@@ -181,7 +182,7 @@ test('an edit still in the live editor counts, and the older code is in the hist
 test('refuses old sync and files from before a reset, and accepts a project in Trash', async () => {
   const id = await make();
   await assert.rejects(
-    client.mutation(anyApi.sync.applyEdits, { projectId: id, generation: null, edits: [] }),
+    client.mutation(anyApi.sync.applyEdits, { projectId: id, generation: null, sentAt: 0, edits: [] }),
   );
   const other = (await log(await make()))[0]._id;
   await assert.rejects(send(id, [edit('<b/>', '<p/>')], other), /stale-generation|CONFLICT|reset/i);

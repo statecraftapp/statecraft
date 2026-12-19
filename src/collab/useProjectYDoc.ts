@@ -10,6 +10,7 @@ import { subscribeCanvasPorts, type CanvasBridgePorts } from '../bridge/parentBr
 import { translateError } from '../utils/errorMessages'
 import { onPortMessage, postOnPort, type DocPortMessage } from '../bridge/protocol'
 import { chunk, YJS_BYTES_CHUNK_SIZE } from './chunk'
+import { setServerTime } from './serverClock'
 import { SYNC_VERSION } from '../../convex/lib/syncVersion'
 
 const FLUSH_MS = 100
@@ -446,7 +447,9 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       roomWsRef.current = ws
       roomWsAuthedRef.current = false
 
+      let sentAt = 0
       const sendAuth = (token: string | null) => {
+        sentAt = Date.now()
         ws.send(
           JSON.stringify({
             type: 'auth',
@@ -477,13 +480,16 @@ export function useProjectYDoc({ projectId, seedProject }: Options): Y.Doc | nul
       ws.onmessage = (ev: MessageEvent) => {
         if (disposed || roomWsRef.current !== ws) return
         if (typeof ev.data === 'string') {
-          let msg: { type?: string; ok?: boolean; reason?: string; generation?: string | null }
+          let msg: { type?: string; ok?: boolean; reason?: string; generation?: string | null; now?: number }
           try {
             msg = JSON.parse(ev.data)
           } catch {
             return // ignore malformed control frame
           }
           if (msg.type === 'authAck' && msg.ok) {
+            // A later reply can be to a new token, sent without a time.
+            if (sentAt && msg.now !== undefined) setServerTime(msg.now, sentAt)
+            sentAt = 0
             if (generationRef.current === null && typeof msg.generation === 'string') {
               generationRef.current = msg.generation
             }

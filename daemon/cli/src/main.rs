@@ -5050,7 +5050,9 @@ async fn cmd_project_import(
             Some(&project.framework),
         )
         .await?;
+    let mut in_use = false;
     if let Some(root) = settings::load_sync_folder() {
+        in_use = folder_links::is_in_use(&root, folder);
         if let Err(err) = folder_links::mark_imported(&root, folder) {
             tracing::warn!("The folder may be offered for import again: {err:#}");
         }
@@ -5063,7 +5065,15 @@ async fn cmd_project_import(
         println!("These frame files were missing: {}.", project.missing.join(", "));
     }
     println!("Saved versions, images and frame positions do not come across.");
-    println!("The new project has its own folder. You can delete {}.", folder.display());
+    if in_use {
+        println!(
+            "The new project has its own folder. {} still belongs to another project. If you \
+             delete it, that project moves to Trash.",
+            folder.display()
+        );
+    } else {
+        println!("The new project has its own folder. You can delete {}.", folder.display());
+    }
     Ok(())
 }
 

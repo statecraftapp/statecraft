@@ -1,6 +1,7 @@
 import * as Y from 'yjs'
 import { getStates, stampCode } from '../../convex/yjsSchema'
 import { ORIGIN_ADD_FRAME, ORIGIN_ADD_FRAME_FROM_CANVAS } from './frameTrash'
+import { serverNow } from './serverClock'
 import { ORIGIN_FROM_CANVAS, ORIGIN_LOCAL } from './yjsSchema'
 
 /** Marks the changes made here, so Undo leaves them alone. */
@@ -17,7 +18,7 @@ const EVERY_MS = 5_000
 export function watchCodeEdits(
   doc: Y.Doc,
   userId: string | undefined,
-  now: () => number = Date.now,
+  now: () => number = serverNow,
 ): () => void {
   // includes-trash: Undo can change the code of a frame in Trash.
   const states = getStates(doc)
@@ -77,7 +78,8 @@ export function watchCodeEdits(
       const times = recent.get(frame) ?? { savedAt: 0, changedAt: at }
       times.changedAt = at
       recent.set(frame, times)
-      if (at - times.savedAt >= EVERY_MS) due.push(frame)
+      // The clock can go back when the server's time arrives.
+      if (Math.abs(at - times.savedAt) >= EVERY_MS) due.push(frame)
     }
     if (due.length > 0) save(due)
     timer ??= setTimeout(flush, EVERY_MS)

@@ -1414,6 +1414,10 @@ impl ConvexHttpClient {
             "projectId": project_id,
             "syncVersion": SYNC_VERSION,
             "generation": generation,
+            // The server uses this to correct the file times.
+            "sentAt": SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
             "edits": edits,
         });
         let v = self.mutation("sync:applyEdits", args).await?;
