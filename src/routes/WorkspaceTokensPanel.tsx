@@ -86,8 +86,8 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
       <Row gap={3} align="start" justify="between" wrap>
         <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={460}>
           Paste a token into your CI's secret store and invoke{' '}
-          <code>statecraft publish</code> with <code>STATECRAFT_TOKEN</code> set to publish a{' '}
-          <code>kind: live</code> design system.
+          <code>statecraft publish</code> with <code>STATECRAFT_TOKEN</code> set to publish a live
+          design system.
         </Text>
         {isEditor && !showCreate && createdPlaintext === null && (
           <Stack noShrink>
@@ -136,8 +136,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
                 onChange={(e) => setScopePublish(e.target.checked)}
                 label={
                   <span>
-                    <code>bundle:publish</code> — publish a <code>kind: live</code>{' '}
-                    design system from CI via <code>statecraft publish</code>.
+                    <code>bundle:publish</code> — publish a live design system from CI via <code>statecraft publish</code>.
                   </span>
                 }
               />

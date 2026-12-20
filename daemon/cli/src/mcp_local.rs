@@ -181,7 +181,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_local_design_systems",
             "title": "List local design systems",
-            "description": "List `kind: live` design systems registered on this machine (`live-sources.json`).",
+            "description": "List live design systems registered on this machine (`live-sources.json`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -820,7 +820,7 @@ async fn check_manifest_and_build(
 
     if !yaml_is_live_source(&manifest.yaml) {
         let msg = format!(
-            "`{}` must declare `source: {{ live: true }}` (or `source:\\n  kind: live`) for local component bundles.",
+            "`{}` must declare `source: {{ live: true }}` for local component bundles.",
             manifest_abs.display()
         );
         return Err(CheckFailure::Failed {
@@ -1605,7 +1605,7 @@ async fn run_publish_tool(
             .unwrap_or_else(|_| checked.manifest_dir.clone()),
     };
 
-    // 1. Register / confirm the `kind: live` row +
+    // 1. Register / confirm the live row +
     //    `live-sources.json` so subsequent edits in the repository rebuild live.
     let init_outcome = init_live(InitLiveArgs {
         client,
@@ -1900,7 +1900,7 @@ fn run_list_local(args: &Value) -> Result<(String, Value)> {
     }
 
     let summary = if items.is_empty() {
-        "No local `kind: live` design systems are registered on this machine yet.".to_string()
+        "No local live design systems are registered on this machine yet.".to_string()
     } else {
         let mut lines = vec![format!(
             "{} local design system(s) registered on this machine:",

@@ -278,7 +278,7 @@ struct DsDoc {
     source: Option<serde_yaml::Value>,
     /// Bare-import names the bundle exposes (`Button`, `Card`, …). Auto-
     /// populated by the daemon's first-build scope-detect pass for
-    /// `kind: live` rows; hand-authored for everything else. Used for
+    /// live rows; hand-authored for everything else. Used for
     /// catalog-completeness detection: when scope is non-empty but
     /// `components[]` is empty, the editor's palette has nothing to
     /// render even though the bundle works in templates.
@@ -302,25 +302,12 @@ struct DsDoc {
 
 impl DsDoc {
     /// True when the design system is a live (continuously-published)
-    /// source. Accepts the `live: true` shorthand and the `kind: live` form.
-    /// Used by the status renderer to tailor the "unchecked" message for live
-    /// design systems, where unchecked means "daemon hasn't built a bundle
-    /// yet" rather than "validator hasn't run".
+    /// source, by the rule in [`crate::live_source::source_kind`]. Used by the
+    /// status renderer to tailor the "unchecked" message for live design
+    /// systems, where unchecked means "daemon hasn't built a bundle yet"
+    /// rather than "validator hasn't run".
     fn is_live_source(&self) -> bool {
-        let Some(source) = self.source.as_ref() else {
-            return false;
-        };
-        if let Some(live) = source.get("live").and_then(|v| v.as_bool()) {
-            if live {
-                return true;
-            }
-        }
-        if let Some(kind) = source.get("kind").and_then(|v| v.as_str()) {
-            if kind == "live" {
-                return true;
-            }
-        }
-        false
+        self.source.as_ref().is_some_and(|s| crate::live_source::source_kind(s) == "live")
     }
 }
 
@@ -778,7 +765,7 @@ When you edit a `<slug>.yaml`, Statecraft re-runs validation ~3 seconds \
 after the save and rewrites this file. If the new status is **FAIL**, \
 your edit was saved but the canvas won't render it — fix per the hint \
 below, re-save, wait for this file to flip back to OK.\n\n\
-For `kind: live` design systems, this file also surfaces \"last \
+For live design systems, this file also surfaces \"last \
 published\" (the most recent successful bundle upload) and \
 build-failure errors. A failed build leaves the previously-published \
 bundle live, so collaborators keep rendering it while you fix the \
@@ -1002,7 +989,7 @@ noticed that nothing else will tell you.\n",
             }
         }
 
-        // `kind: live` rows additionally carry a `publishedBundle`
+        // live rows additionally carry a `publishedBundle`
         // metadata blob updated by the daemon on every successful build.
         // Surface it as a "last published" line so the engineer can see at
         // a glance whether their save actually reached Convex or whether
@@ -1208,7 +1195,7 @@ slug, coordinate with your team — one should usually be the canonical publishe
                     let _ = writeln!(
                         out,
                         "\n⚠ **Another daemon is publishing this slug.** Last observed at {}. \
-Two daemons publishing the same `kind: live` design system race on every \
+Two daemons publishing the same live design system race on every \
 save — confirm only one machine is responsible for publishing, and use \
 `statecraft local rm --slug {} --workspace <ws>` on the other.",
                         format_iso8601_utc(*observed_at),
@@ -1922,7 +1909,7 @@ components:
 
     #[test]
     fn ds_status_md_no_css_hint_fires_when_no_css_chunk_at_all() {
-        // `kind: live` row where Vite never emitted a CSS file (no css_hash
+        // live row where Vite never emitted a CSS file (no css_hash
         // present, no css_bytes set). Covers the legacy daemon path that
         // didn't upload an empty CSS blob.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));

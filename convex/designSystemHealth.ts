@@ -12,7 +12,8 @@ import { mutation, query } from './_generated/server';
 import { peekWorkerToken, requireWorkerToken } from './serviceTokens';
 import { isLocalMode } from './lib/operatorLimits';
 import { readDesignSystemBody } from './lib/designSystemBodies';
-import { designSystemStatusValidator, yamlIsLiveSource } from './designSystems';
+import { designSystemStatusValidator } from './designSystems';
+import { yamlIsLiveSource } from './lib/liveSource';
 import { cleanStatus } from './lib/buildFailure';
 
 const SCOPE = 'journey:run';

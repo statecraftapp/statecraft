@@ -51,6 +51,7 @@ import {
   overCap,
 } from './lib/operatorLimits';
 import { isLive } from './lib/liveProject';
+import { NOT_LIVE_SOURCE, SENT_MANIFEST_NOT_LIVE, yamlIsLiveSource } from './lib/liveSource';
 
 // Inverse of `slugify` for the cosmetic "display name" we stamp on a
 // CI-bootstrapped row when the manifest omits a top-level `name:`. Engineers
@@ -726,7 +727,7 @@ export const create = mutation({
     // Where this design system's source lives (issue #164 decision 8, extended
     // by #244).
     //
-    // Only the daemon passes this, and only for `kind: live` registrations,
+    // Only the daemon passes this, and only for live registrations,
     // where a local repo is the design system. Before this, `repoSource` was
     // written exclusively by the agentic brownfield importer, so component
     // editing refused every live design system with "no repo on record" even
@@ -1668,36 +1669,8 @@ export const updateBundle = mutation({
   },
 });
 
-// Quick check that a YAML body declares `source.kind === 'live'`. Done with
-// a line scan rather than a full YAML parse because Convex mutations run in a
-// constrained V8 environment without the `yaml` lib, and the daemon-side
-// authoring path is the only writer here so the YAML shape is predictable.
-// Recognises both spellings:
-//   - `source.kind: live` (parsed form)
-//   - `source.live: true` (shorthand)
-// Scoped to the `source:` block so a stray `live: true` elsewhere in the
-// YAML can't trick the check.
-export function yamlIsLiveSource(yaml: string): boolean {
-  let inSource = false;
-  for (const line of yaml.split('\n')) {
-    // Top-level keys start at column 0 with a letter.
-    if (/^[A-Za-z]/.test(line)) {
-      if (/^source\s*:/.test(line)) {
-        inSource = true;
-        continue;
-      }
-      if (inSource) return false; // exited the source block without a match
-      continue;
-    }
-    if (!inSource) continue;
-    if (/^\s*kind\s*:\s*live\b/.test(line)) return true;
-    if (/^\s*live\s*:\s*true\b/.test(line)) return true;
-  }
-  return false;
-}
-
 /**
- * Continuous-publish entry point for `kind: live` design systems. Called by
+ * Continuous-publish entry point for live design systems. Called by
  * the daemon's build-and-publish loop after each successful esbuild run:
  * the daemon uploads the new JS (and optional CSS) blobs via the existing
  * `generateBundleUploadUrls` flow, then calls this mutation with the storage
@@ -1709,7 +1682,7 @@ export function yamlIsLiveSource(yaml: string): boolean {
  * for surfacing in `_status.md`. The `publishedBy` field is taken from the
  * authenticated caller and never trusted from a client arg.
  *
- * Rejects on rows whose YAML isn't `kind: live` so a mis-routed daemon can't
+ * Rejects on rows whose YAML isn't live so a mis-routed daemon can't
  * silently overwrite an npm/url/host design system's bundle pointer. Rejects
  * on the same builtin guard `updateBundle` uses.
  */
@@ -1769,7 +1742,7 @@ export const publishLocalBundle = mutation({
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'publishLocalBundle is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
 
@@ -1978,7 +1951,7 @@ export const publishLocalBundleViaToken = mutation({
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'publishLocalBundleViaToken is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
 
@@ -2168,7 +2141,7 @@ export const publishLiveBundle = mutation({
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'publishLiveBundle is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
     if (yaml !== undefined && !yamlIsLiveSource(yaml)) {
@@ -2176,7 +2149,7 @@ export const publishLiveBundle = mutation({
       throwAppError('VALIDATION', {
         resource: 'design-system',
         hint: 'manifest-source-flip',
-        message: 'publishLiveBundle: the mirrored manifest YAML must declare source: { kind: live }.',
+        message: SENT_MANIFEST_NOT_LIVE,
       });
     }
 
@@ -2345,14 +2318,14 @@ export const pushLiveManifest = mutation({
       throwAppError('VALIDATION', {
         resource: 'design-system',
         hint: 'manifest-source-required',
-        message: 'pushLiveManifest: the manifest must declare source: { kind: live }.',
+        message: SENT_MANIFEST_NOT_LIVE,
       });
     }
     if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'pushLiveManifest is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
 
@@ -2484,7 +2457,7 @@ export const publishLiveBundleViaToken = mutation({
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'publishLiveBundleViaToken is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
 
@@ -2694,26 +2667,25 @@ export const publishLiveManifestViaToken = mutation({
       throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-manifest-publish' });
     }
 
-    // The manifest itself must declare `kind: live`, because the CI flow is
-    // explicitly for repos producing a live bundle. We line-scan the incoming
-    // YAML rather than the row's existing one, so an engineer can't sneak a
-    // manifest that flips the source kind through a CI publish.
+    // The manifest itself must declare `live: true`, because the CI flow is
+    // for repos producing a live bundle. The incoming YAML is checked, not the
+    // row's existing one, so a CI publish cannot change the source type.
     if (!yamlIsLiveSource(yaml)) {
       await cleanupNew();
       throwAppError('VALIDATION', {
         resource: 'design-system',
         hint: 'manifest-source-required',
-        message: 'publishLiveManifestViaToken: the manifest must declare source: { kind: live }.',
+        message: SENT_MANIFEST_NOT_LIVE,
       });
     }
-    // The row must also be `kind: live`, as defence in depth against a
+    // The row must also be live, as defence in depth against a
     // misrouted slug pointing at e.g. an npm-source row.
     if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
       await cleanupNew();
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'publishLiveManifestViaToken is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
 
@@ -2882,14 +2854,14 @@ export const updateManifestViaToken = mutation({
       throwAppError('VALIDATION', {
         resource: 'design-system',
         hint: 'manifest-source-required',
-        message: 'updateManifestViaToken: the manifest must declare source: { kind: live }.',
+        message: SENT_MANIFEST_NOT_LIVE,
       });
     }
     if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
       throwAppError('CONFLICT', {
         resource: 'design-system',
         hint: 'wrong-source-kind',
-        message: 'updateManifestViaToken is only valid for design systems with source.kind: live.',
+        message: NOT_LIVE_SOURCE,
       });
     }
 
@@ -3010,7 +2982,7 @@ export const bootstrapDesignSystemForToken = mutation({
       throwAppError('VALIDATION', {
         resource: 'design-system',
         hint: 'manifest-source-required',
-        message: 'bootstrapDesignSystemForToken: the manifest must declare source: { kind: live }.',
+        message: SENT_MANIFEST_NOT_LIVE,
       });
     }
 

@@ -382,7 +382,7 @@ export interface FrameReadyProgressMessage {
 }
 
 /**
- * Canvas → parent. Streamed during a `kind: live` / `kind: host` /
+ * Canvas → parent. Streamed during a live / `kind: host` /
  * `kind: npm` design-system bundle download (see
  * `fetchBundleWithProgress` in `src/adapters/resolver.ts`). `total` is
  * the `content-length` header if the server provided one. It is falsy when

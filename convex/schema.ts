@@ -365,11 +365,11 @@ export default defineSchema({
     // and non-clone rows.
     installedFromBuiltinKey: v.optional(v.string()),
     // Workspace-uploaded component bundle blobs, continuously updated by the
-    // daemon (or CI publish) when `source.kind === 'live'`. The YAML carries
+    // daemon (or CI publish) when `source: { live: true }`. The YAML carries
     // `source: { live: true }`; the row's `_id` is the bundle reference (the
     // resolver calls `getBundleUrls(convexId)` directly without consulting any
     // URL string). Absent for builtins, npm-source designs, and
-    // not-yet-published `kind: live` designs.
+    // not-yet-published live designs.
     bundleStorageId: v.optional(v.id('_storage')),
     bundleCssStorageId: v.optional(v.id('_storage')),
     // Whether the design system's manifest declares a frame wrapper
@@ -420,12 +420,12 @@ export default defineSchema({
     // path/content changes, so the route can send `immutable` cache headers
     // and reject hash-mismatched requests.
     bundleContentHash: v.optional(v.string()),
-    // Daemon-managed metadata for `kind: live` design systems. Set by
+    // Daemon-managed metadata for live design systems. Set by
     // `publishLocalBundle` on every successful daemon build. Surfaces in
     // `_design-systems/_status.md` as "last published 2 minutes ago by
     // sam@…", and lets the daemon detect "no rebuild needed" on resume by
     // comparing the local entry-graph hash against `jsHash`. Absent for any
-    // DS that isn't `kind: live` or hasn't been published yet.
+    // DS that isn't live or hasn't been published yet.
     publishedBundle: v.optional(
       v.object({
         jsHash: v.string(),
@@ -549,7 +549,7 @@ export default defineSchema({
         writerVersion: v.optional(v.string()),
       }),
     ),
-    // Build-progress surface for `kind: live` design systems. Written by the
+    // Build-progress surface for live design systems. Written by the
     // daemon's build loop at phase boundaries via `recordBuildState`. Read by
     // the CLI's `live status --wait` / `import --wait` / `live build --wait`
     // verbs as the polling target so users (and coding agents) can block on
@@ -567,7 +567,7 @@ export default defineSchema({
     // / workspace-build / vite split) can land later — for now agents care
     // about terminal state and "is it still moving" more than the exact phase.
     //
-    // Absent for any DS that isn't `kind: live` and for live rows that
+    // Absent for any DS that isn't live and for live rows that
     // haven't had a build since the column shipped.
     // The repo's own Vite dev server that the team server runs for this
     // design system, for everyone in the workspace. Frames load components,

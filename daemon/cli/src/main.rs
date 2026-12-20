@@ -240,19 +240,19 @@ EXAMPLES:
     /// (`design-system import`) without two commands claiming the same word.
     #[command(hide = true)]
     Import(LiveRegisterArgs),
-    /// Inspect or manage the per-machine registry of `kind: live` design
+    /// Inspect or manage the per-machine registry of live design
     /// systems on this machine.
     Live {
         #[command(subcommand)]
         command: LiveCmd,
     },
-    /// Publish a `kind: live` design-system bundle to Statecraft from CI.
+    /// Publish a live design-system bundle to Statecraft from CI.
     /// One-shot, non-interactive — pairs with `statecraft tokens create` for
     /// the workspace-scoped bearer. First publish into a workspace at this
     /// slug bootstraps the row from the manifest; subsequent publishes
     /// rotate the bundle. The manifest in the repo is the source of truth.
     Publish {
-        /// Stable slug of the `kind: live` design system to publish. If no
+        /// Stable slug of the live design system to publish. If no
         /// row at this slug exists in the token's workspace yet, the first
         /// publish creates one (framework + name taken from the manifest;
         /// rename in the editor later if desired). Optional when `--dry-run`
@@ -737,11 +737,11 @@ enum LocalCmd {
     /// updated machine-status JSON.
     #[command(hide = true)]
     SyncNow,
-    /// List `kind: live` design systems on this machine as JSON (`Vec<LiveDsRow>`),
+    /// List live design systems on this machine as JSON (`Vec<LiveDsRow>`),
     /// for browser local mode's "On this computer" shelf.
     #[command(hide = true)]
     LiveList,
-    /// Register an existing `statecraft.yaml` as a `kind: live` design system
+    /// Register an existing `statecraft.yaml` as a live design system
     /// in browser local mode, authenticating as the single local user.
     #[command(hide = true)]
     LiveRegister {
@@ -754,7 +754,7 @@ enum LocalCmd {
         #[arg(long)]
         manifest_path: String,
     },
-    /// Trigger a live rebuild of a registered `kind: live` design system by
+    /// Trigger a live rebuild of a registered live design system by
     /// touching its manifest entry.
     #[command(hide = true)]
     LiveBuild {
@@ -763,7 +763,7 @@ enum LocalCmd {
         #[arg(long)]
         slug: String,
     },
-    /// Unregister a `kind: live` design system on this machine without deleting
+    /// Unregister a live design system on this machine without deleting
     /// the workspace row.
     #[command(hide = true)]
     LiveUnregister {
@@ -990,7 +990,7 @@ enum LiveCmd {
     /// daemon rebuilds and publishes on every save so collaborators can use
     /// the components in the canvas without your repo or daemon running.
     #[command(long_about = "\
-Register a `kind: live` design system in the current repo so the daemon
+Register a live design system in the current repo so the daemon
 continuously rebuilds and publishes on every file change.
 
 Run from inside the repo containing your component library. The CLI writes
@@ -1038,9 +1038,9 @@ EXAMPLES:
       --workspace acme
 ")]
     Register(LiveRegisterArgs),
-    /// List every `kind: live` design system registered on this machine.
+    /// List every live design system registered on this machine.
     List,
-    /// Nudge a rebuild of a `kind: live` design system without modifying any
+    /// Nudge a rebuild of a live design system without modifying any
     /// source. Bumps the mtime of the registered entry file so the running
     /// daemon's watcher fires a build within ~150ms. Useful when the first-build
     /// auto-trigger did not fire, which is rare; when you have edited YAML or
@@ -1076,7 +1076,7 @@ EXAMPLES:
         #[arg(long)]
         json: bool,
     },
-    /// Query the build status of a `kind: live` design system. With `--wait`,
+    /// Query the build status of a live design system. With `--wait`,
     /// block until the daemon's next build reaches a terminal state. The polling
     /// target is the `lastBuild` Convex column the daemon writes at each phase
     /// boundary, so the wait works even when the daemon is on a different
@@ -1112,7 +1112,7 @@ EXAMPLES:
         #[arg(long)]
         json: bool,
     },
-    /// Deregister a `kind: live` design system from the local registry.
+    /// Deregister a live design system from the local registry.
     /// Changes nothing in the repo. Does NOT delete the design system from the server — that's
     /// reserved for the editor UI so a stray CLI run can't drop a
     /// teammate's work. Re-run `live register` to re-register.
@@ -1582,7 +1582,7 @@ Record where a design system's source lives (issue #164/#244).
 Component editing reads `repoSource` off the design-system row to decide
 whether it can read a component's real source. A row without one is refused
 with \"no repo on record\". That is the state of every design system created
-before the column existed, including `kind: live` ones this machine already
+before the column existed, including live ones this machine already
 builds from on every save.
 
 Until this verb, the only way to set it was the editor's *Connect source*
@@ -1893,7 +1893,7 @@ enum ComponentCmd {
         /// also works.
         component: String,
         /// Local checkout to read the component from. Optional for a design
-        /// system this machine already has registered (`kind: live`, or a
+        /// system this machine already has registered (live, or a
         /// folder import); required otherwise.
         #[arg(long)]
         repo: Option<PathBuf>,
@@ -6639,7 +6639,7 @@ async fn cmd_design_system_rm(ds_ref: &str, yes: bool) -> Result<()> {
         ws_slug, ds.slug
     );
 
-    // If this DS was a registered `kind: live` source, tear down its
+    // If this DS was a registered live source, tear down its
     // per-machine registry entry too. Deleting only the Convex
     // row leaves the registration orphaned, which caused the slug divergence on
     // a later re-import (#183 Bug C). Most design systems are not live sources,
@@ -7663,7 +7663,7 @@ async fn cmd_local_list() -> Result<()> {
     let entries = registry::read().context("reading local-sources registry")?;
     if entries.is_empty() {
         println!(
-            "No `kind: live` design systems registered on this machine.\n\
+            "No live design systems registered on this machine.\n\
              Run `statecraft live register` from a repo to register one."
         );
         return Ok(());
@@ -7820,7 +7820,7 @@ async fn cmd_local_build(
     run_live_status_wait(&client, &entry.workspace_id, &slug, config, json).await
 }
 
-/// Query a `kind: live` design system's build status. With `--wait`,
+/// Query a live design system's build status. With `--wait`,
 /// block until the row reaches a terminal state. Without it, print a
 /// one-shot snapshot of `lastBuild` (plus publishedBundle hint when
 /// nothing has built yet).

@@ -66,6 +66,7 @@ import type * as lib_githubApp from "../lib/githubApp.js";
 import type * as lib_handoffImages from "../lib/handoffImages.js";
 import type * as lib_hostingPlan from "../lib/hostingPlan.js";
 import type * as lib_liveProject from "../lib/liveProject.js";
+import type * as lib_liveSource from "../lib/liveSource.js";
 import type * as lib_localAgentTask from "../lib/localAgentTask.js";
 import type * as lib_memberBuildFailures from "../lib/memberBuildFailures.js";
 import type * as lib_oauthState from "../lib/oauthState.js";
@@ -209,6 +210,7 @@ declare const fullApi: ApiFromModules<{
   "lib/handoffImages": typeof lib_handoffImages;
   "lib/hostingPlan": typeof lib_hostingPlan;
   "lib/liveProject": typeof lib_liveProject;
+  "lib/liveSource": typeof lib_liveSource;
   "lib/localAgentTask": typeof lib_localAgentTask;
   "lib/memberBuildFailures": typeof lib_memberBuildFailures;
   "lib/oauthState": typeof lib_oauthState;

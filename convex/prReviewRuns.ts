@@ -870,7 +870,7 @@ export const _mintEphemeralPublishTokenFromHttp = internalMutation({
         ? await findAvailableEphemeralSlug(ctx, token.workspaceId, targetSlug)
         : targetSlug;
       // Minimal `yaml` that satisfies `yamlIsLiveSource` (see
-      // `convex/designSystems.ts::yamlIsLiveSource`). `statecraft publish`
+      // `convex/lib/liveSource.ts`). `statecraft publish`
       // overwrites this whole field with the customer's actual manifest
       // content via `publishLiveManifestViaToken`.
       ephemeralDsId = await ctx.db.insert('designSystems', {

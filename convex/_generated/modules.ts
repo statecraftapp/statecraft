@@ -62,6 +62,7 @@ import * as lib_githubApp from "../lib/githubApp.js";
 import * as lib_handoffImages from "../lib/handoffImages.js";
 import * as lib_hostingPlan from "../lib/hostingPlan.js";
 import * as lib_liveProject from "../lib/liveProject.js";
+import * as lib_liveSource from "../lib/liveSource.js";
 import * as lib_localAgentTask from "../lib/localAgentTask.js";
 import * as lib_memberBuildFailures from "../lib/memberBuildFailures.js";
 import * as lib_oauthState from "../lib/oauthState.js";
@@ -198,6 +199,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/handoffImages": lib_handoffImages,
   "lib/hostingPlan": lib_hostingPlan,
   "lib/liveProject": lib_liveProject,
+  "lib/liveSource": lib_liveSource,
   "lib/localAgentTask": lib_localAgentTask,
   "lib/memberBuildFailures": lib_memberBuildFailures,
   "lib/oauthState": lib_oauthState,
