@@ -232,8 +232,11 @@ transition's `id` (not its `label`, which is display text and is not unique).\n\
 - **Reorder states:** edit the array order in `<project>/states/_order.json`.\n\
 - **Swap design system for a project:** change `designSystemId` in \
 `<project>/project.json` to another DS id from this workspace.\n\
-- **Import a new design system from a local repo:** run \
-`statecraft live register --repo-root . --framework <react|vue> --slug <slug> --entry <path> --workspace ");
+- **Import a new design system from a local repo:** if you have \
+Statecraft's tools (`statecraft mcp`), call `start_design_system_import` and \
+follow the steps it gives. The user reviews the import and presses Publish in \
+Statecraft. Without the tools, write `statecraft.yaml` and run \
+`statecraft live register --repo-root . --manifest statecraft.yaml --slug <slug> --workspace ");
     out.push_str(ws.slug);
     out.push_str("` from the user's codebase. The daemon then continuously \
 rebuilds and publishes the bundle on every save; **check \

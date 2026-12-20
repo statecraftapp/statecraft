@@ -392,8 +392,11 @@ all once the change has really landed; leave it off otherwise.
 Creating a *new* design system. Pick the path that matches the user's
 starting point:
 
-- **Real component library on disk** (any framework, any setup) — run
-  \`statecraft live register\` from inside the repo. This registers a
+- **Real component library on disk** (any framework, any setup) — if
+  you have Statecraft's tools (\`statecraft mcp\`), call
+  \`start_design_system_import\` and follow the steps it gives. The user
+  reviews the import and presses Publish in Statecraft. Without the tools,
+  run \`statecraft live register\` from inside the repo. This registers a
   live design system that the daemon rebuilds and publishes
   continuously on every save. (This verb was called \`statecraft import\`
   before 3.6.0; the old name still works.) \`--framework <react|vue>\`, \`--repo-root
@@ -621,7 +624,9 @@ Restoring it brings them back. Other files in the folder stay.
 
 When the user asks to "turn this repo into a Statecraft design system",
 "import our Tailwind tokens", or "pull our component library into
-Statecraft", reach for \`statecraft live register\` from inside the repo
+Statecraft", call \`start_design_system_import\` if you have Statecraft's
+tools, so the user can review the import and press Publish. Without the
+tools, reach for \`statecraft live register\` from inside the repo
 if you can work out the build config, or \`statecraft design-system import\`
 to have the import agent work it out — don't route them through the web UI. When they want a quick scratch
 workspace, throw-away project, or stub design system pointing at

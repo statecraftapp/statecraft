@@ -276,13 +276,13 @@ looks like or does.** A component's implementation lives in the design
 system's own source (its repo / package), not in Statecraft. So a request
 to restyle or rework a component *everywhere it's used* ("make all buttons
 pill-shaped", "give Card a shadow globally") is never a YAML edit. For
-`kind: live` / CI-managed systems the Statecraft-side DS YAML is a
+live and CI-managed systems the Statecraft-side DS YAML is a
 **read-only mirror of `statecraft.yaml`** and hand-edits are rejected;
 change the repo's `statecraft.yaml` instead.
 
 **To change what a component IS, edit its source.** If you have the repo
 checked out, the shortest path is the obvious one: edit the component file
-and let it republish (`kind: live` design systems rebuild on save, so every
+and let it republish (live design systems rebuild on save, so every
 project in the workspace renders against your change within a second or so).
 
 If the request came from a designer and you want the change to exist as a
@@ -314,9 +314,12 @@ all once the change has really landed; leave it off otherwise.
 Creating a *new* design system. Pick the path that matches the user's
 starting point:
 
-- **Real component library on disk** (any framework, any setup) — run
-  `statecraft live register` from inside the repo. This registers a
-  `kind: live` design system that the daemon rebuilds and publishes
+- **Real component library on disk** (any framework, any setup) — if
+  you have Statecraft's tools (`statecraft mcp`), call
+  `start_design_system_import` and follow the steps it gives. The user
+  reviews the import and presses Publish in Statecraft. Without the tools,
+  run `statecraft live register` from inside the repo. This registers a
+  live design system that the daemon rebuilds and publishes
   continuously on every save. (This verb was called `statecraft import`
   before 3.6.0; the old name still works.) `--framework <react|vue>`, `--repo-root
   <path>`, `--slug <s>`, and `--entry <p>` are all required (no
@@ -355,7 +358,7 @@ mirrors the same state in one-line form. If you're asked "why doesn't
 this component render?" — check `_status.md` first. A FAIL there will
 override anything in `_reference.md`.
 
-The same daemon-side check runs continuously for every `kind: live`
+The same daemon-side check runs continuously for every live
 design system registered with `statecraft live register`: each save
 re-bundles, re-validates, and rewrites `_status.md`. The canvas keeps
 serving the last-good bundle on a FAIL; always read `_status.md` after
@@ -412,7 +415,7 @@ in the browser:
   `--repo <owner/name>`) — records WHERE a design system's source
   lives. If `component list`/`edit` refuses with "no repo on record",
   this is the fix: rows created before that column existed have none,
-  including `kind: live` ones this machine already builds from. It
+  including live ones this machine already builds from. It
   records a location, not a catalogue — if the *components* are stale,
   re-import instead.
 
@@ -429,7 +432,7 @@ Restoring it brings them back. Other files in the folder stay.
 **Bringing in a real component library:**
 
 - `statecraft live register --repo-root <path> --slug <s> --workspace <id|slug> (--manifest <path> | --framework <react|vue> --entry <p> [build flags…])`
-  — register a `kind: live` design system whose bundle is rebuilt
+  — register a live design system whose bundle is rebuilt
   and published continuously by the daemon on every save. Two modes
   (issue #49): pass `--manifest <path>` to point at an existing
   `statecraft.yaml` (the build source of truth — daemon + `publish`
@@ -494,9 +497,9 @@ Restoring it brings them back. Other files in the folder stay.
   `--folder` form.
 
 - `statecraft live list | build | rm` — inspect and manage
-  the per-machine `kind: live` registry.
+  the per-machine live registry.
   - `live list` — table (workspace, slug, framework, manifest path,
-    repo) of every `kind: live` DS registered on this machine,
+    repo) of every live DS registered on this machine,
     with stale-repo paths flagged inline.
   - **To edit build config there is no `live update` verb (issue #49):**
     the manifest (`statecraft.yaml`) is the single source of truth for the
@@ -543,7 +546,9 @@ Restoring it brings them back. Other files in the folder stay.
 
 When the user asks to "turn this repo into a Statecraft design system",
 "import our Tailwind tokens", or "pull our component library into
-Statecraft", reach for `statecraft live register` from inside the repo
+Statecraft", call `start_design_system_import` if you have Statecraft's
+tools, so the user can review the import and press Publish. Without the
+tools, reach for `statecraft live register` from inside the repo
 if you can work out the build config, or `statecraft design-system import`
 to have the import agent work it out — don't route them through the web UI. When they want a quick scratch
 workspace, throw-away project, or stub design system pointing at
@@ -588,7 +593,7 @@ hand-authoring form.
   matches the element's `data-pid`. Checking the files against each other
   will not catch this; the id is what the click looks up.
 - Changed a component's source and the canvas still shows the old one? For a
-  `kind: live` design system, check `_design-systems/_status.md` — a failed
+  live design system, check `_design-systems/_status.md` — a failed
   rebuild leaves the last good bundle serving. If someone is viewing a
   **preview** (`design-system preview status`), they are deliberately not
   seeing the repo: a preview is a snapshot built from pending component edits

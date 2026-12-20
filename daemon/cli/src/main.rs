@@ -370,7 +370,9 @@ EXAMPLES:
         /// repository, so the build writes no file into it.
         #[arg(long = "repo-root")]
         repo_root: Option<PathBuf>,
-        /// The build's scratch folder, used as given. Defaults to
+        /// The build's scratch folder. It must be inside the repository, or
+        /// inside `install.installCwd` when the manifest sets it, because the
+        /// build looks up packages from there. Defaults to
         /// `<repo>/.statecraft-ci-build/<slug>`. Install and build logs land in
         /// it.
         #[arg(long = "scratch-dir")]

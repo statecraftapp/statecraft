@@ -1945,6 +1945,7 @@ Follow these steps to bring a checked-out React or Vue repository's real compone
    - If the repository already has a single barrel exporting all UI components, set `build.entry: ./src/components/index.ts`. If components live across separate files with no single barrel, use inline `build.entrySource:` to re-export them cleanly without modifying application source files.
    - Put global CSS imports and context providers in inline `build.frameSource:` (or `build.frame: ./path/to/Frame.tsx`). Every canvas frame wraps states inside that default-exported component (`({ children }) => ...`).
    - For Tailwind, configure `tailwind.build:` (`mode: v4` or `mode: v3`, `globalsCss: [...]`, plus `config:` for `v3`).
+     Frames are not in the repository, so every build adds a fixed set of common Tailwind classes for them. A class outside that set, such as an exact value like `gap-[37px]`, is styled only if a component in the repository uses it. To style every class typed in a frame, build with the repository's own bundler and set `build.classScanner` (see below).
    - Declare every exported component identifier in `scope:` and populate `components:` + `tokens:` so the Statecraft palette and Properties Inspector work smoothly.
 
 3. **Check**:

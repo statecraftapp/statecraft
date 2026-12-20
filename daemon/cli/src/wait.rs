@@ -177,6 +177,7 @@ pub async fn wait_for_live_build(
         None => return Ok(LiveBuildOutcome::NotFound),
     };
     let initial_published_at = initial.published_at;
+    let initial_attempt_id = initial.last_build.as_ref().map(|lb| lb.attempt_id.clone());
     // For active-trigger waits (`import --wait` / `live build --wait`),
     // the caller just bumped the entry-file mtime. The previous build's
     // terminal state still sits on the row, and exiting on it would
@@ -248,7 +249,12 @@ pub async fn wait_for_live_build(
         // Foreign-publish: `publishedBundle.publishedAt` bumped without
         // our attemptId being the one to reach ok. Catches CI publishes
         // racing a local `live build --wait`.
-        if foreign_publish_detected(&meta, initial_published_at, our_attempt_id.as_deref()) {
+        if foreign_publish_detected(
+            &meta,
+            initial_published_at,
+            our_attempt_id.as_deref(),
+            initial_attempt_id.as_deref(),
+        ) {
             on_event(WaitEvent::ForeignPublish);
             return Ok(LiveBuildOutcome::ForeignPublish {
                 published_at: meta.published_at.unwrap_or(0.0),
@@ -338,6 +344,7 @@ fn foreign_publish_detected(
     meta: &DesignSystemMetaSlim,
     initial_published_at: Option<f64>,
     our_attempt_id: Option<&str>,
+    initial_attempt_id: Option<&str>,
 ) -> bool {
     let now = match meta.published_at {
         Some(v) => v,
@@ -364,7 +371,59 @@ fn foreign_publish_detected(
             return false;
         }
     }
+    // A publish from elsewhere, such as CI, records no build here. A build
+    // recorded since the wait began is this computer's: a save during the
+    // first build starts a second one, which publishes in its turn. The loop
+    // follows that build to its result.
+    if let Some(lb) = &meta.last_build {
+        if Some(lb.attempt_id.as_str()) != initial_attempt_id {
+            return false;
+        }
+    }
     true
+}
+
+#[cfg(test)]
+mod foreign_publish_tests {
+    use super::*;
+
+    fn meta(published_at: f64, attempt: Option<&str>) -> DesignSystemMetaSlim {
+        DesignSystemMetaSlim {
+            id: "ds1".into(),
+            slug: "acme".into(),
+            last_build: attempt.map(|id| LastBuild {
+                attempt_id: id.into(),
+                started_at_ms: 0.0,
+                phase: "publish".into(),
+                status: "building".into(),
+                completed_at_ms: None,
+                error: None,
+                publisher_kind: Some("desktop".into()),
+            }),
+            published_at: Some(published_at),
+            publisher_kind: Some("desktop".into()),
+        }
+    }
+
+    #[test]
+    fn a_second_build_from_this_computer_is_not_foreign() {
+        // The wait saw build a1. A save started a2, which published.
+        assert!(!foreign_publish_detected(&meta(2.0, Some("a2")), Some(1.0), Some("a1"), Some("a0")));
+        // It never saw a build at all, and a2 published.
+        assert!(!foreign_publish_detected(&meta(2.0, Some("a2")), Some(1.0), None, None));
+    }
+
+    #[test]
+    fn a_publish_with_no_build_recorded_here_is_foreign() {
+        // CI published while the record still shows the build from before the wait.
+        assert!(foreign_publish_detected(&meta(2.0, Some("a0")), Some(1.0), None, Some("a0")));
+        assert!(foreign_publish_detected(&meta(2.0, None), Some(1.0), None, None));
+    }
+
+    #[test]
+    fn no_new_publish_is_never_foreign() {
+        assert!(!foreign_publish_detected(&meta(1.0, Some("a0")), Some(1.0), None, Some("a0")));
+    }
 }
 
 // ===================================================================

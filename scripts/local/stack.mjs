@@ -465,6 +465,12 @@ const closeServers = [];
 async function shutdown(code) {
   if (shuttingDown) return;
   shuttingDown = true;
+  // A start that finds this file while the children stop waits for this
+  // process to end, rather than reporting a stack that is about to go.
+  if (stateFile) {
+    state.stopping = true;
+    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), { mode: 0o600 });
+  }
   await Promise.all(closeServers.map((close) => close().catch(() => {})));
   const exits = [...children.values()]
     .filter((c) => c.pid !== undefined && c.exitCode === null && c.signalCode === null)
@@ -591,7 +597,14 @@ async function main() {
     } catch {
       // A torn write. Treat it as stale.
     }
-    if (prev.pid !== process.pid && commandLine(prev.pid)?.includes('stack.mjs')) {
+    const prevRunning = () => commandLine(prev.pid)?.includes('stack.mjs');
+    if (prev.pid !== process.pid && prev.stopping && prevRunning()) {
+      log('Waiting for Statecraft to finish stopping.');
+      const deadline = Date.now() + 30_000;
+      while (prevRunning() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 250));
+      if (prevRunning()) fail(`Statecraft is still stopping (process ${prev.pid}). Try again in a minute.`);
+    }
+    if (prev.pid !== process.pid && prevRunning()) {
       if (!prev.ready) fail(`Statecraft is already starting (process ${prev.pid}).`);
       process.stdout.write(`ready ${JSON.stringify(prev.ready)}\n`);
       log(`Statecraft is already running at ${prev.ready.editorUrl}.`);

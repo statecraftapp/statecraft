@@ -69,3 +69,22 @@ test("a module's own binding with a browser global's name loads", async () => {
   const result = await renderDsComponents({ framework: 'react', bundleJsPath: bundle, components: [{ name: 'Probe', snippet: '<Probe />' }] });
   assert.equal(result.ok, true, JSON.stringify(result.fatal ?? result.results));
 });
+
+test('a bundle that reads the text encoders from globalThis loads', async () => {
+  // @bufbuild/protobuf, used by Memos, throws "encoding API missing" without them.
+  const dir = tempDir('sc-harness-globals-');
+  const bundle = path.join(dir, 'bundle.js');
+  writeFileSync(
+    bundle,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      'const g = globalThis;',
+      'if (!g.TextEncoder || !g.TextDecoder) throw new Error("encoding API missing");',
+      'const text = new g.TextDecoder("utf-8", { ignoreBOM: true }).decode(new g.TextEncoder().encode("Café"));',
+      'export const Probe = () => jsx("span", { children: text });',
+      '',
+    ].join('\n'),
+  );
+  const result = await renderDsComponents({ framework: 'react', bundleJsPath: bundle, components: [{ name: 'Probe', snippet: '<Probe />' }] });
+  assert.equal(result.ok, true, String(result.fatal?.message));
+});

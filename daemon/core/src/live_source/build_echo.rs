@@ -15,16 +15,23 @@
 //! the daemon's two build permits throughout. One non-ignored file at each
 //! repo's watched root was being rewritten seconds before every rebuild.
 //!
-//! # The rule asks two questions
+//! # The rule asks three questions
 //!
-//! Which path, and when.
+//! Which path, with what contents, and when.
 //!
 //! Which: a path is a candidate echo only if our own build touched it during
 //! the previous build for this slug. The set is learned from the watcher's own
 //! events, so there is no filename list. An ignore-list entry per generated
 //! file cannot work, because `components.d.ts` is a real source file an
 //! engineer edits in other repos and the set is whatever the author's plugins
-//! happen to emit. It also costs no tree walk.
+//! happen to emit. It also costs no tree walk: contents are
+//! read only for a path that had an event.
+//!
+//! What contents: the path must hold the same bytes, or still be missing, as
+//! when the previous build touched it. A build that rewrites a lockfile and
+//! puts it back leaves the same bytes. A person's save changes them. Without
+//! this, the save that started a build put its own file in the set, and saving
+//! that file again during the build, or just after it, was dropped.
 //!
 //! When: only while a build for that slug is running, plus [`ECHO_GRACE`]
 //! after it finishes. The debouncer flushes a build's last writes shortly
@@ -42,7 +49,7 @@
 //! were always newer: the window was measured from the wrong end. It also
 //! could not see the `vueform-multiselect` case at all, because that file is
 //! deleted, so `fs::metadata` fails and any mtime rule answers "not an echo".
-//! Nothing here reads the filesystem, so a removal is suppressible.
+//! Here a missing file is a state of its own, so a removal is suppressible.
 //!
 //! # Known cost
 //!
@@ -50,7 +57,9 @@
 //! build has been observed, so a self-writing repo rebuilds exactly once more
 //! and then settles. And an engineer who hand-edits a file their own build also
 //! generates, during a build, waits for their next save. Both costs are
-//! acceptable against a loop that never ends.
+//! acceptable against a loop that never ends. A tool that writes different
+//! bytes on every build, such as a timestamp, is not suppressed: each build
+//! then triggers one more.
 //!
 //! There is a third cost, and it is a class rather than a case: **a tool that
 //! mints a fresh filename on every run defeats path identity outright.** The
@@ -71,7 +80,8 @@
 //! [`crate::workspace_watcher::IGNORED_DIR_NAMES`], which is the only layer
 //! that can see it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -94,26 +104,37 @@ enum Phase {
 #[derive(Debug)]
 struct Record {
     phase: Phase,
-    /// Paths the watcher reported during the previous build for this slug.
-    /// The suppression set.
-    touched_last_build: HashSet<PathBuf>,
+    /// Paths the watcher reported during the previous build for this slug,
+    /// with what each held then. The suppression set.
+    touched_last_build: HashMap<PathBuf, Contents>,
     /// Paths reported during the build now running (or the one that just
     /// finished, so its grace-tail events are not lost). Rotated into
     /// `touched_last_build` when the next build starts.
-    touched_this_build: HashSet<PathBuf>,
+    touched_this_build: HashMap<PathBuf, Contents>,
 }
 
 impl Record {
     fn new() -> Self {
         Self {
             phase: Phase::Running,
-            touched_last_build: HashSet::new(),
-            touched_this_build: HashSet::new(),
+            touched_last_build: HashMap::new(),
+            touched_this_build: HashMap::new(),
         }
     }
 }
 
 type Key = (String, String);
+
+/// What a path held: a hash of its bytes, or `None` when it is missing or
+/// cannot be read as a file.
+type Contents = Option<u64>;
+
+fn contents(path: &Path) -> Contents {
+    let bytes = std::fs::read(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
 
 fn state() -> &'static Mutex<HashMap<Key, Record>> {
     static STATE: OnceLock<Mutex<HashMap<Key, Record>>> = OnceLock::new();
@@ -149,16 +170,18 @@ pub fn record_build_finished(workspace_id: &str, slug: &str) {
 /// suppressed. This is how the suppression set is learned: today's events are
 /// the candidate echoes for tomorrow's build.
 pub fn note_event(workspace_id: &str, slug: &str, path: &Path) {
+    let now = contents(path);
     let mut map = lock_recover(state());
     if let Some(record) = map.get_mut(&key(workspace_id, slug)) {
-        record.touched_this_build.insert(path.to_path_buf());
+        record.touched_this_build.insert(path.to_path_buf(), now);
     }
 }
 
 /// Is this event an echo of our own build?
 ///
 /// True only when a build for this slug is running (or finished within
-/// [`ECHO_GRACE`]) and the previous build touched this same path. A slug we
+/// [`ECHO_GRACE`]), the previous build touched this same path, and the path
+/// holds what it held then. A slug we
 /// have never built answers `false`. Building is the safe direction: a
 /// needless build costs time, while a dropped save costs the engineer's edit.
 pub fn is_build_echo(workspace_id: &str, slug: &str, path: &Path) -> bool {
@@ -170,7 +193,14 @@ pub fn is_build_echo(workspace_id: &str, slug: &str, path: &Path) -> bool {
         Phase::Running => true,
         Phase::Finished(at) => at.elapsed() <= ECHO_GRACE,
     };
-    in_window && record.touched_last_build.contains(path)
+    if !in_window {
+        return false;
+    }
+    let Some(then) = record.touched_last_build.get(path).copied() else {
+        return false;
+    };
+    drop(map);
+    contents(path) == then
 }
 
 /// RAII wrapper over [`record_build_started`] / [`record_build_finished`].
@@ -334,6 +364,36 @@ mod tests {
         record_build_started(ws, slug);
         assert!(!is_build_echo(ws, slug, &p("yarn.lock")));
         forget(ws, slug);
+    }
+
+    /// The save that starts a build is in the set for the next one. Saving
+    /// that file again with new contents, during the build or just after it,
+    /// is a real edit and must build.
+    #[test]
+    fn a_second_save_with_new_contents_is_not_an_echo() {
+        let dir = std::env::temp_dir().join(format!("build-echo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Button.vue");
+        let (ws, slug) = ("ws10", "vben");
+        record_build_started(ws, slug);
+        record_build_finished(ws, slug);
+
+        std::fs::write(&file, "<button>Red</button>").unwrap();
+        note_event(ws, slug, &file);
+        record_build_started(ws, slug);
+        assert!(is_build_echo(ws, slug, &file), "the same bytes are the build's own");
+
+        std::fs::write(&file, "<button>Blue</button>").unwrap();
+        note_event(ws, slug, &file);
+        assert!(!is_build_echo(ws, slug, &file), "during the build");
+
+        record_build_finished(ws, slug);
+        std::fs::write(&file, "<button>Green</button>").unwrap();
+        note_event(ws, slug, &file);
+        assert!(!is_build_echo(ws, slug, &file), "just after the build");
+
+        forget(ws, slug);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

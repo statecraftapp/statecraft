@@ -8242,7 +8242,16 @@ pub fn scratch_dir_for(
     slug: &str,
     base: &str,
 ) -> PathBuf {
-    let anchor = match install_cwd_rel {
+    let anchor = install_folder(repo_root, install_cwd_rel);
+    let folder = if slug.trim().is_empty() { "_build" } else { slug };
+    anchor.join(base).join(folder)
+}
+
+/// The folder packages are installed in: `install.installCwd` when it is a
+/// folder inside the repo, otherwise the repo itself. A build's generated
+/// files must sit inside it to find those packages.
+pub fn install_folder(repo_root: &Path, install_cwd_rel: Option<&str>) -> PathBuf {
+    match install_cwd_rel {
         Some(rel) => {
             let joined = normalise_join(repo_root, rel);
             if joined != repo_root && joined.starts_with(repo_root) {
@@ -8252,9 +8261,7 @@ pub fn scratch_dir_for(
             }
         }
         None => repo_root.to_path_buf(),
-    };
-    let folder = if slug.trim().is_empty() { "_build" } else { slug };
-    anchor.join(base).join(folder)
+    }
 }
 
 /// Lexically normalise a repo-relative join, collapsing `.` and `..` without

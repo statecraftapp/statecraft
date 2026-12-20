@@ -392680,6 +392680,8 @@ function loadBundleScopeOnce(bundleJs, framework, baseDir, entryPath, peerResolv
     pretendToBeVisual: true
   });
   const realm = dom.window;
+  realm.TextEncoder ??= TextEncoder;
+  realm.TextDecoder ??= TextDecoder;
   const exportsObj = {};
   const moduleObj = { exports: exportsObj };
   const chunkCache = /* @__PURE__ */ new Map();
