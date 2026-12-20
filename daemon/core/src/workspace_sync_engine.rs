@@ -147,6 +147,10 @@ const LOCAL_BUILD_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 pub enum BuildTrigger {
     /// A file event, a poll, or the resume sweep.
     Watch,
+    /// A design system on this computer has no build yet. Nothing has
+    /// changed since a running build started, so a running build answers
+    /// this request and no second build is queued after it.
+    Initial,
     /// The user asked for this slug by name.
     Manual,
 }
@@ -858,6 +862,10 @@ impl WorkspaceSyncEngine {
             // its Pending→Running transition.
             let mut slots = engine.pending_local_builds.lock().await;
             match slots.get_mut(&slug) {
+                Some(BuildSlot::Running { .. }) if trigger == BuildTrigger::Initial => {
+                    // The running build is the first build this asks for.
+                    return;
+                }
                 Some(BuildSlot::Running { followup_queued }) => {
                     // A build is in flight. Collapse multiple
                     // file-save triggers into a single follow-up so we
@@ -1561,7 +1569,7 @@ impl WorkspaceSyncEngine {
                         self.workspace_id,
                         row.slug,
                     );
-                    Arc::clone(self).schedule_live_build(row.slug.clone());
+                    Arc::clone(self).schedule_live_build_with(row.slug.clone(), BuildTrigger::Initial);
                 }
             }
         }
@@ -1638,7 +1646,7 @@ impl WorkspaceSyncEngine {
                 self.workspace_id,
                 entry.slug,
             );
-            Arc::clone(self).schedule_live_build(entry.slug);
+            Arc::clone(self).schedule_live_build_with(entry.slug, BuildTrigger::Initial);
         }
     }
 }

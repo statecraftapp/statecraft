@@ -462,7 +462,9 @@ fn reconcile_local_roots(
                         "[ws-watcher] scheduling initial build for newly-watched slug `{}`",
                         slug,
                     );
-                    engine.clone().schedule_live_build(slug.clone());
+                    engine
+                        .clone()
+                        .schedule_live_build_with(slug.clone(), BuildTrigger::Initial);
                 }
             }
             Err(err) => {
