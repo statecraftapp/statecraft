@@ -10,7 +10,7 @@ services:
     runtime: image
     plan: standard
     image:
-      url: ghcr.io/statecraftapp/statecraft:1
+      url: ghcr.io/statecraftapp/statecraft:2
     healthCheckPath: /healthz
     disk:
       name: statecraft-data

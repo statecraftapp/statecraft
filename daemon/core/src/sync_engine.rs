@@ -172,6 +172,10 @@ pub struct SyncEngine {
     /// Local files the first folder write replaced with the server's version.
     /// Shown in `_status.md` until the engine stops.
     startup_replaced: Mutex<Vec<ReplacedFile>>,
+    /// Set when a folder write was skipped because the document could not be
+    /// saved while edits were waiting to be sent. The flush loop runs the
+    /// write once `pending` drains.
+    disk_write_deferred: AtomicBool,
 }
 
 /// Milliseconds since the Unix epoch (`0` if the clock is before it).
@@ -386,6 +390,7 @@ impl SyncEngine {
             last_saved_hash: Mutex::new(None),
             first_write_done: AtomicBool::new(false),
             startup_replaced: Mutex::new(Vec::new()),
+            disk_write_deferred: AtomicBool::new(false),
         });
         // The flush-retry backstop (spawned below) re-pokes the flush loop
         // while `pending` is non-empty, so clone a sender for it before the
@@ -1340,6 +1345,13 @@ impl SyncEngine {
                 if p.is_empty() {
                     // Fully drained — sync is healthy again.
                     self.flush_failures.store(0, Ordering::Relaxed);
+                    drop(p);
+                    // A folder write that waited for these edits can run now.
+                    if self.disk_write_deferred.swap(false, Ordering::Relaxed) {
+                        if let Err(err) = self.write_to_disk() {
+                            warn!("[sync:{}] disk error: {err:#}", self.project_id);
+                        }
+                    }
                     return Ok(());
                 }
                 let count = append_batch_len(&p, MAX_APPEND_BYTES);
@@ -1500,12 +1512,27 @@ impl SyncEngine {
         // Save the whole doc before the folder write moves the "last disk
         // write" time past any file the user edited. From here on an edit the
         // server has not stored is either newer than that time on disk, or in
-        // the saved doc, so the next start can bring it back. A failed save
-        // only warns: the folder write goes ahead, as it did before saving
-        // existed.
+        // the saved doc, so the next start can bring it back.
+        //
+        // When the save fails and edits are still waiting to be sent, the
+        // folder write waits. Writing now would move the "last disk write"
+        // time past the edited file, and the edit would then be in neither
+        // the saved doc nor, after a restart, the folder. The flush loop runs
+        // the write once the edits reach the server. With nothing waiting,
+        // the folder write is safe and goes ahead.
         if let Err(err) = self.save_local_doc() {
+            if !lock_pending(&self.pending, &self.flush_failures).is_empty() {
+                warn!(
+                    "[sync:{}] saving the local document failed, so the folder is not updated \
+                     until unsent edits reach the server: {err:#}",
+                    self.project_id
+                );
+                self.disk_write_deferred.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
             warn!("[sync:{}] saving the local document failed: {err:#}", self.project_id);
         }
+        self.disk_write_deferred.store(false, Ordering::Relaxed);
         let FolderWrite { written, replaced } =
             write_ydoc_to_folder_reporting(&self.doc, &self.project_folder)?;
         if !self.first_write_done.swap(true, Ordering::Relaxed) && !replaced.is_empty() {

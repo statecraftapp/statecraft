@@ -395,12 +395,22 @@ impl Harness {
     }
 
     async fn start_engine(&self, prefix: &str, session_id: &str) -> Arc<SyncEngine> {
+        self.start_engine_saving_to(prefix, session_id, self.docs_dir.path().to_path_buf()).await
+    }
+
+    /// Start an engine that saves its document to `docs_dir`.
+    async fn start_engine_saving_to(
+        &self,
+        prefix: &str,
+        session_id: &str,
+        docs_dir: PathBuf,
+    ) -> Arc<SyncEngine> {
         SyncEngine::start(
             PROJECT_ID.to_string(),
             self.folder.clone(),
             self.client(prefix),
             session_id.to_string(),
-            Some(self.docs_dir.path().to_path_buf()),
+            Some(docs_dir),
         )
         .await
         .unwrap()
@@ -504,8 +514,19 @@ async fn wait_for(max: Duration, mut cond: impl FnMut() -> bool) -> bool {
 /// Start the daemon with its appends refused, make the user's edit, and let
 /// the daemon read it. Returns the daemon engine.
 async fn daemon_reads_edit_but_cannot_send(h: &Harness, session: &str) -> Arc<SyncEngine> {
+    let docs_dir = h.docs_dir.path().to_path_buf();
+    daemon_reads_edit_but_cannot_send_saving_to(h, session, docs_dir).await
+}
+
+/// Same as `daemon_reads_edit_but_cannot_send`, with the daemon saving its
+/// document to `docs_dir`.
+async fn daemon_reads_edit_but_cannot_send_saving_to(
+    h: &Harness,
+    session: &str,
+    docs_dir: PathBuf,
+) -> Arc<SyncEngine> {
     h.server.block("daemon");
-    let daemon = h.start_engine("daemon", session).await;
+    let daemon = h.start_engine_saving_to("daemon", session, docs_dir).await;
     assert!(
         wait_for(Duration::from_secs(5), || h.disk_has(SERVER_TEXT)).await,
         "setup: the daemon did not write the server copy to disk"
@@ -596,6 +617,28 @@ async fn restart_after_kill_before_send() {
             );
         }
     }
+}
+
+/// The sync process cannot save its document (the docs directory cannot be
+/// created, as when the disk is full or permissions are wrong). It reads the
+/// edit, cannot send it, and is killed. The edit must survive on disk and
+/// reach the server after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_after_kill_when_the_document_cannot_be_saved() {
+    let h = Harness::new().await;
+    let session = "sess-7";
+    // A file where the docs directory should be, so every save fails.
+    let blocked = h.docs_dir.path().join("blocked");
+    std::fs::write(&blocked, b"not a directory").unwrap();
+    let docs_dir = blocked.join("docs");
+
+    let daemon = daemon_reads_edit_but_cannot_send_saving_to(&h, session, docs_dir.clone()).await;
+    daemon.stop().await;
+
+    let restarted = h.start_engine_saving_to("restart", session, docs_dir).await;
+    wait_for(Duration::from_secs(5), || h.server_has(USER_EDIT)).await;
+    restarted.stop().await;
+    h.assert_edit_kept("after restart with no saved document");
 }
 
 /// The edit is made while sync is stopped, so nothing has read it. A restart

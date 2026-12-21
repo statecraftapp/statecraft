@@ -151,10 +151,14 @@ docker compose start statecraft
 
 On Railway, Render and Fly, use the platform's volume snapshots.
 
-The deploy files use the `ghcr.io/statecraftapp/statecraft:1` image, which moves
-to each 1.x release. To upgrade, back up, then pull the new image and restart
+The deploy files use the `ghcr.io/statecraftapp/statecraft:2` image, which moves
+to each 2.x release. To upgrade, back up, then pull the new image and restart
 (`docker compose pull && docker compose up -d`). The server updates its database
 on start.
+
+Version 2.0 uses a new database. A server's 1.x data does not carry over to 2.x:
+a 1.x server that moves to `:2` starts with an empty database. To keep 1.x data,
+stay on `ghcr.io/statecraftapp/statecraft:1.1.2`.
 
 Read the [release notes](https://github.com/statecraftapp/statecraft/releases)
 before moving to a new release: **1.1.0** requires repositories to declare their
@@ -163,4 +167,4 @@ package manager in `statecraft.yaml` (`install.packageManager`) or
 versions only from `node:` in `statecraft.yaml` (never `.nvmrc` or `engines`),
 and removes the `node-version` and `package-manager` inputs from the `publish`
 and `pr-review` GitHub Actions. To stay on one release, use its full tag, such
-as `ghcr.io/statecraftapp/statecraft:1.1.0`.
+as `ghcr.io/statecraftapp/statecraft:2.0.2`.

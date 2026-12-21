@@ -7384,15 +7384,48 @@ fn bundler_values() -> Vec<clap::builder::PossibleValue> {
         .collect()
 }
 
-/// The error for `design-system add` without `--manifest` when it cannot ask
-/// questions.
-const ADD_NEEDS_MANIFEST: &str =
-    "Give `--manifest statecraft.yaml`, or run this in a terminal to answer questions.";
+/// The flags `design-system add` needs when it cannot ask questions and has
+/// no `--manifest`: the answers that have no blank option.
+fn add_missing_flags(args: &AddArgs) -> Vec<&'static str> {
+    use statecraft_sync_core::importer::native_build::BundlerChoice;
+    if args.manifest.is_some() {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    if args.slug.is_none() {
+        missing.push("--slug");
+    }
+    if args.framework.is_none() {
+        missing.push("--framework");
+    }
+    if args.entry.is_none() {
+        missing.push("--entry");
+    }
+    match args.bundler.as_deref() {
+        None => missing.push("--bundler"),
+        Some(b) => {
+            let needs_config = BundlerChoice::parse(b).is_some_and(|b| b.needs_config_file());
+            if needs_config && args.bundler_config.is_none() {
+                missing.push("--bundler-config");
+            }
+        }
+    }
+    missing
+}
 
-/// `design-system add` needs `--manifest` when it cannot ask questions.
-fn check_add_can_run(manifest: Option<&Path>, can_prompt: bool) -> Result<()> {
-    if manifest.is_none() && !can_prompt {
-        bail!("{ADD_NEEDS_MANIFEST}");
+/// Without a terminal, `design-system add` needs `--manifest` or every
+/// required answer as a flag.
+fn check_add_can_run(args: &AddArgs, can_prompt: bool) -> Result<()> {
+    if can_prompt {
+        return Ok(());
+    }
+    let missing = add_missing_flags(args);
+    if !missing.is_empty() {
+        bail!(
+            "Give `--manifest statecraft.yaml`, or give {}. Or run this in a terminal to \
+             answer questions.",
+            missing.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+        );
     }
     Ok(())
 }
@@ -7436,7 +7469,7 @@ async fn cmd_design_system_add(args: AddArgs) -> Result<()> {
     let folder = add_folder(&args.folder)?;
     // Decide before signing in, so a script without `--manifest` fails
     // straight away.
-    check_add_can_run(args.manifest.as_deref(), can_prompt())?;
+    check_add_can_run(&args, can_prompt())?;
     mention_old_live_files();
     let generated_path = folder.join("statecraft.yaml");
     if args.manifest.is_none() && generated_path.exists() && !args.force {
@@ -7594,10 +7627,19 @@ fn ask_add_questions(folder: &Path, args: AddArgs) -> Result<AddAnswers> {
     use dialoguer::{theme::ColorfulTheme, Input, Select};
     use statecraft_sync_core::importer::native_build::BundlerChoice;
     let theme = ColorfulTheme::default();
+    // Off a terminal, `check_add_can_run` has made sure every required
+    // answer came as a flag, so a missing answer here is a blank one.
+    let interactive = can_prompt();
 
     let text = |prompt: &str, given: Option<String>, optional: bool| -> Result<Option<String>> {
         if let Some(v) = given {
             return Ok(Some(v));
+        }
+        if !interactive {
+            if optional {
+                return Ok(None);
+            }
+            bail!("{prompt}: give it as a flag, or run this in a terminal.");
         }
         let answer: String = Input::with_theme(&theme)
             .with_prompt(prompt)
@@ -7631,6 +7673,7 @@ fn ask_add_questions(folder: &Path, args: AddArgs) -> Result<AddAnswers> {
     let bundler = match args.bundler {
         Some(b) if b == "none" => None,
         Some(b) => BundlerChoice::parse(&b),
+        None if !interactive => bail!("Give `--bundler`, or run this in a terminal."),
         None => {
             let mut items: Vec<String> = BundlerChoice::REPO_BUNDLERS
                 .iter()
@@ -7679,13 +7722,13 @@ fn ask_add_questions(folder: &Path, args: AddArgs) -> Result<AddAnswers> {
         skip_install: args.skip_install,
         run_install_scripts: args.run_install_scripts,
         workspace_build_command: args.workspace_build_command,
-        non_interactive: false,
+        non_interactive: !interactive,
     })?;
 
     let built_in_css = if bundler.is_none() {
-        let tailwind = resolve_tailwind(folder, None, Vec::new(), None, false)?;
+        let tailwind = resolve_tailwind(folder, None, Vec::new(), None, !interactive)?;
         let css_engine =
-            resolve_css_engine(folder, None, None, Vec::new(), false, &framework, false)?;
+            resolve_css_engine(folder, None, None, Vec::new(), false, &framework, !interactive)?;
         Some(BuiltInCss {
             tailwind_mode: tailwind.mode,
             tailwind_globals_css: tailwind.globals_css,
@@ -14177,14 +14220,28 @@ mod tests {
     }
 
     #[test]
-    fn add_without_a_manifest_fails_when_it_cannot_ask() {
-        let err = check_add_can_run(None, false).unwrap_err().to_string();
+    fn add_without_a_terminal_needs_a_manifest_or_every_required_flag() {
+        let parsed = |extra: &[&str]| add_args(extra).unwrap();
+        let err = check_add_can_run(&parsed(&["."]), false).unwrap_err().to_string();
         assert_eq!(
             err,
-            "Give `--manifest statecraft.yaml`, or run this in a terminal to answer questions."
+            "Give `--manifest statecraft.yaml`, or give `--slug`, `--framework`, `--entry`, \
+             `--bundler`. Or run this in a terminal to answer questions."
         );
-        assert!(check_add_can_run(Some(Path::new("statecraft.yaml")), false).is_ok());
-        assert!(check_add_can_run(None, true).is_ok());
+        assert!(check_add_can_run(&parsed(&[".", "--manifest", "statecraft.yaml"]), false).is_ok());
+        assert!(check_add_can_run(&parsed(&["."]), true).is_ok());
+        let all = [".", "--slug", "acme-ui", "--framework", "react", "--entry", "src/index.ts"];
+        let mut flags = all.to_vec();
+        flags.extend(["--bundler", "none"]);
+        assert!(check_add_can_run(&parsed(&flags), false).is_ok());
+        // A bundler that finds its config only from its command line needs
+        // `--bundler-config`.
+        let mut flags = all.to_vec();
+        flags.extend(["--bundler", "webpack"]);
+        let err = check_add_can_run(&parsed(&flags), false).unwrap_err().to_string();
+        assert!(err.contains("`--bundler-config`"), "{err}");
+        flags.extend(["--bundler-config", "webpack.config.js"]);
+        assert!(check_add_can_run(&parsed(&flags), false).is_ok());
     }
 
     #[test]

@@ -189,7 +189,7 @@ To build from source instead, see [`CONTRIBUTING.md`](./CONTRIBUTING.md).
 ### Team server
 
 Run a shared server on **Railway**, **Render**, **Fly.io**, or any Linux host
-with **Docker Compose** using `ghcr.io/statecraftapp/statecraft:1`. The first
+with **Docker Compose** using `ghcr.io/statecraftapp/statecraft:2`. The first
 person to sign up becomes the server admin; after that, sign-up requires an
 invite, a join link, or an email domain matching `SIGN_UP_EMAILS`.
 

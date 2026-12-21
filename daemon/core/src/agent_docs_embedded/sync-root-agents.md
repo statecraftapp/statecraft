@@ -20,7 +20,7 @@ it end-to-end before editing anything.
     _design-systems/
       _reference.md             ← component catalog for this workspace (generated)
       _status.md                ← validation status for each DS (generated)
-      <design-system>.yaml      ← EDITABLE (except built-ins)
+      <design-system>.yaml      ← EDITABLE (except built-in ones)
     <project-slug>/
       project.json              ← EDITABLE: name, goal, description, designSystemId
       transitions.json          ← EDITABLE: transition graph
@@ -259,8 +259,9 @@ stripped from your source.
 The workspace's YAML files in `<workspace-slug>/_design-systems/` define
 which components are in scope for every state. You can edit them in place to
 add components, change props, or tune tokens — the canvas picks up the
-change. Built-in systems (shadcn, Ant Design, Material UI, Radix, plain
-HTML) are **read-only** locally: the app rewrites them on workspace load.
+change. Some older workspaces also have design systems that Statecraft added
+itself. The workspace's `AGENTS.md` marks each of these *(built-in —
+read-only)*. Sync ignores edits to their YAML files.
 
 **Editing a `<slug>.yaml` changes *which* components are in scope, their
 catalog snippets, and their tokens — it does NOT change what a component
@@ -590,7 +591,8 @@ hand-authoring form.
 - `_component.json` — written from the server's record of which component a
   `component-…` project edits. Rewritten on every reconcile. The *frames*
   in that folder are yours to edit; this file is not.
-- Built-in design-system YAML files.
+- YAML files of design systems marked *(built-in — read-only)* in the
+  workspace's `AGENTS.md`.
 - Any file with a `GENERATED` header (this one, per-workspace `AGENTS.md`,
   `_design-systems/_reference.md`, and `_design-systems/_status.md`).
 
