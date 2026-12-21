@@ -56,6 +56,31 @@ pub enum BundlerChoice {
 }
 
 impl BundlerChoice {
+    /// Every bundler the build driver runs, in the order `design-system add`
+    /// lists them. The built-in bundler is not one of them.
+    pub const REPO_BUNDLERS: [BundlerChoice; 10] = [
+        Self::Vite,
+        Self::Webpack,
+        Self::Rspack,
+        Self::Rsbuild,
+        Self::Nextjs,
+        Self::Nuxt,
+        Self::Rollup,
+        Self::Tsup,
+        Self::Tsdown,
+        Self::Astro,
+    ];
+
+    /// Whether `build.bundlerConfig` must name the config file. webpack,
+    /// Rspack, Rollup, tsup and tsdown find their config only from their
+    /// command lines, and Statecraft does not guess the file name.
+    pub fn needs_config_file(self) -> bool {
+        matches!(
+            self,
+            Self::Webpack | Self::Rspack | Self::Rollup | Self::Tsup | Self::Tsdown
+        )
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "legacy" | "builtin" => Some(Self::Legacy),
@@ -611,6 +636,10 @@ mod tests {
         assert_eq!(BundlerChoice::parse("builtin"), Some(BundlerChoice::Legacy));
         assert!(BundlerChoice::parse("parcel").is_none());
         assert!(BundlerChoice::parse("auto").is_none());
+        for b in BundlerChoice::REPO_BUNDLERS {
+            assert!(b.is_repo_bundler(), "{b:?}");
+            assert_eq!(BundlerChoice::parse(b.as_str()), Some(b));
+        }
     }
 }
 

@@ -64,3 +64,6 @@ daemon/tray/node-runtime/
 
 # Per-machine `statecraft live register` sidecar (workspace ids for this install).
 /.statecraft/
+
+# Claude Code settings, memory and worktrees for this machine.
+/.claude/

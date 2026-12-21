@@ -25,7 +25,8 @@ export const AGENT_SILENCE_LIMIT_MS = 10 * 60_000;
  * How long a new task may wait for an agent to read it. An agent that is
  * running reads it within seconds, so a longer wait means none was started.
  * The worker cannot tell what should have started one: the desktop app and
- * `statecraft pr-review` both can, and neither tells Convex it is running.
+ * the CLI both can, and neither tells Convex it is running. The time a task
+ * spends queued behind an older task on the same handoff does not count.
  */
 export const AGENT_PICKUP_LIMIT_MS = 60_000;
 const POLL_MS = 1_000;
@@ -42,6 +43,12 @@ export interface BridgeTool {
 
 export interface BridgePoll {
   status: 'open' | 'finished' | 'cancelled';
+  /**
+   * True while an older task on the same handoff is open. The agent reads
+   * tasks one at a time, so a picked journey's build waits here while the
+   * agent builds a sibling.
+   */
+  queuedBehind?: boolean;
   summary: string | null;
   createdAt: number;
   lastSeenAt: number | null;
@@ -162,6 +169,9 @@ export async function runTaskWithLocalAgent(opts: {
   let announced = false;
   // Has an agent read or worked on this task yet?
   let pickedUp = false;
+  // When the agent could first have read this task: when it was published,
+  // or when the older tasks ahead of it on the same handoff ended.
+  let pickupFrom: number | null = null;
 
   for (;;) {
     if (polls++ % STATUS_EVERY === 0 && (await opts.isCancelled())) {
@@ -210,7 +220,13 @@ export async function runTaskWithLocalAgent(opts: {
       throw new LocalAgentStoppedError(`${state.agentName} stopped: ${state.agentError}`);
     }
     if (iterations > 0 || (state.lastSeenAt ?? -1) >= state.createdAt) pickedUp = true;
-    if (!pickedUp && now() - state.createdAt > pickupLimit) {
+    if (state.queuedBehind) {
+      // The agent is working on an older task, so this one is not late, and
+      // the agent is not silent.
+      pickupFrom = now();
+      lastActivity = now();
+    }
+    if (!pickedUp && now() - (pickupFrom ?? state.createdAt) > pickupLimit) {
       await opts.channel.endTask(taskId, 'cancelled').catch(() => undefined);
       throw new LocalAgentStoppedError(
         `${state.agentName} did not start work on this run within 1 minute. Start the run again on the computer where ${state.agentName} is installed.`,

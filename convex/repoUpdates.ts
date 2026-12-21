@@ -30,7 +30,7 @@ import { readDesignSystemBody } from './lib/designSystemBodies';
 const SCOPE = 'journey:run';
 
 const LOCAL_MODE_REFUSAL =
-  'Local mode does not update design systems from a repository. Publish from the folder on this computer instead, for example with `statecraft publish`.';
+  'Local mode does not update design systems from a repository. Add the folder on this computer instead, with `statecraft design-system add <folder>`.';
 
 /** Ask the worker to update the design system from its repo. */
 export const requestRepoUpdate = mutation({

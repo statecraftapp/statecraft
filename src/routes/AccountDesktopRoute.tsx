@@ -461,7 +461,7 @@ function BrowserTeamServerGuide() {
                   <code>statecraft mcp</code>.
                 </ListItem>
                 <ListItem>
-                  Build and watch a local design system with <code>statecraft live register</code>,
+                  Build and watch a local design system with <code>statecraft design-system add</code>,
                   connect component sources with <code>statecraft design-system connect --folder</code>,
                   or preview branch changes with <code>statecraft pr-review</code>.
                 </ListItem>

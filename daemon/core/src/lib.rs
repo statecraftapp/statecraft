@@ -45,6 +45,7 @@ pub mod pkce;
 pub mod process_registry;
 pub mod publish;
 pub mod relay_client;
+pub mod saved_doc;
 pub mod secrets;
 pub mod serializer;
 pub mod session;

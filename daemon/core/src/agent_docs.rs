@@ -224,10 +224,11 @@ transition's `id` (not its `label`, which is display text and is not unique).\n\
 - **Reorder states:** edit the array order in `<project>/states/_order.json`.\n\
 - **Swap design system for a project:** change `designSystemId` in \
 `<project>/project.json` to another DS id from this workspace.\n\
-- **Import a new design system from a local repo:** run \
-`statecraft live register --repo-root . --framework <react|vue> --slug <slug> --entry <path> --workspace ");
+- **Import a new design system from a local repo:** write `statecraft.yaml` \
+in the user's codebase, then run \
+`statecraft design-system add . --manifest statecraft.yaml --workspace ");
     out.push_str(ws.slug);
-    out.push_str("` from the user's codebase. The daemon then continuously \
+    out.push_str("` from there. The daemon then continuously \
 rebuilds and publishes the bundle on every save; **check \
 `_design-systems/_status.md` to confirm the first build succeeded** \
 (install/bundle errors won't appear in your shell output). If you can't work \
@@ -246,9 +247,9 @@ check (parse + unresolved names) and is rewritten after every save. For \
 \"does it actually mount?\", run `statecraft project check ");
     out.push_str(ws.slug);
     out.push_str("/<project>` — it renders every state \
-headlessly against the locally built bundle. `statecraft project status \
---wait` is a different question: it blocks for a *fresh* report, so on a \
-project nobody is editing it waits until it times out.\n\
+headlessly against the locally built bundle. `statecraft project errors \
+<project>` shows the errors already stored from saves, browsers and agent \
+runs, without running a check.\n\
 \n\
 See [`../AGENTS.md`](../AGENTS.md) for the full file-layout, state source \
 rules, reserved-attribute reference, and the rest of the CLI.\n");
@@ -1191,7 +1192,7 @@ canvas renders correctly without a frame wrapper.",
                     let _ = writeln!(
                         out,
                         "\nℹ **Bundle rotated by CI at {}.** A CI runner published a new bundle \
-for this slug (via `statecraft publish`). Your local daemon will publish again on \
+for this slug (via `statecraft design-system publish`). Your local daemon will publish again on \
 the next save (last-write-wins). If both your tray and CI are wired to the same \
 slug, coordinate with your team — one should usually be the canonical publisher.",
                         format_iso8601_utc(*observed_at),
@@ -1202,7 +1203,7 @@ slug, coordinate with your team — one should usually be the canonical publishe
                         "\n⚠ **Another daemon is publishing this slug.** Last observed at {}. \
 Two daemons publishing the same `kind: live` design system race on every \
 save — confirm only one machine is responsible for publishing, and use \
-`statecraft local rm --slug {} --workspace <ws>` on the other.",
+`statecraft design-system stop-building <workspace>/{}` on the other.",
                         format_iso8601_utc(*observed_at),
                         slug,
                     );
@@ -1273,6 +1274,20 @@ pub fn state_status_md(
     hydrated: bool,
     source_ext: &str,
 ) -> String {
+    state_status_md_with_replaced(items, flush_failures, hydrated, source_ext, &[])
+}
+
+/// [`state_status_md`], plus one line for each local file that sync replaced
+/// with the server's version when it started, after moving the local copy to
+/// `_trash/`. Files replaced while sync runs (edits from the canvas) are not
+/// passed in, so they stay silent.
+pub fn state_status_md_with_replaced(
+    items: &[StateStatusItem],
+    flush_failures: u64,
+    hydrated: bool,
+    source_ext: &str,
+    replaced: &[crate::serializer::ReplacedFile],
+) -> String {
     let mut out = String::from(GENERATED_HEADER);
     out.push_str(
         "# State render status\n\n\
@@ -1304,14 +1319,23 @@ describes both formats.\n",
     // Sync-health banner. `flush_failures > 0` means the local doc has edits
     // the daemon couldn't push to the cloud (the doc→cloud axis), so the file
     // would otherwise look cleanly synced when it isn't. The daemon retries on
-    // its own; `project resync` is the manual escape hatch for a stuck push.
+    // its own. `sync now` asks it to retry at once. Unsent edits are kept in
+    // the saved local document (`saved_doc.rs`), so a restart sends them
+    // (`daemon/core/tests/resync_edit_loss.rs`). `_trash/states/` is still
+    // named for files replaced by the server copy after a log reset.
     if flush_failures > 0 {
         let _ = write!(
             out,
-            "\n> ⚠️ **Sync degraded** — {flush_failures} consecutive failure(s) \
-pushing local edits to the cloud. Your work is saved on disk, but the cloud \
-copy is behind. The daemon is retrying automatically. If this persists, run \
-`statecraft project resync <workspace>/<project>`.\n",
+            "\n> ⚠️ **Sync degraded**: sending local edits to the server failed \
+{flush_failures} time(s) in a row. The server copy is behind your files. Sync \
+keeps trying on its own.\n>\n\
+> - Run `statecraft sync now` to make sync try again at once.\n\
+> - Restarting sync is safe. Edits that have not been sent are kept and sent \
+after the restart.\n\
+> - If an edit has disappeared from `states/`, look in `_trash/states/` in \
+this project folder. Each file there is named `<state>-<date>-<time>.<ext>`, \
+for example `home-20261221-143005.jsx`. Copy it back into `states/` as \
+`<state>.<ext>`.\n",
         );
     }
 
@@ -1331,6 +1355,18 @@ picked up**. Nothing is lost: they stay on disk and are ingested once the \
 download completes, which the daemon keeps retrying. If this banner persists, \
 check the daemon log for `pull incomplete`.\n",
         );
+    }
+
+    if !replaced.is_empty() {
+        out.push_str("\n> **Files replaced when sync started**\n>\n");
+        for r in replaced {
+            let _ = writeln!(
+                out,
+                "> - Your copy of `{}` was replaced by the version on the server. \
+Your copy is in `{}`.",
+                r.file, r.trash
+            );
+        }
     }
 
     if items.is_empty() {
@@ -1626,12 +1662,13 @@ mod tests {
     fn sync_root_documents_cli() {
         let md = sync_root_agents_md();
         // Agents in a synced folder need to know the CLI exists, especially
-        // the two ways to turn a repo into a Statecraft DS (`live register`
+        // the two ways to turn a repo into a Statecraft DS (`design-system add`
         // when you can read the build config out of the repo yourself,
         // `design-system import` when you can't) and the CRUD verbs
         // (`workspace` / `project` / `design-system`) so they don't bounce out
         // to the web editor to scaffold scratch space.
-        assert!(md.contains("statecraft live register"));
+        assert!(md.contains("statecraft design-system add <folder> --manifest"));
+        assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import"));
         assert!(md.contains("statecraft workspace"));
         // The "Creating a new DS" line should point at the CLI rather than
@@ -1708,7 +1745,8 @@ mod tests {
         assert!(md.contains("<slug>.vue"), "got {md}");
         assert!(!md.contains("Read-only"));
         // Both import recipes should be present and slug-interpolated.
-        assert!(md.contains("statecraft live register"));
+        assert!(md.contains("statecraft design-system add . --manifest statecraft.yaml --workspace acme"));
+        assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import start --folder ."));
         assert!(md.contains("--workspace acme"));
     }
@@ -2225,6 +2263,36 @@ components:
     }
 
     #[test]
+    fn state_status_md_lists_files_replaced_at_start() {
+        let item = StateStatusItem {
+            slug: "home".into(),
+            display_name: "home".into(),
+            static_status: StaticStatus::Checked {
+                errors: vec![],
+                checked_at_ms: 1_712_000_000_000.0,
+            },
+            runtime_status: None,
+            source_ext: "jsx",
+        };
+        // Nothing replaced: no notice.
+        let quiet = state_status_md_with_replaced(std::slice::from_ref(&item), 0, true, "jsx", &[]);
+        assert!(!quiet.contains("was replaced"));
+        assert_eq!(quiet, state_status_md(std::slice::from_ref(&item), 0, true, "jsx"));
+
+        let replaced = [crate::serializer::ReplacedFile {
+            file: "states/home.jsx".into(),
+            trash: "_trash/states/home-20261221-143005.jsx".into(),
+        }];
+        let md = state_status_md_with_replaced(&[item], 0, true, "jsx", &replaced);
+        assert!(md.contains(
+            "Your copy of `states/home.jsx` was replaced by the version on the server. \
+Your copy is in `_trash/states/home-20261221-143005.jsx`."
+        ));
+        // The notice comes before the per-state sections.
+        assert!(md.find("was replaced").unwrap() < md.find("## home").unwrap());
+    }
+
+    #[test]
     fn state_status_md_shows_degraded_banner_when_flush_failing() {
         let item = StateStatusItem {
             slug: "landing".into(),
@@ -2238,11 +2306,16 @@ components:
         };
         // Healthy: no banner even though everything else renders.
         assert!(!state_status_md(std::slice::from_ref(&item), 0, true, "jsx").contains("Sync degraded"));
-        // Degraded: banner appears and points at the recovery verb.
+        // Degraded: banner appears and points at `sync now` and the
+        // `_trash/states/` recovery, not the removed `project resync`.
         let md = state_status_md(&[item], 3, true, "jsx");
         assert!(md.contains("Sync degraded"));
-        assert!(md.contains("3 consecutive failure(s)"));
-        assert!(md.contains("statecraft project resync"));
+        assert!(md.contains("failed 3 time(s) in a row"));
+        assert!(md.contains("`statecraft sync now`"));
+        assert!(md.contains("_trash/states/"));
+        assert!(md.contains("Restarting sync is safe"));
+        assert!(!md.contains("Do not restart sync"));
+        assert!(!md.contains("project resync"));
     }
 
     #[test]

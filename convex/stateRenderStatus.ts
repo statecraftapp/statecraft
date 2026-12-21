@@ -87,7 +87,7 @@ export const report = mutation({
  * (`state_status::validate_state`) runs a Babel parse + DS-scope identifier
  * scan whenever a state JSX file changes on disk; the result goes into the
  * project's `_status.md` and, via this mutation, into `stateRenderStatus`
- * so the CLI's `project status --wait` can poll it.
+ * so the CLI's `project errors --wait` can poll it.
  *
  * Why a separate mutation rather than `report` with a `source` arg: the
  * daemon writes only the `parseError` slot. It must not touch any

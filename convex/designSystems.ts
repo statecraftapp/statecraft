@@ -831,7 +831,7 @@ export const update = mutation({
       if (row.manifestSource === 'ci' || row.manifestSource === 'desktop') {
         const via =
           row.manifestSource === 'ci'
-            ? 'CI (`statecraft publish`)'
+            ? 'CI (`statecraft design-system publish`)'
             : 'the desktop daemon';
         throwAppError('CONFLICT', {
           resource: 'design-system',

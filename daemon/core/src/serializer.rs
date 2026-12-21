@@ -275,20 +275,25 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> Result<()> {
 /// Best-effort, mirroring `archive_folder`: `rename` first (instant on the same
 /// filesystem), falling back to copy+remove on a cross-device `EXDEV`. The
 /// stem is timestamped so repeated prunes of the same slug never collide.
-fn trash_file(project_folder: &Path, sub: &str, file_name: &str) -> Result<()> {
+///
+/// Returns the archived copy's path relative to `project_folder` (for example
+/// `_trash/states/home-20261221-143005.jsx`), or `None` when there was no file.
+fn trash_file(project_folder: &Path, sub: &str, file_name: &str) -> Result<Option<String>> {
     let src = project_folder.join(sub).join(file_name);
     if !src.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let dest_dir = project_folder.join("_trash").join(sub);
     std::fs::create_dir_all(&dest_dir)
         .with_context(|| format!("creating {}", dest_dir.display()))?;
-    let dest = dest_dir.join(match file_name.rsplit_once('.') {
+    let dest_name = match file_name.rsplit_once('.') {
         Some((stem, ext)) => format!("{stem}-{}.{ext}", utc_stamp()),
         None => format!("{file_name}-{}", utc_stamp()),
-    });
+    };
+    let dest = dest_dir.join(&dest_name);
+    let relative = format!("_trash/{sub}/{dest_name}");
     if std::fs::rename(&src, &dest).is_ok() {
-        return Ok(());
+        return Ok(Some(relative));
     }
     // Rename failed, likely because the sync root and `_trash/` straddle a
     // filesystem boundary. Copy, then remove the source so we never delete
@@ -297,7 +302,7 @@ fn trash_file(project_folder: &Path, sub: &str, file_name: &str) -> Result<()> {
         .with_context(|| format!("copying {} → {}", src.display(), dest.display()))?;
     std::fs::remove_file(&src)
         .with_context(|| format!("removing {} after trash copy", src.display()))?;
-    Ok(())
+    Ok(Some(relative))
 }
 
 /// Last-resort safety net before `write_ydoc_to_folder` overwrites a source
@@ -312,34 +317,61 @@ fn trash_file(project_folder: &Path, sub: &str, file_name: &str) -> Result<()> {
 /// It fires only for a genuine clobber, as the residual net for any path that
 /// still reaches a differing overwrite. Cheap: reads the file only when it
 /// exists; skips entirely when bytes already match.
+///
+/// Returns the archived copy's path relative to `project_folder` when one was
+/// made.
 fn archive_before_overwrite(
     project_folder: &Path,
     sub: &str,
     file_name: &str,
     new_code: &str,
-) -> bool {
+) -> Option<String> {
     let path = project_folder.join(sub).join(file_name);
     let existing = match std::fs::read(&path) {
         Ok(bytes) => bytes,
-        Err(_) => return false, // no existing file → nothing to clobber
+        Err(_) => return None, // no existing file → nothing to clobber
     };
     if existing.is_empty() || existing == new_code.as_bytes() {
-        return false; // empty (handled by the failure-as-noop guard) or unchanged
+        return None; // empty (handled by the failure-as-noop guard) or unchanged
     }
     match trash_file(project_folder, sub, file_name) {
-        Ok(()) => {
+        Ok(Some(relative)) => {
             tracing::warn!(
                 "[serializer] archived differing local {sub}/{file_name} to _trash before overwrite (#189)"
             );
-            true
+            Some(relative)
         }
+        Ok(None) => None,
         Err(err) => {
             tracing::warn!(
                 "[serializer] archive-before-overwrite failed for {sub}/{file_name}: {err:#}"
             );
-            false
+            None
         }
     }
+}
+
+/// A local file that `write_ydoc_to_folder` replaced with the document's
+/// version, after moving the local copy to `_trash/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplacedFile {
+    /// The file that was replaced, relative to the project folder, for
+    /// example `states/home.jsx`.
+    pub file: String,
+    /// Where the local copy went, relative to the project folder, for example
+    /// `_trash/states/home-20261221-143005.jsx`.
+    pub trash: String,
+}
+
+/// What [`write_ydoc_to_folder_reporting`] did.
+#[derive(Debug, Default)]
+pub struct FolderWrite {
+    /// Absolute paths written, for self-echo suppression on the watcher.
+    pub written: HashSet<PathBuf>,
+    /// Local files with different content that were moved to `_trash/` before
+    /// being overwritten. Pruned files (states no longer in the document) are
+    /// not listed.
+    pub replaced: Vec<ReplacedFile>,
 }
 
 /// `YYYYMMDD-HHMMSS` in UTC. The daemon deliberately avoids a `chrono`
@@ -559,6 +591,24 @@ pub(crate) fn doc_source_slugs(doc: &Doc) -> HashSet<String> {
     state_slugs
 }
 
+/// Every state in the doc with its ID, file slug and display name, in doc
+/// order. Slugs are derived exactly as `write_ydoc_to_folder` names files, so
+/// they match `_order.json` in a synced folder.
+pub fn doc_state_labels(doc: &Doc) -> Vec<crate::state_status::StateLabel> {
+    let states = get_states(doc);
+    let tx = doc.transact();
+    let mut taken: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for i in 0..states.len(&tx) {
+        let Some(Out::YMap(m)) = states.get(&tx, i) else { continue };
+        let id = map_string(&tx, &m, "id");
+        let name = map_string(&tx, &m, "name");
+        let slug = state_slug_dedup(&id, &name, &mut taken);
+        out.push(crate::state_status::StateLabel { id, slug, name });
+    }
+    out
+}
+
 /// The id of the doc state that materialises as `slug`, derived exactly as
 /// `write_ydoc_to_folder` names files. `None` when no state does.
 fn doc_state_id_for_slug(doc: &Doc, slug: &str) -> Option<String> {
@@ -674,6 +724,12 @@ pub fn reconcile_offline_deletions(project_folder: &Path) -> Result<usize> {
 /// Returns the set of absolute paths written; callers use this for
 /// self-echo suppression on the watcher.
 pub fn write_ydoc_to_folder(doc: &Doc, project_folder: &Path) -> Result<HashSet<PathBuf>> {
+    write_ydoc_to_folder_reporting(doc, project_folder).map(|w| w.written)
+}
+
+/// [`write_ydoc_to_folder`], also listing the local files it moved to
+/// `_trash/` before overwriting them.
+pub fn write_ydoc_to_folder_reporting(doc: &Doc, project_folder: &Path) -> Result<FolderWrite> {
     // Materialize root containers before opening the read tx. `get_or_insert_*`
     // grabs an internal write lock to create missing containers; nesting that
     // under an outer `doc.transact()` (a read lock) deadlocks on first use.
@@ -787,7 +843,7 @@ pub fn write_ydoc_to_folder(doc: &Doc, project_folder: &Path) -> Result<HashSet<
     // Count of files we archived to `_trash/` because the doc was about to
     // overwrite differing non-empty local content (#189). Logged once at the
     // end; stays 0 in the steady state.
-    let mut archived_overwrites = 0usize;
+    let mut replaced: Vec<ReplacedFile> = Vec::new();
 
     // states/
     let states_dir = project_folder.join("states");
@@ -841,9 +897,9 @@ pub fn write_ydoc_to_folder(doc: &Doc, project_folder: &Path) -> Result<HashSet<
                 continue;
             }
         }
-        if archive_before_overwrite(project_folder, "states", &format!("{slug}.{state_ext}"), &code)
-        {
-            archived_overwrites += 1;
+        let file_name = format!("{slug}.{state_ext}");
+        if let Some(trash) = archive_before_overwrite(project_folder, "states", &file_name, &code) {
+            replaced.push(ReplacedFile { file: format!("states/{file_name}"), trash });
         }
         atomic_write(&path, code.as_bytes())?;
         written.insert(path.clone());
@@ -884,13 +940,14 @@ pub fn write_ydoc_to_folder(doc: &Doc, project_folder: &Path) -> Result<HashSet<
         tracing::warn!("[serializer] failed to write sync-state manifest: {err:#}");
     }
 
-    if archived_overwrites > 0 {
+    if !replaced.is_empty() {
         tracing::info!(
-            "[serializer] archived {archived_overwrites} differing local file(s) to _trash before overwrite (#189)"
+            "[serializer] archived {} differing local file(s) to _trash before overwrite (#189)",
+            replaced.len()
         );
     }
 
-    Ok(written)
+    Ok(FolderWrite { written, replaced })
 }
 
 /// Read a number key as an Option: `None` if missing or not numeric.

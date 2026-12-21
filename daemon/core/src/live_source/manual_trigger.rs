@@ -1,4 +1,4 @@
-//! Manual "rebuild now" trigger shared by the CLI's `statecraft live build`
+//! Manual "rebuild now" trigger shared by the CLI's `statecraft design-system rebuild`
 //! verb and the tray's per-row Rebuild button.
 //!
 //! The mechanism is intentionally tiny: bump the mtime of the registered
@@ -122,23 +122,23 @@ pub fn touch_entry_for_slug(workspace_id: &str, slug: &str) -> Result<PathBuf> {
         .find(|e| e.slug == slug)
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "slug `{slug}` isn't registered on this machine for workspace `{workspace_id}` \
-                 (looked in `live-sources.json`). If you registered on another machine, run \
-                 `statecraft live register` here first."
+                "`{slug}` does not rebuild on this computer for workspace `{workspace_id}`. \
+                 If you added it on another computer, run \
+                 `statecraft design-system add <folder> --manifest statecraft.yaml` here first."
             )
         })?;
 
     let manifest_abs = registry_entry.manifest_abs().ok_or_else(|| {
         anyhow::anyhow!(
             "the registration for `{slug}` does not say where its statecraft.yaml is. \
-             Run `statecraft live register` in {} to register it again.",
+             Run `statecraft design-system add {} --manifest statecraft.yaml` to add it again.",
             registry_entry.repo_root.display()
         )
     })?;
     if !manifest_abs.exists() {
         bail!(
-            "manifest {} doesn't exist on disk. Run `statecraft live register --manifest <path>` \
-             to point the registration at it again.",
+            "{} does not exist. Run `statecraft design-system add <folder> --manifest <path>` \
+             to point Statecraft at the statecraft.yaml again.",
             manifest_abs.display(),
         );
     }

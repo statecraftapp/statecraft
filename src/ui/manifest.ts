@@ -502,7 +502,7 @@ export const components: ComponentMeta[] = [
   },
   {
     name: 'CodeBlock', label: 'Code block', category: 'Type',
-    snippet: '<CodeBlock>{`statecraft publish --manifest ./statecraft.yaml`}</CodeBlock>',
+    snippet: '<CodeBlock>{`statecraft design-system publish --manifest ./statecraft.yaml`}</CodeBlock>',
     description: 'Preformatted code or config.',
     props: [{ name: 'size', type: 'string', label: 'Size', group: 'typography', options: opts('regular', 'sm') }, { name: 'wrap', type: 'boolean', label: 'Wrap lines', group: 'typography' }, { name: 'maxHeight', type: 'number', label: 'Max height', group: 'layout' }, children],
   },

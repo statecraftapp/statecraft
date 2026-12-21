@@ -24,13 +24,16 @@ use crate::convex_client::{
 };
 use crate::locks::lock_recover;
 use crate::serializer::{
+    FolderWrite,
     adopt_orphans_from_disk, apply_meta_from_disk, apply_state_code_from_disk,
     apply_states_order_from_disk, apply_sticky_notes_from_disk, apply_transitions_from_disk,
     doc_source_slugs, read_sync_baseline_ms,
-    reconcile_offline_deletions, scan_source_slugs_with_mtime, write_ydoc_to_folder,
+    reconcile_offline_deletions, scan_source_slugs_with_mtime, write_ydoc_to_folder_reporting,
+    ReplacedFile,
 };
+use crate::saved_doc;
 use crate::state_status::{
-    validate_and_write_status_file, RuntimeStatusSnapshot, StateValidationResult,
+    validate_and_write_status_file_with_replaced, RuntimeStatusSnapshot, StateValidationResult,
 };
 use crate::yjs_schema::{get_states, get_transitions, ORIGIN_REMOTE, ORIGIN_SEED};
 
@@ -67,9 +70,12 @@ const ECHO_WINDOW_MS: u64 = 800;
 // daemonsForWorkspace) stays lit. The park tier stops this loop for idle
 // projects.
 const PRESENCE_PING_MS: u64 = 45_000;
-// Max byte budget for a single `yjsUpdates:append`. With the MIT SQLite engine
-// unconstrained by a 1 MiB document ceiling, batches up to 8 MiB flush in a
-// single append (paired with `MAX_ROW_BYTES = 12 MiB` in `convex/lib/yjsLog.ts`).
+// Max byte budget for a single `yjsUpdates:append`. Updates travel as base64,
+// which is about 4/3 larger, so an 8 MiB batch is about 11 MiB on the wire.
+// That stays under the request limits: 64 MiB in Local mode
+// (`MAX_RPC_BODY_BYTES` in `server/runtime/httpServer.ts`) and 32 MB behind
+// the team server's Caddy (`deploy/Caddyfile`). It also stays under
+// `MAX_ROW_BYTES = 12 MiB` in `convex/lib/yjsLog.ts`.
 const MAX_APPEND_BYTES: usize = 8 * 1024 * 1024;
 // Flush-retry backstop cadence. The flush loop only runs when the observer
 // pokes it on a doc change, so a swallowed append failure with no later edit
@@ -154,6 +160,18 @@ pub struct SyncEngine {
     /// old content and must never be merged again: syncing stops and the
     /// daemon restarts the engine (see [`SyncEngine::needs_restart`]).
     generation_stale: Arc<AtomicBool>,
+    /// Where the engine saves its whole document (see [`crate::saved_doc`]).
+    /// `None` turns saving off.
+    docs_dir: Option<PathBuf>,
+    /// Hash of the last document and generation saved, so an unchanged
+    /// document is not written again on every folder write.
+    last_saved_hash: Mutex<Option<u64>>,
+    /// Set after the engine's first folder write. Files that write moved to
+    /// `_trash/` are listed in `startup_replaced`.
+    first_write_done: AtomicBool,
+    /// Local files the first folder write replaced with the server's version.
+    /// Shown in `_status.md` until the engine stops.
+    startup_replaced: Mutex<Vec<ReplacedFile>>,
 }
 
 /// Milliseconds since the Unix epoch (`0` if the clock is before it).
@@ -181,8 +199,8 @@ fn file_mtime_ms(path: &std::path::Path) -> u64 {
 /// greedily filling up to `max_bytes` (budgeted by the sum of update lengths,
 /// a safe upper bound on the merged size). Always returns at least 1 for a
 /// non-empty slice: a single update can't be split, so an over-budget update
-/// is appended alone (and surfaces the clearest error if it's genuinely too
-/// big for one Convex document). Returns 0 only for an empty slice.
+/// is appended alone (and surfaces the clearest error if it is too big for
+/// the server to accept). Returns 0 only for an empty slice.
 /// Lock the outbound update queue, treating a poisoned lock as a possible
 /// *loss* of updates.
 ///
@@ -247,6 +265,7 @@ impl SyncEngine {
         project_folder: PathBuf,
         client: ConvexHttpClient,
         session_id: String,
+        docs_dir: Option<PathBuf>,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&project_folder)?;
         // yrs defaults to OffsetKind::Bytes (UTF-8); we override to Utf16 so
@@ -363,6 +382,10 @@ impl SyncEngine {
             yjs_room_tx,
             generation: Arc::clone(&generation),
             generation_stale: Arc::clone(&generation_stale),
+            docs_dir,
+            last_saved_hash: Mutex::new(None),
+            first_write_done: AtomicBool::new(false),
+            startup_replaced: Mutex::new(Vec::new()),
         });
         // The flush-retry backstop (spawned below) re-pokes the flush loop
         // while `pending` is non-empty, so clone a sender for it before the
@@ -412,6 +435,10 @@ impl SyncEngine {
                 }
             }
         }
+        // Bring back anything the last run of sync held but had not sent (see
+        // `restore_saved_doc`). Before the reconcile below, so a file this run
+        // would otherwise overwrite already matches the doc.
+        engine.restore_saved_doc();
         // Startup reconcile (#189). The doc has just been hydrated from Convex.
         // Rather than blindly writing it to disk (cloud-wins, which silently
         // clobbered newer local files and resurrected local deletions on every
@@ -469,7 +496,7 @@ impl SyncEngine {
         // build requests at all (issue #265).
         //
         // Nothing depends on it having happened by the time we return: no Rust
-        // reads `_status.md` back, and `project status --wait` baselines the
+        // reads `_status.md` back, and `project errors --wait` baselines the
         // existing `stateRenderStatus` rows and waits for a *fresh* report, so
         // a report arriving 500ms later satisfies it either way.
 
@@ -717,11 +744,13 @@ impl SyncEngine {
                         } else {
                             None
                         };
-                        match validate_and_write_status_file(
+                        let replaced = lock_recover(&validate_engine.startup_replaced).clone();
+                        match validate_and_write_status_file_with_replaced(
                             &validate_engine.project_folder,
                             runtime_ref,
                             validate_engine.flush_failures.load(Ordering::Relaxed),
                             validate_engine.is_hydrated(),
+                            &replaced,
                         )
                         .await
                         {
@@ -1282,10 +1311,10 @@ impl SyncEngine {
         }
     }
 
-    /// Push queued local updates to Convex, bounded by byte size. A burst
+    /// Push queued local updates to the server, bounded by byte size. A burst
     /// of edits piles many updates into `pending`; merging them all into one
-    /// blob can exceed Convex's ~1 MiB per-document limit, which the server
-    /// rejects outright. So we greedily form batches whose
+    /// blob can exceed the server's request limit (see `MAX_APPEND_BYTES`),
+    /// which the server rejects outright. So we greedily form batches whose
     /// combined size stays under `MAX_APPEND_BYTES` and append each as its own
     /// row. (A single state's update is always small enough, which is why
     /// one-by-one edits already worked.)
@@ -1375,10 +1404,10 @@ impl SyncEngine {
         }
     }
 
-    /// Force-push the doc's entire current state to Convex as a single CRDT
-    /// update blob. Used by the `project resync` CLI verb and the tray's "Sync
-    /// now" to recover a local doc that's ahead of Convex (e.g. after a burst
-    /// append was dropped before this fix, or a sustained outage).
+    /// Force-push the doc's entire current state to the server as a single
+    /// CRDT update blob. Used by `SyncDaemon::sync_now` (the desktop app's
+    /// "Sync now" and `statecraft sync now`) to recover a local doc that is
+    /// ahead of the server after a failed append.
     ///
     /// **Refused unless the doc is hydrated, and that is the whole point.** The
     /// comment here used to promise "Idempotent: a peer that already has these
@@ -1395,8 +1424,10 @@ impl SyncEngine {
     /// of the incremental updates that produced it (it carries no superseded
     /// history), so it usually fits in one row even when the original burst
     /// didn't. If it still exceeds `MAX_APPEND_BYTES` we push it anyway and let
-    /// any rejection surface — splitting a single state blob would need
-    /// `_storage` externalization, out of scope here.
+    /// any rejection surface. The server's request limits are 64 MiB in Local
+    /// mode and 32 MB behind the team server's Caddy, and the blob travels as
+    /// base64 (about 4/3 larger), so a blob over about 24 MiB is refused by a
+    /// team server. Splitting a single full-state blob is not supported.
     pub async fn push_full_state(&self) -> Result<()> {
         if self.needs_restart() {
             bail!(
@@ -1422,8 +1453,9 @@ impl SyncEngine {
         };
         if full_state.len() > MAX_APPEND_BYTES {
             warn!(
-                "[sync:{}] full-state resync blob is {} bytes (> {MAX_APPEND_BYTES} budget) \
-                 — pushing anyway; may be rejected if over Convex's ~1 MiB limit",
+                "[sync:{}] full-state blob is {} bytes (> {MAX_APPEND_BYTES} batch budget) \
+                 — pushing anyway; the server refuses requests over 64 MiB in Local mode \
+                 or 32 MB behind a team server, and the blob is sent as base64 (about 4/3 larger)",
                 self.project_id,
                 full_state.len(),
             );
@@ -1465,7 +1497,27 @@ impl SyncEngine {
         if !self.is_hydrated() {
             return Ok(());
         }
-        let written = write_ydoc_to_folder(&self.doc, &self.project_folder)?;
+        // Save the whole doc before the folder write moves the "last disk
+        // write" time past any file the user edited. From here on an edit the
+        // server has not stored is either newer than that time on disk, or in
+        // the saved doc, so the next start can bring it back. A failed save
+        // only warns: the folder write goes ahead, as it did before saving
+        // existed.
+        if let Err(err) = self.save_local_doc() {
+            warn!("[sync:{}] saving the local document failed: {err:#}", self.project_id);
+        }
+        let FolderWrite { written, replaced } =
+            write_ydoc_to_folder_reporting(&self.doc, &self.project_folder)?;
+        if !self.first_write_done.swap(true, Ordering::Relaxed) && !replaced.is_empty() {
+            for r in &replaced {
+                warn!(
+                    "[sync:{}] replaced {} with the server's version when sync started; \
+                     the local copy is in {}",
+                    self.project_id, r.file, r.trash,
+                );
+            }
+            *lock_recover(&self.startup_replaced) = replaced;
+        }
         // Stamp *after* the write returns, so every file we just wrote has an
         // mtime <= this value. The rescan backstop compares against it to skip
         // our own writes (and not-yet-flushed remote edits) while still picking
@@ -1480,6 +1532,106 @@ impl SyncEngine {
         // Trim old entries opportunistically.
         list.retain(|(t, _)| now.duration_since(*t) < Duration::from_millis(ECHO_WINDOW_MS * 2));
         Ok(())
+    }
+
+    /// Save the whole doc and its log generation to `docs_dir`. Skips the
+    /// write when neither has changed since the last save.
+    fn save_local_doc(&self) -> Result<()> {
+        let Some(dir) = &self.docs_dir else { return Ok(()) };
+        let generation = lock_recover(&self.generation).clone();
+        let update = self
+            .doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let hash = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            generation.hash(&mut h);
+            update.hash(&mut h);
+            h.finish()
+        };
+        let mut last = lock_recover(&self.last_saved_hash);
+        if *last == Some(hash) {
+            return Ok(());
+        }
+        saved_doc::save(dir, &self.project_id, generation.as_deref(), &update)?;
+        *last = Some(hash);
+        Ok(())
+    }
+
+    /// Merge the doc saved by the last run of sync into the doc just loaded
+    /// from the server, so edits that run read but never sent are not lost.
+    ///
+    /// Only what the server lacks is applied: the difference between the
+    /// saved doc and the server's state vector, which is the state vector of
+    /// the doc just built from the whole log. It is applied as a local change,
+    /// so the observer queues it and the normal append (or the live
+    /// connection) sends it. When the saved doc holds nothing new, the
+    /// difference changes nothing, the observer does not fire, and nothing is
+    /// sent. The saved doc comes from the server's own history, so this cannot
+    /// repeat the duplicate upload described on `push_full_state`.
+    ///
+    /// A saved doc from another log generation holds content from before a
+    /// reset. It is not merged: it is moved aside for recovery.
+    fn restore_saved_doc(&self) {
+        let Some(dir) = &self.docs_dir else { return };
+        let saved = match saved_doc::load(dir, &self.project_id) {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return,
+            Err(err) => {
+                warn!(
+                    "[sync:{}] the saved local document cannot be read, so it was moved aside: {err:#}",
+                    self.project_id
+                );
+                let _ = saved_doc::set_aside(dir, &self.project_id);
+                return;
+            }
+        };
+        let server_generation = lock_recover(&self.generation).clone();
+        if saved.generation.is_none() || saved.generation != server_generation {
+            info!(
+                "[sync:{}] the saved local document comes from log generation {:?}, the server \
+                 has {:?}; moving it aside without merging",
+                self.project_id, saved.generation, server_generation,
+            );
+            if let Err(err) = saved_doc::set_aside(dir, &self.project_id) {
+                warn!("[sync:{}] moving the saved document aside failed: {err:#}", self.project_id);
+            }
+            return;
+        }
+        let server_sv = self.doc.transact().state_vector();
+        let diff = match saved_doc::missing_from_server(&saved.update, &server_sv) {
+            Ok(diff) => diff,
+            Err(err) => {
+                warn!(
+                    "[sync:{}] the saved local document cannot be merged, so it was moved aside: {err:#}",
+                    self.project_id
+                );
+                let _ = saved_doc::set_aside(dir, &self.project_id);
+                return;
+            }
+        };
+        let update = match Update::decode_v1(&diff) {
+            Ok(u) => u,
+            Err(err) => {
+                warn!("[sync:{}] decoding the saved difference failed: {err}", self.project_id);
+                return;
+            }
+        };
+        let before = lock_pending(&self.pending, &self.flush_failures).len();
+        {
+            let mut tx = self.doc.transact_mut();
+            if let Err(err) = tx.apply_update(update) {
+                warn!("[sync:{}] merging the saved local document failed: {err}", self.project_id);
+                return;
+            }
+        }
+        if lock_pending(&self.pending, &self.flush_failures).len() > before {
+            info!(
+                "[sync:{}] restored local changes the server did not have; sending them",
+                self.project_id
+            );
+        }
     }
 
 }
@@ -1612,7 +1764,7 @@ mod tests {
     /// evaluated while a `doc.transact()` guard is alive, which is what both
     /// call sites originally did — takes the store's non-reentrant write lock
     /// from a thread already holding it as a reader and blocks forever. That
-    /// wedges the flush task for every project and `project resync` with it.
+    /// wedges the flush task for every project and the full-state push with it.
     ///
     /// Run on a worker thread against a deadline, so a regression fails the
     /// suite rather than hanging it.

@@ -12,6 +12,8 @@ import {
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
 import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
+import { pickedJourneyRun } from './lib/journeyPick';
+import { clearServingAgentError, openLocalAgentHandoff } from './localAgentTasks';
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { parseOwnerRepo } from './lib/repoPath';
 import { gitRepoSourceFields } from './repoSourceFields';
@@ -97,6 +99,10 @@ export const create = mutation({
         summary: v.string(),
       }),
     ),
+    // The user's coding agent carries out the survey and build in place of an
+    // Anthropic key. Its name, for example "Claude Code". The CLI sends it
+    // only when Statecraft has no key. See `localAgentTasks.ts`.
+    codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
@@ -174,6 +180,16 @@ export const create = mutation({
       createdAt: now,
       updatedAt: now,
     });
+    // In the same transaction as the run, so the worker never claims it
+    // without the handoff. Journeys picked from a survey use this handoff too.
+    if (args.codingAgent) {
+      await openLocalAgentHandoff(ctx, {
+        runId,
+        userId: member.userId,
+        workspaceId: args.workspaceId,
+        agentName: args.codingAgent,
+      });
+    }
     return { runId };
   },
 });
@@ -292,6 +308,10 @@ export const submitRefinement = mutation({
       content: trimmed,
       kind: 'message',
     });
+    // A coding agent that stopped after the last build left its error on the
+    // handoff. Clear it, or the worker fails the refinement before a new
+    // agent starts.
+    await clearServingAgentError(ctx, runId);
     await patchRun(ctx, runId, KIND, {
       status: 'queued',
       currentPhase: 'refinement_queued',
@@ -369,24 +389,8 @@ export const markJourneysPicked = mutation({
     for (const j of parent.journeys) {
       if (!idSet.has(j.id)) continue;
       const childRunId = await insertRun<typeof KIND>(ctx, {
-      kind: KIND,
-        workspaceId: parent.workspaceId,
-        userId: parent.userId,
-        parentRunId,
-        // The user's coding agent builds its own picks, read from
-        // `wait_for_user` (`agentRuns.ts`). Only the worker needs `queued`.
-        status: parent.codingAgent ? 'building' : 'queued',
-        codingAgent: parent.codingAgent,
-        repoSource: parent.repoSource,
-        designSystemId: parent.designSystemId,
-        framework: parent.framework,
-        journeys: [],
-        targetedJourney: parent.codingAgent
-          ? { name: j.name, summary: j.summary, keyFiles: j.keyFiles }
-          : { name: j.name, summary: j.summary },
-        queuedUserPrompts: [],
-        createdAt: now,
-        updatedAt: now,
+        kind: KIND,
+        ...pickedJourneyRun(parent, parentRunId, j, now),
       });
       childRunIds.push(childRunId);
     }
@@ -411,6 +415,10 @@ export const markJourneysPicked = mutation({
       status: 'done',
       updatedAt: now,
     });
+    // The builds use the survey's coding agent handoff, if it has one. Clear
+    // what the survey's agent reported when it stopped, so a new agent can
+    // take the builds.
+    await clearServingAgentError(ctx, parentRunId);
     return { childRunIds };
   },
 });

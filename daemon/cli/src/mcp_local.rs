@@ -1522,9 +1522,6 @@ async fn resolve_target_workspace(
             .await;
         workspaces = client.list_my_workspaces().await?;
     }
-    if workspaces.is_empty() {
-        bail!("No workspaces exist for this account yet. Open the Statecraft editor once to create a workspace.");
-    }
     if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(w) = workspaces
             .iter()
@@ -1532,22 +1529,10 @@ async fn resolve_target_workspace(
         {
             return Ok(w.clone());
         }
-        let avail = workspaces
-            .iter()
-            .map(|w| format!("{} ({})", w.slug, w.id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        bail!("Workspace `{h}` was not found. Accessible workspaces: {avail}");
+        // Fails, listing the workspaces to choose from.
+        return Ok(crate::find_workspace(&workspaces, h)?.clone());
     }
-    if workspaces.len() == 1 {
-        return Ok(workspaces[0].clone());
-    }
-    let avail = workspaces
-        .iter()
-        .map(|w| format!("{} ({})", w.slug, w.id))
-        .collect::<Vec<_>>()
-        .join(", ");
-    bail!("Multiple workspaces are accessible ({avail}); pass `workspaceId` explicitly.");
+    Ok(crate::default_workspace(&workspaces, "workspaceId")?.clone())
 }
 
 async fn run_publish_tool(

@@ -392,7 +392,8 @@ export const exportRunValidator = v.object({
   ...runSharedFields,
   status: exportStatusValidator,
   // The project read out of its Y.Doc. Absent for a collective component
-  // handoff. Exactly one of `projectId` / `coveredComponents` is set.
+  // handoff. A handoff of one component project sets both: `projectId` names
+  // the project and `coveredComponents` names its 1 component.
   projectId: v.optional(v.id('projects')),
   coveredComponents: v.optional(v.array(coveredComponentValidator)),
   // 'single' = one component file; 'feature' = every frame assembled into a

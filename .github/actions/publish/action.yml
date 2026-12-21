@@ -92,9 +92,10 @@ inputs:
     default: 'false'
   statecraft-url:
     description: >
-      Editor URL of your Statecraft server (for example
-      https://editor.statecraft.example.com). Required for a publish. Only a
-      `dry-run` can leave it empty.
+      Address of your Statecraft server, for example
+      https://editor.statecraft.example.com. The server must serve the editor
+      and its backend at this address, as a standard Statecraft server does.
+      Required for a publish. Only a `dry-run` can leave it empty.
     required: true
     default: ''
   statecraft-cli-version:

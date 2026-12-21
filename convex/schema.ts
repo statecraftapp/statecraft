@@ -1039,7 +1039,7 @@ export default defineSchema({
     // (`state_status::validate_state`); the journey-worker's render
     // harness writes either slot when its post-flight render check fails
     // and auto-refinement can't recover. All paths share the table so the
-    // CLI's `project status --wait` has one polling target, and this field
+    // CLI's `project errors --wait` has one polling target, and this field
     // tells them apart so writes from one source don't overwrite a fresher
     // write from another. Optional for rows written before this field
     // shipped; readers treat absent as `'browser'`.

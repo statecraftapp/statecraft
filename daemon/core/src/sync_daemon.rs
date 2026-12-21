@@ -30,6 +30,7 @@ use crate::convex_client::{ConvexHttpClient, ProjectSummary};
 use crate::daemon_status;
 use crate::folder_claims::{FolderClaim, FolderClaims};
 use crate::locks::lock_recover;
+use crate::saved_doc;
 use crate::serializer;
 use crate::session;
 use crate::sync_engine::SyncEngine;
@@ -1229,6 +1230,15 @@ impl SyncDaemon {
                 }
             }
             for proj_id in &removed_project_ids {
+                // The engine has stopped, so nothing saves this project's
+                // document again. Delete it with the project.
+                if let Ok(dir) = saved_doc::default_dir() {
+                    if let Err(err) = saved_doc::remove(&dir, proj_id) {
+                        tracing::warn!(
+                            "reconcile: deleting the saved document for project {proj_id} failed: {err:#}"
+                        );
+                    }
+                }
                 let Some((ws_id, ws_slug, proj_slug)) = project_slugs_by_id.get(proj_id) else {
                     continue;
                 };
@@ -1317,7 +1327,13 @@ impl SyncDaemon {
                         (old_folder, false)
                     }
                 };
-                match SyncEngine::start(p.id.clone(), target, client.clone(), session_id.clone())
+                match SyncEngine::start(
+                    p.id.clone(),
+                    target,
+                    client.clone(),
+                    session_id.clone(),
+                    saved_doc::default_dir().ok(),
+                )
                     .await
                 {
                     Ok(eng) => {
@@ -1363,7 +1379,13 @@ impl SyncDaemon {
             let pid = engine.project_id.clone();
             let project_folder = engine.project_folder.clone();
             engine.stop().await;
-            match SyncEngine::start(pid.clone(), project_folder, client.clone(), session_id.clone())
+            match SyncEngine::start(
+                pid.clone(),
+                project_folder,
+                client.clone(),
+                session_id.clone(),
+                saved_doc::default_dir().ok(),
+            )
                 .await
             {
                 Ok(eng) => {
@@ -1565,7 +1587,14 @@ impl SyncDaemon {
                 let session_id = session_id.clone();
                 let failed_id = project_id.clone();
                 starting.spawn(async move {
-                    match SyncEngine::start(project_id, project_folder, client, session_id).await {
+                    match SyncEngine::start(
+                        project_id,
+                        project_folder,
+                        client,
+                        session_id,
+                        saved_doc::default_dir().ok(),
+                    )
+                    .await {
                         Ok(engine) => {
                             tracing::info!("reconcile: started engine for project {slug}");
                             Ok(engine)

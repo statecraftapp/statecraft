@@ -165,7 +165,7 @@ pub async fn check_states(
             reason: format!(
                 "no locally built bundle at {}. The check renders against the bundle on \
                  disk, so the design system has to have been built on this machine — \
-                 `statecraft live build --wait`, or open the tray and let it rebuild.",
+                 `statecraft design-system rebuild <workspace>/<name> --wait`, or open the desktop app and let it rebuild.",
                 bundle_js.display()
             ),
         };

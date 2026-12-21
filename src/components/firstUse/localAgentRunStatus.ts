@@ -83,6 +83,8 @@ export function errorTitleFor(taskKind?: LocalAgentTaskKind): string {
       return 'Could not complete the export.';
     case 'pr_review':
       return 'Could not complete the pull request review.';
+    case 'journey_run':
+      return 'Could not complete journey import.';
   }
 }
 

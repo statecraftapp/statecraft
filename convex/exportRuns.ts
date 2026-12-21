@@ -34,6 +34,7 @@ import {
 import {
   pendingEditsFor,
   coveredComponentsFrom,
+  exportScopeFor,
   resolveComponentSetContext,
 } from './lib/pendingEdits';
 import { requireJourneyRunPeek } from './lib/serviceTokenGate';
@@ -79,7 +80,9 @@ const runIdArg = v.id('runs');
  * Handoff popover grew a `local-folder` destination beside pull request and
  * merge request. A folder is usually a checkout of a repo, and nothing
  * downstream needed the restriction that stopped a PR being opened against one.
- * The CLI and any other existing caller send nothing and are unaffected.
+ * The editor always sends it. `statecraft export` always sends `repo`, because
+ * the CLI cannot serve a folder handoff; without it, a folder-served design
+ * system would turn a CLI export into a folder run that fails.
  *
  * The reverse is not a choice: `folder` against a design system that isn't
  * folder-served has no relay to write through, and is refused here rather than
@@ -155,7 +158,10 @@ export const create = mutation({
       throwAppError('VALIDATION', { resource: 'export', hint: 'project-workspace-mismatch' });
     }
 
-    if (args.exportUnit === 'single' && (args.selectedStateIds?.length ?? 0) !== 1) {
+    // A component project always hands off as a change to that component.
+    // See `exportScopeFor`.
+    const scope = exportScopeFor(project!, args);
+    if (scope.exportUnit === 'single' && (scope.selectedStateIds?.length ?? 0) !== 1) {
       throwAppError('VALIDATION', { resource: 'export', hint: 'single-needs-one-state' });
     }
 
@@ -179,7 +185,17 @@ export const create = mutation({
       }
     }
 
-    const { designSystemId, framework } = await resolveProjectDesign(ctx, project);
+    let { designSystemId, framework } = await resolveProjectDesign(ctx, project);
+    if (scope.component) {
+      // The component's own design system, which the project records in its
+      // component context.
+      const componentDs = await ctx.db.get(scope.component.designSystemId);
+      if (!componentDs || componentDs.workspaceId !== args.workspaceId) {
+        throwAppError('NOT_FOUND', { resource: 'design-system' });
+      }
+      designSystemId = componentDs!._id;
+      framework = componentDs!.framework ?? framework;
+    }
 
     // Issue #244: where does this handoff end?
     //
@@ -214,8 +230,9 @@ export const create = mutation({
       userId: member.userId,
       status: 'queued',
       projectId: args.projectId,
-      exportUnit: args.exportUnit,
-      selectedStateIds: args.selectedStateIds,
+      exportUnit: scope.exportUnit,
+      selectedStateIds: scope.selectedStateIds,
+      coveredComponents: scope.component?.coveredComponents,
       designSystemId,
       framework,
       // For a folder handoff there is no repo; keep the column populated with
