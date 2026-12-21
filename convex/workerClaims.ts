@@ -16,7 +16,7 @@ import { v } from '../server/runtime/values';
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { mintRunToken, peekWorkerToken, requireWorkerToken } from './serviceTokens';
 import { waitingForLocalFolder } from './lib/folderRelay';
-import { pickWaitsForSibling } from './localAgentTasks';
+import { waitsForAgentSibling } from './localAgentTasks';
 import {
   WORKER_SCOPE,
   isCodingAgentRun,
@@ -136,9 +136,9 @@ async function firstClaimable(ctx: QueryCtx, spec: ClaimSpec<RunKind>) {
     if (isCodingAgentRun(row)) continue;
     if (spec.accept && !spec.accept(row)) continue;
     if (waitingForLocalFolder(row as Parameters<typeof waitingForLocalFolder>[0])) continue;
-    // A journey picked from a survey waits while the survey's coding agent
-    // builds a sibling, so it does not hold a worker slot while it waits.
-    if (await pickWaitsForSibling(ctx, row)) continue;
+    // A picked journey or a PR review render waits while its coding agent
+    // works on a sibling, so it does not hold a worker slot while it waits.
+    if (await waitsForAgentSibling(ctx, row)) continue;
     return row;
   }
   return null;

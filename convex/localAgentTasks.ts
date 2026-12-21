@@ -141,26 +141,30 @@ export async function clearServingAgentError(ctx: MutationCtx, runId: Id<'runs'>
 }
 
 /**
- * True when a journey picked from a survey must wait to be claimed. The
- * survey's coding agent builds its picks 1 at a time, so the worker claims a
- * pick only when no sibling on the same handoff is still held by a worker.
- * A waiting pick then holds none of the worker's parallel slots.
+ * True when a run on a shared coding agent must wait to be claimed. A
+ * survey's picked journeys share the survey's agent session, and a PR
+ * review's render runs share the review's. The agent works on 1 of them at
+ * a time, so the worker claims one only when no sibling on the same handoff
+ * is still held by a worker. A waiting run then holds none of the worker's
+ * parallel slots.
  *
  * A sibling counts as held while its run has not ended and its run token is
  * still live. A run that fails or times out has ended, and a token lasts at
  * most 3 hours, so a stuck sibling cannot hold up the rest for longer.
  */
-export async function pickWaitsForSibling(ctx: QueryCtx, run: Doc<'runs'>): Promise<boolean> {
-  if (run.kind !== 'journeyImport' || run.parentRunId === undefined) return false;
-  const parentId = run.parentRunId;
+export async function waitsForAgentSibling(ctx: QueryCtx, run: Doc<'runs'>): Promise<boolean> {
+  const parentId = handoffParentRunId(run);
+  if (parentId === undefined) return false;
   if (await handoffForRun(ctx, run._id)) return false;
   if (!(await handoffForRun(ctx, parentId))) return false;
-  const siblings = await ctx.db
-    .query('runs')
-    .withIndex('by_parent', (q) => q.eq('parentRunId', parentId))
-    .collect();
+  const siblings =
+    run.kind === 'journeyImport' && run.prReviewParentId !== undefined
+      ? ctx.db.query('runs').withIndex('by_pr_review_parent', (q) => q.eq('prReviewParentId', parentId))
+      : ctx.db.query('runs').withIndex('by_parent', (q) => q.eq('parentRunId', parentId));
   const now = Date.now();
-  for (const sibling of siblings) {
+  for await (const sibling of siblings) {
+    // A PR review's design system build is not a sibling: it does not use the agent.
+    if (sibling.kind !== 'journeyImport') continue;
     if (sibling._id === run._id || isTerminal(sibling.status)) continue;
     const tokens = await ctx.db
       .query('serviceTokens')
@@ -251,8 +255,8 @@ export const workerPoll = query({
       .take(20);
     // Tasks on 1 handoff are read oldest first. A task behind another open
     // task waits, and the worker does not count that wait against its pickup
-    // limit. Picked journeys rarely wait here: `pickWaitsForSibling` keeps a
-    // pick unclaimed while a sibling builds.
+    // limit. Picked journeys and PR review renders rarely wait here:
+    // `waitsForAgentSibling` keeps one unclaimed while a sibling runs.
     const front = task.status === 'open' ? await oldestOpenTask(ctx, task.handoffId) : null;
     return {
       status: task.status,
