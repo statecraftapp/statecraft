@@ -175,9 +175,30 @@ carry over.
 Syncing pauses on each computer until it is updated. Files are not changed while
 syncing is paused.
 
-To go back to version 2, restore the backup. If you have no backup, restore every
-project and frame you want to keep from Trash before you go back. **Version 2 erases
-frames that are in Trash.** Projects that are in Trash come back.
+#### Go back to version 2
+
+To go back to version 2, restore the backup you took before the upgrade. Then
+change the image tag back to `:2`. Changes made after the upgrade are lost.
+
+If you have no backup, version 2 can run on the version 3 database, but some
+things fail. Before you go back:
+
+1. Restore every project in Trash, or delete it for good. Version 2 shows a project
+   in Trash as a normal project, but refuses to save changes to it. Renaming it
+   fails, and edits that add or remove a frame may not be saved.
+2. Restore every frame you want to keep from Trash. Version 2 shows a frame in
+   Trash as a normal frame. Version 2 sync on a computer that no longer has the
+   frame's file then deletes the frame for good.
+3. Ask everyone to mark their notifications as read. In version 2, **Mark all as
+   read** fails for anyone with an unread notification about Trash, an old sync
+   version or moving from version 1. Marking 1 of those notifications as read also
+   fails.
+
+After you go back:
+
+- Frame history is not shown. Version 2 has no Frame history.
+- Each computer needs version 2 of the Mac app or command line tool. Version 3
+  sync pauses on a version 2 server.
 
 ### Move from version 1
 

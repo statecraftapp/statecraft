@@ -1349,7 +1349,8 @@ enum ProjectCmd {
     Resync {
         /// The project, as `workspace/project` or its ID.
         project: String,
-        /// Print 1 JSON record on stdout.
+        /// Print 1 JSON record on stdout. Its `outcome` is `resynced` or
+        /// `failed`. A failed record has a `reason`.
         #[arg(long)]
         json: bool,
     },
@@ -1975,16 +1976,12 @@ async fn main() -> Result<()> {
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "info,statecraft_sync_core=info".into());
-    if matches!(cli.command, Cmd::Mcp { command: None }) {
-        // Stdout carries the MCP stdio JSON-RPC stream; route all tracing logs
-        // to stderr so build or auth diagnostics never corrupt protocol frames.
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .init();
-    } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
-    }
+    // Log lines go to stderr for every command. Stdout carries command output
+    // only: `--json` records, and the MCP stdio stream for `statecraft mcp`.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 
     // Must follow `.init()`. Matters most for the long-lived `statecraft sync`
     // daemon, where a panic on the watcher thread is otherwise invisible.
@@ -4556,6 +4553,7 @@ fn sync_status_headline(
         DaemonState::NotRunning => "Sync: not running (its process has ended)".to_string(),
         DaemonState::Wedged => format!("Sync: not responding ({process})"),
         DaemonState::Degraded => format!("Sync: degraded ({process})"),
+        DaemonState::Paused => format!("Sync: paused ({process})"),
         DaemonState::Running => format!("Sync: running ({process})"),
     }
 }
@@ -4596,6 +4594,7 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
     if as_json {
         let mut payload = serde_json::json!({
             "state": state,
+            "pausedReason": status.as_ref().and_then(|s| s.paused_reason()),
             "settingsSyncFolder": configured.map(|p| p.display().to_string()),
             "rootMismatch": mismatch,
             "server": team.as_ref().map(|o| o.site_url.clone()),
@@ -4630,6 +4629,9 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
     // watching ok" from reading as reassurance about a process that is dead.
     if matches!(state, DaemonState::NotRunning | DaemonState::Wedged) {
         println!("  (last reported before it stopped responding)");
+    }
+    if let Some(reason) = s.paused_reason() {
+        println!("  Reason         {reason}");
     }
 
     let configured_str = configured
@@ -4985,13 +4987,23 @@ async fn cmd_workspace_rm(workspace_ref: &str, yes: bool) -> Result<()> {
 
     client.remove_workspace(&ws.id).await?;
     println!("Deleted workspace '{}' (slug: {}).", ws.name, ws.slug);
-    if projects > 0 {
-        println!(
-            "Sync removes the {}/ folder from your sync folder the next time it runs.",
-            ws.slug
-        );
+    if let Some(root) = statecraft_sync_core::settings::load_sync_folder() {
+        let folder = statecraft_sync_core::folder_links::find_workspace_folder(&root, &ws.id, &ws.slug);
+        if folder.is_dir() {
+            println!("{}", workspace_rm_folder_note(&folder));
+        }
     }
     Ok(())
+}
+
+/// What `workspace rm` says about the workspace's folder. Sync does not delete
+/// it.
+fn workspace_rm_folder_note(folder: &Path) -> String {
+    format!(
+        "Its folder stays on this computer, with its files: {}. Sync no longer updates it. \
+         You can delete it.",
+        folder.display()
+    )
 }
 
 /// JSON body for a freshly-created project. Mirrors what the editor writes
@@ -6143,8 +6155,33 @@ async fn resolve_project_design_system_slug(
 /// to the files. Says why if an edit cannot be sent. Safe to run again, and
 /// while the Mac app is syncing the same folder.
 async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
+    let mut project_id = None;
+    let result = project_resync(project_ref, json, &mut project_id).await;
+    if let (true, Err(err)) = (json, &result) {
+        println!("{}", project_resync_failed_record(project_ref, project_id.as_deref(), err));
+    }
+    result
+}
+
+/// The `project resync --json` record when the resync failed. `project_id` is
+/// `None` when the project could not be found.
+fn project_resync_failed_record(
+    project_ref: &str,
+    project_id: Option<&str>,
+    err: &anyhow::Error,
+) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "projectId": project_id,
+        "outcome": "failed",
+        "reason": format!("{err:#}"),
+    })
+}
+
+async fn project_resync(project_ref: &str, json: bool, project_id: &mut Option<String>) -> Result<()> {
     let client = signed_in_client()?;
     let project = resolve_project_summary(&client, project_ref).await?;
+    *project_id = Some(project.id.clone());
 
     let folder = statecraft_sync_core::settings::load_sync_folder().context(
         "No sync folder configured. Run `statecraft sync <folder>` first so there are \
@@ -6192,6 +6229,7 @@ async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
         println!(
             "{}",
             serde_json::json!({
+                "project": project_ref,
                 "projectId": project.id,
                 "outcome": "resynced",
             })
@@ -6868,6 +6906,15 @@ fn component_list_text(
     lines
 }
 
+/// What `component edit` says when it cannot use the sync folder.
+fn sync_folder_unusable_message(err: &anyhow::Error) -> String {
+    format!(
+        "Cannot use your sync folder: {err:#}. No pending edit was made. If the folder is on a \
+         drive, connect the drive and try again. Or choose a sync folder with \
+         `statecraft config set sync-folder <folder>`."
+    )
+}
+
 /// What to say when the server would not change an existing edit's source
 /// file. A server older than `replaceSourcePath` refuses the argument.
 fn replace_source_refused(component: &str, err: &anyhow::Error) -> String {
@@ -6931,6 +6978,16 @@ async fn cmd_component_edit(
     let repo_root = resolve_local_checkout(&ds, repo)?;
     let source_path = locate_component_source(&repo_root, component, source)?;
 
+    // Check the sync folder before the server makes anything, so a missing
+    // folder or marker leaves nothing behind.
+    let sync_root = statecraft_sync_core::settings::load_sync_folder();
+    if let Some(root) = &sync_root {
+        let server_id = client.server_id().await?;
+        if let Err(err) = statecraft_sync_core::folder_links::FolderLinks::open(root, &server_id) {
+            bail!("{}", sync_folder_unusable_message(&err));
+        }
+    }
+
     // The first call never asks to replace the stored path, so a first edit
     // works on a server that does not know `replaceSourcePath`.
     let mut created = client
@@ -6955,8 +7012,8 @@ async fn cmd_component_edit(
     // 3-15 minutes in trial runs, which is unusable for a verb whose entire
     // output is a folder you're about to work in. The daemon adopts what it
     // finds; nothing here writes content it owns.
-    if let Some(sync_root) = statecraft_sync_core::settings::load_sync_folder() {
-        let project_folder = link_new_project(
+    if let Some(sync_root) = sync_root {
+        let linked = link_new_project(
             &client,
             &sync_root,
             &ds.workspace_id,
@@ -6964,7 +7021,20 @@ async fn cmd_component_edit(
             &created.project_id,
             &created.slug,
         )
-        .await?;
+        .await;
+        // The pending edit exists now. Running this command again opens it.
+        let project_folder = match linked {
+            Ok(folder) => folder,
+            Err(err) => {
+                println!(
+                    "Made the pending edit for '{component}' in project {}, but could not make its \
+                     folder: {err:#}. Sync makes the folder when it next runs, or run this \
+                     command again.",
+                    created.slug
+                );
+                return Ok(());
+            }
+        };
         if let Err(e) = statecraft_sync_core::serializer::seed_component_json(
             &project_folder,
             &ds.id,
@@ -15336,6 +15406,17 @@ components:
         cmd.build();
         walk(&mut cmd, "statecraft".into(), &mut found);
         assert!(found.is_empty(), "internal terms in help:\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn workspace_rm_says_the_folder_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("scratch");
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = workspace_rm_folder_note(&folder);
+        assert!(note.contains("stays"), "{note}");
+        assert!(note.contains(&folder.display().to_string()), "{note}");
+        assert!(!note.to_lowercase().contains("sync removes"), "{note}");
     }
 
     #[test]

@@ -28,6 +28,7 @@ import { requireMembership } from './workspaces';
 import { auth } from './auth';
 import { peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
+import { isTerminal } from './lib/runs';
 import {
   agentRunOutcome,
   agentWorkOpen,
@@ -139,12 +140,19 @@ export async function clearServingAgentError(ctx: MutationCtx, runId: Id<'runs'>
   if (handoff?.agentError) await ctx.db.patch(handoff._id, { agentError: undefined });
 }
 
+// The task the agent works on next: the oldest open task whose run has not
+// ended. A run that fails or times out can leave its task open, and the
+// tasks queued behind it must not wait for it.
 async function oldestOpenTask(ctx: QueryCtx, handoffId: Id<'localAgentHandoffs'>) {
-  return await ctx.db
+  const open = ctx.db
     .query('localAgentTasks')
     .withIndex('by_handoff_status', (q) => q.eq('handoffId', handoffId).eq('status', 'open'))
-    .order('asc')
-    .first();
+    .order('asc');
+  for await (const task of open) {
+    const run = await ctx.db.get(task.runId);
+    if (run && !isTerminal(run.status)) return task;
+  }
+  return null;
 }
 
 // ------------------------------------------------------------ worker side

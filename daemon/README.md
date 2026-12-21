@@ -66,8 +66,23 @@ plain text in `auth.json` (desktop app) or `cli-auth.json` (command line).
 
 ## How sync works
 
-The daemon uses [Yjs](https://yjs.dev), through the `yrs` crate, so edits from
-the browser and from files on disk merge without conflicts.
+The server holds each project as a [Yjs](https://yjs.dev) document. The daemon
+reads it through the `yrs` crate and writes it to files. It never changes its own
+copy of the document (`core/src/project_files.rs`):
+
+1. The daemon finds what changed in the files since they last matched the app.
+   `.sync-state.json` in each project's folder records what each file held then.
+2. The daemon sends those changes to the server with `sync.applyEdits`.
+3. The server applies them. If a frame's code changed in the app and in its file,
+   the server keeps the newer change and saves the other in **Frame history**
+   (`convex/lib/syncEdits.ts`). If a frame's name or size, a transition or a
+   sticky note changed in both, the server keeps the app's version.
+4. The daemon writes the document to the files. It only replaces a file that
+   still holds what it last read or wrote, so an edit that is not sent yet stays
+   in its file.
+
+"Newer" compares the time of each change. The server corrects for the difference
+between the computer's clock and its own.
 
 It runs 2 loops:
 

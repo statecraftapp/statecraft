@@ -207,6 +207,22 @@ test('a journey survey handed to a coding agent keeps 1 agent session for its pi
     // Once every pick has built, the agent is told to stop.
     await finish(first, refineTask);
     assert.equal((await agentTask()).state, 'stop');
+
+    // A run that fails with its task still open does not hold up the task
+    // queued behind it.
+    const stuckTask = await publish(first, 'Rebuild Checkout');
+    const waitingTask = await publish(second, 'Rebuild Sign in');
+    assert.equal((await poll(second, waitingTask)).queuedBehind, true);
+    await client.mutation(anyApi.workerSession.failRun, {
+      serviceToken,
+      runId: first,
+      reason: 'Timed out.',
+    });
+    // The worker's pickup clock for the waiting task now runs.
+    assert.equal((await poll(second, waitingTask)).queuedBehind, false);
+    // Every pick has built by now, so the agent is told to stop, and it is
+    // never handed the failed run's task.
+    assert.notEqual((await agentTask()).taskId, stuckTask);
   } finally {
     await backend.close();
     for (const [key, value] of Object.entries(saved)) {

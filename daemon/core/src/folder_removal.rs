@@ -183,7 +183,7 @@ mod tests {
             project_files::read(&doc, dir.path(), &mut record, &old, Some("g"), &mut cache).unwrap();
         let mut record = record.unwrap();
         project_files::settle(&mut record, reading, &[]);
-        project_files::write(&doc, dir.path(), &mut record, Some("g"), &mut cache, &[]).unwrap();
+        project_files::write(&doc, dir.path(), &mut record, Some("g"), &mut cache).unwrap();
         write_matched(dir.path(), &record).unwrap();
         std::fs::write(dir.path().join("_status.md"), "ok").unwrap();
         (dir, doc, record)

@@ -18,6 +18,7 @@ import type { Id } from '../../../convex/_generated/dataModel.js';
 import { log } from './log.js';
 import { describeError } from './errors.js';
 import { wrapUntrusted } from './untrusted.js';
+import { setRunQueued } from './runEnvelope.js';
 
 /** How long the agent may go without calling Statecraft before the run fails. */
 export const AGENT_SILENCE_LIMIT_MS = 10 * 60_000;
@@ -220,9 +221,10 @@ export async function runTaskWithLocalAgent(opts: {
       throw new LocalAgentStoppedError(`${state.agentName} stopped: ${state.agentError}`);
     }
     if (iterations > 0 || (state.lastSeenAt ?? -1) >= state.createdAt) pickedUp = true;
+    // While the agent works on an older task, this one is not late, the agent
+    // is not silent, and the run's time limit does not run.
+    setRunQueued(!!state.queuedBehind);
     if (state.queuedBehind) {
-      // The agent is working on an older task, so this one is not late, and
-      // the agent is not silent.
       pickupFrom = now();
       lastActivity = now();
     }

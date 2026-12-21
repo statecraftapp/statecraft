@@ -8,7 +8,7 @@ Syncing pauses on each computer until it is updated. Files are not changed while
 
 If an edit made during the upgrade is missing, look in **Frame history** in the app, then in the project's `_trash` folder.
 
-To go back to version 2, restore a backup. If you have no backup, restore everything you want to keep from Trash before you go back. **Version 2 erases frames that are in Trash.**
+To go back to version 2, restore the backup you took before the upgrade. Without a backup, some things fail in version 2. [See what to do first](https://github.com/statecraftapp/statecraft/blob/main/deploy/README.md#go-back-to-version-2).
 
 ## Deleted projects and frames go to Trash
 

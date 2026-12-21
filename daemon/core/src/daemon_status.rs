@@ -149,6 +149,10 @@ pub enum DaemonState {
     /// Alive and ticking, but file watching has stopped or the sync folder is
     /// missing. Recoverable in-app.
     Degraded,
+    /// Alive and ticking, but its last attempt to update projects failed, so
+    /// nothing is sent or received. For example, the sync folder's marker
+    /// file is missing. [`DaemonStatus::paused_reason`] says why.
+    Paused,
     Running,
 }
 
@@ -168,6 +172,10 @@ impl DaemonState {
             DaemonState::Degraded => {
                 Some("Click \"Restart file watching\" in the Statecraft menu bar icon.")
             }
+            DaemonState::Paused => Some(
+                "Fix the problem above. Sync tries again every few seconds. If the problem is \
+                 the sync folder, run `statecraft config set sync-folder <folder>` to choose it again.",
+            ),
             DaemonState::Running => None,
         }
     }
@@ -189,7 +197,16 @@ impl DaemonStatus {
         if self.watcher_degraded || self.sync_root_missing || !self.watcher_running {
             return DaemonState::Degraded;
         }
+        if self.paused_reason().is_some() {
+            return DaemonState::Paused;
+        }
         DaemonState::Running
+    }
+
+    /// Why sync is not sending or receiving changes: the error from its last
+    /// attempt to update projects. `None` when that attempt worked.
+    pub fn paused_reason(&self) -> Option<&str> {
+        self.status.as_ref()?.projects_error.as_deref()
     }
 
     /// The sync root the daemon is watching differs from the one it was told to
@@ -421,6 +438,48 @@ mod tests {
             mutate(&mut s);
             assert_eq!(s.classify(100_500, true), DaemonState::Degraded);
         }
+    }
+
+    /// A heartbeat whose last reconcile failed. Sync keeps watching files, but
+    /// it sends nothing until the problem is fixed.
+    fn paused(reason: &str) -> DaemonStatus {
+        use crate::sync_daemon::{StatusSnapshot, WatcherStatus};
+        let mut s = healthy();
+        s.status = Some(StatusSnapshot {
+            signed_in: true,
+            email_hint: None,
+            deployment_url: None,
+            folder: Some("/sync".into()),
+            projects: Vec::new(),
+            workspaces: Vec::new(),
+            auth_expired: false,
+            projects_loaded: true,
+            startup: StartupPhase::Ready,
+            projects_error: Some(reason.into()),
+            last_sync_at_ms: None,
+            watcher: WatcherStatus {
+                running: true,
+                root: Some("/sync".into()),
+                last_event_age_ms: Some(1_000),
+                degraded: false,
+                sync_root_missing: false,
+                restarts: 0,
+                panics: 0,
+            },
+        });
+        s
+    }
+
+    #[test]
+    fn a_failed_reconcile_is_not_running() {
+        let reason = "Your sync folder, /sync, was replaced or emptied. Syncing is paused.";
+        let s = paused(reason);
+        let state = s.classify(100_500, true);
+        assert!(!state.is_ok(), "a paused sync must not report success: {state:?}");
+        assert_eq!(state, DaemonState::Paused);
+        assert_eq!(s.paused_reason(), Some(reason));
+        assert!(state.advice().is_some());
+        assert_eq!(healthy().paused_reason(), None);
     }
 
     /// A wedged daemon is worse news than a degraded one, so staleness must be

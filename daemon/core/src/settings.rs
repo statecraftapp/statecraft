@@ -60,10 +60,31 @@ pub fn load_key(key: &str) -> Option<serde_json::Value> {
 }
 
 /// Write (`Some`) or remove (`None`) one top-level key, keeping the others.
-/// The file used to hold only `folder`, and `save_sync_folder` rewrote it
-/// whole; with a second key (`deployment`) that would silently drop it.
 pub fn set_key(key: &str, value: Option<serde_json::Value>) -> Result<()> {
     let p = settings_path().context("no settings path")?;
+    set_key_in(&p, key, value)
+}
+
+/// The CLI, its sync process and the desktop app can all change the file at
+/// the same moment. Each change holds an exclusive lock on `settings.lock`
+/// while it reads the file, changes one key and writes it back, so no change
+/// overwrites another. The new file goes in through a rename, so a reader
+/// sees the old file or the new one, never part of one.
+fn set_key_in(p: &Path, key: &str, value: Option<serde_json::Value>) -> Result<()> {
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let lock_path = p.with_extension("lock");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("opening {}", lock_path.display()))?;
+    lock.lock().with_context(|| format!("locking {}", lock_path.display()))?;
+    // The lock is released when `lock` is dropped at the end of this function.
+    let p = p.to_path_buf();
     let mut val: serde_json::Value = match std::fs::read_to_string(&p) {
         Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({})),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
@@ -83,12 +104,7 @@ pub fn set_key(key: &str, value: Option<serde_json::Value>) -> Result<()> {
             }
         }
     }
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&p, serde_json::to_string_pretty(&val)?)
-        .with_context(|| format!("writing {}", p.display()))?;
-    Ok(())
+    auth::write_atomic(&p, serde_json::to_string_pretty(&val)?.as_bytes())
 }
 
 /// Remove the `folder` key from settings.json. Idempotent: a missing
@@ -96,4 +112,36 @@ pub fn set_key(key: &str, value: Option<serde_json::Value>) -> Result<()> {
 /// future settings stay intact.
 pub fn clear_sync_folder() -> Result<()> {
     set_key("folder", None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Several processes change different keys at the same moment, as
+    /// `statecraft local start` and its sync process do. Every change must
+    /// survive.
+    #[test]
+    fn concurrent_writers_keep_every_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for n in 0..40 {
+                        set_key_in(&path, &format!("key{i}"), Some(serde_json::json!(n))).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        for i in 0..8 {
+            assert_eq!(val.get(format!("key{i}")), Some(&serde_json::json!(39)), "key{i} was lost: {raw}");
+        }
+    }
 }

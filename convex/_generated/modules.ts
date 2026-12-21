@@ -61,6 +61,7 @@ import * as lib_gitHostProbes from "../lib/gitHostProbes.js";
 import * as lib_githubApp from "../lib/githubApp.js";
 import * as lib_handoffImages from "../lib/handoffImages.js";
 import * as lib_hostingPlan from "../lib/hostingPlan.js";
+import * as lib_journeyPick from "../lib/journeyPick.js";
 import * as lib_liveProject from "../lib/liveProject.js";
 import * as lib_liveSource from "../lib/liveSource.js";
 import * as lib_localAgentTask from "../lib/localAgentTask.js";
@@ -198,6 +199,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/githubApp": lib_githubApp,
   "lib/handoffImages": lib_handoffImages,
   "lib/hostingPlan": lib_hostingPlan,
+  "lib/journeyPick": lib_journeyPick,
   "lib/liveProject": lib_liveProject,
   "lib/liveSource": lib_liveSource,
   "lib/localAgentTask": lib_localAgentTask,

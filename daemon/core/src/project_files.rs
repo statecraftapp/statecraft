@@ -228,6 +228,15 @@ fn look(cache: &mut HashCache, folder: &Path, file: &str, known: Option<&str>) -
     Look::Changed { text, raw, time }
 }
 
+/// Was the server restored from a copy older than the folder?
+fn is_older(doc: &Doc, record: &Matched, generation: Option<&str>) -> bool {
+    record.generation.as_deref() == generation
+        && record.state_vector.as_ref().is_some_and(|known| {
+            let known = B64.decode(known).ok().and_then(|b| StateVector::decode_v1(&b).ok());
+            known.is_some_and(|known| !has_all(&doc.transact().state_vector(), &known))
+        })
+}
+
 /// A frame as the app has it.
 struct Frame {
     id: String,
@@ -553,11 +562,7 @@ pub fn read(
         };
     }
 
-    let older = record.generation.as_deref() == generation
-        && record.state_vector.as_ref().is_some_and(|known| {
-            let known = B64.decode(known).ok().and_then(|b| StateVector::decode_v1(&b).ok());
-            known.is_some_and(|known| !has_all(&doc.transact().state_vector(), &known))
-        });
+    let older = is_older(doc, record, generation);
 
     let entry_for = |id: &str| order.iter().flatten().find(|e| e.id == id);
     // A person renamed a file and changed its name in `_order.json`.
@@ -651,9 +656,12 @@ pub fn read(
                 let same = frame.code.as_deref() == Some(code.as_str())
                     || (known.code.as_ref() == Some(&sent) && !older);
                 if !same {
+                    // A file saved while the frame was in Trash may not be based
+                    // on the frame's code. With no base, the server compares
+                    // times and keeps the other version in Frame history.
                     edits.push(Edit::Code {
                         frame_id: id.clone(),
-                        base_hash: known.code.clone().filter(|_| !older),
+                        base_hash: known.code.clone().filter(|_| !older && !known.removed),
                         code,
                         file_time: time,
                     });
@@ -1089,18 +1097,24 @@ struct Planned<'a> {
 }
 
 /// Write the document to the files. Leaves every file that has an edit the
-/// server does not have yet, and does not bring back the files of `missing`
-/// frames. A file that cannot be written does not stop the others: the first
-/// error is returned at the end, and the next pass tries again.
+/// server does not have yet. Does not bring back a matched file that is
+/// missing, because a person may have deleted or renamed it. That includes a
+/// file that went while the server answered. The next read reports it. A file
+/// that cannot be written does not stop the others: the first error is
+/// returned at the end, and the next pass tries again.
 pub fn write(
     doc: &Doc,
     folder: &Path,
     record: &mut Matched,
     generation: Option<&str>,
     cache: &mut HashCache,
-    missing: &[String],
 ) -> Result<()> {
     let app = App::of(doc);
+    // With an older server, the folder counts as never matched.
+    let older = is_older(doc, record, generation);
+    // Frames added from new files. Their files are on disk already, and the
+    // next read sends them again with the same IDs.
+    let adding: HashSet<String> = record.adding.values().cloned().collect();
     // Makes `states` only. A project folder that has gone may have been moved.
     match std::fs::create_dir(folder.join("states")) {
         Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => {
@@ -1150,7 +1164,7 @@ pub fn write(
     taken.extend(source_files(folder).iter().map(|f| name_key(stem(f))));
     for frame in &app.frames {
         let Some(code) = &frame.code else { continue };
-        if missing.contains(&frame.id) {
+        if adding.contains(&frame.id) {
             continue;
         }
         let code_hash = hash(code.as_bytes());
@@ -1167,6 +1181,12 @@ pub fn write(
         };
         // Any other file holds an edit that is not sent yet, or is not readable.
         if !matches!(state, Look::Missing | Look::Same) {
+            continue;
+        }
+        // A matched file that is missing waits for the next read. Only a frame
+        // that sync removed, or whose file it was told to forget, is written.
+        let matched = known.as_ref().is_some_and(|k| k.raw.is_some() && !k.removed);
+        if matches!(state, Look::Missing) && matched && !older {
             continue;
         }
         let file = match &known {
@@ -1590,7 +1610,7 @@ mod tests {
     /// Write as sync does: the record is saved even if a write fails.
     fn try_write(p: &mut Project) -> Result<()> {
         let record = p.record.as_mut().unwrap();
-        let result = write(&p.doc, p.dir.path(), record, Some("g"), &mut p.cache, &[]);
+        let result = write(&p.doc, p.dir.path(), record, Some("g"), &mut p.cache);
         crate::serializer::write_matched(p.dir.path(), record).unwrap();
         result
     }
@@ -1752,27 +1772,25 @@ mod tests {
             read(&self.doc, self.dir.path(), &mut self.record, &self.old, Some("g"), &mut self.cache)
         }
 
-        fn write(&mut self, missing: &[String]) {
+        fn write(&mut self) {
             let record = self.record.as_mut().unwrap();
-            write(&self.doc, self.dir.path(), record, Some("g"), &mut self.cache, missing).unwrap();
+            write(&self.doc, self.dir.path(), record, Some("g"), &mut self.cache).unwrap();
         }
 
         /// Send nothing, as when the server cannot be reached.
         fn offline(&mut self) -> Vec<Edit> {
             let reading = self.read().unwrap();
-            let missing = reading.missing.clone();
             if reading.edits.is_empty() {
                 settle(self.record.as_mut().unwrap(), reading, &[]);
-                self.write(&missing);
+                self.write();
                 return Vec::new();
             }
-            self.write(&missing);
+            self.write();
             reading.edits
         }
 
         fn pass(&mut self, answer: &[&str]) -> Vec<Edit> {
             let reading = self.read().unwrap();
-            let missing = reading.missing.clone();
             let edits = reading.edits.clone();
             assert_eq!(edits.len(), answer.len(), "{edits:?}");
             for (edit, status) in edits.iter().zip(answer) {
@@ -1787,7 +1805,7 @@ mod tests {
             }
             let answer: Vec<String> = answer.iter().map(|s| s.to_string()).collect();
             settle(self.record.as_mut().unwrap(), reading, &answer);
-            self.write(&missing);
+            self.write();
             edits
         }
 
@@ -1974,7 +1992,7 @@ mod tests {
         let gone = root.path().join("acme/checkout");
         let doc = Doc::new();
         let result =
-            write(&doc, &gone, &mut Matched::default(), None, &mut HashCache::default(), &[]);
+            write(&doc, &gone, &mut Matched::default(), None, &mut HashCache::default());
         assert!(result.is_err());
         assert!(crate::serializer::write_matched(&gone, &Matched::default()).is_err());
         assert!(crate::agent_docs::write_if_changed(&gone.join("_status.md"), "text").is_err());
@@ -2032,7 +2050,7 @@ mod tests {
         p.set_code("a", "ONE");
         p.save("states/cart.jsx", "TWO");
         settle(p.record.as_mut().unwrap(), reading, &["applied".into()]);
-        p.write(&[]);
+        p.write();
         assert_eq!(p.file("states/cart.jsx").as_deref(), Some("TWO"));
         let edits = p.pass(&["applied"]);
         let Edit::Code { base_hash, .. } = &edits[0] else { panic!() };
@@ -2370,5 +2388,93 @@ mod tests {
         assert!(p.read().unwrap().missing.is_empty());
         p.pass(&[]);
         assert_eq!(p.files(), ["cart.jsx", "pay.jsx"]);
+    }
+
+    fn added_names(edits: &[Edit]) -> Vec<String> {
+        let added = edits.iter().filter_map(|e| match e {
+            Edit::AddFrame { name, .. } => Some(name.clone()),
+            _ => None,
+        });
+        added.collect()
+    }
+
+    /// The file is renamed after sync reads it and before the server answers.
+    #[test]
+    fn a_file_renamed_while_the_server_answers_keeps_its_frame() {
+        let mut p = Project::synced(&TWO);
+        p.save("states/cart.jsx", "AAA2");
+        let reading = p.read().unwrap();
+        assert_eq!(reading.edits.len(), 1);
+        let states = p.dir.path().join("states");
+        std::fs::rename(states.join("cart.jsx"), states.join("basket.jsx")).unwrap();
+        p.set_code("a", "AAA2");
+        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()]);
+        p.write();
+        assert_eq!(p.files(), ["basket.jsx", "pay.jsx"]);
+        let next = p.read().unwrap();
+        assert_eq!(added_names(&next.edits), Vec::<String>::new(), "{:?}", next.edits);
+        assert!(
+            matches!(&next.edits[..], [Edit::FrameField { frame_id, field: "name", .. }] if frame_id == "a"),
+            "{:?}",
+            next.edits
+        );
+    }
+
+    /// The file is deleted after sync reads it and before the server answers.
+    #[test]
+    fn a_file_deleted_while_the_server_answers_does_not_come_back() {
+        let mut p = Project::synced(&TWO);
+        p.save("states/pay.jsx", "BBB2");
+        let reading = p.read().unwrap();
+        std::fs::remove_file(p.dir.path().join("states/cart.jsx")).unwrap();
+        p.set_code("b", "BBB2");
+        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()]);
+        p.write();
+        assert_eq!(p.files(), ["pay.jsx"]);
+        assert_eq!(p.read().unwrap().missing, ["a"]);
+    }
+
+    /// The server adds the frame but its reply is lost. The document gets the
+    /// frame before sync writes the files.
+    #[test]
+    fn a_lost_reply_to_an_added_frame_makes_no_second_frame() {
+        let mut p = Project::synced(&[("a", "Cart", "AAA")]);
+        p.save("states/promo.jsx", "PROMO");
+        let reading = p.read().unwrap();
+        let Edit::AddFrame { frame_id, name, code, .. } = reading.edits[0].clone() else {
+            panic!("{:?}", reading.edits)
+        };
+        // The send fails, so nothing is settled.
+        drop(reading);
+        p.add(&frame_id, &name, &code);
+        p.write();
+        assert_eq!(p.files(), ["cart.jsx", "promo.jsx"]);
+        // The same ID is sent again, and the server finds the same code.
+        let edits = p.pass(&["same"]);
+        assert!(matches!(&edits[..], [Edit::AddFrame { frame_id: id, .. }] if *id == frame_id), "{edits:?}");
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files(), ["cart.jsx", "promo.jsx"]);
+    }
+
+    /// A new file is saved under the name of a frame in Trash, then the frame is
+    /// restored. The server must compare times, so that the version it does not
+    /// keep goes to Frame history.
+    #[test]
+    fn restoring_a_frame_sends_a_new_file_under_its_name_as_a_conflict() {
+        let mut p = Project::synced(&TWO);
+        trash(&p, "a");
+        p.pass(&[]);
+        assert!(p.file("states/cart.jsx").is_none());
+        p.save("states/cart.jsx", "NEW DESIGN");
+        p.pass(&[]);
+        restore(&p, "a");
+        let edits = p.read().unwrap().edits;
+        assert!(
+            matches!(
+                &edits[..],
+                [Edit::Code { frame_id, base_hash: None, code, .. }] if frame_id == "a" && code == "NEW DESIGN"
+            ),
+            "{edits:?}"
+        );
     }
 }

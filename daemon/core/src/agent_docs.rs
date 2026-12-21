@@ -249,9 +249,12 @@ import start --folder . --workspace ");
 user's Anthropic tokens and takes minutes, so reach for it only when the direct route \
 won't do.\n\
 - **Scaffold from the terminal:** `statecraft workspace`, \
-`statecraft project`, and `statecraft design-system` each carry \
-`create` / `list` / `rename` / `rm` verbs so you don't have to bounce \
-out to the web editor to spin up scratch space.\n\
+`statecraft project` and `statecraft design-system` each have `create`, \
+`list` and `rm` commands, so there is no need to open the web editor for \
+scratch space. To rename, use `workspace rename`, `design-system rename` or \
+`project update --name`. `project rm` moves a project to Trash. \
+`project trash` lists the projects in Trash, and `project restore <id>` \
+brings one back.\n\
 - **Check a project renders:** `<project>/_status.md` carries the static \
 check (parse + unresolved names) and is rewritten after every save. For \
 \"does it actually mount?\", run `statecraft project check ");
@@ -1271,6 +1274,7 @@ pub fn state_status_md(
     notes: &[String],
     hydrated: bool,
     source_ext: &str,
+    project_id: Option<&str>,
 ) -> String {
     let mut out = String::from(GENERATED_HEADER);
     out.push_str(
@@ -1301,11 +1305,12 @@ describes both formats.\n",
     }
 
     if send_failures > 0 {
+        let project = project_id.unwrap_or("<workspace>/<project>");
         let _ = write!(
             out,
             "\n> ⚠️ **Edits not sent** — the last {send_failures} attempt(s) to send edits from \
 these files to the app failed. The edits are safe in the files, and sync keeps trying. To try \
-now, run `statecraft project resync <workspace>/<project>`.\n",
+now, run `statecraft project resync {project}`.\n",
         );
     }
     if !notes.is_empty() {
@@ -2223,7 +2228,7 @@ components:
 
     #[test]
     fn state_status_md_empty_input() {
-        let md = state_status_md(&[], 0, &[], true, "jsx");
+        let md = state_status_md(&[], 0, &[], true, "jsx", None);
         assert!(md.contains("GENERATED"));
         assert!(md.contains("No states in this project"));
     }
@@ -2240,12 +2245,14 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        assert!(!state_status_md(std::slice::from_ref(&item), 0, &[], true, "jsx").contains("Edits not sent"));
-        let md = state_status_md(&[item], 3, &["A note".into()], true, "jsx");
+        assert!(!state_status_md(std::slice::from_ref(&item), 0, &[], true, "jsx", None).contains("Edits not sent"));
+        let md = state_status_md(&[item], 3, &["A note".into()], true, "jsx", None);
         assert!(md.contains("Edits not sent"));
         assert!(md.contains("the last 3 attempt(s)"));
         assert!(md.contains("## Sync messages\n\n- A note"));
-        assert!(md.contains("statecraft project resync"));
+        assert!(md.contains("statecraft project resync <workspace>/<project>"));
+        let md = state_status_md(&[], 1, &[], true, "jsx", Some("abc123"));
+        assert!(md.contains("statecraft project resync abc123`"));
     }
 
     #[test]
@@ -2281,7 +2288,7 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        let md = state_status_md(&[ok_item, fail_item], 0, &[], true, "jsx");
+        let md = state_status_md(&[ok_item, fail_item], 0, &[], true, "jsx", None);
         assert!(!md.contains("Edits not sent"));
         assert!(md.contains("## landing  (`states/landing.jsx`)"));
         assert!(md.contains("Status: **OK**"));
@@ -2323,7 +2330,7 @@ components:
             }),
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, &[], true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx", None);
         assert!(md.contains("Status: **FAIL** — 2 issues"));
         assert!(md.contains("### unresolved-identifier"));
         assert!(md.contains("(static check (local build))"));
@@ -2356,7 +2363,7 @@ components:
             }),
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, &[], true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx", None);
         // Stale runtime errors are excluded from the issue count and the
         // body; only the footer note acknowledges them.
         assert!(md.contains("Status: **OK**"));
@@ -2376,7 +2383,7 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, &[], true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx", None);
         assert!(md.contains("No runtime report from a canvas"));
     }
 

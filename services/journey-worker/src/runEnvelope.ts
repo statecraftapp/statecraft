@@ -6,14 +6,20 @@
 //     fail the run. Without a `.catch()`, a rejection from `processX(...)`
 //     would be unhandled and take the whole worker down.
 //
-//  2. Enforce a wall-clock limit per kind. A run that goes past it is failed,
-//     and its slot is released. The processor itself cannot be stopped from
+//  2. Enforce a time limit per kind. A run that goes past it is failed, and
+//     its slot is released. The processor itself cannot be stopped from
 //     outside, so it may keep running; its later writes are refused, because
 //     the row is terminal or fenced on `attemptId`.
+//
+// Time a run spends queued for a coding agent that is busy with another run
+// does not count against its limit. Journeys picked from 1 survey share 1
+// agent, which builds them 1 at a time. `RUN_WALL_LIMIT_MS` still ends a run
+// that waits too long, so a queue that never moves cannot hold a slot.
 //
 // A worker that dies outright is restarted by the stack, and the next
 // worker's boot sweep (`convex/workerSession.ts`) fails whatever it held.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ConvexClientWrapper } from './convexClient.js';
 import { log } from './log.js';
 import { describeError } from './errors.js';
@@ -51,6 +57,25 @@ export const RUN_TIMEOUT_MS: Record<RunKind, number> = {
   previewBuild: 120 * MINUTE,
 };
 
+/**
+ * The longest a run may take, counting time spent queued for a coding agent.
+ * It must stay under the 3 hours a run token lasts (`RUN_TOKEN_TTL_MS` in
+ * `convex/serviceTokens.ts`), so the run ends before its token does.
+ */
+export const RUN_WALL_LIMIT_MS = 165 * MINUTE;
+
+/** Lets code inside a run stop and start the run's time limit. */
+const runClock = new AsyncLocalStorage<{ setQueued: (queued: boolean) => void }>();
+
+/**
+ * Say whether the current run is queued behind another run for the same
+ * coding agent. While it is, the run's time limit does not run. Does nothing
+ * outside a tracked run.
+ */
+export function setRunQueued(queued: boolean): void {
+  runClock.getStore()?.setQueued(queued);
+}
+
 export interface TrackedRunOpts {
   client: ConvexClientWrapper;
   /** The worker token. `failRun` takes it, so a run can be failed after its own token has gone. */
@@ -70,12 +95,14 @@ export interface TrackedRunOpts {
 export function startTrackedRun(opts: TrackedRunOpts, work: () => Promise<void>): void {
   const { client, serviceToken, runToken, kind, runId, attemptId, onDone } = opts;
   const timeoutMs = RUN_TIMEOUT_MS[kind];
+  const wallLimitMs = Math.max(timeoutMs, RUN_WALL_LIMIT_MS);
 
   let settled = false;
   const settle = () => {
     if (settled) return false;
     settled = true;
     clearTimeout(timer);
+    clearTimeout(wallTimer);
     onDone();
     return true;
   };
@@ -98,18 +125,45 @@ export function startTrackedRun(opts: TrackedRunOpts, work: () => Promise<void>)
       log.warn('could not delete the run token', { kind, runId, error: describeError(err) });
     });
 
-  const timer = setTimeout(() => {
+  const timeOut = (reason: string) => {
     if (!settle()) return;
-    log.error('run timed out', { kind, runId, timeoutMs });
-    void failRun(
-      `This run did not finish within ${Math.round(timeoutMs / MINUTE)} minutes, so Statecraft stopped it. Start a new run to try again.`,
-      'timed_out',
-    );
+    log.error('run timed out', { kind, runId, timeoutMs, wallLimitMs });
+    void failRun(reason, 'timed_out');
     // The processor may still be running, and must not go on using the token.
     void releaseToken();
-  }, timeoutMs);
+  };
+  const onTimeLimit = () =>
+    timeOut(
+      `This run did not finish within ${Math.round(timeoutMs / MINUTE)} minutes, so Statecraft stopped it. Start a new run to try again.`,
+    );
 
-  void work()
+  // Time counted so far, and when counting last started. `countingSince` is
+  // null while the run is queued.
+  let counted = 0;
+  let countingSince: number | null = Date.now();
+  let timer = setTimeout(onTimeLimit, timeoutMs);
+  const wallTimer = setTimeout(
+    () =>
+      timeOut(
+        `This run did not finish within ${Math.round(wallLimitMs / MINUTE)} minutes, including time waiting for the coding agent to finish other runs, so Statecraft stopped it. Start a new run to try again.`,
+      ),
+    wallLimitMs,
+  );
+
+  const setQueued = (queued: boolean) => {
+    if (settled) return;
+    if (queued && countingSince !== null) {
+      counted += Date.now() - countingSince;
+      countingSince = null;
+      clearTimeout(timer);
+    } else if (!queued && countingSince === null) {
+      countingSince = Date.now();
+      timer = setTimeout(onTimeLimit, Math.max(0, timeoutMs - counted));
+    }
+  };
+
+  void runClock
+    .run({ setQueued }, work)
     .catch(async (err: unknown) => {
       if (settled) {
         log.warn('run threw after it had timed out', { kind, runId, error: describeError(err) });

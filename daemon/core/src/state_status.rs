@@ -418,7 +418,8 @@ pub async fn validate_for_status_file(
     // Items already follow _order.json ordering (read_states_on_disk
     // preserves it); no resort needed here.
 
-    let md = state_status_md(&items, send_failures, notes, hydrated, source_ext);
+    let project_id = crate::serializer::read_folder_ids(project_folder).project_id;
+    let md = state_status_md(&items, send_failures, notes, hydrated, source_ext, project_id.as_deref());
     Ok((results, Some(md)))
 }
 

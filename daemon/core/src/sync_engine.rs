@@ -790,7 +790,6 @@ impl SyncEngine {
             record,
             generation.as_deref(),
             &mut files.hashes,
-            &missing,
         );
         // Save the record even if a write failed part of the way.
         write_matched(&self.project_folder, record)?;

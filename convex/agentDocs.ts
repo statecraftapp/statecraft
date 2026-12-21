@@ -160,9 +160,8 @@ You have three ways to make that row exist:
 - \`statecraft project create --workspace <ws-slug> --name "<name>" --design-system <ds-slug>\`
   — the agent-friendly path. No browser handoff, returns the new
   \`<ws-slug>/<project-slug>\` ref the user can then point you at.
-  See the CLI section below for the full surface (\`workspace\`,
-  \`project\`, \`design-system\` all have \`create / list / rename /
-  rm\` verbs).
+  The CLI section below lists every \`workspace\`, \`project\` and
+  \`design-system\` command.
 - The Statecraft web app's project picker.
 - The Statecraft desktop app.
 
@@ -470,7 +469,7 @@ in the browser:
   the top-level container. \`create --name "<name>"\` returns the slug.
   \`rm\` cascades projects + design systems + members; prompts for
   confirmation unless \`--yes\` is passed.
-- \`statecraft project create | list | update | rm\` — \`create\`
+- \`statecraft project create | list | update | rm | trash | restore | import | resync\` — \`create\`
   requires \`--design-system\` (a state renders inside the DS's
   iframe, so the binding has to be set first). Leave it out to list
   the workspace's design systems. \`--workspace\` is required on a
@@ -479,7 +478,17 @@ in the browser:
   \`design-system import start\` and \`journey import\` / \`survey\`.
   \`update <ws-slug>/<project-slug>\` patches \`--name\` / \`--goal\` /
   \`--description\` / \`--design-system\` without touching the body.
-  \`rm\` prompts unless \`--yes\`.
+  To rename a project, use \`update --name\`. There is no \`rename\`.
+  \`rm\` moves the project to Trash for everyone in the workspace. It
+  prompts unless \`--yes\`. \`trash\` lists the projects in Trash with
+  their IDs. \`restore <id>\` brings one back with the same files. It
+  takes the ID from \`trash\`, not \`<ws-slug>/<project-slug>\`.
+  \`import <folder> --workspace <ws-slug> --design-system <ds-slug>\`
+  makes a new project from a project folder, such as one left behind
+  after a project was deleted for good. The folder does not change.
+  \`resync <ws-slug>/<project-slug>\` sends the project's edited files to
+  the server now and writes the app's changes to the files. Run it when
+  \`_status.md\` says edits were not sent.
 - \`statecraft project errors <ws>/<project> [--state <name>] [--wait]\` —
   shows the errors Statecraft has stored for each state. Sync stores one when
   it saves a state that does not parse or uses a name the design system does
@@ -682,10 +691,19 @@ hand-authoring form.
 
 - Writes propagate to the canvas in ~2 seconds.
 - There is no commit/push step — the daemon is always-on.
-- If your local clock diverges from the server far enough that a merge is
-  ambiguous (multi-day offline edits), the canvas copy wins on reconnection.
-- Deletes are first-class: delete the file, and the corresponding resource
-  is deleted server-side after the next sync.
+- If a state's code changes in the app and in its file, the newer change
+  stays. The other one is kept in the frame's history in the app, so
+  nothing is lost. Statecraft corrects for the difference between this
+  computer's clock and the server's.
+- If a state's name or size, a transition or a sticky note changes in both
+  places, the app's version stays. The file's version is listed in
+  \`_status.md\` in the project's folder.
+- Deleting a state's file or a project's folder moves it to Trash for
+  everyone in the workspace. It is not deleted for good. Restoring it in
+  the app, or with \`statecraft project restore\`, brings back the same
+  files.
+- Sync never removes a file with edits the server does not have, or a
+  file that is not part of the project.
 
 ## What not to edit
 
