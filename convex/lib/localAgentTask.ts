@@ -98,6 +98,37 @@ export function agentRunOutcome(run: { status: string; currentPhase?: string | n
   return 'running';
 }
 
+/**
+ * The run whose handoff a run without its own uses. A PR review's render runs
+ * use the review's. Journeys picked from a survey use the survey's, so one
+ * coding agent session builds every pick.
+ */
+export function handoffParentRunId<RunId>(run: {
+  kind: string;
+  prReviewParentId?: RunId;
+  parentRunId?: RunId;
+} | null): RunId | undefined {
+  if (run?.kind !== 'journeyImport') return undefined;
+  return run.prReviewParentId ?? run.parentRunId;
+}
+
+/**
+ * How a run with a handoff stands for its coding agent. A survey ends as
+ * `done` once journeys are picked, but its agent still has work while any
+ * picked journey builds or waits to build. Every other run stands as it is.
+ */
+export function handoffWorkRun<R extends { status: string }>(
+  run: R | null,
+  children: ReadonlyArray<{ status: string }>,
+): R | null {
+  if (!run || run.status !== 'done' || children.length === 0) return run;
+  const building = children.some((c) => !CHILD_ENDED.has(c.status));
+  return building ? { ...run, status: 'building' } : run;
+}
+
+/** Statuses where a picked journey has nothing more for the agent. */
+const CHILD_ENDED = new Set(['idle', 'done', 'failed']);
+
 /** Run statuses where the worker is not working on the run, so no task can come. */
 const STOP_STATUSES = new Set([
   'idle',

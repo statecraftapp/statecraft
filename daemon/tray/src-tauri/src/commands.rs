@@ -1516,6 +1516,9 @@ pub async fn init_live(
             frame_install: None,
             name,
             framework,
+            // The tray wizard uses the built-in bundler.
+            bundler: None,
+            bundler_config: None,
             install: CoreInstallConfig {
                 install_cwd,
                 install_command,

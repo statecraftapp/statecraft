@@ -51,6 +51,10 @@ pub enum LocalAgentTaskKind {
     Proposal,
     Export,
     PrReview,
+    /// A journey survey or build run by the worker (`journeyImports:create`
+    /// with a coding agent). Not [`LocalAgentTaskKind::JourneyImport`], where
+    /// the agent starts the run itself with `start_journey_import`.
+    JourneyRun,
 }
 
 /// A worker run whose model part the agent carries out: it reads each task
@@ -66,6 +70,7 @@ pub fn is_worker_task(kind: LocalAgentTaskKind) -> bool {
             | LocalAgentTaskKind::Proposal
             | LocalAgentTaskKind::Export
             | LocalAgentTaskKind::PrReview
+            | LocalAgentTaskKind::JourneyRun
     )
 }
 
@@ -1114,7 +1119,8 @@ fn build_task_prompt(
         | LocalAgentTaskKind::FigmaImport
         | LocalAgentTaskKind::Proposal
         | LocalAgentTaskKind::Export
-        | LocalAgentTaskKind::PrReview => worker_task_prompt(task),
+        | LocalAgentTaskKind::PrReview
+        | LocalAgentTaskKind::JourneyRun => worker_task_prompt(task),
     }
 }
 
@@ -1127,6 +1133,7 @@ fn worker_task_label(kind: LocalAgentTaskKind) -> &'static str {
         LocalAgentTaskKind::Proposal => "implementation plan",
         LocalAgentTaskKind::Export => "code export",
         LocalAgentTaskKind::PrReview => "pull request review",
+        LocalAgentTaskKind::JourneyRun => "journey import",
         _ => "run",
     }
 }
@@ -2347,7 +2354,8 @@ fn configure_claude_args(
         | LocalAgentTaskKind::FigmaImport
         | LocalAgentTaskKind::Proposal
         | LocalAgentTaskKind::Export
-        | LocalAgentTaskKind::PrReview => {
+        | LocalAgentTaskKind::PrReview
+        | LocalAgentTaskKind::JourneyRun => {
             cmd.args([
                 "--tools",
                 "",
@@ -2568,7 +2576,8 @@ fn configure_codex_args(
         | LocalAgentTaskKind::FigmaImport
         | LocalAgentTaskKind::Proposal
         | LocalAgentTaskKind::Export
-        | LocalAgentTaskKind::PrReview => "read-only",
+        | LocalAgentTaskKind::PrReview
+        | LocalAgentTaskKind::JourneyRun => "read-only",
     };
     cmd.args(["exec", "--json", "--sandbox", sandbox]);
     if !folder.join(".git").exists() {
@@ -3670,7 +3679,8 @@ fn finalize_task_verdict(
         | LocalAgentTaskKind::FigmaImport
         | LocalAgentTaskKind::Proposal
         | LocalAgentTaskKind::Export
-        | LocalAgentTaskKind::PrReview => {
+        | LocalAgentTaskKind::PrReview
+        | LocalAgentTaskKind::JourneyRun => {
             if tracker.run_task_stopped {
                 snap.state = LocalAgentRunState::Succeeded;
                 snap.phase = LocalAgentPhase::Publish;
@@ -6038,11 +6048,14 @@ mod tests {
             serde_json::from_str(r#"{"kind":"pr_review","statecraftRunId":"k57run"}"#).unwrap();
         assert_eq!(task.kind, LocalAgentTaskKind::PrReview);
         assert_eq!(task.statecraft_run_id.as_deref(), Some("k57run"));
-        for kind in ["component_import", "trace", "figma_import", "proposal", "export", "pr_review"] {
+        for kind in ["component_import", "trace", "figma_import", "proposal", "export", "pr_review", "journey_run"] {
             let task: LocalAgentTaskOptions = serde_json::from_value(json!({ "kind": kind })).unwrap();
             assert!(is_worker_task(task.kind), "{kind}");
         }
         assert!(!is_worker_task(LocalAgentTaskKind::EditorChat));
+        // The agent starts a `journey_import` run itself, so it is not a worker task.
+        assert!(!is_worker_task(LocalAgentTaskKind::JourneyImport));
+        assert!(is_worker_task(LocalAgentTaskKind::JourneyRun));
     }
 
     #[test]

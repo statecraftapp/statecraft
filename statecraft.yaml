@@ -1859,7 +1859,7 @@ components:
   - label: Code block
     tagName: CodeBlock
     category: Type
-    snippet: <CodeBlock>{`statecraft publish --manifest ./statecraft.yaml`}</CodeBlock>
+    snippet: <CodeBlock>{`statecraft design-system publish --manifest ./statecraft.yaml`}</CodeBlock>
     description: Preformatted code or config.
     props:
       - name: size

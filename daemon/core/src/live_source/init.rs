@@ -86,6 +86,11 @@ pub struct GenerateArgs {
     pub name: Option<String>,
     /// Authoring framework — `"react"` or `"vue"`.
     pub framework: String,
+    /// `build.bundler`: the repo's own bundler, such as `vite`. `None` uses
+    /// the built-in bundler.
+    pub bundler: Option<String>,
+    /// `build.bundlerConfig`: the bundler's config file, inside the repo.
+    pub bundler_config: Option<PathBuf>,
     pub install: InstallConfig,
     pub bundle: BundleConfig,
     /// Where to write the generated manifest. Defaults to
@@ -377,6 +382,17 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
     })
 }
 
+/// Write the `statecraft.yaml` that `gen` describes and check that it loads.
+/// Returns its path. Registers nothing, so the caller can register the file
+/// afterwards as an existing manifest.
+pub fn write_generated_manifest(repo_root: &Path, slug: &str, gen: GenerateArgs) -> Result<PathBuf> {
+    validate_slug(slug)?;
+    let repo_root = repo_root
+        .canonicalize()
+        .with_context(|| format!("resolving repo root {}", repo_root.display()))?;
+    Ok(resolve_manifest(&repo_root, slug, ManifestSource::Generate(gen))?.manifest_abs)
+}
+
 /// Output of [`resolve_manifest`]: a committed manifest + the metadata the
 /// caller needs to register it and seed the Convex row.
 struct Resolved {
@@ -431,6 +447,10 @@ fn resolve_manifest(
             };
             let frame_install_rel = match gen.frame_install.as_ref() {
                 Some(p) => Some(resolve_repo_relative(repo_root, p, "frame install hook")?),
+                None => None,
+            };
+            let bundler_config_rel = match gen.bundler_config.as_ref() {
+                Some(p) => Some(resolve_repo_relative(repo_root, p, "bundler-config")?),
                 None => None,
             };
             let install = validate_install_config(repo_root, gen.install)?;
@@ -488,8 +508,11 @@ fn resolve_manifest(
 
             let yaml = render_manifest_yaml(&ManifestRenderArgs {
                 name: &name,
+                slug: Some(slug),
                 framework: &gen.framework,
                 entry: &entry_rel,
+                bundler: gen.bundler.as_deref(),
+                bundler_config: bundler_config_rel.as_deref(),
                 frame: frame_rel.as_deref(),
                 frame_source: None,
                 frame_language: None,
@@ -583,7 +606,7 @@ fn bump_mtime_best_effort(path: &Path) {
     let _ = file.set_modified(SystemTime::now());
 }
 
-fn validate_slug(slug: &str) -> Result<()> {
+pub fn validate_slug(slug: &str) -> Result<()> {
     if slug.len() < 3 || slug.len() > 32 {
         bail!("slug must be 3–32 characters (got {})", slug.len());
     }

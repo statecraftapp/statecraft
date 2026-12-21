@@ -148,10 +148,49 @@ export async function reapPreviewIfNoPendingEdits(
 
 /** The `coveredComponents` column shape, from that set. */
 export function coveredComponentsFrom(
-  projects: Doc<'projects'>[],
+  projects: Array<Pick<Doc<'projects'>, '_id' | 'componentContext'>>,
 ): Array<{ projectId: Doc<'projects'>['_id']; componentName: string }> {
   return projects.map((p) => ({
     projectId: p._id,
     componentName: p.componentContext!.componentName,
   }));
+}
+
+/**
+ * What a code handoff of one project covers.
+ *
+ * A component project (`source: 'component-import'`) is a pending edit to a
+ * component that already exists in the repository. Handing it off always
+ * changes that component's source, whatever unit the caller asked for: a
+ * `feature` would tell the agent to build a new route, and a `single` would
+ * write a new file. So the run is a `component` run with the same
+ * `coveredComponents` a collective handoff stores, and the worker gives the
+ * agent the component's name and source path the same way.
+ *
+ * Any other project keeps the unit and states the caller sent.
+ */
+export function exportScopeFor(
+  project: Pick<Doc<'projects'>, '_id' | 'source' | 'componentContext'>,
+  requested: {
+    exportUnit: 'single' | 'feature' | 'component';
+    selectedStateIds?: string[];
+  },
+): {
+  exportUnit: 'single' | 'feature' | 'component';
+  selectedStateIds?: string[];
+  component?: {
+    designSystemId: Id<'designSystems'>;
+    coveredComponents: Array<{ projectId: Doc<'projects'>['_id']; componentName: string }>;
+  };
+} {
+  if (project.source === 'component-import' && project.componentContext) {
+    return {
+      exportUnit: 'component',
+      component: {
+        designSystemId: project.componentContext.designSystemId,
+        coveredComponents: coveredComponentsFrom([project]),
+      },
+    };
+  }
+  return { exportUnit: requested.exportUnit, selectedStateIds: requested.selectedStateIds };
 }

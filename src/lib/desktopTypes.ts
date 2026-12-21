@@ -191,6 +191,7 @@ export type LocalAgentTaskKind =
   | 'proposal'
   | 'export'
   | 'pr_review'
+  | 'journey_run'
 
 export interface LocalAgentTaskOptions {
   kind?: LocalAgentTaskKind

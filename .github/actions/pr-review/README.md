@@ -3,7 +3,7 @@
 Generate a visual preview of the user journeys touched by a pull request. On
 PR open / synchronize, this action checks out the PR head, runs a diff-check
 on the runner, and — if the PR touches design-system source — installs your
-repo's dependencies and runs `statecraft publish` against an ephemeral DS
+repo's dependencies and runs `statecraft design-system publish` against an ephemeral DS
 snapshot using the Node and package manager your repo declares. It then POSTs the PR's coordinates + the ephemeral
 DS id to a Statecraft workspace; a server-side worker runs a survey agent
 that proposes affected journeys, spawns one render run per journey, and
@@ -83,7 +83,7 @@ The action sets up only the Node and package manager your repo declares. The Sta
 - **Node**: the `node:` block in `statecraft.yaml`, for example `node: { version: "22.12.0" }`. With no block, the build uses the runner's Node.
 - **Package manager**: `install.packageManager` in `statecraft.yaml`, for example `pnpm@9.15.0`, or the `packageManager` field in the install folder's `package.json`. With neither, the run fails with "Package manager not set". pnpm needs a version.
 
-The action does not read `.nvmrc`, `.node-version`, `engines.node` or lockfiles. It sets up npm, pnpm or Yarn. A repo that declares Bun fails with "Bun is not supported here". When `install.installCommand` installs the packages and nothing declares a package manager, `statecraft publish` runs that command.
+The action does not read `.nvmrc`, `.node-version`, `engines.node` or lockfiles. It sets up npm, pnpm or Yarn. A repo that declares Bun fails with "Bun is not supported here". When `install.installCommand` installs the packages and nothing declares a package manager, `statecraft design-system publish` runs that command.
 
 ## Inputs
 

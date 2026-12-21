@@ -32,6 +32,8 @@ import {
   agentRunOutcome,
   agentWorkOpen,
   decideAgentTask,
+  handoffParentRunId,
+  handoffWorkRun,
   parseTaskTools,
   type AgentRunOutcome,
   type AgentTaskView,
@@ -104,15 +106,37 @@ async function handoffForRun(ctx: QueryCtx, runId: Id<'runs'>) {
 /**
  * The handoff a run's tasks go to. A PR review's render runs use their
  * parent's, so one agent session carries out the survey and every render.
+ * Journeys picked from a survey use the survey's in the same way.
  */
 async function handoffServing(ctx: QueryCtx, runId: Id<'runs'>) {
   const own = await handoffForRun(ctx, runId);
   if (own) return own;
-  const run = await ctx.db.get(runId);
-  if (run?.kind === 'journeyImport' && run.prReviewParentId) {
-    return await handoffForRun(ctx, run.prReviewParentId);
-  }
-  return null;
+  const parentId = handoffParentRunId(await ctx.db.get(runId));
+  return parentId ? await handoffForRun(ctx, parentId) : null;
+}
+
+/**
+ * The handoff's run as its coding agent sees it. A survey whose journeys
+ * were picked counts as building while any pick still builds.
+ */
+async function handoffWorkState(ctx: QueryCtx, handoff: Doc<'localAgentHandoffs'>) {
+  const run = await ctx.db.get(handoff.runId);
+  if (run?.kind !== 'journeyImport' || run.status !== 'done') return run;
+  const children = await ctx.db
+    .query('runs')
+    .withIndex('by_parent', (q) => q.eq('parentRunId', handoff.runId))
+    .collect();
+  return handoffWorkRun(run, children);
+}
+
+/**
+ * Clear what the last coding agent on a run's handoff reported when it
+ * stopped. Called when the user gives the run new work, such as a
+ * refinement or picked journeys, before a new agent starts.
+ */
+export async function clearServingAgentError(ctx: MutationCtx, runId: Id<'runs'>): Promise<void> {
+  const handoff = await handoffServing(ctx, runId);
+  if (handoff?.agentError) await ctx.db.patch(handoff._id, { agentError: undefined });
 }
 
 async function oldestOpenTask(ctx: QueryCtx, handoffId: Id<'localAgentHandoffs'>) {
@@ -186,8 +210,13 @@ export const workerPoll = query({
       .withIndex('by_task_status', (q) => q.eq('taskId', taskId).eq('status', 'pending'))
       .order('asc')
       .take(20);
+    // Tasks on 1 handoff are read oldest first, so a picked journey's build
+    // waits while the agent works on a sibling's. The worker does not count
+    // that wait against its pickup limit.
+    const front = task.status === 'open' ? await oldestOpenTask(ctx, task.handoffId) : null;
     return {
       status: task.status,
+      queuedBehind: !!front && front._id !== task._id,
       summary: task.summary ?? null,
       createdAt: task.createdAt,
       lastSeenAt: handoff?.lastSeenAt ?? null,
@@ -255,7 +284,7 @@ export const _agentTask = internalMutation({
     const own = await ownHandoff(ctx, userId, runId);
     if (!own.ok) return own;
     await ctx.db.patch(own.handoff._id, { lastSeenAt: Date.now(), agentError: undefined });
-    const run = await ctx.db.get(own.handoff.runId);
+    const run = await handoffWorkState(ctx, own.handoff);
     const task = await oldestOpenTask(ctx, own.handoff._id);
     return decideAgentTask(run, task);
   },
@@ -362,6 +391,23 @@ export const forRun = query({
 });
 
 /**
+ * The run a coding agent must be started on to carry out this run's model
+ * part, and the agent the run started with. A journey picked from a survey
+ * gives the survey's run. Null when the run uses Statecraft's key, or the
+ * handoff is someone else's. `statecraft journey pick` and `refine` use this.
+ */
+export const handoffRunFor = query({
+  args: { runId: v.id('runs') },
+  handler: async (ctx, { runId }) => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) return null;
+    const handoff = await handoffServing(ctx, runId);
+    if (!handoff || handoff.userId !== userId) return null;
+    return { runId: handoff.runId, agentName: handoff.agentName };
+  },
+});
+
+/**
  * The desktop app starts the user's coding agent on this run. Clears what an
  * earlier agent session reported when it ended. Leaves `lastSeenAt` alone:
  * only the agent itself sets it, so the worker can tell whether an agent has
@@ -397,7 +443,7 @@ export const reportAgentStopped = mutation({
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     const handoff = await handoffForRun(ctx, runId);
     if (!handoff || handoff.userId !== userId) return null;
-    const run = await ctx.db.get(handoff.runId);
+    const run = await handoffWorkState(ctx, handoff);
     const task = await oldestOpenTask(ctx, handoff._id);
     const outcome = agentRunOutcome(run);
     if (!agentWorkOpen(run, task)) {

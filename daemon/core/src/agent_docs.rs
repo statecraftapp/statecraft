@@ -236,9 +236,9 @@ transition's `id` (not its `label`, which is display text and is not unique).\n\
 Statecraft's tools (`statecraft mcp`), call `start_design_system_import` and \
 follow the steps it gives. The user reviews the import and presses Publish in \
 Statecraft. Without the tools, write `statecraft.yaml` and run \
-`statecraft live register --repo-root . --manifest statecraft.yaml --slug <slug> --workspace ");
+`statecraft design-system add . --manifest statecraft.yaml --workspace ");
     out.push_str(ws.slug);
-    out.push_str("` from the user's codebase. The daemon then continuously \
+    out.push_str("` from there. The daemon then continuously \
 rebuilds and publishes the bundle on every save; **check \
 `_design-systems/_status.md` to confirm the first build succeeded** \
 (install/bundle errors won't appear in your shell output). If you can't work \
@@ -257,9 +257,9 @@ check (parse + unresolved names) and is rewritten after every save. For \
 \"does it actually mount?\", run `statecraft project check ");
     out.push_str(ws.slug);
     out.push_str("/<project>` — it renders every state \
-headlessly against the locally built bundle. `statecraft project status \
---wait` is a different question: it blocks for a *fresh* report, so on a \
-project nobody is editing it waits until it times out.\n\
+headlessly against the locally built bundle. `statecraft project errors \
+<project>` shows the errors already stored from saves, browsers and agent \
+runs, without running a check.\n\
 \n\
 See [`../AGENTS.md`](../AGENTS.md) for the full file-layout, state source \
 rules, reserved-attribute reference, and the rest of the CLI.\n");
@@ -1189,7 +1189,7 @@ canvas renders correctly without a frame wrapper.",
                     let _ = writeln!(
                         out,
                         "\nℹ **Bundle rotated by CI at {}.** A CI runner published a new bundle \
-for this slug (via `statecraft publish`). Your local daemon will publish again on \
+for this slug (via `statecraft design-system publish`). Your local daemon will publish again on \
 the next save (last-write-wins). If both your tray and CI are wired to the same \
 slug, coordinate with your team — one should usually be the canonical publisher.",
                         format_iso8601_utc(*observed_at),
@@ -1200,7 +1200,7 @@ slug, coordinate with your team — one should usually be the canonical publishe
                         "\n⚠ **Another daemon is publishing this slug.** Last observed at {}. \
 Two daemons publishing the same live design system race on every \
 save — confirm only one machine is responsible for publishing, and use \
-`statecraft local rm --slug {} --workspace <ws>` on the other.",
+`statecraft design-system stop-building <workspace>/{}` on the other.",
                         format_iso8601_utc(*observed_at),
                         slug,
                     );
@@ -1626,12 +1626,13 @@ mod tests {
     fn sync_root_documents_cli() {
         let md = sync_root_agents_md();
         // Agents in a synced folder need to know the CLI exists, especially
-        // the two ways to turn a repo into a Statecraft DS (`live register`
+        // the two ways to turn a repo into a Statecraft DS (`design-system add`
         // when you can read the build config out of the repo yourself,
         // `design-system import` when you can't) and the CRUD verbs
         // (`workspace` / `project` / `design-system`) so they don't bounce out
         // to the web editor to scaffold scratch space.
-        assert!(md.contains("statecraft live register"));
+        assert!(md.contains("statecraft design-system add <folder> --manifest"));
+        assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import"));
         assert!(md.contains("statecraft workspace"));
         // The "Creating a new DS" line should point at the CLI rather than
@@ -1710,7 +1711,8 @@ mod tests {
         assert!(md.contains("<slug>.vue"), "got {md}");
         assert!(!md.contains("Read-only"));
         // Both import recipes should be present and slug-interpolated.
-        assert!(md.contains("statecraft live register"));
+        assert!(md.contains("statecraft design-system add . --manifest statecraft.yaml --workspace acme"));
+        assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import start --folder ."));
         assert!(md.contains("--workspace acme"));
     }

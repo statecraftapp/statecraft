@@ -1188,7 +1188,7 @@ fn load_sources(
     let manifest_path = registry_entry.manifest_path.clone().ok_or_else(|| {
         BuildError::Setup(format!(
             "the registration for `{slug}` does not say where its statecraft.yaml is. \
-             Run `statecraft live register` in {} to register it again.",
+             Run `statecraft design-system add {} --manifest statecraft.yaml` to add it again.",
             repo_root.display(),
         ))
     })?;

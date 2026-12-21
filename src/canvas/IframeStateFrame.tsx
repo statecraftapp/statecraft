@@ -250,7 +250,7 @@ export const IframeStateFrame: React.FC<Props> = ({
      *
      * Both diagnostic channels land in the shared `runtimeErrorStore`, which is
      * what the RuntimeErrorCard, the StatesPanel dot, `attachErrorBridge` →
-     * `stateRenderStatus` → `_status.md` and `statecraft project status` all
+     * `stateRenderStatus` → `_status.md` and `statecraft project errors` all
      * read. Until this was wired the realm path only ever wrote to the console,
      * so a state that threw at render was a silent blank frame while every
      * other surface reported it healthy.

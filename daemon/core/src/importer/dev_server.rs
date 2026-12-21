@@ -918,7 +918,7 @@ fn write_record(workspace_id: &str, slug: &str, server: &DevServer) {
     let Some(started) = process_start_time(pid) else {
         tracing::warn!(
             "[dev-server] could not read the start time of `{slug}` (pid {pid}). \
-             `live rm` cannot stop it while the daemon is not running."
+             `design-system stop-building` cannot stop it while the daemon is not running."
         );
         return;
     };

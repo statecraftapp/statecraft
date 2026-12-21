@@ -6799,8 +6799,8 @@ fn classify_workspace_build_error(
             "Two ways to fix:\n\
              1. Remove `<repo>/node_modules` (and any subpackage `node_modules`) and re-touch \
                 the entry — the daemon will reinstall cleanly.\n\
-             2. Pass `--run-install-scripts` (via `local update --slug <s> --run-install-scripts`) \
-                so postinstall hooks run; many monorepos rely on a postinstall to link subpackage \
+             2. Set `install.runInstallScripts: true` in `statecraft.yaml` and run \
+                `statecraft design-system rebuild <workspace>/<slug>`, so postinstall hooks run; many monorepos rely on a postinstall to link subpackage \
                 bins.\n\
              If neither helps, the workspace-build command itself probably needs a tighter \
              filter (e.g. `pnpm --filter '...^@<your-pkg>' build` instead of `pnpm -r build`) \
@@ -7238,9 +7238,9 @@ fn classify_install_error(
             title: "No package.json at install-cwd".to_string(),
             detail,
             suggestion: Some(
-                "The directory you pointed `--install-cwd` at has no \
-                 `package.json`. Re-run `import` (or `local update --slug \
-                 <s> --install-cwd <path>`) with the right relative path. \
+                "The folder that `install.installCwd` in `statecraft.yaml` \
+                 points at has no `package.json`. Correct the relative path \
+                 and run `statecraft design-system rebuild <workspace>/<slug>`. \
                  Tip: it should resolve to the directory containing your \
                  lockfile (npm/yarn) or `pnpm-workspace.yaml` (pnpm)."
                     .to_string(),
@@ -7473,8 +7473,8 @@ fn classify_install_error(
                 "Statecraft tried to provision {pm} via Corepack and couldn't. \
                  Install Corepack once (`npm install -g corepack && corepack \
                  enable`) — it supplies yarn/pnpm on demand — or install {pm} \
-                 directly, then re-run. Or register a different package \
-                 manager via `local update --package-manager npm`."
+                 directly, then re-run. Or name a different package manager \
+                 in `install.packageManager` in `statecraft.yaml`."
             )),
             log_path: None,
         };
@@ -7676,8 +7676,9 @@ fn classify_install_error(
             detail,
             suggestion: Some(
                 "A package's postinstall hook errored. Once you've \
-                 finished install manually, re-run `import` (or `local \
-                 update`) with --skip-install so the daemon doesn't try \
+                 finished install manually, set `install.skipInstall: true` \
+                 in `statecraft.yaml` and run `statecraft design-system \
+                 rebuild <workspace>/<slug>`, so the daemon doesn't try \
                  again."
                     .to_string(),
             ),
@@ -8185,8 +8186,9 @@ pub fn resolve_install_cwd(repo_root: &Path, rel: Option<&str>) -> Result<PathBu
                     abs.display()
                 ),
                 suggestion: Some(
-                    "Re-run `import` (or `local update --install-cwd ...`) \
-                     to point install at a directory that exists."
+                    "Change `install.installCwd` in `statecraft.yaml` to a folder \
+                     that exists, then run `statecraft design-system rebuild \
+                     <workspace>/<slug>`."
                         .to_string(),
                 ),
                 log_path: None,
@@ -9156,9 +9158,10 @@ async fn build_legacy_bundle(
                 (
                     "No `tailwind:` block is configured, so the build never ran Tailwind \
                      — the directives passed straight through.",
-                    "Re-import with `--tailwind v3|v4 --tailwind-css <repo-relative globals.css>` \
-                     (v4 auto-detects content; v3 also needs `--tailwind-config <path>`) so the \
-                     build compiles your utilities.",
+                    "Add a `tailwind.build:` block to `statecraft.yaml` with `mode: v3` or \
+                     `mode: v4` and `globalsCss:` (v4 auto-detects content; v3 also needs \
+                     `config:`), then run `statecraft design-system rebuild <workspace>/<slug>` \
+                     so the build compiles your utilities.",
                 )
             } else {
                 (

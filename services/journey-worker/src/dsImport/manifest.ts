@@ -338,7 +338,7 @@ function renderStatecraftYaml(
     `# Commit this next to your bundle entry. Build config (below) drives the`,
     `# daemon + CI build; scope/components (above) drive the canvas palette.`,
     `# Re-publish from CI with:`,
-    `#   statecraft publish --manifest statecraft.yaml --slug <slug> --token $STATECRAFT_TOKEN`,
+    `#   statecraft design-system publish --manifest statecraft.yaml --slug <slug> --server <editor address> --token $STATECRAFT_TOKEN`,
     ``,
   ];
 

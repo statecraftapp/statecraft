@@ -204,6 +204,15 @@ export function waitingForLocalFolder(
   );
 }
 
+// The folder fields a child run copies from its parent, such as each build
+// that `markJourneysPicked` starts from a survey. In Local mode the parent has
+// the folder's recorded path. Without it the child would never be claimed (see
+// `waitingForLocalFolder`). A team server records no path, so this copies
+// nothing there.
+export function inheritedFolderFields(parent: { folderLocalPath?: string }): { folderLocalPath?: string } {
+  return parent.folderLocalPath ? { folderLocalPath: parent.folderLocalPath } : {};
+}
+
 // An absolute path with no `.`/`..` segments and no NUL byte. The daemon sends
 // the canonical path, so anything else is a bug or a forged call.
 export function checkLocalPath(localPath: string, resource: string): string {

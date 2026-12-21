@@ -74,7 +74,7 @@ export function StartRoute() {
   );
 
   // Live exit when a connected coding agent publishes a design system via
-  // `statecraft mcp` (`publish_local_design_system`) or `statecraft live register`:
+  // `statecraft mcp` (`publish_local_design_system`) or `statecraft design-system add`:
   // as soon as a selectable design system lands in the workspace, transition
   // straight into Projects with no manual reload.
   const dsRows = useQuery(

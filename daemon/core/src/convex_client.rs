@@ -1817,7 +1817,9 @@ impl ConvexHttpClient {
     /// Trigger a journey-import run. `targeted_journey` set → single-shot
     /// (agent skips survey and builds the named journey). Omitted → survey
     /// mode (agent enumerates candidate journeys and lands in
-    /// `awaiting_pick`).
+    /// `awaiting_pick`). `coding_agent` is the name of the user's coding
+    /// agent, given only when Statecraft has no Anthropic key. The server
+    /// then hands the survey and build to that agent.
     #[allow(clippy::too_many_arguments)]
     pub async fn journey_create(
         &self,
@@ -1826,6 +1828,7 @@ impl ConvexHttpClient {
         framework: &str,
         source: &AgentImportSource<'_>,
         targeted_journey: Option<(&str, &str)>,
+        coding_agent: Option<&str>,
     ) -> Result<String> {
         let repo_source = build_agent_repo_source(source);
         let mut args = serde_json::Map::new();
@@ -1838,6 +1841,9 @@ impl ConvexHttpClient {
                 "targetedJourney".into(),
                 json!({ "name": name, "summary": summary }),
             );
+        }
+        if let Some(agent) = coding_agent {
+            args.insert("codingAgent".into(), json!(agent));
         }
         let v = self
             .mutation("journeyImports:create", Value::Object(args))
@@ -2017,6 +2023,52 @@ fn build_export_target(repo_path: &str, host: Option<&str>) -> (String, Option<V
     }
 }
 
+/// The arguments for `exportRuns:create`. `target` is always `repo`: the CLI
+/// opens a change request, never a handoff into a local folder, even when the
+/// design system was added from a folder.
+#[allow(clippy::too_many_arguments)]
+fn build_export_args(
+    workspace_id: &str,
+    project_id: &str,
+    unit: &str,
+    state_ids: &[String],
+    target_repo: &str,
+    repo_host: Option<&str>,
+    base_branch: &str,
+    verify_cmd: Option<&str>,
+    allow_dependency_changes: bool,
+    brief: Option<&str>,
+    coding_agent: Option<&str>,
+) -> serde_json::Map<String, Value> {
+    let mut args = serde_json::Map::new();
+    args.insert("workspaceId".into(), json!(workspace_id));
+    args.insert("projectId".into(), json!(project_id));
+    args.insert("exportUnit".into(), json!(unit));
+    if !state_ids.is_empty() {
+        args.insert("selectedStateIds".into(), json!(state_ids));
+    }
+    args.insert("target".into(), json!("repo"));
+    let (target, git_source) = build_export_target(target_repo, repo_host);
+    args.insert("targetRepo".into(), json!(target));
+    if let Some(gs) = git_source {
+        args.insert("gitSource".into(), gs);
+    }
+    args.insert("baseBranch".into(), json!(base_branch));
+    if let Some(cmd) = verify_cmd {
+        args.insert("verifyCommands".into(), json!([cmd]));
+    }
+    if allow_dependency_changes {
+        args.insert("allowDependencyChanges".into(), json!(true));
+    }
+    if let Some(b) = brief {
+        args.insert("brief".into(), json!(b));
+    }
+    if let Some(agent) = coding_agent {
+        args.insert("codingAgent".into(), json!(agent));
+    }
+    args
+}
+
 /// Build the `destination` object for `proposalRuns:create`.
 ///
 /// The server's `DESTINATION_VALIDATOR` (`convex/proposalRuns.ts`) is a
@@ -2036,14 +2088,14 @@ fn build_destination(destination: &str, team: Option<&str>, parent: Option<&str>
 
 impl ConvexHttpClient {
     /// Seed a proposal run (issue #208, publish a plan as a GitHub issue).
-    /// Server-only. `unit` is "project" or "state"; `state_id` required for
-    /// the latter. Returns the new run id.
+    /// With `state_id` the plan covers that state, otherwise the whole
+    /// project. `coding_agent` names the user's coding agent when it does the
+    /// model work in place of an Anthropic key. Returns the new run id.
     #[allow(clippy::too_many_arguments)]
     pub async fn proposal_create(
         &self,
         workspace_id: &str,
         source_project_id: &str,
-        unit: &str,
         state_id: Option<&str>,
         repo_owner_slash_name: &str,
         repo_host: Option<&str>,
@@ -2052,11 +2104,11 @@ impl ConvexHttpClient {
         team: Option<&str>,
         parent: Option<&str>,
         brief: Option<&str>,
+        coding_agent: Option<&str>,
     ) -> Result<String> {
-        let export_unit = if unit == "state" {
-            json!({ "kind": "state", "stateId": state_id.unwrap_or_default() })
-        } else {
-            json!({ "kind": "project" })
+        let export_unit = match state_id {
+            Some(id) => json!({ "kind": "state", "stateId": id }),
+            None => json!({ "kind": "project" }),
         };
         let repo_source = build_repo_source(repo_owner_slash_name, repo_host, repo_ref);
         let mut args = serde_json::Map::new();
@@ -2070,6 +2122,9 @@ impl ConvexHttpClient {
         );
         if let Some(b) = brief {
             args.insert("brief".into(), json!(b));
+        }
+        if let Some(agent) = coding_agent {
+            args.insert("codingAgent".into(), json!(agent));
         }
         let v = self
             .mutation("proposalRuns:create", Value::Object(args))
@@ -2095,8 +2150,12 @@ impl ConvexHttpClient {
 
     /// Seed an export run (issue #186, open a change request of production
     /// code: a pull request on GitHub, a merge request on GitLab).
-    /// `unit` is "single" or "feature"; `state_ids` required for "single".
-    /// `repo_host` set → the `gitSource` arm (issue #207).
+    /// `unit` is "single" (1 state, 1 component file, needs exactly 1 state
+    /// ID) or "feature" (1 route). With `state_ids`, "feature" uses only those
+    /// states, as the editor does; without, it uses every state.
+    /// `repo_host` set → the `gitSource` arm (issue #207). `coding_agent`
+    /// names the user's coding agent when it does the model work in place of
+    /// an Anthropic key.
     #[allow(clippy::too_many_arguments)]
     pub async fn export_create(
         &self,
@@ -2110,29 +2169,21 @@ impl ConvexHttpClient {
         verify_cmd: Option<&str>,
         allow_dependency_changes: bool,
         brief: Option<&str>,
+        coding_agent: Option<&str>,
     ) -> Result<String> {
-        let mut args = serde_json::Map::new();
-        args.insert("workspaceId".into(), json!(workspace_id));
-        args.insert("projectId".into(), json!(project_id));
-        args.insert("exportUnit".into(), json!(unit));
-        if unit == "single" && !state_ids.is_empty() {
-            args.insert("selectedStateIds".into(), json!(state_ids));
-        }
-        let (target, git_source) = build_export_target(target_repo, repo_host);
-        args.insert("targetRepo".into(), json!(target));
-        if let Some(gs) = git_source {
-            args.insert("gitSource".into(), gs);
-        }
-        args.insert("baseBranch".into(), json!(base_branch));
-        if let Some(cmd) = verify_cmd {
-            args.insert("verifyCommands".into(), json!([cmd]));
-        }
-        if allow_dependency_changes {
-            args.insert("allowDependencyChanges".into(), json!(true));
-        }
-        if let Some(b) = brief {
-            args.insert("brief".into(), json!(b));
-        }
+        let args = build_export_args(
+            workspace_id,
+            project_id,
+            unit,
+            state_ids,
+            target_repo,
+            repo_host,
+            base_branch,
+            verify_cmd,
+            allow_dependency_changes,
+            brief,
+            coding_agent,
+        );
         let v = self
             .mutation("exportRuns:create", Value::Object(args))
             .await?;
@@ -2179,6 +2230,18 @@ impl ConvexHttpClient {
             .iter()
             .filter_map(|x| x.as_str().map(|s| s.to_string()))
             .collect())
+    }
+
+    /// The run a coding agent must be started on to carry out this run's
+    /// model part, and the agent's name. A journey picked from a survey gives
+    /// the survey's run. `None` when the run uses Statecraft's key.
+    pub async fn handoff_run_for(&self, run_id: &str) -> Result<Option<(String, String)>> {
+        let v = self
+            .query("localAgentTasks:handoffRunFor", json!({ "runId": run_id }))
+            .await?;
+        let run = v.get("runId").and_then(Value::as_str);
+        let name = v.get("agentName").and_then(Value::as_str).unwrap_or("Coding agent");
+        Ok(run.map(|r| (r.to_string(), name.to_string())))
     }
 
     /// Submit a refinement to an `idle` run. Worker re-claims on the next
@@ -3115,6 +3178,21 @@ impl ConvexHttpClient {
         serde_json::from_value(v).context("parsing designSystems:get response")
     }
 
+    /// Where a design system was added from: `github`, `git` or `folder`.
+    /// `None` when the design system records no source or is not found.
+    pub async fn design_system_source_kind(&self, design_system_id: &str) -> Result<Option<String>> {
+        let v = self
+            .query(
+                "designSystems:get",
+                json!({ "designSystemId": design_system_id }),
+            )
+            .await?;
+        Ok(v.get("repoSource")
+            .and_then(|s| s.get("kind"))
+            .and_then(|k| k.as_str())
+            .map(str::to_string))
+    }
+
     /// Delete a design-system row. Convex throws if any project still
     /// references it; surface that error verbatim.
     pub async fn delete_design_system(&self, design_system_id: &str) -> Result<()> {
@@ -3369,6 +3447,9 @@ pub struct ProjectSummary {
     /// which file in the repo these frames have to reconcile with.
     #[serde(default, rename = "componentContext")]
     pub component_context: Option<ComponentContext>,
+    /// The design system the project uses, as stored on the row.
+    #[serde(default, rename = "designSystemId")]
+    pub design_system_id: Option<String>,
 }
 
 fn default_framework() -> String {
@@ -3725,6 +3806,10 @@ pub struct StateRenderStatusRow {
     #[serde(default)]
     pub runtime_error: Option<StateRenderRuntimeError>,
     pub reported_at: f64,
+    /// What reported the errors: `daemon` (sync, on save), `browser` or
+    /// `agent` (the journey worker).
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4298,6 +4383,96 @@ mod tests {
             build_destination("notion", None, Some("page_abc")),
             json!({ "kind": "notion", "parentId": "page_abc" }),
         );
+    }
+
+    /// The JSON body of a recorded request.
+    fn request_body(raw: &str) -> Value {
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default();
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("bad body {body}: {e}"))
+    }
+
+    /// A design system added from a folder used to turn every CLI export into
+    /// a folder handoff that nothing served, so the run failed. The CLI always
+    /// asks for a change request, and names the coding agent when there is one.
+    #[tokio::test]
+    async fn export_create_sends_target_repo_states_and_coding_agent() {
+        let (url, _, seen) =
+            recording_server(200, r#"{"status":"success","value":{"runId":"r1"}}"#).await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        let states = vec!["s1".to_string(), "s2".to_string()];
+        let run = client
+            .export_create(
+                "w1", "p1", "feature", &states, "acme/web", None, "main", None, false, None,
+                Some("Claude Code"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run, "r1");
+        let sent = request_body(&lock_recover(&seen)[0]);
+        let args = &sent["args"][0];
+        assert_eq!(sent["path"], "exportRuns:create");
+        assert_eq!(args["target"], "repo");
+        assert_eq!(args["exportUnit"], "feature");
+        assert_eq!(args["selectedStateIds"], json!(["s1", "s2"]));
+        assert_eq!(args["codingAgent"], "Claude Code");
+
+        // With a key there is no agent, and with no states every state is used.
+        let args = build_export_args(
+            "w1", "p1", "feature", &[], "acme/web", None, "main", None, false, None, None,
+        );
+        assert_eq!(args["target"], "repo");
+        assert!(!args.contains_key("selectedStateIds"));
+        assert!(!args.contains_key("codingAgent"));
+    }
+
+    #[tokio::test]
+    async fn journey_create_names_the_coding_agent_only_when_given_one() {
+        let (url, _, seen) =
+            recording_server(200, r#"{"status":"success","value":{"runId":"r3"}}"#).await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        let source = AgentImportSource::Repo { repo_path: "acme/app", host: None, git_ref: None };
+        let run = client
+            .journey_create("w1", "ds1", "react", &source, Some(("Checkout", "Pay.")), Some("Codex"))
+            .await
+            .unwrap();
+        assert_eq!(run, "r3");
+        client.journey_create("w1", "ds1", "react", &source, None, None).await.unwrap();
+        let seen = lock_recover(&seen).clone();
+        let one = request_body(&seen[0]);
+        assert_eq!(one["path"], "journeyImports:create");
+        assert_eq!(one["args"][0]["codingAgent"], "Codex");
+        assert_eq!(one["args"][0]["targetedJourney"]["name"], "Checkout");
+        let two = request_body(&seen[1]);
+        assert!(two["args"][0].get("codingAgent").is_none(), "{two}");
+        assert!(two["args"][0].get("targetedJourney").is_none(), "{two}");
+    }
+
+    #[tokio::test]
+    async fn proposal_create_sends_the_state_and_coding_agent() {
+        let (url, _, seen) =
+            recording_server(200, r#"{"status":"success","value":{"runId":"r2"}}"#).await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        client
+            .proposal_create(
+                "w1", "p1", Some("s1"), "acme/web", None, None, "markdown", None, None, None,
+                Some("Codex"),
+            )
+            .await
+            .unwrap();
+        client
+            .proposal_create(
+                "w1", "p1", None, "acme/web", None, None, "markdown", None, None, None, None,
+            )
+            .await
+            .unwrap();
+        let seen = lock_recover(&seen).clone();
+        let one = request_body(&seen[0]);
+        assert_eq!(one["path"], "proposalRuns:create");
+        assert_eq!(one["args"][0]["exportUnit"], json!({ "kind": "state", "stateId": "s1" }));
+        assert_eq!(one["args"][0]["codingAgent"], "Codex");
+        let all = request_body(&seen[1]);
+        assert_eq!(all["args"][0]["exportUnit"], json!({ "kind": "project" }));
+        assert!(all["args"][0].get("codingAgent").is_none());
     }
 
     /// Stand up a throwaway HTTP server on loopback that answers every request
