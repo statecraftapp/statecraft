@@ -47,3 +47,18 @@ export function isSelectableDesignSystem(row: DesignSystemVisibilityFields): boo
 export function isUnpublishedPreview(row: { prReviewRunId?: string; publishedBundle?: unknown }): boolean {
     return row.prReviewRunId !== undefined && row.publishedBundle == null;
 }
+
+/**
+ * The design systems the new-project window offers, oldest first.
+ *
+ * It lists every design system a person can choose in the workspace, except
+ * the one the project already uses. Copies of former built-in design systems
+ * are listed too. They are ordinary rows that New project can already use.
+ */
+export function newProjectDesignSystemChoices<
+    T extends DesignSystemVisibilityFields & { id: string; createdAt?: number },
+>(rows: readonly T[], currentId: string): T[] {
+    return rows
+        .filter((row) => isSelectableDesignSystem(row) && row.id !== currentId)
+        .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+}

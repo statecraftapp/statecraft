@@ -12,9 +12,11 @@
 //     the row is terminal or fenced on `attemptId`.
 //
 // Time a run spends queued for a coding agent that is busy with another run
-// does not count against its limit. Journeys picked from 1 survey share 1
-// agent, which builds them 1 at a time. `RUN_WALL_LIMIT_MS` still ends a run
+// does not count against its limit. `RUN_WALL_LIMIT_MS` still ends a run
 // that waits too long, so a queue that never moves cannot hold a slot.
+// Journeys picked from 1 survey share 1 agent, which builds them 1 at a time.
+// The claim (`pickWaitsForSibling` in `convex/localAgentTasks.ts`) holds back
+// each pick until the one before it ends, so picks do not wait here.
 //
 // A worker that dies outright is restarted by the stack, and the next
 // worker's boot sweep (`convex/workerSession.ts`) fails whatever it held.

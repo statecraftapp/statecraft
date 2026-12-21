@@ -46,8 +46,7 @@ export interface BridgePoll {
   status: 'open' | 'finished' | 'cancelled';
   /**
    * True while an older task on the same handoff is open. The agent reads
-   * tasks one at a time, so a picked journey's build waits here while the
-   * agent builds a sibling.
+   * tasks one at a time, so this task waits until the older one ends.
    */
   queuedBehind?: boolean;
   summary: string | null;

@@ -910,16 +910,21 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   //
   // It binds to a design system the workspace already has. First use guarantees
   // one exists before Projects is reachable, so the Plain HTML fallback below is
-  // now the rare path rather than the default. Minting a dated Plain HTML clone
-  // on every "New project" is what turned `OnboardingDesignSystemWindow` into an
-  // onboarding surface: the project was already bound to something nobody chose,
-  // and the window existed to undo that. It stays as the per-project picker, but
-  // only opens when we genuinely had nothing to bind to.
+  // the rare path. It is used only when the workspace has no design system a
+  // person can choose. Then the project opens with `OnboardingDesignSystemWindow`, so the person can pick
+  // or import one.
   //
   // Throws on failure so the caller can keep the user on the projects page.
   const createBlankScratchProject = async (): Promise<void> => {
     if (!activeWorkspaceId) throw new Error('No active workspace');
-    const existing = (workspaceDesignSystems ?? []).filter(isSelectableDesignSystem);
+    // While the subscription is still loading, ask the server once. A list
+    // that has not loaded yet must not count as an empty workspace.
+    const rows =
+      workspaceDesignSystems ??
+      (await convex.query(api.designSystems.listSlimForWorkspace, {
+        workspaceId: activeWorkspaceId,
+      }));
+    const existing = rows.filter(isSelectableDesignSystem);
     // Oldest first: a workspace's first design system is the one it identifies
     // with, and it stays the default as ephemerals and previews come and go.
     const inherited = existing

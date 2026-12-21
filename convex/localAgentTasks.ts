@@ -140,6 +140,37 @@ export async function clearServingAgentError(ctx: MutationCtx, runId: Id<'runs'>
   if (handoff?.agentError) await ctx.db.patch(handoff._id, { agentError: undefined });
 }
 
+/**
+ * True when a journey picked from a survey must wait to be claimed. The
+ * survey's coding agent builds its picks 1 at a time, so the worker claims a
+ * pick only when no sibling on the same handoff is still held by a worker.
+ * A waiting pick then holds none of the worker's parallel slots.
+ *
+ * A sibling counts as held while its run has not ended and its run token is
+ * still live. A run that fails or times out has ended, and a token lasts at
+ * most 3 hours, so a stuck sibling cannot hold up the rest for longer.
+ */
+export async function pickWaitsForSibling(ctx: QueryCtx, run: Doc<'runs'>): Promise<boolean> {
+  if (run.kind !== 'journeyImport' || run.parentRunId === undefined) return false;
+  const parentId = run.parentRunId;
+  if (await handoffForRun(ctx, run._id)) return false;
+  if (!(await handoffForRun(ctx, parentId))) return false;
+  const siblings = await ctx.db
+    .query('runs')
+    .withIndex('by_parent', (q) => q.eq('parentRunId', parentId))
+    .collect();
+  const now = Date.now();
+  for (const sibling of siblings) {
+    if (sibling._id === run._id || isTerminal(sibling.status)) continue;
+    const tokens = await ctx.db
+      .query('serviceTokens')
+      .withIndex('by_run', (q) => q.eq('runId', sibling._id))
+      .collect();
+    if (tokens.some((t) => t.expiresAt === undefined || t.expiresAt > now)) return true;
+  }
+  return false;
+}
+
 // The task the agent works on next: the oldest open task whose run has not
 // ended. A run that fails or times out can leave its task open, and the
 // tasks queued behind it must not wait for it.
@@ -218,9 +249,10 @@ export const workerPoll = query({
       .withIndex('by_task_status', (q) => q.eq('taskId', taskId).eq('status', 'pending'))
       .order('asc')
       .take(20);
-    // Tasks on 1 handoff are read oldest first, so a picked journey's build
-    // waits while the agent works on a sibling's. The worker does not count
-    // that wait against its pickup limit.
+    // Tasks on 1 handoff are read oldest first. A task behind another open
+    // task waits, and the worker does not count that wait against its pickup
+    // limit. Picked journeys rarely wait here: `pickWaitsForSibling` keeps a
+    // pick unclaimed while a sibling builds.
     const front = task.status === 'open' ? await oldestOpenTask(ctx, task.handoffId) : null;
     return {
       status: task.status,

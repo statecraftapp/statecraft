@@ -965,9 +965,9 @@ enum LiveCmd {
     },
 }
 
-const REBUILD_EXIT_CODES: &str = "Exit codes with `--wait`:\n  0    the build worked\n  1    the build failed\n  4    someone else published the design system while this waited\n  124  the wait timed out";
+const REBUILD_EXIT_CODES: &str = "Exit codes with `--wait`:\n  0    the build worked\n  1    the build failed\n  2    the command could not run. For example, you are not signed in or the server cannot be reached. The reason is on stderr\n  4    someone else published the design system while this waited\n  124  the wait timed out";
 
-const BUILD_STATUS_EXIT_CODES: &str = "Exit codes:\n  0    the build worked, or (without `--wait`) the design system exists\n  1    the build failed\n  3    the design system or its workspace was not found, or the name matches more than 1\n  4    someone else published the design system while this waited\n  124  the wait timed out";
+const BUILD_STATUS_EXIT_CODES: &str = "Exit codes:\n  0    the build worked, or (without `--wait`) the design system exists\n  1    the build failed\n  2    the command could not run. For example, you are not signed in or the server cannot be reached. The reason is on stderr\n  3    the design system or its workspace was not found, or the name matches more than 1\n  4    someone else published the design system while this waited\n  124  the wait timed out";
 
 /// Flags for `design-system rebuild` and its hidden older name `live build`.
 #[derive(Args)]
@@ -1194,7 +1194,7 @@ enum WorkspaceCmd {
 enum ProjectCmd {
     /// Create a project in a workspace.
     ///
-    /// The project starts with 1 empty frame, `Initial State`.
+    /// The project starts with 1 empty state, `Initial State`.
     Create {
         /// Workspace, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long)]
@@ -1219,14 +1219,14 @@ enum ProjectCmd {
         #[arg(long, value_parser = ["react", "vue"])]
         framework: Option<String>,
     },
-    /// Import a project folder as a new project. Brings its frames,
+    /// Import a project folder as a new project. Brings its states,
     /// transitions, sticky notes and comments. The folder does not change.
     Import {
         /// The project folder: the one with `project.json` in it.
         folder: PathBuf,
-        /// Workspace slug or id.
+        /// Workspace, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long)]
-        workspace: String,
+        workspace: Option<String>,
         /// Design system slug or id. It must use the project's framework.
         #[arg(long = "design-system")]
         design_system: String,
@@ -1273,16 +1273,20 @@ enum ProjectCmd {
         #[arg(long)]
         yes: bool,
     },
-    /// List the projects in Trash.
+    /// List the projects and component edits in Trash.
     Trash {
-        /// Show 1 workspace. Slug or id.
+        /// Show 1 workspace. Slug or ID.
         #[arg(long)]
         workspace: Option<String>,
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
     },
-    /// Restore a project from Trash.
+    /// Restore a project or component edit from Trash.
     Restore {
-        /// Project id, from `statecraft project trash`.
-        id: String,
+        /// The project, as `workspace/project`, its name, or its ID from
+        /// `statecraft project trash`.
+        project: String,
     },
     /// Show errors Statecraft has seen in this project's states. Does not run a check.
     ///
@@ -1297,7 +1301,7 @@ enum ProjectCmd {
     /// times out.
     #[command(
         alias = "status",
-        after_help = "Exit codes:\n  0    no state has a stored error\n  1    at least 1 state has a stored error\n  3    the project or state was not found, or more than 1 state has that name\n  124  the wait timed out (with `--wait`)"
+        after_help = "Exit codes:\n  0    no state has a stored error\n  1    at least 1 state has a stored error\n  2    the command could not run. For example, you are not signed in or the server cannot be reached. The reason is on stderr\n  3    the project or state was not found, or more than 1 state has that name\n  124  the wait timed out (with `--wait`)"
     )]
     Errors {
         /// The project, as `workspace/project` or its ID. The project name
@@ -1334,7 +1338,7 @@ enum ProjectCmd {
     ///
     /// Needs the design system built on this computer. If the check cannot
     /// find a build, run `statecraft design-system rebuild <workspace/name> --wait`.
-    #[command(after_help = "Exit codes:\n  0  every state rendered\n  1  at least 1 state failed to render\n  2  the states could not be rendered (the reason is on stderr). Stored errors are still shown.\n  3  the project was not found")]
+    #[command(after_help = "Exit codes:\n  0    every state rendered\n  1    at least 1 state failed to render\n  2    the states could not be rendered. For example, you are not signed in or there is no build. The reason is on stderr\n  3    the project was not found")]
     Check {
         /// The project, as `workspace/project` or its ID. The project name
         /// alone works when you belong to 1 workspace.
@@ -1989,7 +1993,16 @@ async fn main() -> Result<()> {
 
     set_non_interactive(cli.non_interactive);
     ensure_cli_session(&cli.command).await;
-    run(cli.command).await.map_err(friendly_auth_error)
+    let failure_code = exit_code_when_command_fails(&cli.command);
+    match run(cli.command).await.map_err(friendly_auth_error) {
+        Err(err) if failure_code.is_some() => {
+            // The same text `main` prints for an error, with the command's
+            // documented code in place of 1.
+            eprintln!("Error: {err:?}");
+            std::process::exit(failure_code.unwrap_or(1));
+        }
+        other => other,
+    }
 }
 
 /// Give this machine's CLI a session of its own, once, if the desktop app has
@@ -2172,7 +2185,8 @@ async fn run(command: Cmd) -> Result<()> {
                 .await
             }
             ProjectCmd::Import { folder, workspace, design_system, name } => {
-                cmd_project_import(&folder, &workspace, &design_system, name.as_deref()).await
+                cmd_project_import(&folder, workspace.as_deref(), &design_system, name.as_deref())
+                    .await
             }
             ProjectCmd::List { workspace, json } => {
                 cmd_project_list(workspace.as_deref(), json).await
@@ -2194,8 +2208,10 @@ async fn run(command: Cmd) -> Result<()> {
                 .await
             }
             ProjectCmd::Rm { project, yes } => cmd_project_rm(&project, yes).await,
-            ProjectCmd::Trash { workspace } => cmd_project_trash(workspace.as_deref()).await,
-            ProjectCmd::Restore { id } => cmd_project_restore(&id).await,
+            ProjectCmd::Trash { workspace, json } => {
+                cmd_project_trash(workspace.as_deref(), json).await
+            }
+            ProjectCmd::Restore { project } => cmd_project_restore(&project).await,
             ProjectCmd::Errors {
                 project,
                 state,
@@ -5123,7 +5139,7 @@ async fn cmd_project_create(
 
 async fn cmd_project_import(
     folder: &Path,
-    workspace_ref: &str,
+    workspace_ref: Option<&str>,
     design_system_ref: &str,
     name: Option<&str>,
 ) -> Result<()> {
@@ -5134,7 +5150,7 @@ async fn cmd_project_import(
         bail!("--name cannot be empty");
     }
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace_ref).await?;
+    let ws = resolve_workspace_for_create(&client, workspace_ref).await?;
     let ds = resolve_design_system_row(&client, &ws.id, design_system_ref).await?;
     let ds_framework = ds.framework.as_deref().unwrap_or("react");
     if ds_framework != project.framework {
@@ -5166,13 +5182,13 @@ async fn cmd_project_import(
         }
     }
     println!(
-        "Imported \"{name}\" with {} frames as {}/{}.",
+        "Imported \"{name}\" with {} states as {}/{}.",
         project.frames, ws.slug, created.slug
     );
     if !project.missing.is_empty() {
-        println!("These frame files were missing: {}.", project.missing.join(", "));
+        println!("These state files were missing: {}.", project.missing.join(", "));
     }
-    println!("Saved versions, images and frame positions do not come across.");
+    println!("Saved versions, images and state positions do not come across.");
     if in_use {
         println!(
             "The new project has its own folder. {} still belongs to another project. If you \
@@ -5331,27 +5347,202 @@ async fn cmd_project_rm(project_ref: &str, yes: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_project_trash(workspace_ref: Option<&str>) -> Result<()> {
-    let client = signed_in_client()?;
-    let workspaces = match workspace_ref {
-        Some(hint) => vec![resolve_workspace_summary(&client, hint).await?],
-        None => client.list_my_workspaces().await?,
-    };
-    let mut found = false;
-    for ws in &workspaces {
-        for p in client.list_trash(&ws.id).await? {
-            found = true;
-            println!("{}  {}  {}", p.id, ws.slug, p.name);
+/// A project or component edit in Trash, as `project trash` shows it.
+#[derive(Debug, Clone)]
+struct TrashRow {
+    id: String,
+    workspace_id: String,
+    workspace_slug: String,
+    name: String,
+    /// Set for a component edit: the slug of the design system it changes,
+    /// or its ID when the slug cannot be read.
+    design_system: Option<String>,
+    trashed_at: f64,
+    trashed_by: Option<String>,
+}
+
+impl TrashRow {
+    fn kind(&self) -> &'static str {
+        if self.design_system.is_some() { "component_edit" } else { "project" }
+    }
+
+    fn kind_text(&self) -> String {
+        match &self.design_system {
+            Some(ds) => format!("Component edit ({ds})"),
+            None => "Project".to_string(),
         }
     }
-    if !found {
+}
+
+/// Everything in Trash in the given workspace, or in all of the user's
+/// workspaces.
+async fn load_trash_rows(
+    client: &ConvexHttpClient,
+    workspace_ref: Option<&str>,
+) -> Result<Vec<TrashRow>> {
+    let workspaces = match workspace_ref {
+        Some(hint) => vec![resolve_workspace_summary(client, hint).await?],
+        None => client.list_my_workspaces().await?,
+    };
+    let mut rows = Vec::new();
+    for ws in &workspaces {
+        let trashed = client.list_trash(&ws.id).await?;
+        // Design system slugs, read only when there is a component edit.
+        let design_systems = if trashed.iter().any(|p| p.edits_design_system.is_some()) {
+            client.list_design_systems_for_workspace(&ws.id).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for p in trashed {
+            let design_system = p.edits_design_system.map(|id| {
+                design_systems
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.slug.clone())
+                    .unwrap_or(id)
+            });
+            rows.push(TrashRow {
+                id: p.id,
+                workspace_id: ws.id.clone(),
+                workspace_slug: ws.slug.clone(),
+                name: p.name,
+                design_system,
+                trashed_at: p.trashed_at,
+                trashed_by: p.trashed_by.filter(|b| !b.trim().is_empty()),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// The `project trash --json` array.
+fn trash_json(rows: &[TrashRow]) -> serde_json::Value {
+    rows.iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "workspace": r.workspace_slug,
+                "name": r.name,
+                "kind": r.kind(),
+                "designSystem": r.design_system,
+                "trashedAt": r.trashed_at.round() as u64,
+                "trashedBy": r.trashed_by,
+            })
+        })
+        .collect()
+}
+
+/// The `project trash` table, with a header row.
+fn trash_table(rows: &[TrashRow], now_ms: f64) -> String {
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|r| {
+            [
+                r.id.clone(),
+                r.workspace_slug.clone(),
+                r.name.clone(),
+                r.kind_text(),
+                if r.trashed_at > 0.0 {
+                    format_age_ms(now_ms - r.trashed_at)
+                } else {
+                    "-".to_string()
+                },
+                r.trashed_by.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    let header = ["ID", "Workspace", "Name", "Type", "Deleted", "By"].map(str::to_string);
+    let mut widths = header.clone().map(|h| h.len());
+    for row in &cells {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in std::iter::once(&header).chain(&cells) {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, w)| format!("{cell:<w$}"))
+            .collect();
+        out.push_str(line.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+async fn cmd_project_trash(workspace_ref: Option<&str>, json: bool) -> Result<()> {
+    let client = signed_in_client()?;
+    let rows = load_trash_rows(&client, workspace_ref).await?;
+    if json {
+        println!("{}", trash_json(&rows));
+    } else if rows.is_empty() {
         println!("There is nothing in Trash.");
+    } else {
+        print!("{}", trash_table(&rows, now_ms()));
     }
     Ok(())
 }
 
-async fn cmd_project_restore(id: &str) -> Result<()> {
-    let result = signed_in_client()?.restore_project(id).await?;
+/// What a `project restore` argument matches in Trash.
+#[derive(Debug)]
+enum TrashMatch {
+    One(TrashRow),
+    Many(Vec<TrashRow>),
+    None,
+}
+
+/// Find `hint` in Trash. It can be an ID, `workspace/project` or a name.
+/// Trash keeps the name, not the slug, so a project matches by its name or
+/// by the slug made from its name.
+fn match_trash(rows: &[TrashRow], hint: &str) -> TrashMatch {
+    let hint = hint.trim();
+    if let Some(r) = rows.iter().find(|r| r.id == hint) {
+        return TrashMatch::One(r.clone());
+    }
+    let names_match = |row: &TrashRow, given: &str| {
+        row.name.trim().eq_ignore_ascii_case(given)
+            || statecraft_sync_core::serializer::slugify(&row.name) == given.to_ascii_lowercase()
+    };
+    let mut found: Vec<TrashRow> = match parse_workspace_ref(hint) {
+        WorkspaceRef::Full { workspace, name } => rows
+            .iter()
+            .filter(|r| r.workspace_slug == workspace || r.workspace_id == workspace)
+            .filter(|r| names_match(r, name))
+            .cloned()
+            .collect(),
+        WorkspaceRef::Bare(name) => rows.iter().filter(|r| names_match(r, name)).cloned().collect(),
+    };
+    match found.len() {
+        0 => TrashMatch::None,
+        1 => TrashMatch::One(found.remove(0)),
+        _ => TrashMatch::Many(found),
+    }
+}
+
+async fn cmd_project_restore(hint: &str) -> Result<()> {
+    let client = signed_in_client()?;
+    let rows = load_trash_rows(&client, None).await?;
+    let row = match match_trash(&rows, hint) {
+        TrashMatch::One(row) => row,
+        TrashMatch::Many(rows) => {
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|r| format!("  {}  {}/{}  {}", r.id, r.workspace_slug, r.name, r.kind_text()))
+                .collect();
+            bail!(
+                "More than 1 item in Trash matches '{}'. Give the ID of the one to restore:\n{}",
+                hint.trim(),
+                lines.join("\n")
+            );
+        }
+        TrashMatch::None => bail!(
+            "Nothing in Trash matches '{}'. Run `statecraft project trash` to see what is in \
+             Trash, then give its ID or its `workspace/project` name.",
+            hint.trim()
+        ),
+    };
+    let result = client.restore_project(&row.id).await?;
     if let Some(name) = result.blocked.first() {
         bail!(
             "\"{name}\" already has a pending edit. Revert or hand off that edit, then restore \
@@ -5364,7 +5555,7 @@ async fn cmd_project_restore(id: &str) -> Result<()> {
     if result.restored == 0.0 {
         bail!("This project is not in Trash.");
     }
-    println!("Project restored.");
+    println!("Restored \"{}\" in {}.", row.name, row.workspace_slug);
     Ok(())
 }
 
@@ -5374,6 +5565,9 @@ async fn cmd_project_restore(id: &str) -> Result<()> {
 enum ErrorsExit {
     Clean,
     HasErrors,
+    /// Not signed in, the server cannot be reached, or another failure that
+    /// stops the command from reading the errors.
+    CannotCheck,
     NotFound,
     TimedOut,
 }
@@ -5383,6 +5577,7 @@ impl ErrorsExit {
         match self {
             ErrorsExit::Clean => 0,
             ErrorsExit::HasErrors => 1,
+            ErrorsExit::CannotCheck => 2,
             ErrorsExit::NotFound => 3,
             ErrorsExit::TimedOut => 124,
         }
@@ -5392,6 +5587,26 @@ impl ErrorsExit {
 /// `project check` exits with this when it cannot render the states.
 const PROJECT_CHECK_UNAVAILABLE: i32 = 2;
 
+/// The exit code for a command that failed before it could give its answer,
+/// for example because the user is not signed in or the server cannot be
+/// reached. `None` for commands that do not document their exit codes, which
+/// exit 1.
+///
+/// The commands listed here use 1 for an answer, such as "a state has an
+/// error" or "the build failed". A sign-in failure that also exited 1 would
+/// look like that answer to a script.
+fn exit_code_when_command_fails(command: &Cmd) -> Option<i32> {
+    match command {
+        Cmd::Project { command: ProjectCmd::Errors { .. } } => Some(ErrorsExit::CannotCheck.code()),
+        Cmd::Project { command: ProjectCmd::Check { .. } } => Some(PROJECT_CHECK_UNAVAILABLE),
+        Cmd::DesignSystem {
+            command: DesignSystemCmd::Rebuild(_) | DesignSystemCmd::Status(_),
+        }
+        | Cmd::Live { command: LiveCmd::Build(_) | LiveCmd::Status(_) } => Some(2),
+        _ => None,
+    }
+}
+
 /// The `--json` record for a project that could not be found.
 fn project_not_found_record(project_ref: &str, reason: &str) -> serde_json::Value {
     serde_json::json!({
@@ -5399,6 +5614,37 @@ fn project_not_found_record(project_ref: &str, reason: &str) -> serde_json::Valu
         "outcome": "not_found",
         "reason": reason,
     })
+}
+
+/// The `--json` record for `project errors` and `project check` when they
+/// cannot read from the server.
+fn project_unavailable_record(project_ref: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "outcome": "unavailable",
+        "reason": reason,
+    })
+}
+
+/// Print why the command cannot run and exit 2. With `--json`, the reason is
+/// in a record on stdout.
+fn exit_unavailable(project_ref: &str, reason: &str, json: bool) -> ! {
+    if json {
+        println!("{}", project_unavailable_record(project_ref, reason));
+    } else {
+        eprintln!("{reason}");
+    }
+    std::process::exit(ErrorsExit::CannotCheck.code());
+}
+
+/// A signed-in client, or exit 2 with the reason. `project errors` and
+/// `project check` use 1 for "a state has an error", so a sign-in failure
+/// must not exit 1.
+fn signed_in_client_or_exit(project_ref: &str, json: bool) -> ConvexHttpClient {
+    match signed_in_client() {
+        Ok(client) => client,
+        Err(err) => exit_unavailable(project_ref, &format!("{err:#}"), json),
+    }
 }
 
 /// Find the project, or say it was not found and exit 3. `project errors` and
@@ -5411,13 +5657,23 @@ async fn resolve_project_or_exit(
 ) -> ProjectSummary {
     match resolve_project_summary(client, project_ref).await {
         Ok(p) => p,
-        Err(err) => {
+        Err(err) if err.downcast_ref::<NotFound>().is_some() => {
             if json {
                 println!("{}", project_not_found_record(project_ref, &err.to_string()));
             } else {
                 eprintln!("{err}");
             }
             std::process::exit(ErrorsExit::NotFound.code());
+        }
+        // The list of projects could not be read, so whether the project
+        // exists is not known.
+        Err(err) => {
+            let err = friendly_auth_error(err);
+            let reason = format!(
+                "Could not read your projects from the server: {err:#}\n\
+                 Check that this computer can reach the server, then try again."
+            );
+            exit_unavailable(project_ref, &reason, json)
         }
     }
 }
@@ -5649,7 +5905,7 @@ async fn cmd_project_errors(
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    let client = signed_in_client()?;
+    let client = signed_in_client_or_exit(project_ref, json);
     let project = resolve_project_or_exit(&client, project_ref, json).await;
 
     let chosen: Option<(String, Option<StateLabel>)> = match state_filter {
@@ -5945,7 +6201,7 @@ fn project_check_stored_text(
 async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
     use statecraft_sync_core::render_check::{self, Outcome, StateToCheck};
 
-    let client = signed_in_client()?;
+    let client = signed_in_client_or_exit(project_ref, json);
     let project = resolve_project_or_exit(&client, project_ref, json).await;
 
     // Read first, so they are shown even when the render cannot run.
@@ -9625,10 +9881,11 @@ async fn resolve_project_summary(
                     return Ok(p.clone());
                 }
             }
-            anyhow::bail!(
+            return Err(NotFound(format!(
                 "Project '{hint}' not found. Give it as `workspace/project` or an ID. \
                  Run `statecraft project list` to see your projects."
-            );
+            ))
+            .into());
         }
         WorkspaceRef::Bare(name) => name,
     };
@@ -13596,6 +13853,7 @@ mod tests {
         for (exit, words) in [
             (ErrorsExit::Clean, "no state has a stored error"),
             (ErrorsExit::HasErrors, "at least 1 state has a stored error"),
+            (ErrorsExit::CannotCheck, "the command could not run"),
             (ErrorsExit::NotFound, "the project or state was not found"),
             (ErrorsExit::TimedOut, "the wait timed out"),
         ] {
@@ -13659,12 +13917,43 @@ mod tests {
         assert!(!timeout.to_lowercase().contains("build"), "{timeout}");
     }
 
+    /// Every command that lists its exit codes gives the code it uses when it
+    /// cannot run, such as when signed out, and that code is not 1.
+    #[test]
+    fn documented_exit_codes_include_the_code_for_a_failed_run() {
+        let cases: [(&[&str], &str); 6] = [
+            (&["project", "errors", "a/b"], "2    the command could not run"),
+            (&["project", "check", "a/b"], "2    the states could not be rendered"),
+            (&["design-system", "rebuild", "a/b"], "2    the command could not run"),
+            (&["design-system", "status", "a/b"], "2    the command could not run"),
+            (&["live", "build", "a/b"], "2    the command could not run"),
+            (&["live", "status", "a/b"], "2    the command could not run"),
+        ];
+        for (args, line) in cases {
+            let mut argv = vec!["statecraft"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(exit_code_when_command_fails(&cli.command), Some(2), "{args:?}");
+
+            let mut cmd = <Cli as clap::CommandFactory>::command();
+            let help = cmd
+                .find_subcommand_mut(args[0])
+                .and_then(|c| c.find_subcommand_mut(args[1]))
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            assert!(help.contains(line), "{args:?} help is missing `{line}`:\n{help}");
+        }
+        let cli = Cli::try_parse_from(["statecraft", "project", "list"]).unwrap();
+        assert_eq!(exit_code_when_command_fails(&cli.command), None);
+    }
+
     /// When the states cannot be rendered, for example with no sync folder,
     /// `project check` still shows the stored errors and exits 2.
     #[test]
     fn project_check_shows_stored_errors_when_it_cannot_render() {
         assert_eq!(PROJECT_CHECK_UNAVAILABLE, 2);
-        assert!(project_long_help("check").contains("2  the states could not be rendered"));
+        assert!(project_long_help("check").contains("2    the states could not be rendered"));
 
         let rows = vec![stored_row("k57abc", None, Some("useTheme must be used inside ThemeProvider"))];
         let stored = stored_errors_json(Some(&rows), None);

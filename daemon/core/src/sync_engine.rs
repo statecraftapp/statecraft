@@ -748,7 +748,7 @@ impl SyncEngine {
         }
 
         if reading.edits.is_empty() {
-            project_files::settle(record, reading, &[]);
+            project_files::settle(record, reading, &[], None);
             self.send_failures.store(0, Ordering::Relaxed);
         } else {
             self.last_activity.store(epoch_ms(), Ordering::Relaxed);
@@ -756,7 +756,7 @@ impl SyncEngine {
             write_matched(&self.project_folder, record)?;
             match send_edits(&self.client, &self.project_id, &reading.edits, generation.as_deref()).await {
                 Ok((statuses, has)) => {
-                    project_files::settle(record, reading, &statuses);
+                    project_files::settle(record, reading, &statuses, Some(&has));
                     write_matched(&self.project_folder, record)?;
                     self.send_failures.store(0, Ordering::Relaxed);
                     files.waiting_for = Some(has);
@@ -1122,7 +1122,10 @@ impl SyncEngine {
         let states = self.project_folder.join("states");
         lock_recover(&self.missing)
             .iter()
-            .filter(|(_, (file, _))| !states.join(file).exists())
+            .filter(|(_, (file, _))| {
+                let path = states.join(file);
+                !path.exists() && !project_files::in_icloud_only(&path)
+            })
             .map(|(id, (_, since))| (id.clone(), since.elapsed()))
             .collect()
     }

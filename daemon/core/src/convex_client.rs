@@ -3539,6 +3539,15 @@ pub struct TrashedProject {
     #[serde(rename = "_id")]
     pub id: String,
     pub name: String,
+    /// When it moved to Trash, in milliseconds since 1970.
+    #[serde(rename = "trashedAt", default)]
+    pub trashed_at: f64,
+    /// The name or email of the person who moved it to Trash.
+    #[serde(rename = "trashedBy", default)]
+    pub trashed_by: Option<String>,
+    /// Set for a component edit: the ID of the design system it changes.
+    #[serde(rename = "editsDesignSystem", default)]
+    pub edits_design_system: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

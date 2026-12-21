@@ -24,12 +24,37 @@ import type {
   SetupCommandTarget,
 } from './desktopTypes'
 
+/**
+ * Thrown when the Mac app does not have a command the editor calls. The editor
+ * comes from the server, so a server on version 3 can run inside a Mac app on
+ * version 2, which lacks the newer commands.
+ */
+export class DesktopAppOutdatedError extends Error {
+  constructor(cmd: string) {
+    super('Update the Statecraft Mac app to version 3 to do this.')
+    this.name = 'DesktopAppOutdatedError'
+    this.command = cmd
+  }
+  readonly command: string
+}
+
+/** True when Tauri refused `cmd` because the app does not have it. */
+function isMissingCommand(err: unknown, cmd: string): boolean {
+  const text = typeof err === 'string' ? err : err instanceof Error ? err.message : ''
+  return text.includes(cmd) && /not found/i.test(text)
+}
+
 async function tauriInvoke<T>(
   cmd: string,
   args?: Record<string, unknown>,
 ): Promise<T> {
   const { invoke } = await import('@tauri-apps/api/core')
-  return invoke<T>(cmd, args)
+  try {
+    return await invoke<T>(cmd, args)
+  } catch (err) {
+    if (isMissingCommand(err, cmd)) throw new DesktopAppOutdatedError(cmd)
+    throw err
+  }
 }
 
 async function tauriListen<T>(

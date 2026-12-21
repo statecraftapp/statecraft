@@ -134,18 +134,22 @@ test('a journey survey handed to a coding agent keeps 1 agent session for its pi
     })) as { childRunIds: string[] };
     assert.equal(childRunIds.length, 2);
     const [first, second] = childRunIds;
+    // The agent builds picks 1 at a time, so the worker claims only the
+    // oldest. The other waits unclaimed and holds no worker slot.
     await claimQueued();
+    assert.ok(runTokens.has(first));
+    assert.ok(!runTokens.has(second));
 
     // Each picked journey uses the survey's handoff, and the CLI starts the
     // agent on the survey's run.
+    assert.deepEqual(
+      await client.query(anyApi.localAgentTasks.workerHandoff, { serviceToken: tokenFor(first), runId: first }),
+      await client.query(anyApi.localAgentTasks.workerHandoff, {
+        serviceToken: tokenFor(surveyId),
+        runId: surveyId,
+      }),
+    );
     for (const child of childRunIds) {
-      assert.deepEqual(
-        await client.query(anyApi.localAgentTasks.workerHandoff, { serviceToken: tokenFor(child), runId: child }),
-        (await client.query(anyApi.localAgentTasks.workerHandoff, {
-          serviceToken: tokenFor(surveyId),
-          runId: surveyId,
-        })),
-      );
       assert.deepEqual(await client.query(anyApi.localAgentTasks.handoffRunFor, { runId: child }), {
         runId: surveyId,
         agentName: 'Claude Code',
@@ -153,16 +157,25 @@ test('a journey survey handed to a coding agent keeps 1 agent session for its pi
     }
     assert.equal(await client.query(anyApi.localAgentTasks.handoffRunFor, { runId: keyRun }), null);
 
-    // The survey is `done`, but its agent has work while a pick builds. It
-    // reads the builds oldest first, and the later one knows it is queued.
+    // The survey is `done`, but its agent has work while a pick builds.
     const firstTask = await publish(first, 'Build Checkout');
-    const secondTask = await publish(second, 'Build Sign in');
     const view = await agentTask();
     assert.equal(view.state, 'task');
     assert.equal(view.taskId, firstTask);
     assert.equal((await poll(first, firstTask)).queuedBehind, false);
-    assert.equal((await poll(second, secondTask)).queuedBehind, true);
 
+    const newProject = async (name: string) => {
+      const projectId = await client.mutation<any>(anyApi.projects.create, {
+        workspaceId,
+        name,
+        goal: 'Pay',
+        description: `${name} flow`,
+        designSystemId,
+        body: JSON.stringify({ states: [], transitions: [] }),
+      });
+      return typeof projectId === 'string' ? projectId : (projectId._id ?? projectId.projectId);
+    };
+    // The worker ends the task, leaves the run idle and releases its token.
     const finish = async (child: string, task: string) => {
       await client.mutation(anyApi.localAgentTasks.workerEndTask, {
         serviceToken: tokenFor(child),
@@ -171,8 +184,15 @@ test('a journey survey handed to a coding agent keeps 1 agent session for its pi
       });
       await workerUpdate(child, { status: 'building' });
       await workerUpdate(child, { status: 'idle' });
+      await client.mutation(anyApi.serviceTokens.releaseRunToken, { serviceToken: tokenFor(child) });
+      runTokens.delete(child);
     };
+    await workerUpdate(first, { projectId: await newProject('Checkout') });
     await finish(first, firstTask);
+
+    // The next pick is claimed once the first has built.
+    await claimQueued();
+    const secondTask = await publish(second, 'Build Sign in');
     const next = await agentTask();
     assert.equal(next.state, 'task');
     assert.equal(next.taskId, secondTask);
@@ -184,45 +204,39 @@ test('a journey survey handed to a coding agent keeps 1 agent session for its pi
     });
     assert.equal(stopped.workOpen, true);
     assert.equal((await poll(second, secondTask)).agentError, 'Stopped by the user.');
+    await workerUpdate(second, { projectId: await newProject('Sign in') });
     await finish(second, secondTask);
 
     // A refinement clears the last agent's error, so the worker waits for
     // the new agent instead of failing the run straight away.
-    const projectId = await client.mutation<any>(anyApi.projects.create, {
-      workspaceId,
-      name: 'Checkout',
-      goal: 'Pay',
-      description: 'Checkout flow',
-      designSystemId,
-      body: JSON.stringify({ states: [], transitions: [] }),
-    });
-    await workerUpdate(first, {
-      projectId: typeof projectId === 'string' ? projectId : (projectId._id ?? projectId.projectId),
-    });
     await client.mutation(anyApi.journeyImports.submitRefinement, { runId: first, text: 'Add an error state.' });
+    await claimQueued();
     const refineTask = await publish(first, 'Refine Checkout');
     assert.equal((await poll(first, refineTask)).agentError, null);
     assert.equal((await agentTask()).taskId, refineTask);
 
-    // Once every pick has built, the agent is told to stop.
-    await finish(first, refineTask);
-    assert.equal((await agentTask()).state, 'stop');
+    // While 1 pick is being refined, a refinement of the other waits unclaimed.
+    await client.mutation(anyApi.journeyImports.submitRefinement, { runId: second, text: 'Add a help link.' });
+    await claimQueued();
+    assert.ok(!runTokens.has(second));
 
-    // A run that fails with its task still open does not hold up the task
-    // queued behind it.
-    const stuckTask = await publish(first, 'Rebuild Checkout');
-    const waitingTask = await publish(second, 'Rebuild Sign in');
-    assert.equal((await poll(second, waitingTask)).queuedBehind, true);
+    // A run that fails with its task still open does not hold up the next
+    // pick, or the task the agent reads next.
     await client.mutation(anyApi.workerSession.failRun, {
       serviceToken,
       runId: first,
       reason: 'Timed out.',
     });
-    // The worker's pickup clock for the waiting task now runs.
+    await claimQueued();
+    const waitingTask = await publish(second, 'Refine Sign in');
     assert.equal((await poll(second, waitingTask)).queuedBehind, false);
-    // Every pick has built by now, so the agent is told to stop, and it is
-    // never handed the failed run's task.
-    assert.notEqual((await agentTask()).taskId, stuckTask);
+    const afterFail = await agentTask();
+    assert.notEqual(afterFail.taskId, refineTask);
+    assert.equal(afterFail.taskId, waitingTask);
+
+    // Once every pick has built, the agent is told to stop.
+    await finish(second, waitingTask);
+    assert.equal((await agentTask()).state, 'stop');
   } finally {
     await backend.close();
     for (const [key, value] of Object.entries(saved)) {

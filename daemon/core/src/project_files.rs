@@ -96,6 +96,11 @@ pub struct FrameFile {
     /// taken, so a restore brings back the same file.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
+    /// Sync is removing the file, because the frame is in Trash or was deleted.
+    /// If sync stops part of the way, the missing file is no delete by a person,
+    /// and the next pass tries again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub removing: bool,
     /// A person renamed the file, and the app does not have the new name yet.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub renamed: bool,
@@ -134,6 +139,20 @@ impl Matched {
         known
             .and_then(|b| StateVector::decode_v1(&b).ok())
             .is_some_and(|known| has_all(server, &known))
+    }
+
+    /// Add the changes in `more` to the folder's state vector. A larger state
+    /// vector only makes sync more careful: it removes fewer files after "delete
+    /// for good", and compares more files with a server restored from a backup.
+    fn add_changes(&mut self, more: StateVector) {
+        let mut known = self
+            .state_vector
+            .as_ref()
+            .and_then(|v| B64.decode(v).ok())
+            .and_then(|b| StateVector::decode_v1(&b).ok())
+            .unwrap_or_default();
+        known.merge(more);
+        self.state_vector = Some(B64.encode(known.encode_v1()));
     }
 
     pub fn file_of(&self, frame_id: &str) -> Option<&str> {
@@ -197,11 +216,29 @@ enum Look {
     Unreadable(String),
 }
 
+/// Did iCloud Drive move the file off this Mac? Before macOS 14, iCloud Drive
+/// replaces a file that it has not opened for some time with a small file
+/// called `.<name>.icloud`, in the same folder. From macOS 14 the file keeps its
+/// name, and reading it downloads it, so it is never missing.
+pub fn in_icloud_only(path: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
+    let stub = dir.join(format!(".{}.icloud", name.to_string_lossy()));
+    std::fs::symlink_metadata(stub).is_ok_and(|m| m.is_file())
+}
+
+const IN_ICLOUD_ONLY: &str =
+    "iCloud Drive moved it off this Mac. Open it in Finder to download it.";
+
 fn look(cache: &mut HashCache, folder: &Path, file: &str, known: Option<&str>) -> Look {
     let rel = format!("states/{file}");
     let meta = match std::fs::symlink_metadata(folder.join(&rel)) {
         Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Look::Missing,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if in_icloud_only(&folder.join(&rel)) {
+                return Look::Unreadable(IN_ICLOUD_ONLY.to_string());
+            }
+            return Look::Missing;
+        }
         Err(err) => return Look::Unreadable(err.to_string()),
     };
     let saved = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -636,12 +673,13 @@ pub fn read(
         match (seen, in_app) {
             (Look::Same, _) => {}
             (Look::Missing, Some(_)) => {
-                if known.raw.is_some() && !known.removed && !older {
+                if known.raw.is_some() && !known.removed && !known.removing && !older {
                     missing.push(id.clone());
                 }
             }
             (Look::Missing, None) if app.in_trash(id) => {
-                after.frames.get_mut(id).expect("cloned from record").removed = true;
+                let file = after.frames.get_mut(id).expect("cloned from record");
+                (file.removed, file.removing) = (true, false);
             }
             (Look::Missing, None) => {
                 after.frames.remove(id);
@@ -726,6 +764,7 @@ pub fn read(
                 raw: Some(raw),
                 code: Some(hash(code.as_bytes())),
                 removed: false,
+                removing: false,
                 renamed: false,
             },
         );
@@ -781,7 +820,13 @@ fn find_renamed(
     files: &BTreeSet<String>,
     cache: &mut HashCache,
 ) {
-    let gone = |f: &FrameFile| f.raw.is_some() && !f.removed && !files.contains(&f.file);
+    let gone = |f: &FrameFile| {
+        f.raw.is_some()
+            && !f.removed
+            && !f.removing
+            && !files.contains(&f.file)
+            && !in_icloud_only(&folder.join("states").join(&f.file))
+    };
     if !record.frames.values().any(gone) {
         return;
     }
@@ -868,8 +913,13 @@ fn order_edits(
 }
 
 /// Record that the server has answered. `statuses` has 1 for each edit.
-pub fn settle(record: &mut Matched, reading: Reading, statuses: &[String]) {
+/// `reply` is the server's state vector after the edits. The record gets the
+/// files' new hashes, so its state vector must name the changes that hold them.
+pub fn settle(record: &mut Matched, reading: Reading, statuses: &[String], reply: Option<&StateVector>) {
     let Reading { edits, mut after, .. } = reading;
+    if let Some(reply) = reply {
+        after.add_changes(reply.clone());
+    }
     for (edit, status) in edits.iter().zip(statuses) {
         let kept_app = status == "keptApp";
         match edit {
@@ -1112,6 +1162,9 @@ pub fn write(
     let app = App::of(doc);
     // With an older server, the folder counts as never matched.
     let older = is_older(doc, record, generation);
+    // Files get the app's code from here on, even if a later write fails, so
+    // the state vector must name the changes that hold it.
+    record.add_changes(doc.transact().state_vector());
     // Frames added from new files. Their files are on disk already, and the
     // next read sends them again with the same IDs.
     let adding: HashSet<String> = record.adding.values().cloned().collect();
@@ -1147,12 +1200,32 @@ pub fn write(
         }
     }
     let (ids, files): (Vec<_>, Vec<_>) = unchanged.into_iter().unzip();
-    let (removed, error) = remove_unchanged(folder, &files);
-    failed = failed.or(error);
-    gone.extend(ids.into_iter().zip(removed).filter(|(_, removed)| *removed).map(|(id, _)| id));
+    let set_removing = |record: &mut Matched, on: bool| {
+        for id in &ids {
+            record.frames.get_mut(id).expect("taken from the record").removing = on;
+        }
+    };
+    // The record says which files are going before they go. If sync stops in
+    // the meantime, the missing files are not read as deleted by a person.
+    set_removing(record, true);
+    let saved = if ids.is_empty() { Ok(()) } else { crate::serializer::write_matched(folder, record) };
+    let removed = match saved {
+        Ok(()) => {
+            let (removed, error) = remove_unchanged(folder, &files);
+            failed = failed.or(error);
+            removed
+        }
+        Err(err) => {
+            failed.get_or_insert(err);
+            vec![false; ids.len()]
+        }
+    };
+    set_removing(record, false);
+    gone.extend(ids.iter().cloned().zip(removed).filter(|(_, removed)| *removed).map(|(id, _)| id));
     for id in gone {
         if app.in_trash(&id) {
-            record.frames.get_mut(&id).expect("taken from the record").removed = true;
+            let file = record.frames.get_mut(&id).expect("taken from the record");
+            (file.removed, file.removing) = (true, false);
         } else {
             record.frames.remove(&id);
         }
@@ -1185,7 +1258,7 @@ pub fn write(
         }
         // A matched file that is missing waits for the next read. Only a frame
         // that sync removed, or whose file it was told to forget, is written.
-        let matched = known.as_ref().is_some_and(|k| k.raw.is_some() && !k.removed);
+        let matched = known.as_ref().is_some_and(|k| k.raw.is_some() && !k.removed && !k.removing);
         if matches!(state, Look::Missing) && matched && !older {
             continue;
         }
@@ -1261,6 +1334,7 @@ pub fn write(
                 raw: Some(code_hash.clone()),
                 code: Some(code_hash),
                 removed: false,
+                removing: false,
                 renamed: false,
             },
         );
@@ -1781,7 +1855,7 @@ mod tests {
         fn offline(&mut self) -> Vec<Edit> {
             let reading = self.read().unwrap();
             if reading.edits.is_empty() {
-                settle(self.record.as_mut().unwrap(), reading, &[]);
+                settle(self.record.as_mut().unwrap(), reading, &[], None);
                 self.write();
                 return Vec::new();
             }
@@ -1804,7 +1878,7 @@ mod tests {
                 }
             }
             let answer: Vec<String> = answer.iter().map(|s| s.to_string()).collect();
-            settle(self.record.as_mut().unwrap(), reading, &answer);
+            settle(self.record.as_mut().unwrap(), reading, &answer, None);
             self.write();
             edits
         }
@@ -2049,7 +2123,7 @@ mod tests {
         let reading = p.read().unwrap();
         p.set_code("a", "ONE");
         p.save("states/cart.jsx", "TWO");
-        settle(p.record.as_mut().unwrap(), reading, &["applied".into()]);
+        settle(p.record.as_mut().unwrap(), reading, &["applied".into()], None);
         p.write();
         assert_eq!(p.file("states/cart.jsx").as_deref(), Some("TWO"));
         let edits = p.pass(&["applied"]);
@@ -2408,7 +2482,7 @@ mod tests {
         let states = p.dir.path().join("states");
         std::fs::rename(states.join("cart.jsx"), states.join("basket.jsx")).unwrap();
         p.set_code("a", "AAA2");
-        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()]);
+        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()], None);
         p.write();
         assert_eq!(p.files(), ["basket.jsx", "pay.jsx"]);
         let next = p.read().unwrap();
@@ -2428,7 +2502,7 @@ mod tests {
         let reading = p.read().unwrap();
         std::fs::remove_file(p.dir.path().join("states/cart.jsx")).unwrap();
         p.set_code("b", "BBB2");
-        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()]);
+        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()], None);
         p.write();
         assert_eq!(p.files(), ["pay.jsx"]);
         assert_eq!(p.read().unwrap().missing, ["a"]);
@@ -2476,5 +2550,100 @@ mod tests {
             ),
             "{edits:?}"
         );
+    }
+
+    /// The server applies a file's edit, and sync records the file's new hash
+    /// before the document gets the change. The folder's state vector must
+    /// still name the change, or a server restored to before it could let
+    /// "delete for good" remove the only copy.
+    #[test]
+    fn an_answered_edit_is_in_the_folder_state_vector() {
+        let mut p = Project::synced(&TWO);
+        let before = p.doc.transact().state_vector().encode_v1();
+        p.save("states/cart.jsx", "ONLY COPY");
+        let reading = p.read().unwrap();
+        // The server applies the edit and answers with its state vector. Sync
+        // records the answer, then stops before it writes the files.
+        p.set_code("a", "ONLY COPY");
+        let reply = p.doc.transact().state_vector();
+        settle(p.record.as_mut().unwrap(), reading, &["applied".to_string()], Some(&reply));
+        write_matched(p.dir.path(), p.record.as_ref().unwrap()).unwrap();
+        // The server is restored to before the edit, then the project is
+        // deleted for good.
+        let done = crate::folder_removal::remove_deleted(p.dir.path(), Some(&before)).unwrap();
+        assert!(matches!(done, crate::folder_removal::Removed::Left(_)), "{done:?}");
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("ONLY COPY"));
+    }
+
+    /// A write that fails part of the way still leaves files with the app's
+    /// newer code. The folder's state vector must name those changes.
+    #[test]
+    fn files_written_before_a_failure_are_in_the_folder_state_vector() {
+        let mut p = Project::synced(&TWO);
+        let before = p.doc.transact().state_vector().encode_v1();
+        p.set_code("a", "APP EDIT");
+        p.set_code("b", "BBB2");
+        block(&p, ".pay.jsx.tmp");
+        assert!(try_write(&mut p).is_err());
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("APP EDIT"));
+        let done = crate::folder_removal::remove_deleted(p.dir.path(), Some(&before)).unwrap();
+        assert!(matches!(done, crate::folder_removal::Removed::Left(_)), "{done:?}");
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("APP EDIT"));
+    }
+
+    /// Sync stops after it removes the file of a frame in Trash and before it
+    /// saves the record. Someone restores the frame before sync starts again.
+    /// The missing file is not a delete by a person.
+    #[test]
+    fn a_stop_while_a_frame_file_is_removed_is_not_a_delete() {
+        let mut p = Project::synced(&TWO);
+        write_matched(p.dir.path(), p.record.as_ref().unwrap()).unwrap();
+        trash(&p, "a");
+        p.write();
+        assert_eq!(p.files(), ["pay.jsx"]);
+        // Sync stops here. It starts again with the record on disk.
+        restore(&p, "a");
+        p.record = read_sync_state_manifest(p.dir.path()).unwrap().matched;
+        assert_eq!(p.read().unwrap().missing, Vec::<String>::new());
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("AAA"));
+        assert!(p.read().unwrap().missing.is_empty());
+    }
+
+    /// Sync stops after it records that it is removing the file of a frame in
+    /// Trash, and before the file goes. The next pass removes it.
+    #[test]
+    fn a_removal_that_did_not_finish_is_done_again() {
+        let mut p = Project::synced(&TWO);
+        trash(&p, "a");
+        p.write();
+        let mut stopped = p.record.clone().unwrap();
+        let cart = stopped.frames.get_mut("a").unwrap();
+        (cart.removed, cart.removing) = (false, true);
+        p.record = Some(stopped);
+        p.save("states/cart.jsx", "AAA");
+        assert!(p.read().unwrap().problems.is_empty());
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files(), ["pay.jsx"]);
+        assert!(p.record.as_ref().unwrap().frames["a"].removed);
+    }
+
+    /// Before macOS 14, iCloud Drive moves a file off the Mac and leaves
+    /// `.<name>.icloud` in its place. The frame stays, and the file is not
+    /// written again.
+    #[test]
+    fn a_file_that_icloud_moved_off_the_mac_is_not_a_delete() {
+        let mut p = Project::synced(&TWO);
+        let states = p.dir.path().join("states");
+        std::fs::rename(states.join("cart.jsx"), states.join(".cart.jsx.icloud")).unwrap();
+        let reading = p.read().unwrap();
+        assert!(reading.missing.is_empty(), "{:?}", reading.missing);
+        assert!(reading.problems.iter().any(|m| m.contains("iCloud")), "{:?}", reading.problems);
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.files(), ["pay.jsx"]);
+        // iCloud brings it back.
+        std::fs::rename(states.join(".cart.jsx.icloud"), states.join("cart.jsx")).unwrap();
+        assert_eq!(p.pass(&[]), []);
+        assert!(p.read().unwrap().problems.is_empty());
     }
 }

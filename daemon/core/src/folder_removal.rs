@@ -66,14 +66,15 @@ pub async fn remove_trashed(
     if reading.older {
         bail!("the server was restored from an older copy, so the files stay");
     }
-    let mut statuses = Vec::new();
+    let (mut statuses, mut reply) = (Vec::new(), None);
     if !reading.edits.is_empty() {
         // The IDs of new files must be on disk before the server has them.
         write_matched(folder, &record)?;
-        statuses = send_edits(client, project_id, &reading.edits, Some(&generation)).await?.0;
+        let (sent, has) = send_edits(client, project_id, &reading.edits, Some(&generation)).await?;
+        (statuses, reply) = (sent, Some(has));
     }
     let told = record.messages().len();
-    project_files::settle(&mut record, reading, &statuses);
+    project_files::settle(&mut record, reading, &statuses, reply.as_ref());
     for message in record.messages().iter().skip(told) {
         tracing::info!("[sync:{project_id}] {message}");
     }
@@ -182,7 +183,7 @@ mod tests {
         let reading =
             project_files::read(&doc, dir.path(), &mut record, &old, Some("g"), &mut cache).unwrap();
         let mut record = record.unwrap();
-        project_files::settle(&mut record, reading, &[]);
+        project_files::settle(&mut record, reading, &[], None);
         project_files::write(&doc, dir.path(), &mut record, Some("g"), &mut cache).unwrap();
         write_matched(dir.path(), &record).unwrap();
         std::fs::write(dir.path().join("_status.md"), "ok").unwrap();

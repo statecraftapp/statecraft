@@ -58,7 +58,7 @@ function message(err: unknown): string {
 }
 
 function Folders({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
-  const { all, offered, failed, refresh } = useProjectFolders()
+  const { all, offered, failed, outdatedApp, refresh } = useProjectFolders()
   const designSystems = useDesignSystemRows(workspaceId)
   const [picked, setPicked] = useState<{ path: string; project: ImportedProject } | null>(null)
   const [reading, setReading] = useState<string | null>(null)
@@ -127,7 +127,14 @@ function Folders({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
         />
       )}
       {problem && <Callout tone="error" size="sm" title={problem} onDismiss={() => setProblem(null)} />}
-      {failed && !all && (
+      {failed && !all && outdatedApp && (
+        <Callout
+          tone="error"
+          size="sm"
+          title="Update the Statecraft Mac app to version 3 to import project folders."
+        />
+      )}
+      {failed && !all && !outdatedApp && (
         <Callout
           tone="error"
           size="sm"

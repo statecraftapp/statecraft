@@ -7,7 +7,7 @@ import type { OnboardingDsChoice } from "../../store/projectContextValue";
 import { useErrorState } from "../../hooks/useErrorState";
 import { Button, FieldLabel, Modal, Row, Select, Stack, Text } from "../../ui";
 import { ErrorBanner } from "../ErrorBanner";
-import { isSelectableDesignSystem } from '../../adapters/designSystemVisibility';
+import { newProjectDesignSystemChoices } from '../../adapters/designSystemVisibility';
 
 interface Props {
   workspaceId: Id<"workspaces">;
@@ -32,26 +32,11 @@ export const OnboardingDesignSystemWindow: React.FC<Props> = ({
   const [picked, setSelected] = useState<string | null>(null);
   const err = useErrorState();
 
-  // "Your design systems" — only what the user actually created/imported.
-  // Excludes PR-review ephemerals, the project's current design system (at
-  // onboarding the auto-installed Plain HTML scratch baseline), and copies of
-  // built-in design systems. Oldest-first so a workspace's first DS stays on top.
-  //
-  // Installed clones are identified by the explicit `installedFromBuiltinKey`
-  // provenance field, not a name heuristic — an honest import literally named
-  // "Grommet" has no such key and stays under "Your design systems", whereas a
-  // gallery clone "Grommet (Jun 2026)" carries the key and is filtered out
-  // (issue #182).
+  // Every design system a person can choose in this workspace, except the one
+  // the project already uses. Oldest first, so the workspace's first design
+  // system stays on top.
   const yourDs = useMemo(
-    () =>
-      adapters
-        .filter(
-          (a) =>
-            isSelectableDesignSystem(a) &&
-            a.id !== activeAdapter.id &&
-            a.installedFromBuiltinKey === undefined,
-        )
-        .sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0)),
+    () => newProjectDesignSystemChoices(adapters, activeAdapter.id),
     [adapters, activeAdapter.id],
   );
   const newest = yourDs[yourDs.length - 1];
@@ -109,46 +94,51 @@ export const OnboardingDesignSystemWindow: React.FC<Props> = ({
       dismissable={false}
     >
       <Stack gap={4}>
-        <Text as="p" size="sm" tone="secondary" lineHeight="normal">
-          Choose a design system to pull components from, or start from scratch
-          with plain JSX. This is set when the project is created.
-        </Text>
+        {yourDs.length === 0 ? (
+          <Text as="p" size="sm" tone="secondary" lineHeight="normal">
+            This workspace has no other design systems. Import one from your
+            frontend, or start from scratch with plain JSX.
+          </Text>
+        ) : (
+          <>
+            <Text as="p" size="sm" tone="secondary" lineHeight="normal">
+              Choose a design system to pull components from, or start from
+              scratch with plain JSX. This is set when the project is created.
+            </Text>
 
-        {/* Design-system picker: one dropdown of the user's own systems,
-            applied with the button beside it. A
-            dropdown (vs. a long card list) keeps workspaces with many systems
-            manageable. */}
-        <Stack gap={2}>
-          <FieldLabel>Design system</FieldLabel>
-          <Row gap={2} align="stretch">
-            <Stack grow>
-              <Select
-                value={selected}
-                onChange={(e) => setSelected(e.target.value)}
-                disabled={busy}
-              >
-                <option value="">Select a design system…</option>
-                {yourDs.length > 0 && (
-                  <optgroup label="Your design systems">
-                    {yourDs.map((a) => (
-                      <option key={a.id} value={`adapter:${a.id}`}>
-                        {a.name}
-                        {(a.framework ?? "react") === "vue" ? " (Vue)" : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-              </Select>
+            {/* One dropdown of the workspace's design systems, applied with
+                the button beside it. */}
+            <Stack gap={2}>
+              <FieldLabel>Design system</FieldLabel>
+              <Row gap={2} align="stretch">
+                <Stack grow>
+                  <Select
+                    value={selected}
+                    onChange={(e) => setSelected(e.target.value)}
+                    disabled={busy}
+                  >
+                    <option value="">Select a design system…</option>
+                    <optgroup label="Your design systems">
+                      {yourDs.map((a) => (
+                        <option key={a.id} value={`adapter:${a.id}`}>
+                          {a.name}
+                          {(a.framework ?? "react") === "vue" ? " (Vue)" : ""}
+                        </option>
+                      ))}
+                    </optgroup>
+                  </Select>
+                </Stack>
+                <Button
+                  variant="primary"
+                  onClick={applySelected}
+                  disabled={busy || !selected}
+                >
+                  {busy ? "Applying…" : "Use"}
+                </Button>
+              </Row>
             </Stack>
-            <Button
-              variant="primary"
-              onClick={applySelected}
-              disabled={busy || !selected}
-            >
-              {busy ? "Applying…" : "Use"}
-            </Button>
-          </Row>
-        </Stack>
+          </>
+        )}
 
         {/* Alternative starting points. */}
         <Row gap={2} wrap>

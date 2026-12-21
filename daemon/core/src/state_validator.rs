@@ -150,7 +150,14 @@ async fn ensure_bundle_on_disk() -> Result<PathBuf> {
 /// Node couldn't run; [`Outcome::Ok`] with the errors list otherwise.
 /// An empty errors list inside `Ok` means "valid"; there is no separate
 /// `ok: bool` flag at the Rust level (we trust the JSON's `errors.is_empty()`).
+///
+/// Code that is empty or only whitespace is valid. A new project's first
+/// state has no code, and the editor shows it as an empty state. The Node
+/// parser would report "Unexpected token" for it.
 pub async fn validate_state(input: StateValidateInput<'_>) -> Outcome {
+    if input.code.trim().is_empty() {
+        return Outcome::Ok { errors: Vec::new() };
+    }
     match run_validator(input).await {
         Ok(errors) => Outcome::Ok { errors },
         Err(err) => Outcome::InfraError {
@@ -308,6 +315,28 @@ mod tests {
         match validate_state(input).await {
             Outcome::Ok { errors } => assert!(errors.is_empty(), "expected no errors, got {errors:?}"),
             Outcome::InfraError { reason } => panic!("infra failure — is `node` on PATH? {reason}"),
+        }
+    }
+
+    /// A new project's first state has no code. The editor shows it as an
+    /// empty state, so sync must not store a code error for it.
+    #[tokio::test]
+    async fn an_empty_state_has_no_errors() {
+        for framework in [Framework::React, Framework::Vue] {
+            for code in ["", "  \n\t\n"] {
+                let input = StateValidateInput {
+                    code,
+                    scope: &[],
+                    scope_namespaces: &[],
+                    framework,
+                };
+                match validate_state(input).await {
+                    Outcome::Ok { errors } => {
+                        assert!(errors.is_empty(), "{framework:?} {code:?}: {errors:?}")
+                    }
+                    Outcome::InfraError { reason } => panic!("infra failure: {reason}"),
+                }
+            }
         }
     }
 
