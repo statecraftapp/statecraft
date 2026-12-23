@@ -53,6 +53,7 @@ import * as lib_dsScope from "../lib/dsScope.js";
 import * as lib_figma from "../lib/figma.js";
 import * as lib_figmaAccess from "../lib/figmaAccess.js";
 import * as lib_folderRelay from "../lib/folderRelay.js";
+import * as lib_frameRestore from "../lib/frameRestore.js";
 import * as lib_frameVersions from "../lib/frameVersions.js";
 import * as lib_gitConnectionSecrets from "../lib/gitConnectionSecrets.js";
 import * as lib_gitCredential from "../lib/gitCredential.js";
@@ -191,6 +192,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/figma": lib_figma,
   "lib/figmaAccess": lib_figmaAccess,
   "lib/folderRelay": lib_folderRelay,
+  "lib/frameRestore": lib_frameRestore,
   "lib/frameVersions": lib_frameVersions,
   "lib/gitConnectionSecrets": lib_gitConnectionSecrets,
   "lib/gitCredential": lib_gitCredential,

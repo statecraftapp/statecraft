@@ -57,6 +57,7 @@ import type * as lib_dsScope from "../lib/dsScope.js";
 import type * as lib_figma from "../lib/figma.js";
 import type * as lib_figmaAccess from "../lib/figmaAccess.js";
 import type * as lib_folderRelay from "../lib/folderRelay.js";
+import type * as lib_frameRestore from "../lib/frameRestore.js";
 import type * as lib_frameVersions from "../lib/frameVersions.js";
 import type * as lib_gitConnectionSecrets from "../lib/gitConnectionSecrets.js";
 import type * as lib_gitCredential from "../lib/gitCredential.js";
@@ -202,6 +203,7 @@ declare const fullApi: ApiFromModules<{
   "lib/figma": typeof lib_figma;
   "lib/figmaAccess": typeof lib_figmaAccess;
   "lib/folderRelay": typeof lib_folderRelay;
+  "lib/frameRestore": typeof lib_frameRestore;
   "lib/frameVersions": typeof lib_frameVersions;
   "lib/gitConnectionSecrets": typeof lib_gitConnectionSecrets;
   "lib/gitCredential": typeof lib_gitCredential;

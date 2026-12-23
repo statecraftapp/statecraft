@@ -129,7 +129,7 @@ jobs:
 
   macos:
     name: Build macOS CLI + desktop app
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -179,8 +179,12 @@ jobs:
         env:
           STATECRAFT_VERSION: ${{ env.VERSION }}
         run: |
+          # The build machine is Intel, so `build:local` makes the Intel bundle.
+          # The Apple silicon bundle, which the desktop app ships, is built
+          # from it for arm64.
           npm run build:local
-          node scripts/local/build.mjs --from dist-local --out dist-local-darwin-x64 --os darwin --cpu x64
+          mv dist-local dist-local-darwin-x64
+          node scripts/local/build.mjs --from dist-local-darwin-x64 --out dist-local --os darwin --cpu arm64
           node scripts/local/fetch-node.mjs --platform darwin-arm64
 
       - name: Build macOS CLI binaries
