@@ -25,7 +25,7 @@ use statecraft_sync_core::importer::bundler::{
 };
 use statecraft_sync_core::importer::uploader::check_bundle_asset_count;
 use statecraft_sync_core::importer::{BuildWarning, ImportError};
-use statecraft_sync_core::live_source::build_loop::{max_mtime_under, write_build_marker};
+use statecraft_sync_core::live_source::build_loop::{source_stamp, write_build_marker};
 use statecraft_sync_core::live_source::init::{init_live, InitLiveArgs, ManifestSource};
 use statecraft_sync_core::live_source::manifest::{
     load_manifest, rewrite_import_seed_preamble, strip_ci_only_blocks, Manifest,
@@ -181,7 +181,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_local_design_systems",
             "title": "List local design systems",
-            "description": "List `kind: live` design systems registered on this machine (`live-sources.json`).",
+            "description": "List live design systems registered on this machine (`live-sources.json`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -820,7 +820,7 @@ async fn check_manifest_and_build(
 
     if !yaml_is_live_source(&manifest.yaml) {
         let msg = format!(
-            "`{}` must declare `source: {{ live: true }}` (or `source:\\n  kind: live`) for local component bundles.",
+            "`{}` must declare `source: {{ live: true }}` for local component bundles.",
             manifest_abs.display()
         );
         return Err(CheckFailure::Failed {
@@ -892,7 +892,9 @@ async fn check_manifest_and_build(
         .and_then(statecraft_sync_core::importer::css_engines::lookup);
     let run_install_scripts = inputs.install.run_install_scripts;
 
-    let artifacts = match build_live_bundle(
+    // The sync program may be building in the same folder.
+    let folder_lock = statecraft_sync_core::importer::bundler::lock_live_build(&scratch).await;
+    let artifacts = build_live_bundle(
         LiveBundleSpec {
             repo_root: &manifest_dir,
             scratch: scratch.clone(),
@@ -932,10 +934,17 @@ async fn check_manifest_and_build(
         run_install_scripts,
         None,
     )
-    .await
-    {
+    .await;
+    // The repo must be left unchanged: the results move to a folder outside
+    // it, and the build's working files go.
+    let kept = statecraft_sync_core::importer::bundler::move_live_build_out_of_repo(&scratch);
+    drop(folder_lock);
+    let artifacts = match artifacts {
         Ok(a) => a,
-        Err(import_err) => {
+        Err(mut import_err) => {
+            if let Some(rel) = import_err.log_path.as_deref().and_then(|p| p.strip_prefix(&scratch).ok()) {
+                import_err.log_path = Some(kept.join(rel));
+            }
             return Err(CheckFailure::Failed {
                 summary: format_import_error(&import_err),
                 structured: build_failure_structured(&slug, &import_err),
@@ -1023,7 +1032,7 @@ async fn check_manifest_and_build(
     let framework_str = manifest.build.framework.as_str();
     let (states_to_check, component_count) =
         extract_component_states(&row_yaml, &manifest.scope, framework_str);
-    let bundle_js_path = scratch.join("dist").join("bundle.js");
+    let bundle_js_path = kept.join("dist").join("bundle.js");
     let render_summary = run_headless_render_check(framework_str, &bundle_js_path, &states_to_check).await;
 
     let js_hash = format!("{:x}", Sha256::digest(&artifacts.js_bytes));
@@ -1039,7 +1048,7 @@ async fn check_manifest_and_build(
         slug,
         row_yaml,
         has_frame,
-        package_exports: statecraft_sync_core::importer::bundler::read_package_exports(&artifacts.scratch_dir),
+        package_exports: statecraft_sync_core::importer::bundler::read_package_exports(&kept),
         js_bytes: artifacts.js_bytes,
         css_bytes: artifacts.css_bytes,
         assets: artifacts.assets,
@@ -1522,9 +1531,6 @@ async fn resolve_target_workspace(
             .await;
         workspaces = client.list_my_workspaces().await?;
     }
-    if workspaces.is_empty() {
-        bail!("No workspaces exist for this account yet. Open the Statecraft editor once to create a workspace.");
-    }
     if let Some(h) = hint.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(w) = workspaces
             .iter()
@@ -1532,22 +1538,10 @@ async fn resolve_target_workspace(
         {
             return Ok(w.clone());
         }
-        let avail = workspaces
-            .iter()
-            .map(|w| format!("{} ({})", w.slug, w.id))
-            .collect::<Vec<_>>()
-            .join(", ");
-        bail!("Workspace `{h}` was not found. Accessible workspaces: {avail}");
+        // Fails, listing the workspaces to choose from.
+        return Ok(crate::find_workspace(&workspaces, h)?.clone());
     }
-    if workspaces.len() == 1 {
-        return Ok(workspaces[0].clone());
-    }
-    let avail = workspaces
-        .iter()
-        .map(|w| format!("{} ({})", w.slug, w.id))
-        .collect::<Vec<_>>()
-        .join(", ");
-    bail!("Multiple workspaces are accessible ({avail}); pass `workspaceId` explicitly.");
+    Ok(crate::default_workspace(&workspaces, "workspaceId")?.clone())
 }
 
 async fn run_publish_tool(
@@ -1605,7 +1599,7 @@ async fn run_publish_tool(
             .unwrap_or_else(|_| checked.manifest_dir.clone()),
     };
 
-    // 1. Register / confirm the `kind: live` row +
+    // 1. Register / confirm the live row +
     //    `live-sources.json` so subsequent edits in the repository rebuild live.
     let init_outcome = init_live(InitLiveArgs {
         client,
@@ -1746,8 +1740,8 @@ async fn run_publish_tool(
         saved.context("saving the repository from statecraft.yaml")?;
     }
 
-    if let Some(mtime) = max_mtime_under(&repo_root) {
-        let _ = write_build_marker(&checked.scratch, mtime);
+    if let Some(stamp) = source_stamp(&repo_root) {
+        let _ = write_build_marker(&checked.scratch, &stamp);
     }
 
     let now_ms = now_epoch_ms_f64();
@@ -1900,7 +1894,7 @@ fn run_list_local(args: &Value) -> Result<(String, Value)> {
     }
 
     let summary = if items.is_empty() {
-        "No local `kind: live` design systems are registered on this machine yet.".to_string()
+        "No local live design systems are registered on this machine yet.".to_string()
     } else {
         let mut lines = vec![format!(
             "{} local design system(s) registered on this machine:",
@@ -1945,6 +1939,7 @@ Follow these steps to bring a checked-out React or Vue repository's real compone
    - If the repository already has a single barrel exporting all UI components, set `build.entry: ./src/components/index.ts`. If components live across separate files with no single barrel, use inline `build.entrySource:` to re-export them cleanly without modifying application source files.
    - Put global CSS imports and context providers in inline `build.frameSource:` (or `build.frame: ./path/to/Frame.tsx`). Every canvas frame wraps states inside that default-exported component (`({ children }) => ...`).
    - For Tailwind, configure `tailwind.build:` (`mode: v4` or `mode: v3`, `globalsCss: [...]`, plus `config:` for `v3`).
+     Frames are not in the repository, so every build adds a fixed set of common Tailwind classes for them. A class outside that set, such as an exact value like `gap-[37px]`, is styled only if a component in the repository uses it. To style every class typed in a frame, build with the repository's own bundler and set `build.classScanner` (see below).
    - Declare every exported component identifier in `scope:` and populate `components:` + `tokens:` so the Statecraft palette and Properties Inspector work smoothly.
 
 3. **Check**:

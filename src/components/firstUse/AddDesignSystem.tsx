@@ -63,11 +63,11 @@ function localRunKey(workspaceId: string): string {
 export function AddDesignSystem({
   workspaceId,
   onPickSource,
-  onPickLibrary,
+  onUsePlainHtml,
 }: {
   workspaceId: Id<'workspaces'>;
   onPickSource: (source: ImportSource) => void;
-  onPickLibrary: () => void;
+  onUsePlainHtml: () => void;
 }) {
   const localMachine = canManageLocalMachine();
   const localMode = runtimeConfig().localMode;
@@ -345,17 +345,14 @@ export function AddDesignSystem({
             <Text as="p" size="xs" tone="tertiary">
               No repository handy?{' '}
               <TextLink
-                href="#library"
+                href="#plain-html"
                 onClick={(e) => {
                   e.preventDefault();
-                  onPickLibrary();
+                  onUsePlainHtml();
                 }}
               >
-                Try an open-source component library →
+                Start with plain HTML →
               </TextLink>
-            </Text>
-            <Text as="p" size="xs" tone="tertiary">
-              These libraries load from public websites, so they need internet access.
             </Text>
           </Stack>
         </Stack>

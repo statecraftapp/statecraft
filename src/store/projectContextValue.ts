@@ -6,6 +6,7 @@
  * without per-bundle if-branches.
  */
 
+import type { TrashedFrame } from '../collab/frameTrash';
 import type { Id } from '../../convex/_generated/dataModel';
 import type {
   Comment,
@@ -18,14 +19,10 @@ import type {
 import type { SnapshotViewBody } from '../bridge/protocol';
 
 /**
- * A design-system pick made from the new-project onboarding window. `builtin`
- * keys come from the gallery (always React); `adapter` references a design
- * system already in the workspace (which may be Vue, triggering a framework
- * re-base).
+ * A design system from the workspace, picked in the new-project window. A Vue
+ * one re-bases the new project's framework.
  */
-export type OnboardingDsChoice =
-  | { kind: 'builtin'; key: string }
-  | { kind: 'adapter'; adapterId: string; framework: 'react' | 'vue' };
+export type OnboardingDsChoice = { adapterId: string; framework: 'react' | 'vue' };
 
 export interface ProjectContextType {
   projects: Project[];
@@ -72,7 +69,6 @@ export interface ProjectContextType {
   // Applies an onboarding design-system pick to the active project: a live
   // same-framework swap, or a framework re-base (which reloads the editor).
   selectOnboardingDesignSystem: (choice: OnboardingDsChoice) => Promise<void>;
-  deleteProject: (id: string) => void;
   duplicateProject: (id: string, name: string, goal: string) => Promise<void>;
 
   setActiveStateId: (id: string) => void;
@@ -108,7 +104,14 @@ export interface ProjectContextType {
   updateStatePositions: (moves: Array<{ id: string; x: number; y: number }>) => void;
   updateStateCode: (stateId: string, code: string) => void;
   updateTwoStateCodes: (aStateId: string, aCode: string, bStateId: string, bCode: string) => void;
+  /** Moves the frame to Trash. */
   removeState: (stateId: string) => void;
+  /** The last deleted first. */
+  framesInTrash: TrashedFrame[];
+  /** The frames this person deleted last, until the notice is dismissed. */
+  deletedFrameIds: string[];
+  dismissDeletedFrames: () => void;
+  restoreFrames: (ids: string[]) => void;
   addTransition: (transition: Transition) => void;
   removeTransition: (transitionId: string) => void;
   addNodeToState: (stateId: string, node: UINode) => void;

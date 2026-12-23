@@ -18,8 +18,8 @@
 // Under-detection is not acceptable, which is also why the lockfile
 // heuristic is intentionally broad.
 
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { readInside } from '../pathInside.js';
 import { parse as parseYaml } from 'yaml';
 import { log } from '../log.js';
 import type { ParsedDiffFile } from './prApi.js';
@@ -59,11 +59,10 @@ export async function detectDsSourceChange(args: {
   // 1. Manifest file. Conventional location is the repo root; we don't
   //    currently support manifests elsewhere in the PR-review flow.
   const manifestRel = 'statecraft.yaml';
-  const manifestAbs = path.join(repoRoot, manifestRel);
 
   let manifestText: string | null = null;
   try {
-    manifestText = await fs.readFile(manifestAbs, 'utf8');
+    manifestText = await readInside(repoRoot, manifestRel);
   } catch {
     manifestText = null;
   }

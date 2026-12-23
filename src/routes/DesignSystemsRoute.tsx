@@ -3,7 +3,7 @@ import type { TranslatedError } from "../utils/errorMessages";
 import type { SharedBuildFailure } from "../../convex/lib/buildFailure";
 import type { DevServerNotice } from "../../convex/lib/devServerAccess";
 import { useMutation, useQuery } from "../../server/runtime/react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { AppShell } from "../components/AppShell";
@@ -70,6 +70,8 @@ export type SlimDesignSystemRow = {
   devServerStartedAtMs?: number;
   personalDevServerStartedAtMs?: number;
   devServerNotice?: DevServerNotice | null;
+  /** The last check's result. Only its warnings are read here. */
+  status?: { warnings?: Array<{ code: string; message: string }> };
 };
 
 /** A slim row with its bodies joined back on: what the YAML editor edits. */
@@ -141,16 +143,6 @@ export function DesignSystemsRoute() {
           actions={
             <>
               {!readOnly && (
-                <Button asChild>
-                  <Link
-                    to="/w/$workspaceId/design-systems/gallery"
-                    params={{ workspaceId: wsId }}
-                  >
-                    Browse gallery
-                  </Link>
-                </Button>
-              )}
-              {!readOnly && (
                 <ImportSourceMenuButton
                   label="Import"
                   variant="primary"
@@ -175,8 +167,8 @@ export function DesignSystemsRoute() {
                   Installed from gallery
                 </Text>
                 <Text as="p" size="sm" tone="secondary">
-                  Gallery-installed design systems stay in sync with the source
-                  YAML. Uninstall here or browse more via "Browse gallery" above.
+                  These design systems came from the template gallery, which is no
+                  longer available. If you uninstall one, you cannot add it again.
                 </Text>
               </Stack>
               <Stack>
@@ -355,6 +347,14 @@ function CustomRowItem({
   // it a second time here tied this list to the YAML bodies.
   const parseStatus = customErrors.find((e) => e.id === row._id) ?? null;
 
+  const trashed = useQuery(
+    api.trash.list,
+    confirmKind === "delete" ? { workspaceId: row.workspaceId } : "skip",
+  );
+  const editsInTrash = (trashed ?? [])
+    .filter((p) => p.editsDesignSystem === row._id)
+    .map((p) => p.name);
+
   const closeConfirm = () => {
     if (deleting) return;
     setConfirmKind(null);
@@ -464,7 +464,14 @@ function CustomRowItem({
       {confirmKind === "delete" && (
         <ConfirmDangerModal
           title="Delete design system"
-          description={`Permanently removes "${row.name}" from this workspace. Projects referencing it must be removed first. This cannot be undone.`}
+          description={[
+            `Deletes "${row.name}" from this workspace for good.`,
+            "Delete the projects that use it first, including those in Trash.",
+            ...(editsInTrash.length > 0
+              ? [`Its component edits in Trash will also be deleted: ${editsInTrash.join(", ")}.`]
+              : []),
+            "You cannot undo this.",
+          ].join(" ")}
           confirmName={row.name}
           confirmLabel="Delete permanently"
           pendingLabel="Deleting…"
@@ -477,7 +484,7 @@ function CustomRowItem({
       {confirmKind === "uninstall" && (
         <ConfirmDangerModal
           title={`Uninstall "${row.name}"?`}
-          description="Projects referencing it must be reassigned first. You can reinstall anytime from the gallery."
+          description="Projects referencing it must be reassigned first. You cannot add it again."
           confirmLabel="Uninstall"
           pendingLabel="Uninstalling…"
           pending={deleting}

@@ -148,8 +148,8 @@ pub struct CiPublishSpec {
     /// `None` means the manifest's own directory. Set when the manifest lives
     /// outside the repository, so the build writes nothing into it.
     pub repo_root: Option<PathBuf>,
-    /// `--scratch-dir <dir>`: the build scratch directory, used as given. `None`
-    /// means `<root>/.statecraft-ci-build/<slug>`.
+    /// `--scratch-dir <dir>`: the build scratch directory. It must be inside
+    /// the install folder. `None` means `<root>/.statecraft-ci-build/<slug>`.
     pub scratch_dir: Option<PathBuf>,
     /// `--leave-repo-unchanged`: run no install, workspace build or codegen
     /// in the repository. See `InstallOverrides::leave_repo_unchanged`.
@@ -390,6 +390,62 @@ pub async fn run_ci_publish(
         });
     }
 
+    // Repo root for `build_live_bundle` is the directory containing the
+    // manifest. The bundler resolves vite.config + node_modules from here;
+    // monorepos can override with `--install-cwd` for the install step
+    // separately.
+    // `--repo-root` replaces it when the manifest lives outside the repo.
+    let repo_root = match spec.repo_root.as_deref() {
+        Some(root) => root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
+        None => manifest
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+
+    // Scratch dir lives inside the user's repo (mirroring the daemon's
+    // `<repo>/.statecraft-live-build/<slug>/` layout) so that
+    // `bundle-entry.tsx` sits under the vite `root` we set in the
+    // synthesised config (= repo_root). Putting source files under
+    // root sidesteps `@vanilla-extract/compiler`'s outside-root
+    // `/@fs/<abs>` URL handling, which mishandles the join with
+    // viteRoot and produces malformed module IDs (issue #43; pre-2026-05
+    // the scratch lived in `/tmp/statecraft-ci-X/`, which is disjoint
+    // from `/home/runner/work/<repo>/` on Linux CI runners).
+    // No `{pid}` disambiguation needed: each CI workflow run gets its
+    // own fresh checkout (one repo, one slug, one job at a time).
+    // Repo is ephemeral on CI so writing into it has no lifecycle
+    // cost; the daemon path already writes a sibling
+    // `.statecraft-live-build/` here.
+    // Nested under `install.installCwd` when the app lives in a subdirectory,
+    // matching the daemon exactly. See `scratch_dir_for`.
+    // `--scratch-dir` replaces all of this. Local mode passes a scratch inside
+    // the folder's `.statecraft-live-build/`, because a scratch outside the
+    // repo cannot resolve the repo's packages from its generated modules.
+    let scratch = match spec.scratch_dir.clone() {
+        Some(dir) => dir,
+        None => crate::importer::bundler::scratch_dir_for(
+            &repo_root,
+            manifest.install.install_cwd.as_deref(),
+            &spec.slug,
+            crate::importer::bundler::CI_SCRATCH_DIR,
+        ),
+    };
+
+    // A scratch folder outside the install folder cannot work: the generated
+    // entry and peer files import the repo's packages, and those are looked
+    // up from the folder each file is in. Refuse before any server call.
+    if spec.scratch_dir.is_some() {
+        let install = crate::importer::bundler::install_folder(
+            &repo_root,
+            manifest.install.install_cwd.as_deref(),
+        );
+        if let Some(message) = scratch_dir_problem(&scratch, &install) {
+            return Err(CiPublishError::Publish(anyhow::anyhow!(message)));
+        }
+    }
+
     // BuildOnly never reaches the upload, so the value is gated on mode.
     let upload_yaml_source: String = if matches!(spec.mode, PublishMode::BuildOnly) {
         String::new()
@@ -453,48 +509,6 @@ pub async fn run_ci_publish(
         (Some(resolved), bootstrapped)
     };
 
-    // Repo root for `build_live_bundle` is the directory containing the
-    // manifest. The bundler resolves vite.config + node_modules from here;
-    // monorepos can override with `--install-cwd` for the install step
-    // separately.
-    // `--repo-root` replaces it when the manifest lives outside the repo.
-    let repo_root = match spec.repo_root.as_deref() {
-        Some(root) => root.canonicalize().unwrap_or_else(|_| root.to_path_buf()),
-        None => manifest
-            .path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from(".")),
-    };
-
-    // Scratch dir lives inside the user's repo (mirroring the daemon's
-    // `<repo>/.statecraft-live-build/<slug>/` layout) so that
-    // `bundle-entry.tsx` sits under the vite `root` we set in the
-    // synthesised config (= repo_root). Putting source files under
-    // root sidesteps `@vanilla-extract/compiler`'s outside-root
-    // `/@fs/<abs>` URL handling, which mishandles the join with
-    // viteRoot and produces malformed module IDs (issue #43; pre-2026-05
-    // the scratch lived in `/tmp/statecraft-ci-X/`, which is disjoint
-    // from `/home/runner/work/<repo>/` on Linux CI runners).
-    // No `{pid}` disambiguation needed: each CI workflow run gets its
-    // own fresh checkout (one repo, one slug, one job at a time).
-    // Repo is ephemeral on CI so writing into it has no lifecycle
-    // cost; the daemon path already writes a sibling
-    // `.statecraft-live-build/` here.
-    // Nested under `install.installCwd` when the app lives in a subdirectory,
-    // matching the daemon exactly. See `scratch_dir_for`.
-    // `--scratch-dir` replaces all of this. Local mode passes a scratch inside
-    // the folder's `.statecraft-live-build/`, because a scratch outside the
-    // repo cannot resolve the repo's packages from its generated modules.
-    let scratch = match spec.scratch_dir.clone() {
-        Some(dir) => dir,
-        None => crate::importer::bundler::scratch_dir_for(
-            &repo_root,
-            manifest.install.install_cwd.as_deref(),
-            &spec.slug,
-            crate::importer::bundler::CI_SCRATCH_DIR,
-        ),
-    };
 
     // All build inputs come from the manifest via the shared mapping
     // (`bundle_inputs`), identical to the desktop daemon's `build_loop`
@@ -858,3 +872,32 @@ pub async fn run_ci_publish(
 // of CiPublishError without depending on the manifest module directly.
 pub use crate::live_source::manifest::Manifest as PublishManifest;
 pub use crate::live_source::manifest::ManifestError as PublishManifestError;
+
+/// Why a `--scratch-dir` cannot work, if it cannot. It must be a folder inside
+/// the install folder, so the generated files find the repo's packages.
+fn scratch_dir_problem(scratch: &Path, install: &Path) -> Option<String> {
+    let scratch = crate::importer::bundler::real_path(scratch);
+    let install = crate::importer::bundler::real_path(install);
+    if scratch.starts_with(&install) && scratch != install {
+        return None;
+    }
+    Some(format!(
+        "--scratch-dir must be a folder inside {}. The build looks up the repository's packages from that folder.",
+        install.display()
+    ))
+}
+
+#[cfg(test)]
+mod scratch_dir_tests {
+    use super::scratch_dir_problem;
+
+    #[test]
+    fn a_scratch_folder_must_be_inside_the_install_folder() {
+        let repo = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(scratch_dir_problem(&repo.path().join("build/acme"), repo.path()), None);
+        assert!(scratch_dir_problem(&other.path().join("acme"), repo.path()).is_some());
+        assert!(scratch_dir_problem(repo.path(), repo.path()).is_some());
+        assert!(scratch_dir_problem(&repo.path().join("../acme"), repo.path()).is_some());
+    }
+}

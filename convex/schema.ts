@@ -20,6 +20,14 @@ export const serverSetupReport = v.object({
   parallelRuns: v.number(),
 });
 
+// Where a project was deleted.
+export const TRASHED_FROM = v.union(
+  v.literal('app'),
+  v.literal('folder'),
+  v.literal('cli'),
+  v.literal('agent'),
+);
+
 export default defineSchema({
   ...authTables,
 
@@ -192,8 +200,15 @@ export default defineSchema({
     // component edits run compares it to keep an edit a designer changed
     // during the run.
     contentChangedAt: v.optional(v.number()),
+    // Set while the project is in Trash. See lib/trash.ts.
+    trashedAt: v.optional(v.number()),
+    trashedBy: v.optional(v.id('users')),
+    trashedFrom: v.optional(TRASHED_FROM),
+    // The set it was deleted in, so Undo leaves a later delete alone.
+    trashBatch: v.optional(v.string()),
   })
     .index('by_workspace', ['workspaceId'])
+    .index('by_workspace_trashed', ['workspaceId', 'trashedAt'])
     .index('by_workspace_slug', ['workspaceId', 'slug'])
     .index('by_share_slug', ['shareSlug'])
     // Enforces "one component, one project" (decision 4) and backs the entry
@@ -202,6 +217,48 @@ export default defineSchema({
     // the Components list to pick a winner.
     .index('by_component', ['componentContext.designSystemId', 'componentContext.componentName']),
 
+
+  // One set of deletes, for Undo. Holds IDs only. Kept until the workspace is
+  // deleted, so that repeating a call never deletes a restored item again.
+  trashBatches: defineTable({
+    batchId: v.string(),
+    workspaceId: v.id('workspaces'),
+    userId: v.id('users'),
+    from: TRASHED_FROM,
+    projectIds: v.array(v.id('projects')),
+    /** Frames whose files were deleted on disk. */
+    frames: v.optional(v.array(v.object({ projectId: v.id('projects'), frameId: v.string() }))),
+    undoneAt: v.optional(v.number()),
+  })
+    .index('by_batch', ['batchId'])
+    .index('by_workspace', ['workspaceId']),
+
+  // A frame's history: code that was replaced, so a person can restore it.
+  frameVersions: defineTable({
+    projectId: v.id('projects'),
+    frameId: v.string(),
+    name: v.string(),
+    code: v.string(),
+    // When, by whom and where this code was written, if known.
+    changedAt: v.optional(v.number()),
+    changedBy: v.optional(v.string()),
+    source: v.union(v.literal('app'), v.literal('file'), v.literal('agent')),
+    savedAt: v.number(),
+    /** A newer change to the same frame, or a person restoring another version. */
+    replacedBy: v.union(v.literal('newer'), v.literal('restore')),
+  })
+    .index('by_project', ['projectId'])
+    .index('by_project_frame', ['projectId', 'frameId']),
+
+  // Projects deleted for good. Lets a computer that was off remove its files.
+  deletedProjects: defineTable({
+    projectId: v.id('projects'),
+    workspaceId: v.id('workspaces'),
+    deletedAt: v.number(),
+    stateVector: v.optional(v.bytes()),
+  })
+    .index('by_project', ['projectId'])
+    .index('by_workspace', ['workspaceId']),
 
   // A dev server a desktop app runs for a design system, from the repo on
   // that person's machine. One row per person per computer. Only that
@@ -296,9 +353,8 @@ export default defineSchema({
     // of how to write complex design systems in YAML. Users can still edit
     // the body to customize tokens/components in their own workspace.
     builtinKey: v.optional(v.string()),
-    // Provenance tag stamped at install time when a row is a dated clone of a
-    // gallery built-in (`installBuiltinTemplate` sets it to the template key,
-    // e.g. 'grommet'). Classification only, never used for adapter
+    // Where a row came from: 'plain-html', or the key of a template from the
+    // gallery that earlier versions had, such as 'grommet'. Classification only, never used for adapter
     // resolution (installs still resolve by row `_id`; this does not
     // reintroduce the `builtinKey` resolution path #157 removed). The
     // new-project DS picker keys off this to tell an installed clone
@@ -309,11 +365,11 @@ export default defineSchema({
     // and non-clone rows.
     installedFromBuiltinKey: v.optional(v.string()),
     // Workspace-uploaded component bundle blobs, continuously updated by the
-    // daemon (or CI publish) when `source.kind === 'live'`. The YAML carries
+    // daemon (or CI publish) when `source: { live: true }`. The YAML carries
     // `source: { live: true }`; the row's `_id` is the bundle reference (the
     // resolver calls `getBundleUrls(convexId)` directly without consulting any
     // URL string). Absent for builtins, npm-source designs, and
-    // not-yet-published `kind: live` designs.
+    // not-yet-published live designs.
     bundleStorageId: v.optional(v.id('_storage')),
     bundleCssStorageId: v.optional(v.id('_storage')),
     // Whether the design system's manifest declares a frame wrapper
@@ -364,12 +420,12 @@ export default defineSchema({
     // path/content changes, so the route can send `immutable` cache headers
     // and reject hash-mismatched requests.
     bundleContentHash: v.optional(v.string()),
-    // Daemon-managed metadata for `kind: live` design systems. Set by
+    // Daemon-managed metadata for live design systems. Set by
     // `publishLocalBundle` on every successful daemon build. Surfaces in
     // `_design-systems/_status.md` as "last published 2 minutes ago by
     // sam@…", and lets the daemon detect "no rebuild needed" on resume by
     // comparing the local entry-graph hash against `jsHash`. Absent for any
-    // DS that isn't `kind: live` or hasn't been published yet.
+    // DS that isn't live or hasn't been published yet.
     publishedBundle: v.optional(
       v.object({
         jsHash: v.string(),
@@ -493,7 +549,7 @@ export default defineSchema({
         writerVersion: v.optional(v.string()),
       }),
     ),
-    // Build-progress surface for `kind: live` design systems. Written by the
+    // Build-progress surface for live design systems. Written by the
     // daemon's build loop at phase boundaries via `recordBuildState`. Read by
     // the CLI's `live status --wait` / `import --wait` / `live build --wait`
     // verbs as the polling target so users (and coding agents) can block on
@@ -511,7 +567,7 @@ export default defineSchema({
     // / workspace-build / vite split) can land later — for now agents care
     // about terminal state and "is it still moving" more than the exact phase.
     //
-    // Absent for any DS that isn't `kind: live` and for live rows that
+    // Absent for any DS that isn't live and for live rows that
     // haven't had a build since the column shipped.
     // The repo's own Vite dev server that the team server runs for this
     // design system, for everyone in the workspace. Frames load components,
@@ -929,10 +985,18 @@ export default defineSchema({
       v.literal('reply'),
       v.literal('invite'),
       v.literal('run'),
+      // How to bring version 1 projects across. See upgradeNotice.ts.
+      v.literal('upgrade'),
+      // Sync on one of this person's computers is too old. See notifications.ts.
+      v.literal('oldSync'),
+      // Folders or files were deleted on a computer. See sync.deleteItems.
+      v.literal('trash'),
     ),
     title: v.string(),
     body: v.string(),
     href: v.string(),
+    /** For `trash`: the set, for Undo. */
+    batchId: v.optional(v.string()),
     read: v.boolean(),
     readAt: v.optional(v.number()),
   })
@@ -1039,7 +1103,7 @@ export default defineSchema({
     // (`state_status::validate_state`); the journey-worker's render
     // harness writes either slot when its post-flight render check fails
     // and auto-refinement can't recover. All paths share the table so the
-    // CLI's `project status --wait` has one polling target, and this field
+    // CLI's `project errors --wait` has one polling target, and this field
     // tells them apart so writes from one source don't overwrite a fresher
     // write from another. Optional for rows written before this field
     // shipped; readers treat absent as `'browser'`.
@@ -1174,11 +1238,15 @@ export default defineSchema({
     scopes: v.array(
       v.union(v.literal('journey:run'), v.literal('prreview:run')),
     ),
+    // Set on a token minted for one claimed run. It works on that run only.
+    runId: v.optional(v.id('runs')),
     createdAt: v.number(),
     lastUsedAt: v.optional(v.number()),
     expiresAt: v.optional(v.number()),
     revokedAt: v.optional(v.number()),
-  }).index('by_token_hash', ['tokenHash']),
+  })
+    .index('by_token_hash', ['tokenHash'])
+    .index('by_run', ['runId']),
 
   // GitHub App installations. One row per (userId, GitHub installation_id).
   // A user who installs Statecraft on their personal account plus two orgs
@@ -1509,6 +1577,15 @@ export default defineSchema({
     .index('by_user', ['userId'])
     .index('by_user_host', ['userId', 'host'])
     .index('by_user_host_repo', ['userId', 'host', 'repoPath']),
+
+  // One row, made when the server first starts. Sync records the ID beside each
+  // folder link. See convex/sync.ts.
+  serverIdentity: defineTable({
+    serverId: v.string(),
+    // When this server first recorded edit times. A frame without one was last
+    // changed before this.
+    codeTimesFrom: v.optional(v.number()),
+  }),
 
   // One row: the team server's latest setup check, written by the launcher
   // (scripts/local/lib/selfCheck.mjs) and shown on the Server setup page.

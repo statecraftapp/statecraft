@@ -24,7 +24,7 @@ import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import { requireServiceToken, normalizeBearer } from './serviceTokens';
+import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import {
   readYjsIdsForProject,
@@ -34,9 +34,9 @@ import {
 import {
   pendingEditsFor,
   coveredComponentsFrom,
+  exportScopeFor,
   resolveComponentSetContext,
 } from './lib/pendingEdits';
-import { requireJourneyRunPeek } from './lib/serviceTokenGate';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
@@ -63,6 +63,7 @@ import {
 import { queuedUserPromptValidator, verifySetupCommandValidator } from './runFields';
 import { storedImagesForWorkspace } from './projectImages';
 import { normaliseAssetsFolder } from './lib/handoffImages';
+import { getLiveProject } from './lib/liveProject';
 
 // This module is the facade for `runs` rows with `kind: 'export'`. Function
 // names are unchanged; every run id is checked to be this kind.
@@ -79,7 +80,9 @@ const runIdArg = v.id('runs');
  * Handoff popover grew a `local-folder` destination beside pull request and
  * merge request. A folder is usually a checkout of a repo, and nothing
  * downstream needed the restriction that stopped a PR being opened against one.
- * The CLI and any other existing caller send nothing and are unaffected.
+ * The editor always sends it. `statecraft export` always sends `repo`, because
+ * the CLI cannot serve a folder handoff; without it, a folder-served design
+ * system would turn a CLI export into a folder run that fails.
  *
  * The reverse is not a choice: `folder` against a design system that isn't
  * folder-served has no relay to write through, and is refused here rather than
@@ -149,13 +152,16 @@ export const create = mutation({
   handler: async (ctx, args) => {
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
 
-    const project = await ctx.db.get(args.projectId);
+    const project = await getLiveProject(ctx, args.projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     if (project.workspaceId !== args.workspaceId) {
       throwAppError('VALIDATION', { resource: 'export', hint: 'project-workspace-mismatch' });
     }
 
-    if (args.exportUnit === 'single' && (args.selectedStateIds?.length ?? 0) !== 1) {
+    // A component project always hands off as a change to that component.
+    // See `exportScopeFor`.
+    const scope = exportScopeFor(project!, args);
+    if (scope.exportUnit === 'single' && (scope.selectedStateIds?.length ?? 0) !== 1) {
       throwAppError('VALIDATION', { resource: 'export', hint: 'single-needs-one-state' });
     }
 
@@ -179,7 +185,17 @@ export const create = mutation({
       }
     }
 
-    const { designSystemId, framework } = await resolveProjectDesign(ctx, project);
+    let { designSystemId, framework } = await resolveProjectDesign(ctx, project);
+    if (scope.component) {
+      // The component's own design system, which the project records in its
+      // component context.
+      const componentDs = await ctx.db.get(scope.component.designSystemId);
+      if (!componentDs || componentDs.workspaceId !== args.workspaceId) {
+        throwAppError('NOT_FOUND', { resource: 'design-system' });
+      }
+      designSystemId = componentDs!._id;
+      framework = componentDs!.framework ?? framework;
+    }
 
     // Issue #244: where does this handoff end?
     //
@@ -214,8 +230,9 @@ export const create = mutation({
       userId: member.userId,
       status: 'queued',
       projectId: args.projectId,
-      exportUnit: args.exportUnit,
-      selectedStateIds: args.selectedStateIds,
+      exportUnit: scope.exportUnit,
+      selectedStateIds: scope.selectedStateIds,
+      coveredComponents: scope.component?.coveredComponents,
       designSystemId,
       framework,
       // For a folder handoff there is no repo; keep the column populated with
@@ -511,7 +528,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     ensureAttemptId(row, expectedAttemptId);
     assertStatusTransition(row.status, patch.status, 'export');
@@ -533,7 +550,7 @@ export const update = mutation({
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) return { ...VANISHED_RUN_STATUS, attemptId: undefined };
     return {
@@ -547,7 +564,7 @@ export const getRunStatus = query({
 export const getTurnsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     if (!(await getRunOfKind(ctx, runId, KIND))) return [];
     const turns = await listRunTurns(ctx, runId);
     return turns.map((t) => ({
@@ -571,7 +588,7 @@ export const appendTurn = mutation({
     kind: v.union(v.literal('message'), v.literal('tool_use'), v.literal('tool_result'), v.literal('phase')),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), 'journey:run');
+    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
     const row = await requireRunOfKind(ctx, args.runId, KIND);
     ensureAttemptId(row, args.expectedAttemptId);
     await appendRunTurn(ctx, args.runId, {
@@ -586,7 +603,7 @@ export const appendTurn = mutation({
 export const drainQueuedPrompts = mutation({
   args: { serviceToken: v.string(), runId: runIdArg, expectedAttemptId: v.string() },
   handler: async (ctx, { serviceToken, runId, expectedAttemptId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     ensureAttemptId(row, expectedAttemptId);
     const now = Date.now();
@@ -600,7 +617,7 @@ export const drainQueuedPrompts = mutation({
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return loadDsProjectionForRun(ctx, run.designSystemId);
   },
@@ -612,7 +629,7 @@ export const getDsForRun = query({
 export const getImagesForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg, storageIds: v.array(v.string()) },
   handler: async (ctx, { serviceToken, runId, storageIds }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return storedImagesForWorkspace(ctx, run.workspaceId, storageIds);
   },
@@ -645,7 +662,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     // `repoSource` is the #244 addition and is authoritative when present; older
     // rows carry only the flat `targetRepo`, which was always a GitHub spec.
@@ -666,7 +683,7 @@ export const _resolveRunForRepoCredential = internalQuery({
 export const getComponentSetForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.coveredComponents?.length) return null;
     const ds = run.designSystemId ? await ctx.db.get(run.designSystemId) : null;
@@ -688,7 +705,7 @@ export const listYjsIdsForRun = query({
     projectId: v.optional(v.id('projects')),
   },
   handler: async (ctx, { serviceToken, runId, projectId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return readYjsIdsForProject(
       ctx,
@@ -705,7 +722,7 @@ export const getYjsBytesForRun = query({
     projectId: v.optional(v.id('projects')),
   },
   handler: async (ctx, { serviceToken, runId, ids, projectId }) => {
-    await requireJourneyRunPeek(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     return readYjsBytesForProject(
       ctx,
@@ -743,7 +760,7 @@ export const _devCreateRun = internalMutation({
     brief: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    const project = await ctx.db.get(args.projectId);
+    const project = await getLiveProject(ctx, args.projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     const { designSystemId, framework } = await resolveProjectDesign(ctx, project);
     const now = Date.now();

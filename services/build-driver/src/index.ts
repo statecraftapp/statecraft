@@ -93,7 +93,16 @@ async function main(): Promise<DriverResult> {
     return new Promise<DriverResult>(() => {});
   }
   checkClassScanner(input.classScanner, input.styles);
-  const result = await build(input, bundler);
+  // Record what the repo's plugins write during the build, such as a zip of
+  // the output. Each write reaches the daemon's folder watcher as a change.
+  const buildWrites = watchServeRepoWrites(input, () => {});
+  let result: DriverSuccess;
+  try {
+    result = await build(input, bundler);
+  } finally {
+    buildWrites.stop();
+  }
+  result.repoWrites = buildWrites.absolutePaths();
   const argvWarning = commandLineWarning(commandLine.stop(), commandLine.shown);
   if (argvWarning) result.warnings.push(argvWarning);
   result.notes.push(...classScannerNotes(input.classScanner));

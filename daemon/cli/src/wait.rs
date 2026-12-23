@@ -1,5 +1,5 @@
-//! Adaptive poll loop for `--wait` flags on `live status`, `import`,
-//! `live build`, and `project status`.
+//! Adaptive poll loop for `--wait` flags on `design-system status`,
+//! `design-system add`, `design-system rebuild` and `project errors`.
 //!
 //! Background: the daemon and CLI are separate processes with no IPC
 //! today, so the CLI bridges to the daemon's build state via Convex.
@@ -42,7 +42,7 @@ pub struct WaitConfig {
     /// Hard ceiling on time spent in the "row exists but no `lastBuild`"
     /// state. It surfaces the "no daemon running" footgun before the full
     /// `timeout` elapses. Only enforced for waits that expect a build to
-    /// start (`import --wait` / `live build --wait`); `live status --wait`
+    /// start (`design-system add --wait` / `design-system rebuild --wait`); `design-system status --wait`
     /// without a known-pending build skips this gate.
     ///
     /// Derived from `timeout` rather than fixed. A hardcoded 60s here made
@@ -50,7 +50,7 @@ pub struct WaitConfig {
     /// (issue #265). A daemon that has just launched is legitimately not
     /// listening yet, and "wait forever" has to cover that too.
     pub waiting_to_start_timeout: Duration,
-    /// `true` when the caller is `import --wait` or `live build --wait`:
+    /// `true` when the caller is `design-system add --wait` or `design-system rebuild --wait`:
     /// the CLI just nudged a build, so an absence of `lastBuild` after
     /// `waiting_to_start_timeout` means the daemon never picked it up.
     pub expect_local_build: bool,
@@ -72,7 +72,7 @@ impl WaitConfig {
     }
 
     /// 15 min timeout, no waiting-to-start enforcement. For `statecraft
-    /// live status --wait` against an arbitrary slug, where the user might
+    /// design-system status --wait` against an arbitrary slug, where the user might
     /// be monitoring a CI publish or an idle live row.
     pub fn for_passive_status(timeout: Option<Duration>) -> Self {
         Self {
@@ -83,7 +83,7 @@ impl WaitConfig {
     }
 
     /// 15 min outer timeout with the "no daemon" early-bail. For
-    /// `import --wait` / `live build --wait`.
+    /// `design-system add --wait` / `design-system rebuild --wait`.
     pub fn for_active_trigger(timeout: Option<Duration>) -> Self {
         Self {
             waiting_to_start_timeout: Self::waiting_to_start_for(timeout),
@@ -177,7 +177,8 @@ pub async fn wait_for_live_build(
         None => return Ok(LiveBuildOutcome::NotFound),
     };
     let initial_published_at = initial.published_at;
-    // For active-trigger waits (`import --wait` / `live build --wait`),
+    let initial_attempt_id = initial.last_build.as_ref().map(|lb| lb.attempt_id.clone());
+    // For active-trigger waits (`design-system add --wait` / `design-system rebuild --wait`),
     // the caller just bumped the entry-file mtime. The previous build's
     // terminal state still sits on the row, and exiting on it would
     // misreport the prior build's outcome as the new one. Capture its
@@ -197,7 +198,7 @@ pub async fn wait_for_live_build(
     let mut waiting_announced = false;
 
     // Early-exit on already-terminal initial observation. Important for
-    // `live status` against a settled row (no save needed to get an
+    // `design-system status` against a settled row (no save needed to get an
     // answer). Skipped for active-trigger waits, where the prior
     // terminal state is exactly what we must not report as ours.
     if let Some(lb) = &initial.last_build {
@@ -247,8 +248,13 @@ pub async fn wait_for_live_build(
 
         // Foreign-publish: `publishedBundle.publishedAt` bumped without
         // our attemptId being the one to reach ok. Catches CI publishes
-        // racing a local `live build --wait`.
-        if foreign_publish_detected(&meta, initial_published_at, our_attempt_id.as_deref()) {
+        // racing a local `design-system rebuild --wait`.
+        if foreign_publish_detected(
+            &meta,
+            initial_published_at,
+            our_attempt_id.as_deref(),
+            initial_attempt_id.as_deref(),
+        ) {
             on_event(WaitEvent::ForeignPublish);
             return Ok(LiveBuildOutcome::ForeignPublish {
                 published_at: meta.published_at.unwrap_or(0.0),
@@ -338,6 +344,7 @@ fn foreign_publish_detected(
     meta: &DesignSystemMetaSlim,
     initial_published_at: Option<f64>,
     our_attempt_id: Option<&str>,
+    initial_attempt_id: Option<&str>,
 ) -> bool {
     let now = match meta.published_at {
         Some(v) => v,
@@ -364,14 +371,67 @@ fn foreign_publish_detected(
             return false;
         }
     }
+    // A publish from elsewhere, such as CI, records no build here. A build
+    // recorded since the wait began is this computer's: a save during the
+    // first build starts a second one, which publishes in its turn. The loop
+    // follows that build to its result.
+    if let Some(lb) = &meta.last_build {
+        if Some(lb.attempt_id.as_str()) != initial_attempt_id {
+            return false;
+        }
+    }
     true
+}
+
+#[cfg(test)]
+mod foreign_publish_tests {
+    use super::*;
+
+    fn meta(published_at: f64, attempt: Option<&str>) -> DesignSystemMetaSlim {
+        DesignSystemMetaSlim {
+            id: "ds1".into(),
+            slug: "acme".into(),
+            last_build: attempt.map(|id| LastBuild {
+                attempt_id: id.into(),
+                started_at_ms: 0.0,
+                phase: "publish".into(),
+                status: "building".into(),
+                completed_at_ms: None,
+                error: None,
+                publisher_kind: Some("desktop".into()),
+            }),
+            published_at: Some(published_at),
+            publisher_kind: Some("desktop".into()),
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_second_build_from_this_computer_is_not_foreign() {
+        // The wait saw build a1. A save started a2, which published.
+        assert!(!foreign_publish_detected(&meta(2.0, Some("a2")), Some(1.0), Some("a1"), Some("a0")));
+        // It never saw a build at all, and a2 published.
+        assert!(!foreign_publish_detected(&meta(2.0, Some("a2")), Some(1.0), None, None));
+    }
+
+    #[test]
+    fn a_publish_with_no_build_recorded_here_is_foreign() {
+        // CI published while the record still shows the build from before the wait.
+        assert!(foreign_publish_detected(&meta(2.0, Some("a0")), Some(1.0), None, Some("a0")));
+        assert!(foreign_publish_detected(&meta(2.0, None), Some(1.0), None, None));
+    }
+
+    #[test]
+    fn no_new_publish_is_never_foreign() {
+        assert!(!foreign_publish_detected(&meta(1.0, Some("a0")), Some(1.0), None, Some("a0")));
+    }
 }
 
 // ===================================================================
 // Project state-render wait
 // ===================================================================
 
-/// Terminal verdict for `statecraft project status --wait`. It parallels
+/// Terminal verdict for `statecraft project errors --wait`. It parallels
 /// [`LiveBuildOutcome`], but the predicate differs: a state is "ok" when no
 /// errors are present, "failed" when parseError or runtimeError lands. There
 /// is no `NotFound` variant, because the CLI resolves the project ref via
@@ -396,10 +456,8 @@ pub struct ProjectRenderFailure {
     pub runtime_error: Option<StateRenderRuntimeError>,
 }
 
-pub enum ProjectWaitEvent<'a> {
+pub enum ProjectWaitEvent {
     WaitingForFreshSignal,
-    StateOk(&'a str),
-    StateFailed(&'a ProjectRenderFailure),
 }
 
 /// Poll `stateRenderStatus:listForProject` until a state-row that
@@ -408,12 +466,15 @@ pub enum ProjectWaitEvent<'a> {
 /// callers should use the non-wait code path. `--wait` means "block
 /// until a fresh report arrives", so an already-settled state is
 /// treated as baseline and waited past.
+///
+/// `state_filter` is a state ID, because rows are keyed by state ID. The
+/// caller turns a slug or name into an ID first.
 pub async fn wait_for_project_render(
     client: &ConvexHttpClient,
     project_id: &str,
     state_filter: Option<&str>,
     config: WaitConfig,
-    mut on_event: impl FnMut(ProjectWaitEvent<'_>),
+    mut on_event: impl FnMut(ProjectWaitEvent),
 ) -> Result<ProjectRenderOutcome> {
     use std::collections::HashMap;
 
@@ -483,15 +544,12 @@ pub async fn wait_for_project_render(
                 parse_error: row.parse_error.as_ref().map(|e| e.message.clone()),
                 runtime_error: row.runtime_error.clone(),
             };
-            on_event(ProjectWaitEvent::StateFailed(&failure));
             return Ok(ProjectRenderOutcome::Failed(failure));
         }
 
         // Any fresh row without errors, or any cleared state → clean.
         fresh_rows.retain(|r| r.parse_error.is_none() && r.runtime_error.is_none());
         if !fresh_rows.is_empty() || !cleared.is_empty() {
-            let label = state_filter.unwrap_or("(project)");
-            on_event(ProjectWaitEvent::StateOk(label));
             return Ok(ProjectRenderOutcome::Ok);
         }
 
@@ -544,7 +602,7 @@ mod tests {
         assert_eq!(cfg.waiting_to_start_timeout, DEFAULT_WAITING_TO_START);
         assert!(
             !cfg.expect_local_build,
-            "`live status --wait` never bails on the pre-build window anyway",
+            "`design-system status --wait` never bails on the pre-build window anyway",
         );
     }
 }

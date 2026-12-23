@@ -8,6 +8,7 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { resetTree } from './buildHost/index.js';
 
 /** Real path of each folder, keyed by the path the worker made it at. */
 const made = new Map<string, string>();
@@ -16,8 +17,12 @@ async function realOrResolved(dir: string): Promise<string> {
   return fs.realpath(dir).catch(() => path.resolve(dir));
 }
 
-/** Record `dir` as a clone or copy this worker made. */
+/**
+ * Record `dir` as a clone or copy this worker made. The next build in it starts
+ * from the source files, without what earlier runs' builds left.
+ */
 export async function markWorkerCopy(dir: string): Promise<void> {
+  resetTree(dir);
   made.set(path.resolve(dir), await realOrResolved(dir));
 }
 

@@ -23,7 +23,7 @@ const WATCH_MS = 2_000;
 /** The worker run kinds whose model part the user's coding agent can carry out. */
 export type WorkerRunAgentKind = Extract<
   LocalAgentTaskKind,
-  'component_import' | 'trace' | 'figma_import' | 'proposal' | 'export' | 'pr_review'
+  'component_import' | 'trace' | 'figma_import' | 'proposal' | 'export' | 'pr_review' | 'journey_run'
 >;
 
 /**

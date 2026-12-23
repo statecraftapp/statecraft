@@ -15,6 +15,9 @@
 //   POST /local/folder-apply          serve a bound folder in apply mode
 //   POST /local/folder-apply/pending  current file-write plan awaiting confirmation
 //   POST /local/folder-apply/respond  approve or decline a pending file-write plan
+//   POST /local/machine/project-folders          the project folders in the sync folder
+//   POST /local/machine/project-folder/read      a project folder's content, for import
+//   POST /local/machine/project-folder/imported  do not offer that folder again
 //   POST /local/machine/agent-import/respond  approve or decline a coding-agent
 //                                     handoff's changes before they are written
 //
@@ -481,6 +484,8 @@ export function createLocalApi({
       const child = runBin(args, extraEnv);
       let out = '';
       let err = '';
+      // A character can be split between 2 chunks.
+      child.stdout.setEncoding('utf8');
       child.stdout.on('data', (c) => (out += c));
       child.stderr.on('data', (c) => (err += c));
       child.on('error', (e) => reject(new ApiError(500, `Could not run ${bin}: ${e.message}`)));
@@ -735,6 +740,18 @@ export function createLocalApi({
     '/local/machine/sync-now': async () => {
       const out = await runShort(['local', 'sync-now']);
       return JSON.parse(out);
+    },
+    '/local/machine/project-folders': async () => ({
+      folders: JSON.parse(await runShort(['local', 'project-folders'])),
+    }),
+    '/local/machine/project-folder/read': async (body) => {
+      const folder = await check(body.path);
+      return JSON.parse(await runShort(['local', 'read-project-folder', '--folder', folder]));
+    },
+    '/local/machine/project-folder/imported': async (body) => {
+      const folder = await check(body.path);
+      await runShort(['local', 'project-folder-imported', '--folder', folder]);
+      return { ok: true };
     },
     '/local/machine/open-path': async (body) => {
       if (typeof body.path !== 'string' || !body.path.trim()) {

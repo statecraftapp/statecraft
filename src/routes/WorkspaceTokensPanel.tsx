@@ -5,6 +5,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
 import { runtimeConfig } from '../lib/runtimeConfig';
+import { ciPublishCommand } from '../lib/ciPublishCommand';
 import {
   Button, Callout, Checkbox, CodeBlock, CopyField, Disclosure, List, ListItem, Field, FieldLabel, Input, Row, Stack, Table, TableCell, TableRow, Text,
 } from '../ui';
@@ -78,6 +79,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
     }
   };
 
+  const serverAddress = runtimeConfig().editorOrigin ?? window.location.origin;
   const activeTokens = tokens?.filter((t) => t.revokedAt === null) ?? [];
   const revokedTokens = tokens?.filter((t) => t.revokedAt !== null) ?? [];
 
@@ -85,9 +87,9 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
     <Stack gap={4}>
       <Row gap={3} align="start" justify="between" wrap>
         <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={460}>
-          Paste a token into your CI's secret store and invoke{' '}
-          <code>statecraft publish</code> with <code>STATECRAFT_TOKEN</code> set to publish a{' '}
-          <code>kind: live</code> design system.
+          CI uses a token to publish a <code>kind: live</code> design system. Save the token as a secret
+          named <code>STATECRAFT_TOKEN</code> in your CI, then run{' '}
+          <code>{ciPublishCommand(serverAddress)}</code>.
         </Text>
         {isEditor && !showCreate && createdPlaintext === null && (
           <Stack noShrink>
@@ -137,7 +139,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
                 label={
                   <span>
                     <code>bundle:publish</code> — publish a <code>kind: live</code>{' '}
-                    design system from CI via <code>statecraft publish</code>.
+                    design system from CI via <code>statecraft design-system publish</code>.
                   </span>
                 }
               />
@@ -200,7 +202,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
 {`- uses: statecraftapp/statecraft/.github/actions/publish@v1
   with:
     statecraft-token: \${{ secrets.STATECRAFT_TOKEN }}
-    statecraft-url: ${runtimeConfig().editorOrigin ?? window.location.origin}
+    statecraft-url: ${serverAddress}
     manifest: packages/ds/statecraft.yaml`}
           </CodeBlock>
         </Stack>

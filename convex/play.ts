@@ -1,10 +1,13 @@
 import { v } from '../server/runtime/values';
 import { bundlePeerUrls } from './lib/bundlePeers';
 import { readDesignSystemBody } from './lib/designSystemBodies';
-import { readYjsBytesByIds, readYjsMetasForProject } from './lib/yjsLog';
+import { throwAppError } from './lib/appErrors';
+import { encodeSharedDoc } from './lib/sharedDoc';
+import { loadProjectDoc } from './lib/yjsLog';
 import { query } from './_generated/server';
 import type { QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
+import { isLive } from './lib/liveProject';
 
 // Public queries for the unauthenticated play viewer served from
 // `play.{domain}`. Every public-facing entry point is keyed on `shareSlug`,
@@ -27,11 +30,12 @@ async function resolveProjectBySlug(
   // resolve. `.unique()` returns the first match on the index; gate explicitly
   // so the empty-string slot can't double as a wildcard.
   if (!shareSlug) return null;
+  // includes-trash: checked below.
   const project = await ctx.db
     .query('projects')
     .withIndex('by_share_slug', (q) => q.eq('shareSlug', shareSlug))
     .unique();
-  if (!project) return null;
+  if (!project || !isLive(project)) return null;
   // Component projects are never publicly playable (issue #164, decision 3).
   // They are a design system's uncommitted internals, and Play is for sharing
   // finished work. Enforced here rather than only by withholding `shareSlug` at
@@ -160,48 +164,16 @@ export const getProjectByShareSlug = query({
   },
 });
 
-// yjs update metas for the project that owns `shareSlug`. The viewer
-// replays these client-side via `yDocToProject` because `projects.body` is
-// only checkpointed on state/transition count changes — code edits made
-// after the last checkpoint live only in the update log.
-//
-// CAVEAT (pre-existing, documented in `.claude/docs/play.md`): the yjs
-// update bytes themselves embed `author` / `createdBy` user ids on
-// comments and sticky notes, plus the project's raw `designSystemId`. The
-// play renderer doesn't surface any of that, but the bytes do reach the
-// client. Closing that requires redacting CRDT updates server-side and is
-// out of scope for the share-slug change.
-export const listYjsIds = query({
+/** The project's frames and transitions, as a Yjs update. Null if there is no such link. */
+export const getSharedDoc = query({
   args: { shareSlug: v.string() },
   handler: async (ctx, { shareSlug }) => {
     const project = await resolveProjectBySlug(ctx, shareSlug);
-    if (!project) return [];
-    // Metadata only. The bytes live in `yjsUpdateBodies` (issue #266), so this
-    // reads ~150 bytes per row instead of the project's whole history.
-    const metas = await readYjsMetasForProject(ctx, project._id);
-    return metas.map((m) => ({
-      _id: m._id,
-      _creationTime: m._creationTime,
-      clientId: m.clientId,
-      kind: m.kind,
-    }));
-  },
-});
-
-export const getYjsBytes = query({
-  args: {
-    shareSlug: v.string(),
-    ids: v.array(v.id('yjsUpdates')),
-  },
-  handler: async (ctx, { shareSlug, ids }) => {
-    const project = await resolveProjectBySlug(ctx, shareSlug);
-    if (!project) return [];
-    // The filter enforces that every requested update id actually belongs to
-    // the project this share slug resolves to. Without it, a caller could pass
-    // any valid `yjsUpdates._id` (guessed or cross-leaked from a different play
-    // surface) and pull bytes for unrelated projects. The read budget is the
-    // shared one in `lib/yjsLog`; the play client chunks its id list, so it
-    // never actually truncates in practice.
-    return await readYjsBytesByIds(ctx, ids, (row) => row.projectId === project._id);
+    if (!project) return null;
+    const doc = await loadProjectDoc(ctx, project._id);
+    if (!doc) throwAppError('INTERNAL', { message: 'The project history cannot be read.' });
+    const bytes = encodeSharedDoc(doc);
+    doc.destroy();
+    return bytes;
   },
 });

@@ -274,10 +274,10 @@ export function prepareConfig(
     // A persistent cache the repo turns on goes in the scratch folder. In the
     // repo's `node_modules/.cache`, the publish build, the live build and the
     // app's own builds share one cache and reuse each other's module graphs.
-    cache: ownedCache(user.cache, input.scratch),
+    cache: ownedCache(user.cache, input.scratch, input.cacheDir),
     experiments: {
       ...(user.experiments ?? {}),
-      ...(user.experiments?.cache !== undefined ? { cache: ownedCache(user.experiments.cache, input.scratch) } : {}),
+      ...(user.experiments?.cache !== undefined ? { cache: ownedCache(user.experiments.cache, input.scratch, input.cacheDir) } : {}),
       outputModule: true,
     },
     output: {
@@ -430,14 +430,17 @@ export function serverOnlyChains(stats: any, scratch: string, repoRoot: string):
 
 /** Folders for error messages, and the repo's own `externals` setting. */
 /**
- * The repo's cache setting with its folder moved into the scratch folder:
+ * The repo's cache setting with its folder moved into `cacheDir`, or into the
+ * scratch folder when there is none:
  * `cacheDirectory` for webpack's `filesystem` cache, `storage.directory` for
  * Rspack's `persistent` cache. A memory cache, or none, is kept as it is.
  */
-export function ownedCache(cache: unknown, scratch: string): unknown {
+export function ownedCache(cache: unknown, scratch: string, cacheDir?: string): unknown {
   if (!cache || typeof cache !== 'object') return cache;
   const c = cache as Record<string, any>;
-  const directory = path.join(scratch, 'bundler-cache');
+  // The daemon gives a folder outside the repo for a live build, whose
+  // scratch is removed after each build.
+  const directory = cacheDir ?? path.join(scratch, 'bundler-cache');
   // `cacheLocation` overrides `cacheDirectory`, so it is removed.
   if (c.type === 'filesystem') {
     const { cacheLocation: _cacheLocation, ...rest } = c;

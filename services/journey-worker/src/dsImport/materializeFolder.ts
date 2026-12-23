@@ -20,6 +20,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { log } from '../log.js';
 import { RemoteSocketSource, type FolderRunId } from '../remoteSource.js';
+import { removeTree as removeBuildCopy } from '../buildHost/index.js';
 import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies.js';
 
 // Matches the daemon's ceiling for the binary read path (folder_serve.rs
@@ -93,6 +94,7 @@ export async function materializeFolderToTemp(opts: {
   await markWorkerCopy(repoRoot);
   const removeTree = async () => {
     unmarkWorkerCopy(repoRoot);
+    await removeBuildCopy(repoRoot);
     try {
       await fs.rm(repoRoot, { recursive: true, force: true });
     } catch {

@@ -33,8 +33,8 @@ use crate::convex_client::{
     QueryWakeSubscription,
 };
 use crate::locks::lock_recover;
-use crate::live_source::build_loop;
-use crate::serializer::atomic_write;
+use crate::live_source::{build_echo, build_loop};
+use crate::serializer::write_in_folder;
 use crate::validator::{self, Outcome, ValidateOptions, ValidatorSource};
 
 const POLL_MIN_MS: u64 = 2_000;
@@ -136,6 +136,16 @@ const LOCAL_BUILD_DEBOUNCE: Duration = Duration::from_millis(500);
 /// break.
 const LOCAL_BUILD_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 
+/// What a build request is, for counting rebuild loops.
+enum BuildRequest {
+    /// A file change the folder watcher saw.
+    Change(PathBuf),
+    /// The follow-up a running build queued. Its requests are already counted.
+    FollowUp,
+    /// Anything else.
+    Other,
+}
+
 /// Where a build request came from.
 ///
 /// It decides two things a watcher-driven build must not get: the reserved
@@ -147,6 +157,10 @@ const LOCAL_BUILD_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
 pub enum BuildTrigger {
     /// A file event, a poll, or the resume sweep.
     Watch,
+    /// A design system on this computer has no build yet. Nothing has
+    /// changed since a running build started, so a running build answers
+    /// this request and no second build is queued after it.
+    Initial,
     /// The user asked for this slug by name.
     Manual,
 }
@@ -848,6 +862,17 @@ impl WorkspaceSyncEngine {
     /// eight existing call sites are all watcher-driven and reading `Watch` at
     /// each of them would be noise. See [`BuildTrigger`] for what `Manual` buys.
     pub fn schedule_live_build_with(self: Arc<Self>, slug: String, trigger: BuildTrigger) {
+        self.schedule_live_build_inner(slug, trigger, BuildRequest::Other);
+    }
+
+    /// `schedule_live_build_with` for a file change the folder watcher saw at
+    /// `path`. A change that arrives during a build is counted apart from
+    /// other requests: see [`crate::live_source::build_echo`].
+    pub fn schedule_live_build_for_change(self: Arc<Self>, slug: String, trigger: BuildTrigger, path: PathBuf) {
+        self.schedule_live_build_inner(slug, trigger, BuildRequest::Change(path));
+    }
+
+    fn schedule_live_build_inner(self: Arc<Self>, slug: String, trigger: BuildTrigger, request: BuildRequest) {
         let engine = Arc::clone(&self);
         tokio::spawn(async move {
             // Acquire the slot lock up-front so we can atomically read +
@@ -857,6 +882,18 @@ impl WorkspaceSyncEngine {
             // before the inner task ever tries to re-acquire it for
             // its Pending→Running transition.
             let mut slots = engine.pending_local_builds.lock().await;
+            if trigger == BuildTrigger::Initial && matches!(slots.get(&slug), Some(BuildSlot::Running { .. })) {
+                // The running build is the first build this asks for.
+                return;
+            }
+            match &request {
+                BuildRequest::Change(path) => {
+                    build_echo::note_request(&engine.workspace_id, &slug, Some(path))
+                }
+                BuildRequest::Other => build_echo::note_request(&engine.workspace_id, &slug, None),
+                // Its requests were recorded when they arrived.
+                BuildRequest::FollowUp => {}
+            }
             match slots.get_mut(&slug) {
                 Some(BuildSlot::Running { followup_queued }) => {
                     // A build is in flight. Collapse multiple
@@ -961,6 +998,12 @@ impl WorkspaceSyncEngine {
                     let _build_slot =
                         build_loop::acquire_build_slot(trigger == BuildTrigger::Manual).await;
                     let outcome = build_loop::run_live_build(&engine, &slug, false).await;
+                    // Count a turn of a rebuild loop, and tell the user once
+                    // when changes made during builds stop starting builds.
+                    let unchanged = matches!(outcome, Ok(build_loop::BuildOutcome::NoChange { .. }));
+                    if let Some(paths) = build_echo::finish_build(&engine.workspace_id, &slug, unchanged) {
+                        build_loop::report_rebuild_loop(&engine, &slug, &paths).await;
+                    }
                     // Update the consecutive-failure counter based on
                     // outcome. Cancellation is neither a success nor a
                     // failure — it leaves the count untouched so a
@@ -1024,7 +1067,9 @@ impl WorkspaceSyncEngine {
                             Some(BuildSlot::Running { followup_queued: true })
                         );
                         slots.remove(&slug);
-                        queued
+                        // Not when every request was the build's own writes,
+                        // or a turn of a loop that has been stopped.
+                        queued && build_echo::followup_needed(&engine.workspace_id, &slug)
                     };
                     if should_followup {
                         // INFO: this is the second of the two paths that could
@@ -1040,7 +1085,7 @@ impl WorkspaceSyncEngine {
                         // lands while a manual rebuild is running came from a
                         // user who is sitting there watching it, so it keeps
                         // the lane and the backoff exemption.
-                        Arc::clone(&engine).schedule_live_build_with(slug, trigger);
+                        Arc::clone(&engine).schedule_live_build_inner(slug, trigger, BuildRequest::FollowUp);
                     }
                 }
             });
@@ -1306,6 +1351,9 @@ impl WorkspaceSyncEngine {
     /// `.yaml` extension so it'll drop the event regardless, but stamping
     /// keeps it obviously a daemon write for any future routing logic.
     pub fn write_reference_md(&self) -> Result<()> {
+        if !crate::folder_links::in_sync_folder(&self.ds_folder) {
+            return Ok(());
+        }
         let items = self.ds_snapshot();
         let frameworks: std::collections::HashMap<String, String> = lock_recover(&self.known)
             .iter()
@@ -1323,6 +1371,9 @@ impl WorkspaceSyncEngine {
     /// whether a DS they just edited actually renders. Same idempotency
     /// story as `write_reference_md`.
     pub fn write_status_md(&self) -> Result<()> {
+        if !crate::folder_links::in_sync_folder(&self.ds_folder) {
+            return Ok(());
+        }
         let items = self.ds_snapshot();
         let dev_servers = lock_recover(&self.dev_servers).clone();
         let md = ds_status_md_with_dev_servers(&items, &dev_servers);
@@ -1349,6 +1400,10 @@ impl WorkspaceSyncEngine {
     /// of slugs that need an initial build; caller schedules them once it
     /// has an `Arc<Self>`.
     async fn pull_and_apply(self: &Arc<Self>) -> Result<bool> {
+        // With the sync folder gone, writing would make a second one.
+        if !crate::folder_links::in_sync_folder(&self.ds_folder) {
+            return Ok(false);
+        }
         let metas = self
             .client
             .list_design_systems_meta_for_workspace(&self.workspace_id)
@@ -1416,7 +1471,7 @@ impl WorkspaceSyncEngine {
         for row in rows {
             let path = self.ds_folder.join(format!("{}.yaml", row.slug));
             self.stamp_written(path.clone());
-            atomic_write(&path, row.yaml.as_bytes())
+            write_in_folder(&path, row.yaml.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
 
             // Sibling `<slug>.exports.txt` carries the bundle's named
@@ -1443,7 +1498,7 @@ impl WorkspaceSyncEngine {
                         body.push_str(name);
                         body.push('\n');
                     }
-                    if let Err(err) = atomic_write(&exports_path, body.as_bytes()) {
+                    if let Err(err) = write_in_folder(&exports_path, body.as_bytes()) {
                         warn!(
                             "[ws:{}] failed to write {}: {err:#}",
                             self.workspace_id,
@@ -1551,7 +1606,7 @@ impl WorkspaceSyncEngine {
                         self.workspace_id,
                         row.slug,
                     );
-                    Arc::clone(self).schedule_live_build(row.slug.clone());
+                    Arc::clone(self).schedule_live_build_with(row.slug.clone(), BuildTrigger::Initial);
                 }
             }
         }
@@ -1628,7 +1683,7 @@ impl WorkspaceSyncEngine {
                 self.workspace_id,
                 entry.slug,
             );
-            Arc::clone(self).schedule_live_build(entry.slug);
+            Arc::clone(self).schedule_live_build_with(entry.slug, BuildTrigger::Initial);
         }
     }
 }

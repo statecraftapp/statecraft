@@ -23,7 +23,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: statecraftapp/statecraft/.github/actions/publish@v1
+      - uses: statecraftapp/statecraft/.github/actions/publish@v3
         with:
           statecraft-token: ${{ secrets.STATECRAFT_TOKEN }}
           statecraft-url: https://editor.statecraft.example.com
@@ -43,7 +43,7 @@ a build step before publishing — turn the relevant half off:
         with: { ref: ${{ github.event.release.tag_name }} }
       - run: pnpm install --frozen-lockfile
 
-      - uses: statecraftapp/statecraft/.github/actions/publish@v1
+      - uses: statecraftapp/statecraft/.github/actions/publish@v3
         with:
           statecraft-token: ${{ secrets.STATECRAFT_TOKEN }}
           statecraft-url: https://editor.statecraft.example.com
@@ -94,7 +94,7 @@ manifest; later publishes rotate its bundle.
 | `node-version` | not used | The run fails if this is set. Use the `node:` block in `statecraft.yaml`. |
 | `package-manager` | not used | The run fails if this is set. Use `install.packageManager` in `statecraft.yaml`, or `packageManager` in `package.json`. |
 | `dry-run` | `false` | Validate the manifest and stop — no install, no build, no upload. |
-| `statecraft-url` | required | Editor URL of your Statecraft server (for example `https://editor.statecraft.example.com`). Only a dry run can leave it empty. |
+| `statecraft-url` | required | Address of your Statecraft server, for example `https://editor.statecraft.example.com`. The server must serve the editor and its backend at this address, as a standard Statecraft server does. Only a dry run can leave it empty. |
 | `statecraft-cli-version` | `latest` | Pin the CLI version. |
 
 ### Output

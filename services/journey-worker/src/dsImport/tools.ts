@@ -7,6 +7,7 @@
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { existingFileInside, safeResolve } from '../pathInside.js';
 import { z } from 'zod/v4';
 import type {
   ConvexClientWrapper,
@@ -263,7 +264,7 @@ export function makeDsTools(ctx: DsToolContext) {
     }),
     run: async ({ path: relPath, offset = 0 }: { path: string; offset?: number }) => {
       try {
-        const abs = safeResolve(ctx.repoRoot, relPath);
+        const abs = existingFileInside(ctx.repoRoot, relPath);
         if (!isVisible(ctx, relPath)) {
           return `Access to ${relPath} was denied (it matches a protected/secret path and cannot be read).`;
         }
@@ -345,7 +346,7 @@ export function makeDsTools(ctx: DsToolContext) {
     }),
     run: async ({ path: relPath = 'package.json' }: { path?: string }) => {
       try {
-        const abs = safeResolve(ctx.repoRoot, relPath);
+        const abs = existingFileInside(ctx.repoRoot, relPath);
         if (!isVisible(ctx, relPath)) {
           return `Access to ${relPath} was denied (it matches a protected/secret path and cannot be read).`;
         }
@@ -1212,14 +1213,6 @@ export function makeDsTools(ctx: DsToolContext) {
 }
 
 // -- helpers ----
-
-function safeResolve(repoRoot: string, rel: string): string {
-  const resolved = path.resolve(repoRoot, rel);
-  if (!resolved.startsWith(repoRoot + path.sep) && resolved !== repoRoot) {
-    throw new Error(`path escapes repo root: ${rel}`);
-  }
-  return resolved;
-}
 
 /**
  * `listBuildOutput` is opt-in and only `list_files` sets it. `grep` must not,

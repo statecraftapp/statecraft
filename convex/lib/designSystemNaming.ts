@@ -1,10 +1,8 @@
 // Naming + slug helpers shared by `convex/designSystems.ts` and
 // `convex/designSystemGallery.ts`.
 //
-// They live here rather than in `designSystems.ts` so the gallery module, which
-// carries the 1.58 MB built-in YAML corpus in its bundle, does not have to
-// import the hot module to reach them. The split exists to keep the two
-// function modules' dependency graphs disjoint; see `convex/lib/galleryMeta.ts`.
+// They live here so `designSystemGallery.ts` can use them without importing
+// `designSystems.ts`.
 
 import type { Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';

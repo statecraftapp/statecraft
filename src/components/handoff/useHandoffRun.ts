@@ -69,8 +69,8 @@ export function useHandoffRun({
     setSubmitting(true);
     clearError();
     // Where a code run ends, stated rather than inferred. The mutations still
-    // derive it from the design system when this is absent (the CLI sends
-    // nothing), but the UI always knows. A folder-served design system can open
+    // derive it from the design system when this is absent, but the UI always
+    // knows, and the CLI always sends `repo`. A folder-served design system can open
     // a pull request, so the design system alone no longer determines this.
     const writesLocally = kind === 'local-folder';
     const target = writesLocally ? ('folder' as const) : ('repo' as const);

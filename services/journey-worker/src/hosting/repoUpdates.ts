@@ -8,7 +8,6 @@
 // Dev servers live outside any run, for as long as the worker runs. When the
 // worker starts it starts them again from the clones it kept.
 
-import { spawn, type ChildProcess } from 'node:child_process';
 import { execFile } from 'node:child_process';
 import { promises as fs, existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -21,12 +20,13 @@ import type { FunctionReturnType } from '../../../../server/runtime/server.js';
 import { api } from '../../../../convex/_generated/api.js';
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 import { toRepoRef } from '../../../../convex/lib/repoCredential.js';
-import { buildChildEnv } from '../childEnv.js';
+import { openTree, removeTree, startBuild, withBuildOwner, type BuildProcess } from '../buildHost/index.js';
 import { log } from '../log.js';
-import { cloneTargetFor, credentialFrom, shallowCloneRepo } from '../repoIngest/git.js';
-import { pickLastJsonLine, spawnAndCollect } from '../dsImport/processPublishRun.js';
+import { cloneTargetFor, credentialFrom, gitEnv, shallowCloneRepo } from '../repoIngest/git.js';
+import { pickLastJsonLine } from '../dsImport/processPublishRun.js';
+import { runPublish } from '../dsImport/publishCommand.js';
 import { STATECRAFT_CLONE_FLAG } from '../dsImport/bundlerRunner.js';
-import { resolveInside } from '../pathInside.js';
+import { resolveInside, writeInside } from '../pathInside.js';
 
 const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 const PUBLISH_TIMEOUT_MS = 30 * 60 * 1000;
@@ -170,7 +170,7 @@ export function parseServeFailureLine(stdout: string, cloneDir: string): { error
 }
 
 interface Hosted {
-  child: ChildProcess;
+  child: BuildProcess;
   cloneDir: string;
 }
 
@@ -210,7 +210,7 @@ export async function runHosting(deps: HostingDeps): Promise<void> {
     try {
       const claimed = await raw.mutation(api.repoUpdates.claimRepoUpdate, { serviceToken });
       if (claimed) {
-        await processUpdate(deps, claimed);
+        await withBuildOwner(claimed.workspaceId, () => processUpdate(deps, claimed));
         continue;
       }
     } catch (err) {
@@ -241,6 +241,9 @@ async function reconcile(deps: HostingDeps): Promise<void> {
       hosted.delete(id);
       running.child.kill('SIGTERM');
     }
+    for (const name of await fs.readdir(path.join(ROOT, id)).catch(() => [] as string[])) {
+      if (!name.endsWith('.ready')) await removeTree(path.join(ROOT, id, name));
+    }
     await fs.rm(path.join(ROOT, id), { recursive: true, force: true });
     await raw
       .mutation(api.repoUpdates.setHostedDevServer, {
@@ -270,7 +273,9 @@ async function reconcile(deps: HostingDeps): Promise<void> {
     }
     if (!(await manifestHasDevServer(manifest))) continue;
     try {
-      const record = await startDevServer(deps, ds.designSystemId, ds.slug, manifest, cloneDir);
+      const record = await withBuildOwner(ds.workspaceId, () =>
+        startDevServer(deps, ds.designSystemId, ds.slug, manifest, cloneDir),
+      );
       if (record.status === 'running') {
         log.info('hosting: dev server started', { designSystemId: ds.designSystemId });
       } else {
@@ -324,7 +329,7 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
     tempClone = cloned.repoRoot;
     await fs.mkdir(path.dirname(cloneDir), { recursive: true });
     await moveDir(cloned.repoRoot, cloneDir);
-    const commit = (await exec('git', ['rev-parse', '--short', 'HEAD'], { cwd: cloneDir })).stdout.trim();
+    const commit = (await exec('git', ['rev-parse', '--short', 'HEAD'], { cwd: cloneDir, env: gitEnv() })).stdout.trim();
 
     const minted = await raw.mutation(api.repoUpdates.mintPublishTokenForUpdate, {
       serviceToken,
@@ -332,22 +337,23 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
       attemptId,
     });
     tokenId = minted.tokenId;
-    const manifest = path.join(cloneDir, claimed.manifestPath);
+    const manifest = resolveInside(cloneDir, claimed.manifestPath);
+    if (!manifest) throw new UpdateError(`The manifest path \`${claimed.manifestPath}\` is not inside the repo.`);
     if (!existsSync(manifest)) {
       // A design system an agent imported keeps its manifest in Statecraft.
       if (!claimed.storedManifest) {
         throw new UpdateError(`The repo has no \`${claimed.manifestPath}\` at commit ${commit}.`);
       }
-      await fs.writeFile(manifest, claimed.storedManifest);
+      await writeInside(cloneDir, claimed.manifestPath, claimed.storedManifest);
     }
-    const published = await spawnAndCollect(
-      BIN,
+    const tree = await openTree(cloneDir);
+    const published = await runPublish({
       // The worker's own clone, so the CLI may record a finished install in it.
-      ['publish', '--slug', slug, '--manifest', manifest, STATECRAFT_CLONE_FLAG],
-      cloneDir,
-      minted.token,
-      { timeoutMs: PUBLISH_TIMEOUT_MS },
-    );
+      args: ['publish', '--slug', slug, '--manifest', tree.path(manifest), STATECRAFT_CLONE_FLAG],
+      cwd: tree.root,
+      token: minted.token,
+      timeoutMs: PUBLISH_TIMEOUT_MS,
+    });
     if (published.kind !== 'ok') {
       throw new UpdateError(
         published.kind === 'timeout' ? 'Publishing took more than 30 minutes.' : `Could not run ${BIN}: ${published.message}`,
@@ -357,7 +363,9 @@ async function processUpdate(deps: HostingDeps, claimed: Claimed): Promise<void>
     if (payload.status !== 'published' && payload.status !== 'nochange') {
       const e = payload.error ?? {};
       throw new UpdateError(
-        [e.title, e.detail, e.suggestion].filter(Boolean).join('\n\n') || `Publishing failed. ${tail(published.stderr)}`,
+        tree.toSourceText(
+          [e.title, e.detail, e.suggestion].filter(Boolean).join('\n\n') || `Publishing failed. ${tail(published.stderr)}`,
+        ),
       );
     }
 
@@ -545,8 +553,8 @@ async function startDevServer(
   deps: HostingDeps,
   designSystemId: Id<'designSystems'>,
   slug: string,
-  manifest: string,
-  cloneDir = path.dirname(manifest),
+  sourceManifest: string,
+  sourceDir: string,
 ): Promise<DevServerRecord> {
   lastStartAt.set(designSystemId, Date.now());
   const recordFailure = async (error: DevServerError, warnings: DevServerWarning[] = []): Promise<DevServerRecord> => {
@@ -564,6 +572,10 @@ async function startDevServer(
     return failed;
   };
 
+  // The published build's output stays, because the dev server reads it.
+  const tree = await openTree(sourceDir, { keepBuilt: true });
+  const manifest = tree.path(sourceManifest);
+  const cloneDir = tree.root;
   const args = ['design-system', 'serve', '--manifest', manifest, '--slug', slug, '--design-system-id', designSystemId];
   // Behind the team server's proxy, the port is part of a path Convex signs,
   // so pick it first.
@@ -584,11 +596,13 @@ async function startDevServer(
     basePath = signed;
     args.push('--port', String(port), '--base', basePath);
   }
-  const child = spawn(BIN, args, {
+  // The dev server runs the repo's own code, so it gets no tokens. It stops
+  // when its input closes, so it never outlives the worker.
+  const child = startBuild({
+    bin: BIN,
+    args,
     cwd: path.dirname(manifest),
-    stdio: ['pipe', 'pipe', 'pipe'],
-    // The dev server runs the repo's own code, so it gets no tokens.
-    env: buildChildEnv({ STATECRAFT_NON_INTERACTIVE: '1' }),
+    env: { STATECRAFT_NON_INTERACTIVE: '1' },
   });
 
   type StartupResult =
@@ -608,7 +622,7 @@ async function startDevServer(
       };
 
   let recentErr = '';
-  child.stderr?.on('data', (c: Buffer) => {
+  child.stderr.on('data', (c: Buffer) => {
     recentErr = (recentErr + c.toString('utf8')).slice(-8000);
   });
 
@@ -618,7 +632,7 @@ async function startDevServer(
     const finishFailure = (fallbackDetail: string) => {
       if (settled) return;
       settled = true;
-      child.stdout?.removeListener('data', onStdout);
+      child.stdout.removeListener('data', onStdout);
       const combined = `${stdoutState.failureLines}\n${stdoutState.lineBuf}`;
       const parsed = parseServeFailureLine(combined, cloneDir);
       if (parsed) {
@@ -642,7 +656,7 @@ async function startDevServer(
       const outcome = consumeStartupStdoutChunk(stdoutState, c.toString('utf8'), cloneDir);
       if (outcome.kind === 'waiting') return;
       clearTimeout(timer);
-      child.stdout?.removeListener('data', onStdout);
+      child.stdout.removeListener('data', onStdout);
       if (outcome.kind === 'malformed_ready') {
         child.kill('SIGTERM');
         finishFailure(outcome.detail);
@@ -660,8 +674,12 @@ async function startDevServer(
         remainingStdout: outcome.remainingStdout,
       });
     };
-    child.stdout?.on('data', onStdout);
-    child.once('exit', (code) => {
+    child.stdout.on('data', onStdout);
+    child.events.once('error', (err: Error) => {
+      clearTimeout(timer);
+      finishFailure(err.message);
+    });
+    child.events.once('exit', (code: number | null) => {
       clearTimeout(timer);
       finishFailure(`The dev server stopped with code ${code ?? 'unknown'}.`);
     });
@@ -672,7 +690,7 @@ async function startDevServer(
   }
 
   const previous = hosted.get(designSystemId);
-  hosted.set(designSystemId, { child, cloneDir });
+  hosted.set(designSystemId, { child, cloneDir: sourceDir });
   previous?.child.kill('SIGTERM');
 
   const warnings: DevServerWarning[] = [...startup.warnings];
@@ -730,12 +748,12 @@ async function startDevServer(
     liveBuf = '';
     handleLiveChunk(initial);
   }
-  child.stdout?.on('data', (c: Buffer) => handleLiveChunk(c.toString('utf8')));
+  child.stdout.on('data', (c: Buffer) => handleLiveChunk(c.toString('utf8')));
 
   // If it stops unexpectedly later, record the failure so the settings page
   // explains why live editing stopped while frames use the published bundle.
-  child.removeAllListeners('exit');
-  child.on('exit', (code) => {
+  child.events.removeAllListeners('exit');
+  child.events.on('exit', (code: number | null) => {
     if (hosted.get(designSystemId)?.child !== child) return;
     hosted.delete(designSystemId);
     if (liveBuf) handleLiveChunk('', true);
@@ -816,7 +834,9 @@ export async function removeOtherClones(root: string, designSystemId: string, ke
   const dir = path.join(root, designSystemId);
   for (const name of await fs.readdir(dir).catch(() => [] as string[])) {
     const full = path.join(dir, name);
-    if (full !== keep && full !== readyMarker(keep)) await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+    if (full === keep || full === readyMarker(keep)) continue;
+    if (!name.endsWith('.ready')) await removeTree(full);
+    await fs.rm(full, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -832,6 +852,7 @@ export async function removeFailedClone(
   tempClone?: string,
 ): Promise<void> {
   const rm = (p: string) => fs.rm(p, { recursive: true, force: true }).catch(() => {});
+  await removeTree(cloneDir);
   await rm(cloneDir);
   await rm(readyMarker(cloneDir));
   if (tempClone) await rm(tempClone);

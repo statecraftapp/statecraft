@@ -13,10 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
-use statecraft_sync_core::convex_client::ConvexHttpClient;
-use statecraft_sync_core::local_agent_run::{
-    self, LocalAgentRunState, LocalAgentTaskKind, LocalAgentTaskOptions, StartAgentImportSpec,
-};
+use statecraft_sync_core::local_agent_run::LocalAgentTaskKind;
+
+use crate::coding_agent;
 
 /// How often the run's status is read.
 const POLL_EVERY: Duration = Duration::from_secs(3);
@@ -31,7 +30,7 @@ pub struct PrReviewArgs {
     pub pr: Option<u32>,
     pub scope: Option<String>,
     pub agent: Option<String>,
-    pub timeout: u64,
+    pub timeout: Option<u64>,
     pub json: bool,
 }
 
@@ -82,12 +81,13 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
     let base_sha = git(&checkout, &["merge-base", &args.base, "HEAD"])?;
 
     let client = crate::signed_in_client()?;
-    let (workspace_id, _) = crate::resolve_workspace_with_slug(&client, args.workspace.as_deref()).await?;
+    let workspace = crate::workspace_for_design_system(args.workspace.as_deref(), &design_system);
+    let (workspace_id, _) = crate::resolve_workspace_with_slug(&client, workspace).await?;
+    // The server looks the design system up by slug, so send the slug of
+    // whatever reference was given.
+    let design_system = crate::resolve_design_system_row(&client, &workspace_id, &design_system).await?.slug;
 
-    let key = client.query("agentKeys:getAnthropicKeyInfo", json!({})).await?;
-    let has_key = key.get("hasKey").and_then(Value::as_bool).unwrap_or(false)
-        || key.get("platformKeyConfigured").and_then(Value::as_bool).unwrap_or(false);
-    let agent = if has_key { None } else { Some(pick_agent(args.agent.as_deref())?) };
+    let agent = coding_agent::agent_for_run(&client, args.agent.as_deref(), coding_agent::pick_agent).await?;
 
     let mut create = json!({
         "workspaceId": workspace_id,
@@ -127,30 +127,32 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
         eprintln!("{}", run_id_line(&run_id, reused, args.pr, &repo, &head_sha));
     }
 
-    if let Some((client_id, label)) = agent {
-        if !args.json {
-            eprintln!("→ {label} carries out the review, because Statecraft has no Anthropic key");
+    let running = match agent {
+        Some((client_id, label)) => {
+            if !args.json {
+                eprintln!("→ {label} carries out the review, because Statecraft has no Anthropic key");
+            }
+            Some(coding_agent::start_agent(&client, &run_id, client_id, LocalAgentTaskKind::PrReview)?)
         }
-        start_agent(&client, &run_id, client_id).await?;
-    }
+        None => None,
+    };
 
-    let deadline = (args.timeout > 0).then(|| Instant::now() + Duration::from_secs(args.timeout));
-    let mut last_phase = String::new();
-    let (status, row) = loop {
-        let row = client.query("prReviewRuns:localStatus", json!({ "runId": run_id })).await?;
-        let status = row.get("status").and_then(Value::as_str).unwrap_or("").to_string();
-        let phase = row.get("currentPhase").and_then(Value::as_str).unwrap_or("").to_string();
-        if !args.json && !phase.is_empty() && phase != last_phase {
-            eprintln!("[{status}] phase: {phase}");
-            last_phase = phase;
+    let limit = wait_limit(args.timeout, running.is_some());
+    // Without a coding agent, Ctrl-C ends the process as usual: the review
+    // goes on in Statecraft and there is nothing here to stop.
+    let has_agent = running.is_some();
+    let stop = async move {
+        if has_agent {
+            crate::stop_signal().await
+        } else {
+            std::future::pending().await
         }
-        if matches!(status.as_str(), "done" | "failed" | "cancel_requested") {
-            break (status, row);
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            break ("timeout".to_string(), row);
-        }
-        tokio::time::sleep(POLL_EVERY).await;
+    };
+    let (end, agent_stopped) = wait_then_stop_agent(&client, &run_id, args.json, limit, running, stop).await;
+    let (status, row, exit_code) = match end? {
+        WaitEnd::Ended(status, row) => (status, row, None),
+        WaitEnd::TimedOut(row) => ("timeout".to_string(), row, None),
+        WaitEnd::Stopped(row, code) => ("stopped".to_string(), row, Some(code)),
     };
 
     let site = statecraft_sync_core::deployment::site_url();
@@ -177,14 +179,114 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
                 &not_rendered,
                 row.get("lastError").and_then(Value::as_str),
                 row.get("dsBuildStatus").and_then(Value::as_str) == Some("failed"),
-                args.timeout,
+                limit.map(|l| l.as_secs()),
+                agent_stopped,
             )
         );
+    }
+    if let Some(code) = exit_code {
+        std::process::exit(code);
     }
     if status != "done" {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// How long to wait for the review. `--timeout 0` waits with no limit.
+/// Without `--timeout`, it waits 1800 seconds, or with no limit while the
+/// user's coding agent does the review, as `export` and `propose` do.
+fn wait_limit(timeout: Option<u64>, agent_running: bool) -> Option<Duration> {
+    match timeout {
+        Some(0) => None,
+        Some(s) => Some(Duration::from_secs(s)),
+        None if agent_running => None,
+        None => Some(Duration::from_secs(1800)),
+    }
+}
+
+/// How the wait for a review ended. Each holds the run's last status record.
+enum WaitEnd {
+    /// The run is done, failed or cancelled. Holds its status.
+    Ended(String, Value),
+    TimedOut(Value),
+    /// A stop signal arrived. Holds the exit code for it.
+    Stopped(Value, i32),
+}
+
+/// Read the run's status every few seconds until it ends, `limit` passes or
+/// `stop` resolves.
+async fn wait_for_review(
+    client: &statecraft_sync_core::convex_client::ConvexHttpClient,
+    run_id: &str,
+    json: bool,
+    limit: Option<Duration>,
+    stop: impl std::future::Future<Output = i32>,
+) -> Result<WaitEnd> {
+    let deadline = limit.map(|l| Instant::now() + l);
+    let mut last_phase = String::new();
+    tokio::pin!(stop);
+    loop {
+        let row = client.query("prReviewRuns:localStatus", json!({ "runId": run_id })).await?;
+        let status = row.get("status").and_then(Value::as_str).unwrap_or("").to_string();
+        let phase = row.get("currentPhase").and_then(Value::as_str).unwrap_or("").to_string();
+        if !json && !phase.is_empty() && phase != last_phase {
+            eprintln!("[{status}] phase: {phase}");
+            last_phase = phase;
+        }
+        if matches!(status.as_str(), "done" | "failed" | "cancel_requested") {
+            return Ok(WaitEnd::Ended(status, row));
+        }
+        let sleep_for = match deadline {
+            Some(d) => {
+                let left = d.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(WaitEnd::TimedOut(row));
+                }
+                POLL_EVERY.min(left)
+            }
+            None => POLL_EVERY,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            code = &mut stop => return Ok(WaitEnd::Stopped(row, code)),
+        }
+    }
+}
+
+/// Wait for the review, then stop the coding agent, if there is one, and tell
+/// the server why. The agent must not outlive this command, or the run waits
+/// for an agent that is no longer there. Also returns whether the agent was
+/// stopped before the run ended.
+async fn wait_then_stop_agent(
+    client: &statecraft_sync_core::convex_client::ConvexHttpClient,
+    run_id: &str,
+    json: bool,
+    limit: Option<Duration>,
+    agent: Option<coding_agent::RunningAgent>,
+    stop: impl std::future::Future<Output = i32>,
+) -> (Result<WaitEnd>, bool) {
+    let end = wait_for_review(client, run_id, json, limit, stop).await;
+    let agent_stopped = agent.is_some() && !matches!(end, Ok(WaitEnd::Ended(..)));
+    if let Some(agent) = agent {
+        if agent_stopped && !json {
+            eprintln!("→ stopping the coding agent");
+        }
+        agent.stop(agent_stop_reason(&end)).await;
+    }
+    (end, agent_stopped)
+}
+
+/// The error the server records when this command stops the coding agent.
+fn agent_stop_reason(end: &Result<WaitEnd>) -> String {
+    match end {
+        Ok(WaitEnd::Ended(..)) => "The run ended.".to_string(),
+        Ok(WaitEnd::TimedOut(_)) => {
+            "`statecraft pr-review` stopped waiting, so it stopped the coding agent.".to_string()
+        }
+        Ok(WaitEnd::Stopped(..)) => "`statecraft pr-review` was stopped, so it stopped the coding agent.".to_string(),
+        Err(e) => format!("`statecraft pr-review` could not read the run, so it stopped the coding agent: {e:#}"),
+    }
 }
 
 /// The line that names the run. A review is one run for each pull request, so
@@ -248,65 +350,6 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// The coding agent to use: the one named by `--agent`, or the first one
-/// Statecraft can run on this computer. Returns its id and name.
-fn pick_agent(wanted: Option<&str>) -> Result<(String, String)> {
-    let status = statecraft_sync_core::mcp_config::status(None)?;
-    let runnable: Vec<_> = status.clients.into_iter().filter(|c| c.can_run_in_app).collect();
-    let picked = match wanted {
-        Some(id) => runnable.into_iter().find(|c| c.id == id),
-        None => runnable.into_iter().next(),
-    };
-    match picked {
-        Some(c) => Ok((c.id, c.label)),
-        None if wanted.is_some() => bail!(
-            "Statecraft cannot run `{}` on this computer. Install it, or leave out --agent.",
-            wanted.unwrap_or_default()
-        ),
-        None => bail!(
-            "Statecraft has no Anthropic key, and this computer has no coding agent that Statecraft \
-             can run. Add a key under Account, or install Claude Code or Codex."
-        ),
-    }
-}
-
-/// Start the coding agent on the run. When it stops, the run is told, so the
-/// worker fails it with the agent's reason rather than waiting.
-async fn start_agent(client: &ConvexHttpClient, run_id: &str, client_id: String) -> Result<()> {
-    let task = LocalAgentTaskOptions {
-        kind: LocalAgentTaskKind::PrReview,
-        statecraft_run_id: Some(run_id.to_string()),
-        ..LocalAgentTaskOptions::default()
-    };
-    let (handle, fut) = local_agent_run::start(StartAgentImportSpec {
-        run_id: None,
-        client_id,
-        folder: None,
-        workspace_ref: None,
-        task,
-        statecraft_bin: None,
-        on_update: None,
-        own_process_group: false,
-        confirm_write_back: None,
-    })?;
-    let client = client.clone();
-    let run_id = run_id.to_string();
-    tokio::spawn(async move {
-        let _keep_handle = handle;
-        let snap = fut.await;
-        let error = match snap.state {
-            LocalAgentRunState::Succeeded | LocalAgentRunState::LaunchedExternal => None,
-            _ => Some(snap.error.unwrap_or(snap.headline)),
-        };
-        let mut args = json!({ "runId": run_id });
-        if let Some(e) = error {
-            args["error"] = json!(e);
-        }
-        let _ = client.mutation("localAgentTasks:reportAgentStopped", args).await;
-    });
-    Ok(())
-}
-
 /// `owner/name` from a repository address such as `https://github.com/acme/ui.git`.
 fn repo_path_from_url(url: &str) -> Option<String> {
     let rest = url.trim().strip_prefix("https://")?;
@@ -354,7 +397,8 @@ fn review_summary(
     not_rendered: &[String],
     last_error: Option<&str>,
     ds_build_failed: bool,
-    timeout_secs: u64,
+    timeout_secs: Option<u64>,
+    agent_stopped: bool,
 ) -> String {
     let mut body = String::new();
     match status {
@@ -389,9 +433,19 @@ fn review_summary(
             }
         }
         "cancel_requested" => body.push_str("**Statecraft preview cancelled.**\n"),
-        "timeout" => body.push_str(&format!(
-            "**Statecraft preview still running** after {timeout_secs}s. The agent may still complete; check the workspace's PR Reviews surface for the latest status.\n"
+        "timeout" if agent_stopped => body.push_str(&format!(
+            "**Statecraft preview stopped** after {}s without a result. The coding agent was stopped, so the \
+             review fails. Run the command again with a longer `--timeout`, or `--timeout 0` to wait with no limit.\n",
+            timeout_secs.unwrap_or(0)
         )),
+        "timeout" => body.push_str(&format!(
+            "**Statecraft preview still running** after {}s. The review goes on in Statecraft. Open the \
+             workspace in the editor to see the result.\n",
+            timeout_secs.unwrap_or(0)
+        )),
+        "stopped" => body.push_str(
+            "**Statecraft preview stopped.** The coding agent was stopped, so the review fails.\n",
+        ),
         other => body.push_str(&format!("**Statecraft preview** ended with unexpected status: `{other}`.\n")),
     }
     body
@@ -484,7 +538,7 @@ mod tests {
     #[test]
     fn summary_lists_the_affected_journeys() {
         let links = vec![("Checkout".to_string(), "https://e/w/1/p/2".to_string())];
-        let body = review_summary("done", &links, &[], None, false, 600);
+        let body = review_summary("done", &links, &[], None, false, Some(600), false);
         assert!(body.contains("1 journey affected by this PR"));
         assert!(body.contains("- [Checkout](https://e/w/1/p/2)"));
         assert!(!body.contains("not rendered"));
@@ -496,7 +550,7 @@ mod tests {
         let row = json!({ "notRenderedJourneys": [{ "slug": "a", "name": "Sign in" }, { "slug": "b", "name": "Settings" }] });
         let not_rendered = not_rendered_journeys(&row);
         assert_eq!(not_rendered, ["Sign in", "Settings"]);
-        let body = review_summary("done", &links, &not_rendered, None, false, 600);
+        let body = review_summary("done", &links, &not_rendered, None, false, Some(600), false);
         assert!(
             body.contains("Also affected, but not rendered: Sign in, Settings."),
             "{body}"
@@ -506,8 +560,107 @@ mod tests {
 
     #[test]
     fn summary_shows_the_error_when_the_review_fails() {
-        let body = review_summary("failed", &[], &[], Some("boom"), true, 600);
+        let body = review_summary("failed", &[], &[], Some("boom"), true, Some(600), false);
         assert!(body.contains("design system build failed"));
         assert!(body.contains("```\nboom\n```"));
+    }
+
+    #[test]
+    fn the_wait_has_no_limit_while_the_coding_agent_reviews() {
+        assert_eq!(wait_limit(None, false), Some(Duration::from_secs(1800)));
+        assert_eq!(wait_limit(None, true), None);
+        assert_eq!(wait_limit(Some(60), true), Some(Duration::from_secs(60)));
+        assert_eq!(wait_limit(Some(0), false), None);
+    }
+
+    #[test]
+    fn a_timeout_says_whether_the_review_goes_on() {
+        let body = review_summary("timeout", &[], &[], None, false, Some(60), true);
+        assert!(body.contains("stopped** after 60s"), "{body}");
+        assert!(body.contains("review fails"), "{body}");
+        assert!(!body.contains("may still complete"), "{body}");
+        let body = review_summary("timeout", &[], &[], None, false, Some(1800), false);
+        assert!(body.contains("still running** after 1800s"), "{body}");
+        assert!(body.contains("goes on in Statecraft"), "{body}");
+        let body = review_summary("stopped", &[], &[], None, false, None, true);
+        assert!(body.contains("coding agent was stopped"), "{body}");
+    }
+
+    /// The server answers every call, including `localStatus`, with a run
+    /// that is still going.
+    const RUNNING: &str = r#"{"status":"success","value":{"status":"surveying"}}"#;
+
+    /// A coding agent that works until it is cancelled. The flag is set once
+    /// it is cancelled.
+    fn agent_until_cancelled(
+        client: &statecraft_sync_core::convex_client::ConvexHttpClient,
+    ) -> (coding_agent::RunningAgent, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let flag = cancelled.clone();
+        let agent = coding_agent::watch_agent(
+            client,
+            "run-1",
+            move || {
+                flag.store(true, Ordering::SeqCst);
+                if let Some(tx) = statecraft_sync_core::locks::lock_recover(&tx).take() {
+                    let _ = tx.send(());
+                }
+            },
+            async move {
+                let _ = rx.await;
+                coding_agent::tests::snapshot("cancelled", "Cancelled.")
+            },
+        );
+        (agent, cancelled)
+    }
+
+    fn reported_errors(seen: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        statecraft_sync_core::locks::lock_recover(seen)
+            .iter()
+            .filter_map(|b| serde_json::from_str::<Value>(b).ok())
+            .filter(|b| b["path"] == "localAgentTasks:reportAgentStopped")
+            .map(|b| b["args"][0]["error"].as_str().unwrap_or_default().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_timeout_stops_the_coding_agent_and_tells_the_server() {
+        let (url, seen) = coding_agent::tests::recording_server(RUNNING).await;
+        let client = statecraft_sync_core::convex_client::ConvexHttpClient::new(url).with_token("jwt");
+        let (agent, cancelled) = agent_until_cancelled(&client);
+        let (end, agent_stopped) = tokio::time::timeout(
+            Duration::from_secs(20),
+            wait_then_stop_agent(&client, "run-1", true, Some(Duration::from_millis(10)), Some(agent), std::future::pending()),
+        )
+        .await
+        .expect("the wait did not end");
+        assert!(matches!(end, Ok(WaitEnd::TimedOut(_))));
+        assert!(agent_stopped);
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst), "the agent must be cancelled");
+        let errors = reported_errors(&seen);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("stopped waiting"), "{errors:?}");
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_stops_the_coding_agent_and_tells_the_server() {
+        let (url, seen) = coding_agent::tests::recording_server(RUNNING).await;
+        let client = statecraft_sync_core::convex_client::ConvexHttpClient::new(url).with_token("jwt");
+        let (agent, cancelled) = agent_until_cancelled(&client);
+        let (end, agent_stopped) = tokio::time::timeout(
+            Duration::from_secs(20),
+            wait_then_stop_agent(&client, "run-1", true, None, Some(agent), async { 130 }),
+        )
+        .await
+        .expect("the wait did not end");
+        assert!(matches!(end, Ok(WaitEnd::Stopped(_, 130))));
+        assert!(agent_stopped);
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst), "the agent must be cancelled");
+        let errors = reported_errors(&seen);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("was stopped"), "{errors:?}");
     }
 }

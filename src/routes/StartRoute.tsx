@@ -8,8 +8,7 @@ import { isSelectableDesignSystem } from '../adapters/designSystemVisibility';
 import type { ImportSource } from '../components/git/importSources';
 import { AddDesignSystem } from '../components/firstUse/AddDesignSystem';
 import { BuildingOrReady } from '../components/firstUse/BuildingOrReady';
-import { ChooseALibrary } from '../components/firstUse/ChooseALibrary';
-import { PreviewALibrary } from '../components/firstUse/PreviewALibrary';
+import { StartWithPlainHtml } from '../components/firstUse/StartWithPlainHtml';
 import { ConnectAFolder } from '../components/firstUse/ConnectAFolder';
 import { ConnectYourCode } from '../components/firstUse/ConnectYourCode';
 import { NeedsApproval } from '../components/firstUse/NeedsApproval';
@@ -38,8 +37,7 @@ export function StartRoute() {
 
   const go = (next: {
     source?: ImportSource;
-    view?: 'library' | 'approval';
-    preview?: string;
+    view?: 'plain-html' | 'approval';
     run?: string;
   }) =>
     navigate({
@@ -51,10 +49,8 @@ export function StartRoute() {
 
   const step = search.run
     ? 'run'
-    : search.view === 'library'
-      ? search.preview
-        ? 'libraryPreview'
-        : 'library'
+    : search.view === 'plain-html'
+      ? 'plainHtml'
       : search.view === 'approval'
         ? 'approval'
         : search.source === 'folder'
@@ -78,7 +74,7 @@ export function StartRoute() {
   );
 
   // Live exit when a connected coding agent publishes a design system via
-  // `statecraft mcp` (`publish_local_design_system`) or `statecraft live register`:
+  // `statecraft mcp` (`publish_local_design_system`) or `statecraft design-system add`:
   // as soon as a selectable design system lands in the workspace, transition
   // straight into Projects with no manual reload.
   const dsRows = useQuery(
@@ -119,24 +115,10 @@ export function StartRoute() {
     );
   }
 
-  if (step === 'libraryPreview') {
+  if (step === 'plainHtml') {
     return (
-      <PreviewALibrary
+      <StartWithPlainHtml
         workspaceId={wsId}
-        templateKey={search.preview as string}
-        onBack={() => go({ view: 'library' })}
-        onInstalled={() =>
-          navigate({ to: '/w/$workspaceId', params: { workspaceId }, replace: true })
-        }
-      />
-    );
-  }
-
-  if (step === 'library') {
-    return (
-      <ChooseALibrary
-        workspaceId={wsId}
-        onPreview={(key) => go({ view: 'library', preview: key })}
         onBack={() => go({})}
         // Straight back to Projects: the gate now passes, so this is the exit
         // out of first use rather than another first-use screen.
@@ -151,7 +133,7 @@ export function StartRoute() {
     return (
       <NeedsApproval
         onBack={() => go({ source: 'github' })}
-        onPickLibrary={() => go({ view: 'library' })}
+        onUsePlainHtml={() => go({ view: 'plain-html' })}
         onUsePublicRepo={() => go({ source: 'github' })}
       />
     );
@@ -162,7 +144,7 @@ export function StartRoute() {
       <ConnectAFolder
         workspaceId={wsId}
         onBack={() => go({})}
-        onPickLibrary={() => go({ view: 'library' })}
+        onUsePlainHtml={() => go({ view: 'plain-html' })}
         onStarted={(runId) => go({ run: runId })}
       />
     );
@@ -174,7 +156,7 @@ export function StartRoute() {
         workspaceId={wsId}
         onBack={() => go({})}
         onConnectRepo={() => go({ source: 'github' })}
-        onPickLibrary={() => go({ view: 'library' })}
+        onUsePlainHtml={() => go({ view: 'plain-html' })}
       />
     );
   }
@@ -186,7 +168,7 @@ export function StartRoute() {
         source={search.source}
         onBack={() => go({})}
         onNoAdmin={() => go({ view: 'approval' })}
-        onPickLibrary={() => go({ view: 'library' })}
+        onUsePlainHtml={() => go({ view: 'plain-html' })}
         onStarted={(runId) => go({ run: runId })}
       />
     );
@@ -200,7 +182,7 @@ export function StartRoute() {
       <AddDesignSystem
         workspaceId={wsId}
         onPickSource={(source) => go({ source })}
-        onPickLibrary={() => go({ view: 'library' })}
+        onUsePlainHtml={() => go({ view: 'plain-html' })}
       />
     </>
   );

@@ -239,7 +239,7 @@ const TailwindRenderZ = z
   })
   .default({ enabled: false, config: {}, customCss: '' });
 
-// `tailwind.build` — build-time spec consumed by `statecraft publish` /
+// `tailwind.build` — build-time spec consumed by `statecraft design-system publish` /
 // the live-source daemon. `config` is a string path into the user's repo.
 // The editor does not act on these fields; defined here only so row YAML
 // validation tolerates a `tailwind.build` block being present (lossless
@@ -572,7 +572,7 @@ const HandoffZ = z
   .optional();
 
 // Build configuration for repo-authored manifests, consumed by the desktop
-// daemon and by `statecraft publish`. Identifies what the bundle is: entry,
+// daemon and by `statecraft design-system publish`. Identifies what the bundle is: entry,
 // framework, optional frame wrapper. As of issue #49 the "how to build"
 // half (install config, aliases, resolveConditions, scssShared, defines)
 // also lives in the manifest, as top-level siblings of `build:`, making
@@ -717,7 +717,7 @@ const BuildZ = z
       ),
   })
   .describe(
-    'CI-publish build configuration. Only consulted by `statecraft publish`; the runtime resolver ignores it.',
+    'CI-publish build configuration. Only consulted by `statecraft design-system publish`; the runtime resolver ignores it.',
   );
 
 export const DesignSystemYamlZ = z.object({
@@ -739,7 +739,7 @@ export const DesignSystemYamlZ = z.object({
   // them out of the canvas palette, where they would render as broken
   // pseudo-components (`<useToast />`, `<buttonVariants />`).
   // `_design-systems/<slug>.exports.txt` lists the bundle's named exports
-  // so authoring agents have a copy-from list. `statecraft publish` warns
+  // so authoring agents have a copy-from list. `statecraft design-system publish` warns
   // when bundle exports aren't represented here; `--strict-scope` fails on
   // mismatch.
   scope: z.array(z.string().min(1)).default([]),

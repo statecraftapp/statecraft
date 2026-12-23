@@ -177,13 +177,13 @@ if [[ "$needs_build" == "true" ]]; then
     comment_body="$SC_MARKER
 **Statecraft preview · design system build failed.**
 
-The runner-side build of your design system failed before the PR-review run could start. The error from \`statecraft publish\`:
+The runner-side build of your design system failed before the PR-review run could start. The error from \`statecraft design-system publish\`:
 
 \`\`\`
 $publish_error
 \`\`\`
 
-_Run \`statecraft publish --build-only\` locally to reproduce the build failure._"
+_To see the same error on your own computer, run \`statecraft design-system publish --build-only --manifest <path to statecraft.yaml>\`._"
     sc_post_comment "$comment_body"
     rm -f "$status_file"
     exit 1

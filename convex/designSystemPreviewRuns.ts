@@ -35,7 +35,7 @@ import { action, internalMutation, internalQuery, mutation, query } from './_gen
 import type { QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import { requireServiceToken, normalizeBearer, peekServiceToken } from './serviceTokens';
+import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody, writeDesignSystemBody } from './lib/designSystemBodies';
 
@@ -342,7 +342,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
 
     if (patch.status !== undefined) {
@@ -436,7 +436,7 @@ export const appendTurn = mutation({
     ),
   },
   handler: async (ctx, { serviceToken, runId, turnIndex, role, content, kind }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     await requireRunOfKind(ctx, runId, KIND);
     await appendRunTurn(ctx, runId, { turnIndex, role, content, kind });
   },
@@ -458,7 +458,7 @@ export const appendTurn = mutation({
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requirePreviewScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await getRunOfKind(ctx, runId, KIND);
     if (!run) return VANISHED_RUN_STATUS;
     return { status: run.status, queuedCount: 0 };
@@ -468,7 +468,7 @@ export const getRunStatus = query({
 export const getTurnsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requirePreviewScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     if (!(await getRunOfKind(ctx, runId, KIND))) return [];
     return listRunTurns(ctx, runId);
   },
@@ -477,7 +477,7 @@ export const getTurnsForRun = query({
 export const getBuildContextForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requirePreviewScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
@@ -552,7 +552,7 @@ export const getRepoCredentialForRun = action({
 export const _resolveRunForRepoCredential = internalQuery({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requirePreviewScope(ctx, serviceToken);
+    await peekLiveRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     // Null for the folder arm, where the tree comes over the #223 relay rather
     // than from a clone.
@@ -567,7 +567,7 @@ export const listYjsIdsForRun = query({
     projectId: v.id('projects'),
   },
   handler: async (ctx, { serviceToken, runId, projectId }) => {
-    await requirePreviewScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     assertCovers(run, projectId);
     return readYjsIdsForProject(ctx, projectId);
@@ -582,7 +582,7 @@ export const getYjsBytesForRun = query({
     ids: v.array(v.id('yjsUpdates')),
   },
   handler: async (ctx, { serviceToken, runId, projectId, ids }) => {
-    await requirePreviewScope(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     assertCovers(run, projectId);
     return readYjsBytesForProject(ctx, projectId, ids);
@@ -604,7 +604,7 @@ export const getYjsBytesForRun = query({
 export const mintPreviewPublishTokenForRun = mutation({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const parent = await ctx.db.get(run.designSystemId);
     if (!parent) throwAppError('NOT_FOUND', { resource: 'design-system' });
@@ -677,16 +677,6 @@ export const mintPreviewPublishTokenForRun = mutation({
     };
   },
 });
-
-// Shared read-side service-token guard (queries can't mutate lastUsedAt).
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function requirePreviewScope(ctx: any, serviceToken: string) {
-  const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-  if (!resolved.scopes.includes('journey:run')) {
-    throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-  }
-}
 
 // -----------------------------------------------------------------------------
 // Dev helpers

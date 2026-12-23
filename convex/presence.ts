@@ -4,6 +4,7 @@ import { auth } from './auth';
 import { requireMembership } from './workspaces';
 import { resolveImageUrl } from './users';
 import { throwAppError } from './lib/appErrors';
+import { getLiveProject } from './lib/liveProject';
 
 const STALE_MS = 15_000;
 
@@ -32,7 +33,7 @@ export const heartbeat = mutation({
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     // Best-effort: drop the heartbeat silently when over budget rather than
     // throw (see `attendance.ping`). The next tick re-sends within 1–5s.
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, project.workspaceId);
 
@@ -81,7 +82,7 @@ export const leave = mutation({
 export const forProject = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return [];
     try {
       await requireMembership(ctx, project.workspaceId);
@@ -132,7 +133,7 @@ export const forProject = query({
 export const freshnessForProject = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return { fresh: false };
     try {
       await requireMembership(ctx, project.workspaceId);

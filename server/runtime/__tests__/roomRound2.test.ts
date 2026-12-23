@@ -28,6 +28,7 @@ import { StatecraftHttpBackend } from '../httpServer.js';
 import { ConvexClient, ConvexHttpClient } from '../browserClient.js';
 import { YJS_WS_OP_SYNC_STEP_1, YJS_WS_OP_UPDATE } from '../ydocRooms.js';
 import { appendYjsRow, deleteYjsMetasForProject } from '../../../convex/lib/yjsLog.js';
+import { SYNC_VERSION } from '../../../convex/lib/syncVersion.js';
 
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -184,10 +185,12 @@ async function readPersistedStates(b: Booted, projectId: string): Promise<{
 }> {
   const metas = (await b.client.query(anyApi.yjsUpdates.listIdsForProject, {
     projectId,
+    syncVersion: SYNC_VERSION,
   })) as Array<{ _id: string; _creationTime: number }>;
   const rows = metas.length
     ? ((await b.client.query(anyApi.yjsUpdates.getBytes, {
         ids: metas.map((m) => m._id),
+        syncVersion: SYNC_VERSION,
       })) as Array<{ _id: string; bytes: ArrayBuffer }>)
     : [];
   const doc = new Y.Doc();
@@ -267,6 +270,7 @@ async function connectPeer(
   ws.send(
     JSON.stringify({
       type: 'auth',
+      syncVersion: SYNC_VERSION,
       token: b.token,
       clientId: 'r2-peer',
       ...(opts.generation !== undefined ? { generation: opts.generation } : {}),
@@ -383,6 +387,7 @@ test('R2-C1: a rebase under an open room is never undone by connected, reconnect
           clientId: 'stale-tab',
           bytes: toBuffer(Y.encodeStateAsUpdate(peer.doc)),
           generation: oldGeneration,
+          syncVersion: SYNC_VERSION,
         }),
       /stale-generation/,
     );

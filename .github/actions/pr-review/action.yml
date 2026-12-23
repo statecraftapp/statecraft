@@ -81,7 +81,7 @@ inputs:
   statecraft-cli-version:
     description: >
       Statecraft CLI version installed on the runner for the DS-build step.
-      Defaults to `latest`. Pin a specific version (for example `1.0.2`) to lock
+      Defaults to `latest`. Pin a specific version (for example `3.0.0`) to lock
       against breaking CLI changes between action minor releases.
     required: false
     default: 'latest'

@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeTree } from '../buildHost/index.js';
 import { workerCacheDir } from '../config.js';
 import { gitHostBaseUrl } from '../../../../convex/lib/ssrfGuard.js';
 
@@ -152,6 +153,7 @@ export async function evictRepoCache(
     const dir = path.join(base, name);
     const release = await acquireDirLock(dir, now);
     if (!release) continue; // in use
+    await removeTree(path.join(dir, 'checkout'));
     await fs.rm(dir, { recursive: true, force: true });
     removed.push(name);
   }

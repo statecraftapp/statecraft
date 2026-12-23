@@ -16,8 +16,8 @@
 // bespoke bundler, so preview bundles and published bundles are built by
 // identical code.
 
-import { spawn } from 'node:child_process';
-import { buildChildEnv } from '../childEnv.js';
+import { openTree } from '../buildHost/index.js';
+import { runPublish } from '../dsImport/publishCommand.js';
 import path from 'node:path';
 import { log } from '../log.js';
 import { STATECRAFT_CLONE_FLAG } from '../dsImport/bundlerRunner.js';
@@ -60,7 +60,8 @@ export async function buildPreviewFromVerifiedTree(opts: {
   token: string;
 }): Promise<PreviewBuildResult> {
   const manifestPath = path.join(opts.repoRoot, opts.manifestRelPath);
-  const args = previewPublishArgs(manifestPath, opts.slug, await isWorkerCopy(opts.repoRoot));
+  const tree = await openTree(opts.repoRoot);
+  const args = previewPublishArgs(tree.path(manifestPath), opts.slug, await isWorkerCopy(opts.repoRoot));
 
   log.info('preview-build: invoking statecraft publish on the verified tree', {
     runId: opts.runId,
@@ -69,7 +70,12 @@ export async function buildPreviewFromVerifiedTree(opts: {
     repoRoot: opts.repoRoot,
   });
 
-  const result = await spawnAndCollect(BIN, args, opts.repoRoot, opts.token);
+  const result = await runPublish({
+    args,
+    cwd: tree.root,
+    token: opts.token,
+    timeoutMs: PUBLISH_TIMEOUT_MS,
+  });
 
   if (result.kind === 'timeout') {
     return {
@@ -125,56 +131,6 @@ export async function buildPreviewFromVerifiedTree(opts: {
     jsHash: String(payload.jsHash ?? ''),
     durationMs: Number(payload.durationMs ?? 0),
   };
-}
-
-type SpawnResult =
-  | { kind: 'ok'; exitCode: number; stdout: string; stderr: string }
-  | { kind: 'timeout'; stdout: string; stderr: string }
-  | { kind: 'spawn_failed'; message: string };
-
-function spawnAndCollect(bin: string, args: string[], cwd: string, token: string): Promise<SpawnResult> {
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const child = spawn(bin, args, {
-      cwd,
-      // The build runs the repository's own code; see childEnv.ts.
-      env: buildChildEnv({
-        STATECRAFT_TOKEN: token,
-        STATECRAFT_NON_INTERACTIVE: '1',
-        VITE_CONVEX_URL: process.env.VITE_CONVEX_URL ?? process.env.CONVEX_URL ?? '',
-      }),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      child.kill('SIGKILL');
-      resolve({ kind: 'timeout', stdout, stderr });
-    }, PUBLISH_TIMEOUT_MS);
-
-    child.stdout.on('data', (d) => {
-      stdout += String(d);
-    });
-    child.stderr.on('data', (d) => {
-      stderr += String(d);
-    });
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ kind: 'spawn_failed', message: String(err) });
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ kind: 'ok', exitCode: code ?? -1, stdout, stderr });
-    });
-  });
 }
 
 function pickLastJsonLine(stdout: string): Record<string, unknown> | null {

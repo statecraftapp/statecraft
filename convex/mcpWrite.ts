@@ -47,6 +47,8 @@ import { renderDsReferenceBlock } from './lib/dsReference';
 import { applyTextDiff } from './lib/textDiff';
 import {
   ORIGIN_LOCAL,
+  orderedFrames,
+  stampCode,
   getComments,
   getMeta,
   getStates,
@@ -54,9 +56,13 @@ import {
   getTransitions,
   stateMapFromPlain,
   transitionMapFromPlain,
+  findFrame,
+  trashFrame,
+  visibleTransitions,
 } from './yjsSchema';
 import { coveredComponentsFrom, pendingEditsFor, resolveComponentSetContext, sourcePathText } from './lib/pendingEdits';
 import { validate, fragmentWrapIfMultiRoot } from '../scripts/stateValidatorCore';
+import { getLiveProject, isLive } from './lib/liveProject';
 
 const BYTES_CHUNK = 8;
 
@@ -103,12 +109,15 @@ async function dsPayload(ctx: QueryCtx, ds: Doc<'designSystems'> | null): Promis
   };
 }
 
+const IN_TRASH = 'This project is in Trash. The user can restore it in Statecraft.';
+
 // Everything an edit or read needs, or the reason it cannot happen. Never
 // throws, so the MCP layer can turn a refusal into a message the model reads.
 export const _projectContext = internalQuery({
   args: { userId: v.id('users'), projectId: v.string(), write: v.boolean() },
   handler: async (ctx, { userId, projectId, write }): Promise<ProjectContext> => {
     const id = ctx.db.normalizeId('projects', projectId);
+    // includes-trash: so the reply can say where the project is.
     const project = id ? await ctx.db.get(id) : null;
     if (!project) return { ok: false, error: 'No project with that id. Call list_projects to find one.' };
     try {
@@ -121,6 +130,7 @@ export const _projectContext = internalQuery({
           : 'No project with that id. Call list_projects to find one.',
       };
     }
+    if (!isLive(project)) return { ok: false, error: IN_TRASH };
     const ds = await dsPayload(ctx, await resolveDs(ctx, project.workspaceId, project.designSystemId));
     return {
       ok: true,
@@ -156,8 +166,8 @@ export const _appendDelta = internalMutation({
     ctx,
     { userId, projectId, bytes, statesCount, transitionsCount },
   ): Promise<{ ok: true } | { ok: false; error: string }> => {
-    const project = await ctx.db.get(projectId);
-    if (!project) return { ok: false, error: 'The project no longer exists.' };
+    const project = await getLiveProject(ctx, projectId);
+    if (!project) return { ok: false, error: 'The project was deleted.' };
     // Re-checked here, inside the mutation that writes: the action's earlier
     // check ran in a separate transaction.
     try {
@@ -202,11 +212,6 @@ async function loadDoc(ctx: ActionCtx, projectId: Id<'projects'>): Promise<Y.Doc
   const doc = new Y.Doc();
   for (const id of ids) Y.applyUpdate(doc, new Uint8Array(bytesById.get(id)!));
   return doc;
-}
-
-function findStateMap(doc: Y.Doc, stateId: string): Y.Map<unknown> | null {
-  for (const m of getStates(doc)) if (m.get('id') === stateId) return m;
-  return null;
 }
 
 function findTransitionMap(doc: Y.Doc, transitionId: string): Y.Map<unknown> | null {
@@ -271,8 +276,7 @@ export const readProject = internalAction({
     const pc = await readContext(ctx, userId, projectId, false);
     if (!pc.ok) return { ok: false, error: pc.error };
     const doc = await loadDoc(ctx, pc.projectId);
-    const states = getStates(doc)
-      .toArray()
+    const states = orderedFrames(doc)
       .map((m) => ({
         id: String(m.get('id')),
         name: String(m.get('name') ?? ''),
@@ -280,8 +284,7 @@ export const readProject = internalAction({
       }))
       .filter((s) => !stateId || s.id === stateId);
     if (stateId && states.length === 0) return { ok: false, error: `No state ${stateId} in this project.` };
-    const transitions = getTransitions(doc)
-      .toArray()
+    const transitions = visibleTransitions(doc)
       .map((m) => ({
         id: String(m.get('id')),
         fromStateId: String(m.get('fromStateId')),
@@ -398,7 +401,7 @@ export const applyEdit = internalAction({
     doc.transact(() => {
       if (op.kind === 'commitState') {
         if (op.stateId) {
-          const m = findStateMap(doc, op.stateId);
+          const m = findFrame(doc, op.stateId);
           if (!m) {
             result = { ok: false, error: `No state ${op.stateId} in this project. Omit stateId to create a new state.` };
             return;
@@ -406,33 +409,31 @@ export const applyEdit = internalAction({
           const text = m.get('code');
           if (text instanceof Y.Text) applyTextDiff(text, code!);
           else m.set('code', new Y.Text(code!));
+          stampCode(m, { at: Date.now(), userId, source: 'agent' });
           if (op.name && op.name !== m.get('name')) m.set('name', op.name);
           result = { ok: true, message: `Updated ${String(m.get('name'))}.`, stateId: op.stateId };
         } else {
           const id = shortId('state');
-          const name = op.name?.trim() || `Screen ${getStates(doc).length + 1}`;
-          getStates(doc).push([stateMapFromPlain({ id, name, nodes: [], code: code!, width: NEW_STATE_WIDTH })]);
+          const name = op.name?.trim() || `Screen ${orderedFrames(doc).length + 1}`;
+          const added = stateMapFromPlain({ id, name, nodes: [], code: code!, width: NEW_STATE_WIDTH });
+          stampCode(added, { at: Date.now(), userId, source: 'agent' });
+          getStates(doc).push([added]);
           result = { ok: true, message: `Created ${name}.`, stateId: id };
         }
       } else if (op.kind === 'deleteState') {
-        const states = getStates(doc);
-        const idx = states.toArray().findIndex((m) => m.get('id') === op.stateId);
-        if (idx < 0) {
+        const frame = findFrame(doc, op.stateId);
+        if (!frame) {
           result = { ok: false, error: `No state ${op.stateId} in this project.` };
           return;
         }
-        const name = String(states.get(idx).get('name'));
-        states.delete(idx, 1);
-        // Transitions touching it go too, back to front so indices hold.
-        const transitions = getTransitions(doc);
-        for (let i = transitions.length - 1; i >= 0; i--) {
-          const t = transitions.get(i);
-          if (t.get('fromStateId') === op.stateId || t.get('toStateId') === op.stateId) transitions.delete(i, 1);
-        }
-        result = { ok: true, message: `Deleted ${name} and its transitions.` };
+        trashFrame(frame, { at: Date.now(), userId });
+        result = {
+          ok: true,
+          message: `Moved ${String(frame.get('name'))} to Trash. A person can restore it in the app.`,
+        };
       } else if (op.kind === 'commitTransition') {
         for (const sid of [op.fromStateId, op.toStateId]) {
-          if (sid && !findStateMap(doc, sid)) {
+          if (sid && !findFrame(doc, sid)) {
             result = { ok: false, error: `No state ${sid} in this project.` };
             return;
           }
@@ -480,8 +481,8 @@ export const applyEdit = internalAction({
       userId,
       projectId: pc.projectId,
       bytes: delta.buffer.slice(delta.byteOffset, delta.byteOffset + delta.byteLength) as ArrayBuffer,
-      statesCount: getStates(doc).length,
-      transitionsCount: getTransitions(doc).length,
+      statesCount: orderedFrames(doc).length,
+      transitionsCount: visibleTransitions(doc).length,
     });
     if (!appended.ok) return { ok: false, error: appended.error };
     return warnings.length ? { ...result, warnings } : result;
@@ -547,7 +548,7 @@ export const _projectDesignSystemId = internalQuery({
   args: { userId: v.id('users'), projectId: v.string() },
   handler: async (ctx, { userId, projectId }) => {
     const id = ctx.db.normalizeId('projects', projectId);
-    const project = id ? await ctx.db.get(id) : null;
+    const project = id ? await getLiveProject(ctx, id) : null;
     if (!project) return null;
     try {
       await requireMembershipForUser(ctx, project.workspaceId, userId, 'viewer');
@@ -598,8 +599,7 @@ async function hydratePendingEdits(
   const hydrated: PendingComponentEditItem[] = [];
   for (const item of items) {
     const doc = await loadDoc(ctx, item.projectId);
-    const specimens = getStates(doc)
-      .toArray()
+    const specimens = orderedFrames(doc)
       .map((m) => ({
         id: String(m.get('id')),
         name: String(m.get('name') ?? ''),
@@ -724,8 +724,7 @@ export const readHandoffContext = internalAction({
     const goal = String(meta.get('goal') ?? extra?.goal ?? '').trim();
     const description = String(meta.get('description') ?? extra?.description ?? '').trim();
 
-    const allStates = getStates(doc)
-      .toArray()
+    const allStates = orderedFrames(doc)
       .map((m) => ({
         id: String(m.get('id')),
         name: String(m.get('name') ?? ''),
@@ -738,8 +737,7 @@ export const readHandoffContext = internalAction({
       return { ok: false, error: 'None of selectedStateIds matched states in this project.' };
     }
 
-    const transitions = getTransitions(doc)
-      .toArray()
+    const transitions = visibleTransitions(doc)
       .map((m) => ({
         id: String(m.get('id')),
         fromStateId: String(m.get('fromStateId')),

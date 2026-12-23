@@ -3,7 +3,7 @@ resolver = "2"
 members = ["core", "cli", "tray/src-tauri"]
 
 [workspace.package]
-version = "2.0.2"
+version = "3.0.0"
 edition = "2021"
 license = "MIT"
 publish = false
@@ -21,7 +21,6 @@ rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
-similar = "2"
 tempfile = "3"
 thiserror = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "io-util", "io-std", "process", "net"] }
@@ -36,6 +35,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 # and the CLI. Direct rather than via `rand`, which is otherwise unused.
 getrandom = "0.2"
 ignore = "0.4"
+# Compares file names that are the same text in two Unicode forms.
+icu_normalizer = "2"
 globset = "0.4"
 regex = "1"
 tracing = "0.1"

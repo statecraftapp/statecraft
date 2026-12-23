@@ -44,7 +44,6 @@ import { markWorkerCopy, unmarkWorkerCopy } from './workerCopies.js';
 import { resolveInside } from './pathInside.js';
 import { log } from './log.js';
 import type { ConvexClientWrapper } from './convexClient.js';
-import type { Id } from '../../../convex/_generated/dataModel.js';
 
 /** A text read of a file bigger than this is refused, as the daemon does. */
 const MAX_TEXT_READ_BYTES = 2_000_000;
@@ -605,14 +604,13 @@ export async function ignoreLocalScratch(root: string, scratch: string): Promise
  * when the run no longer exists. A failed lookup throws, which keeps the
  * directory.
  */
-export function dsRunStatusReader(
-  client: Pick<ConvexClientWrapper, 'getDsRunStatus'>,
-  serviceToken: string,
+export function runStatusReader(
+  client: Pick<ConvexClientWrapper, 'getAnyRunStatus'>,
+  workerToken: string,
 ): (runId: string) => Promise<string | null> {
   return async (runId) => {
     // A name that is not a plain id is not a run's directory. Leave it.
     if (!/^[A-Za-z0-9_-]+$/.test(runId)) throw new Error('not a run id');
-    const row = await client.getDsRunStatus(serviceToken, runId as Id<'runs'>);
-    return row ? row.status : null;
+    return client.getAnyRunStatus(workerToken, runId);
   };
 }

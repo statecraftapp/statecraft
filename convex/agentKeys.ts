@@ -9,9 +9,8 @@ import {
 } from './_generated/server';
 import { internal } from './_generated/api';
 import { auth } from './auth';
-import { normalizeBearer, peekServiceToken } from './serviceTokens';
+import { peekLiveRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
-import { WORKER_SCOPE } from './lib/runs';
 import { encryptSecret, decryptSecret, type SecretBlob } from './lib/secretBox';
 
 // -----------------------------------------------------------------------------
@@ -146,9 +145,9 @@ export const _upsertKey = internalMutation({
 });
 
 // -----------------------------------------------------------------------------
-// Worker handoff. After claiming a run the worker calls this to fetch the
-// run-owner's decrypted BYO key (if any). The plaintext travels only over the
-// service-token channel.
+// Worker handoff. After claiming a run the worker calls this, with the run's
+// own token, to fetch the Anthropic key for that run. The worker holds no
+// shared key itself, because the server keeps `ANTHROPIC_API_KEY` here.
 // -----------------------------------------------------------------------------
 
 export const _resolveKeyBlobForRun = internalQuery({
@@ -160,41 +159,43 @@ export const _resolveKeyBlobForRun = internalQuery({
     ctx,
     { serviceToken, runId },
   ): Promise<{ ciphertext: string; iv: string } | null> => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-
-    // A run says which scope it needs through its kind.
+    await peekLiveRunToken(ctx, serviceToken, runId);
     const id = ctx.db.normalizeId('runs', runId);
     const run = id ? await ctx.db.get(id) : null;
-    if (!run) return null;
-    const needScope = WORKER_SCOPE[run.kind];
-    if (!resolved.scopes.includes(needScope)) {
-      throwAppError('TOKEN_INVALID', { hint: `missing-scope:${needScope}` });
-    }
-    const userId = run.userId;
-    if (!userId) return null;
+    if (!run?.userId) return null;
 
     const keyRow = await ctx.db
       .query('userAnthropicKeys')
-      .withIndex('by_user', (q) => q.eq('userId', userId))
+      .withIndex('by_user', (q) => q.eq('userId', run.userId))
       .unique();
     if (!keyRow) return null;
     return { ciphertext: keyRow.ciphertext, iv: keyRow.iv };
   },
 });
 
-export const getKeyOverrideForRun = action({
+/**
+ * The key a run's model calls use: the run owner's own key, or else the
+ * server's shared key. `apiKey` is null when neither is set. `byoKey` is true
+ * for the owner's own key. An own key that cannot be decrypted is skipped.
+ */
+export const getAnthropicKeyForRun = action({
   args: {
     serviceToken: v.string(),
     runId: v.string(),
   },
-  handler: async (ctx, args): Promise<{ apiKey: string | null }> => {
+  handler: async (ctx, args): Promise<{ apiKey: string | null; byoKey: boolean }> => {
     const blob = await ctx.runQuery(
       internal.agentKeys._resolveKeyBlobForRun,
       args,
     );
-    if (!blob) return { apiKey: null };
-    return { apiKey: await decryptKey(blob) };
+    if (blob) {
+      try {
+        return { apiKey: await decryptKey(blob), byoKey: true };
+      } catch (err) {
+        console.error('[agentKeys] could not decrypt a saved key, using the shared key', err);
+      }
+    }
+    return { apiKey: process.env.ANTHROPIC_API_KEY?.trim() || null, byoKey: false };
   },
 });
 

@@ -162,6 +162,48 @@ test('fails within a minute when no agent picks the task up', async () => {
   assert.deepEqual(ended, ['cancelled']);
 });
 
+test('a picked journey queued behind a sibling\'s build does not fail for want of a pickup', async () => {
+  // 1 agent session builds the picks one at a time. This build waits 5
+  // minutes behind a sibling while the agent makes no call, then the agent
+  // reads it.
+  let clock = 1_000;
+  const queued = Array.from({ length: 30 }, () => ({ createdAt: 1_000, lastSeenAt: 500, queuedBehind: true }));
+  const { channel } = fakeChannel([
+    ...queued,
+    { createdAt: 1_000, lastSeenAt: 500 },
+    { createdAt: 1_000, lastSeenAt: 302_000 },
+    { status: 'finished', summary: 'Built 3 states.' },
+  ]);
+  const result = await runTaskWithLocalAgent({
+    ...base,
+    channel,
+    now: () => clock,
+    sleep: async () => {
+      clock += 10_000;
+    },
+  });
+  assert.equal(result.summary, 'Built 3 states.');
+
+  // Once nothing is ahead of it, the usual limit applies again.
+  clock = 1_000;
+  const late = fakeChannel([
+    ...queued,
+    { createdAt: 1_000, lastSeenAt: 500 },
+  ]);
+  await assert.rejects(
+    runTaskWithLocalAgent({
+      ...base,
+      channel: late.channel,
+      now: () => clock,
+      sleep: async () => {
+        clock += 10_000;
+      },
+    }),
+    (err: unknown) => err instanceof LocalAgentStoppedError && /within 1 minute/.test(err.message),
+  );
+  assert.ok(clock > 1_000 + 300_000 && clock <= 1_000 + 380_000, `failed after ${clock - 1_000} ms`);
+});
+
 test('an agent that has read the task gets the full silence limit', async () => {
   let clock = 1_000;
   const { channel } = fakeChannel([

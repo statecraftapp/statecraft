@@ -16,6 +16,7 @@ import type {
   ChangeRequestCliStatus,
   ChangeRequestHost,
   CliInstallStatus,
+  ImportedProject,
   LiveDsRow,
   LiveInitResult,
   LocalAgentActivity,
@@ -27,6 +28,7 @@ import type {
   LocalUnregisterResult,
   McpClientStatus,
   McpSetupStatus,
+  ProjectFolder,
   SetupCommandRun,
   SetupCommandTarget,
 } from './desktopTypes'
@@ -89,6 +91,25 @@ export async function triggerSyncNow(): Promise<DaemonStatus> {
     return invoke<DaemonStatus>('sync_now')
   }
   return localApiPost<DaemonStatus>('machine/sync-now')
+}
+
+/** The project folders in the sync folder. `isOffered` says which to show. */
+export async function listProjectFolders(): Promise<ProjectFolder[]> {
+  if (isDesktop()) return desktop.listProjectFolders()
+  const { folders } = await localApiPost<{ folders: ProjectFolder[] }>('machine/project-folders')
+  return folders
+}
+
+/** A project folder's content, ready for `projects.create`. */
+export function readProjectFolder(path: string): Promise<ImportedProject> {
+  if (isDesktop()) return desktop.readProjectFolder(path)
+  return localApiPost<ImportedProject>('machine/project-folder/read', { path })
+}
+
+/** Do not offer this folder again. */
+export async function projectFolderImported(path: string): Promise<void> {
+  if (isDesktop()) return desktop.projectFolderImported(path)
+  await localApiPost('machine/project-folder/imported', { path })
 }
 
 export async function openFolder(path: string): Promise<void> {

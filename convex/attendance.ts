@@ -3,6 +3,7 @@ import { mutation, query } from './_generated/server';
 import { auth } from './auth';
 import { requireMembership } from './workspaces';
 import { throwAppError } from './lib/appErrors';
+import { getLiveProject, liveProjectsIn } from './lib/liveProject';
 
 const STALE_MS = 60_000;
 
@@ -23,7 +24,7 @@ export const ping = mutation({
     // A user pinging from many tabs + the daemon shares one per-user bucket,
     // and throwing on a fire-and-forget caller only spams the deployment logs.
     // Presence re-pings within seconds, so an occasional drop self-heals.
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     // Best-effort presence ping: if the project is gone (e.g. a stale client
     // tab still pinging a deleted project), silently no-op rather than throw.
     // Mirrors the graceful empty-return in `forProject`/`daemonsForProject`;
@@ -110,7 +111,7 @@ export const pingWorkspace = mutation({
 export const forProject = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return [] as string[];
     try {
       await requireMembership(ctx, project.workspaceId);
@@ -136,7 +137,7 @@ const DAEMON_PREFIX = 'statecraft-daemon:';
 export const daemonsForProject = query({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return [];
     try {
       await requireMembership(ctx, project.workspaceId);
@@ -182,10 +183,7 @@ export const daemonsForWorkspace = query({
     } catch {
       return [];
     }
-    const projects = await ctx.db
-      .query('projects')
-      .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
-      .collect();
+    const projects = await liveProjectsIn(ctx, workspaceId);
     const cutoff = Date.now() - STALE_MS;
     const projectRows = (
       await Promise.all(

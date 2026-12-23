@@ -22,8 +22,10 @@ import type { UserIdentity } from './runtime/server.js';
  * first. `scripts/check-yjs-log-guard.ts` keeps this list complete.
  */
 export const YJS_LOG_READER_MODULES: ReadonlySet<string> = new Set([
+  'componentEdits',
   'componentImports',
   'designSystemPreviewRuns',
+  'designSystems',
   'exportRuns',
   'figmaImports',
   'journeyImports',
@@ -32,7 +34,10 @@ export const YJS_LOG_READER_MODULES: ReadonlySet<string> = new Set([
   'prReviewRuns',
   'projects',
   'proposalRuns',
+  'frames',
+  'sync',
   'traceRuns',
+  'trash',
   'yjsUpdates',
 ]);
 
@@ -139,8 +144,14 @@ export async function startBackendServer(
     beforeHttpAction: async () => {
       if (ydocRooms.hasPendingEdits()) await ydocRooms.flushAll();
     },
+    onOldSync: async (identity) => {
+      await engine.runMutation('notifications:oldSyncRefused', {}, { allowInternal: true, identity });
+    },
     onError,
   });
+
+  // Before the server answers anyone, so sync always finds an ID.
+  await engine.runMutation('sync:ensureServerIdentity', {}, { allowInternal: true });
 
   const servers: http.Server[] = [];
 

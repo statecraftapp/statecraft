@@ -5,6 +5,7 @@ import { internal } from './_generated/api';
 import { throwAppError } from './lib/appErrors';
 import { localSingleUserEnabled } from './localUser';
 import { resolveImageUrl } from './users';
+import { sendUpgradeNotice } from './upgradeNotice';
 import { deleteProjectCascade } from './projects';
 import { deleteDesignSystemBody } from './lib/designSystemBodies';
 import { deleteMemberBuildFailures } from './lib/memberBuildFailures';
@@ -86,7 +87,7 @@ export async function hasMembership(
 
 async function findAvailableWorkspaceSlug(ctx: MutationCtx, base: string): Promise<string> {
   let candidate = base;
-  let counter = 1;
+  let counter = 2;
   while (true) {
     const existing = await ctx.db
       .query('workspaces')
@@ -153,6 +154,7 @@ export const ensurePersonal = mutation({
       createdBy: userId,
     });
     await ctx.db.insert('workspaceMembers', { workspaceId, userId, role: 'owner' });
+    await sendUpgradeNotice(ctx);
     return workspaceId;
   },
 });
@@ -677,12 +679,13 @@ export async function cascadeDeleteWorkspace(
   ctx: MutationCtx,
   workspaceId: Id<'workspaces'>,
 ) {
+  // includes-trash: Trash still uses these.
   const projects = await ctx.db
     .query('projects')
     .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
     .collect();
   for (const project of projects) {
-    await deleteProjectCascade(ctx, project._id);
+    await deleteProjectCascade(ctx, project._id, { tellSync: false });
   }
 
   const designSystems = await ctx.db
@@ -718,6 +721,14 @@ export async function cascadeDeleteWorkspace(
     .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
     .collect();
   for (const member of members) await ctx.db.delete(member._id);
+
+  for (const table of ['trashBatches', 'deletedProjects'] as const) {
+    const rows = await ctx.db
+      .query(table)
+      .withIndex('by_workspace', (q) => q.eq('workspaceId', workspaceId))
+      .collect();
+    for (const r of rows) await ctx.db.delete(r._id);
+  }
 
   await ctx.db.delete(workspaceId);
 

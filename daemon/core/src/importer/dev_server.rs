@@ -263,11 +263,35 @@ impl DevServer {
         }
         // A wrapper such as fnm can exit before the node process it started.
         stop_group_members(pid, &input, grace).await;
+        remove_server_folder(&self.plan.scratch);
     }
 
     fn input_path(&self) -> String {
         self.plan.scratch.join(INPUT_FILE).to_string_lossy().into_owned()
     }
+}
+
+/// Remove a stopped dev server's folder, which is inside the repo, and the
+/// build folders above it once they are empty. Only a folder named
+/// [`super::bundler::DEV_SERVER_FOLDER`] is removed.
+fn remove_server_folder(folder: &Path) {
+    if folder.file_name().and_then(|n| n.to_str()) != Some(super::bundler::DEV_SERVER_FOLDER) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_dir_all(folder) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("[dev-server] could not remove {}: {e}", folder.display());
+        }
+    }
+    if let Some(scratch) = folder.parent() {
+        super::bundler::remove_empty_scratch(scratch);
+    }
+}
+
+/// Create the dev server's folder, which is inside the repo, with its
+/// `.gitignore`. See [`super::bundler::create_build_folder`].
+fn create_server_folder(folder: &Path) -> std::io::Result<()> {
+    super::bundler::create_build_folder(folder)
 }
 
 /// The `states/` folders of the synced projects that use this design system.
@@ -342,7 +366,7 @@ pub fn plan_with_base(
     let install_cwd = resolve_install_cwd(spec.repo_root, spec.install.install_cwd.as_deref()).ok()?;
     crate::node_manager::register_manifest_env(&install_cwd, &spec.install.env);
     crate::node_manager::register_manifest_node(&install_cwd, spec.install.node.as_ref());
-    let scratch = spec.scratch.join("serve");
+    let scratch = spec.scratch.join(super::bundler::DEV_SERVER_FOLDER);
     let mut input = serde_json::to_value(driver_input(spec, opts, &scratch)).ok()?;
     input["frameFolders"] = serde_json::json!(frame_folders
         .iter()
@@ -453,7 +477,7 @@ pub async fn start(plan: ServePlan) -> Result<DevServer, DevServerFailure> {
         input,
         probe_external_repo_writes,
     } = plan;
-    std::fs::create_dir_all(&scratch).map_err(|e| {
+    create_server_folder(&scratch).map_err(|e| {
         DevServerFailure::plain("Could not create the dev server folder", format!("{}: {e}", scratch.display()))
     })?;
     let driver = crate::embedded_node::ensure_embedded_bundle("build-driver", BUILD_DRIVER_BUNDLE)
@@ -918,7 +942,7 @@ fn write_record(workspace_id: &str, slug: &str, server: &DevServer) {
     let Some(started) = process_start_time(pid) else {
         tracing::warn!(
             "[dev-server] could not read the start time of `{slug}` (pid {pid}). \
-             `live rm` cannot stop it while the daemon is not running."
+             `design-system stop-building` cannot stop it while the daemon is not running."
         );
         return;
     };
@@ -1159,6 +1183,53 @@ async fn stop_for_removed_source_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stopped server's files are in the repo, so they go with it.
+    #[test]
+    fn stopping_a_server_removes_its_folder_from_the_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let scratch = super::super::bundler::scratch_dir_for(repo.path(), None, "ui", super::super::bundler::LIVE_SCRATCH_DIR);
+        let serve = scratch.join(super::super::bundler::DEV_SERVER_FOLDER);
+        std::fs::create_dir_all(serve.join("live-frames")).unwrap();
+        std::fs::write(scratch.parent().unwrap().join(".gitignore"), "*\n").unwrap();
+        remove_server_folder(&serve);
+        assert!(!repo.path().join(super::super::bundler::LIVE_SCRATCH_DIR).exists());
+
+        // Any other folder is never removed.
+        let other = repo.path().join("src");
+        std::fs::create_dir_all(&other).unwrap();
+        remove_server_folder(&other);
+        assert!(other.exists());
+    }
+
+    /// The dev server's folder is inside the repo, so it must never show in
+    /// `git status`. A build that ran before the server started has removed
+    /// the scratch folder and its `.gitignore`, and stopping the server for a
+    /// restart removes them too.
+    #[test]
+    fn the_server_folder_is_gitignored_after_a_build_and_after_a_restart() {
+        use super::super::bundler::{move_build_files, scratch_dir_for, DEV_SERVER_FOLDER, LIVE_SCRATCH_DIR};
+        let repo = tempfile::tempdir().unwrap();
+        let gitignore = repo.path().join(LIVE_SCRATCH_DIR).join(".gitignore");
+        let scratch = scratch_dir_for(repo.path(), None, "ui", LIVE_SCRATCH_DIR);
+        let serve = scratch.join(DEV_SERVER_FOLDER);
+
+        // A build with no dev server running: its files move out of the repo
+        // and the scratch folder goes.
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(&gitignore, "*\n").unwrap();
+        std::fs::write(scratch.join("statecraft-entry.js"), "").unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        move_build_files(&scratch, kept.path());
+        assert!(!repo.path().join(LIVE_SCRATCH_DIR).exists());
+
+        create_server_folder(&serve).unwrap();
+        assert_eq!(std::fs::read_to_string(&gitignore).ok().as_deref(), Some("*\n"), "after a build");
+
+        remove_server_folder(&serve);
+        create_server_folder(&serve).unwrap();
+        assert_eq!(std::fs::read_to_string(&gitignore).ok().as_deref(), Some("*\n"), "after a restart");
+    }
 
     /// Start a process in its own group whose command line holds `input`,
     /// like a dev server.

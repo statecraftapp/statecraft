@@ -1,4 +1,4 @@
-//! One folder-sync process per machine.
+//! One folder-sync process per machine, and one per sync folder.
 //!
 //! The desktop app and `statecraft sync` each run a full set of sync engines
 //! over the sync folder. Two of them at once means two writers to every
@@ -7,6 +7,9 @@
 //! `flock` on `<state-dir>/sync.lock` before starting an engine and hold it for
 //! the life of the process. The kernel drops it when the process exits, by any
 //! route, so a crash cannot leave it held.
+//!
+//! A second lock, `.statecraft-sync.lock` in the sync folder, covers two
+//! installations with separate settings that use the same folder.
 //!
 //! The file also records who holds it (pid and folder), so the loser can say
 //! "sync is running in pid N" rather than only "busy".
@@ -20,6 +23,7 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::{Deserialize, Serialize};
 
 const FILE_NAME: &str = "sync.lock";
+const FOLDER_FILE_NAME: &str = ".statecraft-sync.lock";
 
 /// Who holds the lock, as recorded in the file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -64,6 +68,19 @@ pub fn lock_path() -> Result<PathBuf> {
 /// has it (downcast to tell that apart from an I/O failure).
 pub fn try_acquire(folder: Option<&Path>) -> Result<SyncLock> {
     try_acquire_at(&lock_path()?, folder)
+}
+
+/// Take the lock inside the sync folder. `None` when the drive has no locks, as
+/// on some network drives: sync works there without this protection.
+pub fn try_acquire_folder(folder: &Path) -> Result<Option<SyncLock>> {
+    match try_acquire_at(&folder.join(FOLDER_FILE_NAME), Some(folder)) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(err) if err.downcast_ref::<Held>().is_some() => Err(err),
+        Err(err) => {
+            tracing::warn!("no lock on the sync folder: {err:#}");
+            Ok(None)
+        }
+    }
 }
 
 pub fn try_acquire_at(path: &Path, folder: Option<&Path>) -> Result<SyncLock> {
@@ -164,6 +181,16 @@ mod tests {
         let path = dir.path().join("sync.lock");
         drop(try_acquire_at(&path, None).unwrap());
         try_acquire_at(&path, None).expect("free after drop");
+    }
+
+    #[test]
+    fn one_folder_has_one_sync_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = try_acquire_folder(dir.path()).unwrap().expect("a lock");
+        let err = try_acquire_folder(dir.path()).expect_err("already syncing");
+        assert!(err.downcast_ref::<Held>().is_some());
+        drop(first);
+        assert!(try_acquire_folder(dir.path()).unwrap().is_some());
     }
 
     #[test]

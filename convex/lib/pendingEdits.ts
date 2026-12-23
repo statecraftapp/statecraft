@@ -14,6 +14,7 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { deleteDesignSystemBody } from './designSystemBodies';
+import { getLiveProject, liveProjectsIn } from './liveProject';
 
 /**
  * A component edit's source path for an agent to read: the path in
@@ -30,10 +31,7 @@ export async function pendingEditsFor(
   ctx: QueryCtx,
   ds: Doc<'designSystems'>,
 ): Promise<Doc<'projects'>[]> {
-  const projects = await ctx.db
-    .query('projects')
-    .withIndex('by_workspace', (q) => q.eq('workspaceId', ds.workspaceId))
-    .collect();
+  const projects = await liveProjectsIn(ctx, ds.workspaceId);
   return projects
     .filter(
       (p) => p.source === 'component-import' && p.componentContext?.designSystemId === ds._id,
@@ -67,7 +65,7 @@ export async function resolveComponentSetContext(
 > {
   const components = [];
   for (const c of covered) {
-    const project = await ctx.db.get(c.projectId);
+    const project = await getLiveProject(ctx, c.projectId);
     if (!project?.componentContext) continue;
     // The "before" text lives on the import run that minted this project rather
     // than on the project itself. Absent is survivable: the agent is told to
@@ -150,10 +148,49 @@ export async function reapPreviewIfNoPendingEdits(
 
 /** The `coveredComponents` column shape, from that set. */
 export function coveredComponentsFrom(
-  projects: Doc<'projects'>[],
+  projects: Array<Pick<Doc<'projects'>, '_id' | 'componentContext'>>,
 ): Array<{ projectId: Doc<'projects'>['_id']; componentName: string }> {
   return projects.map((p) => ({
     projectId: p._id,
     componentName: p.componentContext!.componentName,
   }));
+}
+
+/**
+ * What a code handoff of one project covers.
+ *
+ * A component project (`source: 'component-import'`) is a pending edit to a
+ * component that already exists in the repository. Handing it off always
+ * changes that component's source, whatever unit the caller asked for: a
+ * `feature` would tell the agent to build a new route, and a `single` would
+ * write a new file. So the run is a `component` run with the same
+ * `coveredComponents` a collective handoff stores, and the worker gives the
+ * agent the component's name and source path the same way.
+ *
+ * Any other project keeps the unit and states the caller sent.
+ */
+export function exportScopeFor(
+  project: Pick<Doc<'projects'>, '_id' | 'source' | 'componentContext'>,
+  requested: {
+    exportUnit: 'single' | 'feature' | 'component';
+    selectedStateIds?: string[];
+  },
+): {
+  exportUnit: 'single' | 'feature' | 'component';
+  selectedStateIds?: string[];
+  component?: {
+    designSystemId: Id<'designSystems'>;
+    coveredComponents: Array<{ projectId: Doc<'projects'>['_id']; componentName: string }>;
+  };
+} {
+  if (project.source === 'component-import' && project.componentContext) {
+    return {
+      exportUnit: 'component',
+      component: {
+        designSystemId: project.componentContext.designSystemId,
+        coveredComponents: coveredComponentsFrom([project]),
+      },
+    };
+  }
+  return { exportUnit: requested.exportUnit, selectedStateIds: requested.selectedStateIds };
 }

@@ -639,7 +639,7 @@ export async function resolveCustomAdapter(
   if (isLocalSource) {
     if (!fetchBundleUrls) {
       throw new ResolveError(
-        `Design system "${displayName}" is kind: live but the host app did not provide a bundle URL resolver.`,
+        `Design system "${displayName}" is live but the host app did not provide a bundle URL resolver.`,
       );
     }
     const fetched = await fetchBundleUrls(convexId);
@@ -674,7 +674,7 @@ export async function resolveCustomAdapter(
   const frameExtras = stringsFrom(yaml, resolvedBundleCss);
 
   // Auto-inject the bundle's CSS into frameStylesheets when the source
-  // is `kind: live` and the YAML didn't list `bundle-css:` explicitly.
+  // is live and the YAML didn't list `bundle-css:` explicitly.
   if (
     isLocalSource &&
     resolvedBundleCss &&

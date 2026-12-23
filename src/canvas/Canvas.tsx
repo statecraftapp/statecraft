@@ -172,8 +172,6 @@ const StateFrame: React.FC<{
         else setDraftName(state.name);
         setEditingName(false);
     };
-    // Never let the canvas reach zero frames (matches the States window guard).
-    const canDelete = (activeProject?.states?.length ?? 1) > 1;
 
     // Auto-fit unsized frames to their rendered content height (#190). A state
     // born without an explicit `height` (dropped via the sync folder, minted by
@@ -298,17 +296,15 @@ const StateFrame: React.FC<{
                             >
                                 <Pencil1Icon width={13} height={13} />
                             </IconButton>
-                            {canDelete && (
-                                <IconButton
-                                    size="sm"
-                                    tone="danger"
-                                    label="Delete frame"
-                                    onPointerDown={(e) => e.stopPropagation()}
-                                    onClick={(e) => { e.stopPropagation(); removeState(state.id); }}
-                                >
-                                    <TrashIcon width={13} height={13} />
-                                </IconButton>
-                            )}
+                            <IconButton
+                                size="sm"
+                                tone="danger"
+                                label="Delete frame"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onClick={(e) => { e.stopPropagation(); removeState(state.id); }}
+                            >
+                                <TrashIcon width={13} height={13} />
+                            </IconButton>
                         </Row>
                     )}
                     {prChange && !editingName && (
@@ -456,7 +452,7 @@ function buildGroupWrapper(opts: {
 }
 
 export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, onResetZoomReady, onZoomInReady, onZoomOutReady, onCenterOnFrameReady, onCenterOnElementReady, onAllFramesReady, onFrameProgress, viewerWidthOverride }) => {
-    const { projects, activeProjectId, activeSnapshotId, activeStateId, activeElementId, selectedElementIds, selectedStateIds, setSelectedStateIds, updateState, updateStatePositions, setActiveStateId, setActiveElementId, setSelectedElementIds, enteredContainerId, setEnteredContainerId, enteredFrameId, setEnteredFrameId, editingElementId, placementSnippet, setPlacementSnippet, updateStateCode, addFrame, addFrames, showCommentsInEdit, commentPlacementMode, setCommentPlacementMode, stickyPlacementMode, setStickyPlacementMode, addStickyNote, selectedTransitionId, setSelectedTransitionId, pickElementForTransitionId, setPickElementForTransitionId, pickStateForTransitionId, setPickStateForTransitionId, isReadOnly } = useProject();
+    const { projects, activeProjectId, activeSnapshotId, activeStateId, activeElementId, selectedElementIds, selectedStateIds, setSelectedStateIds, updateState, updateStatePositions, setActiveStateId, setActiveElementId, setSelectedElementIds, enteredContainerId, setEnteredContainerId, enteredFrameId, setEnteredFrameId, editingElementId, placementSnippet, setPlacementSnippet, updateStateCode, addState, addFrame, addFrames, showCommentsInEdit, commentPlacementMode, setCommentPlacementMode, stickyPlacementMode, setStickyPlacementMode, addStickyNote, selectedTransitionId, setSelectedTransitionId, pickElementForTransitionId, setPickElementForTransitionId, pickStateForTransitionId, setPickStateForTransitionId, isReadOnly } = useProject();
     // Destructured here (not lower down) so the Group/Flex-Group keydown effect
     // can list `activeAdapter` / `groupDefaults` in its dependency array without
     // hitting the temporal dead zone.
@@ -1733,10 +1729,24 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
     }, [isReadOnly, clientToCanvas, setSelectedStateIds, suppressNextClick, stickyPlacementMode, placementSnippet, commentPlacementMode]);
 
     if (!currentDataSource || currentDataSource.states.length === 0) {
+        // The same elements as below, so zoom keeps working when a frame is added.
         return (
-            <CanvasViewport>
-                <Stack height="100%" align="center" justify="center">No states available. Add one in the sidebar.</Stack>
-            </CanvasViewport>
+            <Stack grow width="100%" minHeight={0}>
+                <CanvasViewport ref={canvasAreaRef}>
+                    {currentDataSource && (
+                        <Stack height="100%" align="center" justify="center" gap={3}>
+                            <Text tone="secondary">There are no frames.</Text>
+                            {!isReadOnly && !activeSnapshotId && (
+                                <Button
+                                    onClick={() => addState({ id: `frame-${crypto.randomUUID()}`, name: 'New frame', nodes: [] })}
+                                >
+                                    Add frame
+                                </Button>
+                            )}
+                        </Stack>
+                    )}
+                </CanvasViewport>
+            </Stack>
         );
     }
 

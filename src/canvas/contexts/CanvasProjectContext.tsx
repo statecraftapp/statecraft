@@ -46,9 +46,10 @@ import {
 } from '../../bridge/selectionShape'
 import {
   ORIGIN_LOCAL,
+  frameOrder,
+  setFrameOrder,
   findCommentIndex,
   findSnapshotIndex,
-  findStateIndex,
   findStateMap,
   findStickyNoteIndex,
   findTransitionIndex,
@@ -59,11 +60,12 @@ import {
   getStickyNotes,
   getTransitions,
   snapshotMapFromPlain,
-  stateMapFromPlain,
   transitionMapFromPlain,
   yDocToProject,
+  trashFrame,
 } from '../../collab/yjsSchema'
 import { applyTextDiff } from '../../collab/diffApply'
+import { addFramesTo, freeFrameId, replaceFrames } from '../../collab/frameTrash'
 import { backfillStatePids } from '../../collab/backfillPids'
 import {
   getOutermostPid,
@@ -488,10 +490,8 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   }, [withYDoc])
 
   const addState = useCallback((state: State) => {
-    withYDoc((doc) => {
-      getStates(doc).push([stateMapFromPlain(state)])
-    })
-  }, [withYDoc])
+    if (ydoc) addFramesTo(ydoc, [{ ...state, id: freeFrameId(ydoc, state.id) }])
+  }, [ydoc])
 
   const updateState = useCallback((stateId: string, updates: Partial<State>) => {
     withYDoc((doc) => {
@@ -547,15 +547,8 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const removeState = useCallback((stateId: string) => {
     withYDoc((doc) => {
-      const idx = findStateIndex(doc, stateId)
-      if (idx >= 0) getStates(doc).delete(idx, 1)
-      const transitions = getTransitions(doc)
-      for (let i = transitions.length - 1; i >= 0; i--) {
-        const t = transitions.get(i)
-        if (t.get('fromStateId') === stateId || t.get('toStateId') === stateId) {
-          transitions.delete(i, 1)
-        }
-      }
+      const frame = findStateMap(doc, stateId)
+      if (frame) trashFrame(frame, { at: Date.now() })
     })
     if (activeStateId === stateId && bridgedProject) {
       const remaining = bridgedProject.states.filter((s) => s.id !== stateId)
@@ -681,26 +674,13 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const reorderStates = useCallback((oldIndex: number, newIndex: number) => {
     withYDoc((doc) => {
-      const states = getStates(doc)
+      const order = frameOrder(doc)
       if (oldIndex === newIndex) return
-      if (oldIndex < 0 || oldIndex >= states.length) return
-      if (newIndex < 0 || newIndex >= states.length) return
-      const moved = states.get(oldIndex)
-      const plain = moved.toJSON() as {
-        id: string
-        name: string
-        code?: string
-        width?: number | 'auto'
-      }
-      states.delete(oldIndex, 1)
-      const adjusted = newIndex > oldIndex ? newIndex - 1 : newIndex
-      states.insert(adjusted, [stateMapFromPlain({
-        id: plain.id,
-        name: plain.name,
-        nodes: [],
-        code: plain.code ?? '',
-        width: plain.width,
-      })])
+      if (oldIndex < 0 || oldIndex >= order.length) return
+      if (newIndex < 0 || newIndex >= order.length) return
+      const [moved] = order.splice(oldIndex, 1)
+      order.splice(newIndex > oldIndex ? newIndex - 1 : newIndex, 0, moved)
+      setFrameOrder(doc, order)
     })
   }, [withYDoc])
 
@@ -820,31 +800,20 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
       meta.set('description', data.description ?? data.constraints ?? '')
       meta.set('version', ((meta.get('version') as number) ?? 1) + 1)
 
-      const states = getStates(doc)
-      states.delete(0, states.length)
-      for (const s of data.states) states.push([stateMapFromPlain(s)])
-
-      const transitions = getTransitions(doc)
-      transitions.delete(0, transitions.length)
-      for (const t of data.transitions) transitions.push([transitionMapFromPlain(t)])
-
-      // Fold legacy canvas drafts into states. Every canvas object is a frame
-      // now, and drafts are ordinary states.
-      for (const el of data.canvasElements ?? []) {
-        states.push([
-          stateMapFromPlain({
-            id: el.id,
-            name: el.slug ?? 'Frame',
-            nodes: [],
-            code: el.code,
-            width: el.width,
-            height: el.height,
-            x: el.x,
-            y: el.y,
-            order: el.order ?? 0,
-          }),
-        ])
-      }
+      // Legacy versions stored canvas drafts in a separate array. They are
+      // ordinary frames now.
+      const drafts = (data.canvasElements ?? []).map((el) => ({
+        id: el.id,
+        name: el.slug ?? 'Frame',
+        nodes: [],
+        code: el.code,
+        width: el.width,
+        height: el.height,
+        x: el.x,
+        y: el.y,
+        order: el.order ?? 0,
+      }))
+      replaceFrames(doc, [...data.states, ...drafts], data.transitions)
     })
   }, [ydoc, withYDoc])
 
@@ -965,6 +934,7 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   }
   const mintFrameId = () => `frame-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
   const nextFrameOrder = (doc: Y.Doc): number => {
+    // includes-trash: a restored frame keeps its layer.
     const orders = getStates(doc).map((m) => (m.get('order') as number | undefined) ?? 0)
     return orders.length > 0 ? Math.max(0, ...orders) + 1 : 0
   }
@@ -981,18 +951,14 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
   })
 
   const addFrame = useCallback((frame: NewFrame) => {
-    withYDoc((doc) => {
-      getStates(doc).push([stateMapFromPlain(newFrameToState(doc, frame))])
-    })
+    if (ydoc) addFramesTo(ydoc, [newFrameToState(ydoc, frame)])
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [withYDoc])
 
   const addFrames = useCallback((frames: NewFrame[]) => {
-    if (frames.length === 0) return
-    withYDoc((doc) => {
-      const list = getStates(doc)
-      for (const f of frames) list.push([stateMapFromPlain(newFrameToState(doc, f))])
-    })
+    if (!ydoc || frames.length === 0) return
+    const first = nextFrameOrder(ydoc)
+    addFramesTo(ydoc, frames.map((f, i) => newFrameToState(ydoc, { order: first + i, ...f })))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [withYDoc])
 
@@ -1029,22 +995,26 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
 
       const newId = mintFrameId()
 
-      ydoc.transact(() => {
-        if (mode === 'move' && newSourceCode != null) {
-          // Source frame may end up empty — allowed now (renders placeholder).
-          writeFrameCode(ydoc, sourceStateId, newSourceCode)
-        }
-        getStates(ydoc).push([
-          stateMapFromPlain(newFrameToState(ydoc, {
+      addFramesTo(
+        ydoc,
+        // The same size as the element, so the new frame matches the drop preview.
+        [
+          newFrameToState(ydoc, {
             id: newId,
             x,
             y,
             width: size?.width,
             height: size?.height,
             code: codeForFrame,
-          })),
-        ])
-      }, ORIGIN_LOCAL)
+          }),
+        ],
+        // The source frame may end up empty. It then shows a placeholder.
+        () => {
+          if (mode === 'move' && newSourceCode != null) {
+            writeFrameCode(ydoc, sourceStateId, newSourceCode)
+          }
+        },
+      )
 
       return newId
     },
@@ -1092,28 +1062,27 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
         return astRemoveMarker(handled, 'data-transition')
       })
 
-      const newIds: string[] = []
-
-      ydoc.transact(() => {
-        if (mode === 'move' && newSourceCode != null) {
-          writeFrameCode(ydoc, sourceStateId, newSourceCode)
-        }
-        for (let i = 0; i < sources.length; i++) {
-          const src = sources[i]
-          const newId = mintFrameId()
-          getStates(ydoc).push([
-            stateMapFromPlain(newFrameToState(ydoc, {
-              id: newId,
-              x: src.x,
-              y: src.y,
-              width: src.size?.width,
-              height: src.size?.height,
-              code: codes[i],
-            })),
-          ])
-          newIds.push(newId)
-        }
-      }, ORIGIN_LOCAL)
+      const newIds = sources.map(() => mintFrameId())
+      const first = nextFrameOrder(ydoc)
+      addFramesTo(
+        ydoc,
+        sources.map((src, i) =>
+          newFrameToState(ydoc, {
+            id: newIds[i],
+            x: src.x,
+            y: src.y,
+            width: src.size?.width,
+            height: src.size?.height,
+            code: codes[i],
+            order: first + i,
+          }),
+        ),
+        () => {
+          if (mode === 'move' && newSourceCode != null) {
+            writeFrameCode(ydoc, sourceStateId, newSourceCode)
+          }
+        },
+      )
 
       return newIds
     },
@@ -1215,6 +1184,11 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
       updateStateCode,
       updateTwoStateCodes,
       removeState,
+      // The editor shows Trash.
+      framesInTrash: [],
+      deletedFrameIds: [],
+      dismissDeletedFrames: editorOnlyStub('dismissDeletedFrames'),
+      restoreFrames: editorOnlyStub('restoreFrames'),
       addTransition,
       removeTransition,
       updateTransition,
@@ -1252,7 +1226,6 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
       selectOnboardingDesignSystem: async () => {
         console.warn('[canvas-project] selectOnboardingDesignSystem() is editor-only — call from the parent ProjectContext')
       },
-      deleteProject: editorOnlyStub('deleteProject'),
       duplicateProject: async () => {
         console.warn('[canvas-project] duplicateProject() is editor-only — call from the parent ProjectContext')
       },

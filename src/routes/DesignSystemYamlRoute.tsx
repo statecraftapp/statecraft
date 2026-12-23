@@ -16,6 +16,8 @@ import type { CustomRow } from "./DesignSystemsRoute";
 import { Button, Callout, Card, Heading, Input, List, ListItem, Page, Row, Stack, Text } from "../ui";
 import { LatestBuildFailedCallout } from "../components/LatestBuildFailedCallout";
 import { DevServerStatusCallout } from "../components/DevServerStatusCallout";
+import { RebuildLoopCallout } from "../components/RebuildLoopCallout";
+import { rebuildLoopNotice } from "../lib/rebuildLoopText";
 import { formatDateTime } from "../lib/relativeTime";
 
 // The YAML editor for a single design system. It has its own route
@@ -149,6 +151,7 @@ function DesignSystemEditor({
   // the repo's current file was refused. Whether the caller's latest change
   // failed comes from the server. See `sharedBuildFailure`.
   const buildFailure = row.buildFailure ?? null;
+  const rebuildLoop = rebuildLoopNotice(row.status);
   const devServer =
     row.devServerStartedAtMs !== undefined || row.personalDevServerStartedAtMs !== undefined;
   // The publish time appears once: in the callout when it shows one,
@@ -284,6 +287,8 @@ function DesignSystemEditor({
             teamRunning={row.devServerStartedAtMs !== undefined}
           />
         )}
+
+        {rebuildLoop && <RebuildLoopCallout notice={rebuildLoop} />}
 
         {manifestManaged && (
           <ManifestManagedBanner

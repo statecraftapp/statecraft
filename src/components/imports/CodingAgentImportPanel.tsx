@@ -31,7 +31,7 @@ export type CodingAgentImportKind = 'designSystem' | 'journey';
 /** The command that signs the CLI in to this server and connects coding agents to it. */
 function teamServerSetupCommand(): string {
   if (runtimeConfig().localMode) return 'statecraft mcp install';
-  return `statecraft login --server ${window.location.origin} && statecraft mcp install`;
+  return `statecraft login ${window.location.origin} && statecraft mcp install`;
 }
 
 /**

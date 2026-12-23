@@ -1,11 +1,11 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { IconButton } from '../Button/Button'
 import { cx } from '../cx'
 import s from './Callout.module.css'
 
 /** A tinted card announcing an outcome: an opened PR, a published design system, a failed run. */
 export function Callout({
-  tone = 'success', size = 'regular', icon, title, headingLevel, role, meta, note, actions, onDismiss, dismissLabel = 'Dismiss',
+  tone = 'success', size = 'regular', icon, title, headingLevel, role, meta, note, actions, onDismiss, dismissLabel = 'Dismiss', takesFocus,
 }: {
   tone?: 'success' | 'accent' | 'error' | 'warning'
   /** `sm` is a compact inline notice: tighter padding, regular-weight title. */
@@ -25,9 +25,15 @@ export function Callout({
   onDismiss?: () => void
   /** Accessible name for the close button. */
   dismissLabel?: string
+  /** Moves focus here when it appears. For a result whose button or row has gone from the page. */
+  takesFocus?: boolean
 }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (takesFocus) ref.current?.focus()
+  }, [takesFocus])
   return (
-    <div className={cx(s.callout, s[tone], size === 'sm' && s.sm)} role={role ?? (tone === 'error' ? 'alert' : undefined)}>
+    <div ref={ref} tabIndex={takesFocus ? -1 : undefined} className={cx(s.callout, s[tone], size === 'sm' && s.sm)} role={role ?? (tone === 'error' ? 'alert' : undefined)}>
       {icon ? <div className={s.icon}>{icon}</div> : null}
       <div className={s.body}>
         {headingLevel === 2 ? (

@@ -54,6 +54,7 @@ import {
 import { parseRepoPath } from '../../../../convex/lib/repoPath.js';
 import { isLocalSingleUser } from '../config.js';
 import { acquireRepoCheckout } from './repoCache.js';
+import { buildsAreSeparate, removeTree } from '../buildHost/index.js';
 import { markWorkerCopy, unmarkWorkerCopy } from '../workerCopies.js';
 import { log } from '../log.js';
 import { githubHost } from '../../../../convex/lib/providerUrls.js';
@@ -186,6 +187,36 @@ const gitAbortSignal = new AsyncLocalStorage<AbortSignal>();
  */
 export function withGitAbortSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
   return signal ? gitAbortSignal.run(signal, fn) : fn();
+}
+
+/** The sign-in for git processes started inside `withGitCredential`. */
+const gitCredential = new AsyncLocalStorage<Record<string, string>>();
+
+/**
+ * Run `fn` so that git can sign in with the credential in `authedUrl`. `fn`
+ * gets the options to add to each git command that needs it.
+ *
+ * The username and token go in git's environment. A command line is readable
+ * by every account on the machine, including the one that runs builds.
+ */
+export function withGitCredential<T>(authedUrl: string, fn: (opts: string[]) => Promise<T>): Promise<T> {
+  const url = /^https?:/i.test(authedUrl) ? new URL(authedUrl) : null;
+  if (!url?.password) return fn([]);
+  const helper =
+    '!f() { test "$1" = get && printf "username=%s\\npassword=%s\\n" "$STATECRAFT_GIT_USERNAME" "$STATECRAFT_GIT_PASSWORD"; }; f';
+  return gitCredential.run(
+    {
+      STATECRAFT_GIT_USERNAME: decodeURIComponent(url.username),
+      STATECRAFT_GIT_PASSWORD: decodeURIComponent(url.password),
+    },
+    () =>
+      fn([
+        // Keep the user's own helpers out of it (Local mode), so none of them
+        // stores the token.
+        '-c', 'credential.helper=',
+        '-c', `credential.${url.protocol}//${url.host}.helper=${helper}`,
+      ]),
+  );
 }
 
 export class RepoCloneError extends Error {
@@ -391,17 +422,22 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
   const pinOpts = await verifyAndPinCloneHost(host, hadToken);
 
   const canonicalUrl = canonicalCloneUrl(host, repoPath);
-  const cloneUrl = buildCloneUrl({ host, repoPath, credential });
-  // With a credential in the URL, keep the user's credential helpers out of it
-  // (Local mode), so a helper never stores the token.
-  const tokenOpts = hadToken ? ['-c', 'credential.helper=', ...pinOpts] : pinOpts;
+  const authedUrl = buildCloneUrl({ host, repoPath, credential });
 
   // The kept clone for this repository, when no other run holds it.
   const cached = useCache ? await acquireRepoCheckout(host, repoPath).catch(() => null) : null;
   const notes: string[] = [];
   if (cached) {
     try {
-      await updateCachedCheckout(cached.dir, { cloneUrl, canonicalUrl, ref, tokenOpts, notes });
+      await withGitCredential(authedUrl, (authOpts) =>
+        updateCachedCheckout(cached.dir, {
+          cloneUrl: canonicalUrl,
+          canonicalUrl,
+          ref,
+          tokenOpts: [...authOpts, ...pinOpts],
+          notes,
+        }),
+      );
     } catch (err) {
       await cached.release();
       if (isCloneCancelled(err)) throw err;
@@ -432,7 +468,15 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
   await fs.mkdir(dir, { recursive: true });
 
   try {
-    await freshClone(dir, { cloneUrl, canonicalUrl, ref, tokenOpts, notes });
+    await withGitCredential(authedUrl, (authOpts) =>
+      freshClone(dir, {
+        cloneUrl: canonicalUrl,
+        canonicalUrl,
+        ref,
+        tokenOpts: [...authOpts, ...pinOpts],
+        notes,
+      }),
+    );
   } catch (err) {
     await fs.rm(dir, { recursive: true, force: true });
     if (isCloneCancelled(err)) throw err;
@@ -465,6 +509,7 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
     notes,
     cleanup: async () => {
       unmarkWorkerCopy(dir);
+      await removeTree(dir);
       await fs.rm(dir, { recursive: true, force: true });
     },
   };
@@ -479,7 +524,7 @@ interface CloneUrls {
   notes?: string[];
 }
 
-/** Clone into an empty `dir`, then point `origin` at the URL with no token. */
+/** Clone into an empty `dir`, then point `origin` at the canonical URL. */
 async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts, notes = [] }: CloneUrls): Promise<void> {
   // `git clone --branch X` accepts only a branch or tag name, not a commit SHA.
   // PR-review passes the PR's headSha here so the clone reflects what the PR
@@ -512,9 +557,6 @@ async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts,
     await runGitShallow(cloneArgs, notes);
   }
 
-  // Rewrite the remote URL so the token doesn't end up in `.git/config`.
-  // (`git clone` historically did persist the URL with credentials inline;
-  // newer versions strip them, but explicit is safer.)
   try {
     await runGit(['-C', dir, 'remote', 'set-url', 'origin', canonicalUrl], undefined);
   } catch {
@@ -546,9 +588,8 @@ async function lockfileIds(dir: string): Promise<string> {
  * stale lock file from a crash, a corrupt object) starts again with a fresh
  * clone.
  *
- * The token goes in a `-c` override for the fetch and checkout only, so it is
- * never written to `.git/config`. The checkout needs it too: in a partial
- * clone, git fetches the new tree's files from `origin` as it checks out.
+ * `tokenOpts` go on the fetch and checkout only. The checkout needs them too: in
+ * a partial clone, git fetches the new tree's files from `origin` as it checks out.
  * Exported for tests.
  */
 export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promise<void> {
@@ -573,7 +614,8 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
       // the end and the caller sees the cancel at its next check.
       await gitAbortSignal.exit(async () => {
         await runGit([...withToken, 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD'], undefined);
-        const keepDeps = (await lockfileIds(dir)) === before;
+        // With a separate build account, packages are installed in its copy.
+        const keepDeps = !buildsAreSeparate() && (await lockfileIds(dir)) === before;
         await runGit(['-C', dir, 'clean', '-ffdxq', ...(keepDeps ? ['-e', 'node_modules'] : [])], undefined);
       });
       return;
@@ -809,6 +851,10 @@ export function gitEnv(env: NodeJS.ProcessEnv = process.env, local = isLocalSing
     for (const k of LOCAL_GIT_ENV) {
       if (env[k] !== undefined) out[k] = env[k];
     }
+  } else {
+    // Git runs programs its config names. Nothing on a team server should
+    // write one to the worker's home folder, and git does not read it there.
+    out.GIT_CONFIG_GLOBAL = '/dev/null';
   }
   return out;
 }
@@ -824,7 +870,7 @@ function runGit(args: string[], cwd: string | undefined): Promise<string> {
       signal,
       // Do not leak the worker's outer env to git: PATH and HOME, plus the
       // user's own git credentials in Local mode.
-      env: gitEnv(),
+      env: { ...gitEnv(), ...gitCredential.getStore() },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';

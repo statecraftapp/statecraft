@@ -15,12 +15,12 @@ export function FolderFromTheTerminal({
   workspaceId,
   onBack,
   onConnectRepo,
-  onPickLibrary,
+  onUsePlainHtml,
 }: {
   workspaceId: Id<'workspaces'>;
   onBack: () => void;
   onConnectRepo: () => void;
-  onPickLibrary: () => void;
+  onUsePlainHtml: () => void;
 }) {
   const workspaces = useQuery(api.workspaces.list);
   // The CLI takes an id or a slug, so the id works before the list resolves.
@@ -29,7 +29,7 @@ export function FolderFromTheTerminal({
   // On a team server the CLI must sign in to this server before it can import.
   const command = runtimeConfig().localMode
     ? importCmd
-    : `statecraft login --server ${window.location.origin}\n${importCmd}`;
+    : `statecraft login ${window.location.origin}\n${importCmd}`;
 
   return (
     <FirstUseShell
@@ -44,7 +44,7 @@ export function FolderFromTheTerminal({
           <Eyebrow>Or carry on here</Eyebrow>
           <Row gap={2} wrap>
             <Button onClick={onConnectRepo}>Connect a repository</Button>
-            <Button onClick={onPickLibrary}>Choose a library</Button>
+            <Button onClick={onUsePlainHtml}>Start with plain HTML</Button>
           </Row>
           <Text size="xs" tone="secondary">
             On a Mac, the Statecraft desktop app can read a folder without the terminal.

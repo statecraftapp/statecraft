@@ -24,6 +24,7 @@ export function docFramework(ydoc: Y.Doc): 'react' | 'vue' {
  * false when the doc has no states yet, so the caller can try again later.
  */
 export function backfillStatePids(ydoc: Y.Doc, origin: unknown): boolean {
+  // includes-trash: IDs must not clash after a restore.
   const states = getStates(ydoc);
   if (states.length === 0) return false;
   const isVue = docFramework(ydoc) === 'vue';

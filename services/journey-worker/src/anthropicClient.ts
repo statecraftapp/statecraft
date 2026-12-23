@@ -9,7 +9,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 
 export const NO_ANTHROPIC_KEY_MESSAGE =
-  'No Anthropic API key is set, so this cannot run on the server. Add your key in Account → Integrations, or ask whoever runs this server to set ANTHROPIC_API_KEY. Without a key, runs started from the desktop app and statecraft pr-review use your own coding agent instead.';
+  'No Anthropic API key is set, so this cannot run on the server. Add your key in Account → Integrations, or ask whoever runs this server to set ANTHROPIC_API_KEY. Without a key, runs started from the desktop app or with statecraft export, propose or pr-review use your own coding agent instead.';
 
 export function createAnthropic(apiKey: string): Anthropic {
   if (!apiKey.trim()) {

@@ -25,17 +25,17 @@ import { AccountDesktopRoute } from './routes/AccountDesktopRoute';
 import { ServerSetupRoute } from './routes/ServerSetupRoute';
 import { GithubInstalledRoute } from './routes/GithubInstalledRoute';
 import { DesignSystemsRoute } from './routes/DesignSystemsRoute';
-import { DesignSystemGalleryRoute } from './routes/DesignSystemGalleryRoute';
-import { DesignSystemGalleryDetailRoute } from './routes/DesignSystemGalleryDetailRoute';
 import { DesignSystemDetailRoute } from './routes/DesignSystemDetailRoute';
 import { DesignSystemYamlRoute } from './routes/DesignSystemYamlRoute';
 import { ActivityRoute } from './routes/ActivityRoute';
-import { ProjectRoute } from './routes/ProjectRoute';
+import { ProjectGate, ProjectRoute } from './routes/ProjectRoute';
+import { TrashRoute } from './routes/TrashRoute';
 import { PlayRoute } from './routes/PlayRoute';
 import { JourneyImportRoute } from './routes/JourneyImportRoute';
 import { JourneyImportNewRoute } from './routes/JourneyImportNewRoute';
 import { FigmaImportRoute } from './routes/FigmaImportRoute';
 import { FigmaImportNewRoute } from './routes/FigmaImportNewRoute';
+import { FolderImportRoute } from './routes/FolderImportRoute';
 import { DesignSystemImportRoute } from './routes/DesignSystemImportRoute';
 import { DesignSystemImportNewRoute } from './routes/DesignSystemImportNewRoute';
 import { ProposalRunRoute } from './routes/ProposalRunRoute';
@@ -134,19 +134,6 @@ const workspaceDesignSystemsRoute = createRoute({
   component: DesignSystemsRoute,
 });
 
-// Static segment: matches before the sibling dynamic `design-systems/$dsId`.
-const workspaceDesignSystemGalleryRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: 'design-systems/gallery',
-  component: DesignSystemGalleryRoute,
-});
-
-const workspaceDesignSystemGalleryDetailRoute = createRoute({
-  getParentRoute: () => workspaceRoute,
-  path: 'design-systems/gallery/$key',
-  component: DesignSystemGalleryDetailRoute,
-});
-
 const workspaceDesignSystemDetailRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'design-systems/$dsId',
@@ -172,7 +159,7 @@ const workspaceActivityRoute = createRoute({
 const projectRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'p/$projectId',
-  component: () => <Outlet />,
+  component: ProjectGate,
 });
 
 // `?source` carries step one of the import flow. The source is chosen in the
@@ -203,17 +190,12 @@ const startSearch = (
   search: Record<string, unknown>,
 ): {
   source?: ImportSource;
-  view?: 'library' | 'approval';
-  preview?: string;
+  view?: 'plain-html' | 'approval';
   run?: string;
 } => ({
   source: isImportSource(search.source) ? search.source : undefined,
   view:
-    search.view === 'library' || search.view === 'approval' ? search.view : undefined,
-  // A gallery template key, previewed inside the flow rather than by leaving it
-  // for `/design-systems/gallery/$key`.
-  preview:
-    typeof search.preview === 'string' && search.preview ? search.preview : undefined,
+    search.view === 'plain-html' || search.view === 'approval' ? search.view : undefined,
   run: typeof search.run === 'string' && search.run ? search.run : undefined,
 });
 
@@ -235,6 +217,18 @@ const journeyImportRoute = createRoute({
   getParentRoute: () => workspaceRoute,
   path: 'journey-import/$runId',
   component: JourneyImportRoute,
+});
+
+const folderImportRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'folder-import',
+  component: FolderImportRoute,
+});
+
+const trashRoute = createRoute({
+  getParentRoute: () => workspaceRoute,
+  path: 'trash',
+  component: TrashRoute,
 });
 
 const figmaImportNewRoute = createRoute({
@@ -377,8 +371,6 @@ const routeTree = rootRoute.addChildren([
     workspaceMembersRoute,
     workspaceSettingsRoute,
     workspaceDesignSystemsRoute,
-    workspaceDesignSystemGalleryRoute,
-    workspaceDesignSystemGalleryDetailRoute,
     workspaceDesignSystemDetailRoute,
     workspaceDesignSystemYamlRoute,
     workspaceActivityRoute,
@@ -386,6 +378,8 @@ const routeTree = rootRoute.addChildren([
     projectRoute.addChildren([projectIndexRoute, projectSnapshotRoute, projectPlayRoute]),
     journeyImportNewRoute,
     journeyImportRoute,
+    folderImportRoute,
+    trashRoute,
     figmaImportNewRoute,
     figmaImportRoute,
     designSystemImportNewRoute,

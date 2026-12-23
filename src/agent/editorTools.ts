@@ -321,7 +321,7 @@ export function makeEditorTools(ctx: EditorToolContext): {
     },
     {
       name: 'delete_state',
-      description: 'Delete a state by id. Transitions touching it are removed automatically.',
+      description: 'Move a state to Trash by id. Transitions touching it are hidden. A person can restore it.',
       input_schema: {
         type: 'object',
         properties: { stateId: { type: 'string' } },

@@ -4,6 +4,8 @@ import { useDesignSystem } from "../store/DesignSystemContext";
 import { getPidsInCode } from "../utils/astUtils";
 import { getPidsInCode as vueGetPidsInCode } from "../utils/vueAstUtils";
 import { FrameAppearanceSection } from "./FrameAppearanceSection";
+import { FrameHistory } from "./history/FrameHistory";
+import { DeletedFramesNotice } from "./trash/FrameTrash";
 import { FrameSizeInput, type FrameSizePreset } from "./FrameSizeInput";
 import { PreviewSwitcher } from "./chrome/PreviewSwitcher";
 import { Row, Stack } from "../ui/Stack/Stack";
@@ -15,6 +17,7 @@ import { Badge, CountBadge } from "../ui/Badge/Badge";
 import { Divider } from "../ui/Page/Page";
 import { DetailsSection } from "../ui/Editor/Panels";
 import { CommentCard } from "../ui/Chat/Comment";
+import { commentAuthor } from "../utils/commentAuthor";
 import { runtimeConfig } from "../lib/runtimeConfig";
 
 export const Sidebar: React.FC<{
@@ -99,6 +102,8 @@ export const Sidebar: React.FC<{
             </Stack>
           </Card>
         )}
+        {!activeSnapshotId && <DeletedFramesNotice />}
+        {!activeSnapshotId && <FrameHistory key={project.id} projectId={project.id} />}
         {!isReadOnly && (
           <>
             {/* Goal */}
@@ -392,9 +397,9 @@ export const Sidebar: React.FC<{
                                           ) : pinNum !== undefined ? (
                                             <CountBadge count={pinNum} active />
                                           ) : null}
-                                          {!runtimeConfig().localMode && (
+                                          {commentAuthor(comment) && (
                                             <Text size="xs" weight="semibold">
-                                              {comment.author}
+                                              {commentAuthor(comment)}
                                             </Text>
                                           )}
                                         </Row>
@@ -460,9 +465,9 @@ export const Sidebar: React.FC<{
                                     <Text size="xs" tone="tertiary">
                                       &#10003;
                                     </Text>
-                                    {!runtimeConfig().localMode && (
+                                    {commentAuthor(comment) && (
                                       <Text size="2xs" weight="semibold" tone="tertiary">
-                                        {comment.author}
+                                        {commentAuthor(comment)}
                                       </Text>
                                     )}
                                   </Row>
@@ -506,7 +511,7 @@ export const Sidebar: React.FC<{
                       <Stack gap={1}>
                         <Row justify="between">
                           <Text size="xs" weight="semibold">
-                            {runtimeConfig().localMode ? 'Comment' : comment.author}
+                            {commentAuthor(comment) ?? 'Comment'}
                           </Text>
                           <Button variant="link" size="sm" onClick={() => resolveComment(comment.id)}>
                             Resolve

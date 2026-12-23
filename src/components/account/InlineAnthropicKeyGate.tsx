@@ -28,11 +28,11 @@ import {
  */
 export function InlineAnthropicKeyGate({
   workspaceId,
-  onPickLibrary,
+  onUsePlainHtml,
   offerManifestPaths = true,
 }: {
   workspaceId?: Id<'workspaces'>;
-  onPickLibrary?: () => void;
+  onUsePlainHtml?: () => void;
   /** True on design-system import screens, false on journey import screens. */
   offerManifestPaths?: boolean;
 }) {
@@ -49,7 +49,7 @@ export function InlineAnthropicKeyGate({
   // On a team server the CLI must sign in to this server before it can register MCP.
   const mcpSetupCmd = runtimeConfig().localMode
     ? 'statecraft mcp install'
-    : `statecraft login --server ${runtimeConfig().editorOrigin ?? window.location.origin} && statecraft mcp install`;
+    : `statecraft login ${runtimeConfig().editorOrigin ?? window.location.origin} && statecraft mcp install`;
   const workspaceRef =
     (workspaceId && workspaces?.find((w) => w._id === workspaceId)?.slug) ||
     workspaceId ||
@@ -73,7 +73,7 @@ export function InlineAnthropicKeyGate({
     }
   };
 
-  const hasZeroKeyOptions = Boolean(onPickLibrary) || Boolean(workspaceId);
+  const hasZeroKeyOptions = Boolean(onUsePlainHtml) || Boolean(workspaceId);
 
   return (
     <Card
@@ -134,11 +134,11 @@ export function InlineAnthropicKeyGate({
                 </>
               ) : (
                 <Text as="p" size="xs" tone="secondary" lineHeight="normal">
-                  Or start from a prebuilt open-source library without an API key.
+                  Or start with plain HTML without an API key.
                 </Text>
               )}
               {((offerManifestPaths && workspaceId && localMachineAvailable) ||
-                Boolean(onPickLibrary)) ? (
+                Boolean(onUsePlainHtml)) ? (
                 <Row gap={2} wrap>
                   {offerManifestPaths && workspaceId && localMachineAvailable ? (
                     <Button size="sm" asChild>
@@ -150,9 +150,9 @@ export function InlineAnthropicKeyGate({
                       </Link>
                     </Button>
                   ) : null}
-                  {onPickLibrary ? (
-                    <Button size="sm" onClick={onPickLibrary}>
-                      Choose an open-source library
+                  {onUsePlainHtml ? (
+                    <Button size="sm" onClick={onUsePlainHtml}>
+                      Start with plain HTML
                     </Button>
                   ) : null}
                 </Row>

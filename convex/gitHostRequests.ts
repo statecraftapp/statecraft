@@ -30,7 +30,7 @@ import { v } from '../server/runtime/values';
 import { action, internalMutation, internalQuery, mutation, query, type ActionCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
-import { normalizeBearer, peekServiceToken, requireServiceToken } from './serviceTokens';
+import { peekWorkerToken, requireWorkerToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { decryptConnectionToken } from './lib/gitConnectionSecrets';
 import type { GitHostJob, GitHostJobResult } from './lib/gitHostProbes';
@@ -56,8 +56,7 @@ const STALE_MS = 10 * 60_000;
 export const nextQueued = query({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }): Promise<Id<'gitHostRequests'> | null> => {
-    const token = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!token || !token.scopes.includes('journey:run')) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
+    await peekWorkerToken(ctx, serviceToken, 'journey:run');
     const row = await ctx.db
       .query('gitHostRequests')
       .withIndex('by_status', (q) => q.eq('status', 'queued'))
@@ -69,7 +68,7 @@ export const nextQueued = query({
 export const _claim = internalMutation({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }): Promise<Doc<'gitHostRequests'> | null> => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireWorkerToken(ctx, serviceToken, 'journey:run');
     const now = Date.now();
     const queued = await ctx.db
       .query('gitHostRequests')
@@ -143,7 +142,7 @@ function jobFromRow(row: Doc<'gitHostRequests'>, token: string): GitHostJob {
 export const complete = mutation({
   args: { serviceToken: v.string(), id: v.id('gitHostRequests'), result: v.any() },
   handler: async (ctx, { serviceToken, id, result }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireWorkerToken(ctx, serviceToken, 'journey:run');
     const row = await ctx.db.get(id);
     // Gone means the action stopped waiting and deleted it.
     if (!row || row.status !== 'running') return;

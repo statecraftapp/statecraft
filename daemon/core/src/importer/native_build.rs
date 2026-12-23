@@ -56,6 +56,31 @@ pub enum BundlerChoice {
 }
 
 impl BundlerChoice {
+    /// Every bundler the build driver runs, in the order `design-system add`
+    /// lists them. The built-in bundler is not one of them.
+    pub const REPO_BUNDLERS: [BundlerChoice; 10] = [
+        Self::Vite,
+        Self::Webpack,
+        Self::Rspack,
+        Self::Rsbuild,
+        Self::Nextjs,
+        Self::Nuxt,
+        Self::Rollup,
+        Self::Tsup,
+        Self::Tsdown,
+        Self::Astro,
+    ];
+
+    /// Whether `build.bundlerConfig` must name the config file. webpack,
+    /// Rspack, Rollup, tsup and tsdown find their config only from their
+    /// command lines, and Statecraft does not guess the file name.
+    pub fn needs_config_file(self) -> bool {
+        matches!(
+            self,
+            Self::Webpack | Self::Rspack | Self::Rollup | Self::Tsup | Self::Tsdown
+        )
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "legacy" | "builtin" => Some(Self::Legacy),
@@ -207,6 +232,10 @@ pub(super) struct DriverInput<'a> {
     class_scanner: Option<ClassScanner>,
     bundler: &'static str,
     scratch: String,
+    /// Where webpack and Rspack keep their cache. Outside the repo for a live
+    /// build, so the cache outlives the scratch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_dir: Option<String>,
     framework: &'static str,
     entry: InlineOrPath,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,6 +279,9 @@ pub struct DriverSuccess {
     /// Names of the plugins from the user's config that the build ran.
     #[serde(default)]
     pub plugins: Vec<String>,
+    /// Absolute paths in the repo that the build's own process wrote.
+    #[serde(default)]
+    pub repo_writes: Vec<PathBuf>,
 }
 
 /// What the driver reports with a failed build, besides the error.
@@ -334,6 +366,7 @@ pub(super) fn driver_input<'a>(
         class_scanner: opts.class_scanner.clone(),
         bundler: opts.bundler.as_str(),
         scratch: scratch.to_string_lossy().into_owned(),
+        cache_dir: super::bundler::bundler_cache_dir(scratch).map(|p| p.to_string_lossy().into_owned()),
         framework: spec.framework.as_str(),
         entry: InlineOrPath::new(
             if spec.entry_source.is_some() { None } else { Some(spec.entry_abs.as_path()) },
@@ -546,6 +579,7 @@ pub async fn build(
         scratch_dir: spec.scratch.clone(),
         build_log: log_path,
         warnings,
+        repo_writes: success.repo_writes,
     })
 }
 
@@ -561,6 +595,17 @@ mod tests {
                 assert_eq!(body.bundler, "vite");
                 assert_eq!(body.peers.get("react").map(String::as_str), Some("peers/react.js"));
                 assert_eq!(body.warnings.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_the_files_the_build_wrote_into_the_repo() {
+        let out = "STATECRAFT_BUILD_RESULT {\"ok\":true,\"bundler\":\"vite\",\"bundlerVersion\":\"8.0.0\",\"repoWrites\":[\"/repo/apps/web-ele/dist.zip\"]}\n";
+        match parse_result(out) {
+            Some(DriverResult::Success(body)) => {
+                assert_eq!(body.repo_writes, vec![PathBuf::from("/repo/apps/web-ele/dist.zip")]);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -611,6 +656,10 @@ mod tests {
         assert_eq!(BundlerChoice::parse("builtin"), Some(BundlerChoice::Legacy));
         assert!(BundlerChoice::parse("parcel").is_none());
         assert!(BundlerChoice::parse("auto").is_none());
+        for b in BundlerChoice::REPO_BUNDLERS {
+            assert!(b.is_repo_bundler(), "{b:?}");
+            assert_eq!(BundlerChoice::parse(b.as_str()), Some(b));
+        }
     }
 }
 

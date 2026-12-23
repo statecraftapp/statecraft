@@ -12,7 +12,7 @@ export function repoUpdatesEnabled(env: Record<string, string | undefined> = pro
 
 /** The error a Local mode worker records on an update an older version left queued or running. */
 export const LOCAL_MODE_UPDATE_STOPPED =
-  'Local mode does not update design systems from a repository, so this update was stopped. Publish from the folder on this computer instead, for example with `statecraft publish`.';
+  'Local mode does not update design systems from a repository, so this update was stopped. Add the folder on this computer instead, with `statecraft design-system add <folder>`.';
 
 /**
  * The patch that clears the hosting state an older Local stack left on a

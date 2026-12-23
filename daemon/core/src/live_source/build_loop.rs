@@ -111,12 +111,10 @@ pub(crate) async fn acquire_build_slot(manual: bool) -> tokio::sync::OwnedSemaph
         .expect("the build semaphore is never closed")
 }
 
-/// Filename used for the per-slug build marker. Lives at
-/// `<repo>/.statecraft-live-build/<slug>/last-built.json` and records the
-/// max mtime under `repo_root` (excluding ignored dirs) at the time of the
-/// last successful publish. On daemon resume we walk the same tree and
-/// compare. If anything is newer, schedule a rebuild without waiting for a
-/// file event.
+/// Filename used for the per-slug build marker. Lives in the build's kept
+/// folder outside the repo (`kept_live_build_dir`) and records the
+/// [`SourceStamp`] of `repo_root` at the last successful build. On start,
+/// sync reads the stamp again and rebuilds when it differs.
 const BUILD_MARKER_FILENAME: &str = "last-built.json";
 
 #[derive(Debug)]
@@ -324,15 +322,23 @@ pub async fn run_live_build(
         crate::importer::dev_server::plan(&spec, &folders, &known.id)
     });
 
-    let artifacts = match build_live_bundle(
-        spec,
-        run_install_scripts,
-        Some(engine.process_registry()),
-    )
-    .await
-    {
-        Ok(a) => a,
-        Err(import_err) => {
+    // A coding agent's check may be building in the same folder.
+    let folder_lock = crate::importer::bundler::lock_live_build(&scratch).await;
+    let built = build_live_bundle(spec, run_install_scripts, Some(engine.process_registry())).await;
+    // The repo must be left unchanged: the results move to a folder outside
+    // it, and the build's working files go.
+    let kept = crate::importer::bundler::move_live_build_out_of_repo(&scratch);
+    drop(folder_lock);
+    let artifacts = match built {
+        Ok(mut a) => {
+            a.scratch_dir = kept.clone();
+            a.build_log = kept.join("build.log");
+            a
+        }
+        Err(mut import_err) => {
+            if let Some(rel) = import_err.log_path.as_deref().and_then(|p| p.strip_prefix(&scratch).ok()) {
+                import_err.log_path = Some(kept.join(rel));
+            }
             // If the tray is shutting down, the SIGTERM we sent to the
             // build group caused this failure, so it isn't a real build
             // error the engineer needs to see. Skip the status write and
@@ -378,6 +384,9 @@ pub async fn run_live_build(
     };
 
     warnings.extend(artifacts.warnings.iter().cloned());
+    // The folder watcher ignores these files, so a plugin that writes into
+    // the repo on every build does not start the next one.
+    crate::live_source::build_echo::record_build_writes(&engine.workspace_id, slug, &artifacts.repo_writes);
 
     ensure_dev_server(engine, slug, &known.id, serve_plan).await;
 
@@ -431,8 +440,8 @@ pub async fn run_live_build(
         // Stamp the marker even on no-op: the source tree is now in sync
         // with the published bundle, so the next daemon startup shouldn't
         // schedule a redundant rebuild that'll just end up here again.
-        if let Some(mtime) = max_mtime_under(&repo_root) {
-            if let Err(err) = write_build_marker(&scratch, mtime) {
+        if let Some(stamp) = source_stamp(&repo_root) {
+            if let Err(err) = write_build_marker(&scratch, &stamp) {
                 debug!(
                     "[ws:{}] writing build marker for {slug} (no-op) failed: {err:#}",
                     engine.workspace_id
@@ -590,8 +599,8 @@ pub async fn run_live_build(
 
     // Stamp the build marker so resume-on-startup can detect "nothing
     // changed since last build" and skip the Vite spawn.
-    if let Some(mtime) = max_mtime_under(&repo_root) {
-        if let Err(err) = write_build_marker(&scratch, mtime) {
+    if let Some(stamp) = source_stamp(&repo_root) {
+        if let Err(err) = write_build_marker(&scratch, &stamp) {
             debug!(
                 "[ws:{}] writing build marker for {slug} failed: {err:#}",
                 engine.workspace_id
@@ -1030,6 +1039,68 @@ async fn publish_build_status(
     }
 }
 
+/// Tell the user that changes made during builds no longer start builds for
+/// `slug`, because each build changed files that started the next one and
+/// the bundle came out the same each time. Adds a warning to the status the
+/// last build published.
+pub async fn report_rebuild_loop(engine: &WorkspaceSyncEngine, slug: &str, paths: &[PathBuf]) {
+    let Some(known) = engine.known_for_slug(slug) else {
+        return;
+    };
+    let repo_root = load_sources(&engine.workspace_id, slug).ok().map(|(root, _)| root);
+    let warning = rebuild_loop_warning(paths, repo_root.as_deref());
+    warn!("[ws:{}] {slug}: {}", engine.workspace_id, warning.message);
+    let mut status = known.status.clone().unwrap_or_else(|| build_status(BuildStatusUpdate::Ok, &[], now_ms()));
+    status.warnings.retain(|w| w.code != warning.code);
+    status.warnings.push(warning);
+    match engine.client().update_design_system_status(&known.id, &status).await {
+        Ok(()) => engine.record_status(slug, status),
+        Err(e) => warn!(
+            "[ws:{}] publishing the rebuild loop warning for {slug} failed: {e:#}",
+            engine.workspace_id
+        ),
+    }
+    if let Err(err) = engine.write_status_md() {
+        warn!("[ws:{}] _status.md regen after rebuild loop failed: {err:#}", engine.workspace_id);
+    }
+}
+
+/// The warning [`report_rebuild_loop`] adds. `paths` are the files the
+/// builds changed. They are named relative to `repo_root` when inside it.
+fn rebuild_loop_warning(paths: &[PathBuf], repo_root: Option<&Path>) -> crate::importer::BuildWarning {
+    let roots: Vec<PathBuf> = repo_root
+        .map(|r| {
+            let mut v = vec![r.to_path_buf()];
+            if let Ok(real) = r.canonicalize() {
+                v.push(real);
+            }
+            v
+        })
+        .unwrap_or_default();
+    let shown = |p: &PathBuf| {
+        roots
+            .iter()
+            .find_map(|r| p.strip_prefix(r).ok())
+            .unwrap_or(p)
+            .display()
+            .to_string()
+    };
+    let names: Vec<String> = paths.iter().take(10).map(|p| format!("`{}`", shown(p))).collect();
+    let more = paths.len().saturating_sub(names.len());
+    let list = if more > 0 { format!("{} and {more} more", names.join(", ")) } else { names.join(", ") };
+    crate::importer::BuildWarning::new(
+        "rebuild_loop_stopped",
+        format!(
+            "Statecraft stopped rebuilding after {limit} builds in a row that changed nothing. \
+             Each build changed these files, and each change started the next build: {list}. \
+             A plugin in your bundler config writes them. \
+             Add that plugin's name to `build.pluginFilter.exclude` in statecraft.yaml. \
+             Files you save while no build is running still start a build.",
+            limit = crate::live_source::build_echo::LOOP_LIMIT,
+        ),
+    )
+}
+
 /// The status a build writes, from `outcome` as it is given.
 fn build_status(
     outcome: BuildStatusUpdate<'_>,
@@ -1188,7 +1259,7 @@ fn load_sources(
     let manifest_path = registry_entry.manifest_path.clone().ok_or_else(|| {
         BuildError::Setup(format!(
             "the registration for `{slug}` does not say where its statecraft.yaml is. \
-             Run `statecraft live register` in {} to register it again.",
+             Run `statecraft design-system add {} --manifest statecraft.yaml` to add it again.",
             repo_root.display(),
         ))
     })?;
@@ -1251,23 +1322,34 @@ fn _ensure_imports_used() -> Result<()> {
 // ===================================================================
 // Resume-on-startup helpers (Phase 4).
 //
-// On daemon start we walk each registered repo's tree (excluding
-// node_modules / .git / build outputs) and compare the max mtime
-// against the per-slug `last-built.json` marker. If anything's newer
-// than the last build (or no marker exists yet), we schedule an
-// immediate rebuild, so the engineer's edits made while the daemon was
-// down still propagate without them needing to touch a file again.
+// On start, sync reads each registered folder's `SourceStamp` and
+// compares it with the per-slug `last-built.json` marker. If a file is
+// newer, a path was added or removed, or there is no marker, it schedules
+// a rebuild, so edits made while sync was not running still reach the
+// canvas.
 // ===================================================================
 
-/// Recursive max-mtime walk under `root`, skipping ignored dirs (uses
-/// the same exclusion list the watcher uses, so we don't trip on the
-/// daemon's own scratch outputs). Returns epoch milliseconds.
+/// What a design system's folder held when it was last built: the newest
+/// modification time of its files, and a hash of the paths of its files and
+/// folders. A new or edited file moves the time. A deleted or renamed file or
+/// folder changes the hash.
 ///
-/// Failures (permission denied on a subdir, missing file race) are
-/// swallowed. A stale `0` is benign, since the marker comparison only
-/// needs to detect increases in mtime to trigger a rebuild.
-pub fn max_mtime_under(root: &Path) -> Option<u128> {
-    fn walk(dir: &Path, max: &mut u128) {
+/// Folder modification times are not used. Statecraft's own build folders,
+/// such as `.statecraft-live-build/`, come and go with each build and dev
+/// server, and change the modification time of the folder that holds them.
+/// Those folders, and the others the watcher ignores, are skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceStamp {
+    pub max_mtime_ms: u128,
+    /// `None` in a marker written before the hash was recorded.
+    pub paths_hash: Option<String>,
+}
+
+/// The [`SourceStamp`] of `root`, or `None` for a folder with no files.
+/// Unreadable folders and files are skipped.
+pub fn source_stamp(root: &Path) -> Option<SourceStamp> {
+    use sha2::{Digest, Sha256};
+    fn walk(root: &Path, dir: &Path, max: &mut u128, paths: &mut Vec<String>) {
         if is_ignored_path(dir) {
             return;
         }
@@ -1282,36 +1364,44 @@ pub fn max_mtime_under(root: &Path) -> Option<u128> {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if let Ok(modified) = meta.modified() {
-                if let Ok(d) = modified.duration_since(std::time::UNIX_EPOCH) {
-                    let ms = d.as_millis();
-                    if ms > *max {
-                        *max = ms;
-                    }
-                }
-            }
+            paths.push(path.strip_prefix(root).unwrap_or(&path).to_string_lossy().into_owned());
             if meta.is_dir() {
-                walk(&path, max);
+                walk(root, &path, max, paths);
+                continue;
+            }
+            if let Some(d) = meta.modified().ok().and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok()) {
+                *max = (*max).max(d.as_millis());
             }
         }
     }
     let mut max: u128 = 0;
-    walk(root, &mut max);
+    let mut paths = Vec::new();
+    walk(root, root, &mut max, &mut paths);
     if max == 0 {
-        None
-    } else {
-        Some(max)
+        return None;
     }
+    paths.sort();
+    let hash = Sha256::digest(paths.join("\n").as_bytes());
+    Some(SourceStamp { max_mtime_ms: max, paths_hash: Some(format!("{hash:x}")) })
 }
 
+/// The marker for the build that uses `scratch`. It is kept outside the
+/// repo, with the build's other results.
 fn build_marker_path(scratch: &Path) -> PathBuf {
-    scratch.join(BUILD_MARKER_FILENAME)
+    crate::importer::bundler::kept_live_build_dir(scratch).join(BUILD_MARKER_FILENAME)
 }
 
-pub fn write_build_marker(scratch: &Path, max_mtime_ms: u128) -> std::io::Result<()> {
-    fs::create_dir_all(scratch)?;
-    let body = serde_json::json!({ "maxMtimeMs": max_mtime_ms.to_string() }).to_string();
-    fs::write(build_marker_path(scratch), body)
+pub fn write_build_marker(scratch: &Path, stamp: &SourceStamp) -> std::io::Result<()> {
+    let path = build_marker_path(scratch);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let body = serde_json::json!({
+        "maxMtimeMs": stamp.max_mtime_ms.to_string(),
+        "pathsHash": stamp.paths_hash,
+    })
+    .to_string();
+    fs::write(path, body)
 }
 
 /// Whether a build matches what the row says was last published: the same
@@ -1343,26 +1433,26 @@ fn same_package_exports(
     key(a) == key(b)
 }
 
-fn read_build_marker(scratch: &Path) -> Option<u128> {
+fn read_build_marker(scratch: &Path) -> Option<SourceStamp> {
     let bytes = fs::read(build_marker_path(scratch)).ok()?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    // Stored as a string to dodge JSON's float precision limit on large
-    // millisecond timestamps. Strip non-digits defensively in case an
-    // older v1 daemon wrote it as a number.
-    let raw = v.get("maxMtimeMs")?.as_str().or_else(|| {
-        v.get("maxMtimeMs")
-            .and_then(|n| n.as_u64())
-            .map(|_| "")
-    })?;
-    raw.parse::<u128>().ok().or_else(|| {
-        v.get("maxMtimeMs").and_then(|n| n.as_u64()).map(|n| n as u128)
-    })
+    // Stored as a string, because JSON numbers lose precision on large
+    // millisecond times. An older marker may hold a number.
+    let raw = v.get("maxMtimeMs")?;
+    let max_mtime_ms = match raw.as_str() {
+        Some(text) => text.parse::<u128>().ok()?,
+        None => raw.as_u64()? as u128,
+    };
+    let paths_hash = v.get("pathsHash").and_then(serde_json::Value::as_str).map(str::to_string);
+    Some(SourceStamp { max_mtime_ms, paths_hash })
 }
 
 /// Walk the registry, and for each slug whose entry-graph has changed
 /// since the last successful build (or that has no marker yet),
 /// `schedule_live_build`. Cheap fast path when nothing changed: just a
-/// directory walk + JSON read per slug, no Vite spawn.
+/// directory walk + JSON read per slug, no Vite spawn. An unchanged design
+/// system that builds with the repo's own bundler gets its dev server
+/// started without a build.
 ///
 /// Designed to be called from `WorkspaceSyncEngine::start` after the
 /// initial `pull_and_apply`, so the in-memory `known` map already has
@@ -1406,35 +1496,166 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
                 continue;
             }
         };
-        let current = max_mtime_under(&entry.repo_root);
+        let current = source_stamp(&entry.repo_root);
         let marker = read_build_marker(&scratch);
-        let needs_rebuild = match (current, marker) {
-            (Some(now), Some(prev)) => now > prev,
-            (Some(_), None) => true, // never built before
-            (None, _) => false,      // empty repo? skip
-        };
-        // A design system built with the repo's own Vite also needs its dev
-        // server, which starts after a build. The build is quick when nothing
-        // changed, and publishing skips an unchanged bundle.
         let wants_dev_server = uses_dev_server(&engine.workspace_id, &entry.slug);
-        if !needs_rebuild && !wants_dev_server {
-            debug!(
-                "[ws:{}] resume: {} unchanged since last build, skipping",
-                engine.workspace_id, entry.slug
-            );
-            continue;
+        match resume_action(current.as_ref(), marker.as_ref(), wants_dev_server) {
+            ResumeAction::Nothing => {
+                debug!(
+                    "[ws:{}] resume: {} unchanged since last build, skipping",
+                    engine.workspace_id, entry.slug
+                );
+            }
+            ResumeAction::StartDevServer => {
+                info!(
+                    "[ws:{}] resume: starting the dev server for {} (unchanged since last build)",
+                    engine.workspace_id, entry.slug
+                );
+                let engine = std::sync::Arc::clone(engine);
+                tokio::spawn(async move { start_dev_server_without_build(&engine, &entry.slug).await });
+            }
+            ResumeAction::Build => {
+                info!(
+                    "[ws:{}] resume: scheduling rebuild for {} (files changed since last build)",
+                    engine.workspace_id, entry.slug
+                );
+                std::sync::Arc::clone(engine).schedule_live_build(entry.slug);
+            }
         }
-        info!(
-            "[ws:{}] resume: scheduling rebuild for {} (files changed since last build)",
-            engine.workspace_id, entry.slug
-        );
-        std::sync::Arc::clone(engine).schedule_live_build(entry.slug);
     }
+}
+
+/// What a design system needs when sync starts.
+#[derive(Debug, PartialEq, Eq)]
+enum ResumeAction {
+    Nothing,
+    StartDevServer,
+    Build,
+}
+
+/// What a design system needs when sync starts. `current` is its folder now
+/// and `marker` the folder at its last successful build. A missing marker
+/// means it has never built here, or its kept build files are gone.
+fn resume_action(current: Option<&SourceStamp>, marker: Option<&SourceStamp>, wants_dev_server: bool) -> ResumeAction {
+    let needs_rebuild = match (current, marker) {
+        (Some(now), Some(prev)) => {
+            now.max_mtime_ms > prev.max_mtime_ms
+                || prev.paths_hash.as_ref().is_some_and(|h| now.paths_hash.as_ref() != Some(h))
+        }
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if needs_rebuild {
+        ResumeAction::Build
+    } else if wants_dev_server {
+        ResumeAction::StartDevServer
+    } else {
+        ResumeAction::Nothing
+    }
+}
+
+/// Start the dev server for a design system whose folder has not changed
+/// since its last successful build. That build installed its packages and
+/// published its bundle, so the server starts without another build. Plans
+/// the server the same way [`run_live_build`] does.
+async fn start_dev_server_without_build(engine: &WorkspaceSyncEngine, slug: &str) {
+    let Some(known) = engine.known_for_slug(slug) else {
+        return;
+    };
+    let Ok((repo_root, manifest_path)) = load_sources(&engine.workspace_id, slug) else {
+        return;
+    };
+    let Ok(manifest) = load_manifest(&repo_root.join(&manifest_path)) else {
+        return;
+    };
+    let manifest_dir = manifest.path.parent().map(Path::to_path_buf).unwrap_or(repo_root);
+    let scratch = crate::importer::bundler::scratch_dir_for(
+        &manifest_dir,
+        manifest.install.install_cwd.as_deref(),
+        slug,
+        LIVE_SCRATCH_DIR,
+    );
+    let inputs = manifest.live_build_inputs();
+    let spec = inputs.live_spec(&manifest_dir, scratch, manifest.unocss_extra_safelist.clone(), false);
+    let plan = engine.ds_folder.parent().and_then(|workspace_folder| {
+        let folders = crate::importer::dev_server::frame_folders(workspace_folder, &known.id);
+        crate::importer::dev_server::plan(&spec, &folders, &known.id)
+    });
+    ensure_dev_server(engine, slug, &known.id, plan).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warning is shown in the editor and the CLI as one paragraph.
+    #[test]
+    fn the_rebuild_loop_warning_reads_as_plain_sentences() {
+        let w = rebuild_loop_warning(&[PathBuf::from("/repo/app/loop-out.txt")], Some(Path::new("/repo")));
+        assert!(!w.message.contains("  "), "{}", w.message);
+        assert!(w.message.contains("`app/loop-out.txt`"), "{}", w.message);
+        assert!(!w.message.contains("/repo"), "{}", w.message);
+        assert!(w.message.contains("`build.pluginFilter.exclude` in statecraft.yaml"), "{}", w.message);
+        assert_eq!(w.code, "rebuild_loop_stopped");
+        // A file outside the repo keeps its full path.
+        let w = rebuild_loop_warning(&[PathBuf::from("/elsewhere/out.txt")], Some(Path::new("/repo")));
+        assert!(w.message.contains("`/elsewhere/out.txt`"), "{}", w.message);
+    }
+
+    /// Statecraft's own build folder in an install subfolder comes and goes
+    /// with each build and dev server. It changes the subfolder's modified
+    /// time, which must not count as a change to the design system.
+    #[test]
+    fn statecraft_build_folders_do_not_count_as_changes() {
+        let repo = tempfile::tempdir().unwrap();
+        let client = repo.path().join("client");
+        std::fs::create_dir_all(client.join("src")).unwrap();
+        std::fs::write(client.join("src/button.ts"), "export {}").unwrap();
+        let before = source_stamp(repo.path());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let serve = client.join(LIVE_SCRATCH_DIR).join("ui").join("serve");
+        std::fs::create_dir_all(&serve).unwrap();
+        std::fs::remove_dir_all(client.join(LIVE_SCRATCH_DIR)).unwrap();
+        assert_eq!(source_stamp(repo.path()), before);
+        assert_eq!(resume_action(source_stamp(repo.path()).as_ref(), before.as_ref(), false), ResumeAction::Nothing);
+
+        // A deleted file is a change, though no file is newer.
+        std::fs::write(client.join("src/old.ts"), "").unwrap();
+        let with_old = source_stamp(repo.path());
+        std::fs::remove_file(client.join("src/old.ts")).unwrap();
+        assert_eq!(resume_action(source_stamp(repo.path()).as_ref(), with_old.as_ref(), false), ResumeAction::Build);
+    }
+
+    /// A start with no changes since the last build does not build. A design
+    /// system built with the repo's own bundler only needs its dev server.
+    #[test]
+    fn a_start_with_no_changes_does_not_rebuild() {
+        let at = |ms: u128| Some(SourceStamp { max_mtime_ms: ms, paths_hash: Some("h".into()) });
+        let r = |now: Option<SourceStamp>, prev: Option<SourceStamp>, dev: bool| resume_action(now.as_ref(), prev.as_ref(), dev);
+        assert_eq!(r(at(100), at(100), false), ResumeAction::Nothing);
+        assert_eq!(r(at(100), at(100), true), ResumeAction::StartDevServer);
+        // A file changed while sync was not running.
+        assert_eq!(r(at(101), at(100), true), ResumeAction::Build);
+        assert_eq!(r(at(101), at(100), false), ResumeAction::Build);
+        // No record of a successful build: never built here, or the kept
+        // build files were deleted.
+        assert_eq!(r(at(100), None, true), ResumeAction::Build);
+        assert_eq!(r(at(100), None, false), ResumeAction::Build);
+        // A marker with no hash compares times only.
+        let old = Some(SourceStamp { max_mtime_ms: 100, paths_hash: None });
+        assert_eq!(r(at(100), old, false), ResumeAction::Nothing);
+    }
+
+    /// The marker is read on every daemon start, so it outlives the build. It
+    /// is kept outside the repo, which the build must leave unchanged.
+    #[test]
+    fn the_build_marker_is_kept_outside_the_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let scratch = crate::importer::bundler::scratch_dir_for(repo.path(), None, "twenty", LIVE_SCRATCH_DIR);
+        let marker = build_marker_path(&scratch);
+        assert!(!marker.starts_with(repo.path()), "{} is in the repo", marker.display());
+        assert!(!marker.starts_with(repo.path().canonicalize().unwrap()));
+    }
 
     /// A design system with npm components, as the daemon reads it from
     /// `getYamlByIds` after a publish. A second build with nothing changed

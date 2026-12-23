@@ -40,6 +40,7 @@ import { internalMutation } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import {
+  COMPACTED,
   COMPACT_TARGET_ROWS,
   COMPACT_TRIGGER_ROWS,
   MAX_ROW_BYTES,
@@ -163,7 +164,7 @@ export const compactProject = internalMutation({
         // Not the merging identity's own id: `useProjectYDoc` skips rows whose
         // `clientId` matches the tab's own as self-echo, and a merged row must
         // never be skipped by anyone. A sentinel no client uses can't collide.
-        clientId: 'server:compact',
+        clientId: COMPACTED,
       });
 
       for (const m of slice.slice(1)) {
@@ -174,7 +175,7 @@ export const compactProject = internalMutation({
 
       metas = [
         ...metas.slice(0, win.start),
-        { ...keep, byteLength: buffer.byteLength, kind: 'snapshot' as const, clientId: 'server:compact' },
+        { ...keep, byteLength: buffer.byteLength, kind: 'snapshot' as const, clientId: COMPACTED },
         ...metas.slice(win.end),
       ];
       merged++;
@@ -197,6 +198,7 @@ export const compactProject = internalMutation({
 export const sweepAll = internalMutation({
   args: { cursor: v.optional(v.string()) },
   handler: async (ctx, { cursor }) => {
+    // includes-trash: Trash still uses these.
     const page = await ctx.db
       .query('projects')
       .paginate({ cursor: cursor ?? null, numItems: 32 });

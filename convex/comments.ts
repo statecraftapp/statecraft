@@ -4,6 +4,7 @@ import { internal } from './_generated/api';
 import { auth } from './auth';
 import { commentNotifyAllowed } from './rateLimits';
 import type { Id } from './_generated/dataModel';
+import { getLiveProject } from './lib/liveProject';
 
 function truncate(text: string, max = 140): string {
   const clean = text.replace(/\s+/g, ' ').trim();
@@ -87,7 +88,7 @@ export const _notificationContext = internalQuery({
     authorUserId: v.id('users'),
   },
   handler: async (ctx, { projectId, authorUserId }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return null;
     const author = await ctx.db.get(authorUserId);
     return {
@@ -106,7 +107,7 @@ export const _resolveRecipients = internalQuery({
     threadParticipantUserIds: v.array(v.id('users')),
   },
   handler: async (ctx, { projectId, authorUserId, isReply, threadParticipantUserIds }) => {
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) return [];
 
     // All workspace members who can receive comment emails (owners + editors).

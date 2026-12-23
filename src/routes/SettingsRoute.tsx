@@ -6,6 +6,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
+import { workspaceDeleteText } from '../components/trash/trashText';
 import { WorkspaceTokensPanel } from './WorkspaceTokensPanel';
 import { runtimeConfig } from '../lib/runtimeConfig';
 import {
@@ -20,6 +21,8 @@ export function SettingsRoute() {
   const workspaces = useQuery(api.workspaces.list);
   const me = useQuery(api.users.me);
   const members = useQuery(api.workspaces.members, { workspaceId: wsId });
+  const projects = useQuery(api.projects.listForWorkspace, { workspaceId: wsId });
+  const trashed = useQuery(api.trash.list, { workspaceId: wsId });
   const rename = useMutation(api.workspaces.rename);
   const leave = useMutation(api.workspaces.leave);
   const remove = useMutation(api.workspaces.remove);
@@ -171,9 +174,9 @@ export function SettingsRoute() {
             <SettingsSection danger title="Delete workspace" help="This cannot be undone.">
               <Stack gap={4}>
                 <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={420}>
-                  {localMode
-                    ? 'Permanently removes this workspace, every project in it and all snapshots. This cannot be undone.'
-                    : 'Permanently removes this workspace, every project in it, all snapshots and all members. This cannot be undone.'}
+                  {projects && trashed
+                    ? workspaceDeleteText(projects.length, trashed.length)
+                    : 'Deletes this workspace and every project in it. You cannot undo this.'}
                 </Text>
                 <Stack maxWidth={360}>
                   <Field

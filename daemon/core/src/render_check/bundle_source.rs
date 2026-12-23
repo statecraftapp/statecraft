@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::importer::bundler::{scratch_dir_for, LIVE_SCRATCH_DIR};
+use crate::importer::bundler::{kept_live_build_dir, scratch_dir_for, LIVE_SCRATCH_DIR};
 use crate::live_source::{manifest::load_manifest, registry};
 
 /// Where a design system's last local build put its entry bundle.
@@ -31,8 +31,8 @@ pub fn locate(workspace_id: &str, ds_slug: &str) -> Result<LocalBundle, String> 
     let entry = entries.iter().find(|e| e.slug == ds_slug).ok_or_else(|| {
         format!(
             "design system `{ds_slug}` is not registered on this machine, so there is no \
-             local build to render against. `statecraft live register` points the daemon \
-             at its repo."
+             local build to render against. Add it with \
+             `statecraft design-system add <folder> --manifest statecraft.yaml`."
         )
     })?;
 
@@ -43,7 +43,7 @@ pub fn locate(workspace_id: &str, ds_slug: &str) -> Result<LocalBundle, String> 
     let manifest_abs = entry.manifest_abs().ok_or_else(|| {
         format!(
             "the registration for `{ds_slug}` does not say where its statecraft.yaml is. \
-             Run `statecraft live register` in {} to register it again.",
+             Run `statecraft design-system add {} --manifest statecraft.yaml` to add it again.",
             entry.repo_root.display()
         )
     })?;
@@ -58,7 +58,8 @@ pub fn locate(workspace_id: &str, ds_slug: &str) -> Result<LocalBundle, String> 
         LIVE_SCRATCH_DIR,
     );
     Ok(LocalBundle {
-        bundle_js: scratch.join("dist").join("bundle.js"),
+        // The build moves its results out of the repo.
+        bundle_js: kept_live_build_dir(&scratch).join("dist").join("bundle.js"),
         slug: ds_slug.to_string(),
     })
 }

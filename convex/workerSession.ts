@@ -13,28 +13,16 @@
 // See `.claude/docs/run-lifecycle.md`.
 
 import { v } from '../server/runtime/values';
-import { mutation, type MutationCtx } from './_generated/server';
-import { resolveServiceToken, normalizeBearer } from './serviceTokens';
-import { throwAppError } from './lib/appErrors';
+import { mutation, query, type MutationCtx } from './_generated/server';
+import { peekWorkerToken, requireWorkerToken, deleteRunTokens } from './serviceTokens';
 import { CANCEL_REQUESTED, WORKER_OWNED, type RunKind } from './lib/runs';
 import { failRunRow, getRunRow } from './runFailure';
 import type { Doc } from './_generated/dataModel';
-
-// A worker token may carry either scope; the run kinds are split across them.
-const WORKER_SCOPES = ['journey:run', 'prreview:run'];
 
 // Rows failed per call. The worker calls again while `more` is true.
 const SWEEP_BATCH = 100;
 
 const RESTART_REASON = 'Statecraft restarted while this run was in progress.';
-
-async function requireWorkerToken(ctx: MutationCtx, serviceToken: string) {
-  const resolved = await resolveServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-  if (!resolved.scopes.some((s) => WORKER_SCOPES.includes(s))) {
-    throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run|prreview:run' });
-  }
-}
 
 // The rows of one kind in one status. Worker-held statuses are per kind
 // (`WORKER_OWNED` in lib/runs.ts), so the sweep walks kind by kind. An
@@ -81,6 +69,8 @@ export const startSession = mutation({
   handler: async (ctx, { serviceToken }) => {
     await requireWorkerToken(ctx, serviceToken);
     let budget = SWEEP_BATCH;
+    // No run is held, so no run token is in use.
+    budget -= await deleteRunTokens(ctx, budget);
     let failed = 0;
     let cancelled = 0;
     for (const { kind, status } of sweepTargets()) {
@@ -129,5 +119,18 @@ export const failRun = mutation({
       expectedAttemptId,
     });
     return { failed };
+  },
+});
+
+/**
+ * A run's status, or null when the run does not exist. In Local mode the
+ * worker uses this to find build folders left by runs that have ended.
+ */
+export const runStatus = query({
+  args: { serviceToken: v.string(), runId: v.string() },
+  handler: async (ctx, { serviceToken, runId }): Promise<string | null> => {
+    await peekWorkerToken(ctx, serviceToken);
+    const id = ctx.db.normalizeId('runs', runId);
+    return (id ? await ctx.db.get(id) : null)?.status ?? null;
   },
 });

@@ -3,65 +3,32 @@ import { internalMutation, internalQuery, mutation, query } from './_generated/s
 import { auth } from './auth';
 import { requireMembership } from './workspaces';
 import { throwAppError } from './lib/appErrors';
+import { requireSyncVersion, syncVersionArg } from './lib/syncVersion';
 import {
   appendYjsRow,
-  deleteYjsRow,
   hasYjsRows,
   readLatestYjsWatermarkForProject,
   readYjsBytesByIds,
   readYjsGeneration,
   readYjsMetasForProject,
 } from './lib/yjsLog';
+import { getLiveProject, isLive } from './lib/liveProject';
 
 export const seedIfEmpty = mutation({
   args: {
     projectId: v.id('projects'),
     clientId: v.string(),
     bytes: v.bytes(),
+    syncVersion: syncVersionArg,
   },
-  handler: async (ctx, { projectId, clientId, bytes }) => {
-    const project = await ctx.db.get(projectId);
+  handler: async (ctx, { projectId, clientId, bytes, syncVersion }) => {
+    requireSyncVersion(syncVersion);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, project.workspaceId, 'editor');
     if (await hasYjsRows(ctx, projectId)) return { seeded: false };
     await appendYjsRow(ctx, { projectId, clientId, bytes, kind: 'snapshot' });
     return { seeded: true };
-  },
-});
-
-/**
- * Collapse a set of updates into one snapshot row.
- *
- * @deprecated The browser compactor that was this mutation's only caller has
- * been removed — compaction is server-side now (see `convex/yjsCompaction.ts`),
- * because the browser one was gated on being solo, counted the daemon as a
- * collaborator, and so never ran for the projects with the largest logs. Kept
- * for one release so a tab still running pre-deploy JS doesn't error, then
- * deleted.
- */
-export const replace = mutation({
-  args: {
-    projectId: v.id('projects'),
-    clientId: v.string(),
-    bytes: v.bytes(),
-    replacedIds: v.array(v.id('yjsUpdates')),
-  },
-  handler: async (ctx, { projectId, clientId, bytes, replacedIds }) => {
-    const project = await ctx.db.get(projectId);
-    if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
-    await requireMembership(ctx, project.workspaceId, 'editor');
-    for (const id of replacedIds) {
-      // Reads the metadata row only — ~150 bytes since the bytes moved to
-      // `yjsUpdateBodies`, so validating a long id list is no longer what
-      // pushed this mutation past the read cap.
-      const row = await ctx.db.get(id);
-      if (!row) continue;
-      if (row.projectId !== projectId) {
-        throwAppError('CONFLICT', { resource: 'yjs-update', hint: 'cross-project-replace' });
-      }
-      await deleteYjsRow(ctx, id);
-    }
-    await appendYjsRow(ctx, { projectId, clientId, bytes, kind: 'snapshot' });
   },
 });
 
@@ -92,8 +59,17 @@ export const append = mutation({
     // the append is refused so content from before the reset is never merged
     // back in; the caller must rebuild its doc from the current log.
     generation: v.optional(v.union(v.id('yjsUpdates'), v.null())),
+    // Missing only from a browser tab that was open before the server was
+    // upgraded, which sends its last edits here as it closes. The HTTP server
+    // refuses old sync before it gets this far.
+    syncVersion: syncVersionArg,
   },
-  handler: async (ctx, { projectId, clientId, bytes, statesCount, transitionsCount, generation }) => {
+  handler: async (
+    ctx,
+    { projectId, clientId, bytes, statesCount, transitionsCount, generation, syncVersion },
+  ) => {
+    if (syncVersion !== undefined) requireSyncVersion(syncVersion);
+    // includes-trash: an edit made just before the delete must not be lost.
     const project = await ctx.db.get(projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, project.workspaceId, 'editor');
@@ -134,8 +110,11 @@ export const listIdsForProject = query({
     // max _creationTime they've applied and pass it back so the query
     // touches only new rows.
     since: v.optional(v.number()),
+    syncVersion: syncVersionArg,
   },
-  handler: async (ctx, { projectId, since }) => {
+  handler: async (ctx, { projectId, since, syncVersion }) => {
+    requireSyncVersion(syncVersion);
+    // includes-trash: other computers finish reading it.
     const project = await ctx.db.get(projectId);
     if (!project) return [];
     try {
@@ -154,8 +133,9 @@ export const listIdsForProject = query({
 });
 
 export const getBytes = query({
-  args: { ids: v.array(v.id('yjsUpdates')) },
-  handler: async (ctx, { ids }) => {
+  args: { ids: v.array(v.id('yjsUpdates')), syncVersion: syncVersionArg },
+  handler: async (ctx, { ids, syncVersion }) => {
+    requireSyncVersion(syncVersion);
     // Callers chunk a single project's id list, so every id normally resolves
     // to the same project/workspace. Memoize the project lookup and the
     // membership check per id-batch so we don't re-read the project row and
@@ -167,6 +147,7 @@ export const getBytes = query({
     return await readYjsBytesByIds(ctx, ids, async (row) => {
       const cached = projectCache.get(row.projectId);
       if (cached !== undefined) return cached;
+      // includes-trash: other computers finish reading it.
       const project = await ctx.db.get(row.projectId);
       let allowed = false;
       if (project) {
@@ -190,9 +171,11 @@ export const getBytes = query({
  * bandwidth amplification, and observers learn about log resets.
  */
 export const latestWatermarkForProject = query({
-  args: { projectId: v.id('projects') },
-  handler: async (ctx, { projectId }) => {
+  args: { projectId: v.id('projects'), syncVersion: syncVersionArg },
+  handler: async (ctx, { projectId, syncVersion }) => {
+    requireSyncVersion(syncVersion);
     const empty = { latestCreationTime: 0, lastId: null, generation: null };
+    // includes-trash: other computers finish reading it.
     const project = await ctx.db.get(projectId);
     if (!project) return empty;
     try {
@@ -213,11 +196,14 @@ export const roomAccessForProject = internalQuery({
       canWrite: false,
       isEmpty: true,
       projectExists: false,
+      inTrash: false,
       workspaceId: null as string | null,
     };
+    // includes-trash: so the room can save its edits before it closes.
     const project = await ctx.db.get(projectId);
     if (!project) return denied;
     const base = { ...denied, projectExists: true, workspaceId: project.workspaceId as string };
+    if (!isLive(project)) return { ...base, inTrash: true };
     const userId = await auth.getUserId(ctx);
     if (!userId) return base;
     try {
@@ -291,6 +277,7 @@ export const persistRoomFlush = internalMutation({
     ctx,
     { projectId, clientId, bytes, generation, statesCount, transitionsCount },
   ) => {
+    // includes-trash: the room saves its last edits.
     const project = await ctx.db.get(projectId);
     if (!project) return { status: 'missing' as const };
     const current = await readYjsGeneration(ctx, projectId);

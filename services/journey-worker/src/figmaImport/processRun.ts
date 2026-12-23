@@ -29,6 +29,7 @@ import { runFigmaFrameAgent } from './figmaAgent.js';
 import { FigmaProjectMutator } from './figmaMutator.js';
 import { makeFigmaTurnWriter, resumeTurnIndex, type FigmaTurnWriter } from './turns.js';
 import { recordFailure } from '../failRun.js';
+import { fetchRunKey } from '../runKey.js';
 
 // Cap the number of frames enumerated / built in one run so a giant file
 // can't blow the picker or spawn hundreds of agent calls. Logged when hit.
@@ -88,7 +89,6 @@ async function resolveFigmaToken(
 export async function processFigmaRun(
   client: ConvexClientWrapper,
   serviceToken: string,
-  anthropicApiKey: string,
   _workerName: string,
   run: ClaimedFigmaRun,
 ): Promise<void> {
@@ -119,11 +119,10 @@ export async function processFigmaRun(
     return;
   }
 
-  // BYO Anthropic key override is not wired for Figma import yet, so the build
-  // phase uses the worker's own key. `agentKeys.getKeyOverrideForRun` takes any
-  // run id, so wiring it is a call here.
   if (isBuild) {
-    await buildPhase(client, serviceToken, anthropicApiKey, token, run, turns);
+    // The run owner's own Anthropic key, or else the server's shared key.
+    const { apiKey } = await fetchRunKey(client, serviceToken, run._id);
+    await buildPhase(client, serviceToken, apiKey, token, run, turns);
   } else {
     await surveyPhase(client, serviceToken, token, run, turns);
   }

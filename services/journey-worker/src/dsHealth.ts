@@ -5,12 +5,12 @@
 // CDN outage. It uses the same validator bundle as the desktop daemon, which
 // runs this check itself in Local mode. See `convex/designSystemHealth.ts`.
 
-import { spawn } from 'node:child_process';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ConvexHttpClient } from '../../../server/runtime/browserClient.js';
 import type { FunctionReturnType } from '../../../server/runtime/server.js';
 import { api } from '../../../convex/_generated/api.js';
-import { buildChildEnv } from './childEnv.js';
+import { runBuild, withBuildOwner } from './buildHost/index.js';
 import { pickLastJsonLine } from './dsImport/processPublishRun.js';
 import { describeError } from './errors.js';
 import { log } from './log.js';
@@ -84,40 +84,33 @@ export function parseValidatorOutput(code: number | null, stdout: string): Valid
   return { ok: parsed.ok, phase: parsed.phase, errors: parsed.errors };
 }
 
-/** Run the validator bundle on one YAML body in a child Node process. */
+/**
+ * Run the validator bundle on one YAML body. It loads the packages the YAML
+ * names from `esm.sh` and runs them, so it runs through the build host.
+ */
 async function validate(yaml: string): Promise<ValidatorResult | null> {
-  return new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        `--experimental-loader=${VALIDATOR_LOADER}`,
-        '--no-warnings=ExperimentalWarning',
-        VALIDATOR_BUNDLE,
-        '--stdin-json',
-      ],
-      { env: buildChildEnv(), stdio: ['pipe', 'pipe', 'pipe'] },
-    );
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
-    child.stderr.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
-    const timer = setTimeout(() => child.kill('SIGKILL'), VALIDATOR_TIMEOUT_MS);
-    child.on('error', (err) => {
-      clearTimeout(timer);
-      log.warn('ds health: validator did not start', { error: describeError(err) });
-      resolve(null);
-    });
-    child.on('close', (code) => {
-      clearTimeout(timer);
-      const result = parseValidatorOutput(code, stdout);
-      if (!result) {
-        log.warn('ds health: validator could not run', { code, stderr: stderr.slice(-400) });
-      }
-      resolve(result);
-    });
-    child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ yaml, skipBundleFetch: false }));
+  const out = await runBuild({
+    bin: process.execPath,
+    args: [
+      `--experimental-loader=${VALIDATOR_LOADER}`,
+      '--no-warnings=ExperimentalWarning',
+      VALIDATOR_BUNDLE,
+      '--stdin-json',
+    ],
+    cwd: path.dirname(VALIDATOR_BUNDLE),
+    timeoutMs: VALIDATOR_TIMEOUT_MS,
+    input: JSON.stringify({ yaml, skipBundleFetch: false }),
   });
+  if (out.kind === 'spawn_failed') {
+    log.warn('ds health: validator did not start', { error: out.message });
+    return null;
+  }
+  const code = out.kind === 'ok' ? out.exitCode : null;
+  const result = parseValidatorOutput(code, out.stdout);
+  if (!result) {
+    log.warn('ds health: validator could not run', { code, stderr: out.stderr.slice(-400) });
+  }
+  return result;
 }
 
 export interface DsHealthDeps {
@@ -141,7 +134,7 @@ export async function runHealthCheckOnce(deps: DsHealthDeps): Promise<void> {
     for (const row of result.page) {
       if (deps.isShuttingDown()) return;
       checked += 1;
-      const status = healthStatusToWrite(row, await validate(row.yaml), Date.now());
+      const status = healthStatusToWrite(row, await withBuildOwner(row.workspaceId, () => validate(row.yaml)), Date.now());
       if (!status) continue;
       try {
         await raw.mutation(api.designSystemHealth.recordHealthStatus, {

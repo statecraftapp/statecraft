@@ -78,9 +78,9 @@ Produces (dev):
 For hot-reload development, `npm run tauri:dev:dev` is the
 `cargo tauri dev` equivalent.
 
-Both are **unsigned** for v0 — Gatekeeper will refuse to open them on
-someone else's machine without `xattr -d com.apple.quarantine`. Code
-signing + notarization come in a later phase.
+Local builds are not signed or notarised, so macOS blocks them on another
+person's Mac. `.github/workflows/release.yml` signs and notarises the app for
+each release.
 
 ### CLI inside the bundle
 
@@ -90,10 +90,11 @@ After installing the `.app`, the CLI is reachable at:
 /Applications/Statecraft.app/Contents/Resources/statecraft
 ```
 
-Users typically add an alias to their shell RC (`alias statecraft=…`)
-or symlink into `/usr/local/bin`. See
-[`../docs/import.md`](../docs/import.md#getting-the-cli-on-your-path)
-for the exact commands.
+To run it as `statecraft`, link it into a folder on your `PATH`:
+
+```sh
+ln -s /Applications/Statecraft.app/Contents/Resources/statecraft /usr/local/bin/statecraft
+```
 
 ## Auth + settings storage
 
@@ -111,7 +112,7 @@ side by side and they'll never clobber each other.
 With no server saved in settings, both variants use the one-machine stack
 (`http://127.0.0.1:3290`, `DEFAULT_CONVEX_URL` in
 `daemon/core/src/build_info.rs`). To use a team server, choose **Join a team
-server…** in the app, or run `statecraft login --server <editor URL>`.
+server…** in the app, or run `statecraft login <editor URL>`.
 
 The sync folder path is stored in `settings.json` in the same state
 directory.

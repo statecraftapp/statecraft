@@ -1,58 +1,77 @@
 //! statecraft — Rust CLI for the local sync daemon + importer.
 //!
 //! Usage:
-//!   statecraft login [--url <deploymentUrl>] [--signup]
+//!   statecraft login [<server>] [--email <address>]
 //!   statecraft logout
 //!   statecraft sync <folder>
-//!   statecraft live register --slug <s> --entry <p> --framework <react|vue> --repo-root <p> [--frame <p>] [--workspace <s>]
 //!   statecraft workspace     create|list|rename|rm ...
 //!   statecraft project       create|list|update|rm ...
-//!   statecraft design-system create|list|rename|rm ...
-//!   statecraft live list|rm
+//!   statecraft design-system add|create|list|rebuild|status|stop-building|publish|rename|rm ...
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod mcp_local;
+mod coding_agent;
 mod pr_review;
 
 use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 use statecraft_sync_core::auth::{self, StoredAuth};
 use statecraft_sync_core::convex_client::{
     AgentImportSource, ComponentEditRow, ConvexHttpClient, DesignSystemImportRun, DesignSystemRow,
     DsImportProposedComponent, JourneyImportRun, OutboundRun, ProjectSummary, SignInFlow,
-    WorkspaceSummary,
+    PreviewStatus, StateRenderStatusRow, WorkspaceSummary,
 };
+use statecraft_sync_core::local_agent_run::LocalAgentTaskKind;
+use statecraft_sync_core::state_status::StateLabel;
+use statecraft_sync_core::session;
+use statecraft_sync_core::sync_engine::SyncEngine;
 use statecraft_sync_core::live_source::{
     init::{init_live, InitLiveArgs, InstallConfig},
     manage,
     manual_trigger,
     registry,
 };
-use statecraft_sync_core::session;
-use statecraft_sync_core::sync_engine::SyncEngine;
 use tracing::{info, warn};
 
 mod browser_login;
 mod wait;
 
 #[derive(Parser)]
-#[command(name = "statecraft", version, about)]
+#[command(name = "statecraft", version, about, after_help = TOP_LEVEL_AFTER_HELP)]
 struct Cli {
-    /// Suppress all interactive prompts. Equivalent to setting
-    /// `STATECRAFT_NON_INTERACTIVE=1`. When set, any command that would
-    /// otherwise prompt (workspace picker, destructive confirm, install
-    /// config, login email/password, repo-root / framework on live register)
-    /// errors with a message naming the flag you should pass instead.
-    /// `dialoguer` is also disabled when stdin is not a TTY, so this flag
-    /// is only needed in interactive shells (e.g. ssh sessions where you
-    /// want to script the daemon).
-    #[arg(long, global = true)]
+    /// Fail instead of asking questions. Hidden from each command's help:
+    /// the top-level help describes it once, in `TOP_LEVEL_AFTER_HELP`.
+    #[arg(long, global = true, hide = true)]
     non_interactive: bool,
+    /// Print log lines on stderr. Same as RUST_LOG=info.
+    #[arg(long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Cmd,
+}
+
+/// The line on `--non-interactive` at the foot of `statecraft --help`. The
+/// flag works on every command but is hidden from each command's own help.
+const TOP_LEVEL_AFTER_HELP: &str =
+    "--non-interactive: fail instead of asking questions. Same as STATECRAFT_NON_INTERACTIVE=1.";
+
+/// The log level when RUST_LOG is not set. Log lines go to stderr.
+///
+/// `project resync` runs a sync engine once. Its INFO lines, such as
+/// `[sync:…] stop`, mean nothing to the person who ran it, so it shows only
+/// warnings. A warning gives the reason an edit was not sent. `--verbose`
+/// shows every INFO line. Other commands keep INFO lines.
+fn default_log_filter(cli: &Cli) -> &'static str {
+    const INFO: &str = "info,statecraft_sync_core=info";
+    let quiet = matches!(cli.command, Cmd::Project { command: ProjectCmd::Resync { .. } });
+    if quiet && !cli.verbose {
+        "warn"
+    } else {
+        INFO
+    }
 }
 
 /// Global non-interactive switch — set from the `--non-interactive` flag
@@ -93,30 +112,27 @@ fn can_prompt() -> bool {
 enum Cmd {
     /// Sign in through your browser and store a session locally.
     ///
+    /// Give the address of your team's Statecraft server to sign in there,
+    /// for example `statecraft login https://editor.example.com`. With no
+    /// address, signs in to the server this computer already uses.
+    ///
     /// Opens the Statecraft sign-in page, which covers Google and GitHub as
     /// well as email and password. Pass `--email` to sign in with a password in
     /// the terminal instead, with the password in `STATECRAFT_PASSWORD`. That
     /// is also the automatic path when there is no TTY.
     Login {
-        /// A team server's editor URL, such as https://editor.example.com.
-        /// Saved for this machine, so `sync`, `live` and the rest use that
-        /// server from then on. `statecraft local start` switches back.
-        #[arg(long, conflicts_with_all = ["url", "site_url"])]
+        /// The address you open the editor at, such as
+        /// https://editor.example.com. Saved for this computer, so `sync`,
+        /// `design-system` and the rest use that server from then on.
+        /// `statecraft local start` switches back.
+        #[arg(value_name = "SERVER", conflicts_with = "server")]
+        address: Option<String>,
+        /// The same as giving the address on its own.
+        #[arg(long, value_name = "URL")]
         server: Option<String>,
-        #[arg(long)]
-        url: Option<String>,
-        /// Sign in with this email + password instead of opening a browser.
+        /// Sign in with this email and a password instead of opening a browser.
         #[arg(long)]
         email: Option<String>,
-        /// Create a new account instead of signing in. Password flow only;
-        /// the browser page has its own sign-up.
-        #[arg(long)]
-        signup: bool,
-        /// Host serving the sign-in page (or `STATECRAFT_SITE_URL`). Only
-        /// needed alongside a `--url` pointing at a non-default deployment;
-        /// the page must live on the host that owns that deployment.
-        #[arg(long)]
-        site_url: Option<String>,
         /// Print the sign-in URL instead of opening a browser. Use this when
         /// the default browser is not the one you are signed in to, or when you
         /// are on a remote host with the callback port forwarded.
@@ -142,19 +158,22 @@ enum Cmd {
     },
     /// Sign this machine out, including the desktop app.
     Logout,
-    /// Inspect stored credentials: which deployment, which state directory,
-    /// and when each session expires. Reads only local files.
+    /// Show which server this machine is signed in to, and when each session
+    /// ends. Reads only files on this computer.
     Auth {
         #[command(subcommand)]
         cmd: AuthCmd,
     },
-    /// Materialize all accessible projects into <folder> and sync live.
+    /// Copy every project you can open into <folder> and keep it in sync.
     ///
     /// Only one sync runs per machine; a second is refused. The desktop app
     /// and `statecraft local start` run one for you.
     ///
     /// `statecraft sync status` instead reports on the running sync's
     /// health. A folder literally named `status` needs `sync ./status`.
+    ///
+    /// `statecraft sync now` asks the running sync to send and fetch changes
+    /// now. A folder literally named `now` needs `sync ./now`.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Sync {
         folder: Option<PathBuf>,
@@ -170,249 +189,80 @@ enum Cmd {
         #[command(subcommand)]
         command: Option<SyncCmd>,
     },
-    /// Manage workspaces — create, list, rename, delete. Workspaces are the
-    /// top-level container for projects, design systems, and members.
+    /// Create, list, rename and delete workspaces.
+    ///
+    /// A workspace holds projects, design systems and members.
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCmd,
     },
-    /// Manage projects — create, list, update, delete. Projects live inside
-    /// a workspace and contain states, transitions, snapshots, and comments.
+    /// Create, list, update and delete projects.
+    ///
+    /// A project belongs to a workspace. It holds states, transitions,
+    /// saved versions and comments.
     Project {
         #[command(subcommand)]
         command: ProjectCmd,
     },
-    /// Manage design systems — create stubs, list, rename, delete, and build
-    /// one from an existing codebase with the import agent (`import`).
-    /// `create` is for a DS that targets an npm package, ESM URL or CSS
-    /// framework, with no code on the local filesystem; for a working tree you
-    /// already know how to build, see `live register`.
+    /// Add, build, list and delete design systems.
+    ///
+    /// `add` adds a design system from code on this computer and rebuilds it
+    /// each time you save. To have an agent work out how to build your code,
+    /// use `import`. `create` makes a design system from an npm package or a
+    /// stylesheet, with no code on this computer.
     #[command(name = "design-system", alias = "ds")]
     DesignSystem {
         #[command(subcommand)]
         command: DesignSystemCmd,
     },
-    /// Edit a design system's components as ordinary projects (issue #164).
-    ///
-    /// The in-app version pays an agent to read a component's source and
-    /// rebuild it as editable variant frames. This one locates the source in
-    /// your own checkout, lays down the project folder, and leaves the inlining
-    /// to whatever coding agent is already in your terminal. It is free and
-    /// creates no run.
-    #[command(long_about = "\
-Edit a design system's components as ordinary Statecraft projects.
-
-A component project is a normal project — it syncs flat at
-`<workspace>/component-<name>/`, opens on the canvas, and hands off like
-anything else. What makes it a *pending edit* is that its frames describe a
-component whose real source still says something different. Nothing is
-committed until a handoff opens a pull request (or, for a folder-imported
-design system, writes into your working tree).
-
-WHY THIS IS FREE AND THE APP ISN'T
-
-The expensive part of minting a component project is an agent reading the
-source and deciding what the variants are. You already have an agent that can
-do that, sitting in this terminal, for nothing. So this verb lays down the
-scaffold and gets out of the way: `_component.json` names the component and
-the exact file its frames must reconcile with, and your agent writes
-the state files (`states/*.jsx`, or `*.vue` for a Vue design system) from there.
-
-Designers pay for a preview because they can't run the repo. You don't need
-one — edit the component in the repo and the daemon rebuilds it in about a
-second, which is the same thing, immediately. That is why there is no
-`preview build` verb here.
-
-EXAMPLES:
-
-  statecraft component list acme/bazaar-ui
-  statecraft component edit acme/bazaar-ui Button
-  statecraft component edit acme/bazaar-ui Button --source src/ui/Button.tsx
-  statecraft component revert acme/bazaar-ui Button
-")]
+    /// Change a design system's components by drawing them on the canvas.
+    #[command(long_about = COMPONENT_HELP)]
     Component {
         #[command(subcommand)]
         command: ComponentCmd,
     },
-    /// Former name of `live register` (issue #247). It keeps working
-    /// permanently so existing scripts do too. Hidden from help so the docs
-    /// teach one name, and so `import` can mean the agent verb
-    /// (`design-system import`) without two commands claiming the same word.
+    /// Hidden older name of `live register`, kept so existing scripts work.
     #[command(hide = true)]
     Import(LiveRegisterArgs),
-    /// Inspect or manage the per-machine registry of `kind: live` design
-    /// systems on this machine.
+    /// Hidden older names of `design-system add`, `list --this-computer`,
+    /// `rebuild`, `status` and `stop-building`, kept so existing scripts
+    /// work.
+    #[command(hide = true)]
     Live {
         #[command(subcommand)]
         command: LiveCmd,
     },
-    /// Publish a `kind: live` design-system bundle to Statecraft from CI.
-    /// One-shot, non-interactive — pairs with `statecraft tokens create` for
-    /// the workspace-scoped bearer. First publish into a workspace at this
-    /// slug bootstraps the row from the manifest; subsequent publishes
-    /// rotate the bundle. The manifest in the repo is the source of truth.
-    Publish {
-        /// Stable slug of the `kind: live` design system to publish. If no
-        /// row at this slug exists in the token's workspace yet, the first
-        /// publish creates one (framework + name taken from the manifest;
-        /// rename in the editor later if desired). Optional when `--dry-run`
-        /// is set, since dry-run never touches Convex.
-        #[arg(long)]
-        slug: Option<String>,
-        /// Path to the manifest file — usually `<dir-of-entry>/statecraft.yaml`.
-        /// The manifest carries the YAML body uploaded to Convex plus the
-        /// `build:` block (entry / framework / frame). Must be committed
-        /// to the repo.
-        #[arg(long)]
-        manifest: PathBuf,
-        /// Workspace-scoped API token. Required for real publishes. Read
-        /// from `--token` or the `STATECRAFT_TOKEN` env var. Create with
-        /// `statecraft tokens create`. Ignored when `--dry-run` is set
-        /// (dry-run never auths against Convex).
-        #[arg(long)]
-        token: Option<String>,
-        /// Validate the manifest: load it, schema-check it, exit. No install,
-        /// no build, no Convex roundtrip, and it takes milliseconds. Use it
-        /// during authoring or in a pre-commit hook to check the shape of a
-        /// `statecraft.yaml` cheaply.
-        ///
-        /// The semantics changed in 2026-05. Before that, `--dry-run` did what
-        /// `--build-only` does now; the rename separated the cheap shape check
-        /// from the expensive build verifier the agent calls in a loop.
-        #[arg(long = "dry-run", conflicts_with = "build_only")]
-        dry_run: bool,
-        /// Build only: run the manifest's build pipeline (install, bundle,
-        /// classify errors) but skip slug-resolve, upload, and the Convex
-        /// publish mutation. Takes minutes per call. Emits the same structured
-        /// JSON status as a real publish, with `buildOnly: true`, so external
-        /// runners can gate on the build outcome. This is what `--dry-run` did
-        /// before 2026-05. The DS-import worker's `try_build` tool uses it to
-        /// verify a proposed config without using Convex storage or adding rows
-        /// to the workspace.
-        #[arg(long = "build-only", conflicts_with = "dry_run")]
-        build_only: bool,
-        /// Alternative yaml file for the row's `yaml` field. When set, the CLI
-        /// uploads this file's contents to Convex as the row's authoritative
-        /// yaml, skipping the strip-CI-only-blocks pass it normally runs on
-        /// `--manifest`.
-        ///
-        /// Unset is the typical CI flow. The CLI takes `--manifest`, strips
-        /// every CI-only block (`build`, `install`, `cssEngine`, `pandaConfig`,
-        /// `resolveConditions`, and the `tailwind.build:` sub-block, while
-        /// `tailwind.render:` survives because it is the editor's concern), so
-        /// the row parses cleanly against the editor's `DesignSystemYamlZ`, and
-        /// uploads the rest. One `statecraft.yaml` carrying both build config
-        /// and editor-facing fields (`scope`, `components`, `fallbackProps`, …)
-        /// is the recommended shape.
-        ///
-        /// Set is the DS-import worker flow. The CLI uploads the file verbatim
-        /// with no strip pass, for when the agent renders a separate row YAML
-        /// alongside the manifest. Both paths produce the same row schema;
-        /// choose based on whether you would rather maintain one file or two.
-        #[arg(long = "yaml-for-row")]
-        yaml_for_row: Option<PathBuf>,
-        /// Convex deployment URL. Defaults to `VITE_CONVEX_URL` env or the
-        /// CLI's compiled-in default.
-        #[arg(long)]
-        url: Option<String>,
-        /// Fail the publish if the bundle exports any name not declared
-        /// in the manifest's `scope:` block. Default behaviour is to warn
-        /// and publish anyway. Use this in CI to catch "added a new
-        /// component, forgot to add it to the manifest" PR slips.
-        #[arg(long)]
-        strict_scope: bool,
-        /// Skip dependency install. This is the only build override left on
-        /// `publish` (issue #49), because CI commonly runs `npm ci` or
-        /// `pnpm install` in a prior step. Everything else (install-cwd,
-        /// package-manager, tailwind, cssEngine, aliases, defines, …) comes
-        /// from the manifest's `install:` and `build:` blocks; edit the
-        /// committed `statecraft.yaml` rather than passing flags.
-        #[arg(long)]
-        skip_install: bool,
-        /// Write the structured JSON result to <path> in addition to stdout
-        /// (where it always goes). Useful as a GitHub Actions artifact.
-        #[arg(long = "status-file")]
-        status_file: Option<PathBuf>,
-        /// `--build-only` only: write the built JS bundle to <path> before
-        /// exiting (the build normally discards the bytes after measuring
-        /// them). The DS-import worker uses this to load the bundle into a
-        /// headless render harness and verify components actually mount.
-        #[arg(long = "emit-bundle", requires = "build_only")]
-        emit_bundle: Option<PathBuf>,
-        /// `--build-only` only: write the built CSS bundle to <path>.
-        /// Companion to `--emit-bundle`; only written when the build
-        /// produced CSS.
-        #[arg(long = "emit-css", requires = "build_only")]
-        emit_css: Option<PathBuf>,
-        /// After a successful publish, clear this design system's pending
-        /// component edits (issue #164, decision 11).
-        ///
-        /// Statecraft does not track pull requests. It represents what
-        /// `statecraft.yaml` points at, and publish is the moment that becomes
-        /// true, so publish is where an edit that has landed in the repo stops
-        /// being pending.
-        ///
-        /// Two things to know before setting it. It clears all of that system's
-        /// edits rather than only the ones this publish contained: edits are
-        /// workspace-wide, so a publish triggered by your merged Button change
-        /// also clears someone else's in-progress Card edit. And clearing
-        /// deletes those component projects outright, including frames, version
-        /// history and comments. It is off by default for both reasons; set it
-        /// deliberately, in a workflow, once the merge is real.
-        ///
-        /// Never set it on the desktop daemon's continuous publish, which
-        /// republishes on every save.
-        #[arg(long = "clear-pending-edits")]
-        clear_pending_edits: bool,
-        /// The repository the manifest describes. Relative paths in the
-        /// manifest resolve against it, and the build runs from it. Defaults to
-        /// the manifest's own folder. Use it with a manifest kept outside the
-        /// repository, so the build writes no file into it.
-        #[arg(long = "repo-root")]
-        repo_root: Option<PathBuf>,
-        /// The build's scratch folder, used as given. Defaults to
-        /// `<repo>/.statecraft-ci-build/<slug>`. Install and build logs land in
-        /// it.
-        #[arg(long = "scratch-dir")]
-        scratch_dir: Option<PathBuf>,
-        /// Run no command that writes into the repository: no package install,
-        /// no workspace build and no CSS-engine codegen. A repository with no
-        /// `node_modules` fails with the commands to run in it. Statecraft's
-        /// Local mode uses this to build a folder the user chose.
-        #[arg(long = "leave-repo-unchanged")]
-        leave_repo_unchanged: bool,
-        /// The repository is a clone or copy that Statecraft made. Statecraft
-        /// records each package install it finishes there, and installs again
-        /// when the record is missing, so an install that stopped part way is
-        /// not used. Do not pass it for your own folder.
-        #[arg(long = "statecraft-clone", conflicts_with = "leave_repo_unchanged")]
-        statecraft_clone: bool,
-    },
-    /// Create, list, and revoke workspace-scoped API tokens used by CI
-    /// runners for headless publishing.
+    /// Hidden older name of `design-system publish`, kept so existing CI
+    /// scripts work.
+    #[command(hide = true)]
+    Publish(PublishArgs),
+    /// Create, list and revoke workspace tokens, which CI uses to publish.
     Tokens {
         #[command(subcommand)]
         command: TokensCmd,
     },
-    /// Trigger and observe brownfield journey-import runs. The agent itself
-    /// runs on the Statecraft server's worker; these verbs are a CLI front end to the
-    /// same Convex mutations the editor uses — start a run, list proposed
-    /// journeys, pick which to build, send a refinement. Useful for agents that
-    /// want to drive imports without going through the browser.
+    /// Make Statecraft projects from user journeys in your existing code.
     ///
-    /// Reads any git host. A GitHub repo needs the server's GitHub App
-    /// installed on its owner, if the server has one, or a GitHub personal
-    /// access token connected under Account → Integrations. `--host` reaches GitLab, Gitea, Bitbucket or a
-    /// self-hosted server using a credential you have connected under
-    /// Account → Integrations (issue #207).
+    /// `journey import` builds 1 journey you name. `journey survey` lists the
+    /// journeys it finds, so you can pick which to build. These use
+    /// Statecraft's Anthropic key if it has one. Otherwise your coding agent
+    /// does the work.
+    ///
+    /// A GitHub repo needs the server's GitHub App installed on its owner, if
+    /// the server has one, or a GitHub personal access token connected under
+    /// Account → Integrations. `--host` reaches GitLab, Gitea, Bitbucket or a
+    /// self-hosted server, with a credential connected under
+    /// Account → Integrations.
     Journey {
         #[command(subcommand)]
         command: JourneyCmd,
     },
-    /// Review the change in this checkout against a base branch, the way the
-    /// CI pull request review does. Statecraft lists the user journeys the
-    /// change affects and renders each one from this folder. Prints the
-    /// result in the same words as the comment CI posts.
+    /// Review the change in this checkout against a base branch, as the CI
+    /// pull request review does.
+    ///
+    /// Statecraft lists the user journeys the change affects and renders each
+    /// one from this folder. Prints the result in the same words as the
+    /// comment CI posts.
     ///
     /// Local mode only. On a team server, pull request reviews start from CI.
     /// When Statecraft has no Anthropic key, your coding agent (Claude Code
@@ -432,10 +282,11 @@ EXAMPLES:
         /// statecraft.yaml.
         #[arg(long)]
         repo: Option<String>,
-        /// Design system slug. Defaults to `slug:` in statecraft.yaml.
+        /// Design system, as its slug, `workspace/slug` or its ID. Defaults
+        /// to `slug:` in statecraft.yaml.
         #[arg(long = "design-system")]
         design_system: Option<String>,
-        /// Workspace slug or id.
+        /// Workspace, as a slug or ID. Needed only if you belong to more than 1.
         #[arg(long, alias = "ws")]
         workspace: Option<String>,
         /// Pull request number, if there is one.
@@ -445,162 +296,213 @@ EXAMPLES:
         #[arg(long)]
         scope: Option<String>,
         /// Coding agent to use when Statecraft has no Anthropic key:
-        /// `claude-code` or `codex`. Defaults to the first one installed.
+        /// `claude-code` or `codex`. Needed when both are installed.
         #[arg(long)]
         agent: Option<String>,
-        /// Seconds to wait for the review. `0` waits until it ends.
-        #[arg(long, default_value_t = 1800)]
-        timeout: u64,
+        /// Seconds to wait for the review. Defaults to 1800 (30 minutes), or
+        /// no limit while your coding agent does the review. `0` waits with no
+        /// limit. When the time runs out, this command stops your coding agent
+        /// and exits with code 1. Ctrl-C also stops your coding agent.
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Print one JSON record instead of Markdown.
         #[arg(long)]
         json: bool,
     },
-    /// Publish a Statecraft project as an implementation plan — a GitHub
-    /// **issue** (issue #208). An agent reads the project out of its Y.Doc,
-    /// clones the target repo read-only for conventions, and opens an issue
-    /// with a grounded plan. Server-only. Needs the server's GitHub App
-    /// installed on the repo owner, if the server has one, or a GitHub
-    /// personal access token connected under Account → Integrations.
+    /// Have an agent write an implementation plan for this project, as a
+    /// GitHub issue, Markdown, Linear or Notion.
+    ///
+    /// The agent reads the project and the repo, then writes the plan. It does
+    /// not change the repo. Statecraft uses its Anthropic key if it has one.
+    /// Otherwise your coding agent (Claude Code or Codex) does the work, and
+    /// this command keeps running until the run ends. Press Ctrl-C to stop
+    /// both this command and your coding agent.
+    ///
+    /// A GitHub repo needs the server's GitHub App installed on its owner, if
+    /// the server has one, or a GitHub personal access token connected under
+    /// Account → Integrations.
     Propose {
-        /// Project slug (within --workspace) to read OUT.
-        #[arg(long)]
-        project: String,
-        /// Workspace slug the project lives in.
-        #[arg(long, alias = "ws")]
-        workspace: String,
-        /// Repository, cloned read-only to ground the plan; for --destination
-        /// github-issue it's also where the issue is opened. `owner/name` on
-        /// github.com, or a path on the host given by --host.
+        /// The project, as `workspace/project` or its ID. The project name
+        /// alone works when you belong to 1 workspace.
+        #[arg(
+            value_name = "WORKSPACE/PROJECT",
+            required_unless_present = "project",
+            conflicts_with_all = ["project", "workspace"]
+        )]
+        project_ref: Option<String>,
+        #[arg(long, hide = true, requires = "workspace")]
+        project: Option<String>,
+        #[arg(long, alias = "ws", hide = true, requires = "project")]
+        workspace: Option<String>,
+        /// Repository the agent reads. With --destination github-issue, the
+        /// issue opens there too. `owner/name` on github.com, or a path on the
+        /// host given by --host.
         #[arg(long)]
         repo: String,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
+        /// Git host, if the repo is not on github.com. For example `gitlab.com`,
         /// `git.acme.com`, or `http://git.corp:3000` on a private network.
-        /// Requires a credential for that host, connected under
+        /// Needs a credential for that host, connected under
         /// Account → Integrations. With --host, --repo is a path on that host
-        /// and may be a nested group (`group/subgroup/project`).
+        /// and can be a nested group (`group/subgroup/project`).
         #[arg(long)]
         host: Option<String>,
-        /// Optional branch / ref to clone for context. Defaults to the repo's
-        /// default branch.
+        /// Branch or tag to read. Defaults to the repo's default branch.
         #[arg(long)]
         base: Option<String>,
-        /// Export unit: `project` (whole project) or `state` (one state).
-        #[arg(long, default_value = "project")]
-        unit: String,
-        /// State id — required when --unit state.
-        #[arg(long)]
-        state: Option<String>,
-        /// Where the plan lands: `github-issue` (open/update an issue),
-        /// `markdown` (a copyable/downloadable plan for any tool), `linear`
-        /// (needs --team) or `notion` (needs --parent).
+        /// Plan 1 state only: its name, its slug in `_order.json` or its ID.
+        /// Without --state, the plan covers every state.
+        #[arg(long = "state", value_name = "STATE")]
+        states: Vec<String>,
+        /// Older form of --state: `project` or `state`.
+        #[arg(long, hide = true, value_parser = ["project", "state"])]
+        unit: Option<String>,
+        /// Where the plan goes: `github-issue` (opens or updates an issue),
+        /// `markdown` (a plan to copy or download), `linear` (needs --team) or
+        /// `notion` (needs --parent).
         #[arg(long, default_value = "github-issue")]
         destination: String,
-        /// Linear team id — required with, and only valid for,
-        /// `--destination linear`.
+        /// Linear team ID. Only with `--destination linear`, which needs it.
         #[arg(long)]
         team: Option<String>,
-        /// Notion parent page/database id — required with, and only valid for,
-        /// `--destination notion`.
+        /// ID of the Notion page or database to add the plan to. Only with
+        /// `--destination notion`, which needs it.
         #[arg(long)]
         parent: Option<String>,
-        /// Optional context for the agent about what this handoff is, for
-        /// example "these frames update the existing OrderCard rather than
-        /// adding a new page". Max 4000 chars.
+        /// A note for the agent about this handoff, for example "these frames
+        /// change the existing OrderCard, they are not a new page". Up to
+        /// 4,000 characters.
         #[arg(long)]
         message: Option<String>,
-        /// With --wait, write the produced plan Markdown to this file when the
-        /// run reaches a terminal state. Works for either destination.
+        /// Coding agent to use when Statecraft has no Anthropic key:
+        /// `claude-code` or `codex`. Needed when both are installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// With --wait, save the plan as Markdown to this file when the run
+        /// ends.
         #[arg(long)]
         out: Option<String>,
-        /// Block until the run reaches a terminal state (idle / done / failed).
+        /// Wait until the run ends (idle, done or failed).
         #[arg(long)]
         wait: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes), or no limit while
+        /// your coding agent does the work. `0` waits with no limit. When the
+        /// time runs out, this command stops your coding agent and exits with
+        /// code 124.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Emit a single JSON record at terminal state instead of phase lines.
+        /// Print JSON records on stdout, in place of progress lines: 1 when
+        /// the run starts and, with --wait, 1 more when it ends.
         #[arg(long)]
         json: bool,
     },
-    /// Export a Statecraft project to a real repo as a change request: a pull
-    /// request on GitHub, a merge request on GitLab (issues #186, #207). An
-    /// agent writes production code matching the repo's conventions, runs the
-    /// repo's declared verify command (see --verify-cmd), and opens the request. It
-    /// only ever opens a request and never touches the base branch.
+    /// Have an agent write the code for this project and open a pull request
+    /// (GitHub) or merge request (GitLab).
     ///
-    /// Server-only. On github.com it needs the server's GitHub App installed
-    /// with write access, if the server has one, or a GitHub personal access
-    /// token with write access, connected under Account → Integrations. With --host it requires a credential for
-    /// that host, connected under Account → Integrations. Hosts other than
-    /// GitHub and GitLab are refused when the run is created, because cloning
-    /// is host-agnostic but opening a change request needs that host's REST API
-    /// and there is no generic one.
+    /// The agent writes the code in the repo's own style, runs the repo's
+    /// check command (see --verify-cmd), and opens the request. It never
+    /// changes the base branch. Statecraft uses its Anthropic key if it has
+    /// one. Otherwise your coding agent (Claude Code or Codex) does the work,
+    /// and this command keeps running until the run ends. Press Ctrl-C to stop
+    /// both this command and your coding agent.
+    ///
+    /// On github.com it needs the server's GitHub App installed with write
+    /// access, if the server has one, or a GitHub personal access token with
+    /// write access, connected under Account → Integrations. With --host it
+    /// needs a credential for that host, connected under
+    /// Account → Integrations. Only GitHub and GitLab can take a change
+    /// request.
+    ///
+    /// A component project holds a pending edit to a component. Exporting it
+    /// changes that component's source file to match. --as and --state do
+    /// not apply to it.
     Export {
-        /// Project slug (within --workspace) to export.
+        /// The project, as `workspace/project` or its ID. The project name
+        /// alone works when you belong to 1 workspace.
+        #[arg(
+            value_name = "WORKSPACE/PROJECT",
+            required_unless_present = "project",
+            conflicts_with_all = ["project", "workspace"]
+        )]
+        project_ref: Option<String>,
+        #[arg(long, hide = true, requires = "workspace")]
+        project: Option<String>,
+        #[arg(long, alias = "ws", hide = true, requires = "project")]
+        workspace: Option<String>,
+        /// Repository to open the change request in. `owner/name` on
+        /// github.com. With --host, a path on that host, which can be a nested
+        /// group. Required.
         #[arg(long)]
-        project: String,
-        /// Workspace slug the project lives in.
-        #[arg(long, alias = "ws")]
-        workspace: String,
-        /// Repository. `owner/name` on github.com; with --host, a path on that
-        /// host (nested groups allowed).
-        #[arg(long)]
-        repo: String,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
+        repo: Option<String>,
+        /// Git host, if the repo is not on github.com. For example `gitlab.com`,
         /// `git.acme.com`, or `http://git.corp:3000` on a private network.
-        /// Requires a credential for that host, connected under
-        /// Account → Integrations. With --host, the repo argument is a path on
-        /// that host and may be a nested group (`group/subgroup/project`).
+        /// Needs a credential for that host, connected under
+        /// Account → Integrations. With --host, the repo is a path on that host
+        /// and can be a nested group (`group/subgroup/project`).
         #[arg(long)]
         host: Option<String>,
         /// Base branch the change request targets. Defaults to `main`.
         #[arg(long, default_value = "main")]
         base: String,
-        /// Export unit: `feature` (assemble all states into a route) or
-        /// `single` (one state as one component file).
-        #[arg(long, default_value = "feature")]
-        unit: String,
-        /// State id — required when --unit single.
-        #[arg(long)]
-        state: Option<String>,
+        /// A state to turn into code: its name, its slug in `_order.json` or
+        /// its ID. Repeat it for more states. Without --state, every state is
+        /// used.
+        #[arg(long = "state", value_name = "STATE")]
+        states: Vec<String>,
+        /// What to write. `route` puts the states into 1 route (a page). This
+        /// is the default. `file` writes 1 state as a new component file, and
+        /// needs exactly 1 --state.
+        #[arg(long = "as", alias = "unit", value_enum)]
+        export_as: Option<ExportAs>,
         /// Command that checks the change, for example "pnpm run typecheck".
         /// When omitted, the run uses `install.verifyCommand` from the repo's
         /// statecraft.yaml. If neither is set, the change is not checked.
         /// Statecraft never picks a command from package.json script names.
         #[arg(long)]
         verify_cmd: Option<String>,
-        /// Allow the agent to edit package.json / lockfiles (off by default).
+        /// Let the agent change package.json and lockfiles. Off by default.
         #[arg(long)]
         allow_dependency_changes: bool,
-        /// Optional context for the agent about what this handoff is, for
-        /// example "these frames update the existing OrderCard rather than
-        /// adding a new page". Max 4000 chars.
+        /// Coding agent to use when Statecraft has no Anthropic key:
+        /// `claude-code` or `codex`. Needed when both are installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// A note for the agent about this handoff, for example "these frames
+        /// change the existing OrderCard, they are not a new page". Up to
+        /// 4,000 characters.
         #[arg(long)]
         message: Option<String>,
-        /// Block until the run reaches a terminal state (idle / done / failed).
+        /// Wait until the run ends (idle, done or failed).
         #[arg(long)]
         wait: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes), or no limit while
+        /// your coding agent does the work. `0` waits with no limit. When the
+        /// time runs out, this command stops your coding agent and exits with
+        /// code 124.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Emit a single JSON record at terminal state instead of phase lines.
+        /// Print JSON records on stdout, in place of progress lines: 1 when
+        /// the run starts and, with --wait, 1 more when it ends.
         #[arg(long)]
         json: bool,
     },
-    /// Get or set per-machine settings. Currently the only key is
-    /// `sync-folder`: the folder where sync (the desktop app,
-    /// `statecraft local start` or `statecraft sync`) writes projects. The
-    /// desktop app sets the same value in App settings.
+    /// Get or set settings for this computer.
+    ///
+    /// `sync-folder` is the folder where sync (the desktop app, `statecraft
+    /// local start` or `statecraft sync`) writes projects. The desktop app
+    /// sets the same value in App settings.
+    ///
+    /// `deployment` is the server this computer uses. `statecraft local start`
+    /// and `statecraft login` set it.
     Config {
         #[command(subcommand)]
         command: ConfigCmd,
     },
     /// Run Statecraft on this machine: database, agent worker and editor,
-    /// with no account. Needs Node.js 22 or later.
+    /// with no account. Needs Node.js 22.13 or later.
     ///
-    /// `local start` points this machine (the CLI and the desktop app) at the
-    /// local deployment and signs you in. `statecraft login --server <url>`
-    /// points it at a team server instead.
+    /// `local start` points this machine (the CLI and the desktop app) at
+    /// Statecraft on this computer and signs you in. `statecraft login
+    /// --server <url>` points it at a team server instead.
     Local {
         #[command(subcommand)]
         command: LocalCmd,
@@ -718,15 +620,31 @@ enum LocalCmd {
         #[arg(long)]
         folder: PathBuf,
     },
+    /// List the project folders in the sync folder, as JSON.
+    #[command(hide = true)]
+    ProjectFolders,
+    /// Read a project folder for import, as JSON.
+    #[command(hide = true)]
+    ReadProjectFolder {
+        #[arg(long)]
+        folder: PathBuf,
+    },
+    /// Record that a project folder was imported, so it is not offered again.
+    #[command(hide = true)]
+    ProjectFolderImported {
+        #[arg(long)]
+        folder: PathBuf,
+    },
     /// Signal a running local sync daemon to reconcile now, printing the
-    /// updated machine-status JSON.
+    /// updated machine-status JSON. The browser's local mode calls it
+    /// (`scripts/local/lib/localApi.mjs`); people use `statecraft sync now`.
     #[command(hide = true)]
     SyncNow,
-    /// List `kind: live` design systems on this machine as JSON (`Vec<LiveDsRow>`),
+    /// List live design systems on this machine as JSON (`Vec<LiveDsRow>`),
     /// for browser local mode's "On this computer" shelf.
     #[command(hide = true)]
     LiveList,
-    /// Register an existing `statecraft.yaml` as a `kind: live` design system
+    /// Register an existing `statecraft.yaml` as a live design system
     /// in browser local mode, authenticating as the single local user.
     #[command(hide = true)]
     LiveRegister {
@@ -739,7 +657,7 @@ enum LocalCmd {
         #[arg(long)]
         manifest_path: String,
     },
-    /// Trigger a live rebuild of a registered `kind: live` design system by
+    /// Trigger a live rebuild of a registered live design system by
     /// touching its manifest entry.
     #[command(hide = true)]
     LiveBuild {
@@ -748,7 +666,7 @@ enum LocalCmd {
         #[arg(long)]
         slug: String,
     },
-    /// Unregister a `kind: live` design system on this machine without deleting
+    /// Unregister a live design system on this machine without deleting
     /// the workspace row.
     #[command(hide = true)]
     LiveUnregister {
@@ -826,9 +744,7 @@ enum LocalCmd {
 
 #[derive(Subcommand)]
 enum JourneyCmd {
-    /// Start a targeted journey-import run: name a specific journey and the
-    /// agent extracts it directly without going through survey mode. Lands
-    /// in `idle` (refinement-ready) on success.
+    /// Build 1 user journey you name as a project.
     #[command(long_about = "\
 Start a targeted journey-import run. An agent reads the codebase and
 rebuilds one named user flow as a project on the canvas, expressed in your
@@ -839,23 +755,21 @@ SOURCES
   <REPO>            `owner/name` on github.com; with --host, a path on that
                     host (nested groups allowed, credential required).
 
-  --folder <path>   A checkout on this machine. This process serves the files
-                    to the agent itself, so no git host and no GitHub grant is
-                    involved and the path never leaves your machine — but the
-                    command must stay running for the whole import, so pass
-                    --wait with it. Private repos work here with no access
-                    grant at all.
-
-`journey survey` has no --folder arm: `journey pick` spawns a child build run
-per journey, and each of those needs the folder served, which means holding
-the serve across a decision you have not made yet.
+  --folder <path>   A checkout on this machine. No git host or access grant
+                    is needed, so private code works too.
+                    In Local mode, Statecraft reads the folder directly, so
+                    the command can exit before the run ends.
+                    On a team server, this command sends the files to the
+                    agent and the path never leaves your machine. Keep the
+                    command running for the whole import by passing --wait.
 
 NOT THE ONLY WAY TO GET A PROJECT
 
   journey import   You want a flow reconstructed from code you have not read.
-                   Uses your Anthropic key and takes minutes.
+                   Uses Statecraft's Anthropic key, or your coding agent
+                   (Claude Code or Codex) when there is no key. Takes minutes.
 
-  project create   You are going to author the frames yourself. Free and
+  project create   You are going to make the states yourself. Free and
                    instant: `statecraft project create --workspace <ws>
                    --name \"<name>\" --design-system <ds>`, then write state
                    files into the sync folder. No clone, no agent.
@@ -871,99 +785,178 @@ EXAMPLES:
         /// Repository. `owner/name` on github.com; with --host, a path on that
         /// host (nested groups allowed). Omit when using --folder.
         repo: Option<String>,
-        /// A checkout on this machine to read instead of a repository. This
-        /// command serves its files to the agent for the whole run, so keep the
-        /// terminal open and pass --wait. Only a display label reaches
-        /// Statecraft — never the path.
+        /// A checkout on this machine to read instead of a repository. In
+        /// Local mode, Statecraft reads it directly. On a team server, this
+        /// command sends its files to the agent, so keep the terminal open and
+        /// pass --wait. Only the folder name reaches a team server, not the path.
         #[arg(long, conflicts_with_all = ["repo", "host", "ref"])]
         folder: Option<PathBuf>,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
+        /// Git host, if the repo is not on github.com. For example `gitlab.com`,
         /// `git.acme.com`, or `http://git.corp:3000` on a private network.
-        /// Requires a credential for that host, connected under
-        /// Account → Integrations. With --host, the repo argument is a path on
-        /// that host and may be a nested group (`group/subgroup/project`).
+        /// Needs a credential for that host, connected under
+        /// Account → Integrations. With --host, the repo is a path on that host
+        /// and can be a nested group (`group/subgroup/project`).
         #[arg(long)]
         host: Option<String>,
-        /// Workspace slug to mint the resulting project in.
+        /// Workspace to make the project in, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long, alias = "ws")]
-        workspace: String,
-        /// Design-system slug to ground the agent's JSX/template in.
+        workspace: Option<String>,
+        /// Design system the project uses, as its slug, `workspace/slug` or
+        /// its ID.
         #[arg(long, alias = "ds")]
         design_system: String,
-        /// Short journey name (e.g. "Custom domain setup").
+        /// Short name of the journey, for example "Custom domain setup".
         #[arg(long)]
         journey: String,
         /// One- to four-sentence description of the user flow.
         #[arg(long)]
         summary: String,
-        /// Optional branch / ref / SHA. Defaults to the repo's default branch.
+        /// Branch, tag or commit. Defaults to the repo's default branch.
         #[arg(long)]
         r#ref: Option<String>,
-        /// Block until the run reaches a terminal state (idle / done /
-        /// failed). Adaptive polling cadence.
+        /// Coding agent to use when Statecraft has no Anthropic key:
+        /// `claude-code` or `codex`. Needed when both are installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Wait until the run ends (idle, done or failed). Always on while
+        /// your coding agent does the work, because it runs inside this
+        /// command.
         #[arg(long)]
         wait: bool,
-        /// Emit a single JSON record at terminal state instead of
-        /// streaming phase lines on stderr.
+        /// Seconds to wait. Defaults to 900 (15 minutes), or no limit while
+        /// your coding agent does the work. `0` waits with no limit. When the
+        /// time runs out, this command stops your coding agent and exits with
+        /// code 124.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Print JSON records on stdout, in place of progress lines on
+        /// stderr: 1 when the run starts and, with --wait, 1 more when it ends.
         #[arg(long)]
         json: bool,
     },
-    /// Start a survey-mode run: the agent enumerates candidate journeys in
-    /// the repo and lands in `awaiting_pick`. Use `journey pick` to spawn
-    /// child builds for the journeys you want.
+    /// List the user journeys in a repo, so you can pick which to build.
+    ///
+    /// Pick with `--pick` and `--wait`, or later with `journey pick`. Each
+    /// journey you pick builds as its own run.
+    #[command(after_help = "\
+EXAMPLES:
+
+  statecraft journey survey acme/app --design-system acme-ui --wait
+  statecraft journey survey acme/app --design-system acme-ui --wait \\
+    --pick j-checkout-00,j-signup-01
+  statecraft journey survey --folder . --design-system acme-ui --wait --pick all
+")]
     Survey {
         /// Repository. `owner/name` on github.com; with --host, a path on that
-        /// host (nested groups allowed).
-        repo: String,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
+        /// host (nested groups allowed). Omit when using --folder.
+        repo: Option<String>,
+        /// Local mode only: a checkout on this machine to read instead of a
+        /// repository. A team server refuses it, because each journey you pick
+        /// would need this command to send it the files.
+        #[arg(long, conflicts_with_all = ["repo", "host", "ref"])]
+        folder: Option<PathBuf>,
+        /// Git host, if the repo is not on github.com. For example `gitlab.com`,
         /// `git.acme.com`, or `http://git.corp:3000` on a private network.
-        /// Requires a credential for that host, connected under
-        /// Account → Integrations. With --host, the repo argument is a path on
-        /// that host and may be a nested group (`group/subgroup/project`).
+        /// Needs a credential for that host, connected under
+        /// Account → Integrations. With --host, the repo is a path on that host
+        /// and can be a nested group (`group/subgroup/project`).
         #[arg(long)]
         host: Option<String>,
+        /// Workspace to make the projects in, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long, alias = "ws")]
-        workspace: String,
+        workspace: Option<String>,
+        /// Design system the projects use, as its slug, `workspace/slug` or
+        /// its ID.
         #[arg(long, alias = "ds")]
         design_system: String,
+        /// Branch, tag or commit. Defaults to the repo's default branch.
         #[arg(long)]
         r#ref: Option<String>,
-        /// Block until the run reaches `awaiting_pick` or a terminal state.
+        /// When the list is ready, build these journeys: `all`, or journey IDs
+        /// separated by commas, such as `j-checkout-00,j-signup-01`. Needs
+        /// --wait. Each journey builds as a separate run, so `all` can start
+        /// many runs. The command prints how many before it starts them.
+        #[arg(long, requires = "wait", value_delimiter = ',', value_name = "IDS|all")]
+        pick: Option<Vec<String>>,
+        /// Coding agent to use when Statecraft has no Anthropic key:
+        /// `claude-code` or `codex`. Needed when both are installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Wait until the list of journeys is ready, or the run ends. Always
+        /// on while your coding agent does the work. With --pick and your
+        /// coding agent, also wait until every picked journey is built.
         #[arg(long)]
         wait: bool,
+        /// Seconds to wait. Defaults to 900 (15 minutes), or no limit while
+        /// your coding agent does the work. `0` waits with no limit. When the
+        /// time runs out, this command stops your coding agent and exits with
+        /// code 124.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Print JSON records on stdout, in place of progress lines on stderr:
+        /// 1 when the run starts, 1 when the list is ready, and 1 for the
+        /// builds that --pick starts.
         #[arg(long)]
         json: bool,
     },
-    /// Pick journeys from a finished survey. Each pick spawns a child build
-    /// run that runs in parallel on the worker.
+    /// Build the journeys you pick from a finished survey.
+    ///
+    /// Each journey builds as its own run. If the survey used your coding
+    /// agent, this command starts it again and waits until every journey is
+    /// built. The agent builds them one at a time.
     Pick {
-        /// Survey parent run id (from `journey survey` output).
+        /// Run ID of the survey, from `journey survey`.
         parent_run_id: String,
-        /// Journey ids to pick (from the survey row's `journeys[]`).
+        /// IDs of the journeys to build, from the `journey survey` output.
         #[arg(required = true)]
         journey_ids: Vec<String>,
+        /// Coding agent to use when the run uses one in place of an Anthropic
+        /// key: `claude-code` or `codex`. Needed when both are installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Seconds to wait. Defaults to 900 (15 minutes), or no limit while
+        /// your coding agent does the work. `0` waits with no limit. When the
+        /// time runs out, this command stops your coding agent and exits with
+        /// code 124.
+        #[arg(long)]
+        timeout: Option<u64>,
         #[arg(long)]
         json: bool,
     },
-    /// Submit a refinement to a previously-built run. The run must be in
-    /// `idle` (a prior build completed). Worker re-claims on its next poll.
+    /// Ask the agent to change a journey it has built.
+    ///
+    /// The run must be idle, which means its last build finished. If the run
+    /// used your coding agent, this command starts it again and waits until
+    /// the change is made.
     Refine {
         run_id: String,
         /// Refinement instruction in plain English.
         text: String,
+        /// Coding agent to use when the run uses one in place of an Anthropic
+        /// key: `claude-code` or `codex`. Needed when both are installed.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Wait until the change is made. Always on while your coding agent
+        /// does the work.
         #[arg(long)]
         wait: bool,
+        /// Seconds to wait. Defaults to 900 (15 minutes), or no limit while
+        /// your coding agent does the work. `0` waits with no limit. When the
+        /// time runs out, this command stops your coding agent and exits with
+        /// code 124.
+        #[arg(long)]
+        timeout: Option<u64>,
         #[arg(long)]
         json: bool,
     },
-    /// Print a run's status. With `--wait`, blocks until terminal state.
+    /// Show a run's status. With `--wait`, wait until it ends.
     Status {
         run_id: String,
         #[arg(long)]
         wait: bool,
         #[arg(long)]
         json: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes). `0` waits with no limit.
         #[arg(long)]
         timeout: Option<u64>,
     },
@@ -971,146 +964,89 @@ EXAMPLES:
 
 #[derive(Subcommand)]
 enum LiveCmd {
-    /// Register a local design-system repo for continuous publishing. The
-    /// daemon rebuilds and publishes on every save so collaborators can use
-    /// the components in the canvas without your repo or daemon running.
-    #[command(long_about = "\
-Register a `kind: live` design system in the current repo so the daemon
-continuously rebuilds and publishes on every file change.
-
-Run from inside the repo containing your component library. The CLI writes
-nothing into the repo. It records the repo and its statecraft.yaml in the
-per-machine registry the daemon reads:
-
-  <state-dir>/live-sources.json
-
-…and registers the design system on the server with no bundle pointer yet.
-The first time sync runs (the desktop app, `statecraft local start`, or
-`statecraft sync <folder>`)
-it bundles your entry, uploads it to Statecraft, and the canvas can render.
-From then on, every save triggers a rebuild.
-
-EXAMPLES:
-  # Minimal — React components, repo root is the cwd
-  statecraft live register \\
-      --framework react \\
-      --repo-root . \\
-      --slug acme-ui --entry ./src/index.ts
-
-  # With a provider wrapper for theme + query client + route mocks
-  statecraft live register \\
-      --framework react \\
-      --repo-root . \\
-      --slug acme-ui \\
-      --entry ./src/index.ts \\
-      --frame ./src/frame.tsx
-
-  # Pin the workspace explicitly (otherwise interactive picker)
-  statecraft live register \\
-      --framework react --repo-root . \\
-      --slug acme-ui --entry ./src/index.ts --workspace acme
-
-  # Vue 3 component library — the daemon picks @vitejs/plugin-vue and
-  # externalises `vue` instead of `react`. Entry can be a .ts barrel that
-  # imports + re-exports SFCs, or a .vue file directly. Frame can be a
-  # .vue SFC whose <slot/> wraps every state.
-  statecraft live register \\
-      --framework vue \\
-      --repo-root . \\
-      --slug acme-vue \\
-      --entry ./src/components/index.ts \\
-      --frame ./src/frame.vue \\
-      --workspace acme
-")]
+    /// Hidden older form of `design-system add`. It also takes the settings
+    /// that apply only to Statecraft's built-in bundler: Tailwind, CSS engine,
+    /// UnoCSS, Panda, SCSS and resolve conditions.
     Register(LiveRegisterArgs),
-    /// List every `kind: live` design system registered on this machine.
-    List,
-    /// Nudge a rebuild of a `kind: live` design system without modifying any
-    /// source. Bumps the mtime of the registered entry file so the running
-    /// daemon's watcher fires a build within ~150ms. Useful when the first-build
-    /// auto-trigger did not fire, which is rare; when you have edited YAML or
-    /// scope and want to force a republish; or from coding agents that do not
-    /// want to write to source. A no-op if the daemon is not running, though the
-    /// daemon's resume-on-startup mtime walk picks it up on the next start.
-    Build {
-        /// Slug to rebuild.
-        #[arg(long)]
-        slug: String,
-        /// Restrict the lookup to this workspace (id or slug). Required
-        /// when the same slug is registered against multiple workspaces
-        /// from this machine.
-        #[arg(long)]
-        workspace: Option<String>,
-        /// Block until the rebuild reaches a terminal state. Without this flag
-        /// the CLI exits as soon as the entry-file mtime is bumped, and the
-        /// running daemon picks up the change ~150ms later and builds
-        /// asynchronously. Same exit codes as `import --wait`: 0 = ok,
-        /// 1 = failed, 4 = foreign publish observed, 124 = timeout.
-        #[arg(long)]
-        wait: bool,
-        /// Wall-clock timeout in seconds for `--wait`. `0` = forever.
-        ///
-        /// Also governs how long to wait for the daemon to *start* the build.
-        /// Without this flag that's 60 seconds, which is short for a daemon
-        /// that has just launched and is still materialising projects.
-        /// Defaults to 900 (15 min).
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Emit a single JSON record on stdout instead of streaming
-        /// phase transitions to stderr. Pairs with `--wait`.
+    /// List the design systems that rebuild on this computer.
+    List {
+        /// Print a JSON array in place of the table.
         #[arg(long)]
         json: bool,
     },
-    /// Query the build status of a `kind: live` design system. With `--wait`,
-    /// block until the daemon's next build reaches a terminal state. The polling
-    /// target is the `lastBuild` Convex column the daemon writes at each phase
-    /// boundary, so the wait works even when the daemon is on a different
-    /// machine from the CLI, such as in CI. Exit codes: 0 = ok, 1 = failed,
-    /// 3 = slug not found, 4 = foreign publish (someone else published while we
-    /// waited, so the local daemon may not have rebuilt), 124 = timeout.
-    Status {
-        /// Slug to query.
-        #[arg(long)]
-        slug: String,
-        /// Workspace to scope the lookup to (id or slug). Required when
-        /// the slug isn't unique across workspaces this user can see —
-        /// the CLI falls back to the per-machine registry for
-        /// disambiguation.
-        #[arg(long)]
-        workspace: Option<String>,
-        /// Block until the row reaches a terminal state. Without this
-        /// flag, the CLI prints the current snapshot once and exits
-        /// (exit 0 if the row exists, 3 if not — `lastBuild.status`
-        /// determines whether the snapshot is ok / failed / building).
-        #[arg(long)]
-        wait: bool,
-        /// Wall-clock timeout in seconds for `--wait`. `0` = forever.
-        ///
-        /// Also governs how long to wait for the daemon to *start* the build.
-        /// Without this flag that's 60 seconds, which is short for a daemon
-        /// that has just launched and is still materialising projects.
-        /// Defaults to 900 (15 min).
-        #[arg(long)]
-        timeout: Option<u64>,
-        /// Emit a single JSON record on stdout instead of human-readable
-        /// output. Useful for agents.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Deregister a `kind: live` design system from the local registry.
-    /// Changes nothing in the repo. Does NOT delete the design system from the server — that's
-    /// reserved for the editor UI so a stray CLI run can't drop a
-    /// teammate's work. Re-run `live register` to re-register.
+    /// Rebuild a design system on this computer now.
+    #[command(after_help = REBUILD_EXIT_CODES)]
+    Build(RebuildArgs),
+    /// Show the last build of a design system that rebuilds from code.
+    #[command(after_help = BUILD_STATUS_EXIT_CODES)]
+    Status(BuildStatusArgs),
+    /// Stop rebuilding a design system on this computer.
     Rm {
-        /// Slug to deregister.
-        #[arg(long)]
-        slug: String,
-        /// Restrict the lookup to this workspace (id or slug). Useful when
-        /// the same slug is registered against two different workspaces
-        /// from this machine.
-        #[arg(long)]
-        workspace: Option<String>,
+        #[command(flatten)]
+        design_system: LiveDesignSystemRef,
     },
+}
+
+const REBUILD_EXIT_CODES: &str = "Exit codes with `--wait`:\n  0    the build worked\n  1    the build failed\n  2    the command could not run. For example, you are not signed in or the server cannot be reached. The reason is on stderr\n  4    someone else published the design system while this waited\n  124  the wait timed out";
+
+const BUILD_STATUS_EXIT_CODES: &str = "Exit codes:\n  0    the build worked, or (without `--wait`) the design system exists\n  1    the build failed\n  2    the command could not run. For example, you are not signed in or the server cannot be reached. The reason is on stderr\n  3    the design system or its workspace was not found, or the name matches more than 1\n  4    someone else published the design system while this waited\n  124  the wait timed out";
+
+/// Flags for `design-system rebuild` and its hidden older name `live build`.
+#[derive(Args)]
+struct RebuildArgs {
+    #[command(flatten)]
+    design_system: LiveDesignSystemRef,
+    /// Wait until the build ends. Without it, the command returns once it
+    /// has asked for the build.
+    #[arg(long)]
+    wait: bool,
+    /// Seconds to wait with `--wait`. `0` waits with no limit. Defaults to
+    /// 900. This also limits how long to wait for the build to start.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Print 1 JSON record on stdout, in place of progress lines on
+    /// stderr. Use it with `--wait`.
+    #[arg(long)]
+    json: bool,
+}
+
+/// Flags for `design-system status` and its hidden older name `live status`.
+#[derive(Args)]
+struct BuildStatusArgs {
+    #[command(flatten)]
+    design_system: LiveDesignSystemRef,
+    /// Wait until the next build ends. Without it, the command shows the
+    /// last build and returns.
+    #[arg(long)]
+    wait: bool,
+    /// Seconds to wait with `--wait`. `0` waits with no limit. Defaults to
+    /// 900. This also limits how long to wait for the build to start.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Print 1 JSON record on stdout.
+    #[arg(long)]
+    json: bool,
+}
+
+/// The design system that `design-system rebuild`, `status` and
+/// `stop-building` act on.
+///
+/// The positional `workspace/name` is the form to use. `--slug` with
+/// `--workspace` is the older form. It is hidden from help and keeps working.
+#[derive(Args)]
+struct LiveDesignSystemRef {
+    /// The design system, as `workspace/name` or its ID. The name alone works
+    /// when you belong to 1 workspace.
+    #[arg(
+        value_name = "WORKSPACE/NAME",
+        required_unless_present = "slug",
+        conflicts_with_all = ["slug", "workspace"]
+    )]
+    design_system: Option<String>,
+    #[arg(long, hide = true)]
+    slug: Option<String>,
+    #[arg(long, hide = true, requires = "slug")]
+    workspace: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1123,22 +1059,26 @@ enum SyncCmd {
     /// whether file watching has stopped. A stopped watcher is otherwise
     /// invisible, because the sync status still reads "Synced".
     Status {
-        /// Emit JSON instead of a table.
+        /// Print JSON in place of a table.
         #[arg(long)]
         json: bool,
     },
+    /// Ask the running sync to send and fetch changes now.
+    ///
+    /// Use it when `_status.md` says **Sync degraded**.
+    ///
+    /// Fails if sync is not running on this computer.
+    Now,
 }
 
 #[derive(Subcommand)]
 enum AuthCmd {
     /// Show which credentials this machine holds and when they expire.
     ///
-    /// Answers, without touching the network, the questions that turn a
-    /// five-minute auth problem into an afternoon: *which* deployment am I
-    /// pointed at, *which* state directory am I reading, and is the session
-    /// actually stale or is something else wrong.
+    /// Shows which server the CLI uses, which state folder it reads, and
+    /// whether each session has expired. Does not use the network.
     Status {
-        /// Emit JSON instead of a table.
+        /// Print JSON in place of a table.
         #[arg(long)]
         json: bool,
     },
@@ -1146,44 +1086,43 @@ enum AuthCmd {
 
 #[derive(Subcommand)]
 enum TokensCmd {
-    /// Create a new workspace-scoped API token. The plaintext value is
-    /// printed exactly once — copy it into your CI's secret store now,
-    /// it can't be retrieved later. Server stores only `sha256(token)`.
+    /// Create a workspace token.
+    ///
+    /// The token is printed once. Copy it into your CI's secrets now, because
+    /// it cannot be shown again. The server keeps only a hash of it.
     Create {
-        /// Target workspace — slug or id. The token is scoped to this
-        /// workspace only.
+        /// Workspace, as a slug or ID. The token works only in this workspace.
         #[arg(long)]
         workspace: String,
-        /// Human-readable label for the token. Shown in `tokens list`.
-        /// Examples: "ci-production", "release-pipeline", "design-system-rebuild".
+        /// Label for the token, shown in `tokens list`. For example
+        /// "ci-production".
         #[arg(long)]
         name: String,
-        /// What this token is allowed to do. Repeat to grant multiple
-        /// scopes (e.g. `--scope bundle:publish --scope pr-review:run`).
-        /// Defaults to `bundle:publish` for back-compat with pre-PR-review
-        /// CI scripts. Allowed values:
-        ///   - `bundle:publish` — publish kind:live design-system bundles
-        ///     from CI (`statecraft publish`).
-        ///   - `pr-review:run`  — let the PR-review GitHub Action queue
-        ///     visual-preview runs for pull requests.
+        /// What the token can do. Repeat it to allow more than 1, for
+        /// example `--scope bundle:publish --scope pr-review:run`. Defaults
+        /// to `bundle:publish`. `bundle:publish` lets CI run `statecraft
+        /// design-system publish`. `pr-review:run` lets the pull request review GitHub
+        /// Action start reviews.
         #[arg(long = "scope", value_parser = ["bundle:publish", "pr-review:run"])]
         scope: Vec<String>,
     },
-    /// List active and revoked tokens for a workspace. Token plaintext is
-    /// never displayed — only metadata.
+    /// List a workspace's tokens, including revoked ones. Never shows the
+    /// token itself.
     #[command(alias = "ls")]
     List {
-        /// Workspace ref — slug or id.
+        /// Workspace, as a slug or ID.
         #[arg(long)]
         workspace: String,
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
     },
-    /// Revoke a token. Subsequent `publish` calls with that token fail
-    /// with "Token not recognized or revoked".
+    /// Revoke a token. A `design-system publish` that uses it then fails.
     Revoke {
-        /// Workspace ref — slug or id.
+        /// Workspace, as a slug or ID.
         #[arg(long)]
         workspace: String,
-        /// Token to revoke — name (from `tokens list`) or Convex id.
+        /// The token's name or ID, from `tokens list`.
         token: String,
         /// Skip the interactive confirmation prompt.
         #[arg(long)]
@@ -1193,60 +1132,79 @@ enum TokensCmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Print the value of a setting. Exits 1 if the key is recognized but
-    /// unset (so scripts can `if statecraft config get sync-folder; then`),
-    /// 2 if the key is unknown.
+    /// Print the value of a setting.
+    ///
+    /// Exits with 1 if the setting has no value, so scripts can use
+    /// `if statecraft config get sync-folder; then`. Exits with 2 if there is
+    /// no such setting.
     Get {
-        /// Setting name. Today only `sync-folder` is supported.
+        /// Setting name: `sync-folder`, the folder sync writes your projects
+        /// to, or `deployment`, the server this computer uses. `statecraft
+        /// login` and `statecraft local start` set `deployment`.
         key: String,
     },
-    /// Set a setting to a value. For `sync-folder`, the path is canonicalized
-    /// and created on disk if it doesn't exist (matching `statecraft sync`).
+    /// Set a setting. For `sync-folder`, the folder is made if it does not
+    /// exist.
     Set {
-        /// Setting name.
+        /// Setting name. Only `sync-folder` can be set here.
         key: String,
         /// New value.
         value: String,
     },
-    /// Remove a setting. Idempotent — unsetting an already-unset key succeeds.
+    /// Remove a setting's value. Works even if it has none.
     Unset {
-        /// Setting name.
+        /// Setting name: `sync-folder`, the folder sync writes your projects
+        /// to, or `deployment`, the server this computer uses. `statecraft
+        /// login` and `statecraft local start` set `deployment`.
         key: String,
     },
-    /// Print every known setting, one `key = value` per line. Keys that
-    /// aren't currently set render as `key = (not set)`.
-    List,
+    /// Print every setting, one `key = value` per line. A setting with no
+    /// value shows as `key = (not set)`.
+    ///
+    /// `sync-folder` is the folder sync writes your projects to.
+    /// `deployment` is the server this computer uses, set by `statecraft
+    /// login` or `statecraft local start`.
+    List {
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
 enum WorkspaceCmd {
-    /// Create a new workspace. The slug is derived from the name; the caller
-    /// becomes its owner.
+    /// Create a workspace. You become its owner.
     Create {
-        /// Display name for the workspace. The slug is derived automatically
-        /// (lower-case, hyphens). Required.
+        /// Name of the workspace. Its slug, the short name commands use, is
+        /// made from it in lower case with hyphens.
         #[arg(long)]
         name: String,
     },
     /// List workspaces you belong to.
     #[command(alias = "ls")]
-    List,
-    /// Rename a workspace. Slug stays unless the new name is materially
-    /// different from the existing slug — matches the editor's behaviour.
-    /// Owner-only.
+    List {
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename a workspace. Only its owner can.
+    ///
+    /// Its slug changes only if the new name is very different, as in the
+    /// editor.
     Rename {
-        /// Workspace ref — slug or id.
+        /// Workspace, as a slug or ID.
         workspace: String,
         /// New display name.
         #[arg(long)]
         name: String,
     },
-    /// Delete a workspace and everything inside it (projects, design
-    /// systems, snapshots, comments, presence). Owner-only. Asks for
-    /// confirmation unless `--yes` is given.
+    /// Delete a workspace and everything in it. Only its owner can.
+    ///
+    /// Deletes its projects, design systems, saved versions and comments.
+    /// Asks you to confirm unless you pass `--yes`.
     #[command(alias = "delete")]
     Rm {
-        /// Workspace ref — slug or id.
+        /// Workspace, as a slug or ID.
         workspace: String,
         /// Skip the interactive confirmation prompt.
         #[arg(long)]
@@ -1256,56 +1214,66 @@ enum WorkspaceCmd {
 
 #[derive(Subcommand)]
 enum ProjectCmd {
-    /// Create a new project inside a workspace. The project starts with
-    /// one empty `Initial State` frame, ready for an agent or designer to
-    /// fill in.
+    /// Create a project in a workspace.
+    ///
+    /// The project starts with 1 empty state, `Initial State`.
     Create {
-        /// Target workspace — slug or id. Required.
+        /// Workspace, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long)]
-        workspace: String,
-        /// Display name for the project. Slug is derived automatically.
+        workspace: Option<String>,
+        /// Name of the project. Its slug is made from it.
         #[arg(long)]
         name: String,
-        /// Design system to bind the project to — slug (within the
-        /// workspace) or id. Required: every state's JSX is rendered
-        /// inside this DS's iframe so it has to be set up beforehand. Use
-        /// `statecraft design-system import …` (agent) or `statecraft live
-        /// register …` (you already know the build config) to add one.
+        /// Design system the project uses, as its slug, `workspace/slug` or
+        /// its ID. It must exist already. The project keeps it for good. Leave it
+        /// out to list the design systems in the workspace.
         #[arg(long = "design-system")]
-        design_system: String,
-        /// Free-text goal — what is this project for? Optional, defaults to
-        /// empty.
+        design_system: Option<String>,
+        /// What the project is for.
         #[arg(long, default_value = "")]
         goal: String,
-        /// Free-text description — what should the project not do, what
-        /// must it preserve? Optional, defaults to empty.
+        /// What the project must keep or must not do.
         #[arg(long, default_value = "")]
         description: String,
-        /// Authoring framework — `react` or `vue`. Optional: if omitted,
-        /// the project inherits the framework of `--design-system`. That is
-        /// the only workable default, since a Vue project can only bind to a
-        /// Vue design system and vice versa. Passing the flag with a value that
-        /// conflicts with the design system's framework is an error, because
-        /// the canvas iframe runtime is framework-specific and the bind would
-        /// produce a broken project. Pass it only in scripts that want to fail
-        /// loudly if the design system is misconfigured.
+        /// `react` or `vue`. Defaults to the design system's framework. A
+        /// value that does not match the design system is an error, so pass it
+        /// only to check the design system's framework.
         #[arg(long, value_parser = ["react", "vue"])]
         framework: Option<String>,
     },
-    /// List projects. Without `--workspace`, lists every project you can
-    /// access across all your workspaces.
-    #[command(alias = "ls")]
-    List {
-        /// Restrict the listing to a single workspace (slug or id).
+    /// Import a project folder as a new project. Brings its states,
+    /// transitions, sticky notes and comments. The folder does not change.
+    Import {
+        /// The project folder: the one with `project.json` in it.
+        folder: PathBuf,
+        /// Workspace, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long)]
         workspace: Option<String>,
+        /// Design system, as its slug, `workspace/slug` or its ID. It must
+        /// use the project's framework.
+        #[arg(long = "design-system")]
+        design_system: String,
+        /// Name for the new project. Defaults to the name in the folder.
+        #[arg(long)]
+        name: Option<String>,
     },
-    /// Update a project's metadata. Any combination of `--name`, `--goal`,
-    /// `--description`, `--design-system` can be passed; omitted fields are
-    /// left untouched. The project body (states + transitions) is never
-    /// modified by this command.
+    /// List projects. Without `--workspace`, lists every project you can open.
+    #[command(alias = "ls")]
+    List {
+        /// List only this workspace (slug or ID).
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change a project's name, goal, description or design system.
+    ///
+    /// Settings you leave out stay as they are. Never changes the project's
+    /// states or transitions.
     Update {
-        /// Project ref — `<workspace-slug>/<project-slug>` or id.
+        /// The project, as `workspace/project` or its ID. The project name
+        /// alone works when you belong to 1 workspace.
         project: String,
         #[arg(long)]
         name: Option<String>,
@@ -1313,97 +1281,105 @@ enum ProjectCmd {
         goal: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Design system, as its slug, `workspace/slug` or its ID. It must be
+        /// in the project's workspace.
         #[arg(long = "design-system")]
         design_system: Option<String>,
     },
-    /// Delete a project. Cascades to its snapshots, comments, presence, and
-    /// y.js update history. Asks for confirmation unless `--yes` is given.
+    /// Move a project to Trash. You can restore it.
+    ///
+    /// Asks you to confirm unless you pass `--yes`.
     #[command(alias = "delete")]
     Rm {
-        /// Project ref — `<workspace-slug>/<project-slug>` or id.
+        /// The project, as `workspace/project` or its ID. The project name
+        /// alone works when you belong to 1 workspace.
         project: String,
         /// Skip the interactive confirmation prompt.
         #[arg(long)]
         yes: bool,
     },
-    /// Query per-state render status — daemon Layer 1 parse + DS-scope
-    /// errors, plus any Layer 2 runtime errors a browser surfaced. With
-    /// `--wait`, block until at least one state-row has been observed
-    /// and report clean / failed. Exit codes mirror `live status`:
-    /// 0 = clean, 1 = at least one state has an error, 3 = project not
-    /// found, 124 = timeout.
-    ///
-    /// `--wait` waits for a FRESH report, so on a project nobody is editing it
-    /// times out with nothing wrong. The same static check is in
-    /// `<project>/_status.md`, written after every save. For "does it actually
-    /// mount?" with no browser, use `project check`.
-    Status {
-        /// Project ref — `<workspace-slug>/<project-slug>` or id.
+    /// List the projects and component edits in Trash.
+    Trash {
+        /// Show 1 workspace. Slug or ID.
+        #[arg(long)]
+        workspace: Option<String>,
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore a project or component edit from Trash.
+    Restore {
+        /// The project, as `workspace/project`, its name, or its ID from
+        /// `statecraft project trash`.
         project: String,
-        /// Restrict the wait/snapshot to a single state by its slug
-        /// (the `_order.json` slug, not the display name). Without
-        /// this, the verb reports the first failing state across the
-        /// project (or "clean" if all states pass).
+    },
+    /// Show errors Statecraft has seen in this project's states. Does not run a check.
+    ///
+    /// Errors come from 3 places. Sync stores one when it saves a state whose
+    /// code does not parse or uses a component the design system does not
+    /// have. A browser stores one when a state fails to render. An agent
+    /// stores one when a state it built fails. This command needs only a
+    /// sign-in, not the sync folder. To render every state now, use
+    /// `project check`.
+    ///
+    /// `--wait` waits for a new report, so on a project nobody is editing it
+    /// times out.
+    #[command(
+        alias = "status",
+        after_help = "Exit codes:\n  0    no state has a stored error\n  1    at least 1 state has a stored error\n  2    the command could not run. For example, you are not signed in or the server cannot be reached. The reason is on stderr\n  3    the project or state was not found, or more than 1 state has that name\n  124  the wait timed out (with `--wait`)"
+    )]
+    Errors {
+        /// The project, as `workspace/project` or its ID. The project name
+        /// alone works when you belong to 1 workspace.
+        project: String,
+        /// Show only this state. Give its name, its slug in `_order.json`,
+        /// or its ID.
         #[arg(long)]
         state: Option<String>,
-        /// Block until the project's state-render status reaches a
-        /// stable verdict. Without this, the CLI prints the current
-        /// snapshot once and exits.
+        /// Wait for a new report. Without it, the command shows the errors
+        /// stored now and returns.
         #[arg(long)]
         wait: bool,
-        /// Wall-clock timeout in seconds for `--wait`. `0` = forever.
-        ///
-        /// Also governs how long to wait for the daemon to *start* the build.
-        /// Without this flag that's 60 seconds, which is short for a daemon
-        /// that has just launched and is still materialising projects.
-        /// Defaults to 900 (15 min).
+        /// Seconds to wait with `--wait`. `0` waits with no limit. Defaults to
+        /// 900.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Emit a single JSON record on stdout instead of human output.
+        /// Print 1 JSON record on stdout. Without `--wait`, `rows` lists every
+        /// state that has a report, with or without errors, and `errors` lists
+        /// only the states with an error.
         #[arg(long)]
         json: bool,
     },
-    /// Render every state against the design system's locally built bundle
-    /// and report the ones that throw (issue #285).
+    /// Render every state on this computer and report the ones that fail.
     ///
-    /// Answers the question `project status` structurally cannot: a state can
-    /// parse, resolve every component name, and still throw the moment it
-    /// mounts — for want of a context provider, most often. The static check
-    /// sees nothing wrong and the runtime check needs a human with the canvas
-    /// open in a browser, so for an agent there was no signal at all.
+    /// Finds states that fail when they render, for example because a
+    /// component needs a provider. Also shows the errors that `project errors`
+    /// shows. Those do not change the exit code.
     ///
-    /// Runs locally in Node, with a stand-in for the browser, no network and
-    /// no canvas. It catches anything that throws while rendering. It cannot
-    /// see effects, layout, a component that quietly renders the wrong thing
-    /// without throwing, or a bundle that a browser cannot load, such as one
-    /// that imports a Node built-in module like `node:http`. The output says
-    /// so each time.
+    /// Renders in Node on this computer, with no browser. It cannot see
+    /// effects, layout, a component that renders the wrong thing
+    /// without an error, or a build that a browser cannot load. The output
+    /// says so each time.
     ///
-    /// Needs the design system built on this machine — the bundle's chunks are
-    /// read from disk beside it. Run `statecraft live build --wait` first if
-    /// the check reports it cannot find one.
-    ///
-    /// Exit codes: 0 = every state rendered, 1 = at least one did not,
-    /// 2 = the check could not run (reason on stderr), 3 = project not found.
+    /// Needs the design system built on this computer. If the check cannot
+    /// find a build, run `statecraft design-system rebuild <workspace/name> --wait`.
+    #[command(after_help = "Exit codes:\n  0    every state rendered\n  1    at least 1 state failed to render\n  2    the states could not be rendered. For example, you are not signed in or there is no build. The reason is on stderr\n  3    the project was not found")]
     Check {
-        /// Project ref — `<workspace-slug>/<project-slug>` or id.
+        /// The project, as `workspace/project` or its ID. The project name
+        /// alone works when you belong to 1 workspace.
         project: String,
-        /// Emit a single JSON record on stdout instead of human output.
+        /// Print 1 JSON record on stdout.
         #[arg(long)]
         json: bool,
     },
-    /// Force-push this project's local sync-folder state up to the server.
-    /// Use when `_status.md` reports **Sync degraded**, or after a daemon
-    /// crash, to recover local edits that never reached the server (e.g. a
-    /// large burst of state changes whose combined update exceeded the
-    /// per-write size limit). Idempotent and safe to re-run: it hydrates a
-    /// one-shot engine from the server, reconciles your newer local files on
-    /// top (local wins), then appends the full doc state as one update.
-    /// Works whether or not sync is running.
+    /// Send a project's edited files to the server now, and write the app's
+    /// changes to the files. Says why if an edit cannot be sent. Safe to run
+    /// again, and while sync is running on the same folder.
     Resync {
-        /// Project ref — `<workspace-slug>/<project-slug>` or id.
+        /// The project, as `workspace/project` or its ID.
         project: String,
-        /// Emit a single JSON record on stdout instead of human output.
+        /// Print 1 JSON record on stdout. Its `outcome` is `resynced` or
+        /// `failed`. A failed record has a `reason`.
         #[arg(long)]
         json: bool,
     },
@@ -1411,22 +1387,44 @@ enum ProjectCmd {
 
 #[derive(Subcommand)]
 enum DesignSystemCmd {
-    /// Create a new design system in a workspace. Pick one of four starter
-    /// templates with `--from` and supply the per-template flags. The editor
-    /// has no equivalent form, so this is the only from-scratch path; refine
-    /// the YAML in the editor or the sync folder afterwards.
+    /// Add a design system from code on this computer. Statecraft rebuilds
+    /// it each time you save.
     #[command(long_about = "\
-Create a new design system in a workspace. Use this when you want a DS
-that points at an npm package or a CSS framework on the web. Neither
-needs code on the local filesystem.
+Add a design system from code on this computer. While sync runs, Statecraft
+rebuilds and publishes it each time you save, so others can use the
+components without your computer.
 
-For a real component library: `statecraft live register` compiles a
-checkout you can already build, and `statecraft design-system import`
-hands one to an agent to work out.
+Give the folder that holds your component library. Type `.` for the current
+folder.
+
+With `--manifest`, the settings come from that statecraft.yaml, and its
+`slug:` names the design system. Nothing is asked. Use this in scripts.
+
+Without `--manifest`, the command asks for each setting, including the
+bundler your repository uses and its config file. Then it writes
+<folder>/statecraft.yaml and adds the design system. Commit that file.
+
+EXAMPLES:
+
+  statecraft design-system add . --manifest statecraft.yaml
+  statecraft design-system add packages/ui --manifest statecraft.yaml --workspace acme
+  statecraft design-system add .
+")]
+    Add(AddArgs),
+    /// Create a design system from an npm package or a stylesheet. Needs
+    /// internet access to esm.sh.
+    #[command(long_about = "\
+Create a design system from an npm package or a CSS framework on the web.
+Neither needs code on this computer. Both load code from esm.sh, so the
+editor needs internet access to esm.sh to show them.
+
+For your own component library, use `statecraft design-system add <folder>`
+if you know how to build it, or `statecraft design-system import` to have an
+agent work it out.
 
 STARTER TEMPLATES (--from):
 
-  none   Empty stub — no runtime module. Native HTML tags only.
+  none   Empty design system. Only plain HTML tags.
          Required: --name
          (Default if --from is omitted.)
 
@@ -1436,10 +1434,10 @@ STARTER TEMPLATES (--from):
            --from npm --package react-bootstrap --version 2.10.0
            --from npm --package '@mui/material' --version '^5.15.0'
 
-  css    CSS-only framework (Bootstrap, Bulma, custom kit). The
-         resolver synthesises a tiny wrapper per component you list,
-         each rendering its mapped HTML tag with the right class names.
-         The wrapper is React or Vue depending on --framework.
+  css    CSS-only framework (Bootstrap, Bulma, your own kit). Each
+         component you list becomes a small React or Vue component
+         (from --framework) that renders an HTML tag with the right
+         class names.
          Required: --name, --stylesheet
          Optional, repeatable: --component <PascalName>
          Example:
@@ -1469,19 +1467,15 @@ EXAMPLES:
       --component Button --component Card --component Alert
 ")]
     Create {
-        /// Target workspace — slug or id. Required.
+        /// Workspace, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long)]
-        workspace: String,
-        /// Display name for the design system. Slug is derived
-        /// automatically.
+        workspace: Option<String>,
+        /// Name of the design system. Its slug is made from it.
         #[arg(long)]
         name: String,
-        /// Authoring framework — `react` or `vue`. Stamped onto the
-        /// design system's `framework` field server-side; Vue projects
-        /// can only bind to Vue design systems and vice versa, so pick the
-        /// one matching the components your YAML will reference.
-        /// Required — when omitted on a TTY you'll be prompted; off-TTY
-        /// this errors rather than silently defaulting to `react`.
+        /// `react` or `vue`, to match the components. A Vue project can use
+        /// only a Vue design system, and a React project only a React one.
+        /// If you leave it out, the CLI asks, or fails when it cannot ask.
         #[arg(long, value_parser = ["react", "vue"])]
         framework: Option<String>,
         /// Starter template. Defaults to `none`.
@@ -1498,73 +1492,110 @@ EXAMPLES:
         /// Stylesheet URL for `--from css` (required).
         #[arg(long)]
         stylesheet: Option<String>,
-        /// Repeatable: PascalCase component name to scaffold an entry
-        /// for under `--from css`. Lower-case or non-identifier values
-        /// are silently dropped (matches the UI's behaviour).
+        /// A component to add with `--from css`, in PascalCase. Repeat it for
+        /// more. Names that are not PascalCase are left out, as in the
+        /// editor.
         #[arg(long = "component")]
         components: Vec<String>,
     },
-    /// List design systems in a workspace. Without `--workspace`, lists
-    /// every DS across every workspace you can access.
+    /// List design systems. Without `--workspace`, lists them in every
+    /// workspace you belong to.
     #[command(alias = "ls")]
     List {
-        /// Restrict the listing to a single workspace (slug or id).
-        #[arg(long)]
+        /// List only this workspace (slug or ID).
+        #[arg(long, conflicts_with = "this_computer")]
         workspace: Option<String>,
+        /// List only the design systems that rebuild on this computer, with
+        /// their folder and statecraft.yaml.
+        #[arg(long)]
+        this_computer: bool,
+        /// Print a JSON array in place of the table.
+        #[arg(long)]
+        json: bool,
     },
-    /// Rename a design system. Slug is recomputed from the new name
-    /// (matching the editor's behaviour). Built-in design systems can't
-    /// be renamed.
+    /// Ask Statecraft on this computer to rebuild the design system now.
+    /// Sync must be running.
+    ///
+    /// Use it after you change statecraft.yaml, or when the first build did
+    /// not start.
+    #[command(
+        after_help = REBUILD_EXIT_CODES,
+        override_usage = "statecraft design-system rebuild [OPTIONS] <WORKSPACE/NAME>"
+    )]
+    Rebuild(RebuildArgs),
+    /// Show the last build of a design system that rebuilds from code.
+    ///
+    /// With `--wait`, wait for the next build to end. This works from any
+    /// computer, including CI, because the server records each build.
+    #[command(
+        after_help = BUILD_STATUS_EXIT_CODES,
+        override_usage = "statecraft design-system status [OPTIONS] <WORKSPACE/NAME>"
+    )]
+    Status(BuildStatusArgs),
+    /// Stop rebuilding this design system on this computer. The design
+    /// system stays on the server.
+    ///
+    /// Changes nothing in the repo. Others keep using the design system.
+    /// Delete it with `statecraft design-system rm` if you want it gone. Run
+    /// `statecraft design-system add` to rebuild it here again.
+    #[command(override_usage = "statecraft design-system stop-building <WORKSPACE/NAME>")]
+    StopBuilding {
+        #[command(flatten)]
+        design_system: LiveDesignSystemRef,
+    },
+    /// Build a design system from statecraft.yaml and publish it, from CI.
+    ///
+    /// Needs a workspace token from `statecraft tokens create`. The first
+    /// publish with a name creates the design system. Later publishes replace
+    /// its build. The statecraft.yaml in the repo decides what is built.
+    Publish(PublishArgs),
+    /// Rename a design system. Its slug changes to match, as in the editor.
     Rename {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
-        /// New display name.
+        /// New name.
         #[arg(long)]
         name: String,
     },
-    /// Delete a design system. Refuses if any project still references
-    /// it (the server tells you which projects). Built-in design systems
-    /// can't be deleted. Asks for confirmation unless `--yes` is given.
+    /// Delete a design system.
+    ///
+    /// Fails if a project still uses it, and names those projects. Asks you to
+    /// confirm unless you pass `--yes`.
     #[command(alias = "delete")]
     Rm {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
         /// Skip the interactive confirmation prompt.
         #[arg(long)]
         yes: bool,
     },
-    /// Record where a design system's source lives, so its components can be
-    /// edited and handed off.
+    /// Record where this design system's code is.
     #[command(long_about = "\
-Record where a design system's source lives (issue #164/#244).
+Record where this design system's code is. Use it for a design system made
+from YAML, an npm package or a stylesheet, for one added on another
+computer, or to point it at a GitHub or GitLab repository.
 
-Component editing reads `repoSource` off the design-system row to decide
-whether it can read a component's real source. A row without one is refused
-with \"no repo on record\". That is the state of every design system created
-before the column existed, including `kind: live` ones this machine already
-builds from on every save.
+Component editing needs to know where the code is. Without it, editing fails
+with \"no repo on record\". This command does the same as the editor's
+Connect source button.
 
-Until this verb, the only way to set it was the editor's *Connect source*
-button, so a headless or agent-driven setup could not enable component editing
-at all.
+It records a location only. It does not read the components again. If the
+components are wrong or out of date, import the design system again.
 
-This records a LOCATION. It does not re-read the component catalogue — if the
-components themselves are wrong or stale, re-import the design system instead.
+SOURCES
 
-TWO ARMS
-
-  --folder <path>   A checkout on this machine. Writes BOTH halves: the row
-                    records that a source exists (what the gate reads) and this
-                    machine records where it is (what actually serves the
-                    files). Only a label ever reaches the server, never the
+  --folder <path>   A checkout on this computer. The server records that the
+                    design system has a source, and this computer records
+                    where it is. Only a label reaches the server, never the
                     path.
 
   --repo <path>     A repository. `owner/name` on github.com (needs the
                     server's GitHub App on that owner, if the server has one,
                     or a GitHub personal access token); with
                     --host <host>, a path on that host (requires a credential
-                    for it). Checked now rather than at the first run, because
-                    without access every later action fails.
+                    for it). Access is checked now.
 
 EXAMPLES:
 
@@ -1575,37 +1606,37 @@ EXAMPLES:
       --repo acme/bazaar-ui --ref main
 ")]
     Connect {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
-        /// A checkout on this machine. Mutually exclusive with `--repo`.
+        /// A checkout on this computer. Cannot be used with `--repo`.
         #[arg(long, conflicts_with = "repo")]
         folder: Option<PathBuf>,
         /// Repository holding these components. `owner/name` on github.com;
-        /// with --host, a path on that host. Mutually exclusive with --folder.
+        /// with --host, a path on that host. Cannot be used with --folder.
         #[arg(long)]
         repo: Option<String>,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
-        /// `http://git.corp:3000` on a private network.
-        /// Requires a credential for it under Account → Integrations.
+        /// Git host, if the repo is not on github.com. For example `gitlab.com`,
+        /// or `http://git.corp:3000` on a private network. Needs a credential
+        /// for it under Account → Integrations.
         #[arg(long, requires = "repo")]
         host: Option<String>,
-        /// Branch or tag to read, when it isn't the repo's default. Only
-        /// meaningful with `--repo`.
+        /// Branch or tag to read, if it is not the repo's default. Only with
+        /// `--repo`.
         #[arg(long, requires = "repo")]
         r#ref: Option<String>,
-        /// Repo-relative manifest path, when it isn't at the root. Only
-        /// meaningful with `--folder`; validated to exist before anything is
-        /// written.
+        /// Path to statecraft.yaml in the repo, if it is not at the root.
+        /// Only with `--folder`.
         #[arg(long, requires = "folder")]
         manifest: Option<String>,
     },
-    /// Read the workspace's component-editing preview for this design system.
+    /// Show the preview of this design system's pending component edits.
+    #[command(hide = true)]
     Preview {
         #[command(subcommand)]
         command: DsPreviewCmd,
     },
-    /// Build a design system from an existing codebase with the import agent
-    /// (issue #247).
+    /// Build a design system from existing code, using an agent.
     #[command(long_about = "\
 Build a design system from an existing codebase, using the import agent.
 
@@ -1614,17 +1645,18 @@ Tailwind / CSS engine / frame wrapper, curates the component list, and proves
 the configuration with real builds before anything is published. It uses
 your Anthropic key and takes minutes.
 
-NOT THE SAME AS `statecraft live register`
+NOT THE SAME AS `statecraft design-system add`
 
-  live register   You already know the answers. It points this machine's
-                  daemon at a checkout and rebuilds on every save. Free,
-                  instant, local.
+  add      You already know the answers. Sync on this computer rebuilds the
+           checkout each time you save. Free and local.
 
-  import          You don't. An agent works the answers out and publishes a
-                  design system for the whole workspace.
+  import   You do not. An agent works the answers out and publishes a design
+           system for the whole workspace.
 
-They compose: import once to get a `statecraft.yaml` you can commit, then
-`live register --manifest statecraft.yaml` for rebuild-on-save.
+Use both: import once to get a statecraft.yaml you can commit, then
+`design-system add . --manifest statecraft.yaml` to rebuild on each save. Get
+the file from the Download button on the import's page in the editor, or
+with `import accept <run-id> --write-manifest statecraft.yaml`.
 
 SOURCES
 
@@ -1640,7 +1672,7 @@ THE RUN PARKS FOR YOUR REVIEW
 
 The agent stops once it has a configuration it stands behind, and waits: it
 does not publish on its own. Review with `import status`, then either
-`import publish` or `import refine \"<what to change>\"`. Pass --publish to
+`import accept` or `import refine \"<what to change>\"`. Pass --publish to
 start to skip the review and publish as soon as a manifest is staged.
 
 EXAMPLES:
@@ -1649,15 +1681,14 @@ EXAMPLES:
   statecraft design-system import start --folder . --workspace acme --wait
   statecraft design-system import start group/sub/ui --host gitlab.com --workspace acme
   statecraft design-system import status <run-id>
-  statecraft design-system import publish <run-id> --wait
+  statecraft design-system import accept <run-id> --wait --write-manifest statecraft.yaml
 ")]
     Import {
         #[command(subcommand)]
         command: DsImportCmd,
-    },    /// Update a design system from its GitHub or GitLab repository on the
-    /// server. The server fetches the repo, builds and publishes it, and
-    /// restarts the design system's dev server. The same as "Update from
-    /// repo" on the design system's settings page.
+    },
+    /// Update a design system from its GitHub or GitLab repository, on the
+    /// server.
     #[command(long_about = "\
 Update a design system from its GitHub or GitLab repository on the server.
 The server fetches the repo, builds and publishes it, and restarts the
@@ -1670,23 +1701,25 @@ Waits for the update to finish and prints the commit, unless you pass
 EXAMPLES:
 
   statecraft design-system update acme/bazaar-ui
-  statecraft design-system update bazaar-ui --no-wait
+  statecraft design-system update acme/bazaar-ui --no-wait
+
+A name alone, such as `bazaar-ui`, works when you belong to 1 workspace.
 ")]
     Update {
-        /// The design system, as `workspace/slug` or `slug`.
+        /// The design system, as `workspace/name` or its ID.
         design_system: String,
         /// Return once the update is requested.
         #[arg(long)]
         no_wait: bool,
     },
     /// Run the repo's own dev server (Vite, webpack, Rspack, Rsbuild, Next.js, Rollup, tsup or Nuxt) for a design system, in a checkout
-    /// that `statecraft publish` has already built. Frames load the design
+    /// that `statecraft design-system publish` has already built. Frames load the design
     /// system from it and see changes without a build. Prints one line,
     /// `STATECRAFT_SERVE_READY <json>`, when the server is ready, and runs
     /// until stopped or until its standard input closes.
     ///
     /// Team servers run this for you. On your own machine, `statecraft sync`
-    /// runs it for each design system registered with `live register`.
+    /// runs it for each design system added with `design-system add`.
     #[command(hide = true)]
     Serve {
         /// Path to `statecraft.yaml`.
@@ -1720,16 +1753,17 @@ enum DsImportCmd {
         /// path.
         #[arg(long, conflicts_with_all = ["repo", "host", "ref"])]
         folder: Option<PathBuf>,
-        /// Git host, when the repo isn't on github.com — e.g. `gitlab.com` or
+        /// Git host, if the repo is not on github.com. For example `gitlab.com`,
         /// `git.acme.com`, or `http://git.corp:3000` on a private network.
-        /// Requires a credential for that host, connected under
+        /// Needs a credential for that host, connected under
         /// Account → Integrations.
         #[arg(long)]
         host: Option<String>,
-        /// Workspace to publish the design system into — slug or id.
+        /// Workspace to publish the design system in, as a slug or ID.
+        /// Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long, alias = "ws")]
-        workspace: String,
-        /// Optional branch / ref / SHA. Defaults to the repo's default branch.
+        workspace: Option<String>,
+        /// Branch, tag or commit. Defaults to the repo's default branch.
         #[arg(long)]
         r#ref: Option<String>,
         /// Skip the agent's framework detection and tell it outright. Omit to
@@ -1740,46 +1774,58 @@ enum DsImportCmd {
         /// review. Implies --wait. For scripts and agent runners.
         #[arg(long)]
         publish: bool,
-        /// Block until the run parks for review (or finishes, with --publish).
+        /// Wait until the run stops for your review, or ends with --publish.
         #[arg(long)]
         wait: bool,
-        /// Emit a single JSON record at terminal state instead of streaming
-        /// phase lines on stderr.
+        /// Print JSON records on stdout, in place of progress lines on
+        /// stderr: 1 when the run starts, then 1 each time it stops or ends
+        /// while this command waits.
         #[arg(long)]
         json: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes). `0` waits with no limit.
         #[arg(long)]
         timeout: Option<u64>,
     },
-    /// Print a run's status — phase, staged config, curated components.
+    /// Show a run's status: its stage, the settings found and the components
+    /// chosen.
     Status {
         run_id: String,
-        /// Block until the run reaches a terminal state.
+        /// Wait until the run ends.
         #[arg(long)]
         wait: bool,
         #[arg(long)]
         json: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes). `0` waits with no limit.
         #[arg(long)]
         timeout: Option<u64>,
     },
-    /// Publish the staged design system into the workspace.
+    /// Accept the design system the agent worked out and publish it to the
+    /// workspace.
     ///
-    /// For a folder import this re-serves the folder first, so it must run on
-    /// a machine that has the checkout — pass `--folder` if this is a different
-    /// terminal from the one that started the run.
-    Publish {
+    /// For a folder import, this command serves the folder to the agent
+    /// again, so run it on the computer that has the folder. Pass `--folder`
+    /// if this is not the terminal that started the run.
+    #[command(alias = "publish")]
+    Accept {
         run_id: String,
         /// The same folder the run was started with. Only needed for folder
         /// imports being published from a fresh process.
         #[arg(long)]
         folder: Option<PathBuf>,
-        /// Block until the design system is published.
+        /// Wait until the design system is published.
         #[arg(long)]
         wait: bool,
+        /// Save the run's statecraft.yaml to this path. With `--wait`, the
+        /// file also gets the design system's `slug:`, so
+        /// `design-system add --manifest` can use it as it is.
+        #[arg(long, value_name = "PATH")]
+        write_manifest: Option<PathBuf>,
+        /// Replace the `--write-manifest` file if it already exists.
+        #[arg(long, requires = "write_manifest")]
+        force: bool,
         #[arg(long)]
         json: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes). `0` waits with no limit.
         #[arg(long)]
         timeout: Option<u64>,
     },
@@ -1788,15 +1834,15 @@ enum DsImportCmd {
         run_id: String,
         /// What to change, in plain English.
         text: String,
-        /// The same folder the run was started with — a folder import needs
-        /// serving again for the agent to re-read the code.
+        /// The folder the run started with. The agent needs it again to read
+        /// the code.
         #[arg(long)]
         folder: Option<PathBuf>,
         #[arg(long)]
         wait: bool,
         #[arg(long)]
         json: bool,
-        /// Override the default 15-minute timeout. `0` = no timeout.
+        /// Seconds to wait. Defaults to 900 (15 minutes). `0` waits with no limit.
         #[arg(long)]
         timeout: Option<u64>,
     },
@@ -1810,20 +1856,17 @@ enum DsImportCmd {
 
 #[derive(Subcommand)]
 enum DsPreviewCmd {
-    /// Does a preview exist, when was it built, and which components does it
-    /// cover? Read-only.
+    /// Show whether a preview exists, when it was built, and which
+    /// components it covers.
     ///
-    /// There is deliberately no `build` or `discard` here. A preview costs a
-    /// full agent run plus install and build, and exists so a designer without
-    /// the repo can see pending edits everywhere they land. If you have the
-    /// repo, editing the component in it makes the daemon republish on save,
-    /// which reaches the same result in about a second. This verb reports what
-    /// the workspace is currently seeing, which is the part you cannot find out
-    /// locally.
+    /// A preview lets people without the repo see pending component edits.
+    /// The editor builds it. If you have the repo, edit the component there
+    /// and sync on this computer publishes it when you save.
     Status {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
-        /// Emit JSON instead of the human table.
+        /// Print JSON in place of the table.
         #[arg(long)]
         json: bool,
     },
@@ -1831,48 +1874,58 @@ enum DsPreviewCmd {
 
 #[derive(Subcommand)]
 enum ComponentCmd {
-    /// List this design system's components and which have pending edits.
+    /// List a design system's components and their pending edits.
+    ///
+    /// Also shows whether the design system's preview includes each pending
+    /// edit. The preview is a build of the design system with its pending edits, so
+    /// people who cannot run the code can see them. It shows the pending edits
+    /// as they were when it was built. Build a new one in the editor.
     #[command(alias = "ls")]
     List {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
-        /// Emit JSON instead of the human table.
+        /// Print JSON in place of the table.
         #[arg(long)]
         json: bool,
     },
-    /// Start editing a component: create its project and lay down the folder.
+    /// Make a pending edit for a component and print its folder.
     ///
-    /// Mechanical — no agent. Re-running it on a component someone
-    /// is already editing opens that project rather than minting a second one.
+    /// Makes the component's project and writes `_component.json` into its
+    /// folder. That file names the component and its source file. A new
+    /// project has no states. Write them as `states/*.jsx`, or `states/*.vue`
+    /// for a Vue design system.
+    ///
+    /// If the component already has a pending edit, this opens that project.
     Edit {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
         /// The component's name in the code, such as `AuthNotice`: its `tagName`
         /// in the design system's YAML. Its exact label, such as "Auth notice",
         /// also works.
         component: String,
-        /// Local checkout to read the component from. Optional for a design
-        /// system this machine already has registered (`kind: live`, or a
-        /// folder import); required otherwise.
+        /// Folder that holds the design system's code. Needed unless this
+        /// computer added the design system with `design-system add` or
+        /// imported it from a folder.
         #[arg(long)]
         repo: Option<PathBuf>,
-        /// Repo-relative path to the component's source, when the search
-        /// can't pick it out — an unusual filename, or several candidates.
+        /// Path to the component's source file, from the root of the
+        /// repository. Use it when the file has an unusual name, or when
+        /// several files could be the component.
         #[arg(long)]
         source: Option<String>,
     },
-    /// Drop a component's pending edit and return it to Live.
-    ///
-    /// Deletes the component project — its frames, its version history and any
-    /// comments on it — for EVERYONE in the workspace. Pending edits are
-    /// shared, not personal.
+    /// Delete a component's pending edit.
+    #[command(long_about = COMPONENT_REVERT_HELP)]
     Revert {
-        /// Design system ref — `<workspace-slug>/<ds-slug>` or id.
+        /// The design system, as `workspace/name` or its ID. The name alone
+        /// works when you belong to 1 workspace.
         design_system: String,
         /// The component's name in the code, such as `AuthNotice`, or its exact
         /// label.
         component: String,
-        /// Skip the interactive confirmation prompt.
+        /// Delete without asking first.
         #[arg(long)]
         yes: bool,
     },
@@ -1944,20 +1997,20 @@ async fn main() -> Result<()> {
         std::env::set_var("PATH", format!("{path}:{}", bin.display()));
     }
 
-    let cli = Cli::parse();
+    let cli = {
+        let team = statecraft_sync_core::deployment::team_server().is_some();
+        let matches = with_team_help(Cli::command(), team).get_matches();
+        Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+    };
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,statecraft_sync_core=info".into());
-    if matches!(cli.command, Cmd::Mcp { command: None }) {
-        // Stdout carries the MCP stdio JSON-RPC stream; route all tracing logs
-        // to stderr so build or auth diagnostics never corrupt protocol frames.
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .init();
-    } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
-    }
+        .unwrap_or_else(|_| default_log_filter(&cli).into());
+    // Log lines go to stderr for every command. Stdout carries command output
+    // only: `--json` records, and the MCP stdio stream for `statecraft mcp`.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
 
     // Must follow `.init()`. Matters most for the long-lived `statecraft sync`
     // daemon, where a panic on the watcher thread is otherwise invisible.
@@ -1965,7 +2018,16 @@ async fn main() -> Result<()> {
 
     set_non_interactive(cli.non_interactive);
     ensure_cli_session(&cli.command).await;
-    run(cli.command).await.map_err(friendly_auth_error)
+    let failure_code = exit_code_when_command_fails(&cli.command);
+    match run(cli.command).await.map_err(friendly_auth_error) {
+        Err(err) if failure_code.is_some() => {
+            // The same text `main` prints for an error, with the command's
+            // documented code in place of 1.
+            eprintln!("Error: {err:?}");
+            std::process::exit(failure_code.unwrap_or(1));
+        }
+        other => other,
+    }
 }
 
 /// Give this machine's CLI a session of its own, once, if the desktop app has
@@ -2071,20 +2133,29 @@ fn friendly_auth_error(err: anyhow::Error) -> anyhow::Error {
 async fn run(command: Cmd) -> Result<()> {
     match command {
         Cmd::Login {
+            address,
             server,
-            url,
             email,
-            signup,
-            site_url,
             no_browser,
             port,
         } => {
-            if let Some(server) = server {
-                let found = statecraft_sync_core::deployment::discover(&server).await?;
-                statecraft_sync_core::deployment::save_override(&found)?;
-                eprintln!("Using the Statecraft server at {}.", found.site_url);
-            }
-            cmd_login(url, email, signup, site_url, no_browser, port).await
+            let given = match address.or(server) {
+                Some(address) => {
+                    let found = statecraft_sync_core::deployment::discover(&address).await?;
+                    statecraft_sync_core::deployment::save_override(&found)?;
+                    eprintln!("Using the Statecraft server at {}.", found.site_url);
+                    Some(found)
+                }
+                None => None,
+            };
+            let target = login_target(
+                given,
+                statecraft_sync_core::deployment::load_override(),
+                non_empty_env("VITE_CONVEX_URL"),
+                non_empty_env("STATECRAFT_SITE_URL"),
+                cfg!(feature = "dev"),
+            )?;
+            cmd_login(target, email, no_browser, port).await
         }
         Cmd::Mcp { command } => match command {
             None => cmd_mcp().await,
@@ -2106,13 +2177,14 @@ async fn run(command: Cmd) -> Result<()> {
         },
         Cmd::Sync { folder, local, exit_with_parent, command } => match command {
             Some(SyncCmd::Status { json }) => cmd_sync_status(json),
+            Some(SyncCmd::Now) => cmd_sync_now(),
             None => cmd_sync(folder, SyncOptions { local, exit_with_parent }).await,
         },
         // Both names land here; `import` is the pre-#247 spelling.
         Cmd::Import(args) => cmd_import(args).await,
         Cmd::Workspace { command } => match command {
             WorkspaceCmd::Create { name } => cmd_workspace_create(name).await,
-            WorkspaceCmd::List => cmd_list_workspaces().await,
+            WorkspaceCmd::List { json } => cmd_list_workspaces(json).await,
             WorkspaceCmd::Rename { workspace, name } => {
                 cmd_workspace_rename(&workspace, &name).await
             }
@@ -2128,16 +2200,22 @@ async fn run(command: Cmd) -> Result<()> {
                 framework,
             } => {
                 cmd_project_create(
-                    &workspace,
+                    workspace.as_deref(),
                     &name,
-                    &design_system,
+                    design_system.as_deref(),
                     &goal,
                     &description,
                     framework.as_deref(),
                 )
                 .await
             }
-            ProjectCmd::List { workspace } => cmd_project_list(workspace.as_deref()).await,
+            ProjectCmd::Import { folder, workspace, design_system, name } => {
+                cmd_project_import(&folder, workspace.as_deref(), &design_system, name.as_deref())
+                    .await
+            }
+            ProjectCmd::List { workspace, json } => {
+                cmd_project_list(workspace.as_deref(), json).await
+            }
             ProjectCmd::Update {
                 project,
                 name,
@@ -2155,13 +2233,17 @@ async fn run(command: Cmd) -> Result<()> {
                 .await
             }
             ProjectCmd::Rm { project, yes } => cmd_project_rm(&project, yes).await,
-            ProjectCmd::Status {
+            ProjectCmd::Trash { workspace, json } => {
+                cmd_project_trash(workspace.as_deref(), json).await
+            }
+            ProjectCmd::Restore { project } => cmd_project_restore(&project).await,
+            ProjectCmd::Errors {
                 project,
                 state,
                 wait,
                 timeout,
                 json,
-            } => cmd_project_status(&project, state.as_deref(), wait, timeout, json).await,
+            } => cmd_project_errors(&project, state.as_deref(), wait, timeout, json).await,
             ProjectCmd::Check { project, json } => cmd_project_check(&project, json).await,
             ProjectCmd::Resync { project, json } => cmd_project_resync(&project, json).await,
         },
@@ -2188,9 +2270,19 @@ async fn run(command: Cmd) -> Result<()> {
                 })
                 .await
             }
-            DesignSystemCmd::List { workspace } => {
-                cmd_design_system_list(workspace.as_deref()).await
+            DesignSystemCmd::Add(args) => cmd_design_system_add(args).await,
+            DesignSystemCmd::List {
+                workspace: _,
+                this_computer: true,
+                json,
+            } => cmd_local_list(json).await,
+            DesignSystemCmd::List { workspace, json, .. } => {
+                cmd_design_system_list(workspace.as_deref(), json).await
             }
+            DesignSystemCmd::Rebuild(args) => cmd_rebuild(args).await,
+            DesignSystemCmd::Status(args) => cmd_build_status(args).await,
+            DesignSystemCmd::StopBuilding { design_system } => cmd_stop_building(design_system).await,
+            DesignSystemCmd::Publish(args) => cmd_publish(args.into()).await,
             DesignSystemCmd::Rename {
                 design_system,
                 name,
@@ -2250,7 +2342,7 @@ async fn run(command: Cmd) -> Result<()> {
                         repo.as_deref(),
                         folder.as_deref(),
                         host.as_deref(),
-                        &workspace,
+                        workspace.as_deref(),
                         r#ref.as_deref(),
                         framework.as_deref(),
                         publish,
@@ -2266,13 +2358,26 @@ async fn run(command: Cmd) -> Result<()> {
                     json,
                     timeout,
                 } => cmd_ds_import_status(&run_id, wait, json, timeout).await,
-                DsImportCmd::Publish {
+                DsImportCmd::Accept {
                     run_id,
                     folder,
                     wait,
+                    write_manifest,
+                    force,
                     json,
                     timeout,
-                } => cmd_ds_import_publish(&run_id, folder.as_deref(), wait, json, timeout).await,
+                } => {
+                    cmd_ds_import_accept(
+                        &run_id,
+                        folder.as_deref(),
+                        wait,
+                        write_manifest.as_deref(),
+                        force,
+                        json,
+                        timeout,
+                    )
+                    .await
+                }
                 DsImportCmd::Refine {
                     run_id,
                     text,
@@ -2306,71 +2411,17 @@ async fn run(command: Cmd) -> Result<()> {
         },
         Cmd::Live { command } => match command {
             LiveCmd::Register(args) => cmd_import(args).await,
-            LiveCmd::List => cmd_local_list().await,
-            LiveCmd::Build {
-                slug,
-                workspace,
-                wait,
-                timeout,
-                json,
-            } => cmd_local_build(slug, workspace, wait, timeout, json).await,
-            LiveCmd::Status {
-                slug,
-                workspace,
-                wait,
-                timeout,
-                json,
-            } => cmd_local_status(slug, workspace, wait, timeout, json).await,
-            LiveCmd::Rm {
-                slug,
-                workspace,
-            } => cmd_local_rm(slug, workspace).await,
+            LiveCmd::List { json } => cmd_local_list(json).await,
+            LiveCmd::Build(args) => cmd_rebuild(args).await,
+            LiveCmd::Status(args) => cmd_build_status(args).await,
+            LiveCmd::Rm { design_system } => cmd_stop_building(design_system).await,
         },
-        Cmd::Publish {
-            slug,
-            manifest,
-            token,
-            dry_run,
-            build_only,
-            yaml_for_row,
-            url,
-            strict_scope,
-            skip_install,
-            status_file,
-            emit_bundle,
-            emit_css,
-            clear_pending_edits,
-            repo_root,
-            scratch_dir,
-            leave_repo_unchanged,
-            statecraft_clone,
-        } => {
-            cmd_publish(PublishCliArgs {
-                slug,
-                manifest,
-                token,
-                dry_run,
-                build_only,
-                yaml_for_row,
-                url,
-                strict_scope,
-                skip_install,
-                status_file,
-                emit_bundle,
-                emit_css,
-                clear_pending_edits,
-                repo_root,
-                scratch_dir,
-                leave_repo_unchanged,
-                statecraft_clone,
-            })
-            .await
-        }
+        Cmd::Publish(args) => cmd_publish(args.into()).await,
         Cmd::Tokens { command } => match command {
             TokensCmd::Create { workspace, name, scope } => {
                 cmd_tokens_create(&workspace, &name, &scope).await
             }
-            TokensCmd::List { workspace } => cmd_tokens_list(&workspace).await,
+            TokensCmd::List { workspace, json } => cmd_tokens_list(&workspace, json).await,
             TokensCmd::Revoke {
                 workspace,
                 token,
@@ -2387,39 +2438,51 @@ async fn run(command: Cmd) -> Result<()> {
                 journey,
                 summary,
                 r#ref,
+                agent,
                 wait,
+                timeout,
                 json,
             } => {
                 cmd_journey_import(
                     repo.as_deref(),
                     folder.as_deref(),
                     host.as_deref(),
-                    &workspace,
+                    workspace.as_deref(),
                     &design_system,
                     &journey,
                     &summary,
                     r#ref.as_deref(),
+                    agent.as_deref(),
                     wait,
+                    timeout,
                     json,
                 )
                 .await
             }
             JourneyCmd::Survey {
                 repo,
+                folder,
                 host,
                 workspace,
                 design_system,
                 r#ref,
+                pick,
+                agent,
                 wait,
+                timeout,
                 json,
             } => {
                 cmd_journey_survey(
-                    &repo,
+                    repo.as_deref(),
+                    folder.as_deref(),
                     host.as_deref(),
-                    &workspace,
+                    workspace.as_deref(),
                     &design_system,
                     r#ref.as_deref(),
+                    pick.as_deref(),
+                    agent.as_deref(),
                     wait,
+                    timeout,
                     json,
                 )
                 .await
@@ -2427,14 +2490,18 @@ async fn run(command: Cmd) -> Result<()> {
             JourneyCmd::Pick {
                 parent_run_id,
                 journey_ids,
+                agent,
+                timeout,
                 json,
-            } => cmd_journey_pick(&parent_run_id, &journey_ids, json).await,
+            } => cmd_journey_pick(&parent_run_id, &journey_ids, agent.as_deref(), timeout, json).await,
             JourneyCmd::Refine {
                 run_id,
                 text,
+                agent,
                 wait,
+                timeout,
                 json,
-            } => cmd_journey_refine(&run_id, &text, wait, json).await,
+            } => cmd_journey_refine(&run_id, &text, agent.as_deref(), wait, timeout, json).await,
             JourneyCmd::Status {
                 run_id,
                 wait,
@@ -2471,34 +2538,35 @@ async fn run(command: Cmd) -> Result<()> {
             .await
         }
         Cmd::Propose {
+            project_ref,
             project,
             workspace,
             repo,
             host,
             base,
+            states,
             unit,
-            state,
             destination,
             team,
             parent,
             message,
+            agent,
             out,
             wait,
             timeout,
             json,
         } => {
             cmd_propose(
-                &project,
-                &workspace,
+                ProjectArg::new(project_ref, project, workspace),
                 &repo,
                 host.as_deref(),
                 base.as_deref(),
-                &unit,
-                state.as_deref(),
+                proposal_state(&states, unit.as_deref())?,
                 &destination,
                 team.as_deref(),
                 parent.as_deref(),
                 message.as_deref(),
+                agent.as_deref(),
                 out.as_deref(),
                 wait,
                 timeout,
@@ -2507,31 +2575,33 @@ async fn run(command: Cmd) -> Result<()> {
             .await
         }
         Cmd::Export {
+            project_ref,
             project,
             workspace,
             repo,
             host,
             base,
-            unit,
-            state,
+            states,
+            export_as,
             verify_cmd,
             allow_dependency_changes,
+            agent,
             message,
             wait,
             timeout,
             json,
         } => {
             cmd_export(
-                &project,
-                &workspace,
-                &repo,
+                ProjectArg::new(project_ref, project, workspace),
+                repo.as_deref(),
                 host.as_deref(),
                 &base,
-                &unit,
-                state.as_deref(),
+                export_as,
+                &states,
                 verify_cmd.as_deref(),
                 allow_dependency_changes,
                 message.as_deref(),
+                agent.as_deref(),
                 wait,
                 timeout,
                 json,
@@ -2542,7 +2612,7 @@ async fn run(command: Cmd) -> Result<()> {
             ConfigCmd::Get { key } => cmd_config_get(&key),
             ConfigCmd::Set { key, value } => cmd_config_set(&key, &value),
             ConfigCmd::Unset { key } => cmd_config_unset(&key),
-            ConfigCmd::List => cmd_config_list(),
+            ConfigCmd::List { json } => cmd_config_list(json),
         },
         Cmd::Local { command } => match command {
             LocalCmd::Start { bundle, no_open, port } => cmd_local_stack_start(bundle, no_open, port).await,
@@ -2579,6 +2649,24 @@ async fn run(command: Cmd) -> Result<()> {
             }
             LocalCmd::MachineStatus => cmd_local_machine_status(),
             LocalCmd::SetSyncFolder { folder } => cmd_local_set_sync_folder(folder),
+            LocalCmd::ProjectFolders => {
+                let found = statecraft_sync_core::settings::load_sync_folder()
+                    .map(|root| statecraft_sync_core::project_import::list(&root))
+                    .unwrap_or_default();
+                println!("{}", serde_json::to_string(&found)?);
+                Ok(())
+            }
+            LocalCmd::ReadProjectFolder { folder } => {
+                let project = statecraft_sync_core::project_import::read(&folder)?;
+                println!("{}", serde_json::to_string(&project)?);
+                Ok(())
+            }
+            LocalCmd::ProjectFolderImported { folder } => {
+                match statecraft_sync_core::settings::load_sync_folder() {
+                    Some(root) => statecraft_sync_core::folder_links::mark_imported(&root, &folder),
+                    None => Ok(()),
+                }
+            }
             LocalCmd::SyncNow => cmd_local_sync_now(),
             LocalCmd::LiveList => cmd_local_live_list(),
             LocalCmd::LiveRegister {
@@ -2620,31 +2708,99 @@ async fn run(command: Cmd) -> Result<()> {
     }
 }
 
+/// The server `statecraft login` signs in to: its backend and the editor
+/// that serves its sign-in page. The two must belong to the same server,
+/// because the page mints the ticket on its own backend and a mismatched pair
+/// gives a ticket the redemption cannot find.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoginTarget {
+    convex_url: String,
+    site_url: String,
+}
+
+/// The text shown when `statecraft login` has no address to sign in to.
+const LOGIN_NEEDS_ADDRESS: &str = "Give the address of your team's Statecraft server, for example \
+     `statecraft login https://editor.example.com`. To use Statecraft on this computer only, \
+     run `statecraft local start`.";
+
+/// Decide which server `statecraft login` signs in to.
+///
+/// 1. An address given on the command line, as found from that server. The
+///    environment variables are ignored, so they cannot pair this server
+///    with a different backend.
+/// 2. `VITE_CONVEX_URL`, with the sign-in page from `STATECRAFT_SITE_URL`
+///    or the saved server. These are for working on Statecraft itself.
+/// 3. The saved server, including Statecraft on this computer.
+/// 4. In a development build, the compiled-in addresses.
+///
+/// Anything else is an error that asks for an address.
+fn login_target(
+    given: Option<statecraft_sync_core::deployment::DeploymentOverride>,
+    saved: Option<statecraft_sync_core::deployment::DeploymentOverride>,
+    env_convex_url: Option<String>,
+    env_site_url: Option<String>,
+    dev_build: bool,
+) -> Result<LoginTarget> {
+    use statecraft_sync_core::build_info;
+    if let Some(found) = given {
+        return Ok(LoginTarget {
+            convex_url: found.convex_url,
+            site_url: found.site_url,
+        });
+    }
+    let saved_site = saved.as_ref().map(|o| o.site_url.clone());
+    if let Some(convex_url) = env_convex_url {
+        let site_url = env_site_url
+            .or(saved_site)
+            .unwrap_or_else(|| build_info::DEFAULT_SITE_URL.to_string());
+        return Ok(LoginTarget {
+            convex_url,
+            site_url,
+        });
+    }
+    if let Some(o) = saved {
+        return Ok(LoginTarget {
+            convex_url: o.convex_url,
+            site_url: env_site_url.unwrap_or(o.site_url),
+        });
+    }
+    if dev_build {
+        return Ok(LoginTarget {
+            convex_url: build_info::DEFAULT_CONVEX_URL.to_string(),
+            site_url: env_site_url.unwrap_or_else(|| build_info::DEFAULT_SITE_URL.to_string()),
+        });
+    }
+    bail!("{LOGIN_NEEDS_ADDRESS}")
+}
+
+/// An environment variable's value, or `None` when it is unset or empty.
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// Turn the server's answer to a password sign-in for an unknown email into
+/// a step the user can take. Other errors pass through unchanged.
+fn password_sign_in_error(err: anyhow::Error, site_url: &str) -> anyhow::Error {
+    if format!("{err:#}").contains("InvalidAccountId") {
+        return anyhow::anyhow!(
+            "There is no account for that email. Create an account in your browser at \
+             {site_url}, then run this again."
+        );
+    }
+    err
+}
+
 async fn cmd_login(
-    url: Option<String>,
+    target: LoginTarget,
     email: Option<String>,
-    signup: bool,
-    site_url: Option<String>,
     no_browser: bool,
     port: Option<u16>,
 ) -> Result<()> {
-    // Resolution order: explicit --url flag, then the VITE_CONVEX_URL env var,
-    // then the compile-time default (prod or dev, depending on the `dev`
-    // feature). There is no prompt fallback any more: every build variant has a
-    // default, so a login with no URL goes to the right place.
-    let explicit_url = url.is_some();
-    let deployment_url = match url {
-        Some(u) => u,
-        None => std::env::var("VITE_CONVEX_URL")
-            .unwrap_or_else(|_| statecraft_sync_core::deployment::convex_url()),
-    };
-
     // Which sign-in path to take. The browser handoff is the default because it
     // is the only one that covers Google and GitHub accounts. The password flow
     // stays for the cases a browser cannot serve: an explicit `--email`, a
-    // password already in the environment, `--signup`, and anything headless
-    // such as CI or an agent, where the loopback redirect has nothing to
-    // redirect to.
+    // password already in the environment, and anything headless such as CI
+    // or an agent, where the loopback redirect has nothing to redirect to.
     //
     // `--no-browser` and `--port` override the headless inference, because they
     // are themselves the headless answer: printing the URL and listening on a
@@ -2654,15 +2810,13 @@ async fn cmd_login(
     // does not have.
     let browser_requested = no_browser || port.is_some();
     let password_flow = email.is_some()
-        || signup
         || (!browser_requested
             && (std::env::var("STATECRAFT_PASSWORD").is_ok_and(|p| !p.is_empty())
                 || !can_prompt()));
     if !password_flow {
-        let site = resolve_site_url(site_url, explicit_url)?;
         let stored = browser_login::sign_in_via_browser(
-            &deployment_url,
-            &site,
+            &target.convex_url,
+            &target.site_url,
             !no_browser,
             port.unwrap_or(0),
         )
@@ -2698,12 +2852,17 @@ async fn cmd_login(
         }
     };
 
-    let client = ConvexHttpClient::new(&deployment_url);
-    let flow = if signup { SignInFlow::SignUp } else { SignInFlow::SignIn };
-    let result = client.sign_in_password(&email, &password, flow).await?;
-    let tokens = result
-        .tokens
-        .ok_or_else(|| anyhow::anyhow!("sign-in returned no tokens (flow may need extra steps)"))?;
+    let client = ConvexHttpClient::new(&target.convex_url);
+    let result = client
+        .sign_in_password(&email, &password, SignInFlow::SignIn)
+        .await
+        .map_err(|e| password_sign_in_error(e, &target.site_url))?;
+    let tokens = result.tokens.ok_or_else(|| {
+        anyhow::anyhow!(
+            "The server needs a code from your email to finish signing in. \
+             Run `statecraft login` without `--email` to sign in in your browser."
+        )
+    })?;
     let stored = StoredAuth {
         deployment_url: client.base_url().to_string(),
         token: tokens.token,
@@ -2715,34 +2874,6 @@ async fn cmd_login(
     auth::save(&stored)?;
     println!("Signed in. Token saved for {}", stored.deployment_url);
     Ok(())
-}
-
-/// Where the sign-in page lives.
-///
-/// It has to be the host that owns the deployment we are signing into: the page
-/// mints the ticket by calling `desktopAuth.mintTicket` on its own backend, so a
-/// mismatched pair produces a ticket the redemption cannot find. The
-/// compile-time default is correct for every normal install, and `--url` is the
-/// only way to get out of step with it, so that is the one case we refuse to
-/// guess for.
-fn resolve_site_url(site_url: Option<String>, explicit_url: bool) -> Result<String> {
-    if let Some(s) = site_url {
-        return Ok(s);
-    }
-    if let Ok(s) = std::env::var("STATECRAFT_SITE_URL") {
-        if !s.is_empty() {
-            return Ok(s);
-        }
-    }
-    if explicit_url {
-        bail!(
-            "`--url` points at a specific deployment, so I can't guess which host serves \
-             its sign-in page. Pass `--site-url <https://editor…>` (or set \
-             STATECRAFT_SITE_URL), or sign in with a password: \
-             `statecraft login --email <you@example.com>`."
-        );
-    }
-    Ok(statecraft_sync_core::deployment::site_url())
 }
 
 /// How `statecraft sync` was asked to run.
@@ -3223,7 +3354,7 @@ fn cmd_local_set_sync_folder(raw: PathBuf) -> Result<()> {
     if statecraft_sync_core::folder_serve::is_dangerous_import_root(&canon) {
         bail!("Choose a dedicated sync folder (for example ~/Statecraft), not your home or system root.");
     }
-    statecraft_sync_core::settings::save_sync_folder(&canon)?;
+    statecraft_sync_core::settings::choose_sync_folder(&canon)?;
     signal_running_sync_daemon();
     println!("{}", serde_json::to_string(&build_local_machine_status_json())?);
     Ok(())
@@ -3232,6 +3363,24 @@ fn cmd_local_set_sync_folder(raw: PathBuf) -> Result<()> {
 fn cmd_local_sync_now() -> Result<()> {
     signal_running_sync_daemon();
     println!("{}", serde_json::to_string(&build_local_machine_status_json())?);
+    Ok(())
+}
+
+/// `statecraft sync now`: the same signal as `local sync-now`, with plain
+/// output and a non-zero exit when there is no sync to ask.
+fn cmd_sync_now() -> Result<()> {
+    use statecraft_sync_core::daemon_status;
+    let Some(status) = daemon_status::read().filter(|s| daemon_status::pid_alive(s.pid)) else {
+        bail!(
+            "Sync is not running on this computer. Start it with the desktop app, \
+             `statecraft local start` or `statecraft sync <folder>`."
+        );
+    };
+    daemon_status::signal_sync_now(status.pid)?;
+    println!(
+        "Asked sync to send and fetch changes now. Run `statecraft sync status` \
+         to check the result."
+    );
     Ok(())
 }
 
@@ -3793,6 +3942,11 @@ fn resolve_sync_folder(folder: Option<PathBuf>, local: bool) -> Result<PathBuf> 
             ),
         },
     };
+    // Only a folder named just now may be created. A saved one that is missing
+    // was moved, or its drive is not connected: sync pauses until it is back.
+    if !persist && !folder.exists() {
+        return Ok(folder);
+    }
     let folder = folder
         .canonicalize()
         .or_else(|_| -> std::io::Result<PathBuf> {
@@ -3801,7 +3955,7 @@ fn resolve_sync_folder(folder: Option<PathBuf>, local: bool) -> Result<PathBuf> 
         })
         .with_context(|| format!("resolving {}", folder.display()))?;
     if persist {
-        if let Err(err) = statecraft_sync_core::settings::save_sync_folder(&folder) {
+        if let Err(err) = statecraft_sync_core::settings::choose_sync_folder(&folder) {
             warn!("persisting sync folder to settings.json failed: {err:#}");
         }
     }
@@ -4021,7 +4175,8 @@ async fn cmd_sync(folder: Option<PathBuf>, opts: SyncOptions) -> Result<()> {
     }
 
     println!("Sync running. Edit files here or in the browser — changes propagate.");
-    println!("Deleting a project/workspace in the browser archives its local folder under `_archived/`.");
+    println!("Deleting a project in the browser removes its files here. Restoring it from Trash brings them back.");
+    println!("Deleting a project folder or a frame's file here moves it to Trash for everyone in the workspace.");
     println!("Press Ctrl+C to stop.");
 
     let reason = (&mut shutdown).await;
@@ -4095,13 +4250,13 @@ fn cmd_config_set(key: &str, value: &str) -> Result<()> {
                     raw.canonicalize()
                 })
                 .with_context(|| format!("resolving {}", raw.display()))?;
-            statecraft_sync_core::settings::save_sync_folder(&folder)?;
+            statecraft_sync_core::settings::choose_sync_folder(&folder)?;
             println!("sync-folder = {}", folder.display());
             Ok(())
         }
         "deployment" => {
             let _ = value;
-            bail!("`deployment` is set by `statecraft local start`. Use `statecraft login --server <editor URL>` to use a team server, or `statecraft local start` for this machine.");
+            bail!("`deployment` is set by `statecraft local start`. Use `statecraft login <editor URL>` to use a team server, or `statecraft local start` for this machine.");
         }
         _ => unknown_config_key(key),
     }
@@ -4116,17 +4271,38 @@ fn cmd_config_unset(key: &str) -> Result<()> {
         }
         "deployment" => {
             statecraft_sync_core::deployment::clear_override()?;
-            println!(
-                "deployment unset (now {}). Run `statecraft login` to sign in there.",
-                statecraft_sync_core::deployment::convex_url()
-            );
+            if cfg!(feature = "dev") {
+                println!(
+                    "deployment unset (now {}). Run `statecraft login` to sign in there.",
+                    statecraft_sync_core::deployment::convex_url()
+                );
+            } else {
+                println!("deployment unset. {LOGIN_NEEDS_ADDRESS}");
+            }
             Ok(())
         }
         _ => unknown_config_key(key),
     }
 }
 
-fn cmd_config_list() -> Result<()> {
+fn cmd_config_list(json: bool) -> Result<()> {
+    if json {
+        let rows: Vec<serde_json::Value> = KNOWN_CONFIG_KEYS
+            .iter()
+            .map(|key| {
+                let value = match *key {
+                    "sync-folder" => statecraft_sync_core::settings::load_sync_folder()
+                        .map(|p| p.display().to_string()),
+                    "deployment" => statecraft_sync_core::deployment::load_override()
+                        .map(|o| o.convex_url),
+                    _ => None,
+                };
+                serde_json::json!({ "key": key, "value": value })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
+        return Ok(());
+    }
     for key in KNOWN_CONFIG_KEYS {
         match *key {
             "sync-folder" => match statecraft_sync_core::settings::load_sync_folder() {
@@ -4403,6 +4579,26 @@ fn signed_in_client() -> Result<ConvexHttpClient> {
 /// Never hits the network. Expiry lives in the JWT's own `exp` claim, and a
 /// diagnostic that needed a working session to report a broken session would
 /// fail exactly when it is needed.
+/// The first line of `sync status`. `status` is the last report sync wrote,
+/// if there is one.
+fn sync_status_headline(
+    state: statecraft_sync_core::daemon_status::DaemonState,
+    status: Option<&statecraft_sync_core::daemon_status::DaemonStatus>,
+) -> String {
+    use statecraft_sync_core::daemon_status::DaemonState;
+    let Some(s) = status else {
+        return "Sync: not running (it has not reported a status)".to_string();
+    };
+    let process = format!("process {}, {} {}", s.pid, s.variant, s.version);
+    match state {
+        DaemonState::NotRunning => "Sync: not running (its process has ended)".to_string(),
+        DaemonState::Wedged => format!("Sync: not responding ({process})"),
+        DaemonState::Degraded => format!("Sync: degraded ({process})"),
+        DaemonState::Paused => format!("Sync: paused ({process})"),
+        DaemonState::Running => format!("Sync: running ({process})"),
+    }
+}
+
 /// Report the running daemon's sync health from its heartbeat file.
 ///
 /// Reads `settings.json` itself rather than trusting the daemon's copy, so the
@@ -4439,6 +4635,7 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
     if as_json {
         let mut payload = serde_json::json!({
             "state": state,
+            "pausedReason": status.as_ref().and_then(|s| s.paused_reason()),
             "settingsSyncFolder": configured.map(|p| p.display().to_string()),
             "rootMismatch": mismatch,
             "server": team.as_ref().map(|o| o.site_url.clone()),
@@ -4456,7 +4653,7 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
         None => "this machine".to_string(),
     };
     let Some(s) = status else {
-        println!("Statecraft daemon: not running (no heartbeat)");
+        println!("{}", sync_status_headline(state, None));
         println!("  Server         {server_line}");
         if let Some(folder) = configured {
             println!("  Sync folder    {}", folder.display());
@@ -4467,18 +4664,15 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
         return exit_for(state);
     };
 
-    let headline = match state {
-        DaemonState::NotRunning => "not running (stale heartbeat, process gone)".to_string(),
-        DaemonState::Wedged => format!("WEDGED (pid {}, {} {})", s.pid, s.variant, s.version),
-        DaemonState::Degraded => format!("degraded (pid {}, {} {})", s.pid, s.variant, s.version),
-        DaemonState::Running => format!("running (pid {}, {} {})", s.pid, s.variant, s.version),
-    };
-    println!("Statecraft daemon: {headline}");
+    println!("{}", sync_status_headline(state, Some(&s)));
     // Once the daemon is gone or wedged, everything below is what it last
     // reported, not what is true now. Saying so keeps a line like "file
     // watching ok" from reading as reassurance about a process that is dead.
     if matches!(state, DaemonState::NotRunning | DaemonState::Wedged) {
         println!("  (last reported before it stopped responding)");
+    }
+    if let Some(reason) = s.paused_reason() {
+        println!("  Reason         {reason}");
     }
 
     let configured_str = configured
@@ -4532,7 +4726,7 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
         println!("  Startup        {}", phase.describe());
         if !phase.services_builds() {
             println!(
-                "  → Not yet listening for builds. `live build --wait` will wait \
+                "  → Not yet listening for builds. `design-system rebuild --wait` will wait \
                  rather than fail; give it a few seconds."
             );
         }
@@ -4545,13 +4739,13 @@ fn cmd_sync_status(as_json: bool) -> Result<()> {
     }
     if mismatch {
         println!(
-            "  → The daemon is watching a different folder than the one configured. \
-             Edits in the configured folder are not syncing."
+            "  → Sync is watching a different folder from the one in your settings. \
+             Edits in the folder in your settings are not syncing."
         );
     }
     if server_mismatch {
         println!(
-            "  → The daemon is syncing a different server than the one configured. \
+            "  → Sync is using a different server from the one in your settings. \
              Quit and relaunch Statecraft."
         );
     }
@@ -4754,13 +4948,21 @@ fn format_age_ms(ms: f64) -> String {
     format!("{days} day{} ago", if days == 1 { "" } else { "s" })
 }
 
-async fn cmd_list_workspaces() -> Result<()> {
+async fn cmd_list_workspaces(json: bool) -> Result<()> {
     let client = signed_in_client()?;
     let workspaces = client.list_my_workspaces().await?;
+    if json {
+        let rows: Vec<serde_json::Value> = workspaces
+            .iter()
+            .map(|w| {
+                serde_json::json!({ "id": w.id, "slug": w.slug, "name": w.name, "role": w.role })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
+        return Ok(());
+    }
     if workspaces.is_empty() {
-        println!(
-            "No workspaces found. Create one with `statecraft workspace create --name <name>`."
-        );
+        println!("{NO_WORKSPACE_MESSAGE}");
         return Ok(());
     }
     println!("{:<28} {:<20} {}", "ID", "SLUG", "NAME");
@@ -4826,10 +5028,23 @@ async fn cmd_workspace_rm(workspace_ref: &str, yes: bool) -> Result<()> {
 
     client.remove_workspace(&ws.id).await?;
     println!("Deleted workspace '{}' (slug: {}).", ws.name, ws.slug);
-    if projects > 0 {
-        println!("Sync daemon will remove {}/* from disk on next pass.", ws.slug);
+    if let Some(root) = statecraft_sync_core::settings::load_sync_folder() {
+        let folder = statecraft_sync_core::folder_links::find_workspace_folder(&root, &ws.id, &ws.slug);
+        if folder.is_dir() {
+            println!("{}", workspace_rm_folder_note(&folder));
+        }
     }
     Ok(())
+}
+
+/// What `workspace rm` says about the workspace's folder. Sync does not delete
+/// it.
+fn workspace_rm_folder_note(folder: &Path) -> String {
+    format!(
+        "Its folder stays on this computer, with its files: {}. Sync no longer updates it. \
+         You can delete it.",
+        folder.display()
+    )
 }
 
 /// JSON body for a freshly-created project. Mirrors what the editor writes
@@ -4859,9 +5074,9 @@ fn empty_project_body() -> String {
 }
 
 async fn cmd_project_create(
-    workspace_ref: &str,
+    workspace_ref: Option<&str>,
     name: &str,
-    design_system_ref: &str,
+    design_system_ref: Option<&str>,
     goal: &str,
     description: &str,
     framework_override: Option<&str>,
@@ -4871,8 +5086,12 @@ async fn cmd_project_create(
         anyhow::bail!("--name cannot be empty");
     }
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace_ref).await?;
-    let ds = resolve_design_system_row(&client, &ws.id, design_system_ref).await?;
+    let Some(design_system_ref) = design_system_ref else {
+        let ws = resolve_workspace_for_create(&client, workspace_ref).await?;
+        let rows = client.list_design_systems_for_workspace(&ws.id).await?;
+        anyhow::bail!("{}", missing_design_system_message(&rows));
+    };
+    let (ws, ds) = resolve_workspace_and_design_system(&client, workspace_ref, design_system_ref).await?;
 
     // Framework resolution: an explicit --framework flag wins, otherwise
     // inherit from the DS. The DS's framework field is server-defaulted to
@@ -4916,25 +5135,23 @@ async fn cmd_project_create(
     // the CLI, since the project is on the server and only the local mirror is
     // missing until the daemon catches up.
     if let Some(sync_root) = statecraft_sync_core::settings::load_sync_folder() {
-        let project_folder = statecraft_sync_core::folder_claims::project_folder_path(
-            &sync_root,
-            &ws.slug,
-            &created.slug,
-        );
-        if let Err(e) = statecraft_sync_core::serializer::seed_project_json(
-            &project_folder,
-            &created.id,
-            &created.slug,
-            trimmed_name,
-            goal,
-            description,
-            &ds.id,
-            framework,
-        ) {
-            tracing::warn!(
-                "Couldn't seed project.json at {}: {e:#}. Daemon's reconcile will populate it on the next pass.",
-                project_folder.display(),
-            );
+        let seeded =
+            link_new_project(&client, &sync_root, &ws.id, &ws.slug, &created.id, &created.slug)
+                .await
+                .and_then(|project_folder| {
+                    statecraft_sync_core::serializer::seed_project_json(
+                        &project_folder,
+                        &created.id,
+                        &created.slug,
+                        trimmed_name,
+                        goal,
+                        description,
+                        &ds.id,
+                        framework,
+                    )
+                });
+        if let Err(e) = seeded {
+            tracing::warn!("Couldn't make the project's folder: {e:#}. Sync makes it when it next runs.");
         }
     }
 
@@ -4945,7 +5162,94 @@ async fn cmd_project_create(
     Ok(())
 }
 
-async fn cmd_project_list(workspace_ref: Option<&str>) -> Result<()> {
+async fn cmd_project_import(
+    folder: &Path,
+    workspace_ref: Option<&str>,
+    design_system_ref: &str,
+    name: Option<&str>,
+) -> Result<()> {
+    use statecraft_sync_core::{folder_links, project_import, settings};
+    let project = project_import::read(folder)?;
+    let name = name.unwrap_or(&project.name).trim();
+    if name.is_empty() {
+        bail!("--name cannot be empty");
+    }
+    let client = signed_in_client()?;
+    let (ws, ds) = resolve_workspace_and_design_system(&client, workspace_ref, design_system_ref).await?;
+    let ds_framework = ds.framework.as_deref().unwrap_or("react");
+    if ds_framework != project.framework {
+        bail!(
+            "This project uses {}, and the design system `{}` uses {}. Choose a design system \
+             that uses {}.",
+            framework_name(&project.framework),
+            ds.slug,
+            framework_name(ds_framework),
+            framework_name(&project.framework),
+        );
+    }
+    let created = client
+        .create_project(
+            &ws.id,
+            name,
+            &project.goal,
+            &project.description,
+            &ds.id,
+            &project.body,
+            Some(&project.framework),
+        )
+        .await?;
+    let mut in_use = false;
+    if let Some(root) = settings::load_sync_folder() {
+        in_use = folder_links::is_in_use(&root, folder);
+        if let Err(err) = folder_links::mark_imported(&root, folder) {
+            tracing::warn!("The folder may be offered for import again: {err:#}");
+        }
+    }
+    println!(
+        "Imported \"{name}\" with {} states as {}/{}.",
+        project.frames, ws.slug, created.slug
+    );
+    if !project.missing.is_empty() {
+        println!("These state files were missing: {}.", project.missing.join(", "));
+    }
+    println!("Saved versions, images and state positions do not come across.");
+    if in_use {
+        println!(
+            "The new project has its own folder. {} still belongs to another project. If you \
+             delete it, that project moves to Trash.",
+            folder.display()
+        );
+    } else {
+        println!("The new project has its own folder. You can delete {}.", folder.display());
+    }
+    Ok(())
+}
+
+fn framework_name(framework: &str) -> &'static str {
+    if framework == "vue" { "Vue" } else { "React" }
+}
+
+/// Give a project its folder now, under the same rules as sync.
+async fn link_new_project(
+    client: &ConvexHttpClient,
+    sync_root: &Path,
+    workspace_id: &str,
+    workspace_slug: &str,
+    project_id: &str,
+    slug: &str,
+) -> Result<PathBuf> {
+    use statecraft_sync_core::folder_links::{FolderLinks, Wanted};
+    let server_id = client.server_id().await?;
+    let wanted = Wanted { project_id, workspace_id, workspace_slug, slug };
+    let mut links = FolderLinks::open(sync_root, &server_id)?;
+    links.link_new_workspace(workspace_id, workspace_slug)?;
+    links
+        .link_projects(&[wanted], None)?
+        .remove(project_id)
+        .with_context(|| format!("{slug:?} cannot be a folder name"))
+}
+
+async fn cmd_project_list(workspace_ref: Option<&str>, json: bool) -> Result<()> {
     let client = signed_in_client()?;
     let mut projects = client.list_accessible_projects().await?;
 
@@ -4954,17 +5258,35 @@ async fn cmd_project_list(workspace_ref: Option<&str>) -> Result<()> {
         projects.retain(|p| p.workspace_id == ws.id);
     }
 
-    if projects.is_empty() {
-        println!("No projects found.");
-        return Ok(());
-    }
-
     // Group by workspace_slug for readability.
     projects.sort_by(|a, b| {
         a.workspace_slug
             .cmp(&b.workspace_slug)
             .then(a.slug.cmp(&b.slug))
     });
+
+    if json {
+        let rows: Vec<serde_json::Value> = projects
+            .iter()
+            .map(|p| {
+                serde_json::json!({
+                    "ref": format!("{}/{}", p.workspace_slug, p.slug),
+                    "id": p.id,
+                    "workspace": p.workspace_slug,
+                    "slug": p.slug,
+                    "name": p.name,
+                    "states": p.states_count.map(|n| n.round() as u32),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
+        return Ok(());
+    }
+
+    if projects.is_empty() {
+        println!("No projects found.");
+        return Ok(());
+    }
     let max_ref = projects
         .iter()
         .map(|p| p.workspace_slug.len() + 1 + p.slug.len())
@@ -5033,8 +5355,7 @@ async fn cmd_project_rm(project_ref: &str, yes: bool) -> Result<()> {
     let project = resolve_project_summary(&client, project_ref).await?;
 
     let prompt = format!(
-        "Delete project '{}' in workspace '{}'? This will remove all states, transitions, \
-         snapshots, and comments. Cannot be undone.",
+        "Move project '{}' in workspace '{}' to Trash? You can restore it.",
         project.name, project.workspace_slug
     );
     if !confirm_destructive(&prompt, yes)? {
@@ -5042,113 +5363,693 @@ async fn cmd_project_rm(project_ref: &str, yes: bool) -> Result<()> {
         std::process::exit(1);
     }
 
-    client.remove_project(&project.id).await?;
+    client.move_project_to_trash(&project.id).await?;
     println!(
-        "Deleted project {}/{}.",
-        project.workspace_slug, project.slug
-    );
-    println!(
-        "Sync daemon will remove {}/{}/ on next pass.",
-        project.workspace_slug, project.slug
+        "Moved {}/{} to Trash. To restore it, run `statecraft project restore {}`.",
+        project.workspace_slug, project.slug, project.id
     );
     Ok(())
 }
 
-/// Query per-state render status. With `--wait`, block until a stable
-/// verdict; without, snapshot once and exit. The polling target is the
-/// `stateRenderStatus` Convex table — daemon-written parse errors plus
-/// any browser-written runtime errors land in the same row keyed by
-/// `(projectId, stateId)`.
-async fn cmd_project_status(
+/// A project or component edit in Trash, as `project trash` shows it.
+#[derive(Debug, Clone)]
+struct TrashRow {
+    id: String,
+    workspace_id: String,
+    workspace_slug: String,
+    name: String,
+    /// Set for a component edit: the slug of the design system it changes,
+    /// or its ID when the slug cannot be read.
+    design_system: Option<String>,
+    trashed_at: f64,
+    trashed_by: Option<String>,
+}
+
+impl TrashRow {
+    fn kind(&self) -> &'static str {
+        if self.design_system.is_some() { "component_edit" } else { "project" }
+    }
+
+    fn kind_text(&self) -> String {
+        match &self.design_system {
+            Some(ds) => format!("Component edit ({ds})"),
+            None => "Project".to_string(),
+        }
+    }
+}
+
+/// Everything in Trash in the given workspace, or in all of the user's
+/// workspaces.
+async fn load_trash_rows(
+    client: &ConvexHttpClient,
+    workspace_ref: Option<&str>,
+) -> Result<Vec<TrashRow>> {
+    let workspaces = match workspace_ref {
+        Some(hint) => vec![resolve_workspace_summary(client, hint).await?],
+        None => client.list_my_workspaces().await?,
+    };
+    let mut rows = Vec::new();
+    for ws in &workspaces {
+        let trashed = client.list_trash(&ws.id).await?;
+        // Design system slugs, read only when there is a component edit.
+        let design_systems = if trashed.iter().any(|p| p.edits_design_system.is_some()) {
+            client.list_design_systems_for_workspace(&ws.id).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        for p in trashed {
+            let design_system = p.edits_design_system.map(|id| {
+                design_systems
+                    .iter()
+                    .find(|d| d.id == id)
+                    .map(|d| d.slug.clone())
+                    .unwrap_or(id)
+            });
+            rows.push(TrashRow {
+                id: p.id,
+                workspace_id: ws.id.clone(),
+                workspace_slug: ws.slug.clone(),
+                name: p.name,
+                design_system,
+                trashed_at: p.trashed_at,
+                trashed_by: p.trashed_by.filter(|b| !b.trim().is_empty()),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// The `project trash --json` array.
+fn trash_json(rows: &[TrashRow]) -> serde_json::Value {
+    rows.iter()
+        .map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "workspace": r.workspace_slug,
+                "name": r.name,
+                "kind": r.kind(),
+                "designSystem": r.design_system,
+                "trashedAt": r.trashed_at.round() as u64,
+                "trashedBy": r.trashed_by,
+            })
+        })
+        .collect()
+}
+
+/// The `project trash` table, with a header row.
+fn trash_table(rows: &[TrashRow], now_ms: f64) -> String {
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|r| {
+            [
+                r.id.clone(),
+                r.workspace_slug.clone(),
+                r.name.clone(),
+                r.kind_text(),
+                if r.trashed_at > 0.0 {
+                    format_age_ms(now_ms - r.trashed_at)
+                } else {
+                    "-".to_string()
+                },
+                r.trashed_by.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    let header = ["ID", "Workspace", "Name", "Type", "Deleted", "By"].map(str::to_string);
+    let mut widths = header.clone().map(|h| h.len());
+    for row in &cells {
+        for (w, cell) in widths.iter_mut().zip(row) {
+            *w = (*w).max(cell.chars().count());
+        }
+    }
+    let mut out = String::new();
+    for row in std::iter::once(&header).chain(&cells) {
+        let line: Vec<String> = row
+            .iter()
+            .zip(widths)
+            .map(|(cell, w)| format!("{cell:<w$}"))
+            .collect();
+        out.push_str(line.join("  ").trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+async fn cmd_project_trash(workspace_ref: Option<&str>, json: bool) -> Result<()> {
+    let client = signed_in_client()?;
+    let rows = load_trash_rows(&client, workspace_ref).await?;
+    if json {
+        println!("{}", trash_json(&rows));
+    } else if rows.is_empty() {
+        println!("There is nothing in Trash.");
+    } else {
+        print!("{}", trash_table(&rows, now_ms()));
+    }
+    Ok(())
+}
+
+/// What a `project restore` argument matches in Trash.
+#[derive(Debug)]
+enum TrashMatch {
+    One(TrashRow),
+    Many(Vec<TrashRow>),
+    None,
+}
+
+/// Find `hint` in Trash. It can be an ID, `workspace/project` or a name.
+/// Trash keeps the name, not the slug, so a project matches by its name or
+/// by the slug made from its name.
+fn match_trash(rows: &[TrashRow], hint: &str) -> TrashMatch {
+    let hint = hint.trim();
+    if let Some(r) = rows.iter().find(|r| r.id == hint) {
+        return TrashMatch::One(r.clone());
+    }
+    let names_match = |row: &TrashRow, given: &str| {
+        row.name.trim().eq_ignore_ascii_case(given)
+            || statecraft_sync_core::serializer::slugify(&row.name) == given.to_ascii_lowercase()
+    };
+    let mut found: Vec<TrashRow> = match parse_workspace_ref(hint) {
+        WorkspaceRef::Full { workspace, name } => rows
+            .iter()
+            .filter(|r| r.workspace_slug == workspace || r.workspace_id == workspace)
+            .filter(|r| names_match(r, name))
+            .cloned()
+            .collect(),
+        WorkspaceRef::Bare(name) => rows.iter().filter(|r| names_match(r, name)).cloned().collect(),
+    };
+    match found.len() {
+        0 => TrashMatch::None,
+        1 => TrashMatch::One(found.remove(0)),
+        _ => TrashMatch::Many(found),
+    }
+}
+
+async fn cmd_project_restore(hint: &str) -> Result<()> {
+    let client = signed_in_client()?;
+    let rows = load_trash_rows(&client, None).await?;
+    let row = match match_trash(&rows, hint) {
+        TrashMatch::One(row) => row,
+        TrashMatch::Many(rows) => {
+            let lines: Vec<String> = rows
+                .iter()
+                .map(|r| format!("  {}  {}/{}  {}", r.id, r.workspace_slug, r.name, r.kind_text()))
+                .collect();
+            bail!(
+                "More than 1 item in Trash matches '{}'. Give the ID of the one to restore:\n{}",
+                hint.trim(),
+                lines.join("\n")
+            );
+        }
+        TrashMatch::None => bail!(
+            "Nothing in Trash matches '{}'. Run `statecraft project trash` to see what is in \
+             Trash, then give its ID or its `workspace/project` name.",
+            hint.trim()
+        ),
+    };
+    let result = client.restore_project(&row.id).await?;
+    if let Some(name) = result.blocked.first() {
+        bail!(
+            "\"{name}\" already has a pending edit. Revert or hand off that edit, then restore \
+             this one."
+        );
+    }
+    if result.gone > 0.0 {
+        bail!("This project was deleted for good.");
+    }
+    if result.restored == 0.0 {
+        bail!("This project is not in Trash.");
+    }
+    println!("Restored \"{}\" in {}.", row.name, row.workspace_slug);
+    Ok(())
+}
+
+/// Exit codes for `project errors`, in one place so the help text and the
+/// code cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorsExit {
+    Clean,
+    HasErrors,
+    /// Not signed in, the server cannot be reached, or another failure that
+    /// stops the command from reading the errors.
+    CannotCheck,
+    NotFound,
+    TimedOut,
+}
+
+impl ErrorsExit {
+    fn code(self) -> i32 {
+        match self {
+            ErrorsExit::Clean => 0,
+            ErrorsExit::HasErrors => 1,
+            ErrorsExit::CannotCheck => 2,
+            ErrorsExit::NotFound => 3,
+            ErrorsExit::TimedOut => 124,
+        }
+    }
+}
+
+/// `project check` exits with this when it cannot render the states.
+const PROJECT_CHECK_UNAVAILABLE: i32 = 2;
+
+/// The exit code for a command that failed before it could give its answer,
+/// for example because the user is not signed in or the server cannot be
+/// reached. `None` for commands that do not document their exit codes, which
+/// exit 1.
+///
+/// The commands listed here use 1 for an answer, such as "a state has an
+/// error" or "the build failed". A sign-in failure that also exited 1 would
+/// look like that answer to a script.
+fn exit_code_when_command_fails(command: &Cmd) -> Option<i32> {
+    match command {
+        Cmd::Project { command: ProjectCmd::Errors { .. } } => Some(ErrorsExit::CannotCheck.code()),
+        Cmd::Project { command: ProjectCmd::Check { .. } } => Some(PROJECT_CHECK_UNAVAILABLE),
+        Cmd::DesignSystem {
+            command: DesignSystemCmd::Rebuild(_) | DesignSystemCmd::Status(_),
+        }
+        | Cmd::Live { command: LiveCmd::Build(_) | LiveCmd::Status(_) } => Some(2),
+        _ => None,
+    }
+}
+
+/// The `--json` record for a project that could not be found.
+fn project_not_found_record(project_ref: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "outcome": "not_found",
+        "reason": reason,
+    })
+}
+
+/// The `--json` record for `project errors` and `project check` when they
+/// cannot read from the server.
+fn project_unavailable_record(project_ref: &str, reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "outcome": "unavailable",
+        "reason": reason,
+    })
+}
+
+/// Print why the command cannot run and exit 2. With `--json`, the reason is
+/// in a record on stdout.
+fn exit_unavailable(project_ref: &str, reason: &str, json: bool) -> ! {
+    if json {
+        println!("{}", project_unavailable_record(project_ref, reason));
+    } else {
+        eprintln!("{reason}");
+    }
+    std::process::exit(ErrorsExit::CannotCheck.code());
+}
+
+/// A signed-in client, or exit 2 with the reason. `project errors` and
+/// `project check` use 1 for "a state has an error", so a sign-in failure
+/// must not exit 1.
+fn signed_in_client_or_exit(project_ref: &str, json: bool) -> ConvexHttpClient {
+    match signed_in_client() {
+        Ok(client) => client,
+        Err(err) => exit_unavailable(project_ref, &format!("{err:#}"), json),
+    }
+}
+
+/// Find the project, or say it was not found and exit 3. `project errors` and
+/// `project check` both document 3 for a missing project, and a plain error
+/// would exit 1, which they use for "a state has an error".
+async fn resolve_project_or_exit(
+    client: &ConvexHttpClient,
+    project_ref: &str,
+    json: bool,
+) -> ProjectSummary {
+    match resolve_project_summary(client, project_ref).await {
+        Ok(p) => p,
+        Err(err) if err.downcast_ref::<NotFound>().is_some() => {
+            if json {
+                println!("{}", project_not_found_record(project_ref, &err.to_string()));
+            } else {
+                eprintln!("{err}");
+            }
+            std::process::exit(ErrorsExit::NotFound.code());
+        }
+        // The list of projects could not be read, so whether the project
+        // exists is not known.
+        Err(err) => {
+            let err = friendly_auth_error(err);
+            let reason = format!(
+                "Could not read your projects from the server: {err:#}\n\
+                 Check that this computer can reach the server, then try again."
+            );
+            exit_unavailable(project_ref, &reason, json)
+        }
+    }
+}
+
+/// The project's folder in the sync folder, when it is there.
+fn synced_project_folder(project: &ProjectSummary) -> Option<PathBuf> {
+    let folder = statecraft_sync_core::settings::load_sync_folder()?;
+    // Folders are linked to projects by ID, so the folder name can differ
+    // from the slug.
+    let path = statecraft_sync_core::folder_links::find_project_folder(&folder, &project.id)?;
+    path.exists().then_some(path)
+}
+
+/// The project's state names, from `_order.json` in the sync folder or, when
+/// the project is not synced, from the server. `None` when neither can be
+/// read, in which case states are shown by ID.
+async fn load_state_labels(
+    client: &ConvexHttpClient,
+    project: &ProjectSummary,
+) -> Option<Vec<StateLabel>> {
+    if let Some(labels) = synced_project_folder(project)
+        .and_then(|f| statecraft_sync_core::state_status::read_state_labels(&f))
+    {
+        return Some(labels);
+    }
+    statecraft_sync_core::state_status::fetch_state_labels(client, &project.id)
+        .await
+        .ok()
+}
+
+/// What `--state` names.
+enum StateChoice {
+    Found(StateLabel),
+    /// The project has no such state.
+    NotFound,
+    /// More than 1 state has this name. Holds the states, to list them.
+    Ambiguous(Vec<StateLabel>),
+    /// The project's states could not be read, so the value is used as an ID.
+    Unchecked(String),
+}
+
+/// Match `--state` against the project's states, by ID, slug or name (see
+/// [`statecraft_sync_core::state_status::match_state`]). Errors are stored by
+/// state ID, so a slug or name has to be turned into an ID before it can
+/// match anything.
+async fn choose_state(
+    client: &ConvexHttpClient,
+    project: &ProjectSummary,
+    wanted: &str,
+) -> StateChoice {
+    use statecraft_sync_core::state_status::{
+        fetch_state_labels, match_state, read_state_labels, StateMatch,
+    };
+    fn choice(m: StateMatch<'_>) -> StateChoice {
+        match m {
+            StateMatch::Found(l) => StateChoice::Found(l.clone()),
+            StateMatch::Ambiguous(ls) => {
+                StateChoice::Ambiguous(ls.into_iter().cloned().collect())
+            }
+            StateMatch::NotFound => StateChoice::NotFound,
+        }
+    }
+    let local = synced_project_folder(project).and_then(|f| read_state_labels(&f));
+    if let Some(l) = local.as_deref() {
+        match choice(match_state(l, wanted)) {
+            StateChoice::NotFound => {}
+            found => return found,
+        }
+    }
+    // The sync folder can lag behind a state just added in a browser, so ask
+    // the server before saying the state does not exist.
+    match fetch_state_labels(client, &project.id).await {
+        Ok(server) => choice(match_state(&server, wanted)),
+        Err(_) if local.is_some() => StateChoice::NotFound,
+        Err(_) => StateChoice::Unchecked(wanted.trim().to_string()),
+    }
+}
+
+/// The error for a `--state` that matches more than 1 state.
+fn ambiguous_state_text(wanted: &str, matches: &[StateLabel]) -> String {
+    let refs: Vec<&StateLabel> = matches.iter().collect();
+    statecraft_sync_core::state_status::ambiguous_state_message(wanted, &refs)
+}
+
+fn row_has_error(row: &StateRenderStatusRow) -> bool {
+    row.parse_error.is_some() || row.runtime_error.is_some()
+}
+
+/// The stored rows that carry an error, for 1 state ID or for every state.
+fn rows_with_errors(
+    rows: &[StateRenderStatusRow],
+    state_id: Option<&str>,
+) -> Vec<StateRenderStatusRow> {
+    rows.iter()
+        .filter(|r| state_id.is_none_or(|id| r.state_id == id))
+        .filter(|r| row_has_error(r))
+        .cloned()
+        .collect()
+}
+
+/// `project errors` without `--wait` exits 1 when any state has a stored
+/// error, as the help says, so a script can rely on the exit code.
+fn stored_errors_exit(failing: &[StateRenderStatusRow]) -> ErrorsExit {
+    if failing.is_empty() {
+        ErrorsExit::Clean
+    } else {
+        ErrorsExit::HasErrors
+    }
+}
+
+/// How to name a state to a person: its name when known, else its ID.
+fn state_label_text(state_id: &str, labels: Option<&[StateLabel]>) -> String {
+    match labels.and_then(|l| l.iter().find(|l| l.id == state_id)) {
+        Some(l) => format!("\"{}\"", l.display()),
+        None => format!("State with ID {state_id}"),
+    }
+}
+
+/// Where a stored error came from, as a sentence opening.
+fn stored_error_source(source: Option<&str>) -> &'static str {
+    match source {
+        Some("daemon") => "Found by sync when the state was saved",
+        Some("agent") => "Found when an agent built the state",
+        _ => "Seen in a browser",
+    }
+}
+
+/// Stored errors as text, 1 block per state.
+fn stored_errors_text(
+    rows: &[StateRenderStatusRow],
+    labels: Option<&[StateLabel]>,
+    now_ms: f64,
+    indent: &str,
+) -> String {
+    let mut out = String::new();
+    for row in rows {
+        out.push_str(&format!("{indent}{}\n", state_label_text(&row.state_id, labels)));
+        if let Some(p) = &row.parse_error {
+            let at = p.line.map(|l| format!(" (line {})", l as u64)).unwrap_or_default();
+            out.push_str(&format!("{indent}  Code error: {}{at}\n", p.message));
+        }
+        if let Some(rt) = &row.runtime_error {
+            out.push_str(&format!("{indent}  Render error: {}\n", rt.message));
+            if let Some(h) = &rt.hint_title {
+                out.push_str(&format!("{indent}    {h}\n"));
+            }
+        }
+        out.push_str(&format!(
+            "{indent}  {}, {}.\n",
+            stored_error_source(row.source.as_deref()),
+            format_age_ms((now_ms - row.reported_at).max(0.0))
+        ));
+    }
+    out
+}
+
+fn stored_error_json(row: &StateRenderStatusRow, labels: Option<&[StateLabel]>) -> serde_json::Value {
+    let label = labels.and_then(|l| l.iter().find(|l| l.id == row.state_id));
+    serde_json::json!({
+        "stateId": row.state_id,
+        "stateName": label.map(|l| l.display()),
+        "stateSlug": label.map(|l| l.slug.as_str()),
+        "source": row.source,
+        "parseError": row.parse_error.as_ref().map(|e| serde_json::json!({
+            "message": e.message,
+            "line": e.line,
+            "column": e.column,
+        })),
+        "runtimeError": row.runtime_error.as_ref().map(|e| serde_json::json!({
+            "message": e.message,
+            "hintTitle": e.hint_title,
+            "hintSuggestion": e.hint_suggestion,
+            "offendingComponent": e.offending_component,
+        })),
+        "reportedAt": row.reported_at,
+    })
+}
+
+fn stored_errors_json(
+    rows: Option<&[StateRenderStatusRow]>,
+    labels: Option<&[StateLabel]>,
+) -> serde_json::Value {
+    match rows {
+        Some(rows) => serde_json::Value::Array(
+            rows.iter().map(|r| stored_error_json(r, labels)).collect(),
+        ),
+        None => serde_json::Value::Null,
+    }
+}
+
+/// The `project errors --json` record without `--wait`. `rows` holds every
+/// state's stored row, with or without errors, as `project status --json`
+/// always has. `errors` holds only the rows with an error.
+fn project_errors_record(
+    project_id: &str,
+    state_filter: Option<&str>,
+    all_rows: &[StateRenderStatusRow],
+    state_id: Option<&str>,
+    labels: Option<&[StateLabel]>,
+    has_fresh_presence: bool,
+) -> serde_json::Value {
+    let shown: Vec<StateRenderStatusRow> = all_rows
+        .iter()
+        .filter(|r| state_id.is_none_or(|id| r.state_id == id))
+        .cloned()
+        .collect();
+    let failing = rows_with_errors(&shown, None);
+    serde_json::json!({
+        "projectId": project_id,
+        "outcome": if stored_errors_exit(&failing) == ErrorsExit::Clean { "ok" } else { "failed" },
+        "state": state_filter,
+        "rows": stored_errors_json(Some(&shown), labels),
+        "errors": stored_errors_json(Some(&failing), labels),
+        "hasFreshPresence": has_fresh_presence,
+    })
+}
+
+/// Show the errors stored on the server for a project's states. With
+/// `--wait`, wait for a new report first.
+///
+/// The errors come from 3 places: sync, after each save (code that does not
+/// parse, or a component the design system does not have); a browser showing
+/// the state; and the journey worker after it builds states. All land in
+/// `stateRenderStatus`, keyed by state ID.
+async fn cmd_project_errors(
     project_ref: &str,
     state_filter: Option<&str>,
     wait: bool,
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    let client = signed_in_client()?;
-    let project = resolve_project_summary(&client, project_ref).await?;
+    let client = signed_in_client_or_exit(project_ref, json);
+    let project = resolve_project_or_exit(&client, project_ref, json).await;
+
+    let chosen: Option<(String, Option<StateLabel>)> = match state_filter {
+        None => None,
+        Some(wanted) => match choose_state(&client, &project, wanted).await {
+            StateChoice::Found(label) => Some((label.id.clone(), Some(label))),
+            StateChoice::Unchecked(id) => Some((id, None)),
+            StateChoice::Ambiguous(matches) => {
+                let message = ambiguous_state_text(wanted, &matches);
+                if json {
+                    let states: Vec<_> = matches
+                        .iter()
+                        .map(|l| serde_json::json!({ "id": l.id, "slug": l.slug, "name": l.name }))
+                        .collect();
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "project": project_ref,
+                            "projectId": project.id,
+                            "outcome": "state_ambiguous",
+                            "state": wanted,
+                            "matches": states,
+                            "message": message,
+                        })
+                    );
+                } else {
+                    eprintln!("{message}");
+                }
+                std::process::exit(ErrorsExit::NotFound.code());
+            }
+            StateChoice::NotFound => {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "project": project_ref,
+                            "projectId": project.id,
+                            "outcome": "state_not_found",
+                            "state": wanted,
+                        })
+                    );
+                } else {
+                    eprintln!(
+                        "Project {project_ref} has no state called `{wanted}`. Give the \
+                         state's name, its slug in `_order.json`, or its ID."
+                    );
+                }
+                std::process::exit(ErrorsExit::NotFound.code());
+            }
+        },
+    };
+    let state_id = chosen.as_ref().map(|(id, _)| id.as_str());
+    let chosen_labels: Option<Vec<StateLabel>> =
+        chosen.as_ref().and_then(|(_, l)| l.clone()).map(|l| vec![l]);
 
     if !wait {
-        // One-shot snapshot.
         let list = client
             .list_state_render_status_for_project(&project.id, None)
             .await?;
+        let failing = rows_with_errors(&list.rows, state_id);
+        let labels = match &chosen_labels {
+            Some(l) => Some(l.clone()),
+            None if !failing.is_empty() || (json && !list.rows.is_empty()) => {
+                load_state_labels(&client, &project).await
+            }
+            None => None,
+        };
+        let exit = stored_errors_exit(&failing);
         if json {
-            // `list.has_fresh_presence` is always false now, since
-            // listForProject is presence-free. Read the real flag from the
-            // dedicated query so the documented `--json` contract stays
-            // accurate. This is one extra cheap query on an explicit user
-            // command rather than in a hot loop.
+            // `listForProject` no longer reports presence, so read it from
+            // its own query to keep `hasFreshPresence` accurate.
             let has_fresh_presence = client
                 .project_has_fresh_presence(&project.id)
                 .await
                 .unwrap_or(false);
-            let rows: Vec<_> = list
-                .rows
-                .iter()
-                .filter(|r| state_filter.is_none_or(|s| r.state_id == s))
-                .map(|r| {
-                    serde_json::json!({
-                        "stateId": r.state_id,
-                        "parseError": r.parse_error.as_ref().map(|e| serde_json::json!({
-                            "message": e.message,
-                            "line": e.line,
-                            "column": e.column,
-                        })),
-                        "runtimeError": r.runtime_error.as_ref().map(|e| serde_json::json!({
-                            "message": e.message,
-                            "hintTitle": e.hint_title,
-                            "hintSuggestion": e.hint_suggestion,
-                            "offendingComponent": e.offending_component,
-                        })),
-                        "reportedAt": r.reported_at,
-                    })
-                })
-                .collect();
-            let payload = serde_json::json!({
-                "projectId": project.id,
-                "rows": rows,
-                "hasFreshPresence": has_fresh_presence,
-            });
-            println!("{}", payload);
-            return Ok(());
+            println!(
+                "{}",
+                project_errors_record(
+                    &project.id,
+                    state_filter,
+                    &list.rows,
+                    state_id,
+                    labels.as_deref(),
+                    has_fresh_presence,
+                )
+            );
+        } else if failing.is_empty() {
+            match &chosen {
+                Some((id, _)) => println!(
+                    "{} has no stored errors.",
+                    state_label_text(id, labels.as_deref())
+                ),
+                None => println!(
+                    "No stored errors for this project. Errors are stored when sync saves a \
+                     state, when a browser shows it, or when an agent builds it. To render \
+                     every state now, run `statecraft project check {project_ref}`."
+                ),
+            }
+        } else {
+            print!("{}", stored_errors_text(&failing, labels.as_deref(), now_ms(), ""));
+            let n = failing.len();
+            println!(
+                "\n{n} {} stored errors.",
+                if n == 1 { "state has" } else { "states have" }
+            );
         }
-        print_project_status_snapshot(&list, state_filter);
+        if exit != ErrorsExit::Clean {
+            std::process::exit(exit.code());
+        }
         return Ok(());
     }
 
     let config = wait::WaitConfig::for_passive_status(parse_timeout_flag(timeout_secs));
     let stream_to_stderr = !json && is_tty();
-    let project_id_for_emit = project.id.clone();
-    let outcome = wait::wait_for_project_render(
-        &client,
-        &project.id,
-        state_filter,
-        config,
-        |event| {
-            if !stream_to_stderr {
-                return;
-            }
-            match event {
-                wait::ProjectWaitEvent::WaitingForFreshSignal => {
-                    eprintln!("→ waiting for daemon or browser to surface state-render signal…");
-                }
-                wait::ProjectWaitEvent::StateOk(label) => {
-                    eprintln!("✓ {label}: clean");
-                }
-                wait::ProjectWaitEvent::StateFailed(f) => {
-                    eprintln!("✗ state `{}`: failed", f.state_id);
-                    if let Some(msg) = &f.parse_error {
-                        eprintln!("  parse: {msg}");
-                    }
-                    if let Some(rt) = &f.runtime_error {
-                        eprintln!("  runtime: {}", rt.message);
-                    }
-                }
-            }
-        },
-    )
+    let outcome = wait::wait_for_project_render(&client, &project.id, state_id, config, |event| {
+        let wait::ProjectWaitEvent::WaitingForFreshSignal = event;
+        if stream_to_stderr {
+            eprintln!("Waiting for a new report from sync, a browser or an agent…");
+        }
+    })
     .await?;
 
     match outcome {
@@ -5157,84 +6058,73 @@ async fn cmd_project_status(
                 println!(
                     "{}",
                     serde_json::json!({
-                        "projectId": project_id_for_emit,
+                        "projectId": project.id,
                         "outcome": "ok",
                         "state": state_filter,
                     })
                 );
+            } else {
+                println!("The new report has no errors.");
             }
-            std::process::exit(0);
+            std::process::exit(ErrorsExit::Clean.code());
         }
         wait::ProjectRenderOutcome::Failed(f) => {
+            let labels = match &chosen_labels {
+                Some(l) => Some(l.clone()),
+                None => load_state_labels(&client, &project).await,
+            };
             if json {
-                let payload = serde_json::json!({
-                    "projectId": project_id_for_emit,
-                    "outcome": "failed",
-                    "stateId": f.state_id,
-                    "parseError": f.parse_error,
-                    "runtimeError": f.runtime_error.as_ref().map(|e| serde_json::json!({
-                        "message": e.message,
-                        "hintTitle": e.hint_title,
-                    })),
-                });
-                println!("{}", payload);
-            } else if !stream_to_stderr {
-                println!("state `{}`: failed.", f.state_id);
+                let label = labels
+                    .as_deref()
+                    .and_then(|l| l.iter().find(|l| l.id == f.state_id));
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "projectId": project.id,
+                        "outcome": "failed",
+                        "stateId": f.state_id,
+                        "stateName": label.map(|l| l.display()),
+                        "parseError": f.parse_error,
+                        "runtimeError": f.runtime_error.as_ref().map(|e| serde_json::json!({
+                            "message": e.message,
+                            "hintTitle": e.hint_title,
+                        })),
+                    })
+                );
+            } else {
+                println!("{}", state_label_text(&f.state_id, labels.as_deref()));
                 if let Some(msg) = &f.parse_error {
-                    println!("  parse: {msg}");
+                    println!("  Code error: {msg}");
                 }
                 if let Some(rt) = &f.runtime_error {
-                    println!("  runtime: {}", rt.message);
+                    println!("  Render error: {}", rt.message);
                 }
             }
-            std::process::exit(1);
+            std::process::exit(ErrorsExit::HasErrors.code());
         }
         wait::ProjectRenderOutcome::Timeout => {
             if json {
                 println!(
                     "{}",
                     serde_json::json!({
-                        "projectId": project_id_for_emit,
+                        "projectId": project.id,
                         "outcome": "timeout",
                     })
                 );
             } else {
                 eprintln!(
-                    "Timed out waiting for state-render signal on project `{}`. \
-                     `--wait` blocks for a FRESH report, so a project nobody has \
-                     edited produces nothing to wait for.\n\
+                    "Timed out. No new report arrived for {project_ref}. `--wait` waits for a \
+                     new report, so it times out when nobody is editing the project.\n\
                      \n\
-                     The static check is in `<project>/_status.md` regardless — the \
-                     daemon rewrites it after every save. To render every state \
-                     headlessly and see what throws, run `statecraft project check {}`. \
-                     To make this verb report, open the project in a browser or save a \
-                     state file to nudge the daemon.",
-                    project_ref,
-                    project_ref,
+                     To see the errors stored now, run `statecraft project errors {project_ref}`. \
+                     To render every state now, run `statecraft project check {project_ref}`."
                 );
             }
-            std::process::exit(124);
+            std::process::exit(ErrorsExit::TimedOut.code());
         }
     }
 }
 
-/// Render every state of a project against its design system's locally built
-/// bundle and report the ones that throw (issue #285).
-///
-/// Reads the project's states off the sync folder, finds the design system's
-/// locally built bundle, and renders each state through the same harness the
-/// import agents use. Reports per state.
-///
-/// Deliberately on demand rather than on a loop. The audience is agents: a
-/// person editing a state has the canvas open and can see the frame, so the
-/// gap this closes is only ever an agent's. Running it on every save would
-/// spawn a process per cycle to answer a question nobody asked.
-///
-/// Exit codes, matching the `ProjectCmd::Check` help: 0 = every state
-/// rendered, 1 = at least one did not, 2 = the check could not run, 3 =
-/// project not found. Every non-zero path emits the documented `--json`
-/// shape, because a consumer that gets a bare anyhow message for one class of
-/// failure and JSON for another has to parse both.
 /// Said with every `project check` result. The check renders in Node, which can
 /// load things a browser cannot, so a pass here does not prove the canvas
 /// renders.
@@ -5244,11 +6134,14 @@ const PROJECT_CHECK_NODE_ONLY: &str = "This check renders in Node, not a browser
 
 /// The `project check --json` record. `renderedIn` and `note` say the render
 /// ran in Node, so a reader does not take `ok` as proof the canvas renders.
+/// `storedErrors` holds the errors `project errors` shows, or null when they
+/// could not be read.
 fn project_check_record(
     project_ref: &str,
     project_id: &str,
     design_system: &str,
     report: &statecraft_sync_core::render_check::RenderReport,
+    stored_errors: serde_json::Value,
 ) -> serde_json::Value {
     serde_json::json!({
         "project": project_ref,
@@ -5272,82 +6165,136 @@ fn project_check_record(
                 "module": e.module,
             })),
         })).collect::<Vec<_>>(),
+        "storedErrors": stored_errors,
     })
 }
 
+/// The `project check --json` record when the states could not be rendered.
+fn project_check_unavailable_record(
+    project_ref: &str,
+    project_id: &str,
+    reason: &str,
+    stored_errors: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "projectId": project_id,
+        "outcome": "unavailable",
+        "reason": reason,
+        "storedErrors": stored_errors,
+    })
+}
+
+/// The stored-errors part of `project check`'s text output. Empty when they
+/// could not be read, because a note about that already went to stderr.
+fn project_check_stored_text(
+    stored: Option<&[StateRenderStatusRow]>,
+    labels: Option<&[StateLabel]>,
+    now_ms: f64,
+) -> String {
+    match stored {
+        None => String::new(),
+        Some([]) => "No errors stored on the server.\n".to_string(),
+        Some(rows) => format!(
+            "Errors stored on the server, from sync, a browser or an agent:\n{}",
+            stored_errors_text(rows, labels, now_ms, "  ")
+        ),
+    }
+}
+
+/// Render every state of a project against its design system's locally built
+/// bundle and report the ones that throw. Also show the errors stored on the
+/// server, which is what `project errors` shows.
+///
+/// Reads the project's states off the sync folder, finds the design system's
+/// locally built bundle, and renders each state through the same harness the
+/// import agents use. Reports per state.
+///
+/// Deliberately on demand rather than on a loop. The audience is agents: a
+/// person editing a state has the canvas open and can see the frame, so the
+/// gap this closes is only ever an agent's. Running it on every save would
+/// spawn a process per cycle to answer a question nobody asked.
+///
+/// Exit codes, matching the `ProjectCmd::Check` help: 0 = every state
+/// rendered, 1 = at least one did not, 2 = the states could not be rendered,
+/// 3 = project not found. Stored errors never change the exit code: a browser
+/// error stays stored until a browser renders the state again, so it can be
+/// older than the code just rendered. Every non-zero path emits the
+/// documented `--json` shape, because a consumer that gets a bare anyhow
+/// message for one class of failure and JSON for another has to parse both.
 async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
     use statecraft_sync_core::render_check::{self, Outcome, StateToCheck};
 
-    // Every failure below reports through one of these two, so a `--json`
-    // consumer gets the same shape whatever went wrong. An `anyhow` bail here
-    // would exit 1 — which this command defines as "a state did not render" —
-    // and print no JSON at all.
-    let unavailable_for = |project_id: Option<&str>, reason: String| -> ! {
+    let client = signed_in_client_or_exit(project_ref, json);
+    let project = resolve_project_or_exit(&client, project_ref, json).await;
+
+    // Read first, so they are shown even when the render cannot run.
+    let stored: Option<Vec<StateRenderStatusRow>> = match client
+        .list_state_render_status_for_project(&project.id, None)
+        .await
+    {
+        Ok(list) => Some(rows_with_errors(&list.rows, None)),
+        Err(err) => {
+            if !json {
+                eprintln!("Could not read the errors stored on the server: {err:#}");
+            }
+            None
+        }
+    };
+    let stored_labels = match &stored {
+        Some(rows) if !rows.is_empty() => load_state_labels(&client, &project).await,
+        _ => None,
+    };
+    let stored_json = stored_errors_json(stored.as_deref(), stored_labels.as_deref());
+
+    // Every failure below reports through this, so a `--json` consumer gets
+    // the same shape whatever went wrong. An `anyhow` bail here would exit 1
+    // — which this command defines as "a state did not render" — and print no
+    // JSON at all.
+    let unavailable = |reason: String| -> ! {
         if json {
             println!(
                 "{}",
-                serde_json::json!({
-                    "project": project_ref,
-                    "projectId": project_id,
-                    "outcome": "unavailable",
-                    "reason": reason,
-                })
+                project_check_unavailable_record(project_ref, &project.id, &reason, stored_json.clone())
             );
         } else {
-            eprintln!("Could not run the render check: {reason}");
+            print!(
+                "{}",
+                project_check_stored_text(stored.as_deref(), stored_labels.as_deref(), now_ms())
+            );
+            eprintln!("Could not render the states: {reason}");
         }
-        std::process::exit(2);
-    };
-    let unavailable = |reason: String| -> ! { unavailable_for(None, reason) };
-
-    let client = signed_in_client()?;
-    let project = match resolve_project_summary(&client, project_ref).await {
-        Ok(p) => p,
-        Err(err) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "project": project_ref,
-                        "outcome": "not_found",
-                        "reason": err.to_string(),
-                    })
-                );
-            } else {
-                eprintln!("{err}");
-            }
-            std::process::exit(3);
-        }
+        std::process::exit(PROJECT_CHECK_UNAVAILABLE);
     };
 
     let Some(folder) = statecraft_sync_core::settings::load_sync_folder() else {
         unavailable(
-            "no sync folder is configured. Run `statecraft sync <folder>` first — the check \
-             reads the states from disk."
+            "no sync folder is set up. Run `statecraft sync <folder>` first. The check \
+             reads the states from that folder."
                 .to_string(),
         )
     };
-    let project_folder = folder.join(&project.workspace_slug).join(&project.slug);
-    if !project_folder.exists() {
+    let Some(project_folder) =
+        statecraft_sync_core::folder_links::find_project_folder(&folder, &project.id)
+    else {
         unavailable(format!(
-            "project folder {} not found. Run `statecraft sync` and let the project \
-             materialise first.",
-            project_folder.display()
+            "{project_ref} has no folder in {}. Run `statecraft sync` and wait for the project \
+             to appear there.",
+            folder.display()
         ))
-    }
+    };
 
     // `read_states_on_disk` answers `Ok(vec![])` for an unreadable `_order.json`,
     // which is the right answer for the `_status.md` writer and exactly the
     // wrong one here: an empty slice short-circuits to `ok: true`, so a project
     // folder that never finished materialising would report "0 state(s)
-    // rendered" and exit 0 — the silent green this command exists to remove.
-    // The order file is the list of states, so without it there is no question
-    // to answer, and that is `unavailable`, not a pass.
+    // rendered" and exit 0. The order file is the list of states, so without
+    // it there is no question to answer, and that is `unavailable`, not a pass.
     let order_path = project_folder.join("states").join("_order.json");
     if !order_path.exists() {
         unavailable(format!(
-            "{} not found, so the project's states could not be listed. Run \
-             `statecraft sync` and let the project materialise first.",
+            "{} does not exist, so the project's states could not be listed. Run \
+             `statecraft sync` and wait for the project to appear.",
             order_path.display()
         ))
     }
@@ -5367,11 +6314,11 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
             Ok(slug) => slug,
             // "which design system?" is a precondition of the check, not a
             // verdict on a state, so it is `unavailable` like the rest.
-            Err(err) => unavailable_for(Some(&project.id), format!("{err:#}")),
+            Err(err) => unavailable(format!("{err:#}")),
         };
     let bundle = match render_check::bundle_source::locate(&project.workspace_id, &ds_slug) {
         Ok(b) => b,
-        Err(reason) => unavailable_for(Some(&project.id), reason),
+        Err(reason) => unavailable(reason),
     };
 
     let states: Vec<StateToCheck> = on_disk
@@ -5385,7 +6332,7 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
 
     if !json {
         eprintln!(
-            "→ rendering {} state(s) in Node against {}…",
+            "Rendering {} state(s) in Node with {}…",
             states.len(),
             bundle.bundle_js.display()
         );
@@ -5393,13 +6340,13 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
 
     let report = match render_check::check_states(&framework, &bundle.bundle_js, &states).await {
         Outcome::Ok(report) => report,
-        Outcome::Unavailable { reason } => unavailable_for(Some(&project.id), reason),
+        Outcome::Unavailable { reason } => unavailable(reason),
     };
 
     if json {
         println!(
             "{}",
-            project_check_record(project_ref, &project.id, &bundle.slug, &report)
+            project_check_record(project_ref, &project.id, &bundle.slug, &report, stored_json.clone())
         );
     } else {
         // A bundle that will not load fans one cause out to every state, so it
@@ -5433,6 +6380,11 @@ async fn cmd_project_check(project_ref: &str, json: bool) -> Result<()> {
             println!("\n{failed} of {} state(s) failed to render in Node.", report.results.len());
         }
         println!("{PROJECT_CHECK_NODE_ONLY}");
+        let stored_text =
+            project_check_stored_text(stored.as_deref(), stored_labels.as_deref(), now_ms());
+        if !stored_text.is_empty() {
+            print!("\n{stored_text}");
+        }
     }
 
     if report.ok {
@@ -5479,38 +6431,58 @@ async fn resolve_project_design_system_slug(
         })
 }
 
-/// Force-push a project's local sync-folder state to the server. Recovery for a
-/// local doc that is ahead of Convex, most often after a burst of state edits
-/// whose merged update exceeded the per-write size limit and was dropped before
-/// the daemon learned to split it (see `SyncEngine::flush_pending`).
-///
-/// Spins a one-shot `SyncEngine`. `start` hydrates the doc from Convex, then
-/// reconciles newer local disk files on top (local wins, #189), so the doc
-/// becomes server history plus local edits. `push_full_state` then appends the
-/// whole doc as one idempotent CRDT update, bringing Convex level. Stops the
-/// engine before returning so the CLI process exits cleanly. Safe to re-run,
-/// and safe to run while the tray daemon is also watching the folder (both
-/// append CRDT-mergeable updates under the same session id).
+/// Send a project's edited files to the server now, and write the app's changes
+/// to the files. Says why if an edit cannot be sent. Safe to run again, and
+/// while the Mac app is syncing the same folder.
 async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
+    let mut project_id = None;
+    let result = project_resync(project_ref, json, &mut project_id).await;
+    if let (true, Err(err)) = (json, &result) {
+        println!("{}", project_resync_failed_record(project_ref, project_id.as_deref(), err));
+    }
+    result
+}
+
+/// The `project resync --json` record when the resync failed. `project_id` is
+/// `None` when the project could not be found.
+fn project_resync_failed_record(
+    project_ref: &str,
+    project_id: Option<&str>,
+    err: &anyhow::Error,
+) -> serde_json::Value {
+    serde_json::json!({
+        "project": project_ref,
+        "projectId": project_id,
+        "outcome": "failed",
+        "reason": format!("{err:#}"),
+    })
+}
+
+async fn project_resync(project_ref: &str, json: bool, project_id: &mut Option<String>) -> Result<()> {
     let client = signed_in_client()?;
     let project = resolve_project_summary(&client, project_ref).await?;
+    *project_id = Some(project.id.clone());
 
     let folder = statecraft_sync_core::settings::load_sync_folder().context(
         "No sync folder configured. Run `statecraft sync <folder>` first so there are \
          local files to push.",
     )?;
-    let project_folder = folder.join(&project.workspace_slug).join(&project.slug);
-    if !project_folder.exists() {
+    // Opening the links also checks that the sync folder is the same one.
+    let server_id = client.server_id().await?;
+    drop(statecraft_sync_core::folder_links::FolderLinks::open(&folder, &server_id)?);
+    let Some(project_folder) =
+        statecraft_sync_core::folder_links::find_project_folder(&folder, &project.id)
+    else {
         bail!(
-            "Project folder {} not found — nothing local to resync. Run \
-             `statecraft sync` and let the project materialise first.",
-            project_folder.display()
+            "{project_ref} has no folder in {}, so there is nothing to send. Run \
+             `statecraft sync` and wait for the project to appear there.",
+            folder.display()
         );
-    }
+    };
 
     let session_id = session::load_or_create()?;
     if !json {
-        eprintln!("→ hydrating {project_ref} and reconciling local files…");
+        eprintln!("→ comparing {project_ref} with its files…");
     }
     let engine = SyncEngine::start(
         project.id.clone(),
@@ -5521,68 +6493,35 @@ async fn cmd_project_resync(project_ref: &str, json: bool) -> Result<()> {
     .await
     .context("starting one-shot sync engine for resync")?;
 
-    let push_result = engine.push_full_state().await;
-    // Always stop the engine's background loops before returning, even if the
-    // push failed, so the process doesn't leave them running.
+    let pass = engine.sync_files().await;
+    let failed = engine.send_failures() > 0;
+    // Stop the engine before returning, so the process can end.
     engine.stop().await;
-    push_result.context("pushing local doc state to the server")?;
+    pass.context("writing the project's files")?;
+    if failed {
+        bail!(
+            "Some edits in {project_ref} could not be sent. They are still in the files. The \
+             reason is in the log above."
+        );
+    }
 
     if json {
         println!(
             "{}",
             serde_json::json!({
+                "project": project_ref,
                 "projectId": project.id,
                 "outcome": "resynced",
             })
         );
     } else {
-        println!("✓ Resynced {project_ref} — local state pushed to the server.");
+        println!("✓ {project_ref} and its files match.");
     }
     Ok(())
 }
 
-fn print_project_status_snapshot(
-    list: &statecraft_sync_core::convex_client::StateRenderStatusList,
-    state_filter: Option<&str>,
-) {
-    let mut any_errors = false;
-    for row in &list.rows {
-        if let Some(target) = state_filter {
-            if row.state_id != target {
-                continue;
-            }
-        }
-        if row.parse_error.is_none() && row.runtime_error.is_none() {
-            continue;
-        }
-        any_errors = true;
-        println!("state `{}`:", row.state_id);
-        if let Some(p) = &row.parse_error {
-            println!("  parse: {}", p.message);
-        }
-        if let Some(rt) = &row.runtime_error {
-            println!("  runtime: {}", rt.message);
-            if let Some(h) = &rt.hint_title {
-                println!("    {h}");
-            }
-        }
-    }
-    if !any_errors {
-        if let Some(state) = state_filter {
-            println!("state `{state}`: no errors observed.");
-        } else if list.rows.is_empty() {
-            println!(
-                "No state-render rows observed yet. Open the project in the editor or \
-                 save a state file to surface daemon-side parse status."
-            );
-        } else {
-            println!("All observed states are clean ({} rows).", list.rows.len());
-        }
-    }
-}
-
 struct DsCreateArgs {
-    workspace: String,
+    workspace: Option<String>,
     name: String,
     framework: Option<String>,
     from: DsTemplateArg,
@@ -5635,7 +6574,7 @@ async fn cmd_design_system_create(args: DsCreateArgs) -> Result<()> {
     };
 
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, &args.workspace).await?;
+    let ws = resolve_workspace_for_create(&client, args.workspace.as_deref()).await?;
     // Only send framework to Convex when it isn't the implicit React
     // default — matches the pattern used by init-live (see
     // `daemon/core/src/live_source/init.rs` `framework_for_convex`).
@@ -5795,6 +6734,88 @@ async fn cmd_design_system_connect(
         ),
     }
     Ok(())
+}
+
+/// Long help for `statecraft component`. [`with_team_help`] adds a sentence
+/// on a team server.
+const COMPONENT_HELP: &str = "\
+Change a design system's components by drawing them on the canvas.
+
+A pending edit is a project for 1 component. Its states show how the component
+should look, which can differ from its code. Live is the design system as last
+published from its code.
+
+1. Run `component edit <design-system> <component>`. It makes the project and
+   prints its folder. The folder holds `_component.json`, which names the
+   component's source file. A new project has no states.
+2. Write the states as `states/*.jsx`, or `states/*.vue` for a Vue design
+   system.
+3. Hand off the change in 1 of 3 ways:
+   - Run `statecraft export <workspace>/<component-project> --repo <owner/name>`.
+     This opens a pull request.
+   - Hand off in the editor. For a design system from GitHub or GitLab, this
+     opens a pull request. For one added from a folder, it writes into that
+     folder.
+   - Ask your coding agent. It lists pending edits with the
+     `list_pending_component_edits` tool, changes the files and publishes
+     with `publish_local_design_system`.
+4. End the pending edit when the change is merged and published. Handing off
+   does not end it. A CI job ends every pending edit in the design system
+   with `design-system publish --clear-pending-edits`. Or end 1 by hand with
+   `component revert`.
+
+`component list` shows which components have pending edits, and whether the
+design system's preview includes them.
+
+If this computer rebuilds the design system on save (added with
+`design-system add`), you can also change the component's code directly. Each
+rebuild changes Live.
+
+EXAMPLES:
+
+  statecraft component list acme/bazaar-ui
+  statecraft component edit acme/bazaar-ui Button
+  statecraft component edit acme/bazaar-ui Button --source src/ui/Button.tsx
+  statecraft component revert acme/bazaar-ui Button
+";
+
+/// Long help for `statecraft component revert`. [`with_team_help`] adds a
+/// sentence on a team server.
+const COMPONENT_REVERT_HELP: &str = "\
+Delete a component's pending edit.
+
+This deletes its project, states, saved versions and comments, and cannot be
+undone. If it was the last pending edit, the design system's preview is also
+deleted. Runs that use the project are stopped.
+
+Asks you to confirm first. Pass --yes to skip the question.";
+
+/// Added on a team server, where pending edits are shared. Local mode has 1
+/// person, so the editor leaves the same sentence out there.
+const TEAM_PENDING_EDITS_NOTE: &str = "Everyone in the workspace sees pending edits.";
+
+/// The CLI with the sentences that only hold on a team server. Help is
+/// written for Local mode, which this computer uses unless it has signed in
+/// to a team server.
+fn with_team_help(cli: clap::Command, team: bool) -> clap::Command {
+    if !team {
+        return cli;
+    }
+    let group = COMPONENT_HELP.replace(
+        "Each\nrebuild changes Live.",
+        "Each\nrebuild changes Live for everyone in the workspace.",
+    );
+    let group = group.replace(
+        "published from its code.\n",
+        &format!("published from its code. {TEAM_PENDING_EDITS_NOTE}\n"),
+    );
+    let revert = COMPONENT_REVERT_HELP.replace(
+        "cannot be\nundone.",
+        "cannot be\nundone. This deletes it for everyone in the workspace.",
+    );
+    cli.mut_subcommand("component", |c| {
+        c.long_about(group).mut_subcommand("revert", |r| r.long_about(revert))
+    })
 }
 
 /// A component a design system declares in its YAML. Several catalog entries
@@ -6027,12 +7048,40 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
     let client = signed_in_client()?;
     let (ws_slug, ds) = resolve_design_system(&client, ds_ref).await?;
     let edits = client.list_component_edits(&ds.id).await?;
+    let preview = client.preview_status_for_design_system(&ds.id).await?;
     let declared = declared_components(&ds.yaml);
     let rows = component_list_rows(&declared, &edits);
 
     if json {
-        let rows: Vec<_> = rows
-            .iter()
+        println!("{}", serde_json::to_string_pretty(&component_list_json(&rows, &preview))?);
+        return Ok(());
+    }
+
+    let team = !client.local_single_user().await?;
+    for line in component_list_text(&format!("{ws_slug}/{}", ds.slug), &rows, &preview, team, now_ms()) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// Whether the preview includes this row's pending edit. The preview records
+/// each edit by its key, as the editor's "In preview" tag reads it.
+fn row_in_preview(row: &ComponentListRow<'_>, preview: &PreviewStatus) -> bool {
+    match (row.edit, &preview.preview) {
+        (Some(edit), Some(built)) => built.covered_components.contains(&edit.component_name),
+        _ => false,
+    }
+}
+
+/// `component list --json`: 1 record for each row. `preview` repeats on each
+/// record, so the output stays a list.
+fn component_list_json(rows: &[ComponentListRow<'_>], preview: &PreviewStatus) -> serde_json::Value {
+    let preview_json = serde_json::json!({
+        "builtAt": preview.preview.as_ref().map(|p| p.built_at),
+        "building": preview.active_run.is_some(),
+    });
+    serde_json::Value::Array(
+        rows.iter()
             .map(|r| {
                 serde_json::json!({
                     "component": r.component.map_or_else(
@@ -6045,20 +7094,30 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
                     "editKey": r.edit.map(|e| e.component_name.clone()),
                     "projectSlug": r.edit.map(|e| e.project_slug.clone()),
                     "sourcePath": r.edit.map(|e| e.component_source_path.clone()),
+                    "inPreview": row_in_preview(r, preview),
+                    "preview": preview_json.clone(),
                 })
             })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&rows)?);
-        return Ok(());
-    }
+            .collect(),
+    )
+}
 
-    if declared.is_empty() && edits.is_empty() {
-        println!(
-            "'{}/{}' declares no components, so there is nothing to edit. Add a \
-             `components:` block to its YAML first.",
-            ws_slug, ds.slug
-        );
-        return Ok(());
+/// The lines `component list` prints. `team` adds the sentence that only
+/// holds on a team server. `now_ms` dates the preview.
+fn component_list_text(
+    ds_label: &str,
+    rows: &[ComponentListRow<'_>],
+    preview: &PreviewStatus,
+    team: bool,
+    now_ms: f64,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if rows.is_empty() {
+        lines.push(format!(
+            "'{ds_label}' declares no components, so there is nothing to edit. Add a \
+             `components:` block to its YAML first."
+        ));
+        return lines;
     }
 
     let shown: Vec<String> = rows
@@ -6070,6 +7129,9 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
         })
         .collect();
     let width = shown.iter().map(|s| s.chars().count()).max().unwrap_or(12);
+    // As in the editor, a row says whether the preview includes it only when
+    // there is a preview.
+    let preview_width = "waiting for preview".len();
     for (r, name) in rows.iter().zip(&shown) {
         let note = match (r.component, r.edit) {
             (None, Some(_)) => "  not in the YAML any more".to_string(),
@@ -6078,30 +7140,59 @@ async fn cmd_component_list(ds_ref: &str, json: bool) -> Result<()> {
             }
             _ => String::new(),
         };
-        match r.edit {
-            Some(edit) => println!(
-                "{:<width$}  pending edit  {}  ({}){note}",
-                name,
-                edit.project_slug,
-                if edit.component_source_path.is_empty() {
-                    "source file not recorded"
-                } else {
-                    edit.component_source_path.as_str()
-                },
-                width = width
-            ),
-            None => println!("{:<width$}  live", name, width = width),
+        let Some(edit) = r.edit else {
+            lines.push(format!("{name:<width$}  live"));
+            continue;
+        };
+        let in_preview = match &preview.preview {
+            None => String::new(),
+            Some(_) if row_in_preview(r, preview) => format!("{:<preview_width$}  ", "in preview"),
+            Some(_) => format!("{:<preview_width$}  ", "waiting for preview"),
+        };
+        let source = if edit.component_source_path.is_empty() {
+            "source file not recorded"
+        } else {
+            edit.component_source_path.as_str()
+        };
+        lines.push(format!(
+            "{name:<width$}  pending edit  {in_preview}{}  ({source}){note}",
+            edit.project_slug
+        ));
+    }
+
+    let pending = rows.iter().filter(|r| r.edit.is_some()).count();
+    if pending > 0 {
+        lines.push(String::new());
+        lines.push(format!(
+            "{pending} pending edit{}. {} not in the code yet.{}",
+            if pending == 1 { "" } else { "s" },
+            if pending == 1 { "It is" } else { "They are" },
+            if team { " Everyone in this workspace sees them." } else { "" },
+        ));
+    }
+    match &preview.preview {
+        Some(built) => {
+            lines.push(format!(
+                "Preview built {}. It shows the pending edits as they were then.",
+                format_age_ms(now_ms - built.built_at)
+            ));
         }
+        None if pending > 0 => lines.push("No preview built. Build one in the editor.".to_string()),
+        None => {}
     }
-    if !edits.is_empty() {
-        println!(
-            "\n{} pending edit{} — shared with everyone in this workspace, and not in \
-             the repo until a handoff lands.",
-            edits.len(),
-            if edits.len() == 1 { "" } else { "s" }
-        );
+    if preview.active_run.is_some() {
+        lines.push("A new preview is being built.".to_string());
     }
-    Ok(())
+    lines
+}
+
+/// What `component edit` says when it cannot use the sync folder.
+fn sync_folder_unusable_message(err: &anyhow::Error) -> String {
+    format!(
+        "Cannot use your sync folder: {err:#}. No pending edit was made. If the folder is on a \
+         drive, connect the drive and try again. Or choose a sync folder with \
+         `statecraft config set sync-folder <folder>`."
+    )
 }
 
 /// What to say when the server would not change an existing edit's source
@@ -6167,6 +7258,16 @@ async fn cmd_component_edit(
     let repo_root = resolve_local_checkout(&ds, repo)?;
     let source_path = locate_component_source(&repo_root, component, source)?;
 
+    // Check the sync folder before the server makes anything, so a missing
+    // folder or marker leaves nothing behind.
+    let sync_root = statecraft_sync_core::settings::load_sync_folder();
+    if let Some(root) = &sync_root {
+        let server_id = client.server_id().await?;
+        if let Err(err) = statecraft_sync_core::folder_links::FolderLinks::open(root, &server_id) {
+            bail!("{}", sync_folder_unusable_message(&err));
+        }
+    }
+
     // The first call never asks to replace the stored path, so a first edit
     // works on a server that does not know `replaceSourcePath`.
     let mut created = client
@@ -6191,18 +7292,29 @@ async fn cmd_component_edit(
     // 3-15 minutes in trial runs, which is unusable for a verb whose entire
     // output is a folder you're about to work in. The daemon adopts what it
     // finds; nothing here writes content it owns.
-    if let Some(sync_root) = statecraft_sync_core::settings::load_sync_folder() {
-        let project_folder = statecraft_sync_core::folder_claims::project_folder_path(
+    if let Some(sync_root) = sync_root {
+        let linked = link_new_project(
+            &client,
             &sync_root,
+            &ds.workspace_id,
             &ws_slug,
+            &created.project_id,
             &created.slug,
-        );
-        if let Err(e) = std::fs::create_dir_all(&project_folder) {
-            tracing::warn!(
-                "Couldn't create {}: {e:#}. The daemon will materialize it on the next pass.",
-                project_folder.display()
-            );
-        }
+        )
+        .await;
+        // The pending edit exists now. Running this command again opens it.
+        let project_folder = match linked {
+            Ok(folder) => folder,
+            Err(err) => {
+                println!(
+                    "Made the pending edit for '{component}' in project {}, but could not make its \
+                     folder: {err:#}. Sync makes the folder when it next runs, or run this \
+                     command again.",
+                    created.slug
+                );
+                return Ok(());
+            }
+        };
         if let Err(e) = statecraft_sync_core::serializer::seed_component_json(
             &project_folder,
             &ds.id,
@@ -6213,34 +7325,31 @@ async fn cmd_component_edit(
             tracing::warn!("Couldn't seed _component.json: {e:#}");
         }
         if created.already_editing {
-            println!(
-                "'{component}' is already being edited — opening that project rather than \
-                 starting a second one."
-            );
+            println!("'{component}' already has a pending edit. Opening its project.");
         }
-        println!("Component project: {}", project_folder.display());
+        println!("Project folder: {}", project_folder.display());
         let top = statecraft_sync_core::component_source::repository_root(&repo_root).unwrap_or(repo_root.clone());
-        println!("  source of truth: {}/{}", top.display(), source_path);
+        println!("Source file:    {}/{}", top.display(), source_path);
         // Framework-aware, because the daemon serializes Vue states as `.vue`
         // `<template>` source and React ones as `.jsx` — telling a Vue user to
         // write JSX sends them to a file the watcher will never adopt.
         if ds.framework.as_deref() == Some("vue") {
             println!(
-                "\nNext: have your coding agent read that file and write `states/*.vue` — one \
-                 frame per meaningful variant, each a `<template>` block. Inline per-variant \
-                 rather than declaring helpers."
+                "\nNext, read the source file and write 1 state in `states/*.vue` for each \
+                 variant, such as default, disabled and each size. Each state is a \
+                 `<template>` block. Write each variant out in full, with no shared helpers."
             );
         } else {
             println!(
-                "\nNext: have your coding agent read that file and write `states/*.jsx` — one \
-                 frame per meaningful variant. Each frame is a single expression, so inline \
-                 per-variant rather than declaring helpers."
+                "\nNext, read the source file and write 1 state in `states/*.jsx` for each \
+                 variant, such as default, disabled and each size. Each state is a single \
+                 expression, so write each variant out in full, with no shared helpers."
             );
         }
     } else {
         println!(
-            "Created the component project ({}), but no sync folder is configured on this \
-             machine, so there's nothing on disk to edit. Run `statecraft sync <folder>` first.",
+            "Made the project {}. This computer has no sync folder, so the project has no \
+             folder to edit. Run `statecraft sync <folder>` first.",
             created.slug
         );
     }
@@ -6261,20 +7370,25 @@ async fn cmd_component_revert(ds_ref: &str, component: &str, yes: bool) -> Resul
     };
     let component = component.as_str();
 
-    let prompt = format!(
-        "Revert '{component}' in {}/{} to Live? This deletes its component project — \
-         frames, saved versions and any comments — for EVERYONE in the workspace. \
-         Pending edits are shared, not personal.",
-        ws_slug, ds.slug
-    );
+    let team = !client.local_single_user().await?;
+    let prompt = revert_prompt(component, &format!("{ws_slug}/{}", ds.slug), team);
     if !confirm_destructive(&prompt, yes)? {
-        println!("Aborted. Pending edit kept.");
+        println!("Pending edit kept.");
         std::process::exit(1);
     }
 
     client.revert_component_to_live(&ds.id, component).await?;
-    println!("Reverted '{component}' to Live.");
+    println!("Deleted the pending edit for '{component}'. It shows as Live again.");
     Ok(())
+}
+
+/// The question `component revert` asks before it deletes anything.
+fn revert_prompt(component: &str, ds_label: &str, team: bool) -> String {
+    format!(
+        "Delete the pending edit for '{component}' in {ds_label}? This deletes its project, \
+         states, saved versions and comments, and cannot be undone.{}",
+        if team { " This deletes it for everyone in the workspace." } else { "" }
+    )
 }
 
 async fn cmd_preview_status(ds_ref: &str, json: bool) -> Result<()> {
@@ -6323,7 +7437,7 @@ async fn cmd_preview_status(ds_ref: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_design_system_list(workspace_ref: Option<&str>) -> Result<()> {
+async fn cmd_design_system_list(workspace_ref: Option<&str>, json: bool) -> Result<()> {
     let client = signed_in_client()?;
 
     // Build a (workspace_slug, ds_row) pairing so we can show the natural
@@ -6337,7 +7451,11 @@ async fn cmd_design_system_list(workspace_ref: Option<&str>) -> Result<()> {
     };
 
     if workspaces.is_empty() {
-        println!("No workspaces found.");
+        if json {
+            println!("[]");
+        } else {
+            println!("No workspaces found.");
+        }
         return Ok(());
     }
 
@@ -6352,16 +7470,32 @@ async fn cmd_design_system_list(workspace_ref: Option<&str>) -> Result<()> {
         }
     }
 
-    if entries.is_empty() {
-        println!(
-            "No design systems found. Use `statecraft design-system create …`, \
-             `statecraft design-system import …`, or `statecraft live register …` \
-             to add one."
-        );
+    entries.sort_by(|(a_ws, a), (b_ws, b)| a_ws.cmp(b_ws).then(a.slug.cmp(&b.slug)));
+
+    if json {
+        let rows: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|(ws_slug, ds)| {
+                serde_json::json!({
+                    "ref": format!("{}/{}", ws_slug, ds.slug),
+                    "id": ds.id,
+                    "workspace": ws_slug,
+                    "slug": ds.slug,
+                    "name": ds.name,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
         return Ok(());
     }
 
-    entries.sort_by(|(a_ws, a), (b_ws, b)| a_ws.cmp(b_ws).then(a.slug.cmp(&b.slug)));
+    if entries.is_empty() {
+        println!(
+            "No design systems found. Add one with `statecraft design-system add <folder>`, \
+             `statecraft design-system import` or `statecraft design-system create`."
+        );
+        return Ok(());
+    }
     let max_ref = entries
         .iter()
         .map(|(ws, ds)| ws.len() + 1 + ds.slug.len())
@@ -6391,28 +7525,67 @@ async fn cmd_design_system_list(workspace_ref: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a design-system reference: either a Convex id or
-/// `<ws-slug>/<ds-slug>`. Returns `(workspace_slug, ds_row)` so the
-/// caller can show the natural ref in confirmations.
+/// Resolve a design-system reference: an ID, `<workspace>/<name>`, or a bare
+/// name when the user belongs to exactly 1 workspace (see
+/// [`parse_workspace_ref`]). Returns `(workspace_slug, ds_row)` so the caller
+/// can show the full name in confirmations.
 async fn resolve_design_system(
     client: &ConvexHttpClient,
     hint: &str,
 ) -> Result<(String, DesignSystemRow)> {
-    if let Some((ws_slug, ds_slug)) = hint.split_once('/') {
-        let ws = resolve_workspace_summary(client, ws_slug).await?;
-        let row = resolve_design_system_row(client, &ws.id, ds_slug).await?;
-        return Ok((ws.slug, row));
-    }
+    let name = match parse_workspace_ref(hint) {
+        WorkspaceRef::Full { workspace, .. } => {
+            let ws = resolve_workspace_summary(client, workspace).await?;
+            let row = resolve_design_system_row(client, &ws.id, hint).await?;
+            return Ok((ws.slug, row));
+        }
+        WorkspaceRef::Bare(name) => name,
+    };
 
-    // Treat as a Convex id.
-    let row = client.get_design_system_by_id(hint).await?;
-    let workspaces = client.list_my_workspaces().await.unwrap_or_default();
-    let ws_slug = workspaces
-        .iter()
-        .find(|w| w.id == row.workspace_id)
-        .map(|w| w.slug.clone())
-        .unwrap_or_else(|| "workspace".to_string());
-    Ok((ws_slug, row))
+    let workspaces = client.list_my_workspaces().await?;
+    // An ID first. The server refuses a name as an ID, so any error falls
+    // through to the name.
+    if let Ok(row) = client.get_design_system_by_id(name).await {
+        let ws_slug = workspaces
+            .iter()
+            .find(|w| w.id == row.workspace_id)
+            .map(|w| w.slug.clone())
+            .unwrap_or_else(|| "workspace".to_string());
+        return Ok((ws_slug, row));
+    }
+    if let Some(ws) = sole_workspace(&workspaces) {
+        let row = resolve_design_system_row(client, &ws.id, name).await?;
+        return Ok((ws.slug.clone(), row));
+    }
+    let full_names = design_system_full_names(client, &workspaces, name).await;
+    Err(bare_name_error(
+        "design system",
+        name,
+        workspaces.len(),
+        &full_names,
+        "statecraft design-system list",
+    ))
+}
+
+/// `workspace/name` for every workspace that has a design system called
+/// `name`. Only for error messages, so a workspace that cannot be read is
+/// left out.
+async fn design_system_full_names(
+    client: &ConvexHttpClient,
+    workspaces: &[WorkspaceSummary],
+    name: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for ws in workspaces {
+        let rows = client
+            .list_design_systems_for_workspace(&ws.id)
+            .await
+            .unwrap_or_default();
+        if rows.iter().any(|r| r.slug == name) {
+            out.push(format!("{}/{}", ws.slug, name));
+        }
+    }
+    out
 }
 
 async fn cmd_design_system_rename(ds_ref: &str, new_name: &str) -> Result<()> {
@@ -6447,11 +7620,11 @@ async fn cmd_design_system_rm(ds_ref: &str, yes: bool) -> Result<()> {
     client.delete_design_system(&ds.id).await?;
     println!("Deleted design system {}/{}.", ws_slug, ds.slug);
     println!(
-        "Sync daemon will remove {}/_design-systems/{}.yaml on next pass.",
+        "Sync removes {}/_design-systems/{}.yaml from your sync folder the next time it runs.",
         ws_slug, ds.slug
     );
 
-    // If this DS was a registered `kind: live` source, tear down its
+    // If this DS was a registered live source, tear down its
     // per-machine registry entry too. Deleting only the Convex
     // row leaves the registration orphaned, which caused the slug divergence on
     // a later re-import (#183 Bug C). Most design systems are not live sources,
@@ -6681,6 +7854,556 @@ fn package_json_package_manager(dir: &Path) -> Option<&'static str> {
     declared_package_manager(dir, &InstallOverrides::default()).map(|(pm, _, _)| pm.as_str())
 }
 
+/// Flags for `design-system add`.
+///
+/// Holds only the settings that apply to every bundler. The settings that
+/// apply only to the built-in bundler (Tailwind, CSS engine, UnoCSS, Panda,
+/// SCSS and resolve conditions) stay on the hidden `live register`.
+#[derive(Args)]
+struct AddArgs {
+    /// The folder that holds your component library. Type `.` for the
+    /// current folder.
+    #[arg(value_name = "FOLDER")]
+    folder: PathBuf,
+    /// Use this statecraft.yaml, relative to the folder. It holds every
+    /// setting, and its `slug:` names the design system. Nothing is asked.
+    #[arg(long, value_name = "PATH")]
+    manifest: Option<PathBuf>,
+    /// Workspace, as a slug or ID. Needed only if you belong to more than 1.
+    #[arg(long, alias = "ws")]
+    workspace: Option<String>,
+    /// Short name for the design system: lower case with hyphens, 3 to 32
+    /// characters. With `--manifest`, only needed when statecraft.yaml has
+    /// no `slug:`.
+    #[arg(long)]
+    slug: Option<String>,
+    /// Display name. Defaults to the slug in title case.
+    #[arg(long, conflicts_with = "manifest")]
+    name: Option<String>,
+    /// `react` or `vue`, to match the components.
+    #[arg(long, value_parser = ["react", "vue"], conflicts_with = "manifest")]
+    framework: Option<String>,
+    /// The file that exports every component to show on the canvas,
+    /// relative to the folder.
+    #[arg(long, conflicts_with = "manifest")]
+    entry: Option<PathBuf>,
+    /// The bundler your repository uses, or `none` for Statecraft's
+    /// built-in bundler. Statecraft does not work this out for you.
+    #[arg(long, value_parser = bundler_values(), conflicts_with = "manifest")]
+    bundler: Option<String>,
+    /// The bundler's config file, relative to the folder, such as
+    /// `vite.config.ts`.
+    #[arg(long, conflicts_with = "manifest")]
+    bundler_config: Option<PathBuf>,
+    /// A file whose default export wraps every state, for example in your
+    /// theme provider. In React it renders `{children}`. In a Vue file it
+    /// renders `<slot/>`.
+    #[arg(long = "frame", conflicts_with = "manifest")]
+    frame_component: Option<PathBuf>,
+    /// A file whose default export is `(app) => void`. Statecraft calls it on
+    /// the Vue app before it mounts, for plugins such as Vuetify.
+    #[arg(long = "frame-install", conflicts_with = "manifest")]
+    frame_install: Option<PathBuf>,
+    /// Exact Vue version to build and render with, such as `3.5.13`. Only
+    /// with `--framework vue`.
+    #[arg(long = "vue-version", conflicts_with = "manifest")]
+    vue_version: Option<String>,
+    /// Folder to install packages from, relative to the folder you add.
+    #[arg(long, conflicts_with = "manifest")]
+    install_cwd: Option<String>,
+    /// Command to install packages in place of the package manager's own.
+    #[arg(long, conflicts_with = "manifest")]
+    install_command: Option<String>,
+    /// `npm`, `pnpm`, `yarn` or `bun`, optionally with `@<version>`.
+    #[arg(long, value_parser = parse_package_manager_flag, conflicts_with = "manifest")]
+    package_manager: Option<String>,
+    /// Do not install packages. Use it when you manage `node_modules`
+    /// yourself.
+    #[arg(long, conflicts_with = "manifest")]
+    skip_install: bool,
+    /// Run install scripts such as `postinstall`. Off by default.
+    #[arg(long, conflicts_with = "manifest")]
+    run_install_scripts: bool,
+    /// Command to run after the install and before the build, such as
+    /// `pnpm -r build` in a monorepo.
+    #[arg(long = "workspace-build-cmd", conflicts_with = "manifest")]
+    workspace_build_command: Option<String>,
+    /// Import alias as `name=path`. Repeat it for more.
+    #[arg(long = "alias", value_parser = parse_alias_flag, conflicts_with = "manifest")]
+    aliases: Vec<(String, String)>,
+    /// Build-time constant as `KEY=VALUE`, where VALUE is JSON. Repeat it
+    /// for more.
+    #[arg(long = "define", value_parser = parse_define_flag, conflicts_with = "manifest")]
+    defines: Vec<(String, String)>,
+    /// Replace a statecraft.yaml that is already in the folder.
+    #[arg(long, conflicts_with = "manifest")]
+    force: bool,
+    /// Wait until the first build ends.
+    ///
+    /// Exit codes: 0 the build worked, 1 the build failed, 4 someone else
+    /// published the design system while this waited, 124 the wait timed out.
+    #[arg(long)]
+    wait: bool,
+    /// Seconds to wait with `--wait`. `0` waits with no limit. Defaults to
+    /// 900.
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// Print 1 JSON record on stdout, in place of progress lines on stderr.
+    #[arg(long)]
+    json: bool,
+}
+
+/// The `--bundler` values: every bundler the build driver runs, plus `none`
+/// for the built-in bundler. Read from the build driver's own list.
+fn bundler_values() -> Vec<clap::builder::PossibleValue> {
+    use statecraft_sync_core::importer::native_build::BundlerChoice;
+    BundlerChoice::REPO_BUNDLERS
+        .iter()
+        .map(|b| b.as_str())
+        .chain(std::iter::once("none"))
+        .map(clap::builder::PossibleValue::new)
+        .collect()
+}
+
+/// The flags `design-system add` needs when it cannot ask questions and has
+/// no `--manifest`: the answers that have no blank option.
+fn add_missing_flags(args: &AddArgs) -> Vec<&'static str> {
+    use statecraft_sync_core::importer::native_build::BundlerChoice;
+    if args.manifest.is_some() {
+        return Vec::new();
+    }
+    let mut missing = Vec::new();
+    if args.slug.is_none() {
+        missing.push("--slug");
+    }
+    if args.framework.is_none() {
+        missing.push("--framework");
+    }
+    if args.entry.is_none() {
+        missing.push("--entry");
+    }
+    match args.bundler.as_deref() {
+        None => missing.push("--bundler"),
+        Some(b) => {
+            let needs_config = BundlerChoice::parse(b).is_some_and(|b| b.needs_config_file());
+            if needs_config && args.bundler_config.is_none() {
+                missing.push("--bundler-config");
+            }
+        }
+    }
+    missing
+}
+
+/// Without a terminal, `design-system add` needs `--manifest` or every
+/// required answer as a flag.
+fn check_add_can_run(args: &AddArgs, can_prompt: bool) -> Result<()> {
+    if can_prompt {
+        return Ok(());
+    }
+    let missing = add_missing_flags(args);
+    if !missing.is_empty() {
+        bail!(
+            "Give `--manifest statecraft.yaml`, or give {}. Or run this in a terminal to \
+             answer questions.",
+            missing.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The folder `design-system add` was given, as an absolute path.
+fn add_folder(folder: &Path) -> Result<PathBuf> {
+    let root = folder
+        .canonicalize()
+        .with_context(|| format!("The folder {} does not exist.", folder.display()))?;
+    if !root.is_dir() {
+        bail!("{} is not a folder.", root.display());
+    }
+    Ok(root)
+}
+
+/// The slug `design-system add --manifest` registers: `slug:` in the
+/// manifest, or `--slug` when the manifest has none. Both must agree, so the
+/// design system and its manifest never name different slugs.
+fn add_manifest_slug(manifest: &Path, slug_flag: Option<&str>) -> Result<String> {
+    let from_manifest = statecraft_sync_core::live_source::manifest::read_slug(manifest)
+        .with_context(|| format!("reading {}", manifest.display()))?;
+    let flag = slug_flag.map(str::trim).filter(|s| !s.is_empty());
+    match (from_manifest, flag) {
+        (Some(m), Some(f)) if m != f => bail!(
+            "{} has `slug: {m}`, but `--slug` says `{f}`. Leave out `--slug`, or change \
+             `slug:` in the file.",
+            manifest.display()
+        ),
+        (Some(m), _) => Ok(m),
+        (None, Some(f)) => Ok(f.to_string()),
+        (None, None) => bail!(
+            "{} has no `slug:`. Add a line such as `slug: acme-ui` to it, or give `--slug`.",
+            manifest.display()
+        ),
+    }
+}
+
+async fn cmd_design_system_add(args: AddArgs) -> Result<()> {
+    use statecraft_sync_core::live_source::init::ManifestSource;
+
+    let folder = add_folder(&args.folder)?;
+    // Decide before signing in, so a script without `--manifest` fails
+    // straight away.
+    check_add_can_run(&args, can_prompt())?;
+    mention_old_live_files();
+    let generated_path = folder.join("statecraft.yaml");
+    if args.manifest.is_none() && generated_path.exists() && !args.force {
+        bail!(
+            "{} already exists. To use it, run `statecraft design-system add {} --manifest \
+             statecraft.yaml`. To replace it, add `--force`.",
+            generated_path.display(),
+            args.folder.display()
+        );
+    }
+
+    let client = signed_in_client()?;
+    let (workspace_id, workspace_slug) =
+        resolve_workspace_with_slug(&client, args.workspace.as_deref()).await?;
+
+    let wait = args.wait;
+    let timeout = args.timeout;
+    let json = args.json;
+    let (manifest_path, slug, generated, frame_given) = match args.manifest.clone() {
+        Some(rel) => {
+            let path = absolutise_against_root(&folder, &rel);
+            let slug = add_manifest_slug(&path, args.slug.as_deref())?;
+            (path, slug, false, true)
+        }
+        None => {
+            let frame_given = args.frame_component.is_some();
+            let answers = ask_add_questions(&folder, args)?;
+            let slug = answers.slug.clone();
+            let path = statecraft_sync_core::live_source::init::write_generated_manifest(
+                &folder,
+                &slug,
+                answers.into_generate_args(&folder),
+            )?;
+            (path, slug, true, frame_given)
+        }
+    };
+
+    let outcome = init_live(InitLiveArgs {
+        client: &client,
+        workspace_id: workspace_id.clone(),
+        repo_root: folder,
+        slug,
+        manifest: ManifestSource::Existing { manifest_path },
+    })
+    .await?;
+    report_added(
+        &client,
+        &workspace_id,
+        &workspace_slug,
+        &outcome,
+        AddReport { generated, frame_given, wait, timeout, json },
+    )
+    .await
+}
+
+/// The answers `design-system add` collects on a terminal.
+#[derive(Debug, Clone)]
+struct AddAnswers {
+    slug: String,
+    name: Option<String>,
+    framework: String,
+    entry: PathBuf,
+    /// `None` for the built-in bundler.
+    bundler: Option<String>,
+    bundler_config: Option<PathBuf>,
+    frame_component: Option<PathBuf>,
+    frame_install: Option<PathBuf>,
+    vue_version: Option<String>,
+    install: statecraft_sync_core::live_source::init::InstallConfig,
+    aliases: Vec<(String, String)>,
+    defines: Vec<(String, String)>,
+    /// Tailwind, CSS engine and the rest. Asked only for the built-in
+    /// bundler, because a repo's own bundler already handles them.
+    built_in_css: Option<BuiltInCss>,
+    force: bool,
+}
+
+/// The CSS settings only the built-in bundler needs.
+#[derive(Debug, Clone, PartialEq)]
+struct BuiltInCss {
+    tailwind_mode: Option<String>,
+    tailwind_globals_css: Vec<String>,
+    tailwind_config: Option<String>,
+    css_engine: Option<String>,
+    panda_config: Option<String>,
+    css_engine_imports: Vec<String>,
+    css_engine_imports_replace_defaults: bool,
+}
+
+impl AddAnswers {
+    fn into_generate_args(
+        self,
+        folder: &Path,
+    ) -> statecraft_sync_core::live_source::init::GenerateArgs {
+        use statecraft_sync_core::live_source::init::{
+            AliasEntry, BundleConfig, DefineEntry, GenerateArgs,
+        };
+        let css = self.built_in_css.unwrap_or(BuiltInCss {
+            tailwind_mode: None,
+            tailwind_globals_css: Vec::new(),
+            tailwind_config: None,
+            css_engine: None,
+            panda_config: None,
+            css_engine_imports: Vec::new(),
+            css_engine_imports_replace_defaults: false,
+        });
+        GenerateArgs {
+            entry: absolutise_against_root(folder, &self.entry),
+            frame_component: self
+                .frame_component
+                .as_deref()
+                .map(|p| absolutise_against_root(folder, p)),
+            frame_install: self
+                .frame_install
+                .as_deref()
+                .map(|p| absolutise_against_root(folder, p)),
+            name: self.name,
+            framework: self.framework,
+            bundler: self.bundler,
+            bundler_config: self
+                .bundler_config
+                .as_deref()
+                .map(|p| absolutise_against_root(folder, p)),
+            install: self.install,
+            bundle: BundleConfig {
+                vue_version: self.vue_version,
+                aliases: self
+                    .aliases
+                    .into_iter()
+                    .map(|(name, path)| AliasEntry { name, path })
+                    .collect(),
+                defines: self
+                    .defines
+                    .into_iter()
+                    .map(|(key, value)| DefineEntry { key, value })
+                    .collect(),
+                tailwind_mode: css.tailwind_mode,
+                tailwind_globals_css: css.tailwind_globals_css,
+                tailwind_config: css.tailwind_config,
+                css_engine: css.css_engine,
+                panda_config: css.panda_config,
+                css_engine_imports: css.css_engine_imports,
+                css_engine_imports_replace_defaults: css.css_engine_imports_replace_defaults,
+                ..BundleConfig::default()
+            },
+            manifest_out: Some(folder.join("statecraft.yaml")),
+            force_overwrite: self.force,
+        }
+    }
+}
+
+/// Ask for each setting `design-system add` needs that its flags did not
+/// give. Only called on a terminal.
+fn ask_add_questions(folder: &Path, args: AddArgs) -> Result<AddAnswers> {
+    use dialoguer::{theme::ColorfulTheme, Input, Select};
+    use statecraft_sync_core::importer::native_build::BundlerChoice;
+    let theme = ColorfulTheme::default();
+    // Off a terminal, `check_add_can_run` has made sure every required
+    // answer came as a flag, so a missing answer here is a blank one.
+    let interactive = can_prompt();
+
+    let text = |prompt: &str, given: Option<String>, optional: bool| -> Result<Option<String>> {
+        if let Some(v) = given {
+            return Ok(Some(v));
+        }
+        if !interactive {
+            if optional {
+                return Ok(None);
+            }
+            bail!("{prompt}: give it as a flag, or run this in a terminal.");
+        }
+        let answer: String = Input::with_theme(&theme)
+            .with_prompt(prompt)
+            .allow_empty(optional)
+            .interact_text()
+            .with_context(|| format!("reading {prompt}"))?;
+        let answer = answer.trim().to_string();
+        Ok((!answer.is_empty()).then_some(answer))
+    };
+
+    let slug = text(
+        "Short name for the design system, such as acme-ui",
+        args.slug,
+        false,
+    )?
+    .unwrap_or_default();
+    statecraft_sync_core::live_source::init::validate_slug(&slug)?;
+    let name = text("Display name (leave blank to use the short name)", args.name, true)?;
+    let framework = resolve_framework(args.framework)?;
+    if args.vue_version.is_some() && framework != "vue" {
+        bail!("--vue-version works only with a Vue design system.");
+    }
+    let entry = text(
+        "Entry file that exports your components, relative to the folder, such as src/index.ts",
+        args.entry.map(|p| p.to_string_lossy().into_owned()),
+        false,
+    )?
+    .map(PathBuf::from)
+    .unwrap_or_default();
+
+    let bundler = match args.bundler {
+        Some(b) if b == "none" => None,
+        Some(b) => BundlerChoice::parse(&b),
+        None if !interactive => bail!("Give `--bundler`, or run this in a terminal."),
+        None => {
+            let mut items: Vec<String> = BundlerChoice::REPO_BUNDLERS
+                .iter()
+                .map(|b| b.as_str().to_string())
+                .collect();
+            items.push("none (Statecraft's built-in bundler)".to_string());
+            let i = Select::with_theme(&theme)
+                .with_prompt("Which bundler does your repository use?")
+                .items(&items)
+                .interact()
+                .context("reading bundler")?;
+            BundlerChoice::REPO_BUNDLERS.get(i).copied()
+        }
+    };
+    let bundler_config = match bundler {
+        None => None,
+        Some(b) => {
+            let prompt = if b.needs_config_file() {
+                format!("Path to the {} config file, relative to the folder", b.as_str())
+            } else {
+                format!(
+                    "Path to the {} config file, relative to the folder (leave blank if it has none)",
+                    b.as_str()
+                )
+            };
+            text(
+                &prompt,
+                args.bundler_config.map(|p| p.to_string_lossy().into_owned()),
+                !b.needs_config_file(),
+            )?
+            .map(PathBuf::from)
+        }
+    };
+    let frame_component = text(
+        "File that wraps every state in your providers (leave blank if none)",
+        args.frame_component.map(|p| p.to_string_lossy().into_owned()),
+        true,
+    )?
+    .map(PathBuf::from);
+
+    let install = collect_install_config(InstallPromptInputs {
+        repo_root: folder,
+        install_cwd: args.install_cwd,
+        install_command: args.install_command,
+        package_manager: args.package_manager,
+        skip_install: args.skip_install,
+        run_install_scripts: args.run_install_scripts,
+        workspace_build_command: args.workspace_build_command,
+        non_interactive: !interactive,
+    })?;
+
+    let built_in_css = if bundler.is_none() {
+        let tailwind = resolve_tailwind(folder, None, Vec::new(), None, !interactive)?;
+        let css_engine =
+            resolve_css_engine(folder, None, None, Vec::new(), false, &framework, !interactive)?;
+        Some(BuiltInCss {
+            tailwind_mode: tailwind.mode,
+            tailwind_globals_css: tailwind.globals_css,
+            tailwind_config: tailwind.config,
+            css_engine: css_engine.id,
+            panda_config: css_engine.panda_config,
+            css_engine_imports: css_engine.imports,
+            css_engine_imports_replace_defaults: css_engine.imports_replace_defaults,
+        })
+    } else {
+        None
+    };
+
+    Ok(AddAnswers {
+        slug,
+        name,
+        framework,
+        entry,
+        bundler: bundler.map(|b| b.as_str().to_string()),
+        bundler_config,
+        frame_component,
+        frame_install: args.frame_install,
+        vue_version: args.vue_version,
+        install,
+        aliases: args.aliases,
+        defines: args.defines,
+        built_in_css,
+        force: args.force,
+    })
+}
+
+async fn cmd_rebuild(args: RebuildArgs) -> Result<()> {
+    let (workspace, slug) = resolve_live_ref(args.design_system).await?;
+    cmd_local_build(slug, workspace, args.wait, args.timeout, args.json).await
+}
+
+async fn cmd_build_status(args: BuildStatusArgs) -> Result<()> {
+    // The status is on the server, so there is no signed-out fallback.
+    let client = signed_in_client().context(
+        "`design-system status` reads the build from the server, so it needs you to sign in",
+    )?;
+    let shown = args
+        .design_system
+        .design_system
+        .clone()
+        .or_else(|| args.design_system.slug.clone())
+        .unwrap_or_default();
+    let result = async {
+        let (workspace, slug) = resolve_live_ref_online(&client, args.design_system).await?;
+        cmd_local_status(&client, slug, workspace, args.wait, args.timeout, args.json).await
+    }
+    .await;
+    match result {
+        Err(err) if err.downcast_ref::<NotFound>().is_some() => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "slug": shown, "found": false, "reason": err.to_string() })
+                );
+            } else {
+                eprintln!("{err}");
+            }
+            std::process::exit(3);
+        }
+        other => other,
+    }
+}
+
+/// The ID of the user's workspace called `hint`, for `design-system status`.
+/// An unknown workspace is [`NotFound`], so the command exits 3.
+fn status_workspace_id(workspaces: &[WorkspaceSummary], hint: &str) -> Result<String> {
+    find_workspace(workspaces, hint)
+        .map(|w| w.id.clone())
+        .map_err(|e| NotFound(e.to_string()).into())
+}
+
+/// A name that matched nothing, or more than 1 thing. Commands that document
+/// exit 3 for "not found" check for it.
+#[derive(Debug)]
+struct NotFound(String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
+
+async fn cmd_stop_building(design_system: LiveDesignSystemRef) -> Result<()> {
+    let (workspace, slug) = resolve_live_ref(design_system).await?;
+    cmd_local_rm(slug, workspace).await
+}
+
 /// Flags for `statecraft live register` (and its hidden `import` alias).
 ///
 /// One struct rather than two: it is the clap definition and the argument
@@ -6689,117 +8412,80 @@ fn package_json_package_manager(dir: &Path) -> Option<&'static str> {
 /// parser but forgotten on the way through.
 #[derive(Args)]
 struct LiveRegisterArgs {
-    /// Path to the repo containing your component library — absolute
-    /// or relative to the current directory. Required. When run on a
-    /// TTY without `--repo-root`, you'll be prompted with the current
-    /// directory as the suggested default; off-TTY this errors out so
-    /// scripts can't accidentally register the wrong directory.
+    /// Path to the repo that holds your component library. If you leave it
+    /// out, the CLI asks, with the current folder as the suggestion. It fails
+    /// when it cannot ask.
     #[arg(long = "repo-root")]
     repo_root: Option<PathBuf>,
-    /// Stable id for this design system within the workspace. Lower-case
-    /// kebab, 3–32 characters. Becomes the design system's slug on the
-    /// server and the key in both the sidecar and registry.
+    /// Short name for the design system in the workspace: lower case with
+    /// hyphens, 3 to 32 characters. Commands use it to find the design system.
     #[arg(long)]
     slug: String,
-    /// Register an existing `statecraft.yaml` as this DS's build source
-    /// of truth (issue #49). The manifest carries entry / framework /
-    /// frame / install / tailwind / cssEngine / aliases / etc.; the
-    /// sidecar just points at it and the daemon reads it on every
-    /// rebuild. Mutually exclusive with the build flags below
-    /// (`--entry`, `--framework`, `--tailwind`, …), which belong to the
-    /// generate path that authors a `statecraft.yaml` for you. Per
-    /// "ask, don't detect" this must be an explicit path; the repo is
-    /// never auto-walked for a manifest.
+    /// Use an existing statecraft.yaml. It holds the entry, framework, frame,
+    /// install and CSS settings. Sync reads it at each rebuild. Cannot be used with
+    /// the build flags below (`--entry`, `--framework`, `--tailwind` and the rest),
+    /// which write a statecraft.yaml for you. Statecraft does not search the repo
+    /// for one.
     #[arg(long)]
     manifest: Option<PathBuf>,
-    /// Where to write the generated `statecraft.yaml` when `--manifest`
-    /// is not supplied. Defaults to `<repo-root>/statecraft.yaml`. Paths
-    /// inside the manifest are emitted repo-relative, so keep this at
-    /// the repo root.
+    /// Where to write the new statecraft.yaml when you do not pass
+    /// `--manifest`. Defaults to `<repo-root>/statecraft.yaml`. Paths in it are
+    /// relative to the repo, so keep it at the repo root.
     #[arg(long = "manifest-out")]
     manifest_out: Option<PathBuf>,
-    /// Overwrite an existing file at the generated manifest path.
+    /// Replace a file that is already at that path.
     #[arg(long)]
     force: bool,
-    /// Path to the bundle entry file — typically a barrel that re-exports
-    /// every component you want available in the canvas. Either absolute
-    /// or relative to the current directory. Required in the generate
-    /// path; omit it (and pass `--manifest`) to register an existing
-    /// manifest.
+    /// Path to the entry file, usually one that exports every component you
+    /// want on the canvas. Needed unless you pass `--manifest`.
     #[arg(long)]
     entry: Option<PathBuf>,
-    /// Optional provider wrapper module. Default-export a component that
-    /// wraps its children in your `<ThemeProvider>`, query client, route
-    /// mocks, etc. (React: `{children}`; Vue SFC: `<slot/>`.) The daemon
-    /// bakes it into the bundle as `frameComponent` and the iframe wraps
-    /// every rendered state in it. Also use this when your entry
-    /// barrel doesn't import any CSS (common for libraries built to
-    /// consume host-app Tailwind, such as `@plane/ui`): point `--frame`
-    /// at a module that imports your `globals.css` / `tailwind.css`,
-    /// otherwise the bundle ships with no CSS chunk and canvas
-    /// components render unstyled. Watch `_status.md` after the first
-    /// build; it flags `bundle has 0 KB CSS` when this happens.
-    /// (CI-publish manifests can instead carry the wrapper inline via
-    /// `build.frameSource:` when no such file exists in the repo,
-    /// mutually exclusive with a `build.frame:` path.)
+    /// A file whose default export wraps every state, for example in your
+    /// `<ThemeProvider>`, query client or route mocks. In React it renders
+    /// `{children}`. In a Vue file it renders `<slot/>`.
+    ///
+    /// Also use it when your entry file imports no CSS, which is common for a
+    /// library styled by the app's Tailwind. Point it at a file that imports your
+    /// `globals.css` or `tailwind.css`. Otherwise components show with no styles,
+    /// and `_status.md` says `bundle has 0 KB CSS`.
     #[arg(long = "frame")]
     frame_component: Option<PathBuf>,
-    /// Repo-relative path to a Vue app-install hook: a module whose
-    /// default export is `(app) => void`. Called on the frame's Vue app
-    /// before it mounts, on the canvas and in the agent render harness.
-    /// Use this for a library that installs as a plugin rather than as a
-    /// wrapper component: Vuetify (`app.use(createVuetify())`), PrimeVue,
-    /// vue-i18n. `--frame` wraps the template and cannot call `app.use()`,
-    /// so the two are complementary. Vuetify wants both: a `<v-app>`
-    /// wrapper via `--frame` and `createVuetify()` via `--frame-install`.
-    /// (CI-publish manifests can carry it inline via
-    /// `build.frameInstallSource:`, mutually exclusive with a path.)
+    /// Repo-relative path to a file whose default export is `(app) => void`.
+    /// Statecraft calls it on the Vue app before it mounts. Use it for a library
+    /// you install as a plugin, such as Vuetify (`app.use(createVuetify())`),
+    /// PrimeVue or vue-i18n. `--frame` cannot call `app.use()`. Vuetify needs
+    /// both: a `<v-app>` wrapper in `--frame` and `createVuetify()` in
+    /// `--frame-install`.
     #[arg(long = "frame-install")]
     frame_install: Option<PathBuf>,
-    /// Target workspace, id or slug. Required only if you belong to
-    /// more than one workspace.
+    /// Workspace, as a slug or ID. Needed only if you belong to more than 1.
     #[arg(long)]
     workspace: Option<String>,
-    /// Display name for the design system. Defaults to a Title-Case
-    /// rendering of the slug (`acme-ui` → `Acme Ui`).
+    /// Name of the design system. Defaults to the slug in title case
+    /// (`acme-ui` becomes `Acme Ui`).
     #[arg(long)]
     name: Option<String>,
-    /// Authoring framework. Picks the bundler plugin chain (Vite +
-    /// `@vitejs/plugin-react` for React, `@vitejs/plugin-vue` for Vue),
-    /// the externals baseline (`react` / `react-dom` for React, `vue`
-    /// for Vue), and the entry-file synthesis shape. Stamped into the
-    /// sidecar and onto the design system's `framework` field
-    /// server-side. Vue projects can only bind to Vue design systems
-    /// and vice versa, so
-    /// pick the framework matching the components in `--entry`.
-    /// Required: when omitted on a TTY you'll be prompted; off-TTY this
-    /// errors rather than defaulting to `react`.
+    /// `react` or `vue`, to match the components in `--entry`. A Vue project
+    /// can use only a Vue design system, and a React project only a React one. If
+    /// you leave it out, the CLI asks, or fails when it cannot ask.
     #[arg(long, value_parser = ["react", "vue"])]
     framework: Option<String>,
-    /// Pin the Vue version (e.g. `3.5.13`) for `--framework vue`. Sets
-    /// both the scratch `@vue/compiler-sfc` and the in-iframe runtime in
-    /// lockstep, so the canvas and the build agree. Omit to use
-    /// Statecraft's default (the host-pinned runtime version), which is the
-    /// right choice for nearly every repo. Use an exact published version;
-    /// the build preflights it against npm and fails fast if it doesn't
-    /// exist.
-    /// Only valid with `--framework vue`.
+    /// Exact Vue version to build and render with, such as `3.5.13`. Only
+    /// with `--framework vue`. Leave it out to use Statecraft's version, which
+    /// suits nearly every repo. The build fails early if npm does not have the
+    /// version.
     #[arg(long = "vue-version")]
     vue_version: Option<String>,
-    /// Repo-relative directory the daemon should run dependency install
-    /// from. Defaults to the directory you ran `import` from. Set this
-    /// when your `package.json` lives elsewhere. For monorepo
-    /// subpackages with pnpm `catalog:` / `workspace:*` deps, point
-    /// this at the workspace root (e.g. `--install-cwd ..`). May
-    /// include `../` segments. When omitted in non-interactive mode
-    /// (no TTY), today's behaviour is preserved.
+    /// Repo-relative folder to install packages from. Defaults to the folder
+    /// you ran this command in. Set it when `package.json` is somewhere else. For a
+    /// package in a pnpm monorepo that uses `catalog:` or `workspace:*`, point it
+    /// at the monorepo root, for example `--install-cwd ..`.
     #[arg(long)]
     install_cwd: Option<String>,
-    /// Verbatim install command the daemon shells out to in place of
-    /// the package manager's own install (e.g. `pnpm install
-    /// --filter directus-app...`). Suppresses `--package-manager` and
-    /// `--skip-install`. Use sparingly — most monorepos work with
-    /// `--install-cwd` alone.
+    /// Command to install packages in place of the package manager's own,
+    /// for example `pnpm install --filter directus-app...`. Overrides
+    /// `--package-manager` and `--skip-install`. Most monorepos need only
+    /// `--install-cwd`.
     #[arg(long)]
     install_command: Option<String>,
     /// The package manager that installs the repo's packages (`npm`, `pnpm`,
@@ -6809,263 +8495,149 @@ struct LiveRegisterArgs {
     /// lockfiles to choose one, so a repo with neither must set this.
     #[arg(long, value_parser = parse_package_manager_flag)]
     package_manager: Option<String>,
-    /// Skip the daemon's install step entirely. Use when you manage
-    /// `node_modules` yourself (CI-style flow, or you run `pnpm dev`
-    /// continuously and just want Statecraft to bundle the result).
-    /// Vite will fail loudly if dependencies really are missing.
+    /// Do not install packages. Use it when you manage `node_modules`
+    /// yourself. The build fails if packages are missing.
     #[arg(long)]
     skip_install: bool,
-    /// Run install lifecycle scripts (`postinstall`, `preinstall`,
-    /// etc.). Off by default — safer for untrusted repos but
-    /// breaks projects that need a postinstall to generate files
-    /// (Nuxt's `nuxt prepare`, husky, patch-package, native
-    /// rebuilds). Turn it on for those.
+    /// Run install scripts such as `postinstall`. Off by default, which is
+    /// safer for repos you do not trust. Turn it on for projects that need a
+    /// script to make files, such as Nuxt (`nuxt prepare`), husky,
+    /// patch-package or native modules.
     #[arg(long)]
     run_install_scripts: bool,
-    /// Shell command the daemon runs after dependency install and
-    /// before `vite build`, from the install cwd. For monorepos
-    /// where the entry's tsconfig `extends` an unbuilt workspace
-    /// config package, or where workspace siblings have `dist/`
-    /// exports that don't exist until the workspace builds.
-    /// Examples: `--workspace-build-cmd 'pnpm -r build'`,
-    /// `'turbo run build --filter=@plane/ui...'`,
-    /// `'nx run-many --target=build'`. Off by default; opt in
-    /// per-DS.
+    /// Command to run after the install and before the build, from the
+    /// install folder. Use it in a monorepo where the entry needs other packages
+    /// built first. For example `--workspace-build-cmd 'pnpm -r build'`,
+    /// `'turbo run build --filter=@plane/ui...'` or
+    /// `'nx run-many --target=build'`.
     #[arg(long = "workspace-build-cmd")]
     workspace_build_command: Option<String>,
-    /// Repo-relative path to a SCSS file whose contents are prepended
-    /// to every `<style lang="scss">` block during bundling. Mirrors
-    /// Vite's `css.preprocessorOptions.scss.additionalData`. Set this
-    /// when your app's `vite.config.ts` injects shared variables /
-    /// mixins into every component (`$radius`, `@mixin elevation`,
-    /// etc.) — without it the daemon's bundle will fail with "undefined
-    /// variable" errors. The file's own relative imports
-    /// (`@import "./_colors";`) resolve from its directory.
+    /// Repo-relative SCSS file to add to the start of every
+    /// `<style lang="scss">` block. The same as Vite's
+    /// `css.preprocessorOptions.scss.additionalData`. Set it when your
+    /// `vite.config.ts` adds shared variables or mixins to every component.
+    /// Otherwise the build fails with "undefined variable".
     ///
-    /// Repeatable, and order matters: one `@import` is emitted per flag,
-    /// in the order given, so a mixins file that uses a functions file
-    /// must come after it. Real setups inject several modules.
+    /// Repeat it for more files. Order matters: a file that uses another must come
+    /// after it.
     #[arg(long = "scss-shared")]
     scss_shared: Vec<PathBuf>,
-    /// Repo-relative directory added to Sass's load path, so a shared
-    /// file's own bare `@use 'abstracts/mixins'` resolves. Repeatable.
-    /// Mirrors Vite's `css.preprocessorOptions.scss.loadPaths`. Needed
-    /// when the files you pass to `--scss-shared` aren't self-contained.
+    /// Repo-relative folder for Sass to look in, so a shared file's own
+    /// `@use 'abstracts/mixins'` works. Repeat it for more. The same as Vite's
+    /// `css.preprocessorOptions.scss.loadPaths`.
     #[arg(long = "scss-load-path")]
     scss_load_paths: Vec<PathBuf>,
-    /// Vite `resolve.alias` entry — one `name=path` pair per flag,
-    /// repeatable. Use when your app's `vite.config.ts` declares
-    /// aliases not mirrored in `tsconfig.json`'s `paths` (which we
-    /// already cover via `vite-tsconfig-paths`). Co-exists with
-    /// tsconfig-paths; explicit aliases here win on conflict. Examples:
-    /// `--alias @=src --alias @acme=packages/shared
-    /// --alias @scope/name=packages/name`. Scoped-package names are
-    /// supported. Names cannot contain whitespace or `=`. Paths are
-    /// repo-relative and must exist as a directory or file.
+    /// Import alias as `name=path`. Repeat it for more. Use it for aliases in
+    /// your `vite.config.ts` that are not in `tsconfig.json` `paths`, which are
+    /// read already. These win over `tsconfig.json`. For example
+    /// `--alias @=src --alias @acme=packages/shared`. Paths are relative to the
+    /// repo and must exist.
     #[arg(long = "alias", value_parser = parse_alias_flag)]
     aliases: Vec<(String, String)>,
-    /// Extra Vite `resolve.conditions` to honor when reading
-    /// package.json `exports` maps. Vite merges these with its
-    /// built-in defaults at build time, so pass only the *additional*
-    /// conditions your dependencies need. Repeatable. Example:
-    /// `--resolve-condition code --resolve-condition source`.
-    /// Required when consuming libraries whose exports map uses a
-    /// custom condition pointing at unbuilt source — Storybook's
-    /// `code`, MUI's `development`, Tailwind UI kits' `source`, etc.
-    /// Without the right condition Vite falls back to `default`
-    /// which usually points at unbuilt `./dist/...` and the build
-    /// fails to resolve subpath imports. Names cannot contain
-    /// whitespace, `/`, `\`, `=`, or `,` — Vite condition names are
-    /// bare identifiers.
+    /// Extra condition to use when reading `exports` in package.json, added
+    /// to Vite's own. Repeat it for more, for example
+    /// `--resolve-condition code --resolve-condition source`. Needed for a
+    /// library whose `exports` points to source code under its own condition, such
+    /// as Storybook's `code` or MUI's `development`. Without it, the build may
+    /// look for `./dist` files that do not exist.
     #[arg(long = "resolve-condition")]
     resolve_conditions: Vec<String>,
-    /// Tailwind setup the daemon should configure the scratch build
-    /// for — `v3`, `v4`, or `none`. Replaces the old hardcoded-paths
-    /// probe that silently mis-classified monorepo layouts and
-    /// produced bundles with theme tokens but zero utility classes
-    /// (Plane regression, 2026-05). When omitted on a TTY you'll be
-    /// prompted; off-TTY defaults to `none` (no Tailwind), which
-    /// matches the silent "no tailwind found" branch the old probe
-    /// took for most non-Tailwind projects. Pick `v3` if your repo
-    /// uses `tailwind.config.{js,ts,mjs,…}` + `@tailwind base /
-    /// components / utilities` directives; `v4` if your globals
-    /// file does `@import "tailwindcss"` or declares a `@theme`
-    /// block.
+    /// Tailwind version: `v3`, `v4` or `none`. If you leave it out, the CLI
+    /// asks, or uses `none` when it cannot ask. Choose `v3` if the repo has a
+    /// `tailwind.config.*` file and `@tailwind` lines in its CSS. Choose `v4` if
+    /// its CSS has `@import "tailwindcss"` or a `@theme` block.
     #[arg(long = "tailwind", value_parser = ["v3", "v4", "none"])]
     tailwind: Option<String>,
-    /// Repo-relative path to your Tailwind globals CSS file —
-    /// repeatable when you have more than one (rare). Required when
-    /// `--tailwind` is `v3` or `v4`; ignored otherwise. The daemon
-    /// `@import`s this into the scratch build (v4) or extracts
-    /// `@tailwind` statements from it (v3). On TTY the prompt
-    /// prints a hint line listing the conventional paths it found
-    /// on disk (`src/index.css`, `app/globals.css`, etc.) for
-    /// orientation, but the input itself opens empty — the user
-    /// types the path explicitly. Off-TTY with `--tailwind v3|v4`
-    /// but no `--tailwind-css`, the import hard-errors rather than
-    /// producing a silently-broken bundle.
+    /// Repo-relative path to your Tailwind CSS file. Repeat it if you have
+    /// more than 1. Needed with `--tailwind v3` or `v4`. When the CLI asks, it
+    /// lists the usual paths it found, but you type the path.
     #[arg(long = "tailwind-css")]
     tailwind_css: Vec<PathBuf>,
-    /// Repo-relative path to your `tailwind.config.{js,ts,mjs,cjs,mts,cts}`.
-    /// Used only when `--tailwind v3` — the daemon embeds the path
-    /// in the scratch `postcss.config.js`. **Required** when
-    /// `--tailwind v3` is set: the daemon's previous silent fallback
-    /// to `<repo>/tailwind.config.js` was removed because it
-    /// produced working-but-wrong builds in monorepo subpackages
-    /// (the config bound to the wrong file). On TTY the prompt
-    /// hint lists the conventional paths it found; off-TTY a v3
-    /// import without this flag hard-errors.
+    /// Repo-relative path to your `tailwind.config.*` file. Needed with
+    /// `--tailwind v3`. When the CLI asks, it lists the usual paths it found.
     #[arg(long = "tailwind-config")]
     tailwind_config: Option<PathBuf>,
-    /// Build-time CSS-in-JS engine to wire into the scratch toolchain.
-    /// Three families:
+    /// The CSS-in-JS library the components use, or `none`. If you leave it
+    /// out, the CLI asks, or uses `none` when it cannot ask.
     ///
-    /// **Compile-time (plugin-wired):** `vanilla-extract`, `linaria`,
-    /// `pigment-css`, `stylex`, `compiled`, `macaron`, `windi-css`,
-    /// `panda`. The daemon adds the matching devDeps + Vite plugin
-    /// (or Babel plugin nested in `@vitejs/plugin-react` for Compiled
-    /// / StyleX) + (Panda only) a pre-build `panda codegen`
-    /// subprocess. For StyleX / Windi the daemon also prepends the
-    /// plugin's virtual CSS module (`virtual:stylex.css` etc.) to
-    /// the scratch entry so the emitted CSS lands in the bundle.
+    /// Built at build time: `vanilla-extract`, `linaria`, `pigment-css`, `stylex`,
+    /// `compiled`, `macaron`, `windi-css` and `panda`. Statecraft adds the
+    /// library's build plugin.
     ///
-    /// **Hybrid (defaults to runtime):** `kuma-ui`. Default mode
-    /// injects styles at render time; static-extract mode requires
-    /// declaring the output path via `--css-engine-import`.
+    /// Built at run time by default: `kuma-ui`. To build it at build time, name
+    /// its CSS file with `--css-engine-import`.
     ///
-    /// **Runtime CSS-in-JS:** `emotion`, `styled-components`,
-    /// `stitches`, `goober`, `jss`, `theme-ui`, `fela`, `aphrodite`.
-    /// No plugin
-    /// wiring; the engine library's runtime injects `<style>` tags
-    /// at render time. Registered so the validator accepts the id
-    /// and `_status.md` reports "runtime CSS-in-JS" instead of the
-    /// missing-CSS warning. Use this when your components rely on
-    /// e.g. `@emotion/styled` and the published bundle has 0 KB CSS
-    /// by design.
+    /// Run time only: `emotion`, `styled-components`, `stitches`, `goober`, `jss`,
+    /// `theme-ui`, `fela` and `aphrodite`. The build has no CSS file, and
+    /// `_status.md` says so in place of a warning.
     ///
-    /// UnoCSS uses a dedicated `--unocss-config` flag (and the
-    /// `unocss.build:` YAML block) rather than `--css-engine unocss`
-    /// — see `--unocss-config` below.
-    ///
-    /// On TTY you'll be prompted; off-TTY defaults to `none`.
+    /// For UnoCSS, use `--unocss-config`.
     #[arg(long = "css-engine", value_parser = css_engine_values())]
     css_engine: Option<String>,
-    /// Repo-relative path to `panda.config.{ts,js,mjs,cjs}`. Required
-    /// when `--css-engine panda`; ignored otherwise. The daemon
-    /// passes `--config <abs>` to the pre-build `panda codegen`
-    /// subprocess. On TTY a prompt lists conventional paths it
-    /// found; off-TTY with `--css-engine panda` and no
-    /// `--panda-config`, the import hard-errors rather than
-    /// silently falling back to a convention.
+    /// Repo-relative path to `panda.config.*`. Needed with
+    /// `--css-engine panda`. When the CLI asks, it lists the usual paths it
+    /// found.
     #[arg(long = "panda-config")]
     panda_config: Option<PathBuf>,
-    /// Repeatable: each `--css-engine-import <spec>` adds a
-    /// side-effect import the bundler prepends to the scratch
-    /// entry alongside the engine's registry-default `entry_imports`.
+    /// A file or module to import at the start of the build, as well as the
+    /// engine's usual ones. Repeat it for more. Each value becomes
+    /// `import '<value>';`.
     ///
-    /// **Required for `--css-engine panda`** — Panda's `@layer`
-    /// directives live in a CSS file at a user-defined path
-    /// (typically `src/styles/index.css` or `src/index.css`); the
-    /// `@pandacss/postcss` plugin substitutes those layers with
-    /// generated CSS at build time. Without an explicit import the
-    /// bundle ships 0 KB CSS and the canvas renders unstyled.
+    /// Needed with `--css-engine panda`: name the CSS file that holds Panda's
+    /// `@layer` lines, such as `src/styles/index.css`. Otherwise the components
+    /// show with no styles.
     ///
-    /// Optional for every other engine. Use cases: extra reset /
-    /// global stylesheets you want in the bundle, a remapped
-    /// virtual-module name for StyleX/Windi/UnoCSS, a non-default
-    /// Panda `outdir`. Each value is emitted verbatim as
-    /// `import '<spec>';` at the top of the scratch bundle entry —
-    /// relative paths, virtual modules (`virtual:foo.css`), and
-    /// bare specifiers all work.
+    /// Other uses: extra global CSS, or a different module name for StyleX,
+    /// Windi or UnoCSS.
     #[arg(long = "css-engine-import")]
     css_engine_imports: Vec<String>,
-    /// When set, the engine's registry-default `entry_imports` are
-    /// skipped at bundle time and only the `--css-engine-import`
-    /// values are prepended. Escape hatch for non-standard setups
-    /// (Panda with a custom `outdir`, StyleX with a remapped
-    /// virtual-module name, etc.). Without this flag the registry
-    /// defaults always apply — required-by-design for the
-    /// engine's plugin to emit CSS.
+    /// Import only the `--css-engine-import` values, not the engine's usual
+    /// imports. For setups such as Panda with a different `outdir`.
     #[arg(long = "css-engine-imports-replace-defaults")]
     css_engine_imports_replace_defaults: bool,
-    /// Repo-relative path to `uno.config.{ts,js,mjs,cjs}` — enables
-    /// the dedicated UnoCSS `unocss.build:` block in the sidecar.
-    /// When set, the daemon adds `unocss` to scratch devDeps, wires
-    /// the `unocss/vite` plugin before `react()`, and prepends
-    /// `import 'virtual:uno.css'` to the scratch entry. UnoCSS
-    /// rides its own block rather than `--css-engine unocss`
-    /// (rejected by the validator) because its config surface —
-    /// presets, theme tokens, transformers, attributify mode — is
-    /// rich enough to warrant a dedicated shape, mirroring how
-    /// Tailwind has its own `tailwind.build:` block.
+    /// Repo-relative path to `uno.config.*`. Turns on UnoCSS for the build.
     #[arg(long = "unocss-config")]
     unocss_config: Option<PathBuf>,
-    /// Repeatable: CSS files the bundler imports alongside
-    /// `virtual:uno.css` when the UnoCSS block is active.
-    /// Optional — most UnoCSS projects need only the virtual
-    /// module. Use this for app-wide resets / typography globals.
+    /// CSS file to import with UnoCSS, such as resets or typography. Repeat it
+    /// for more. Most UnoCSS projects do not need it.
     #[arg(long = "unocss-globals-css")]
     unocss_globals_css: Vec<PathBuf>,
-    /// Repeatable: UnoCSS preset names (`uno`, `attributify`,
-    /// `icons`, `web-fonts`, etc.). Each maps to an
-    /// `@unocss/preset-<name>` scratch devDep + a `preset<Pascal>()`
-    /// plugin entry in the synthesised vite.config.mjs. Empty
-    /// means "trust the user's `uno.config.*` to declare its own
-    /// presets" — usually correct when `--unocss-config` points
-    /// at a real config file.
+    /// UnoCSS preset name, such as `uno`, `attributify`, `icons` or
+    /// `web-fonts`. Repeat it for more. Leave it out if your `uno.config.*`
+    /// already lists its presets.
     #[arg(long = "unocss-preset")]
     unocss_presets: Vec<String>,
-    /// Vite `define:` entry: `KEY=VALUE`, where VALUE is the JSON-encoded
-    /// replacement Vite substitutes wherever `KEY` appears as an expression in
-    /// source. Repeatable. Mirrors Vite's own `define:` config option.
+    /// Build-time constant as `KEY=VALUE`, where VALUE is JSON. The build
+    /// puts VALUE wherever KEY appears in the code. Repeat it for more. The same as
+    /// Vite's `define:` option.
     ///
-    /// Required when your components read a build-time global at module init.
-    /// Affine reads `BUILD_CONFIG.foo` at the top of
-    /// `packages/frontend/component/src/index.ts`, so without
-    /// `--define BUILD_CONFIG={...}` the bundle publishes but the canvas
-    /// reports `BUILD_CONFIG is not defined` on first import (round-7 trial).
-    /// The daemon does not read your `vite.config.ts` (per "ask, don't
-    /// detect"), so copy each entry from your existing `define:` block.
+    /// Needed when components read a build-time constant as they load. Without
+    /// it, the canvas shows an error such as `BUILD_CONFIG is not defined`.
+    /// Statecraft does not read your `vite.config.ts`, so copy each entry from its
+    /// `define:` block. For example `--define '__APP_VERSION__="1.0.0"'` or
+    /// `--define 'BUILD_CONFIG={"branch":"main"}'`.
     ///
-    /// Examples. VALUE takes the same JSON shape you would write in
-    /// `vite.config.ts`:
-    /// `--define '__APP_VERSION__="1.0.0"'`,
-    /// `--define 'BUILD_CONFIG={"branch":"main","sha":"abc"}'`,
-    /// `--define 'process.env.STATIC_FLAG=true'`.
-    ///
-    /// Keys must be JS identifiers or dotted paths (a-z, A-Z, 0-9, `_`, `$`,
-    /// `.`). Values are embedded verbatim, so quoting errors surface at build
-    /// time rather than at flag-parse time.
+    /// Keys are JavaScript names or dotted paths. Values are used as they are, so
+    /// a quoting mistake shows up when the build runs.
     #[arg(long = "define", value_parser = parse_define_flag)]
     defines: Vec<(String, String)>,
-    /// Skip the interactive prompts that ask for the install fields above
-    /// when stdin is a TTY. Pass this in scripts where flags or
-    /// `package.json#packageManager` already declare what the build needs
-    /// (Statecraft never guesses from lockfiles).
+    /// Do not ask for the install settings above. Use it in scripts where the
+    /// flags or `packageManager` in package.json already give them. Statecraft
+    /// does not choose from lockfiles.
     #[arg(long)]
     non_interactive: bool,
-    /// Block until the daemon's first build reaches a terminal
-    /// state (ok / failed) before exiting. Without this flag, the
-    /// CLI returns the moment registration completes and the
-    /// build happens asynchronously inside the daemon — fine for
-    /// scripts that don't care about the outcome, but for coding
-    /// agents and interactive use the typical follow-up question
-    /// is "did it build?". Exit codes: 0 = built, 1 = build
-    /// failed, 4 = foreign publish observed, 124 = timeout.
+    /// Wait until the first build ends.
+    ///
+    /// Exit codes: 0 the build worked, 1 the build failed, 4 someone else
+    /// published the design system while this waited, 124 the wait timed out.
     #[arg(long)]
     wait: bool,
-    /// Wall-clock timeout in seconds for `--wait`. `0` = wait
-    /// forever. Defaults to 900 (15 min) — matches the daemon's
-    /// `vite build` 10-minute cap plus install + publish
-    /// headroom. Ignored without `--wait`.
+    /// Seconds to wait with `--wait`. `0` waits with no limit. Defaults to
+    /// 900.
     #[arg(long)]
     timeout: Option<u64>,
-    /// Emit a single JSON record on stdout instead of streaming
-    /// phase transitions to stderr. The record carries `slug`,
-    /// `designSystemId`, `workspaceId`, and the full `lastBuild`
-    /// payload. Useful for agents; pairs with `--wait`. Without
-    /// `--wait`, `--json` falls back to the legacy human output
-    /// (registration only — no build state yet).
+    /// Print 1 JSON record on stdout, in place of progress lines on stderr.
+    /// Use it with `--wait`.
     #[arg(long)]
     json: bool,
 }
@@ -7299,6 +8871,8 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
             frame_install,
             name: args.name,
             framework,
+            bundler: None,
+            bundler_config: None,
             install,
             bundle,
             manifest_out: args
@@ -7309,146 +8883,123 @@ async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
         })
     };
 
-    let workspace_id_for_wait = workspace_id.clone();
     let outcome = init_live(InitLiveArgs {
         client: &client,
-        workspace_id,
+        workspace_id: workspace_id.clone(),
         repo_root: repo_root.clone(),
         slug: args.slug,
         manifest: manifest_source,
     })
     .await?;
+    let generated = outcome.generated_manifest;
+    report_added(
+        &client,
+        &workspace_id,
+        &workspace_slug,
+        &outcome,
+        AddReport {
+            generated,
+            frame_given: frame_was_passed,
+            wait: args.wait,
+            timeout: args.timeout,
+            json: args.json,
+        },
+    )
+    .await
+}
 
+/// How `report_added` reports a design system that was just added.
+struct AddReport {
+    /// The command wrote statecraft.yaml.
+    generated: bool,
+    /// The user named a frame file.
+    frame_given: bool,
+    wait: bool,
+    timeout: Option<u64>,
+    json: bool,
+}
+
+/// Print what happened after `design-system add` (or `live register`) and
+/// what to do next. With `--wait`, wait for the first build and exit with its
+/// code.
+async fn report_added(
+    client: &ConvexHttpClient,
+    workspace_id: &str,
+    workspace_slug: &str,
+    outcome: &statecraft_sync_core::live_source::init::InitLiveOutcome,
+    report: AddReport,
+) -> Result<()> {
+    if report.json && !report.wait {
+        println!(
+            "{}",
+            serde_json::json!({
+                "slug": outcome.slug,
+                "designSystemId": outcome.design_system_id,
+                "workspace": workspace_slug,
+                "workspaceId": workspace_id,
+                "manifest": outcome.manifest_path,
+                "wroteManifest": report.generated,
+                "alreadyAdded": outcome.already_initialised,
+            })
+        );
+        return Ok(());
+    }
+    let full_name = format!("{workspace_slug}/{}", outcome.slug);
+    if report.generated {
+        eprintln!("Wrote {}. Commit it to your repository.", outcome.manifest_path);
+    }
     if outcome.already_initialised {
-        println!(
-            "✓ `{}` is already registered in this workspace ({}). Registration refreshed → {}.",
-            outcome.slug, outcome.design_system_id, outcome.manifest_path,
+        eprintln!(
+            "{full_name} was already added on this computer. It now uses {}.",
+            outcome.manifest_path
         );
-    } else if outcome.generated_manifest {
-        println!(
-            "✓ Wrote {} and registered `{}` (id={}).",
-            outcome.manifest_path, outcome.slug, outcome.design_system_id,
-        );
-        println!("  Edit that file and save — the daemon rebuilds; commit it + `statecraft publish` reads the same file from CI.");
     } else {
-        println!(
-            "✓ Registered `{}` from {} (id={}).",
-            outcome.slug, outcome.manifest_path, outcome.design_system_id,
-        );
+        eprintln!("Added {full_name} from {}.", outcome.manifest_path);
     }
 
-    if args.wait {
-        // The user asked us to block on the first build. Skip the
-        // "Next: start daemon" advisories — they're noise when we're
-        // about to stream phase transitions inline — and hand off to
-        // the shared wait runner. The runner `process::exit`s with the
-        // outcome code so this branch never returns normally.
-        let config = wait::WaitConfig::for_active_trigger(parse_timeout_flag(args.timeout));
-        return run_live_status_wait(
-            &client,
-            &workspace_id_for_wait,
-            &outcome.slug,
-            config,
-            args.json,
+    if report.wait {
+        let config = wait::WaitConfig::for_active_trigger(parse_timeout_flag(report.timeout));
+        return run_live_status_wait(client, workspace_id, &outcome.slug, config, report.json).await;
+    }
+
+    let status_file = match statecraft_sync_core::settings::load_sync_folder() {
+        Some(folder) => statecraft_sync_core::folder_links::find_workspace_folder(
+            &folder,
+            workspace_id,
+            workspace_slug,
         )
-        .await;
-    }
-
-    println!();
-    println!(
-        "Next: make sure sync is running so it can build and publish your bundle."
+            .join("_design-systems")
+            .join("_status.md")
+            .display()
+            .to_string(),
+        None => format!("<sync folder>/{workspace_slug}/_design-systems/_status.md"),
+    };
+    eprintln!();
+    eprintln!("Next:");
+    eprintln!(
+        "  1. Make sure sync is running. The desktop app and `statecraft local start` run it. \
+         Otherwise run `statecraft sync <folder>`."
     );
-    println!("  The desktop app and `statecraft local start` run it for you.");
-    println!("  Otherwise run: statecraft sync <folder>");
-    println!();
-    println!("Once published, every save in your repo rebuilds and pushes within ~2s.");
-    println!(
-        "If the first build hasn't started after 30 seconds, save any file in the repo \
-         (or run `statecraft live build --slug {}`) to nudge it.",
-        outcome.slug,
+    eprintln!(
+        "  2. Watch the first build with `statecraft design-system status {full_name} --wait`, \
+         or read {status_file}."
     );
-    println!();
-    println!(
-        "To watch the build status (catches install/bundle errors that won't appear here):"
+    eprintln!(
+        "  3. When the build works, list the components to show in `scope:` and `components:` \
+         in statecraft.yaml. `{}.exports.txt` next to it lists what the entry exports. \
+         The editor's component list stays empty until you do this.",
+        outcome.slug
     );
-    // If the user has already chosen a sync folder (via the tray, or a
-    // previous `statecraft sync <folder>` run), print the concrete
-    // resolved path so they can `tail` / `cat` it without guessing.
-    // Otherwise fall back to the explanatory placeholder form.
-    match statecraft_sync_core::settings::load_sync_folder() {
-        Some(folder) => {
-            let status_path = folder
-                .join(&workspace_slug)
-                .join("_design-systems")
-                .join("_status.md");
-            println!("  {}", status_path.display());
-        }
-        None => {
-            println!(
-                "  <sync-folder>/{}/_design-systems/_status.md",
-                workspace_slug
-            );
-            println!(
-                "where <sync-folder> is the path you pass to `statecraft sync`,"
-            );
-            println!(
-                "or the folder set in the desktop app's App settings."
-            );
-        }
-    }
-    // Catalog reminder. Both `scope:` (names the editor exposes in state
-    // JSX) and `components:` (palette catalog with snippets/props) are
-    // engineer-authored — the daemon used to auto-fill scope from the
-    // bundle's named exports, but that path was removed because it let
-    // hooks / contexts / utilities leak in as broken palette entries. The
-    // daemon now just writes `<slug>.exports.txt` next to the YAML as a
-    // copy-from reference. Half of Statecraft's value (drag/insert in the
-    // canvas) depends on `components:` — so we mention both loudly.
-    // `_status.md` flags catalog-incomplete with the same reminder.
-    println!();
-    println!(
-        "After `Status: OK`, populate `scope:` and `components:` in the YAML."
+    eprintln!(
+        "If the build has not started after 30 seconds, run `statecraft design-system rebuild {full_name}`."
     );
-    println!(
-        "`<slug>.exports.txt` next to the YAML lists the bundle's named exports —"
-    );
-    println!(
-        "copy the components you want exposed in state JSX into `scope:`. Then"
-    );
-    println!(
-        "author `components:` (catalog with snippets, props, categories) so the"
-    );
-    println!(
-        "editor's palette can render them — without it the palette stays empty."
-    );
-
-    // Frame discoverability. The `--frame` flag is what wraps every
-    // canvas state in your ThemeProvider / QueryClient / mock-router
-    // chain. Designers without one staring at unstyled components is
-    // the most-common "why doesn't it look right" question in the
-    // trial run. This is a generic always-print heads-up; specific
-    // post-build observations (e.g. "bundle has 0 KB CSS") surface in
-    // `_status.md` once the daemon has actually built and we can
-    // observe the bundle rather than guess from the source tree.
-    if outcome.generated_manifest && !frame_was_passed {
-        println!();
-        println!(
-            "Heads up: if your components need a ThemeProvider, QueryClient, mock"
-        );
-        println!(
-            "router, etc. to render, re-run `live register` with `--frame <path>` pointing"
-        );
-        println!(
-            "at a module whose default export wraps `{{children}}` (React) or"
-        );
-        println!(
-            "`<slot/>` (Vue) in the provider chain. If after the first build"
-        );
-        println!(
-            "`_status.md` flags `bundle has 0 KB CSS`, that's a strong signal"
-        );
-        println!(
-            "you need `--frame` pointing at a module that imports your CSS."
+    if report.generated && !report.frame_given {
+        eprintln!();
+        eprintln!(
+            "If your components need a theme provider, query client or router to render, \
+             add `build.frame` to statecraft.yaml. It names a file whose default export wraps \
+             `{{children}}` (React) or `<slot/>` (Vue) in those providers. Use it too if the \
+             build reports `bundle has 0 KB CSS`: point it at a file that imports your CSS."
         );
     }
     Ok(())
@@ -7467,20 +9018,23 @@ fn mention_old_live_files() {
     }
 }
 
-async fn cmd_local_list() -> Result<()> {
+async fn cmd_local_list(json: bool) -> Result<()> {
     mention_old_live_files();
-    let entries = registry::read().context("reading local-sources registry")?;
+    let entries = registry::read().context(REBUILD_LIST_READ)?;
     if entries.is_empty() {
+        if json {
+            println!("[]");
+            return Ok(());
+        }
         println!(
-            "No `kind: live` design systems registered on this machine.\n\
-             Run `statecraft live register` from a repo to register one."
+            "No design system rebuilds on this computer.\n\
+             Add one with `statecraft design-system add <folder>`."
         );
         return Ok(());
     }
 
-    // Try to resolve workspace ids → slugs for friendly display, but don't
-    // hard-fail if we can't reach Convex (e.g. offline) — the registry is
-    // useful even without server context.
+    // Show workspace slugs where the server can be reached. The list is
+    // still useful offline, with workspace IDs in their place.
     let workspace_lookup: std::collections::HashMap<String, String> = match signed_in_client() {
         Ok(client) => client
             .list_my_workspaces()
@@ -7506,6 +9060,31 @@ async fn cmd_local_list() -> Result<()> {
         (framework, manifest_path)
     }
 
+    if json {
+        let rows: Vec<serde_json::Value> = entries
+            .iter()
+            .map(|entry| {
+                let workspace = workspace_lookup
+                    .get(&entry.workspace_id)
+                    .cloned()
+                    .unwrap_or_else(|| entry.workspace_id.clone());
+                let manifest_known = entry.manifest_path.is_some();
+                let (framework, manifest) = read_facts(entry);
+                serde_json::json!({
+                    "workspace": workspace,
+                    "workspaceId": entry.workspace_id,
+                    "slug": entry.slug,
+                    "framework": if framework == "?" { None } else { Some(framework) },
+                    "manifest": if manifest_known { Some(manifest) } else { None },
+                    "repo": entry.repo_root.display().to_string(),
+                    "repoMissing": !entry.repo_root.is_dir(),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
+        return Ok(());
+    }
+
     let any_unknown_workspace = entries
         .iter()
         .any(|e| !workspace_lookup.contains_key(&e.workspace_id));
@@ -7515,7 +9094,7 @@ async fn cmd_local_list() -> Result<()> {
 
     println!(
         "{:<24} {:<20} {:<6} {:<28} {}",
-        "WORKSPACE", "SLUG", "FW", "MANIFEST", "REPO"
+        "WORKSPACE", "SLUG", "FW", "MANIFEST", "FOLDER"
     );
     for entry in &entries {
         let workspace_label = workspace_lookup
@@ -7526,7 +9105,7 @@ async fn cmd_local_list() -> Result<()> {
         let repo_status = if entry.repo_root.is_dir() {
             entry.repo_root.display().to_string()
         } else {
-            format!("{} (missing!)", entry.repo_root.display())
+            format!("{} (missing)", entry.repo_root.display())
         };
         println!(
             "{:<24} {:<20} {:<6} {:<28} {}",
@@ -7543,24 +9122,9 @@ async fn cmd_local_build(
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    // Same workspace-resolution shape as cmd_local_rm: accept a registry
-    // workspace_id directly, fall back to a network round-trip for slugs.
-    let entries = registry::read().context("reading live-sources registry")?;
-    let target_workspace_id: Option<String> = match workspace_hint.as_deref() {
-        None => None,
-        Some(hint) => {
-            if entries.iter().any(|e| e.workspace_id == hint) {
-                Some(hint.to_string())
-            } else if let Ok(client) = signed_in_client() {
-                let ws = client.list_my_workspaces().await.unwrap_or_default();
-                ws.into_iter()
-                    .find(|w| w.slug == hint || w.id == hint)
-                    .map(|w| w.id)
-            } else {
-                None
-            }
-        }
-    };
+    let entries = registry::read().context(REBUILD_LIST_READ)?;
+    let target_workspace_id =
+        registry_workspace_filter(workspace_hint.as_deref(), &entries).await?;
 
     let matches: Vec<_> = entries
         .iter()
@@ -7576,8 +9140,8 @@ async fn cmd_local_build(
 
     if matches.is_empty() {
         anyhow::bail!(
-            "No registry entry matches slug `{}`{}.\n\
-             Run `statecraft live list` to see what's registered.",
+            "No design system called `{}` rebuilds on this computer{}.\n\
+             Run `statecraft design-system list --this-computer` to see the ones that do.",
             slug,
             workspace_hint
                 .as_deref()
@@ -7591,8 +9155,8 @@ async fn cmd_local_build(
             .map(|e| e.workspace_id.as_str())
             .collect();
         anyhow::bail!(
-            "Slug `{slug}` is registered against multiple workspaces ({}). \
-             Pass `--workspace <id-or-slug>` to disambiguate.",
+            "`{slug}` rebuilds on this computer in more than 1 workspace ({}). \
+             Give it as `workspace/{slug}`.",
             workspaces.join(", "),
         );
     }
@@ -7601,17 +9165,15 @@ async fn cmd_local_build(
     let entry_path = manual_trigger::touch_entry_for_slug(&entry.workspace_id, &entry.slug)?;
     if !json {
         println!(
-            "✓ Nudged build for `{}` (touched {}).",
+            "Asked for a rebuild of `{}` by updating the date on {}.",
             entry.slug,
             entry_path.display(),
         );
         if !wait {
             println!(
-                "  Watch <sync-folder>/<workspace>/_design-systems/_status.md for build progress."
-            );
-            println!(
-                "  If nothing happens within a few seconds, sync may not be running. \
-                 Open the desktop app, run `statecraft local start`, or run `statecraft sync <folder>`."
+                "  Add `--wait` to follow the build. If it does not start within a few \
+                 seconds, sync may not be running. Open the desktop app, or run \
+                 `statecraft local start` or `statecraft sync <folder>`."
             );
         }
     }
@@ -7629,22 +9191,21 @@ async fn cmd_local_build(
     run_live_status_wait(&client, &entry.workspace_id, &slug, config, json).await
 }
 
-/// Query a `kind: live` design system's build status. With `--wait`,
+/// Query a live design system's build status. With `--wait`,
 /// block until the row reaches a terminal state. Without it, print a
 /// one-shot snapshot of `lastBuild` (plus publishedBundle hint when
 /// nothing has built yet).
 async fn cmd_local_status(
+    client: &ConvexHttpClient,
     slug: String,
     workspace_hint: Option<String>,
     wait: bool,
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    let client = signed_in_client()?;
-
     // Workspace resolution: prefer the explicit hint, then fall back to
     // the per-machine registry, then to the user's accessible workspaces.
-    let workspace_id = resolve_workspace_for_status(&client, &slug, workspace_hint.as_deref())
+    let workspace_id = resolve_workspace_for_status(client, &slug, workspace_hint.as_deref())
         .await?;
 
     if !wait {
@@ -7663,23 +9224,29 @@ async fn cmd_local_status(
             std::process::exit(3);
         };
         if json {
-            let payload = serde_json::json!({
-                "slug": meta.slug,
-                "designSystemId": meta.id,
-                "workspaceId": workspace_id,
-                "lastBuild": meta.last_build,
-                "publishedAt": meta.published_at,
-                "publisherKind": meta.publisher_kind,
-            });
-            println!("{}", payload);
+            println!("{}", status_snapshot_json(&meta, &workspace_id));
         } else {
             print_status_snapshot(&meta);
+            print!("{}", status_warnings_text(&meta));
         }
         return Ok(());
     }
 
     let config = wait::WaitConfig::for_passive_status(parse_timeout_flag(timeout_secs));
-    run_live_status_wait(&client, &workspace_id, &slug, config, json).await
+    run_live_status_wait(client, &workspace_id, &slug, config, json).await
+}
+
+/// The error context when the list of design systems that rebuild on this
+/// computer cannot be read.
+const REBUILD_LIST_READ: &str = "Could not read the list of design systems that rebuild on this computer";
+
+/// The progress line while `--wait` waits for sync to start a build.
+const WAITING_FOR_SYNC_LINE: &str = "→ waiting for sync on this computer to start the build…";
+
+/// The progress line while sync on this computer is still starting up.
+/// `phase` is what it is doing, such as "starting up".
+fn sync_starting_line(phase: &str) -> String {
+    format!("→ sync on this computer is not ready yet ({phase}). Still waiting…")
 }
 
 /// Translate the `--timeout <n>` flag to a `Duration` per the contract
@@ -7705,14 +9272,10 @@ async fn resolve_workspace_for_status(
         if registry_entries.iter().any(|e| e.workspace_id == hint) {
             return Ok(hint.to_string());
         }
-        // Hint isn't a registry workspace_id — try to resolve as a slug.
-        let workspaces = client.list_my_workspaces().await.unwrap_or_default();
-        if let Some(w) = workspaces.into_iter().find(|w| w.slug == hint || w.id == hint) {
-            return Ok(w.id);
-        }
-        anyhow::bail!(
-            "Workspace `{hint}` not found among your accessible workspaces."
-        );
+        // Not a workspace ID on this computer: resolve it as a slug, and fail
+        // when it is not one of the user's workspaces.
+        let workspaces = client.list_my_workspaces().await?;
+        return status_workspace_id(&workspaces, hint);
     }
     // No hint: try registry first.
     let matches: Vec<_> = registry_entries.iter().filter(|e| e.slug == slug).collect();
@@ -7720,10 +9283,11 @@ async fn resolve_workspace_for_status(
         return Ok(matches[0].workspace_id.clone());
     }
     if matches.len() > 1 {
-        anyhow::bail!(
-            "Slug `{slug}` is registered against multiple workspaces on this machine. \
-             Pass `--workspace <id-or-slug>` to disambiguate."
-        );
+        return Err(NotFound(format!(
+            "`{slug}` rebuilds on this computer in more than 1 workspace. \
+             Give it as `workspace/{slug}`."
+        ))
+        .into());
     }
     // Not in registry — walk accessible workspaces and try to find a row.
     let workspaces = client.list_my_workspaces().await?;
@@ -7747,11 +9311,12 @@ async fn resolve_workspace_for_status(
         1 => Ok(hits.into_iter().next().unwrap().id),
         _ => {
             let names: Vec<String> = hits.iter().map(|w| w.slug.clone()).collect();
-            anyhow::bail!(
-                "Slug `{slug}` exists in multiple workspaces ({}). \
-                 Pass `--workspace <slug>` to disambiguate.",
+            Err(NotFound(format!(
+                "`{slug}` is in more than 1 workspace ({}). \
+                 Give it as `workspace/{slug}`.",
                 names.join(", ")
-            )
+            ))
+            .into())
         }
     }
 }
@@ -7766,6 +9331,28 @@ fn log_on_this_computer(log_path: &str, home: Option<&std::path::Path>) -> Optio
         (None, _) => std::path::PathBuf::from(log_path),
     };
     path.is_file().then_some(path)
+}
+
+/// The `--json` output of `design-system status` without `--wait`.
+fn status_snapshot_json(
+    meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim,
+    workspace_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "slug": meta.slug,
+        "designSystemId": meta.id,
+        "workspaceId": workspace_id,
+        "lastBuild": meta.last_build,
+        "publishedAt": meta.published_at,
+        "publisherKind": meta.publisher_kind,
+        "warnings": meta.warnings,
+    })
+}
+
+/// The warnings from the design system's last check, 1 line each, for the
+/// text output of `design-system status`.
+fn status_warnings_text(meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim) -> String {
+    meta.warnings.iter().map(|w| format!("  Warning: {}\n", w.message)).collect()
 }
 
 fn print_status_snapshot(meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim) {
@@ -7857,10 +9444,10 @@ async fn run_live_status_wait(
             }
             match event {
                 wait::WaitEvent::WaitingForDaemon => {
-                    eprintln!("→ waiting for daemon to pick up build…");
+                    eprintln!("{WAITING_FOR_SYNC_LINE}");
                 }
                 wait::WaitEvent::DaemonStarting(phase) => {
-                    eprintln!("→ daemon is {phase}; still waiting…");
+                    eprintln!("{}", sync_starting_line(&phase));
                 }
                 wait::WaitEvent::Phase(p) => {
                     eprintln!("→ {p}");
@@ -7882,7 +9469,7 @@ async fn run_live_status_wait(
                 }
                 wait::WaitEvent::ForeignPublish => {
                     eprintln!(
-                        "⚠  bundle published by another publisher — local daemon may not have rebuilt"
+                        "⚠  Someone else published this design system. Sync on this computer may not have rebuilt it."
                     );
                 }
             }
@@ -7939,8 +9526,8 @@ async fn run_live_status_wait(
                 println!("{}", payload);
             } else {
                 eprintln!(
-                    "Bundle for `{}` was published by `{}` while we were waiting. \
-                     Exit 4 — the local daemon may not have rebuilt.",
+                    "`{}` was published by `{}` while this command waited. \
+                     Sync on this computer may not have rebuilt it. Exit code 4.",
                     slug_owned,
                     publisher_kind.as_deref().unwrap_or("another publisher"),
                 );
@@ -7958,7 +9545,7 @@ async fn run_live_status_wait(
                 });
                 println!("{}", payload);
             } else {
-                eprintln!("Timed out after {secs}s waiting for `{}` to reach a terminal state.", slug_owned);
+                eprintln!("Timed out after {secs}s waiting for the build of `{}` to end.", slug_owned);
             }
             std::process::exit(124);
         }
@@ -8016,33 +9603,71 @@ fn emit_terminal_json(
     println!("{}", payload);
 }
 
+/// The workspace ID that `rebuild` and `stop-building` limit their match to.
+///
+/// With no workspace named, returns `None` and every workspace on this
+/// computer is searched. A named workspace must resolve to an ID, or the
+/// command fails: matching every workspace would act on the wrong one.
+async fn registry_workspace_filter(
+    hint: Option<&str>,
+    entries: &[registry::RegistryEntry],
+) -> Result<Option<String>> {
+    let Some(hint) = hint.map(str::trim).filter(|h| !h.is_empty()) else {
+        return Ok(None);
+    };
+    // A workspace ID this computer already rebuilds for needs no lookup.
+    if entries.iter().any(|e| e.workspace_id == hint) {
+        return Ok(Some(hint.to_string()));
+    }
+    let workspaces = match signed_in_client() {
+        Ok(client) => match client.list_my_workspaces().await {
+            Ok(ws) => WorkspaceLookup::Found(ws),
+            Err(err) => WorkspaceLookup::Failed(format!("{err:#}")),
+        },
+        Err(_) => WorkspaceLookup::SignedOut,
+    };
+    resolve_registry_workspace(hint, entries, &workspaces).map(Some)
+}
+
+/// The user's workspaces, or why they could not be listed.
+enum WorkspaceLookup {
+    Found(Vec<WorkspaceSummary>),
+    SignedOut,
+    Failed(String),
+}
+
+/// Resolve a named workspace (slug or ID) to the ID stored on this computer.
+/// Fails when it cannot be resolved. It never falls back to every workspace.
+fn resolve_registry_workspace(
+    hint: &str,
+    entries: &[registry::RegistryEntry],
+    workspaces: &WorkspaceLookup,
+) -> Result<String> {
+    if entries.iter().any(|e| e.workspace_id == hint) {
+        return Ok(hint.to_string());
+    }
+    const SEE_IDS: &str =
+        "Run `statecraft design-system list --this-computer` to see the workspace IDs on this computer.";
+    match workspaces {
+        WorkspaceLookup::Found(ws) => Ok(find_workspace(ws, hint)?.id.clone()),
+        WorkspaceLookup::SignedOut => anyhow::bail!(
+            "Cannot check workspace `{hint}` because you are not signed in. \
+             Sign in with `statecraft login`, or give the workspace ID in its place. {SEE_IDS}"
+        ),
+        WorkspaceLookup::Failed(reason) => anyhow::bail!(
+            "Cannot check workspace `{hint}` because your workspaces could not be listed: {reason}\n\
+             Try again, or give the workspace ID in its place. {SEE_IDS}"
+        ),
+    }
+}
+
 async fn cmd_local_rm(
     slug: String,
     workspace_hint: Option<String>,
 ) -> Result<()> {
-    let entries = registry::read().context("reading local-sources registry")?;
-
-    // Resolve the workspace filter if given. We accept an id directly or a
-    // slug — the latter requires a network round-trip to translate, but
-    // failing that we fall back to substring matching against ids.
-    let target_workspace_id: Option<String> = match workspace_hint.as_deref() {
-        None => None,
-        Some(hint) => {
-            // Try to resolve via the workspaces query first. If the hint
-            // already matches a registry workspace_id, accept it without
-            // a network call.
-            if entries.iter().any(|e| e.workspace_id == hint) {
-                Some(hint.to_string())
-            } else if let Ok(client) = signed_in_client() {
-                let ws = client.list_my_workspaces().await.unwrap_or_default();
-                ws.into_iter()
-                    .find(|w| w.slug == hint || w.id == hint)
-                    .map(|w| w.id)
-            } else {
-                None
-            }
-        }
-    };
+    let entries = registry::read().context(REBUILD_LIST_READ)?;
+    let target_workspace_id =
+        registry_workspace_filter(workspace_hint.as_deref(), &entries).await?;
 
     let matches: Vec<_> = entries
         .iter()
@@ -8058,8 +9683,8 @@ async fn cmd_local_rm(
 
     if matches.is_empty() {
         anyhow::bail!(
-            "No registry entry matches slug `{}`{}.\n\
-             Run `statecraft live list` to see what's registered.",
+            "No design system called `{}` rebuilds on this computer{}.\n\
+             Run `statecraft design-system list --this-computer` to see the ones that do.",
             slug,
             workspace_hint
                 .as_deref()
@@ -8073,8 +9698,8 @@ async fn cmd_local_rm(
             .map(|e| e.workspace_id.as_str())
             .collect();
         anyhow::bail!(
-            "Slug `{slug}` is registered against multiple workspaces ({}). \
-             Pass `--workspace <id-or-slug>` to disambiguate.",
+            "`{slug}` rebuilds on this computer in more than 1 workspace ({}). \
+             Give it as `workspace/{slug}`.",
             workspaces.join(", "),
         );
     }
@@ -8083,123 +9708,184 @@ async fn cmd_local_rm(
     let removed = registry::remove(&entry.workspace_id, &entry.slug)?;
     if !removed {
         // Race: another caller already removed it between our list + remove.
-        anyhow::bail!("Registry entry vanished mid-call — re-run if needed.");
+        anyhow::bail!(
+            "`{}` stopped rebuilding on this computer while this command ran. Nothing more to do.",
+            entry.slug
+        );
     }
-    println!("✓ Removed registry entry for slug `{}`.", entry.slug);
+    println!("This computer no longer rebuilds `{}`.", entry.slug);
 
     use statecraft_sync_core::importer::dev_server::{stop_for_removed_source, RemovedSourceStop};
     match stop_for_removed_source(&entry.workspace_id, &entry.slug).await {
         Ok(RemovedSourceStop::NotRunning) => {}
-        Ok(RemovedSourceStop::StoppedByDaemon) => println!("✓ The sync daemon stopped its dev server."),
-        Ok(RemovedSourceStop::StoppedFromRecord) => println!("✓ Stopped its dev server."),
+        Ok(RemovedSourceStop::StoppedByDaemon) => println!("Sync stopped its dev server."),
+        Ok(RemovedSourceStop::StoppedFromRecord) => println!("Stopped its dev server."),
         Err(err) => eprintln!("Warning: {err:#}"),
     }
     clear_personal_dev_server_when_no_daemon(&entry.workspace_id, &entry.slug).await;
 
     println!();
     println!(
-        "Note: the design system `{}` itself still exists on the server. Delete it \
-         from the editor UI if you want it gone for collaborators too — the daemon \
-         will no longer publish updates from this machine.",
+        "The design system `{}` stays on the server, and others can still use it. \
+         To delete it for everyone, run `statecraft design-system rm`.",
         entry.slug,
     );
     Ok(())
 }
 
-/// Resolve a user-supplied workspace identifier (id or slug) to a concrete
-/// id. When no hint is given:
-///  - if the user has exactly one workspace, auto-pick it and tell the user;
-///  - if they have multiple and stdin is a TTY, show a picker;
-///  - otherwise error pointing at the `--workspace` flag.
-/// Resolve a workspace from an optional slug/id hint, returning `(id, slug)`
-/// so callers can surface a human-readable workspace name afterwards (e.g. in
-/// the `_status.md` pointer printed by `cmd_import`). Falls back to an
-/// interactive picker when no hint is given and stdin is a TTY.
+/// The error for a user who belongs to no workspace.
+const NO_WORKSPACE_MESSAGE: &str =
+    "You are not in a workspace yet. Create one with `statecraft workspace create --name <name>`.";
+
+/// Find the workspace the user named, as a slug or ID.
+fn find_workspace<'a>(
+    workspaces: &'a [WorkspaceSummary],
+    hint: &str,
+) -> Result<&'a WorkspaceSummary> {
+    let hint = hint.trim();
+    if let Some(w) = workspaces.iter().find(|w| w.id == hint || w.slug == hint) {
+        return Ok(w);
+    }
+    if workspaces.is_empty() {
+        anyhow::bail!("Workspace '{hint}' not found. {NO_WORKSPACE_MESSAGE}");
+    }
+    anyhow::bail!(
+        "Workspace '{hint}' not found. Your workspaces: {}.",
+        workspace_slugs(workspaces)
+    );
+}
+
+fn workspace_slugs(workspaces: &[WorkspaceSummary]) -> String {
+    workspaces
+        .iter()
+        .map(|w| w.slug.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The workspace to use when the user did not name one: their only
+/// workspace. With 0 or more than 1 it fails, listing the workspaces to
+/// choose from. It never shows a picker.
+///
+/// `flag` is how the user names a workspace, such as `--workspace` or the
+/// MCP tools' `workspaceId`.
+fn default_workspace<'a>(
+    workspaces: &'a [WorkspaceSummary],
+    flag: &str,
+) -> Result<&'a WorkspaceSummary> {
+    match workspaces {
+        [] => anyhow::bail!("{NO_WORKSPACE_MESSAGE}"),
+        [only] => Ok(only),
+        many => anyhow::bail!(
+            "You belong to {} workspaces. Say which one to use with `{flag}`: {}.",
+            many.len(),
+            workspace_slugs(many)
+        ),
+    }
+}
+
+/// The workspace a command that creates something works in.
+///
+/// A named workspace is always used. With none named, Local mode uses the
+/// user's only workspace (see [`default_workspace`]). A team server needs
+/// the workspace named, because a user invited to a teammate's workspace
+/// may have only that one.
+fn choose_workspace<'a>(
+    workspaces: &'a [WorkspaceSummary],
+    hint: Option<&str>,
+    local: bool,
+) -> Result<&'a WorkspaceSummary> {
+    match hint.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => find_workspace(workspaces, h),
+        None if local => default_workspace(workspaces, "--workspace"),
+        None => anyhow::bail!(
+            "Say which workspace to use with `--workspace <workspace>`. A team server \
+             needs it. Run `statecraft workspace list` to see your workspaces."
+        ),
+    }
+}
+
+/// Resolve the `--workspace` of a command that creates something, with the
+/// rules of [`choose_workspace`]. Prints the workspace's name when it was
+/// not named.
+async fn resolve_workspace_for_create(
+    client: &ConvexHttpClient,
+    hint: Option<&str>,
+) -> Result<WorkspaceSummary> {
+    let named = hint.is_some_and(|h| !h.trim().is_empty());
+    // Only an unnamed workspace needs to know the server's mode.
+    let local = !named && client.local_single_user().await?;
+    let workspaces = client.list_my_workspaces().await?;
+    let ws = choose_workspace(&workspaces, hint, local)?.clone();
+    if !named {
+        eprintln!("Using workspace {}.", ws.name);
+    }
+    Ok(ws)
+}
+
+/// Resolve an optional workspace slug or ID, returning `(id, slug)`. With
+/// none given, uses the user's only workspace on any server (see
+/// [`default_workspace`]). Used by `design-system add`, `publish` and
+/// `pr-review`.
 async fn resolve_workspace_with_slug(
     client: &ConvexHttpClient,
     hint: Option<&str>,
 ) -> Result<(String, String)> {
-    use dialoguer::{theme::ColorfulTheme, Select};
-
     let workspaces = client.list_my_workspaces().await?;
-    if workspaces.is_empty() {
-        anyhow::bail!(
-            "No workspaces found. Create one in the browser first, then rerun this command."
-        );
-    }
-
-    if let Some(h) = hint {
-        if let Some(w) = workspaces.iter().find(|w| w.id == h || w.slug == h) {
-            return Ok((w.id.clone(), w.slug.clone()));
+    let ws = match hint.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(h) => find_workspace(&workspaces, h)?,
+        None => {
+            let ws = default_workspace(&workspaces, "--workspace")?;
+            eprintln!("Using workspace {}.", ws.name);
+            ws
         }
-        anyhow::bail!(
-            "Workspace '{h}' not found. Available: {}",
-            workspaces.iter().map(|w| w.slug.as_str()).collect::<Vec<_>>().join(", ")
-        );
-    }
-
-    if workspaces.len() == 1 {
-        eprintln!("→ using workspace `{}` (only one)", workspaces[0].slug);
-        return Ok((workspaces[0].id.clone(), workspaces[0].slug.clone()));
-    }
-
-    if !can_prompt() {
-        let avail = workspaces
-            .iter()
-            .map(|w| w.slug.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        anyhow::bail!(
-            "--workspace is required when you belong to multiple workspaces \
-             (off-TTY or --non-interactive). Available: {avail}"
-        );
-    }
-
-    let labels: Vec<String> = workspaces
-        .iter()
-        .map(|w| format!("{} ({})", w.name, w.slug))
-        .collect();
-    let picked = Select::with_theme(&ColorfulTheme::default())
-        .with_prompt("Pick a workspace")
-        .items(&labels)
-        .interact()?;
-    Ok((workspaces[picked].id.clone(), workspaces[picked].slug.clone()))
+    };
+    Ok((ws.id.clone(), ws.slug.clone()))
 }
 
-/// Strict workspace resolver — accepts a slug or id and errors if the user
-/// belongs to no workspace by that name. Unlike [`resolve_workspace_with_slug`]
-/// there is no interactive picker fallback; the caller is expected to require an
-/// explicit ref. Returns the full summary so callers can show name/slug in
-/// confirmation prompts and errors.
+/// Resolve a workspace slug or ID that the user must give. Returns the full
+/// summary so callers can show the name in prompts and errors.
 async fn resolve_workspace_summary(
     client: &ConvexHttpClient,
     hint: &str,
 ) -> Result<WorkspaceSummary> {
     let workspaces = client.list_my_workspaces().await?;
-    if let Some(w) = workspaces.iter().find(|w| w.id == hint || w.slug == hint) {
-        return Ok(w.clone());
-    }
-    let avail = workspaces
-        .iter()
-        .map(|w| w.slug.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if avail.is_empty() {
-        anyhow::bail!(
-            "Workspace '{hint}' not found. You don't belong to any workspaces yet — \
-             create one with `statecraft workspace create --name <name>`."
-        );
-    }
-    anyhow::bail!("Workspace '{hint}' not found. Available: {avail}");
+    Ok(find_workspace(&workspaces, hint)?.clone())
 }
 
-/// Resolve a design-system reference (slug or id) within a specific
-/// workspace. Returns the full row so callers can show the name in prompts.
+/// Resolve a design system in a known workspace. `hint` is an ID, a slug or
+/// `workspace/slug`, the form `design-system list` prints. The workspace in
+/// `workspace/slug` must be this one. Returns the full row so callers can
+/// show the name in prompts.
+///
+/// Every command that takes a design system resolves it here, or through
+/// [`resolve_design_system`] when it has no workspace yet.
 async fn resolve_design_system_row(
     client: &ConvexHttpClient,
     workspace_id: &str,
     hint: &str,
 ) -> Result<DesignSystemRow> {
+    let hint = match parse_workspace_ref(hint) {
+        WorkspaceRef::Full { workspace, name } => {
+            let workspaces = client.list_my_workspaces().await?;
+            let named = find_workspace(&workspaces, workspace)?;
+            if named.id != workspace_id {
+                let this = workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id)
+                    .map_or(workspace_id, |w| w.slug.as_str());
+                anyhow::bail!(
+                    "The design system '{workspace}/{name}' is in workspace '{}', but this \
+                     command uses workspace '{this}'. Give a design system in '{this}', or \
+                     use `--workspace {}`.",
+                    named.slug,
+                    named.slug,
+                );
+            }
+            name
+        }
+        WorkspaceRef::Bare(name) => name,
+    };
     let rows = client.list_design_systems_for_workspace(workspace_id).await?;
     if let Some(r) = rows.iter().find(|r| r.id == hint || r.slug == hint) {
         return Ok(r.clone());
@@ -8211,34 +9897,293 @@ async fn resolve_design_system_row(
         .join(", ");
     if avail.is_empty() {
         anyhow::bail!(
-            "Design system '{hint}' not found — this workspace has no design systems yet. \
-             Run `statecraft design-system import …` or `statecraft live register …` first."
+            "Design system '{hint}' not found. This workspace has no design systems yet. \
+             {ADD_DESIGN_SYSTEM_FIRST}"
         );
     }
     anyhow::bail!("Design system '{hint}' not found in this workspace. Available: {avail}");
 }
 
-/// Resolve a project reference: either a Convex `_id` or `<ws-slug>/<proj-slug>`.
+/// The workspace and design system for a command that takes `--workspace`
+/// and a design system, such as `journey survey` or `project import`. The
+/// design system is an ID, a slug or `workspace/slug`. Without
+/// `--workspace`, the workspace comes from `workspace/slug` or from the
+/// design system's ID.
+async fn resolve_workspace_and_design_system(
+    client: &ConvexHttpClient,
+    workspace: Option<&str>,
+    design_system: &str,
+) -> Result<(WorkspaceSummary, DesignSystemRow)> {
+    let mut hint = workspace_for_design_system(workspace, design_system).map(str::to_string);
+    if hint.is_none() {
+        // The server refuses a slug as an ID, so an error means a slug.
+        if let Ok(row) = client.get_design_system_by_id(design_system.trim()).await {
+            hint = Some(row.workspace_id);
+        }
+    }
+    let ws = resolve_workspace_for_create(client, hint.as_deref()).await?;
+    let row = resolve_design_system_row(client, &ws.id, design_system).await?;
+    Ok((ws, row))
+}
+
+/// The workspace a command works in when it takes `--workspace` and a design
+/// system. `--workspace` wins. Without it, the workspace in a
+/// `workspace/slug` design system is used.
+fn workspace_for_design_system<'a>(workspace: Option<&'a str>, design_system: &'a str) -> Option<&'a str> {
+    match workspace.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => Some(w),
+        None => match parse_workspace_ref(design_system) {
+            WorkspaceRef::Full { workspace, .. } => Some(workspace),
+            WorkspaceRef::Bare(_) => None,
+        },
+    }
+}
+
+const ADD_DESIGN_SYSTEM_FIRST: &str =
+    "Add a design system first: `statecraft design-system add <folder>`.";
+
+/// The error for `project create` without `--design-system`. The project
+/// keeps its design system for good, so the CLI never picks one.
+fn missing_design_system_message(rows: &[DesignSystemRow]) -> String {
+    if rows.is_empty() {
+        return ADD_DESIGN_SYSTEM_FIRST.to_string();
+    }
+    let slugs = rows.iter().map(|r| r.slug.as_str()).collect::<Vec<_>>().join(", ");
+    format!(
+        "Say which design system the project uses with `--design-system`. \
+         The project keeps it for good. Design systems in this workspace: {slugs}."
+    )
+}
+
+/// Resolve a project reference: an ID, `<workspace>/<project>`, or a bare
+/// project name when the user belongs to exactly 1 workspace (see
+/// [`parse_workspace_ref`]).
 async fn resolve_project_summary(
     client: &ConvexHttpClient,
     hint: &str,
 ) -> Result<ProjectSummary> {
     let projects = client.list_accessible_projects().await?;
-    if let Some(p) = projects.iter().find(|p| p.id == hint) {
+    if let Some(p) = projects.iter().find(|p| p.id == hint.trim()) {
         return Ok(p.clone());
     }
-    if let Some((ws, ps)) = hint.split_once('/') {
+    let name = match parse_workspace_ref(hint) {
+        WorkspaceRef::Full { workspace, name } => {
+            if let Some(p) = projects.iter().find(|p| {
+                (p.workspace_slug == workspace || p.workspace_id == workspace) && p.slug == name
+            }) {
+                return Ok(p.clone());
+            }
+            // A folder name, which differs from the slug when the name was in use.
+            if let Some(root) = statecraft_sync_core::settings::load_sync_folder() {
+                let folder = root.join(&workspace).join(&name);
+                let ids = statecraft_sync_core::serializer::read_folder_ids(&folder);
+                if let Some(p) = projects.iter().find(|p| ids.project_id.as_deref() == Some(&p.id)) {
+                    return Ok(p.clone());
+                }
+            }
+            return Err(NotFound(format!(
+                "Project '{hint}' not found. Give it as `workspace/project` or an ID. \
+                 Run `statecraft project list` to see your projects."
+            ))
+            .into());
+        }
+        WorkspaceRef::Bare(name) => name,
+    };
+    let workspaces = client.list_my_workspaces().await?;
+    if let Some(ws) = sole_workspace(&workspaces) {
         if let Some(p) = projects
             .iter()
-            .find(|p| p.workspace_slug == ws && p.slug == ps)
+            .find(|p| p.workspace_id == ws.id && p.slug == name)
         {
             return Ok(p.clone());
         }
     }
-    anyhow::bail!(
-        "Project '{hint}' not found. Use `<workspace-slug>/<project-slug>` or a \
-         project id. Run `statecraft project list` to see available projects."
-    );
+    let full_names: Vec<String> = projects
+        .iter()
+        .filter(|p| p.slug == name)
+        .map(|p| format!("{}/{}", p.workspace_slug, p.slug))
+        .collect();
+    Err(bare_name_error(
+        "project",
+        name,
+        workspaces.len(),
+        &full_names,
+        "statecraft project list",
+    ))
+}
+
+/// How a user names something that belongs to a workspace, such as a design
+/// system or a project.
+///
+/// Commands that look up an existing thing take one positional argument in
+/// one of these forms:
+///
+/// - `workspace/name`, where the workspace is a slug or ID
+/// - an ID
+/// - a bare name, which works only when the user belongs to exactly 1
+///   workspace, so joining a second workspace never changes what a command
+///   acts on
+///
+/// Try an ID before a bare name. Use [`sole_workspace`] and
+/// [`bare_name_error`] for the bare-name rule.
+#[derive(Debug, PartialEq, Eq)]
+enum WorkspaceRef<'a> {
+    /// `workspace/name`.
+    Full { workspace: &'a str, name: &'a str },
+    /// A name or an ID, with no workspace.
+    Bare(&'a str),
+}
+
+fn parse_workspace_ref(input: &str) -> WorkspaceRef<'_> {
+    let input = input.trim();
+    match input.split_once('/') {
+        Some((workspace, name)) => WorkspaceRef::Full {
+            workspace: workspace.trim(),
+            name: name.trim(),
+        },
+        None => WorkspaceRef::Bare(input),
+    }
+}
+
+/// The workspace a bare name belongs to: the user's only workspace, or
+/// `None` when they belong to none or to more than 1.
+fn sole_workspace(workspaces: &[WorkspaceSummary]) -> Option<&WorkspaceSummary> {
+    match workspaces {
+        [only] => Some(only),
+        _ => None,
+    }
+}
+
+/// The error for a bare name that cannot be used, because the user belongs
+/// to 0 or several workspaces, or because nothing has that name.
+///
+/// `kind` is singular, such as "design system". `full_names` lists
+/// `workspace/name` for each match, for the user to choose from.
+/// `list_command` is the command that lists every full name.
+fn bare_name_error(
+    kind: &str,
+    name: &str,
+    workspace_count: usize,
+    full_names: &[String],
+    list_command: &str,
+) -> anyhow::Error {
+    let message = if workspace_count == 0 {
+        NO_WORKSPACE_MESSAGE.to_string()
+    } else if full_names.is_empty() {
+        format!(
+            "No {kind} called '{name}' was found. Give it as `workspace/name` or an ID. \
+             Run `{list_command}` to see the full names."
+        )
+    } else if workspace_count == 1 {
+        format!("No {kind} called '{name}' was found. Did you mean {}?", full_names.join(" or "))
+    } else {
+        format!(
+            "Give the {kind} as `workspace/name`: {}. A name alone works only when you \
+             belong to 1 workspace, and you belong to {workspace_count}.",
+            full_names.join(" or ")
+        )
+    };
+    NotFound(message).into()
+}
+
+/// The workspace and name that `design-system rebuild`, `status` and
+/// `stop-building` look up, as `(workspace, name)`. The workspace is a slug or ID, or `None`
+/// for the older `--slug` form given without `--workspace`.
+async fn resolve_live_ref(r: LiveDesignSystemRef) -> Result<(Option<String>, String)> {
+    let Some(input) = r.design_system else {
+        // The older `--slug` form keeps its own lookup unchanged.
+        return Ok((r.workspace, r.slug.unwrap_or_default()));
+    };
+    let name = match parse_workspace_ref(&input) {
+        WorkspaceRef::Full { workspace, name } => {
+            return Ok((Some(workspace.to_string()), name.to_string()))
+        }
+        WorkspaceRef::Bare(name) => name.to_string(),
+    };
+    // Signed out or offline, the workspaces this computer rebuilds for stand
+    // in for the user's workspaces, so `live build` and `live rm` still work.
+    let offline = || -> Result<(Option<String>, String)> {
+        let entries = registry::read().context(REBUILD_LIST_READ)?;
+        live_bare_name_offline(&name, &entries)
+    };
+    let Ok(client) = signed_in_client() else {
+        return offline();
+    };
+    let Ok(workspaces) = client.list_my_workspaces().await else {
+        return offline();
+    };
+    resolve_bare_live_name(&client, &workspaces, name).await
+}
+
+/// [`resolve_live_ref`] for commands that read the server and so have no
+/// signed-out fallback. It fails when the workspaces cannot be listed.
+async fn resolve_live_ref_online(
+    client: &ConvexHttpClient,
+    r: LiveDesignSystemRef,
+) -> Result<(Option<String>, String)> {
+    let Some(input) = r.design_system else {
+        return Ok((r.workspace, r.slug.unwrap_or_default()));
+    };
+    let name = match parse_workspace_ref(&input) {
+        WorkspaceRef::Full { workspace, name } => {
+            return Ok((Some(workspace.to_string()), name.to_string()))
+        }
+        WorkspaceRef::Bare(name) => name.to_string(),
+    };
+    let workspaces = client.list_my_workspaces().await?;
+    resolve_bare_live_name(client, &workspaces, name).await
+}
+
+/// A bare design system name, or ID, as `(workspace, name)`.
+async fn resolve_bare_live_name(
+    client: &ConvexHttpClient,
+    workspaces: &[WorkspaceSummary],
+    name: String,
+) -> Result<(Option<String>, String)> {
+    if let Ok(row) = client.get_design_system_by_id(&name).await {
+        return Ok((Some(row.workspace_id), row.slug));
+    }
+    if let Some(ws) = sole_workspace(workspaces) {
+        return Ok((Some(ws.id.clone()), name));
+    }
+    let full_names = design_system_full_names(client, workspaces, &name).await;
+    Err(bare_name_error(
+        "design system",
+        &name,
+        workspaces.len(),
+        &full_names,
+        "statecraft design-system list",
+    ))
+}
+
+/// The bare-name rule for `live` commands when signed out: a bare name works
+/// when every design system on this computer is in the same workspace.
+fn live_bare_name_offline(
+    name: &str,
+    entries: &[registry::RegistryEntry],
+) -> Result<(Option<String>, String)> {
+    let mut workspace_ids: Vec<&str> = entries.iter().map(|e| e.workspace_id.as_str()).collect();
+    workspace_ids.sort_unstable();
+    workspace_ids.dedup();
+    match workspace_ids.as_slice() {
+        [] => anyhow::bail!(
+            "No design system rebuilds on this computer. Run `statecraft design-system list --this-computer` to check."
+        ),
+        [only] => return Ok((Some(only.to_string()), name.to_string())),
+        _ => {}
+    }
+    let full_names: Vec<String> = entries
+        .iter()
+        .filter(|e| e.slug == name)
+        .map(|e| format!("{}/{}", e.workspace_id, e.slug))
+        .collect();
+    Err(bare_name_error(
+        "design system",
+        name,
+        workspace_ids.len(),
+        &full_names,
+        "statecraft design-system list --this-computer",
+    ))
 }
 
 /// Resolve the repo root for `import`. The flag (`--repo-root`) is the
@@ -8742,7 +10687,7 @@ fn resolve_css_engine(
     {
         Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt(
-                "Replace the registry-default imports instead of appending? \
+                "Replace the engine's default imports instead of adding to them? \
                  (Only check if your setup remaps the engine's standard CSS module.)",
             )
             .default(false)
@@ -8780,6 +10725,170 @@ fn print_tailwind_path_hint(label: &str, found: &[&'static str], conventions: &[
     }
 }
 
+/// Flags for `design-system publish` and its hidden older name, top-level
+/// `publish`.
+#[derive(Args)]
+struct PublishArgs {
+    /// Name of the design system in the token's workspace. If there is
+    /// none with this name yet, the publish creates one, with the
+    /// framework and display name from statecraft.yaml. Not needed with
+    /// `--dry-run`.
+    #[arg(long)]
+    slug: Option<String>,
+    /// Path to statecraft.yaml. It holds the design system's settings
+    /// and its `build:` block (entry, framework, frame). Commit it to the
+    /// repo.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Workspace token, from `statecraft tokens create`. Or set
+    /// `STATECRAFT_TOKEN`. Not needed with `--dry-run` or `--build-only`.
+    /// Your sign-in is not used. To publish from your own computer without
+    /// a token, run `statecraft design-system add`.
+    #[arg(long)]
+    token: Option<String>,
+    /// Check that statecraft.yaml is valid, then stop. Does not build or
+    /// upload.
+    #[arg(long = "dry-run", conflicts_with = "build_only")]
+    dry_run: bool,
+    /// Build the design system but do not upload it. Use this to test a
+    /// build.
+    #[arg(long = "build-only", conflicts_with = "dry_run")]
+    build_only: bool,
+    /// A separate YAML file to store as the design system's settings.
+    ///
+    /// Without it, the CLI stores statecraft.yaml without its build-only
+    /// blocks (`build`, `install`, `cssEngine`, `pandaConfig`,
+    /// `resolveConditions` and `tailwind.build`). One statecraft.yaml for
+    /// both is the usual setup. With it, the CLI stores this file as it is.
+    #[arg(long = "yaml-for-row", hide = true)]
+    yaml_for_row: Option<PathBuf>,
+    /// Address of your team's Statecraft server, the one you open the
+    /// editor at. For example `https://editor.example.com`. Or set
+    /// `STATECRAFT_SERVER`. Defaults to the server this computer uses.
+    #[arg(long)]
+    server: Option<String>,
+    /// The server's backend address, used as given. `--server` and
+    /// `STATECRAFT_SERVER` take priority over it.
+    #[arg(long, hide = true)]
+    url: Option<String>,
+    /// Fail if the build exports a name that is not in the `scope:` block
+    /// of statecraft.yaml. Without it, the publish warns and goes ahead.
+    /// Use it in CI to catch a new component left out of statecraft.yaml.
+    #[arg(long)]
+    strict_scope: bool,
+    /// Do not install packages. Use it when an earlier CI step runs
+    /// `npm ci` or `pnpm install`. Set every other build setting in the
+    /// `install:` and `build:` blocks of statecraft.yaml.
+    #[arg(long)]
+    skip_install: bool,
+    /// Write the structured JSON result to <path> in addition to stdout
+    /// (where it always goes). Useful as a GitHub Actions artifact.
+    #[arg(long = "status-file")]
+    status_file: Option<PathBuf>,
+    /// With `--build-only`, save the built JavaScript to <path>.
+    #[arg(long = "emit-bundle", requires = "build_only", hide = true)]
+    emit_bundle: Option<PathBuf>,
+    /// With `--build-only`, save the built CSS to <path>, if the build
+    /// made any.
+    #[arg(long = "emit-css", requires = "build_only", hide = true)]
+    emit_css: Option<PathBuf>,
+    /// After publishing, delete every pending component edit in this
+    /// design system, for everyone. Use this in a job that runs after a
+    /// merge.
+    #[arg(long = "clear-pending-edits")]
+    clear_pending_edits: bool,
+    /// The repository the manifest describes. Relative paths in the
+    /// manifest resolve against it, and the build runs from it. Defaults to
+    /// the manifest's own folder. Use it with a manifest kept outside the
+    /// repository, so the build writes no file into it.
+    #[arg(long = "repo-root")]
+    repo_root: Option<PathBuf>,
+    /// The build's scratch folder, used as given. Defaults to
+    /// `<repo>/.statecraft-ci-build/<slug>`. Install and build logs land in
+    /// it.
+    #[arg(long = "scratch-dir", hide = true)]
+    scratch_dir: Option<PathBuf>,
+    /// Run no command that writes into the repository: no package install,
+    /// no workspace build and no CSS-engine codegen. A repository with no
+    /// `node_modules` fails with the commands to run in it. Statecraft's
+    /// Local mode uses this to build a folder the user chose.
+    #[arg(long = "leave-repo-unchanged", hide = true)]
+    leave_repo_unchanged: bool,
+    /// The repository is a clone or copy that Statecraft made. Statecraft
+    /// records each package install it finishes there, and installs again
+    /// when the record is missing, so an install that stopped part way is
+    /// not used. Do not pass it for your own folder.
+    #[arg(long = "statecraft-clone", conflicts_with = "leave_repo_unchanged", hide = true)]
+    statecraft_clone: bool,
+}
+
+impl From<PublishArgs> for PublishCliArgs {
+    fn from(a: PublishArgs) -> Self {
+        PublishCliArgs {
+            slug: a.slug,
+            manifest: a.manifest,
+            token: a.token,
+            dry_run: a.dry_run,
+            build_only: a.build_only,
+            yaml_for_row: a.yaml_for_row,
+            server: a.server,
+            url: a.url,
+            strict_scope: a.strict_scope,
+            skip_install: a.skip_install,
+            status_file: a.status_file,
+            emit_bundle: a.emit_bundle,
+            emit_css: a.emit_css,
+            clear_pending_edits: a.clear_pending_edits,
+            repo_root: a.repo_root,
+            scratch_dir: a.scratch_dir,
+            leave_repo_unchanged: a.leave_repo_unchanged,
+            statecraft_clone: a.statecraft_clone,
+        }
+    }
+}
+
+/// The text shown when a real publish has no workspace token.
+const PUBLISH_NEEDS_TOKEN: &str = "A workspace token is needed to publish. Pass `--token <value>` or set \
+     STATECRAFT_TOKEN. Create one with `statecraft tokens create`. To publish from your own computer \
+     without a token, run `statecraft design-system add <folder>`, or ask your coding agent to use the \
+     `publish_local_design_system` tool.";
+
+/// Every place `design-system publish` can take the server's address from.
+struct PublishAddress {
+    /// `--server`: the editor address.
+    server: Option<String>,
+    /// `STATECRAFT_SERVER`: the editor address.
+    env_server: Option<String>,
+    /// `--url`: the backend address.
+    url: Option<String>,
+    /// `VITE_CONVEX_URL`: the backend address. Statecraft's own worker sets it.
+    env_convex_url: Option<String>,
+    /// The backend of the server this computer uses, or the built-in default.
+    saved: String,
+}
+
+/// Decide which backend `design-system publish` uploads to.
+///
+/// 1. `--server`, looked up through the editor's `/config.json` as
+///    `statecraft login <server>` does.
+/// 2. `STATECRAFT_SERVER`, looked up the same way.
+/// 3. `--url`, used as given.
+/// 4. `VITE_CONVEX_URL`, used as given.
+/// 5. The saved server, then the built-in default.
+///
+/// The lookup does not save the server, so a CI run leaves this computer's
+/// settings alone.
+async fn publish_backend_url(address: PublishAddress) -> Result<String> {
+    if let Some(editor) = address.server.or(address.env_server) {
+        let found = statecraft_sync_core::deployment::discover(&editor).await?;
+        return Ok(found.convex_url);
+    }
+    Ok(address
+        .url
+        .or(address.env_convex_url)
+        .unwrap_or(address.saved))
+}
+
 #[derive(Default)]
 struct PublishCliArgs {
     slug: Option<String>,
@@ -8793,6 +10902,9 @@ struct PublishCliArgs {
     /// `--yaml-for-row` — alternative yaml uploaded as the row's
     /// `yaml` field. See the Publish command's flag docstring.
     yaml_for_row: Option<PathBuf>,
+    /// `--server`: the editor address, looked up through `/config.json`.
+    server: Option<String>,
+    /// `--url`: the backend address, used as given.
     url: Option<String>,
     strict_scope: bool,
     skip_install: bool,
@@ -8914,30 +11026,63 @@ async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
     };
 
     // Validate + BuildOnly skip the token entirely (no Convex roundtrip).
-    // Real publishes require the workspace bearer.
+    // Real publishes require the workspace bearer. Every failure from here on
+    // writes the same failure record as a failed build, so CI and the worker
+    // read why it failed rather than an empty status file.
     let token = if matches!(mode, PublishMode::Real) {
         if resolved_slug.is_none() && !manifest_unreadable {
-            return Err(anyhow::anyhow!(
-                "--slug is required for a real publish. Pass `--slug <name>`, or declare a top-level `slug:` in {} (or `--dry-run` / `--build-only` to skip Convex entirely).",
-                args.manifest.display()
-            ));
+            emit_failure(
+                "No design system name",
+                format!(
+                    "A real publish needs the name of the design system to publish to. Neither `--slug` nor a top-level `slug:` in {} gives one.",
+                    args.manifest.display()
+                ),
+                Some(format!(
+                    "Pass `--slug <name>`, or add a top-level `slug:` to {}. To check the manifest without publishing, use `--dry-run` or `--build-only`.",
+                    args.manifest.display()
+                )),
+            );
+            std::process::exit(1);
         }
-        args.token
-            .clone()
-            .or_else(|| ENV_TOKEN.get().cloned())
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Token required. Pass `--token <value>` or set STATECRAFT_TOKEN. Create with `statecraft tokens create`."
-                )
-            })?
+        match args.token.clone().or_else(|| ENV_TOKEN.get().cloned()) {
+            Some(token) => token,
+            None => {
+                emit_failure("No workspace token", PUBLISH_NEEDS_TOKEN.to_string(), None);
+                std::process::exit(1);
+            }
+        }
     } else {
         String::new()
     };
 
-    let deployment_url = match args.url {
-        Some(u) => u,
-        None => std::env::var("VITE_CONVEX_URL")
-            .unwrap_or_else(|_| statecraft_sync_core::deployment::convex_url()),
+    // Only a real publish talks to the server, so only a real publish looks
+    // up `--server`. A dry run or a build works with no network.
+    let deployment_url = if matches!(mode, PublishMode::Real) {
+        match publish_backend_url(PublishAddress {
+            server: args.server.clone(),
+            env_server: non_empty_env("STATECRAFT_SERVER"),
+            url: args.url.clone(),
+            env_convex_url: non_empty_env("VITE_CONVEX_URL"),
+            saved: statecraft_sync_core::deployment::convex_url(),
+        })
+        .await
+        {
+            Ok(url) => url,
+            Err(err) => {
+                emit_failure(
+                    "Cannot find the Statecraft server",
+                    format!("{err:#}"),
+                    // Only the `--server` lookup can fail. `--url` is used as given.
+                    Some(
+                        "Check the address given by `--server` or STATECRAFT_SERVER. It must be the address of the Statecraft editor, the one you open in a browser."
+                            .to_string(),
+                    ),
+                );
+                std::process::exit(1);
+            }
+        }
+    } else {
+        statecraft_sync_core::deployment::convex_url()
     };
 
     let client = ConvexHttpClient::for_ci(deployment_url);
@@ -9287,12 +11432,14 @@ async fn cmd_journey_import(
     repo: Option<&str>,
     folder: Option<&Path>,
     host: Option<&str>,
-    workspace: &str,
+    workspace: Option<&str>,
     design_system: &str,
     journey: &str,
     summary: &str,
     repo_ref: Option<&str>,
+    agent: Option<&str>,
     wait: bool,
+    timeout: Option<u64>,
     json: bool,
 ) -> Result<()> {
     let journey_trimmed = journey.trim();
@@ -9321,19 +11468,14 @@ async fn cmd_journey_import(
                 git_ref: repo_ref,
             }
         }
-        (None, None) => anyhow::bail!(
-            "pass a repository (`owner/name`) or `--folder <path>`. \
-             A folder is read by this process and never leaves your machine, \
-             but the command has to stay running for the whole import."
-        ),
+        (None, None) => anyhow::bail!("Give a repository (`owner/name`) or a folder on this machine (`--folder .`)."),
     };
     let label = match &source {
         AgentImportSource::Repo { repo_path, .. } => (*repo_path).to_string(),
         AgentImportSource::Folder { label } => format!("folder `{label}`"),
     };
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace).await?;
-    let ds_row = resolve_design_system_row(&client, &ws.id, design_system).await?;
+    let (ws, ds_row) = resolve_workspace_and_design_system(&client, workspace, design_system).await?;
     let framework = ds_row
         .framework
         .clone()
@@ -9341,20 +11483,23 @@ async fn cmd_journey_import(
     if !json {
         eprintln!("→ starting targeted run on {label}");
     }
-    let run_id = client
-        .journey_create(
-            &ws.id,
-            &ds_row.id,
-            &framework,
-            &source,
-            Some((journey_trimmed, summary_trimmed)),
-        )
-        .await?;
+    let (run_id, coding_agent) = create_journey_run(
+        &client,
+        &ws.id,
+        &ds_row.id,
+        &framework,
+        &source,
+        Some((journey_trimmed, summary_trimmed)),
+        agent,
+        coding_agent::pick_agent,
+    )
+    .await?;
     // Start serving immediately: the worker may be on an ephemeral machine
     // that is already booting, and it blocks on the relay pairing.
-    let serve = folder_root.as_ref().map(|(root, _)| {
-        spawn_folder_serve(client.clone(), run_id.clone(), "journey", root.clone())
-    });
+    let serve = match &folder_root {
+        Some((root, _)) => start_folder_serve(&client, &run_id, "journey", root).await?,
+        None => None,
+    };
     if json {
         // `repo` stays on the repo arm rather than being renamed: it is a
         // documented `--json` key and a script reading it predates --folder.
@@ -9371,14 +11516,17 @@ async fn cmd_journey_import(
     } else {
         eprintln!("→ run id: {run_id}");
         eprintln!(
-            "→ open: <editor>/w/{workspace}/journey-import/{run_id}",
+            "→ open: <editor>/w/{}/journey-import/{run_id}", ws.slug,
         );
         if serve.is_some() {
             eprintln!("→ serving {label} — keep this command running until the run finishes");
         }
     }
+    // The coding agent runs inside this process, so wait for the run to end.
+    let wait = wait || coding_agent.is_some();
+    let running_agent = start_journey_agent(&client, &run_id, coding_agent, "builds the journey", NO_KEY, json)?;
     let result = if wait {
-        journey_wait_for_terminal(&client, &run_id, json, None).await
+        journey_wait(&client, std::slice::from_ref(&run_id), json, timeout, running_agent, "statecraft journey import").await
     } else {
         if serve.is_some() && !json {
             eprintln!(
@@ -9394,71 +11542,269 @@ async fn cmd_journey_import(
     result
 }
 
+/// Which journeys `journey survey --pick` builds once the survey finishes.
+#[derive(Debug, PartialEq)]
+enum JourneyPick {
+    All,
+    Ids(Vec<String>),
+}
+
+/// Read the `--pick` values: `all`, or journey IDs separated by commas.
+fn parse_journey_pick(values: &[String]) -> Result<JourneyPick> {
+    let ids: Vec<String> = values
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect();
+    if ids.is_empty() {
+        anyhow::bail!("--pick needs `all` or at least 1 journey ID, for example `--pick j-checkout-00`.");
+    }
+    if ids.iter().any(|id| id == "all") {
+        if ids.len() > 1 {
+            anyhow::bail!("--pick takes `all` or a list of journey IDs, not both.");
+        }
+        return Ok(JourneyPick::All);
+    }
+    Ok(JourneyPick::Ids(ids))
+}
+
+/// Why a team server cannot survey a folder. Each picked journey builds as
+/// its own run, and on a team server each run needs this command to serve the
+/// folder over the relay while it builds.
+const SURVEY_FOLDER_NEEDS_LOCAL_MODE: &str = "`journey survey --folder` only works in Local mode. \
+On a team server, each journey you pick builds as a separate run, and each run needs this command \
+to send it the folder. Survey a repository instead, or build 1 journey with \
+`statecraft journey import --folder <path> --wait`.";
+
+/// Refuse `journey survey --folder` unless the server runs in Local mode.
+async fn check_survey_folder_allowed(client: &ConvexHttpClient) -> Result<()> {
+    if !client.local_single_user().await? {
+        anyhow::bail!("{SURVEY_FOLDER_NEEDS_LOCAL_MODE}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn cmd_journey_survey(
-    repo: &str,
+    repo: Option<&str>,
+    folder: Option<&Path>,
     host: Option<&str>,
-    workspace: &str,
+    workspace: Option<&str>,
     design_system: &str,
     repo_ref: Option<&str>,
+    pick: Option<&[String]>,
+    agent: Option<&str>,
     wait: bool,
+    timeout: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    validate_host(host)?;
-    validate_repo_spec(repo, host)?;
+    // Check every argument before the run exists, so a mistake does not leave
+    // a survey running that nobody will pick from.
+    let pick = pick.map(parse_journey_pick).transpose()?;
+    let folder_root = match folder {
+        Some(f) => Some(resolve_import_folder(f)?),
+        None => None,
+    };
+    let source = match (&folder_root, repo) {
+        (Some((_, label)), _) => AgentImportSource::Folder { label },
+        (None, Some(r)) => {
+            validate_host(host)?;
+            validate_repo_spec(r, host)?;
+            AgentImportSource::Repo {
+                repo_path: r,
+                host,
+                git_ref: repo_ref,
+            }
+        }
+        (None, None) => anyhow::bail!("Give a repository (`owner/name`) or, in Local mode, a folder on this machine (`--folder .`)."),
+    };
+    let label = match &source {
+        AgentImportSource::Repo { repo_path, .. } => (*repo_path).to_string(),
+        AgentImportSource::Folder { label } => format!("folder `{label}`"),
+    };
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace).await?;
-    let ds_row = resolve_design_system_row(&client, &ws.id, design_system).await?;
+    if folder_root.is_some() {
+        check_survey_folder_allowed(&client).await?;
+    }
+    let (ws, ds_row) = resolve_workspace_and_design_system(&client, workspace, design_system).await?;
     let framework = ds_row
         .framework
         .clone()
         .unwrap_or_else(|| "react".into());
     if !json {
-        eprintln!("→ starting survey run on {repo}");
+        eprintln!("→ starting survey run on {label}");
     }
-    let run_id = client
-        .journey_create(
-            &ws.id,
-            &ds_row.id,
-            &framework,
-            // Survey has no `--folder` arm: `journey pick` spawns child build
-            // runs on the worker, each of which needs the folder served, so a
-            // folder survey means holding the serve across a user decision.
-            // That is a design question, not plumbing.
-            &AgentImportSource::Repo {
-                repo_path: repo,
-                host,
-                git_ref: repo_ref,
-            },
-            None, // survey mode
-        )
-        .await?;
+    let (run_id, coding_agent) = create_journey_run(
+        &client,
+        &ws.id,
+        &ds_row.id,
+        &framework,
+        &source,
+        None, // survey mode
+        agent,
+        coding_agent::pick_agent,
+    )
+    .await?;
+    // Local mode only, checked above: this records the path on the run and
+    // returns no handle. Each journey picked later builds from the same path,
+    // copied by `markJourneysPicked`.
+    if let Some((root, _)) = &folder_root {
+        start_folder_serve(&client, &run_id, "journey", root).await?;
+    }
     if json {
-        println!(
-            "{}",
-            serde_json::json!({ "runId": run_id, "mode": "survey", "repo": repo })
-        );
+        let mut rec = serde_json::json!({ "runId": run_id, "mode": "survey" });
+        match &source {
+            AgentImportSource::Repo { repo_path, .. } => {
+                rec["repo"] = serde_json::json!(repo_path);
+            }
+            AgentImportSource::Folder { label } => {
+                rec["folderLabel"] = serde_json::json!(label);
+            }
+        }
+        println!("{rec}");
     } else {
         eprintln!("→ run id: {run_id}");
     }
-    if wait {
-        journey_wait_for_terminal(&client, &run_id, json, None).await
-    } else {
-        Ok(())
+    // The coding agent runs inside this process, so wait for the survey to
+    // end. It stops by itself once the list of journeys is ready, so the
+    // builds below start it again.
+    let wait = wait || coding_agent.is_some();
+    let build_agent = coding_agent.clone();
+    let running_agent = start_journey_agent(&client, &run_id, coding_agent, "lists the journeys", NO_KEY, json)?;
+    if !wait {
+        return Ok(());
     }
+    journey_wait(&client, std::slice::from_ref(&run_id), json, timeout, running_agent, "statecraft journey survey").await?;
+    let Some(pick) = pick else {
+        return Ok(());
+    };
+    let run = match client.journey_get(&run_id).await? {
+        Some(r) => r,
+        None => anyhow::bail!("Run {run_id} is no longer there, so no journeys were picked."),
+    };
+    if run.status != "awaiting_pick" {
+        anyhow::bail!(
+            "The survey ended as `{}` without a list of journeys, so none were picked.",
+            run.status
+        );
+    }
+    let journey_ids: Vec<String> = match pick {
+        JourneyPick::All => run.journeys.iter().map(|j| j.id.clone()).collect(),
+        JourneyPick::Ids(ids) => ids,
+    };
+    if !json {
+        eprintln!(
+            "→ picked {} of {} journeys. Starting {} build{}.",
+            journey_ids.len(),
+            run.journeys.len(),
+            journey_ids.len(),
+            if journey_ids.len() == 1 { "" } else { "s" }
+        );
+    }
+    let child_run_ids = client.journey_pick(&run_id, &journey_ids).await?;
+    emit_journey_picked(&run_id, &child_run_ids, json);
+    if build_agent.is_none() {
+        return Ok(());
+    }
+    let running_agent = start_journey_agent(&client, &run_id, build_agent, "builds the journeys", NO_KEY, json)?;
+    journey_wait(&client, &child_run_ids, json, timeout, running_agent, "statecraft journey survey").await
 }
 
 async fn cmd_journey_pick(
     parent_run_id: &str,
     journey_ids: &[String],
+    agent: Option<&str>,
+    timeout: Option<u64>,
     json: bool,
 ) -> Result<()> {
     if journey_ids.is_empty() {
         anyhow::bail!("Provide at least one journey id");
     }
     let client = signed_in_client()?;
+    // Choose the agent before the builds start, so a missing agent fails here.
+    let handoff = client.handoff_run_for(parent_run_id).await?;
+    let coding_agent = agent_for_journey_run(handoff.as_ref(), agent, coding_agent::pick_agent)?;
     let child_run_ids = client
         .journey_pick(parent_run_id, journey_ids)
         .await?;
+    emit_journey_picked(parent_run_id, &child_run_ids, json);
+    let Some((agent_run_id, _)) = handoff else {
+        return Ok(());
+    };
+    let running_agent =
+        start_journey_agent(&client, &agent_run_id, coding_agent, "builds the journeys", SURVEY_USES_AGENT, json)?;
+    journey_wait(&client, &child_run_ids, json, timeout, running_agent, "statecraft journey pick").await
+}
+
+/// Why the coding agent does the work, after "because".
+const NO_KEY: &str = "Statecraft has no Anthropic key";
+const SURVEY_USES_AGENT: &str = "the run uses your coding agent in place of an Anthropic key";
+
+/// Choose the coding agent and create a journey run. The run is handed to
+/// the agent only when Statecraft has no Anthropic key. Returns the run ID
+/// and the agent's ID and name.
+#[allow(clippy::too_many_arguments)]
+async fn create_journey_run(
+    client: &ConvexHttpClient,
+    workspace_id: &str,
+    design_system_id: &str,
+    framework: &str,
+    source: &AgentImportSource<'_>,
+    targeted_journey: Option<(&str, &str)>,
+    wanted: Option<&str>,
+    pick: impl FnOnce(Option<&str>) -> Result<(String, String)>,
+) -> Result<(String, Option<(String, String)>)> {
+    let agent = coding_agent::agent_for_run(client, wanted, pick).await?;
+    let run_id = client
+        .journey_create(
+            workspace_id,
+            design_system_id,
+            framework,
+            source,
+            targeted_journey,
+            agent.as_ref().map(|(_, label)| label.as_str()),
+        )
+        .await?;
+    Ok((run_id, agent))
+}
+
+/// The coding agent for picked journeys or a refinement. A run keeps the
+/// route it started with: it needs an agent only when it was handed to one,
+/// whether or not Statecraft has a key now.
+fn agent_for_journey_run(
+    handoff: Option<&(String, String)>,
+    wanted: Option<&str>,
+    pick: impl FnOnce(Option<&str>) -> Result<(String, String)>,
+) -> Result<Option<(String, String)>> {
+    match handoff {
+        Some(_) => pick(wanted).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Start the user's coding agent on a journey run, and say which agent
+/// started, because the run uses the user's own agent subscription.
+fn start_journey_agent(
+    client: &ConvexHttpClient,
+    agent_run_id: &str,
+    agent: Option<(String, String)>,
+    what: &str,
+    why: &str,
+    json: bool,
+) -> Result<Option<coding_agent::RunningAgent>> {
+    let Some((client_id, label)) = agent else {
+        return Ok(None);
+    };
+    if !json {
+        eprintln!("→ {label} {what} on this computer, because {why}");
+    }
+    Ok(Some(coding_agent::start_agent(client, agent_run_id, client_id, LocalAgentTaskKind::JourneyRun)?))
+}
+
+/// Print the build runs a pick started: 1 JSON record, or 1 run ID per line
+/// on stdout with a count on stderr.
+fn emit_journey_picked(parent_run_id: &str, child_run_ids: &[String], json: bool) {
     if json {
         println!(
             "{}",
@@ -9469,21 +11815,22 @@ async fn cmd_journey_pick(
         );
     } else {
         eprintln!(
-            "→ spawned {} child run{}",
+            "→ started {} build run{}",
             child_run_ids.len(),
             if child_run_ids.len() == 1 { "" } else { "s" }
         );
-        for id in &child_run_ids {
+        for id in child_run_ids {
             println!("{id}");
         }
     }
-    Ok(())
 }
 
 async fn cmd_journey_refine(
     run_id: &str,
     text: &str,
+    agent: Option<&str>,
     wait: bool,
+    timeout: Option<u64>,
     json: bool,
 ) -> Result<()> {
     let trimmed = text.trim();
@@ -9491,6 +11838,10 @@ async fn cmd_journey_refine(
         anyhow::bail!("Refinement text cannot be empty");
     }
     let client = signed_in_client()?;
+    // Choose the agent before the refinement is queued, so a missing agent
+    // fails here.
+    let handoff = client.handoff_run_for(run_id).await?;
+    let coding_agent = agent_for_journey_run(handoff.as_ref(), agent, coding_agent::pick_agent)?;
     client.journey_submit_refinement(run_id, trimmed).await?;
     if json {
         println!(
@@ -9498,10 +11849,17 @@ async fn cmd_journey_refine(
             serde_json::json!({ "runId": run_id, "queued": true })
         );
     } else {
-        eprintln!("→ refinement queued; worker will re-claim on its next poll");
+        eprintln!("→ refinement queued");
     }
+    let wait = wait || coding_agent.is_some();
+    let running_agent = match &handoff {
+        Some((agent_run_id, _)) => {
+            start_journey_agent(&client, agent_run_id, coding_agent, "makes the change", SURVEY_USES_AGENT, json)?
+        }
+        None => None,
+    };
     if wait {
-        journey_wait_for_terminal(&client, run_id, json, None).await
+        journey_wait(&client, &[run_id.to_string()], json, timeout, running_agent, "statecraft journey refine").await
     } else {
         Ok(())
     }
@@ -9535,7 +11893,7 @@ async fn cmd_journey_status(
             _ => Ok(()),
         }
     } else {
-        journey_wait_for_terminal(&client, run_id, json, timeout_seconds).await
+        journey_wait(&client, &[run_id.to_string()], json, timeout_seconds, None, "statecraft journey status").await
     }
 }
 
@@ -9617,84 +11975,64 @@ fn emit_journey_status(run: &JourneyImportRun, json: bool) {
     }
 }
 
-/// Adaptive poll loop. Cadence: 500ms < 30s elapsed; 1s < 5min; 2s after.
-/// Default outer timeout is 15 minutes; `--timeout 0` disables it.
-///
-/// Exit codes (process::exit):
-///   0 — landed in `idle` / `done` / `awaiting_pick` (success for that mode)
-///   1 — landed in `failed`
-///   3 — run not found
-/// 124 — timeout reached
-async fn journey_wait_for_terminal(
+/// Is a journey run's wait over? `awaiting_pick` ends a survey, `idle` and
+/// `done` end a build, and `failed` ends either.
+fn journey_run_ended(status: &str) -> bool {
+    matches!(status, "idle" | "done" | "awaiting_pick" | "failed")
+}
+
+/// How the wait for journey runs ended.
+enum JourneyWaitEnd {
+    /// Every run ended. Holds each run as it ended.
+    Ended(Vec<JourneyImportRun>),
+    /// This run is no longer there.
+    NotFound(String),
+    TimedOut(std::time::Duration),
+    /// A stop signal arrived. Holds the exit code for it.
+    Stopped(i32),
+}
+
+/// Poll journey runs until all have ended, the limit passes or `stop`
+/// resolves. Cadence: 500ms < 30s elapsed; 1s < 5min; 2s after.
+async fn poll_journey_runs(
     client: &ConvexHttpClient,
-    run_id: &str,
+    run_ids: &[String],
     json: bool,
-    timeout_seconds: Option<u64>,
-) -> Result<()> {
-    let timeout = match timeout_seconds {
-        Some(0) => None,
-        Some(s) => Some(std::time::Duration::from_secs(s)),
-        None => Some(std::time::Duration::from_secs(15 * 60)),
-    };
+    limit: Option<std::time::Duration>,
+    stop: impl std::future::Future<Output = i32>,
+) -> Result<JourneyWaitEnd> {
     let start = std::time::Instant::now();
-    let mut last_phase: Option<String> = None;
+    let mut last_phase: Vec<Option<String>> = vec![None; run_ids.len()];
+    tokio::pin!(stop);
 
     loop {
         let elapsed = start.elapsed();
-        if let Some(t) = timeout {
-            if elapsed >= t {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "runId": run_id, "error": "timeout" })
-                    );
-                } else {
-                    eprintln!("→ timed out after {}s", elapsed.as_secs());
-                }
-                std::process::exit(124);
-            }
+        if limit.is_some_and(|t| elapsed >= t) {
+            return Ok(JourneyWaitEnd::TimedOut(elapsed));
         }
 
-        let run = match client.journey_get(run_id).await? {
-            Some(r) => r,
-            None => {
-                if json {
-                    println!(
-                        "{}",
-                        serde_json::json!({ "runId": run_id, "error": "not_found" })
-                    );
-                } else {
-                    eprintln!("→ run not found: {run_id}");
+        let mut runs = Vec::with_capacity(run_ids.len());
+        for (i, run_id) in run_ids.iter().enumerate() {
+            let Some(run) = client.journey_get(run_id).await? else {
+                return Ok(JourneyWaitEnd::NotFound(run_id.clone()));
+            };
+            // A phase line on stderr when the phase changes. JSON mode stays
+            // quiet until the end.
+            if !json {
+                let phase = run.current_phase.clone().unwrap_or_else(|| run.status.clone());
+                if last_phase[i].as_deref() != Some(phase.as_str()) {
+                    if run_ids.len() == 1 {
+                        eprintln!("→ {phase}");
+                    } else {
+                        eprintln!("→ {run_id}: {phase}");
+                    }
+                    last_phase[i] = Some(phase);
                 }
-                std::process::exit(3);
             }
-        };
-
-        // Streaming phase line on stderr (TTY only) when the phase
-        // changes. JSON mode stays quiet until terminal.
-        if !json {
-            let phase_label = run
-                .current_phase
-                .clone()
-                .unwrap_or_else(|| run.status.clone());
-            if last_phase.as_deref() != Some(phase_label.as_str()) {
-                eprintln!("→ {phase_label}");
-                last_phase = Some(phase_label);
-            }
+            runs.push(run);
         }
-
-        // Terminal states. `awaiting_pick` is success-for-survey; `idle` /
-        // `done` are success-for-build; `failed` is the failure verdict.
-        match run.status.as_str() {
-            "idle" | "done" | "awaiting_pick" => {
-                emit_journey_status(&run, json);
-                return Ok(());
-            }
-            "failed" => {
-                emit_journey_status(&run, json);
-                std::process::exit(1);
-            }
-            _ => {}
+        if runs.iter().all(|r| journey_run_ended(&r.status)) {
+            return Ok(JourneyWaitEnd::Ended(runs));
         }
 
         let sleep_for = if elapsed < std::time::Duration::from_secs(30) {
@@ -9704,7 +12042,129 @@ async fn journey_wait_for_terminal(
         } else {
             std::time::Duration::from_secs(2)
         };
-        tokio::time::sleep(sleep_for).await;
+        let sleep_for = match limit {
+            Some(t) => sleep_for.min(t.saturating_sub(elapsed)),
+            None => sleep_for,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            code = &mut stop => return Ok(JourneyWaitEnd::Stopped(code)),
+        }
+    }
+}
+
+/// The JSON record for a wait that ended without the runs ending: `runId`
+/// for 1 run, `runIds` for the builds of several picked journeys.
+fn journey_wait_error(run_ids: &[String], error: &str) -> serde_json::Value {
+    match run_ids {
+        [one] => serde_json::json!({ "runId": one, "error": error }),
+        many => serde_json::json!({ "runIds": many, "error": error }),
+    }
+}
+
+/// Why this command stopped the coding agent, as the run page shows it.
+fn journey_agent_stop_reason(end: &Result<JourneyWaitEnd>, command: &str) -> String {
+    match end {
+        Ok(JourneyWaitEnd::TimedOut(elapsed)) => format!(
+            "`{command}` stopped waiting after {} seconds, so it stopped the coding agent.",
+            elapsed.as_secs()
+        ),
+        Ok(JourneyWaitEnd::Stopped(_)) => format!("`{command}` was stopped, so it stopped the coding agent."),
+        Ok(JourneyWaitEnd::Ended(_) | JourneyWaitEnd::NotFound(_)) => "The run ended.".to_string(),
+        Err(e) => format!("`{command}` could not read the run, so it stopped the coding agent: {e:#}"),
+    }
+}
+
+/// Wait for journey runs to end, then stop the coding agent, if one runs,
+/// and tell the server why it stopped.
+async fn wait_journey_runs(
+    client: &ConvexHttpClient,
+    run_ids: &[String],
+    json: bool,
+    timeout_seconds: Option<u64>,
+    agent: Option<coding_agent::RunningAgent>,
+    command: &str,
+    stop: impl std::future::Future<Output = i32>,
+) -> Result<JourneyWaitEnd> {
+    let limit = outbound_wait_limit(timeout_seconds, agent.is_some());
+    let end = poll_journey_runs(client, run_ids, json, limit, stop).await;
+    if let Some(agent) = agent {
+        if !json && !matches!(end, Ok(JourneyWaitEnd::Ended(_))) {
+            eprintln!("→ stopping the coding agent");
+        }
+        agent.stop(journey_agent_stop_reason(&end, command)).await;
+    }
+    end
+}
+
+/// Wait for journey runs to end, and print each one.
+///
+/// The default limit is 15 minutes, or none while the user's coding agent
+/// works on the runs. `--timeout 0` waits with no limit.
+///
+/// `agent` is the user's coding agent, running inside this process. Before
+/// this process exits for any reason, the agent is stopped and the server is
+/// told, so the runs do not wait for an agent that is no longer there.
+///
+/// Exit codes (process::exit):
+///   0 — every run landed in `idle` / `done` / `awaiting_pick`
+///   1 — a run landed in `failed`
+///   3 — run not found
+/// 124 — timeout reached
+/// 130 — Ctrl-C while the coding agent works on the runs
+async fn journey_wait(
+    client: &ConvexHttpClient,
+    run_ids: &[String],
+    json: bool,
+    timeout_seconds: Option<u64>,
+    agent: Option<coding_agent::RunningAgent>,
+    command: &str,
+) -> Result<()> {
+    // Without an agent, Ctrl-C ends the process as usual: there is nothing
+    // to stop.
+    let has_agent = agent.is_some();
+    let stop = async move {
+        if has_agent {
+            stop_signal().await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let end = wait_journey_runs(client, run_ids, json, timeout_seconds, agent, command, stop).await;
+    match end? {
+        JourneyWaitEnd::Ended(runs) => {
+            for run in &runs {
+                emit_journey_status(run, json);
+            }
+            if runs.iter().any(|r| r.status == "failed") {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        JourneyWaitEnd::NotFound(run_id) => {
+            if json {
+                println!("{}", serde_json::json!({ "runId": run_id, "error": "not_found" }));
+            } else {
+                eprintln!("→ run not found: {run_id}");
+            }
+            std::process::exit(3);
+        }
+        JourneyWaitEnd::TimedOut(elapsed) => {
+            if json {
+                println!("{}", journey_wait_error(run_ids, "timeout"));
+            } else {
+                eprintln!("→ timed out after {}s", elapsed.as_secs());
+            }
+            std::process::exit(124);
+        }
+        JourneyWaitEnd::Stopped(code) => {
+            if json {
+                println!("{}", journey_wait_error(run_ids, "stopped"));
+            } else {
+                eprintln!("→ stopped");
+            }
+            std::process::exit(code);
+        }
     }
 }
 
@@ -9720,7 +12180,7 @@ async fn journey_wait_for_terminal(
 // Shape follows `journey import` above — same user-auth mutations the editor
 // calls, same adaptive wait, same exit codes. The one thing it does that the
 // journey verbs don't is serve a local folder itself; see
-// `spawn_folder_serve`.
+// `start_folder_serve`.
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// What a wait loop is waiting *for*. The two goals differ only in whether
@@ -9735,11 +12195,19 @@ enum DsImportGoal {
     Published,
 }
 
-/// Serve `root` to an import agent for the lifetime of one worker
-/// connection, on a background task. `run_kind` is `"designSystem"` or
+/// Make `root` readable by an import agent. `run_kind` is `"designSystem"` or
 /// `"journey"`; it only steers which `authorizeFolderServe` mutation is
 /// called, and the enforcement boundary inside `serve_folder_run` is the same
 /// for both.
+///
+/// Local mode: records the path on the run before returning, so the command
+/// can exit straight away and the worker on this machine still reads the
+/// folder. Returns `None`. Recording it on a background task instead let a
+/// command without `--wait` exit before the path was saved, and the run then
+/// waited for ever.
+///
+/// Team server: serves the folder over the relay on a background task and
+/// returns its handle. The serve ends when this process exits.
 ///
 /// The tray guards the equivalent call with `is_authorized_import_root`,
 /// because there the request arrives over IPC from a cross-origin editor page
@@ -9748,27 +12216,22 @@ enum DsImportGoal {
 /// actually protects the folder (confinement, the secret deny-list, the
 /// `.gitignore` prune, the size cap) lives inside `serve_folder_run` and
 /// applies identically.
-fn spawn_folder_serve(
-    client: ConvexHttpClient,
-    run_id: String,
+async fn start_folder_serve(
+    client: &ConvexHttpClient,
+    run_id: &str,
     run_kind: &'static str,
-    root: PathBuf,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        // Local mode: record the path on the run for the worker to read
-        // directly. A team server gets the relay serve as before.
-        match statecraft_sync_core::folder_serve::record_local_folder_if_local(
-            &client, &run_id, run_kind, &root,
-        )
+    root: &Path,
+) -> Result<Option<tokio::task::JoinHandle<()>>> {
+    if statecraft_sync_core::folder_serve::record_local_folder_if_local(client, run_id, run_kind, root)
         .await
-        {
-            Ok(true) => return,
-            Ok(false) => {}
-            Err(err) => {
-                eprintln!("→ folder serve ended: {err:#}");
-                return;
-            }
-        }
+        .context("Could not give the folder to the run")?
+    {
+        return Ok(None);
+    }
+    let client = client.clone();
+    let run_id = run_id.to_string();
+    let root = root.to_path_buf();
+    Ok(Some(tokio::spawn(async move {
         if let Err(err) =
             statecraft_sync_core::folder_serve::serve_folder_run(&client, &run_id, run_kind, &root)
                 .await
@@ -9778,7 +12241,7 @@ fn spawn_folder_serve(
             // there as a clone/read failure with a message the user can act on.
             eprintln!("→ folder serve ended: {err:#}");
         }
-    })
+    })))
 }
 
 /// Canonicalize a `--folder` argument the same way the serve loop will, and
@@ -9802,7 +12265,7 @@ async fn cmd_ds_import_start(
     repo: Option<&str>,
     folder: Option<&Path>,
     host: Option<&str>,
-    workspace: &str,
+    workspace: Option<&str>,
     repo_ref: Option<&str>,
     framework: Option<&str>,
     publish: bool,
@@ -9823,7 +12286,7 @@ async fn cmd_ds_import_start(
     }
 
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace).await?;
+    let ws = resolve_workspace_for_create(&client, workspace).await?;
 
     // Resolve the folder BEFORE creating the run, so a bad path fails without
     // leaving a queued row nobody will ever serve.
@@ -9858,12 +12321,7 @@ async fn cmd_ds_import_start(
     // moment the row lands — so this races the worker and needs to be
     // first. (Same ordering the editor uses.)
     let serve = match &folder_root {
-        Some((root, _)) => Some(spawn_folder_serve(
-            client.clone(),
-            run_id.clone(),
-            "designSystem",
-            root.clone(),
-        )),
+        Some((root, _)) => start_folder_serve(&client, &run_id, "designSystem", root).await?,
         None => None,
     };
 
@@ -9882,7 +12340,7 @@ async fn cmd_ds_import_start(
         );
     } else {
         eprintln!("→ run id: {run_id}");
-        eprintln!("→ open: <editor>/w/{workspace}/design-system-import/{run_id}");
+        eprintln!("→ open: <editor>/w/{}/design-system-import/{run_id}", ws.slug);
         if serve.is_some() {
             eprintln!("→ serving this folder to the agent — keep this terminal open");
         }
@@ -9891,7 +12349,7 @@ async fn cmd_ds_import_start(
     if !wait && !publish {
         if serve.is_some() && !json {
             eprintln!(
-                "→ note: a folder import needs this command running. Re-run with --wait, or publish later with `design-system import publish {run_id} --folder <path>`."
+                "→ note: a folder import needs this command running. Re-run with --wait, or accept it later with `statecraft design-system import accept {run_id} --folder <path>`."
             );
         }
         return Ok(());
@@ -9944,13 +12402,20 @@ async fn cmd_ds_import_status(
     Ok(())
 }
 
-async fn cmd_ds_import_publish(
+async fn cmd_ds_import_accept(
     run_id: &str,
     folder: Option<&Path>,
     wait: bool,
+    write_manifest: Option<&Path>,
+    force: bool,
     json: bool,
     timeout: Option<u64>,
 ) -> Result<()> {
+    // Check before signing in or publishing, so nothing happens when the
+    // file cannot be written.
+    if let Some(path) = write_manifest {
+        check_manifest_target(path, force)?;
+    }
     let client = signed_in_client()?;
     let run = ds_import_require_run(&client, run_id).await?;
 
@@ -9961,12 +12426,93 @@ async fn cmd_ds_import_publish(
     let root = match (run.repo_source.kind.as_str(), folder) {
         ("folder", Some(f)) => Some(resolve_import_folder(f)?.0),
         ("folder", None) => anyhow::bail!(
-            "This run imported a local folder, so publishing needs it served again — pass `--folder <path>`."
+            "This run imported a local folder, so accepting it needs the folder again. \
+             Give `--folder <path>`."
         ),
         _ => None,
     };
+    // Check before publishing, so a run with nothing to save fails first.
+    if write_manifest.is_some() && run.generated_manifest.is_none() {
+        anyhow::bail!(
+            "This run has no statecraft.yaml to save. Check it with \
+             `statecraft design-system import status {run_id}`."
+        );
+    }
 
-    ds_import_publish_and_wait(&client, run_id, root.as_deref(), wait, json, timeout).await
+    // With `--wait`, the wait exits the process when the run fails or times
+    // out, so the manifest is saved only after a publish that worked.
+    ds_import_publish_and_wait(&client, run_id, root.as_deref(), wait, json, timeout).await?;
+    let Some(path) = write_manifest else {
+        return Ok(());
+    };
+    let run = ds_import_require_run(&client, run_id).await?;
+    let Some(staged) = run.generated_manifest.as_ref() else {
+        anyhow::bail!("This run has no statecraft.yaml to save.");
+    };
+    // The design system's slug is known only once it exists on the server.
+    let slug = match run.final_design_system_id.as_deref() {
+        Some(id) => client.get_design_system_by_id(id).await.ok().map(|row| row.slug),
+        None => None,
+    };
+    let yaml = match slug.as_deref() {
+        Some(slug) => manifest_with_slug(&staged.statecraft_yaml, slug),
+        None => staged.statecraft_yaml.clone(),
+    };
+    std::fs::write(path, yaml).with_context(|| format!("writing {}", path.display()))?;
+    eprintln!("Saved statecraft.yaml to {}.", path.display());
+    if slug.is_none() {
+        eprintln!(
+            "It has no `slug:` yet, because the design system is not published yet. \
+             Add `slug: <name>` to it, or run this again with `--wait`."
+        );
+    }
+    Ok(())
+}
+
+/// Refuse to replace an existing `--write-manifest` file unless `--force`
+/// is given.
+fn check_manifest_target(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        bail!(
+            "{} already exists. To replace it, add `--force`. To keep it, give \
+             `--write-manifest` a different path.",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// `yaml` with a top-level `slug:` line, unless it already has one. The line
+/// goes just before `name:`, or after the leading comments when there is no
+/// `name:`.
+fn manifest_with_slug(yaml: &str, slug: &str) -> String {
+    if yaml.lines().any(|l| l.starts_with("slug:")) {
+        return yaml.to_string();
+    }
+    let line = format!("slug: {slug}\n");
+    let mut out = String::with_capacity(yaml.len() + line.len());
+    let mut placed = false;
+    for l in yaml.split_inclusive('\n') {
+        if !placed && l.starts_with("name:") {
+            out.push_str(&line);
+            placed = true;
+        }
+        out.push_str(l);
+    }
+    if !placed {
+        // No `name:`: put it after the leading comment block.
+        let body_start = yaml
+            .split_inclusive('\n')
+            .take_while(|l| l.starts_with('#') || l.trim().is_empty())
+            .map(str::len)
+            .sum::<usize>();
+        let mut out = String::with_capacity(yaml.len() + line.len());
+        out.push_str(&yaml[..body_start]);
+        out.push_str(&line);
+        out.push_str(&yaml[body_start..]);
+        return out;
+    }
+    out
 }
 
 async fn cmd_ds_import_refine(
@@ -9993,9 +12539,10 @@ async fn cmd_ds_import_refine(
         _ => None,
     };
 
-    let _serve = root
-        .as_ref()
-        .map(|r| spawn_folder_serve(client.clone(), run_id.to_string(), "designSystem", r.clone()));
+    let _serve = match &root {
+        Some(r) => start_folder_serve(&client, run_id, "designSystem", r).await?,
+        None => None,
+    };
 
     client.ds_import_submit_refinement(run_id, trimmed).await?;
     if !json {
@@ -10050,10 +12597,10 @@ async fn ds_import_publish_and_wait(
     json: bool,
     timeout: Option<u64>,
 ) -> Result<()> {
-    let _serve = folder_root
-        .map(|root| {
-            spawn_folder_serve(client.clone(), run_id.to_string(), "designSystem", root.to_path_buf())
-        });
+    let _serve = match folder_root {
+        Some(root) => start_folder_serve(client, run_id, "designSystem", root).await?,
+        None => None,
+    };
 
     let ack = client.ds_import_publish(run_id).await?;
     if !json {
@@ -10080,7 +12627,7 @@ async fn ds_import_publish_and_wait(
 }
 
 /// Adaptive poll loop, same cadence + timeout semantics as
-/// [`journey_wait_for_terminal`]: 500ms < 30s elapsed; 1s < 5min; 2s after.
+/// [`poll_journey_runs`]: 500ms < 30s elapsed; 1s < 5min; 2s after.
 ///
 /// Exit codes (process::exit):
 ///   0 — reached the goal
@@ -10230,15 +12777,55 @@ fn emit_ds_import_status(run: &DesignSystemImportRun, json: bool) {
         // two different things depending on whether a manifest got staged.
         if run.status == "idle" {
             if run.generated_manifest.is_some() {
-                eprintln!("  → staged and waiting for you: `design-system import publish {}`", run.id);
+                eprintln!(
+                    "  → ready for you to accept: `statecraft design-system import accept {}`",
+                    run.id
+                );
             } else {
                 eprintln!("  → the agent stopped without a workable config");
             }
+        }
+        if run.generated_manifest.is_some() && matches!(run.status.as_str(), "idle" | "done") {
+            eprintln!(
+                "  → get statecraft.yaml from the Download button on the import's page in the \
+                 editor, or with `statecraft design-system import accept {} --wait \
+                 --write-manifest statecraft.yaml`",
+                run.id
+            );
         }
     }
 }
 
 // ── Outbound agents (issue #208 propose / #186 export) ──────────────────────
+
+/// The project `propose` and `export` act on: the positional
+/// `workspace/project`, or the older `--project` with `--workspace`, which is
+/// hidden from help and keeps working.
+enum ProjectArg {
+    Ref(String),
+    Flags { project: String, workspace: String },
+}
+
+impl ProjectArg {
+    /// Clap makes sure one form is present, so the fallback is unreachable.
+    fn new(project_ref: Option<String>, project: Option<String>, workspace: Option<String>) -> Self {
+        match (project_ref, project, workspace) {
+            (Some(r), _, _) => Self::Ref(r),
+            (None, Some(project), Some(workspace)) => Self::Flags { project, workspace },
+            (None, project, _) => Self::Ref(project.unwrap_or_default()),
+        }
+    }
+
+    async fn resolve(&self, client: &ConvexHttpClient) -> Result<ProjectSummary> {
+        match self {
+            Self::Ref(r) => resolve_project_summary(client, r).await,
+            Self::Flags { project, workspace } => {
+                let ws = resolve_workspace_summary(client, workspace).await?;
+                resolve_project_in_workspace(client, &ws.id, project).await
+            }
+        }
+    }
+}
 
 /// Resolve a project reference (slug / id / name) within a workspace.
 async fn resolve_project_in_workspace(
@@ -10268,19 +12855,139 @@ async fn resolve_project_in_workspace(
     anyhow::bail!("Project '{hint}' not found in this workspace. Available: {avail}");
 }
 
+/// What `export` writes. `route` is sent as `feature` and `file` as
+/// `single`, the server's names. The hidden `--unit` takes those names too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ExportAs {
+    /// The states in 1 route (a page).
+    #[value(alias = "feature")]
+    Route,
+    /// 1 state as a new component file.
+    #[value(alias = "single")]
+    File,
+}
+
+impl ExportAs {
+    fn server_unit(self) -> &'static str {
+        match self {
+            Self::Route => "feature",
+            Self::File => "single",
+        }
+    }
+}
+
+/// The unit `export` sends to the server.
+///
+/// A component project always hands off as a change to that component, so
+/// `--as` and `--state` are refused for it. Otherwise `--as file` writes 1
+/// file from 1 state, so it needs exactly 1.
+fn export_server_unit(
+    is_component_project: bool,
+    export_as: Option<ExportAs>,
+    states: &[String],
+) -> Result<&'static str> {
+    if is_component_project {
+        if export_as.is_some() || !states.is_empty() {
+            anyhow::bail!(
+                "This is a component's pending edit. The handoff covers the whole component, \
+                 so `--as` and `--state` do not apply."
+            );
+        }
+        return Ok("component");
+    }
+    let export_as = export_as.unwrap_or(ExportAs::Route);
+    if export_as == ExportAs::File && states.len() != 1 {
+        anyhow::bail!(
+            "--as file needs exactly 1 --state, the state to write as a new component file. \
+             To use more states, leave out --as file."
+        );
+    }
+    Ok(export_as.server_unit())
+}
+
+/// The repository `export` opens its change request in.
+///
+/// The command line cannot write into a folder, so a design system added from
+/// a folder still needs `--repo`. `design_system_source` is where the design
+/// system was added from, as the server records it.
+fn export_repo<'a>(repo: Option<&'a str>, design_system_source: Option<&str>) -> Result<&'a str> {
+    match repo {
+        Some(repo) => Ok(repo),
+        None if design_system_source == Some("folder") => anyhow::bail!(
+            "Statecraft cannot write into a folder from the command line. \
+             Pass `--repo` to open a pull request, hand off in the editor, \
+             or ask your coding agent to make the change."
+        ),
+        None => anyhow::bail!("Pass `--repo <owner/name>`, the repository to open the pull request in."),
+    }
+}
+
+/// The state a plan covers, or `None` for the whole project. The server plans
+/// the whole project or 1 state, so `propose` takes 1 --state at most. The
+/// hidden `--unit` is the older form: `state` needs a --state, and `project`
+/// cannot have one.
+fn proposal_state(states: &[String], unit: Option<&str>) -> Result<Option<String>> {
+    if states.len() > 1 {
+        anyhow::bail!(
+            "A plan covers the whole project or 1 state. Give --state once, or leave it out \
+             to plan the whole project."
+        );
+    }
+    let state = states.first().cloned();
+    match (unit, &state) {
+        (Some("state"), None) => anyhow::bail!("Give the state to plan with --state."),
+        (Some("project"), Some(_)) => anyhow::bail!(
+            "--unit project plans the whole project, so it cannot take --state. Leave out --unit."
+        ),
+        _ => Ok(state),
+    }
+}
+
+/// Turn each `--state` (a name, an `_order.json` slug or an ID) into the
+/// state's ID. When the project's states cannot be read, the value is sent as
+/// an ID and the server checks it.
+async fn resolve_state_ids(
+    client: &ConvexHttpClient,
+    project: &ProjectSummary,
+    wanted: &[String],
+) -> Result<Vec<String>> {
+    let mut ids = Vec::with_capacity(wanted.len());
+    for w in wanted {
+        match choose_state(client, project, w).await {
+            StateChoice::Found(label) => ids.push(label.id),
+            StateChoice::Unchecked(id) => ids.push(id),
+            StateChoice::Ambiguous(matches) => anyhow::bail!("{}", ambiguous_state_text(w, &matches)),
+            StateChoice::NotFound => anyhow::bail!(
+                "Project {} has no state called `{w}`. Give the state's name, its slug in \
+                 `_order.json`, or its ID.",
+                project.slug
+            ),
+        }
+    }
+    Ok(ids)
+}
+
+/// The coding agent for a handoff run, or `None` when Statecraft has an
+/// Anthropic key. Uses the same rule as `pr-review`.
+async fn handoff_agent(
+    client: &ConvexHttpClient,
+    wanted: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    coding_agent::agent_for_run(client, wanted, coding_agent::pick_agent).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_propose(
-    project: &str,
-    workspace: &str,
+    project: ProjectArg,
     repo: &str,
     host: Option<&str>,
     base: Option<&str>,
-    unit: &str,
-    state: Option<&str>,
+    state: Option<String>,
     destination: &str,
     team: Option<&str>,
     parent: Option<&str>,
     message: Option<&str>,
+    agent: Option<&str>,
     out: Option<&str>,
     wait: bool,
     timeout: Option<u64>,
@@ -10289,12 +12996,6 @@ async fn cmd_propose(
     validate_host(host)?;
     validate_repo_spec(repo, host)?;
     let message = validate_outbound_message(message)?;
-    if unit != "project" && unit != "state" {
-        anyhow::bail!("--unit must be 'project' or 'state'");
-    }
-    if unit == "state" && state.is_none() {
-        anyhow::bail!("--state is required when --unit state");
-    }
     const DESTINATIONS: [&str; 4] = ["github-issue", "markdown", "linear", "notion"];
     if !DESTINATIONS.contains(&destination) {
         anyhow::bail!(
@@ -10325,14 +13026,32 @@ async fn cmd_propose(
         anyhow::bail!("--out requires --wait (the plan isn't ready until the run finishes)");
     }
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace).await?;
-    let proj = resolve_project_in_workspace(&client, &ws.id, project).await?;
+    let proj = project.resolve(&client).await?;
+    let state_id = match &state {
+        Some(s) => resolve_state_ids(&client, &proj, std::slice::from_ref(s)).await?.pop(),
+        None => None,
+    };
+    let coding_agent = handoff_agent(&client, agent).await?;
     if !json {
         eprintln!("→ proposing {} to {repo} ({destination})", proj.slug);
+        match base {
+            Some(b) => eprintln!("→ reading branch {b}"),
+            None => eprintln!("→ reading the repo's default branch. Use --base to read another branch."),
+        }
     }
     let run_id = client
         .proposal_create(
-            &ws.id, &proj.id, unit, state, repo, host, base, destination, team, parent, message,
+            &proj.workspace_id,
+            &proj.id,
+            state_id.as_deref(),
+            repo,
+            host,
+            base,
+            destination,
+            team,
+            parent,
+            message,
+            coding_agent.as_ref().map(|(_, label)| label.as_str()),
         )
         .await?;
     if json {
@@ -10342,12 +13061,23 @@ async fn cmd_propose(
         );
     } else {
         eprintln!("→ run id: {run_id}");
-        eprintln!("→ open: <editor>/w/{workspace}/proposal/{run_id}");
+        eprintln!("→ open: <editor>/w/{}/proposal/{run_id}", proj.workspace_slug);
     }
+    // The coding agent runs inside this process, so wait for the run to end.
+    let wait = wait || coding_agent.is_some();
+    let running_agent = match coding_agent {
+        Some((client_id, label)) => {
+            if !json {
+                eprintln!("→ {label} writes the plan, because Statecraft has no Anthropic key");
+            }
+            Some(coding_agent::start_agent(&client, &run_id, client_id, LocalAgentTaskKind::Proposal)?)
+        }
+        None => None,
+    };
     if !wait {
         return Ok(());
     }
-    outbound_wait_for_terminal(&client, &run_id, "proposal", json, timeout).await?;
+    outbound_wait_for_terminal(&client, &run_id, "proposal", json, timeout, running_agent).await?;
     // Reaching here means the run landed idle/done (failed/timeout/not-found
     // exit the process inside the wait loop). If asked, write the plan out.
     if let Some(out_path) = out {
@@ -10376,18 +13106,22 @@ async fn cmd_propose(
     Ok(())
 }
 
+/// Printed after a component handoff starts. The run does not end the edit.
+const COMPONENT_HANDOFF_PENDING_NOTE: &str = "The pending edit stays until the change is published \
+     with `design-system publish --clear-pending-edits`, or you run `component revert`.";
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_export(
-    project: &str,
-    workspace: &str,
-    repo: &str,
+    project: ProjectArg,
+    repo: Option<&str>,
     host: Option<&str>,
     base: &str,
-    unit: &str,
-    state: Option<&str>,
+    export_as: Option<ExportAs>,
+    states: &[String],
     verify_cmd: Option<&str>,
     allow_dependency_changes: bool,
     message: Option<&str>,
+    agent: Option<&str>,
     wait: bool,
     timeout: Option<u64>,
     json: bool,
@@ -10397,18 +13131,29 @@ async fn cmd_export(
     // provider, so `exportRuns:create` refuses a non-GitLab git host at create
     // time (`git-write-unsupported`), before any tokens are spent.
     validate_host(host)?;
-    validate_repo_spec(repo, host)?;
+    if let Some(repo) = repo {
+        validate_repo_spec(repo, host)?;
+    }
     let message = validate_outbound_message(message)?;
-    if unit != "single" && unit != "feature" {
-        anyhow::bail!("--unit must be 'single' or 'feature'");
-    }
-    if unit == "single" && state.is_none() {
-        anyhow::bail!("--state is required when --unit single");
-    }
     let client = signed_in_client()?;
-    let ws = resolve_workspace_summary(&client, workspace).await?;
-    let proj = resolve_project_in_workspace(&client, &ws.id, project).await?;
-    let state_ids: Vec<String> = state.map(|s| vec![s.to_string()]).unwrap_or_default();
+    let proj = project.resolve(&client).await?;
+    let component = proj.component_context.as_ref();
+    let unit = export_server_unit(component.is_some(), export_as, states)?;
+    let repo = match repo {
+        Some(repo) => repo,
+        None => {
+            let ds_id = component
+                .map(|c| c.design_system_id.as_str())
+                .or(proj.design_system_id.as_deref());
+            let source = match ds_id {
+                Some(id) => client.design_system_source_kind(id).await.unwrap_or(None),
+                None => None,
+            };
+            export_repo(None, source.as_deref())?
+        }
+    };
+    let state_ids = resolve_state_ids(&client, &proj, states).await?;
+    let coding_agent = handoff_agent(&client, agent).await?;
     // What to CALL the target. On another host the repo argument is only half
     // the coordinates, so print (and report in --json) the same `host/path`
     // string the run page and Activity feed show.
@@ -10417,11 +13162,12 @@ async fn cmd_export(
         None => repo.to_string(),
     };
     if !json {
-        eprintln!("→ exporting {} to {target_display} (base {base})", proj.slug);
+        eprintln!("→ exporting {} to {target_display}", proj.slug);
+        eprintln!("→ base branch: {base}. Use --base to change it.");
     }
     let run_id = client
         .export_create(
-            &ws.id,
+            &proj.workspace_id,
             &proj.id,
             unit,
             &state_ids,
@@ -10431,6 +13177,7 @@ async fn cmd_export(
             verify_cmd,
             allow_dependency_changes,
             message,
+            coding_agent.as_ref().map(|(_, label)| label.as_str()),
         )
         .await?;
     if json {
@@ -10440,10 +13187,25 @@ async fn cmd_export(
         );
     } else {
         eprintln!("→ run id: {run_id}");
-        eprintln!("→ open: <editor>/w/{workspace}/export/{run_id}");
+        eprintln!("→ open: <editor>/w/{}/export/{run_id}", proj.workspace_slug);
     }
+    // On stderr even with --json, which keeps stdout for JSON records.
+    if component.is_some() {
+        eprintln!("{COMPONENT_HANDOFF_PENDING_NOTE}");
+    }
+    // The coding agent runs inside this process, so wait for the run to end.
+    let wait = wait || coding_agent.is_some();
+    let running_agent = match coding_agent {
+        Some((client_id, label)) => {
+            if !json {
+                eprintln!("→ {label} writes the code, because Statecraft has no Anthropic key");
+            }
+            Some(coding_agent::start_agent(&client, &run_id, client_id, LocalAgentTaskKind::Export)?)
+        }
+        None => None,
+    };
     if wait {
-        outbound_wait_for_terminal(&client, &run_id, "export", json, timeout).await
+        outbound_wait_for_terminal(&client, &run_id, "export", json, timeout, running_agent).await
     } else {
         Ok(())
     }
@@ -10482,34 +13244,46 @@ fn emit_outbound_status(run: &OutboundRun, kind: &str, json: bool) {
     }
 }
 
-/// Adaptive poll loop for outbound runs. Exit codes mirror the import
-/// taxonomy: 0 = idle/done, 1 = failed, 3 = not found, 124 = timeout.
-async fn outbound_wait_for_terminal(
+/// How long `export` and `propose` wait for their run. `--timeout 0` waits
+/// with no limit. With no `--timeout`, the wait is 15 minutes, or no limit
+/// while the user's coding agent works on the run inside this process.
+fn outbound_wait_limit(timeout_seconds: Option<u64>, agent_running: bool) -> Option<std::time::Duration> {
+    match timeout_seconds {
+        Some(0) => None,
+        Some(s) => Some(std::time::Duration::from_secs(s)),
+        None if agent_running => None,
+        None => Some(std::time::Duration::from_secs(15 * 60)),
+    }
+}
+
+/// How an outbound run's wait ended.
+enum OutboundWaitEnd {
+    /// The run is idle or done.
+    Finished(OutboundRun),
+    Failed(OutboundRun),
+    NotFound,
+    TimedOut(std::time::Duration),
+    /// A stop signal arrived. Holds the exit code for it.
+    Stopped(i32),
+}
+
+/// Poll an outbound run until it ends, the limit passes or `stop` resolves.
+async fn poll_outbound_run(
     client: &ConvexHttpClient,
     run_id: &str,
     kind: &str,
     json: bool,
-    timeout_seconds: Option<u64>,
-) -> Result<()> {
-    let timeout = match timeout_seconds {
-        Some(0) => None,
-        Some(s) => Some(std::time::Duration::from_secs(s)),
-        None => Some(std::time::Duration::from_secs(15 * 60)),
-    };
+    limit: Option<std::time::Duration>,
+    stop: impl std::future::Future<Output = i32>,
+) -> Result<OutboundWaitEnd> {
     let start = std::time::Instant::now();
     let mut last_phase: Option<String> = None;
+    tokio::pin!(stop);
 
     loop {
         let elapsed = start.elapsed();
-        if let Some(t) = timeout {
-            if elapsed >= t {
-                if json {
-                    println!("{}", serde_json::json!({ "runId": run_id, "error": "timeout" }));
-                } else {
-                    eprintln!("→ timed out after {}s", elapsed.as_secs());
-                }
-                std::process::exit(124);
-            }
+        if limit.is_some_and(|t| elapsed >= t) {
+            return Ok(OutboundWaitEnd::TimedOut(elapsed));
         }
 
         let run = if kind == "proposal" {
@@ -10517,16 +13291,8 @@ async fn outbound_wait_for_terminal(
         } else {
             client.export_get(run_id).await?
         };
-        let run = match run {
-            Some(r) => r,
-            None => {
-                if json {
-                    println!("{}", serde_json::json!({ "runId": run_id, "error": "not_found" }));
-                } else {
-                    eprintln!("→ run not found: {run_id}");
-                }
-                std::process::exit(3);
-            }
+        let Some(run) = run else {
+            return Ok(OutboundWaitEnd::NotFound);
         };
 
         if !json {
@@ -10538,14 +13304,8 @@ async fn outbound_wait_for_terminal(
         }
 
         match run.status.as_str() {
-            "idle" | "done" => {
-                emit_outbound_status(&run, kind, json);
-                return Ok(());
-            }
-            "failed" => {
-                emit_outbound_status(&run, kind, json);
-                std::process::exit(1);
-            }
+            "idle" | "done" => return Ok(OutboundWaitEnd::Finished(run)),
+            "failed" => return Ok(OutboundWaitEnd::Failed(run)),
             _ => {}
         }
 
@@ -10556,8 +13316,109 @@ async fn outbound_wait_for_terminal(
         } else {
             std::time::Duration::from_secs(2)
         };
-        tokio::time::sleep(sleep_for).await;
+        let sleep_for = match limit {
+            Some(t) => sleep_for.min(t.saturating_sub(elapsed)),
+            None => sleep_for,
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(sleep_for) => {}
+            code = &mut stop => return Ok(OutboundWaitEnd::Stopped(code)),
+        }
     }
+}
+
+/// Wait for an outbound run to end. Exit codes mirror the import taxonomy:
+/// 0 = idle/done, 1 = failed, 3 = not found, 124 = timeout, and 130 for
+/// Ctrl-C while the user's coding agent works on the run.
+///
+/// `agent` is the user's coding agent, running inside this process. Before
+/// this process exits for any reason, the agent is stopped and the server is
+/// told, so the run does not wait for an agent that is no longer there.
+async fn outbound_wait_for_terminal(
+    client: &ConvexHttpClient,
+    run_id: &str,
+    kind: &str,
+    json: bool,
+    timeout_seconds: Option<u64>,
+    agent: Option<coding_agent::RunningAgent>,
+) -> Result<()> {
+    let limit = outbound_wait_limit(timeout_seconds, agent.is_some());
+    // Without an agent, Ctrl-C ends the process as usual: there is nothing
+    // to stop.
+    let has_agent = agent.is_some();
+    let stop = async move {
+        if has_agent {
+            stop_signal().await
+        } else {
+            std::future::pending().await
+        }
+    };
+    let end = poll_outbound_run(client, run_id, kind, json, limit, stop).await;
+    let command = if kind == "proposal" { "statecraft propose" } else { "statecraft export" };
+    if let Some(agent) = agent {
+        let reason = match &end {
+            Ok(OutboundWaitEnd::TimedOut(elapsed)) => format!(
+                "`{command}` stopped waiting after {} seconds, so it stopped the coding agent.",
+                elapsed.as_secs()
+            ),
+            Ok(OutboundWaitEnd::Stopped(_)) => format!("`{command}` was stopped, so it stopped the coding agent."),
+            Ok(OutboundWaitEnd::Finished(_) | OutboundWaitEnd::Failed(_) | OutboundWaitEnd::NotFound) => {
+                "The run ended.".to_string()
+            }
+            Err(e) => format!("`{command}` could not read the run, so it stopped the coding agent: {e:#}"),
+        };
+        if !json && !matches!(end, Ok(OutboundWaitEnd::Finished(_))) {
+            eprintln!("→ stopping the coding agent");
+        }
+        agent.stop(reason).await;
+    }
+    match end? {
+        OutboundWaitEnd::Finished(run) => {
+            emit_outbound_status(&run, kind, json);
+            Ok(())
+        }
+        OutboundWaitEnd::Failed(run) => {
+            emit_outbound_status(&run, kind, json);
+            std::process::exit(1);
+        }
+        OutboundWaitEnd::NotFound => {
+            if json {
+                println!("{}", serde_json::json!({ "runId": run_id, "error": "not_found" }));
+            } else {
+                eprintln!("→ run not found: {run_id}");
+            }
+            std::process::exit(3);
+        }
+        OutboundWaitEnd::TimedOut(elapsed) => {
+            if json {
+                println!("{}", serde_json::json!({ "runId": run_id, "error": "timeout" }));
+            } else {
+                eprintln!("→ timed out after {}s", elapsed.as_secs());
+            }
+            std::process::exit(124);
+        }
+        OutboundWaitEnd::Stopped(code) => {
+            if json {
+                println!("{}", serde_json::json!({ "runId": run_id, "error": "stopped" }));
+            } else {
+                eprintln!("→ stopped");
+            }
+            std::process::exit(code);
+        }
+    }
+}
+
+/// Printed by `tokens create` in Local mode. The token works, but only on
+/// this computer, because Local mode's server listens on loopback.
+const LOCAL_MODE_TOKEN_NOTE: &str = "Statecraft on this computer can only be reached from this computer. \
+     CI on another machine cannot use this token.";
+
+/// The note `tokens create` prints when the server runs in Local mode.
+async fn local_mode_token_note(client: &ConvexHttpClient) -> Result<Option<&'static str>> {
+    Ok(client
+        .local_single_user()
+        .await?
+        .then_some(LOCAL_MODE_TOKEN_NOTE))
 }
 
 async fn cmd_tokens_create(
@@ -10586,6 +13447,9 @@ async fn cmd_tokens_create(
         Some(&deduped)
     };
     let client = signed_in_client()?;
+    if let Some(note) = local_mode_token_note(&client).await? {
+        eprintln!("{note}");
+    }
     let ws = resolve_workspace_summary(&client, workspace_ref).await?;
     let created = client
         .create_workspace_api_token(&ws.id, trimmed, scopes_arg, None)
@@ -10618,13 +13482,35 @@ async fn cmd_tokens_create(
     Ok(())
 }
 
-async fn cmd_tokens_list(workspace_ref: &str) -> Result<()> {
+async fn cmd_tokens_list(workspace_ref: &str, json: bool) -> Result<()> {
     let client = signed_in_client()?;
     let ws = resolve_workspace_summary(&client, workspace_ref).await?;
     let rows = client
         .list_workspace_api_tokens(&ws.id)
         .await
         .context("workspaceApiTokens:list")?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0);
+    if json {
+        let out: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "id": r.id,
+                    "name": r.name,
+                    "scopes": r.scopes,
+                    "lastUsedAt": r.last_used_at,
+                    "expiresAt": r.expires_at,
+                    "revokedAt": r.revoked_at,
+                    "status": token_status(r.revoked_at, r.expires_at, now_ms),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(out));
+        return Ok(());
+    }
     if rows.is_empty() {
         println!(
             "No API tokens for workspace '{}'. Create one with `statecraft tokens create --workspace {} --name <label>`.",
@@ -10636,10 +13522,6 @@ async fn cmd_tokens_list(workspace_ref: &str) -> Result<()> {
         "{:<32} {:<24} {:<32} {:<20} STATUS",
         "ID", "NAME", "SCOPES", "LAST USED",
     );
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as f64)
-        .unwrap_or(0.0);
     for r in rows {
         let status = if let Some(rev) = r.revoked_at {
             format!("revoked ({})", relative_time(rev, now_ms))
@@ -10663,6 +13545,17 @@ async fn cmd_tokens_list(workspace_ref: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// A token's state for `tokens list --json`: `revoked`, `expired` or `active`.
+fn token_status(revoked_at: Option<f64>, expires_at: Option<f64>, now_ms: f64) -> &'static str {
+    if revoked_at.is_some() {
+        "revoked"
+    } else if expires_at.map(|e| e < now_ms).unwrap_or(false) {
+        "expired"
+    } else {
+        "active"
+    }
 }
 
 async fn cmd_tokens_revoke(workspace_ref: &str, token_ref: &str, yes: bool) -> Result<()> {
@@ -10984,13 +13877,210 @@ mod tests {
         assert!(text.ends_with("Type approve and press Enter to write them. Anything else cancels."), "{text}");
     }
 
+    fn stored_row(state_id: &str, parse: Option<&str>, runtime: Option<&str>) -> StateRenderStatusRow {
+        use statecraft_sync_core::convex_client::{StateRenderParseError, StateRenderRuntimeError};
+        StateRenderStatusRow {
+            state_id: state_id.into(),
+            parse_error: parse.map(|m| StateRenderParseError {
+                message: m.into(),
+                line: Some(4.0),
+                column: None,
+            }),
+            runtime_error: runtime.map(|m| StateRenderRuntimeError {
+                message: m.into(),
+                hint_title: None,
+                hint_suggestion: None,
+                offending_component: None,
+            }),
+            reported_at: 1_000.0,
+            source: Some("browser".into()),
+        }
+    }
+
+    fn project_long_help(sub: &str) -> String {
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        cmd.find_subcommand_mut("project")
+            .and_then(|p| p.find_subcommand_mut(sub))
+            .unwrap()
+            .render_long_help()
+            .to_string()
+    }
+
+    /// Without `--wait`, errors used to print and then exit 0, though the
+    /// help promised 1. A script checking the exit code saw a pass.
+    #[test]
+    fn project_errors_exits_1_when_a_state_has_a_stored_error() {
+        let rows = vec![
+            stored_row("a", None, None),
+            stored_row("b", None, Some("useTheme must be used inside ThemeProvider")),
+        ];
+        let failing = rows_with_errors(&rows, None);
+        assert_eq!(failing.len(), 1);
+        assert_eq!(stored_errors_exit(&failing).code(), 1);
+        assert_eq!(stored_errors_exit(&rows_with_errors(&rows[..1], None)).code(), 0);
+    }
+
+    /// `project status --json` callers read every state's row from `rows`,
+    /// including clean ones. The failing rows are in `errors`.
+    #[test]
+    fn project_errors_json_keeps_every_row_and_lists_errors_apart() {
+        let rows = vec![
+            stored_row("a", None, None),
+            stored_row("b", None, Some("useTheme must be used inside ThemeProvider")),
+        ];
+        let record = project_errors_record("p1", None, &rows, None, None, false);
+        let ids = |key: &str| -> Vec<String> {
+            record[key].as_array().unwrap().iter().map(|r| r["stateId"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(ids("rows"), ["a", "b"], "{record}");
+        assert_eq!(ids("errors"), ["b"], "{record}");
+        assert_eq!(record["outcome"], "failed");
+
+        let one = project_errors_record("p1", Some("A"), &rows, Some("a"), None, false);
+        assert_eq!(one["rows"].as_array().unwrap().len(), 1, "{one}");
+        assert_eq!(one["errors"].as_array().unwrap().len(), 0, "{one}");
+        assert_eq!(one["outcome"], "ok");
+    }
+
+    /// A missing project used to exit 1, the code for "a state has an
+    /// error". The help and the code share `ErrorsExit`, so check both say 3.
+    #[test]
+    fn project_errors_exit_codes_match_the_help() {
+        assert_eq!(ErrorsExit::NotFound.code(), 3);
+        let help = project_long_help("errors");
+        for (exit, words) in [
+            (ErrorsExit::Clean, "no state has a stored error"),
+            (ErrorsExit::HasErrors, "at least 1 state has a stored error"),
+            (ErrorsExit::CannotCheck, "the command could not run"),
+            (ErrorsExit::NotFound, "the project or state was not found"),
+            (ErrorsExit::TimedOut, "the wait timed out"),
+        ] {
+            let line = format!("{:<5}{words}", exit.code());
+            assert!(help.contains(&line), "missing `{line}` in:\n{help}");
+        }
+        let record = project_not_found_record("acme/nope", "Project 'acme/nope' not found.");
+        assert_eq!(record["outcome"], "not_found");
+    }
+
+    #[test]
+    fn project_status_still_runs_project_errors() {
+        let cli = Cli::try_parse_from(["statecraft", "project", "status", "acme/app", "--state", "receipt"]).unwrap();
+        match cli.command {
+            Cmd::Project { command: ProjectCmd::Errors { project, state, .. } } => {
+                assert_eq!(project, "acme/app");
+                assert_eq!(state.as_deref(), Some("receipt"));
+            }
+            _ => panic!("`project status` did not parse as `project errors`"),
+        }
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let project_help = cmd.find_subcommand_mut("project").unwrap().render_long_help().to_string();
+        assert!(project_help.contains("errors"), "{project_help}");
+        assert!(!project_help.contains("status"), "the old name should be hidden:\n{project_help}");
+    }
+
+    /// `--state` used to compare the `_order.json` slug with stored state IDs,
+    /// so it never matched and the command said "no errors". The filter now
+    /// takes the ID that `choose_state` resolved from a slug or name.
+    #[test]
+    fn project_errors_state_filter_matches_by_resolved_id() {
+        use statecraft_sync_core::state_status::{match_state, StateMatch};
+        let labels = vec![StateLabel {
+            id: "k57abc".into(),
+            slug: "checkout-form".into(),
+            name: "Checkout form".into(),
+        }];
+        let rows = vec![stored_row("k57abc", Some("Unexpected token"), None)];
+        // The old comparison: slug against stored ID finds nothing.
+        assert!(rows_with_errors(&rows, Some("checkout-form")).is_empty());
+        for wanted in ["checkout-form", "Checkout form", "k57abc"] {
+            let StateMatch::Found(found) = match_state(&labels, wanted) else {
+                panic!("{wanted}");
+            };
+            let id = &found.id;
+            assert_eq!(rows_with_errors(&rows, Some(id)).len(), 1, "{wanted}");
+        }
+        let text = stored_errors_text(&rows, Some(&labels), 61_000.0, "");
+        assert!(text.starts_with("\"Checkout form\"\n"), "{text}");
+        assert!(text.contains("  Code error: Unexpected token (line 4)\n"), "{text}");
+        assert!(text.contains("  Seen in a browser, 1 minute ago.\n"), "{text}");
+        assert!(stored_errors_text(&rows, None, 61_000.0, "").starts_with("State with ID k57abc\n"));
+    }
+
+    #[test]
+    fn project_errors_timeout_help_does_not_mention_a_build() {
+        let help = project_long_help("errors");
+        let timeout = help.split("--timeout").nth(1).unwrap_or_default();
+        let timeout = timeout.split("--json").next().unwrap_or_default();
+        assert!(timeout.contains("Seconds to wait"), "{timeout}");
+        assert!(!timeout.to_lowercase().contains("build"), "{timeout}");
+    }
+
+    /// Every command that lists its exit codes gives the code it uses when it
+    /// cannot run, such as when signed out, and that code is not 1.
+    #[test]
+    fn documented_exit_codes_include_the_code_for_a_failed_run() {
+        let cases: [(&[&str], &str); 6] = [
+            (&["project", "errors", "a/b"], "2    the command could not run"),
+            (&["project", "check", "a/b"], "2    the states could not be rendered"),
+            (&["design-system", "rebuild", "a/b"], "2    the command could not run"),
+            (&["design-system", "status", "a/b"], "2    the command could not run"),
+            (&["live", "build", "a/b"], "2    the command could not run"),
+            (&["live", "status", "a/b"], "2    the command could not run"),
+        ];
+        for (args, line) in cases {
+            let mut argv = vec!["statecraft"];
+            argv.extend_from_slice(args);
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(exit_code_when_command_fails(&cli.command), Some(2), "{args:?}");
+
+            let mut cmd = <Cli as clap::CommandFactory>::command();
+            let help = cmd
+                .find_subcommand_mut(args[0])
+                .and_then(|c| c.find_subcommand_mut(args[1]))
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            assert!(help.contains(line), "{args:?} help is missing `{line}`:\n{help}");
+        }
+        let cli = Cli::try_parse_from(["statecraft", "project", "list"]).unwrap();
+        assert_eq!(exit_code_when_command_fails(&cli.command), None);
+    }
+
+    /// When the states cannot be rendered, for example with no sync folder,
+    /// `project check` still shows the stored errors and exits 2.
+    #[test]
+    fn project_check_shows_stored_errors_when_it_cannot_render() {
+        assert_eq!(PROJECT_CHECK_UNAVAILABLE, 2);
+        assert!(project_long_help("check").contains("2    the states could not be rendered"));
+
+        let rows = vec![stored_row("k57abc", None, Some("useTheme must be used inside ThemeProvider"))];
+        let stored = stored_errors_json(Some(&rows), None);
+        let record = project_check_unavailable_record("acme/app", "p1", "no sync folder is set up.", stored);
+        assert_eq!(record["outcome"], "unavailable");
+        assert_eq!(record["reason"], "no sync folder is set up.");
+        assert_eq!(record["storedErrors"][0]["stateId"], "k57abc");
+        assert_eq!(
+            record["storedErrors"][0]["runtimeError"]["message"],
+            "useTheme must be used inside ThemeProvider"
+        );
+
+        let text = project_check_stored_text(Some(&rows), None, 1_000.0);
+        assert!(text.starts_with("Errors stored on the server"), "{text}");
+        assert!(text.contains("  State with ID k57abc\n"), "{text}");
+        assert!(text.contains("    Render error: useTheme must be used inside ThemeProvider\n"), "{text}");
+        assert_eq!(project_check_stored_text(Some(&[]), None, 0.0), "No errors stored on the server.\n");
+        assert_eq!(project_check_stored_text(None, None, 0.0), "");
+        let unread = project_check_unavailable_record("acme/app", "p1", "x", stored_errors_json(None, None));
+        assert!(unread["storedErrors"].is_null());
+    }
+
     #[test]
     fn project_check_json_says_the_render_ran_in_node() {
         let report = statecraft_sync_core::render_check::RenderReport {
             ok: true,
             ..Default::default()
         };
-        let record = project_check_record("acme/app", "p1", "ui", &report);
+        let record = project_check_record("acme/app", "p1", "ui", &report, serde_json::json!([]));
         assert_eq!(record["outcome"], "ok");
         assert_eq!(record["renderedIn"], "node");
         let note = record["note"].as_str().unwrap();
@@ -11062,6 +14152,100 @@ mod tests {
         );
     }
 
+    fn server(convex: &str, site: &str, local: bool) -> statecraft_sync_core::deployment::DeploymentOverride {
+        statecraft_sync_core::deployment::DeploymentOverride {
+            convex_url: convex.into(),
+            site_url: site.into(),
+            canvas_url: "https://canvas.example.com".into(),
+            local,
+        }
+    }
+
+    #[test]
+    fn login_takes_the_server_address_on_its_own_or_with_server() {
+        let address = |args: &[&str]| match Cli::try_parse_from(args).map(|c| c.command) {
+            Ok(Cmd::Login { address, server, .. }) => Ok(address.or(server)),
+            Ok(_) => panic!("wrong command"),
+            Err(e) => Err(e),
+        };
+        assert_eq!(
+            address(&["statecraft", "login", "https://editor.example.com"]).unwrap().as_deref(),
+            Some("https://editor.example.com")
+        );
+        assert_eq!(
+            address(&["statecraft", "login", "--server", "https://editor.example.com"]).unwrap().as_deref(),
+            Some("https://editor.example.com")
+        );
+        assert_eq!(address(&["statecraft", "login"]).unwrap(), None);
+        assert!(
+            address(&["statecraft", "login", "https://a.example.com", "--server", "https://b.example.com"]).is_err(),
+            "an address and --server together must be refused"
+        );
+        assert!(address(&["statecraft", "login", "https://editor.example.com", "--email", "a@example.com"]).is_ok());
+        for removed in [["--url", "https://x.example.com"], ["--site-url", "https://x.example.com"]] {
+            assert!(address(&["statecraft", "login", removed[0], removed[1]]).is_err(), "{} is removed", removed[0]);
+        }
+        assert!(address(&["statecraft", "login", "--signup"]).is_err(), "--signup is removed");
+    }
+
+    #[test]
+    fn login_with_an_address_ignores_the_environment_variables() {
+        let given = server("https://api.example.com", "https://editor.example.com", false);
+        let target = login_target(
+            Some(given.clone()),
+            Some(given),
+            Some("http://127.0.0.1:9999".into()),
+            Some("http://editor.localhost:9998".into()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(target.convex_url, "https://api.example.com");
+        assert_eq!(target.site_url, "https://editor.example.com");
+    }
+
+    #[test]
+    fn login_with_no_address_uses_the_environment_then_the_saved_server() {
+        let saved = server("https://api.example.com", "https://editor.example.com", false);
+
+        let from_env = login_target(None, Some(saved.clone()), Some("http://127.0.0.1:9999".into()), None, false)
+            .unwrap();
+        assert_eq!(from_env.convex_url, "http://127.0.0.1:9999");
+        assert_eq!(from_env.site_url, "https://editor.example.com");
+
+        let from_saved = login_target(None, Some(saved), None, None, false).unwrap();
+        assert_eq!(from_saved.convex_url, "https://api.example.com");
+        assert_eq!(from_saved.site_url, "https://editor.example.com");
+
+        let local = server("http://127.0.0.1:3290", "http://editor.localhost:6310", true);
+        let from_local = login_target(None, Some(local), None, None, false).unwrap();
+        assert_eq!(from_local.convex_url, "http://127.0.0.1:3290");
+        assert_eq!(from_local.site_url, "http://editor.localhost:6310");
+    }
+
+    #[test]
+    fn login_with_no_address_and_nothing_saved_asks_for_one() {
+        let err = login_target(None, None, None, None, false).unwrap_err().to_string();
+        assert!(err.contains("statecraft login https://editor.example.com"), "{err}");
+        assert!(err.contains("statecraft local start"), "{err}");
+
+        let dev = login_target(None, None, None, None, true).unwrap();
+        assert_eq!(dev.convex_url, statecraft_sync_core::build_info::DEFAULT_CONVEX_URL);
+        assert_eq!(dev.site_url, statecraft_sync_core::build_info::DEFAULT_SITE_URL);
+    }
+
+    #[test]
+    fn password_sign_in_for_an_unknown_email_points_at_the_browser() {
+        let err = password_sign_in_error(
+            anyhow::anyhow!("Convex auth:signIn error: Uncaught Error: InvalidAccountId"),
+            "https://editor.example.com",
+        )
+        .to_string();
+        assert!(err.contains("Create an account in your browser at https://editor.example.com"), "{err}");
+
+        let other = password_sign_in_error(anyhow::anyhow!("InvalidSecret"), "https://editor.example.com");
+        assert_eq!(other.to_string(), "InvalidSecret");
+    }
+
     #[test]
     fn journey_import_refuses_a_folder_and_a_repo_together() {
         // The two arms are mutually exclusive at the mutation too: a folder run
@@ -11084,6 +14268,1016 @@ mod tests {
             "S",
         ]);
         assert!(err.is_err(), "repo + --folder must be refused");
+    }
+
+    fn survey_args(extra: &[&str]) -> Vec<String> {
+        ["statecraft", "journey", "survey", "acme/app", "--design-system", "acme-ui"]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn journey_survey_pick_needs_wait() {
+        // Without --wait the command exits before the list exists, so there is
+        // nothing to pick from.
+        assert!(Cli::try_parse_from(survey_args(&["--pick", "all"])).is_err());
+        let cli = Cli::try_parse_from(survey_args(&["--wait", "--pick", "j-checkout-00,j-signup-01"])).unwrap();
+        match cli.command {
+            Cmd::Journey {
+                command: JourneyCmd::Survey { pick, wait, .. },
+            } => {
+                assert!(wait);
+                assert_eq!(pick.unwrap(), vec!["j-checkout-00", "j-signup-01"]);
+            }
+            _ => panic!("expected journey survey"),
+        }
+    }
+
+    /// `journey import`, `survey`, `pick` and `refine` take `--agent` and
+    /// `--timeout`, as `export` does.
+    #[test]
+    fn journey_commands_take_an_agent_and_a_timeout() {
+        let import = [
+            "journey", "import", "acme/app", "--design-system", "acme-ui", "--journey", "Checkout",
+            "--summary", "Pay.", "--agent", "codex", "--timeout", "60",
+        ];
+        match parses(&import) {
+            Cmd::Journey { command: JourneyCmd::Import { agent, timeout, wait, .. } } => {
+                assert_eq!(agent.as_deref(), Some("codex"));
+                assert_eq!(timeout, Some(60));
+                assert!(!wait, "the command turns on waiting only when an agent runs");
+            }
+            _ => panic!("expected journey import"),
+        }
+        match Cli::try_parse_from(survey_args(&["--agent", "claude-code", "--wait", "--pick", "all"])).unwrap().command {
+            Cmd::Journey { command: JourneyCmd::Survey { agent, timeout, .. } } => {
+                assert_eq!(agent.as_deref(), Some("claude-code"));
+                assert_eq!(timeout, None);
+            }
+            _ => panic!("expected journey survey"),
+        }
+        match parses(&["journey", "pick", "run1", "j1", "j2", "--agent", "codex", "--timeout", "0"]) {
+            Cmd::Journey { command: JourneyCmd::Pick { journey_ids, agent, timeout, .. } } => {
+                assert_eq!(journey_ids, ["j1", "j2"]);
+                assert_eq!(agent.as_deref(), Some("codex"));
+                assert_eq!(timeout, Some(0));
+            }
+            _ => panic!("expected journey pick"),
+        }
+        match parses(&["journey", "refine", "run1", "Add an error state", "--agent", "codex"]) {
+            Cmd::Journey { command: JourneyCmd::Refine { text, agent, timeout, .. } } => {
+                assert_eq!(text, "Add an error state");
+                assert_eq!(agent.as_deref(), Some("codex"));
+                assert_eq!(timeout, None);
+            }
+            _ => panic!("expected journey refine"),
+        }
+        let help = long_help(&Cli::command(), &["journey"]).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            help.contains("These use Statecraft's Anthropic key if it has one. Otherwise your coding agent does the work."),
+            "{help}"
+        );
+        assert!(!help.contains("These need an Anthropic key"), "{help}");
+    }
+
+    /// A server on loopback that answers each function by its path, and keeps
+    /// each request's JSON body.
+    async fn routed_server(
+        routes: &'static [(&'static str, &'static str)],
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break String::new();
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&req).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if req.len() >= end + 4 + len {
+                            break text[end + 4..].to_string();
+                        }
+                    }
+                };
+                let sent: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                let path = sent["path"].as_str().unwrap_or_default().to_string();
+                statecraft_sync_core::locks::lock_recover(&kept).push(sent);
+                let value = routes.iter().find(|(p, _)| *p == path).map(|(_, v)| *v).unwrap_or("null");
+                let res_body = format!(r#"{{"status":"success","value":{value}}}"#);
+                let res = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{res_body}",
+                    res_body.len(),
+                );
+                let _ = sock.write_all(res.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// Commands that work in a workspace, such as `journey survey` and
+    /// `project create`, accept a design system as an ID, a slug or
+    /// `workspace/slug`. `design-system list` prints the last form.
+    #[tokio::test]
+    async fn a_design_system_in_a_workspace_accepts_every_reference_form() {
+        let (url, _) = routed_server(&[
+            (
+                "workspaces:list",
+                r#"[{"_id":"w1","name":"My workspace","slug":"my-workspace","role":"owner"},
+                    {"_id":"w2","name":"Other","slug":"other","role":"owner"}]"#,
+            ),
+            (
+                "designSystems:listForWorkspace",
+                r#"[{"_id":"ds1","workspaceId":"w1","name":"Twenty","slug":"twenty","yaml":"","updatedAt":0}]"#,
+            ),
+        ])
+        .await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        for hint in ["ds1", "twenty", "my-workspace/twenty", "w1/twenty", " my-workspace/twenty "] {
+            let row = resolve_design_system_row(&client, "w1", hint)
+                .await
+                .unwrap_or_else(|e| panic!("{hint}: {e:#}"));
+            assert_eq!(row.id, "ds1", "{hint}");
+        }
+        let err = resolve_design_system_row(&client, "w1", "other/twenty")
+            .await
+            .expect_err("a design system in another workspace");
+        assert!(err.to_string().contains("other"), "{err:#}");
+
+        // The workspace in `workspace/slug` stands in for `--workspace`.
+        assert_eq!(workspace_for_design_system(None, "my-workspace/twenty"), Some("my-workspace"));
+        assert_eq!(workspace_for_design_system(Some("w1"), "my-workspace/twenty"), Some("w1"));
+        assert_eq!(workspace_for_design_system(None, "twenty"), None);
+    }
+
+    /// The run is handed to the coding agent only when Statecraft has no key.
+    #[tokio::test]
+    async fn a_journey_run_names_the_coding_agent_only_when_there_is_no_key() {
+        let source = AgentImportSource::Repo { repo_path: "acme/app", host: None, git_ref: None };
+        let pick = |wanted: Option<&str>| Ok((wanted.unwrap_or("claude-code").to_string(), "Claude Code".to_string()));
+
+        let (url, seen) = routed_server(&[
+            ("agentKeys:getAnthropicKeyInfo", r#"{"hasKey":false,"platformKeyConfigured":false}"#),
+            ("journeyImports:create", r#"{"runId":"r1"}"#),
+        ])
+        .await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        let (run, agent) = create_journey_run(&client, "w1", "ds1", "react", &source, None, Some("codex"), pick)
+            .await
+            .unwrap();
+        assert_eq!(run, "r1");
+        assert_eq!(agent, Some(("codex".to_string(), "Claude Code".to_string())));
+        let create = statecraft_sync_core::locks::lock_recover(&seen)
+            .iter()
+            .find(|b| b["path"] == "journeyImports:create")
+            .cloned()
+            .expect("the run was created");
+        assert_eq!(create["args"][0]["codingAgent"], "Claude Code");
+
+        let (url, seen) = routed_server(&[
+            ("agentKeys:getAnthropicKeyInfo", r#"{"hasKey":true}"#),
+            ("journeyImports:create", r#"{"runId":"r2"}"#),
+        ])
+        .await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        let never = |_: Option<&str>| -> Result<(String, String)> { panic!("no agent is needed with a key") };
+        let (run, agent) = create_journey_run(&client, "w1", "ds1", "react", &source, None, Some("codex"), never)
+            .await
+            .unwrap();
+        assert_eq!((run.as_str(), agent), ("r2", None));
+        let create = statecraft_sync_core::locks::lock_recover(&seen)
+            .iter()
+            .find(|b| b["path"] == "journeyImports:create")
+            .cloned()
+            .expect("the run was created");
+        assert!(create["args"][0].get("codingAgent").is_none(), "{create}");
+    }
+
+    /// Picks and refinements need an agent only when the run was handed to
+    /// one. Then the usual rule chooses it.
+    #[test]
+    fn picks_and_refinements_start_an_agent_only_on_a_handed_off_run() {
+        let never = |_: Option<&str>| -> Result<(String, String)> { panic!("the run uses Statecraft's key") };
+        assert_eq!(agent_for_journey_run(None, Some("codex"), never).unwrap(), None);
+        let handoff = ("survey1".to_string(), "Claude Code".to_string());
+        let pick = |wanted: Option<&str>| Ok((wanted.unwrap_or("claude-code").to_string(), "Codex".to_string()));
+        assert_eq!(
+            agent_for_journey_run(Some(&handoff), Some("codex"), pick).unwrap(),
+            Some(("codex".to_string(), "Codex".to_string()))
+        );
+        let none_installed = |_: Option<&str>| -> Result<(String, String)> { anyhow::bail!("no coding agent") };
+        assert!(agent_for_journey_run(Some(&handoff), None, none_installed).is_err());
+    }
+
+    /// On a timeout the command stops the agent and tells the server why, so
+    /// the run does not wait for an agent that is no longer there.
+    #[tokio::test]
+    async fn a_journey_wait_that_times_out_stops_the_agent_and_tells_the_server() {
+        let (url, seen) = routed_server(&[(
+            "journeyImports:getById",
+            r#"{"_id":"run1","status":"building","framework":"react","workspaceId":"w1","repoSource":{"kind":"github","repo":"acme/app"},"updatedAt":1}"#,
+        )])
+        .await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tx = std::sync::Mutex::new(Some(tx));
+        let agent = coding_agent::watch_agent(
+            &client,
+            "survey1",
+            move || {
+                if let Some(tx) = statecraft_sync_core::locks::lock_recover(&tx).take() {
+                    let _ = tx.send(());
+                }
+            },
+            async move {
+                // The agent works until it is cancelled.
+                let _ = rx.await;
+                coding_agent::tests::snapshot("cancelled", "Cancelled.")
+            },
+        );
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            wait_journey_runs(
+                &client,
+                &["run1".to_string()],
+                true,
+                Some(1),
+                Some(agent),
+                "statecraft journey pick",
+                std::future::pending(),
+            ),
+        )
+        .await
+        .expect("the wait did not end");
+        assert!(matches!(end, Ok(JourneyWaitEnd::TimedOut(_))));
+        let seen = statecraft_sync_core::locks::lock_recover(&seen);
+        let report = seen
+            .iter()
+            .find(|b| b["path"] == "localAgentTasks:reportAgentStopped")
+            .expect("the server was told the agent stopped");
+        assert_eq!(report["args"][0]["runId"], "survey1");
+        assert_eq!(
+            report["args"][0]["error"],
+            "`statecraft journey pick` stopped waiting after 1 seconds, so it stopped the coding agent."
+        );
+    }
+
+    #[test]
+    fn journey_survey_pick_takes_all_or_ids() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_journey_pick(&v(&["all"])).unwrap(), JourneyPick::All);
+        assert_eq!(
+            parse_journey_pick(&v(&[" j-a ", "j-b"])).unwrap(),
+            JourneyPick::Ids(v(&["j-a", "j-b"]))
+        );
+        assert!(parse_journey_pick(&v(&["all", "j-a"])).is_err());
+        assert!(parse_journey_pick(&v(&["", " "])).is_err());
+    }
+
+    #[test]
+    fn journey_survey_takes_a_folder_instead_of_a_repo() {
+        let args = ["statecraft", "journey", "survey", "--folder", ".", "--design-system", "acme-ui"];
+        match Cli::try_parse_from(args).unwrap().command {
+            Cmd::Journey {
+                command: JourneyCmd::Survey { repo, folder, .. },
+            } => {
+                assert_eq!(repo, None);
+                assert_eq!(folder, Some(PathBuf::from(".")));
+            }
+            _ => panic!("expected journey survey"),
+        }
+        assert!(Cli::try_parse_from(survey_args(&["--folder", "."])).is_err());
+    }
+
+    fn ws(slug: &str) -> WorkspaceSummary {
+        WorkspaceSummary {
+            id: format!("id-{slug}"),
+            name: slug.to_string(),
+            slug: slug.to_string(),
+            role: "owner".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_workspace_ref_splits_on_the_first_slash() {
+        assert_eq!(
+            parse_workspace_ref("acme/acme-ui"),
+            WorkspaceRef::Full { workspace: "acme", name: "acme-ui" }
+        );
+        assert_eq!(parse_workspace_ref(" acme-ui "), WorkspaceRef::Bare("acme-ui"));
+    }
+
+    #[test]
+    fn a_bare_name_needs_exactly_one_workspace() {
+        let one = [ws("acme")];
+        assert_eq!(sole_workspace(&one).map(|w| w.slug.as_str()), Some("acme"));
+        assert!(sole_workspace(&[]).is_none());
+        assert!(sole_workspace(&[ws("acme"), ws("demos")]).is_none());
+    }
+
+    #[test]
+    fn a_bare_name_in_several_workspaces_fails_with_the_full_names() {
+        let full = vec!["acme/ui".to_string(), "demos/ui".to_string()];
+        let err = bare_name_error("design system", "ui", 2, &full, "statecraft design-system list")
+            .to_string();
+        assert!(err.contains("acme/ui or demos/ui"), "{err}");
+        assert!(err.contains("you belong to 2"), "{err}");
+
+        // A match in only 1 of several workspaces still fails, so adding the
+        // name to another workspace later cannot change what a command does.
+        let err = bare_name_error("project", "home", 3, &["acme/home".to_string()], "x").to_string();
+        assert!(err.contains("`workspace/name`: acme/home"), "{err}");
+
+        let err = bare_name_error("project", "home", 2, &[], "statecraft project list").to_string();
+        assert!(err.contains("No project called 'home'"), "{err}");
+        assert!(err.contains("statecraft project list"), "{err}");
+
+        let err = bare_name_error("project", "home", 0, &[], "x").to_string();
+        assert!(err.contains("statecraft workspace create"), "{err}");
+    }
+
+    #[test]
+    fn local_mode_defaults_to_the_only_workspace() {
+        let one = [ws("my-workspace")];
+        let chosen = choose_workspace(&one, None, true).unwrap();
+        assert_eq!(chosen.slug, "my-workspace");
+        // A blank flag counts as no flag.
+        assert_eq!(choose_workspace(&one, Some("  "), true).unwrap().slug, "my-workspace");
+    }
+
+    #[test]
+    fn local_mode_with_no_workspace_says_how_to_create_one() {
+        let err = choose_workspace(&[], None, true).unwrap_err().to_string();
+        assert_eq!(err, NO_WORKSPACE_MESSAGE);
+    }
+
+    #[test]
+    fn local_mode_with_several_workspaces_lists_them_and_never_picks() {
+        let many = [ws("acme"), ws("demos")];
+        let err = choose_workspace(&many, None, true).unwrap_err().to_string();
+        assert!(err.contains("You belong to 2 workspaces"), "{err}");
+        assert!(err.contains("`--workspace`: acme, demos."), "{err}");
+    }
+
+    #[test]
+    fn a_team_server_needs_the_workspace_named_even_with_one() {
+        for workspaces in [vec![], vec![ws("acme")], vec![ws("acme"), ws("demos")]] {
+            let err = choose_workspace(&workspaces, None, false).unwrap_err().to_string();
+            assert!(err.contains("`--workspace <workspace>`"), "{err}");
+            assert!(err.contains("team server"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_named_workspace_is_used_in_either_mode() {
+        let many = [ws("acme"), ws("demos")];
+        for local in [true, false] {
+            assert_eq!(choose_workspace(&many, Some("demos"), local).unwrap().slug, "demos");
+            assert_eq!(choose_workspace(&many, Some("id-acme"), local).unwrap().slug, "acme");
+            let err = choose_workspace(&many, Some("nope"), local).unwrap_err().to_string();
+            assert!(err.contains("Your workspaces: acme, demos."), "{err}");
+        }
+        let err = choose_workspace(&[], Some("acme"), true).unwrap_err().to_string();
+        assert!(err.contains(NO_WORKSPACE_MESSAGE), "{err}");
+    }
+
+    #[test]
+    fn the_default_workspace_names_the_flag_the_caller_uses() {
+        let many = [ws("acme"), ws("demos")];
+        let err = default_workspace(&many, "workspaceId").unwrap_err().to_string();
+        assert!(err.contains("`workspaceId`"), "{err}");
+        assert_eq!(default_workspace(&[ws("acme")], "workspaceId").unwrap().slug, "acme");
+        assert_eq!(
+            default_workspace(&[], "workspaceId").unwrap_err().to_string(),
+            NO_WORKSPACE_MESSAGE
+        );
+    }
+
+    #[test]
+    fn creating_commands_accept_no_workspace_flag() {
+        for args in [
+            vec!["statecraft", "project", "create", "--name", "Checkout", "--design-system", "ui"],
+            vec!["statecraft", "design-system", "create", "--name", "UI", "--from", "css", "--stylesheet", "https://x.test/a.css"],
+            vec!["statecraft", "design-system", "import", "start", "acme/ui"],
+            vec!["statecraft", "journey", "import", "acme/app", "--design-system", "ui", "--journey", "J", "--summary", "S"],
+            vec!["statecraft", "journey", "survey", "acme/app", "--design-system", "ui"],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_ok(), "{args:?} should parse");
+        }
+        // `project create` parses without `--design-system`, so the command
+        // can list the design systems to choose from.
+        assert!(Cli::try_parse_from(["statecraft", "project", "create", "--name", "Checkout"]).is_ok());
+    }
+
+    #[test]
+    fn token_commands_still_need_the_workspace_flag() {
+        for args in [
+            vec!["statecraft", "tokens", "create", "--name", "ci"],
+            vec!["statecraft", "tokens", "list"],
+            vec!["statecraft", "tokens", "revoke", "ci"],
+        ] {
+            let err = Cli::try_parse_from(&args).err().unwrap_or_else(|| panic!("{args:?} parsed"));
+            assert!(err.to_string().contains("--workspace"), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_project_without_a_design_system_lists_them_or_says_how_to_add_one() {
+        assert_eq!(
+            missing_design_system_message(&[]),
+            "Add a design system first: `statecraft design-system add <folder>`."
+        );
+        let rows: Vec<DesignSystemRow> = serde_json::from_value(serde_json::json!([
+            { "_id": "d1", "workspaceId": "w", "slug": "acme-ui", "name": "Acme UI", "yaml": "", "updatedAt": 0 },
+            { "_id": "d2", "workspaceId": "w", "slug": "marketing", "name": "Marketing", "yaml": "", "updatedAt": 0 },
+        ]))
+        .unwrap();
+        let msg = missing_design_system_message(&rows);
+        assert!(msg.contains("`--design-system`"), "{msg}");
+        assert!(msg.contains("acme-ui, marketing."), "{msg}");
+    }
+
+    #[test]
+    fn write_manifest_refuses_an_existing_file_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("statecraft.yaml");
+        assert!(check_manifest_target(&path, false).is_ok(), "a new file is fine");
+        std::fs::write(&path, "name: Mine\n").unwrap();
+        let err = check_manifest_target(&path, false).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("`--force`"), "{err}");
+        assert!(check_manifest_target(&path, true).is_ok());
+
+        let cli = Cli::try_parse_from([
+            "statecraft", "design-system", "import", "accept", "run1",
+            "--write-manifest", "statecraft.yaml", "--force",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::DesignSystem {
+                command: DesignSystemCmd::Import { command: DsImportCmd::Accept { force: true, .. } }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["statecraft", "design-system", "import", "accept", "run1", "--force"])
+                .is_err(),
+            "--force only applies to --write-manifest"
+        );
+    }
+
+    fn live_entry(workspace_id: &str, slug: &str) -> registry::RegistryEntry {
+        registry::RegistryEntry {
+            workspace_id: workspace_id.to_string(),
+            slug: slug.to_string(),
+            repo_root: PathBuf::from("/r"),
+            manifest_path: None,
+            created_at: None,
+            old_file_mentioned: false,
+        }
+    }
+
+    #[test]
+    fn a_named_workspace_that_cannot_be_resolved_never_matches_every_workspace() {
+        let entries = [live_entry("ws_beta_id", "foo")];
+        let ws = |id: &str, slug: &str| WorkspaceSummary {
+            id: id.into(),
+            name: slug.into(),
+            slug: slug.into(),
+            role: "owner".into(),
+        };
+        let mine = WorkspaceLookup::Found(vec![ws("ws_beta_id", "beta")]);
+        // An ID stored on this computer needs no lookup.
+        assert_eq!(
+            resolve_registry_workspace("ws_beta_id", &entries, &WorkspaceLookup::SignedOut).unwrap(),
+            "ws_beta_id"
+        );
+        assert_eq!(resolve_registry_workspace("beta", &entries, &mine).unwrap(), "ws_beta_id");
+        // A typo or a workspace the user is not in fails.
+        let err = resolve_registry_workspace("acme", &entries, &mine).unwrap_err().to_string();
+        assert!(err.contains("Workspace 'acme' not found"), "{err}");
+        assert!(err.contains("beta"), "{err}");
+        // Signed out, a slug cannot be checked.
+        let err = resolve_registry_workspace("acme", &entries, &WorkspaceLookup::SignedOut)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not signed in"), "{err}");
+        let err = resolve_registry_workspace(
+            "acme",
+            &entries,
+            &WorkspaceLookup::Failed("offline".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("could not be listed: offline"), "{err}");
+    }
+
+    #[test]
+    fn signed_out_a_bare_live_name_needs_one_workspace_on_this_computer() {
+        let entries = [live_entry("w1", "a"), live_entry("w1", "b")];
+        assert_eq!(
+            live_bare_name_offline("b", &entries).unwrap(),
+            (Some("w1".to_string()), "b".to_string())
+        );
+        let entries = [live_entry("w1", "a"), live_entry("w2", "a")];
+        let err = live_bare_name_offline("a", &entries).unwrap_err().to_string();
+        assert!(err.contains("w1/a or w2/a"), "{err}");
+        assert!(live_bare_name_offline("a", &[]).is_err());
+    }
+
+    fn live_ref(args: &[&str]) -> Result<LiveDesignSystemRef, clap::Error> {
+        let mut all = vec!["statecraft", "live", args[0]];
+        all.extend_from_slice(&args[1..]);
+        Cli::try_parse_from(all).map(|cli| match cli.command {
+            Cmd::Live {
+                command:
+                    LiveCmd::Build(RebuildArgs { design_system, .. })
+                    | LiveCmd::Status(BuildStatusArgs { design_system, .. })
+                    | LiveCmd::Rm { design_system },
+            } => design_system,
+            _ => panic!("wrong command"),
+        })
+    }
+
+    fn ds_ref(args: &[&str]) -> Result<LiveDesignSystemRef, clap::Error> {
+        let mut all = vec!["statecraft", "design-system", args[0]];
+        all.extend_from_slice(&args[1..]);
+        Cli::try_parse_from(all).map(|cli| match cli.command {
+            Cmd::DesignSystem {
+                command:
+                    DesignSystemCmd::Rebuild(RebuildArgs { design_system, .. })
+                    | DesignSystemCmd::Status(BuildStatusArgs { design_system, .. })
+                    | DesignSystemCmd::StopBuilding { design_system },
+            } => design_system,
+            _ => panic!("wrong command"),
+        })
+    }
+
+    #[test]
+    fn design_system_rebuild_status_and_stop_building_take_the_same_reference_as_live() {
+        for verb in ["rebuild", "status", "stop-building"] {
+            let r = ds_ref(&[verb, "acme/acme-ui"]).expect("should parse");
+            assert_eq!(r.design_system.as_deref(), Some("acme/acme-ui"));
+            let r = ds_ref(&[verb, "--slug", "acme-ui", "--workspace", "acme"]).expect("hidden form");
+            assert_eq!(r.slug.as_deref(), Some("acme-ui"));
+            assert!(ds_ref(&[verb]).is_err(), "a design system is required");
+        }
+        for verb in ["rebuild", "status"] {
+            let parse = |extra: &[&'static str]| {
+                let mut all = vec!["statecraft", "design-system", verb, "acme/acme-ui"];
+                all.extend_from_slice(extra);
+                Cli::try_parse_from(all)
+            };
+            assert!(parse(&["--wait", "--timeout", "0", "--json"]).is_ok());
+        }
+    }
+
+    fn parses(args: &[&str]) -> Cmd {
+        let mut all = vec!["statecraft"];
+        all.extend_from_slice(args);
+        Cli::try_parse_from(&all)
+            .unwrap_or_else(|e| panic!("{args:?} should parse: {e}"))
+            .command
+    }
+
+    #[test]
+    fn every_old_design_system_command_still_parses() {
+        assert!(matches!(
+            parses(&["live", "register", "--slug", "acme-ui", "--entry", "src/index.ts", "--tailwind", "v4"]),
+            Cmd::Live { command: LiveCmd::Register(_) }
+        ));
+        assert!(matches!(
+            parses(&["import", "--slug", "acme-ui", "--manifest", "statecraft.yaml"]),
+            Cmd::Import(_)
+        ));
+        assert!(matches!(parses(&["live", "list", "--json"]), Cmd::Live { command: LiveCmd::List { json: true } }));
+        assert!(matches!(parses(&["live", "build", "acme/a", "--wait"]), Cmd::Live { command: LiveCmd::Build(_) }));
+        assert!(matches!(parses(&["live", "status", "acme/a"]), Cmd::Live { command: LiveCmd::Status(_) }));
+        assert!(matches!(parses(&["live", "rm", "acme/a"]), Cmd::Live { command: LiveCmd::Rm { .. } }));
+        assert!(matches!(
+            parses(&["publish", "--manifest", "statecraft.yaml", "--dry-run"]),
+            Cmd::Publish(_)
+        ));
+        assert!(matches!(
+            parses(&["design-system", "import", "publish", "run1", "--wait"]),
+            Cmd::DesignSystem { command: DesignSystemCmd::Import { command: DsImportCmd::Accept { .. } } }
+        ));
+        assert!(matches!(
+            parses(&["design-system", "preview", "status", "acme/a"]),
+            Cmd::DesignSystem { command: DesignSystemCmd::Preview { .. } }
+        ));
+    }
+
+    #[test]
+    fn new_design_system_commands_parse() {
+        match parses(&["design-system", "publish", "--manifest", "statecraft.yaml", "--slug", "acme-ui"]) {
+            Cmd::DesignSystem { command: DesignSystemCmd::Publish(a) } => {
+                assert_eq!(a.slug.as_deref(), Some("acme-ui"));
+                assert_eq!(a.manifest, PathBuf::from("statecraft.yaml"));
+            }
+            _ => panic!("wrong command"),
+        }
+        match parses(&["ds", "import", "accept", "run1", "--wait", "--write-manifest", "statecraft.yaml"]) {
+            Cmd::DesignSystem {
+                command: DesignSystemCmd::Import { command: DsImportCmd::Accept { run_id, write_manifest, .. } },
+            } => {
+                assert_eq!(run_id, "run1");
+                assert_eq!(write_manifest, Some(PathBuf::from("statecraft.yaml")));
+            }
+            _ => panic!("wrong command"),
+        }
+        assert!(matches!(
+            parses(&["design-system", "list", "--this-computer", "--json"]),
+            Cmd::DesignSystem { command: DesignSystemCmd::List { this_computer: true, json: true, .. } }
+        ));
+        assert!(
+            Cli::try_parse_from(["statecraft", "design-system", "list", "--this-computer", "--workspace", "acme"]).is_err(),
+            "--this-computer lists every workspace on this computer"
+        );
+    }
+
+    #[test]
+    fn old_names_are_hidden_from_help() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let top = cmd.render_help().to_string();
+        for hidden in ["live ", "publish ", "import "] {
+            assert!(!top.contains(&format!("  {hidden}")), "{hidden} shows in {top}");
+        }
+        let ds = cmd.find_subcommand_mut("design-system").unwrap().render_help().to_string();
+        assert!(!ds.contains("preview"), "{ds}");
+        for shown in ["add", "rebuild", "status", "stop-building", "publish"] {
+            assert!(ds.contains(&format!("  {shown} ")), "{shown} missing from {ds}");
+        }
+    }
+
+    fn add_args(extra: &[&str]) -> Result<AddArgs, clap::Error> {
+        let mut all = vec!["statecraft", "design-system", "add"];
+        all.extend_from_slice(extra);
+        Cli::try_parse_from(all).map(|cli| match cli.command {
+            Cmd::DesignSystem { command: DesignSystemCmd::Add(a) } => a,
+            _ => panic!("wrong command"),
+        })
+    }
+
+    #[test]
+    fn add_needs_a_folder_and_keeps_old_bundler_flags_off() {
+        assert!(add_args(&[]).is_err(), "the folder is never guessed");
+        let a = add_args(&[".", "--manifest", "statecraft.yaml", "--workspace", "acme", "--wait", "--json"])
+            .expect("should parse");
+        assert_eq!(a.folder, PathBuf::from("."));
+        assert_eq!(a.manifest, Some(PathBuf::from("statecraft.yaml")));
+        assert!(add_args(&[".", "--manifest", "statecraft.yaml", "--entry", "src/index.ts"]).is_err());
+        assert!(add_args(&[".", "--manifest", "statecraft.yaml", "--slug", "acme-ui"]).is_ok());
+        for flag in ["--tailwind", "--css-engine", "--unocss-config", "--panda-config", "--scss-shared", "--resolve-condition"] {
+            assert!(add_args(&[".", flag, "x"]).is_err(), "{flag} belongs to the built-in bundler only");
+        }
+        assert!(add_args(&[".", "--bundler", "parcel"]).is_err());
+        assert!(add_args(&[".", "--bundler", "none"]).is_ok());
+        assert!(add_args(&[".", "--bundler", "rsbuild", "--bundler-config", "rsbuild.config.ts"]).is_ok());
+    }
+
+    #[test]
+    fn add_without_a_terminal_needs_a_manifest_or_every_required_flag() {
+        let parsed = |extra: &[&str]| add_args(extra).unwrap();
+        let err = check_add_can_run(&parsed(&["."]), false).unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "Give `--manifest statecraft.yaml`, or give `--slug`, `--framework`, `--entry`, \
+             `--bundler`. Or run this in a terminal to answer questions."
+        );
+        assert!(check_add_can_run(&parsed(&[".", "--manifest", "statecraft.yaml"]), false).is_ok());
+        assert!(check_add_can_run(&parsed(&["."]), true).is_ok());
+        let all = [".", "--slug", "acme-ui", "--framework", "react", "--entry", "src/index.ts"];
+        let mut flags = all.to_vec();
+        flags.extend(["--bundler", "none"]);
+        assert!(check_add_can_run(&parsed(&flags), false).is_ok());
+        // A bundler that finds its config only from its command line needs
+        // `--bundler-config`.
+        let mut flags = all.to_vec();
+        flags.extend(["--bundler", "webpack"]);
+        let err = check_add_can_run(&parsed(&flags), false).unwrap_err().to_string();
+        assert!(err.contains("`--bundler-config`"), "{err}");
+        flags.extend(["--bundler-config", "webpack.config.js"]);
+        assert!(check_add_can_run(&parsed(&flags), false).is_ok());
+    }
+
+    #[test]
+    fn add_with_a_manifest_reads_its_slug() {
+        let tmp = tempfile::tempdir().unwrap();
+        let with = tmp.path().join("with.yaml");
+        std::fs::write(&with, "name: Acme UI\nslug: acme-ui\nbuild:\n  framework: react\n  entry: x.ts\n").unwrap();
+        assert_eq!(add_manifest_slug(&with, None).unwrap(), "acme-ui");
+        assert_eq!(add_manifest_slug(&with, Some("acme-ui")).unwrap(), "acme-ui");
+        let err = add_manifest_slug(&with, Some("other")).unwrap_err().to_string();
+        assert!(err.contains("slug: acme-ui") && err.contains("other"), "{err}");
+
+        let without = tmp.path().join("without.yaml");
+        std::fs::write(&without, "name: Acme UI\nbuild:\n  framework: react\n  entry: x.ts\n").unwrap();
+        assert_eq!(add_manifest_slug(&without, Some("acme-ui")).unwrap(), "acme-ui");
+        let err = add_manifest_slug(&without, None).unwrap_err().to_string();
+        assert!(err.contains("has no `slug:`"), "{err}");
+    }
+
+    #[test]
+    fn add_on_a_terminal_writes_a_manifest_with_the_bundler() {
+        use statecraft_sync_core::importer::native_build::BundlerChoice;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/index.ts"), "export const Button = 1;\n").unwrap();
+        std::fs::write(root.join("vite.config.ts"), "export default {};\n").unwrap();
+        std::fs::write(root.join("package.json"), "{\"packageManager\":\"pnpm@9.15.0\"}\n").unwrap();
+        let answers = AddAnswers {
+            slug: "acme-ui".into(),
+            name: Some("Acme UI".into()),
+            framework: "react".into(),
+            entry: PathBuf::from("src/index.ts"),
+            bundler: Some("vite".into()),
+            bundler_config: Some(PathBuf::from("vite.config.ts")),
+            frame_component: None,
+            frame_install: None,
+            vue_version: None,
+            install: statecraft_sync_core::live_source::init::InstallConfig {
+                package_manager: Some("pnpm".into()),
+                ..Default::default()
+            },
+            aliases: vec![],
+            defines: vec![],
+            built_in_css: None,
+            force: false,
+        };
+        let path = statecraft_sync_core::live_source::init::write_generated_manifest(
+            &root,
+            "acme-ui",
+            answers.into_generate_args(&root),
+        )
+        .expect("writes the manifest");
+        assert_eq!(path, root.join("statecraft.yaml"));
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        assert!(yaml.contains("slug: acme-ui\n"), "{yaml}");
+        assert!(yaml.contains("  bundler: vite\n"), "{yaml}");
+        assert!(yaml.contains("  bundlerConfig: "), "{yaml}");
+        assert!(!yaml.contains("tailwind"), "{yaml}");
+        let m = statecraft_sync_core::live_source::manifest::load_manifest(&path).unwrap();
+        let native = m.build.native.expect("build.bundler is set");
+        assert_eq!(native.bundler, BundlerChoice::Vite);
+        assert_eq!(native.config_file, Some(root.join("vite.config.ts")));
+        assert_eq!(m.slug.as_deref(), Some("acme-ui"));
+    }
+
+    #[test]
+    fn a_saved_import_manifest_gets_the_slug_once() {
+        let yaml = "# Generated by Statecraft\n\nname: Acme UI\nsource:\n  live: true\n";
+        let out = manifest_with_slug(yaml, "acme-ui");
+        assert_eq!(out, "# Generated by Statecraft\n\nslug: acme-ui\nname: Acme UI\nsource:\n  live: true\n");
+        assert_eq!(manifest_with_slug(&out, "other"), out, "an existing slug is kept");
+        let no_name = "# header\nsource:\n  live: true\n";
+        assert_eq!(manifest_with_slug(no_name, "a-b"), "# header\nslug: a-b\nsource:\n  live: true\n");
+    }
+
+    #[test]
+    fn live_commands_take_a_positional_design_system() {
+        for verb in ["build", "status", "rm"] {
+            let r = live_ref(&[verb, "acme/acme-ui"]).expect("should parse");
+            assert_eq!(r.design_system.as_deref(), Some("acme/acme-ui"));
+            assert!(r.slug.is_none() && r.workspace.is_none());
+        }
+    }
+
+    #[test]
+    fn live_commands_keep_the_hidden_slug_and_workspace_flags() {
+        for verb in ["build", "status", "rm"] {
+            let r = live_ref(&[verb, "--slug", "acme-ui", "--workspace", "acme"])
+                .expect("the older form keeps working");
+            assert_eq!(r.slug.as_deref(), Some("acme-ui"));
+            assert_eq!(r.workspace.as_deref(), Some("acme"));
+            assert!(r.design_system.is_none());
+            assert!(live_ref(&[verb, "--slug", "acme-ui"]).is_ok());
+            assert!(live_ref(&[verb]).is_err(), "a design system is required");
+            assert!(live_ref(&[verb, "acme/a", "--slug", "a"]).is_err(), "not both forms");
+            assert!(live_ref(&[verb, "--workspace", "acme"]).is_err(), "a workspace needs a slug");
+        }
+    }
+
+    #[test]
+    fn export_and_propose_take_a_positional_project_or_the_hidden_flags() {
+        for verb in ["export", "propose"] {
+            let parse = |extra: &[&'static str]| {
+                let mut args = vec!["statecraft", verb, "--repo", "acme/app"];
+                args.extend_from_slice(extra);
+                Cli::try_parse_from(args)
+            };
+            assert!(parse(&["acme/checkout"]).is_ok());
+            assert!(parse(&["--project", "checkout", "--workspace", "acme"]).is_ok());
+            assert!(parse(&["--project", "checkout", "--ws", "acme"]).is_ok());
+            assert!(parse(&[]).is_err(), "a project is required");
+            assert!(parse(&["--project", "checkout"]).is_err(), "--project needs --workspace");
+            assert!(
+                parse(&["acme/checkout", "--project", "checkout", "--workspace", "acme"]).is_err(),
+                "not both forms"
+            );
+        }
+    }
+
+    #[test]
+    fn export_takes_repeated_states_and_as_route_or_file() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["export", "acme/checkout", "--repo", "acme/app"];
+            args.extend_from_slice(extra);
+            match parses(&args) {
+                Cmd::Export { states, export_as, agent, .. } => (states, export_as, agent),
+                _ => panic!("wrong command"),
+            }
+        };
+        let (states, export_as, agent) = parse(&[]);
+        assert!(states.is_empty(), "without --state, every state is used");
+        assert_eq!(export_as, None, "no --as means route");
+        assert!(agent.is_none());
+
+        let (states, export_as, agent) =
+            parse(&["--state", "Checkout form", "--state", "receipt", "--agent", "codex"]);
+        assert_eq!(states, ["Checkout form", "receipt"]);
+        assert_eq!(export_as, None);
+        assert_eq!(agent.as_deref(), Some("codex"));
+
+        assert_eq!(parse(&["--as", "file", "--state", "s1"]).1, Some(ExportAs::File));
+        assert_eq!(parse(&["--as", "route"]).1, Some(ExportAs::Route));
+        // `component` is the name of a component project's handoff, not a value of --as.
+        assert!(Cli::try_parse_from(["statecraft", "export", "acme/c", "--repo", "a/b", "--as", "component"]).is_err());
+        // The hidden --unit keeps its old values and maps them to --as.
+        assert_eq!(parse(&["--unit", "single", "--state", "s1"]).1, Some(ExportAs::File));
+        assert_eq!(parse(&["--unit", "feature"]).1, Some(ExportAs::Route));
+        assert_eq!(ExportAs::Route.server_unit(), "feature");
+        assert_eq!(ExportAs::File.server_unit(), "single");
+        assert!(Cli::try_parse_from(["statecraft", "export", "acme/c", "--repo", "a/b", "--as", "page"]).is_err());
+
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let help = cmd.find_subcommand_mut("export").unwrap().render_long_help().to_string();
+        assert!(help.contains("--as"), "{help}");
+        assert!(help.contains("`file` writes 1 state as a new component file"), "{help}");
+        assert!(!help.contains("--unit"), "--unit is hidden:\n{help}");
+        assert!(!help.contains("feature") && !help.contains("single"), "{help}");
+    }
+
+    #[test]
+    fn export_as_file_needs_exactly_one_state() {
+        let one = vec!["s1".to_string()];
+        let two = vec!["s1".to_string(), "s2".to_string()];
+        assert_eq!(export_server_unit(false, Some(ExportAs::File), &one).unwrap(), "single");
+        assert!(export_server_unit(false, Some(ExportAs::File), &[]).is_err());
+        let err = export_server_unit(false, Some(ExportAs::File), &two).unwrap_err().to_string();
+        assert!(err.contains("exactly 1 --state"), "{err}");
+        assert_eq!(export_server_unit(false, None, &[]).unwrap(), "feature");
+        assert_eq!(export_server_unit(false, Some(ExportAs::Route), &two).unwrap(), "feature");
+    }
+
+    #[test]
+    fn export_of_a_component_project_refuses_as_and_state() {
+        let one = vec!["s1".to_string()];
+        assert_eq!(export_server_unit(true, None, &[]).unwrap(), "component");
+        for (export_as, states) in [
+            (Some(ExportAs::File), &one[..]),
+            (Some(ExportAs::Route), &[][..]),
+            (None, &one[..]),
+        ] {
+            let err = export_server_unit(true, export_as, states).unwrap_err().to_string();
+            assert!(err.contains("This is a component's pending edit"), "{err}");
+            assert!(err.contains("`--as` and `--state` do not apply"), "{err}");
+        }
+    }
+
+    #[test]
+    fn export_refuses_a_folder_target() {
+        let err = export_repo(None, Some("folder")).unwrap_err().to_string();
+        assert!(err.starts_with("Statecraft cannot write into a folder from the command line."), "{err}");
+        assert!(err.contains("Pass `--repo`"), "{err}");
+        let err = export_repo(None, Some("github")).unwrap_err().to_string();
+        assert!(err.contains("--repo <owner/name>"), "{err}");
+        assert!(export_repo(None, None).is_err());
+        // A pull request from a design system added from a folder still works.
+        assert_eq!(export_repo(Some("acme/ui"), Some("folder")).unwrap(), "acme/ui");
+    }
+
+    #[test]
+    fn component_help_lists_the_3_ways_to_hand_off() {
+        assert!(COMPONENT_HELP.contains("statecraft export <workspace>/<component-project> --repo <owner/name>"));
+        assert!(COMPONENT_HELP.contains("Hand off in the editor."));
+        assert!(COMPONENT_HELP.contains("`list_pending_component_edits`"));
+    }
+
+    #[test]
+    fn propose_takes_one_state_and_keeps_the_hidden_unit() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["propose", "acme/checkout", "--repo", "acme/app"];
+            args.extend_from_slice(extra);
+            match parses(&args) {
+                Cmd::Propose { states, unit, .. } => proposal_state(&states, unit.as_deref()),
+                _ => panic!("wrong command"),
+            }
+        };
+        assert_eq!(parse(&[]).unwrap(), None);
+        assert_eq!(parse(&["--state", "Receipt"]).unwrap().as_deref(), Some("Receipt"));
+        assert!(parse(&["--state", "a", "--state", "b"]).is_err(), "a plan covers 1 state at most");
+        assert_eq!(parse(&["--unit", "state", "--state", "s1"]).unwrap().as_deref(), Some("s1"));
+        assert!(parse(&["--unit", "state"]).is_err());
+        assert_eq!(parse(&["--unit", "project"]).unwrap(), None);
+        assert!(parse(&["--unit", "project", "--state", "s1"]).is_err());
+        assert!(Cli::try_parse_from(["statecraft", "propose", "a/b", "--repo", "a/b", "--unit", "x"]).is_err());
+
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let help = cmd.find_subcommand_mut("propose").unwrap().render_long_help().to_string();
+        assert!(help.contains("--agent") && help.contains("--state"), "{help}");
+        assert!(!help.contains("--unit"), "--unit is hidden:\n{help}");
+    }
+
+    /// `--state` takes what people see: the name or the `_order.json` slug,
+    /// as well as the ID the server needs.
+    #[test]
+    fn handoff_states_match_by_name_slug_or_id() {
+        use statecraft_sync_core::state_status::{match_state, StateMatch};
+        let labels = vec![
+            StateLabel { id: "k57abc".into(), slug: "checkout-form".into(), name: "Checkout form".into() },
+            StateLabel { id: "k57def".into(), slug: "receipt".into(), name: "Receipt".into() },
+        ];
+        let ids: Vec<_> = ["checkout FORM", "receipt", "k57abc"]
+            .iter()
+            .map(|w| match match_state(&labels, w) {
+                StateMatch::Found(l) => l.id.clone(),
+                other => panic!("{w}: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, ["k57abc", "k57def", "k57abc"]);
+    }
+
+    #[test]
+    fn project_arg_keeps_the_form_it_was_given() {
+        assert!(matches!(
+            ProjectArg::new(Some("acme/checkout".into()), None, None),
+            ProjectArg::Ref(r) if r == "acme/checkout"
+        ));
+        assert!(matches!(
+            ProjectArg::new(None, Some("checkout".into()), Some("acme".into())),
+            ProjectArg::Flags { project, workspace } if project == "checkout" && workspace == "acme"
+        ));
+    }
+
+    #[test]
+    fn list_commands_accept_json() {
+        for args in [
+            &["workspace", "list", "--json"][..],
+            &["project", "list", "--json"],
+            &["design-system", "list", "--json"],
+            &["ds", "ls", "--json"],
+            &["live", "list", "--json"],
+            &["tokens", "list", "--workspace", "acme", "--json"],
+            &["config", "list", "--json"],
+        ] {
+            let mut all = vec!["statecraft"];
+            all.extend_from_slice(args);
+            assert!(Cli::try_parse_from(&all).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn non_interactive_is_hidden_from_command_help_but_still_works() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let top = cmd.render_help().to_string();
+        assert!(top.contains("--non-interactive: fail instead of asking questions"), "{top}");
+        let login = cmd
+            .find_subcommand_mut("login")
+            .expect("login exists")
+            .render_long_help()
+            .to_string();
+        assert!(!login.contains("--non-interactive"), "{login}");
+        let cli = Cli::try_parse_from(["statecraft", "logout", "--non-interactive"])
+            .expect("the flag still parses on any command");
+        assert!(cli.non_interactive);
+    }
+
+    #[test]
+    fn token_status_names_the_state() {
+        assert_eq!(token_status(Some(1.0), None, 10.0), "revoked");
+        assert_eq!(token_status(None, Some(5.0), 10.0), "expired");
+        assert_eq!(token_status(None, Some(50.0), 10.0), "active");
+        assert_eq!(token_status(None, None, 10.0), "active");
     }
 
     #[test]
@@ -11121,6 +15315,85 @@ mod tests {
             }
             _ => panic!("expected Cmd::Sync"),
         }
+    }
+
+    #[test]
+    fn sync_now_parses_as_a_subcommand_not_a_folder() {
+        let cli = Cli::try_parse_from(["statecraft", "sync", "now"]).expect("should parse");
+        match cli.command {
+            Cmd::Sync { folder, command, .. } => {
+                assert!(folder.is_none(), "`now` must not be read as a folder");
+                assert!(matches!(command, Some(SyncCmd::Now)));
+            }
+            _ => panic!("expected Cmd::Sync"),
+        }
+    }
+
+    /// The escape hatch the `sync` help gives for a folder named `now`.
+    #[test]
+    fn a_folder_named_now_is_reachable_via_a_path() {
+        let cli = Cli::try_parse_from(["statecraft", "sync", "./now"]).expect("should parse");
+        match cli.command {
+            Cmd::Sync { folder, command, .. } => {
+                assert_eq!(folder.as_deref(), Some(std::path::Path::new("./now")));
+                assert!(command.is_none());
+            }
+            _ => panic!("expected Cmd::Sync"),
+        }
+    }
+
+    #[test]
+    fn sync_now_is_listed_in_help() {
+        let mut cmd = Cli::command();
+        let sync = cmd.find_subcommand_mut("sync").expect("sync");
+        let now = sync.find_subcommand("now").expect("sync now");
+        assert!(!now.is_hide_set());
+        assert_eq!(
+            now.get_about().map(|s| s.to_string()).as_deref(),
+            Some("Ask the running sync to send and fetch changes now"),
+        );
+    }
+
+    /// `scripts/local/lib/localApi.mjs` calls `local sync-now` and reads its
+    /// JSON, so the hidden spelling must keep parsing.
+    #[test]
+    fn local_sync_now_still_parses_and_stays_hidden() {
+        let cli =
+            Cli::try_parse_from(["statecraft", "local", "sync-now"]).expect("should parse");
+        assert!(matches!(cli.command, Cmd::Local { command: LocalCmd::SyncNow, .. }));
+        let mut cmd = Cli::command();
+        let local = cmd.find_subcommand_mut("local").expect("local");
+        assert!(local.find_subcommand("sync-now").expect("sync-now").is_hide_set());
+    }
+
+    /// `project resync` shows warnings, which give the reason an edit was not
+    /// sent, but not the sync engine's INFO lines. `--verbose` shows them.
+    #[test]
+    fn project_resync_hides_info_log_lines_unless_verbose() {
+        let filter = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("should parse");
+            default_log_filter(&cli)
+        };
+        assert_eq!(filter(&["statecraft", "project", "resync", "acme/checkout", "--json"]), "warn");
+        assert_eq!(filter(&["statecraft", "project", "resync", "acme/checkout"]), "warn");
+        let verbose = filter(&["statecraft", "project", "resync", "acme/checkout", "--verbose"]);
+        assert!(verbose.starts_with("info"), "{verbose}");
+        // `statecraft sync` runs for a long time and keeps its INFO lines.
+        assert!(filter(&["statecraft", "sync"]).starts_with("info"));
+    }
+
+    #[test]
+    fn project_resync_takes_a_project_and_is_visible() {
+        let cli = Cli::try_parse_from(["statecraft", "project", "resync", "acme/checkout", "--json"])
+            .expect("should parse");
+        assert!(matches!(
+            cli.command,
+            Cmd::Project { command: ProjectCmd::Resync { ref project, json: true } }
+                if project == "acme/checkout"
+        ));
+        let mut cmd = Cli::command();
+        let project = cmd.find_subcommand_mut("project").expect("project");
+        assert!(!project.find_subcommand("resync").expect("resync").is_hide_set());
     }
 
     #[test]
@@ -11417,6 +15690,288 @@ components:
         assert!(target("Nothing").is_err());
     }
 
+    /// A preview status as the server sends it. `covered` lists edit keys;
+    /// `None` means no preview is built.
+    fn preview_status(covered: Option<&[&str]>, building: bool) -> PreviewStatus {
+        serde_json::from_value(serde_json::json!({
+            "pendingComponentCount": 2,
+            "activeRun": building.then(|| serde_json::json!({"status": "building"})),
+            "preview": covered.map(|c| serde_json::json!({
+                "builtAt": 1_000_000.0,
+                "coveredComponents": c,
+            })),
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn component_list_json_keeps_its_fields_and_adds_the_preview() {
+        let declared = memos_components();
+        let edits = vec![edit("AuthNotice", "p1"), edit("ConfirmDialog", "p2")];
+        let rows = component_list_rows(&declared, &edits);
+        let status = preview_status(Some(&["AuthNotice"]), true);
+        let out = component_list_json(&rows, &status);
+        let records = out.as_array().unwrap();
+        assert_eq!(records.len(), 3);
+        let by_name = |n: &str| records.iter().find(|r| r["component"] == n).unwrap().clone();
+
+        let auth = by_name("AuthNotice");
+        for field in ["component", "labels", "declared", "pending", "editKey", "projectSlug", "sourcePath"] {
+            assert!(auth.get(field).is_some(), "missing {field}");
+        }
+        assert_eq!(auth["pending"], true);
+        assert_eq!(auth["inPreview"], true);
+        assert_eq!(auth["preview"]["builtAt"], 1_000_000.0);
+        assert_eq!(auth["preview"]["building"], true);
+        assert_eq!(by_name("ConfirmDialog")["inPreview"], false);
+        assert_eq!(by_name("Button")["inPreview"], false);
+
+        let none = component_list_json(&rows, &preview_status(None, false));
+        let first = &none.as_array().unwrap()[0];
+        assert!(first["preview"]["builtAt"].is_null());
+        assert_eq!(first["preview"]["building"], false);
+        assert_eq!(first["inPreview"], false);
+    }
+
+    #[test]
+    fn component_list_text_marks_each_pending_edit_against_the_preview() {
+        let declared = memos_components();
+        let edits = vec![edit("AuthNotice", "p1"), edit("ConfirmDialog", "p2")];
+        let rows = component_list_rows(&declared, &edits);
+        let status = preview_status(Some(&["AuthNotice"]), true);
+        let now = 1_000_000.0 + 3.0 * 3_600_000.0;
+        let lines = component_list_text("ws/memos", &rows, &status, false, now);
+        let line = |n: &str| lines.iter().find(|l| l.starts_with(n)).unwrap().clone();
+        assert!(line("AuthNotice").contains("pending edit  in preview "), "{lines:#?}");
+        assert!(line("ConfirmDialog").contains("pending edit  waiting for preview"), "{lines:#?}");
+        assert!(line("Button").ends_with("  live"), "{lines:#?}");
+        assert!(lines.contains(&"Preview built 3 hours ago. It shows the pending edits as they were then.".to_string()));
+        assert!(lines.contains(&"A new preview is being built.".to_string()));
+        assert!(lines.iter().all(|l| !l.contains("Everyone")), "{lines:#?}");
+
+        let team = component_list_text("ws/memos", &rows, &status, true, now);
+        assert!(team.iter().any(|l| l.ends_with("Everyone in this workspace sees them.")));
+    }
+
+    #[test]
+    fn component_list_text_without_a_preview_leaves_rows_unmarked() {
+        let declared = memos_components();
+        let edits = vec![edit("AuthNotice", "p1")];
+        let rows = component_list_rows(&declared, &edits);
+        let lines = component_list_text("ws/memos", &rows, &preview_status(None, false), false, 0.0);
+        assert!(lines.iter().all(|l| !l.contains("preview  ")), "{lines:#?}");
+        assert!(lines.contains(&"No preview built. Build one in the editor.".to_string()));
+        assert!(!lines.iter().any(|l| l.contains("being built")));
+
+        let empty = component_list_text("ws/memos", &[], &preview_status(None, false), false, 0.0);
+        assert_eq!(empty.len(), 1);
+        assert!(empty[0].contains("declares no components"));
+    }
+
+    #[test]
+    fn design_system_status_shows_the_build_warnings() {
+        let meta: statecraft_sync_core::convex_client::DesignSystemMetaSlim = serde_json::from_value(serde_json::json!({
+            "_id": "ds1",
+            "slug": "vben-admin",
+            "warnings": [{ "code": "rebuild_loop_stopped", "message": "Statecraft stopped rebuilding." }],
+        }))
+        .unwrap();
+        let json = status_snapshot_json(&meta, "ws1");
+        assert_eq!(json["warnings"][0]["code"], "rebuild_loop_stopped");
+        assert_eq!(json["warnings"][0]["message"], "Statecraft stopped rebuilding.");
+        assert_eq!(status_warnings_text(&meta), "  Warning: Statecraft stopped rebuilding.\n");
+
+        // A server that sends no warnings gives an empty list.
+        let meta: statecraft_sync_core::convex_client::DesignSystemMetaSlim =
+            serde_json::from_value(serde_json::json!({ "_id": "ds1", "slug": "twenty" })).unwrap();
+        assert_eq!(status_snapshot_json(&meta, "ws1")["warnings"], serde_json::json!([]));
+        assert_eq!(status_warnings_text(&meta), "");
+    }
+
+    #[test]
+    fn design_system_status_counts_unknown_and_ambiguous_names_as_not_found() {
+        let is_not_found = |e: &anyhow::Error| e.downcast_ref::<NotFound>().is_some();
+        let full = vec!["acme/ui".to_string(), "demos/ui".to_string()];
+        assert!(is_not_found(&bare_name_error("design system", "ui", 2, &full, "x")));
+        assert!(is_not_found(&bare_name_error("design system", "ui", 2, &[], "x")));
+        assert!(is_not_found(&bare_name_error("design system", "ui", 0, &[], "x")));
+        let mine = [WorkspaceSummary {
+            id: "ws_acme".into(),
+            name: "Acme".into(),
+            slug: "acme".into(),
+            role: "owner".into(),
+        }];
+        assert_eq!(status_workspace_id(&mine, "acme").unwrap(), "ws_acme");
+        let err = status_workspace_id(&mine, "nope").unwrap_err();
+        assert!(is_not_found(&err), "{err}");
+        assert!(err.to_string().contains("Workspace 'nope' not found"), "{err}");
+
+        let help = long_help(&Cli::command(), &["design-system", "status"]);
+        assert!(help.contains("3    the design system or its workspace was not found"), "{help}");
+    }
+
+    #[test]
+    fn live_design_system_commands_show_the_name_as_required() {
+        for sub in ["rebuild", "status", "stop-building"] {
+            let help = long_help(&Cli::command(), &["design-system", sub]);
+            let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap();
+            assert!(usage.ends_with("<WORKSPACE/NAME>"), "{sub}: {usage}");
+            assert!(usage.starts_with(&format!("Usage: statecraft design-system {sub} ")), "{usage}");
+        }
+        // The hidden older form still parses, and the name is still required.
+        assert!(Cli::try_parse_from(["statecraft", "design-system", "status", "--slug", "ui"]).is_ok());
+        assert!(Cli::try_parse_from(["statecraft", "design-system", "status"]).is_err());
+    }
+
+    #[test]
+    fn json_help_says_a_record_is_printed_when_the_run_starts() {
+        for path in [&["export"][..], &["propose"], &["journey", "import"]] {
+            let help = long_help(&Cli::command(), path).replace('\n', " ");
+            let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(help.contains("1 when the run starts and, with --wait, 1 more when it ends"), "{path:?}: {help}");
+            assert!(!help.contains("1 JSON record when the run ends"), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn visible_help_has_no_internal_terms() {
+        fn walk(cmd: &mut clap::Command, path: String, found: &mut Vec<String>) {
+            let help = cmd.render_long_help().to_string();
+            for line in help.lines() {
+                let lower = line.to_lowercase();
+                let words: Vec<&str> = lower
+                    .split(|c: char| !c.is_alphanumeric() && c != '-')
+                    .collect();
+                for term in ["daemon", "registry", "row", "rows", "convex"] {
+                    // `rows` is a key in the `project errors --json` record.
+                    if words.contains(&term) && !line.contains("`rows`") {
+                        found.push(format!("{path}: {line}"));
+                    }
+                }
+            }
+            let names: Vec<String> = cmd
+                .get_subcommands()
+                .filter(|c| !c.is_hide_set())
+                .map(|c| c.get_name().to_string())
+                .collect();
+            for name in names {
+                let sub = cmd.find_subcommand_mut(&name).unwrap();
+                walk(sub, format!("{path} {name}"), found);
+            }
+        }
+        let mut found = Vec::new();
+        let mut cmd = Cli::command();
+        cmd.build();
+        walk(&mut cmd, "statecraft".into(), &mut found);
+        assert!(found.is_empty(), "internal terms in help:\n{}", found.join("\n"));
+    }
+
+    #[test]
+    fn workspace_rm_says_the_folder_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("scratch");
+        std::fs::create_dir_all(&folder).unwrap();
+        let note = workspace_rm_folder_note(&folder);
+        assert!(note.contains("stays"), "{note}");
+        assert!(note.contains(&folder.display().to_string()), "{note}");
+        assert!(!note.to_lowercase().contains("sync removes"), "{note}");
+    }
+
+    #[test]
+    fn sync_progress_and_status_lines_say_sync() {
+        use statecraft_sync_core::daemon_status::DaemonState;
+        let lines = [
+            sync_status_headline(DaemonState::NotRunning, None),
+            WAITING_FOR_SYNC_LINE.to_string(),
+            sync_starting_line("starting up"),
+            REBUILD_LIST_READ.to_string(),
+        ];
+        for line in &lines {
+            assert!(!line.to_lowercase().contains("daemon"), "{line}");
+            assert!(!line.to_lowercase().contains("registry"), "{line}");
+        }
+        assert_eq!(lines[0], "Sync: not running (it has not reported a status)");
+    }
+
+    #[test]
+    fn config_help_explains_the_deployment_key() {
+        let help = long_help(&Cli::command(), &["config", "list"]);
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("`deployment` is the server this computer uses"), "{help}");
+        for verb in ["get", "unset"] {
+            assert!(
+                Cli::try_parse_from(["statecraft", "config", verb, "deployment"]).is_ok(),
+                "config {verb} deployment must keep working"
+            );
+        }
+    }
+
+    fn long_help(cli: &clap::Command, path: &[&str]) -> String {
+        let mut cmd = cli.clone();
+        for name in path {
+            cmd = cmd.find_subcommand_mut(name).unwrap().clone();
+        }
+        cmd.render_long_help().to_string()
+    }
+
+    /// Help names the current commands. `live`, top-level `import` and
+    /// top-level `publish` still work as hidden older names, but help must
+    /// not send people to them.
+    #[test]
+    fn help_names_only_current_commands() {
+        fn walk(cmd: &clap::Command, path: String, out: &mut Vec<(String, String)>) {
+            let mut cmd = cmd.clone();
+            out.push((path.clone(), cmd.render_long_help().to_string()));
+            for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+                walk(sub, format!("{path} {}", sub.get_name()), out);
+            }
+        }
+        for team in [false, true] {
+            let mut helps = Vec::new();
+            walk(&with_team_help(Cli::command(), team), "statecraft".into(), &mut helps);
+            for (path, help) in helps {
+                let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+                for old in ["`live", "statecraft live", "statecraft import ", "statecraft publish", "A `publish`"] {
+                    assert!(!flat.contains(old), "`{path} --help` names the old command {old:?}: {flat}");
+                }
+            }
+        }
+    }
+
+    /// The local stack needs Node 22.13 or later for `node:sqlite`, so help
+    /// and errors give that version.
+    #[test]
+    fn local_help_gives_the_real_node_minimum() {
+        let help = long_help(&Cli::command(), &["local"]).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("Node.js 22.13 or later"), "{help}");
+        assert!(statecraft_sync_core::local_stack::NODE_NOT_FOUND.contains("Node.js 22.13 or later"));
+    }
+
+    #[test]
+    fn component_help_adds_the_team_sentences_only_on_a_team_server() {
+        let local = with_team_help(Cli::command(), false);
+        let team = with_team_help(Cli::command(), true);
+        let shared = "This deletes it for everyone in the workspace.";
+
+        let revert = long_help(&local, &["component", "revert"]);
+        assert!(revert.contains("cannot be\nundone."));
+        assert!(!revert.contains(shared));
+        assert!(long_help(&team, &["component", "revert"]).contains(shared));
+
+        let group = long_help(&local, &["component"]);
+        assert!(!group.contains("everyone") && !group.contains("Everyone"), "{group}");
+        let group = long_help(&team, &["component"]);
+        assert!(group.contains(TEAM_PENDING_EDITS_NOTE), "{group}");
+        assert!(group.contains("Live for everyone in the workspace."), "{group}");
+    }
+
+    #[test]
+    fn revert_prompt_names_everyone_only_on_a_team_server() {
+        let shared = "everyone in the workspace";
+        assert!(!revert_prompt("Button", "ws/ds", false).contains(shared));
+        assert!(revert_prompt("Button", "ws/ds", true).contains(shared));
+    }
+
     #[test]
     fn package_manager_flag_accepts_optional_version_pins() {
         assert_eq!(parse_package_manager_flag("pnpm").unwrap(), "pnpm");
@@ -11426,6 +15981,202 @@ components:
         assert!(parse_package_manager_flag("pnpm@").is_err());
         assert!(parse_package_manager_flag("pip@1.0").is_err());
         assert!(parse_package_manager_flag("pnpm@9.15.0;rm").is_err());
+    }
+    /// A server on loopback that answers every request with `body`, standing
+    /// in for an editor's `/config.json` or a backend query.
+    async fn json_server(body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let res = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                let _ = sock.write_all(res.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// While the user's coding agent works on an `export` or `propose` run,
+    /// the command waits with no limit unless `--timeout` sets one. Without
+    /// an agent, the default is still 15 minutes.
+    #[test]
+    fn an_outbound_run_with_a_coding_agent_waits_with_no_default_limit() {
+        use std::time::Duration;
+        assert_eq!(outbound_wait_limit(None, true), None);
+        assert_eq!(outbound_wait_limit(None, false), Some(Duration::from_secs(900)));
+        assert_eq!(outbound_wait_limit(Some(60), true), Some(Duration::from_secs(60)));
+        assert_eq!(outbound_wait_limit(Some(0), false), None);
+    }
+
+    /// A timeout or a stop signal ends the wait with a result, so the caller
+    /// can stop the coding agent before it exits.
+    #[tokio::test]
+    async fn an_outbound_wait_returns_on_a_timeout_or_a_stop_signal() {
+        let url = json_server(r#"{"status":"success","value":{"_id":"run-1","status":"running"}}"#).await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        let end = poll_outbound_run(
+            &client,
+            "run-1",
+            "export",
+            true,
+            Some(std::time::Duration::from_millis(300)),
+            std::future::pending(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(end, OutboundWaitEnd::TimedOut(_)));
+
+        let end = poll_outbound_run(&client, "run-1", "proposal", true, None, async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            130
+        })
+        .await
+        .unwrap();
+        assert!(matches!(end, OutboundWaitEnd::Stopped(130)));
+    }
+
+    fn publish_address() -> PublishAddress {
+        PublishAddress {
+            server: None,
+            env_server: None,
+            url: None,
+            env_convex_url: None,
+            saved: "http://saved.example".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_takes_the_address_in_order() {
+        const CONFIG: &str = r#"{"convexUrl":"http://api.from-config.example","editorOrigin":"http://editor.example","canvasOrigin":"http://canvas.example"}"#;
+        let editor = json_server(CONFIG).await;
+
+        let all = PublishAddress {
+            server: Some(editor.clone()),
+            env_server: Some("http://unreachable.invalid".to_string()),
+            url: Some("http://url-flag.example".to_string()),
+            env_convex_url: Some("http://vite.example".to_string()),
+            ..publish_address()
+        };
+        assert_eq!(publish_backend_url(all).await.unwrap(), "http://api.from-config.example");
+
+        let env_server = PublishAddress {
+            env_server: Some(editor),
+            url: Some("http://url-flag.example".to_string()),
+            env_convex_url: Some("http://vite.example".to_string()),
+            ..publish_address()
+        };
+        assert_eq!(publish_backend_url(env_server).await.unwrap(), "http://api.from-config.example");
+
+        let url = PublishAddress {
+            url: Some("http://url-flag.example".to_string()),
+            env_convex_url: Some("http://vite.example".to_string()),
+            ..publish_address()
+        };
+        assert_eq!(publish_backend_url(url).await.unwrap(), "http://url-flag.example");
+
+        let vite = PublishAddress {
+            env_convex_url: Some("http://vite.example".to_string()),
+            ..publish_address()
+        };
+        assert_eq!(publish_backend_url(vite).await.unwrap(), "http://vite.example");
+
+        assert_eq!(publish_backend_url(publish_address()).await.unwrap(), "http://saved.example");
+    }
+
+    #[tokio::test]
+    async fn publish_server_that_is_not_a_url_fails_with_the_lookup_error() {
+        let bad = PublishAddress {
+            server: Some("editor.example.com".to_string()),
+            url: Some("http://url-flag.example".to_string()),
+            ..publish_address()
+        };
+        let err = publish_backend_url(bad).await.unwrap_err().to_string();
+        assert!(err.contains("is not a URL"), "{err}");
+    }
+
+    #[test]
+    fn publish_server_flag_parses_and_url_stays_as_a_hidden_flag() {
+        match parses(&["design-system", "publish", "--manifest", "s.yaml", "--server", "https://editor.example.com"]) {
+            Cmd::DesignSystem { command: DesignSystemCmd::Publish(a) } => {
+                assert_eq!(a.server.as_deref(), Some("https://editor.example.com"));
+            }
+            _ => panic!("wrong command"),
+        }
+        match parses(&["publish", "--manifest", "s.yaml", "--url", "https://api.example.com"]) {
+            Cmd::Publish(a) => assert_eq!(a.url.as_deref(), Some("https://api.example.com")),
+            _ => panic!("wrong command"),
+        }
+    }
+
+    #[test]
+    fn the_worker_only_publish_flags_still_parse_and_are_hidden() {
+        // The forms `services/journey-worker` runs.
+        assert!(matches!(
+            parses(&[
+                "publish", "--manifest", "s.yaml", "--build-only", "--emit-bundle", "b.js",
+                "--emit-css", "b.css", "--repo-root", "repo", "--scratch-dir", "scratch",
+                "--leave-repo-unchanged", "--skip-install",
+            ]),
+            Cmd::Publish(_)
+        ));
+        assert!(matches!(
+            parses(&[
+                "publish", "--manifest", "s.yaml", "--slug", "acme-ui", "--token", "t",
+                "--yaml-for-row", "row.yaml", "--statecraft-clone",
+            ]),
+            Cmd::Publish(_)
+        ));
+
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let publish = cmd
+            .find_subcommand_mut("design-system")
+            .and_then(|ds| ds.find_subcommand_mut("publish"))
+            .expect("design-system publish");
+        let help = publish.render_long_help().to_string();
+        for hidden in [
+            "--emit-bundle", "--emit-css", "--yaml-for-row", "--statecraft-clone",
+            "--scratch-dir", "--leave-repo-unchanged", "--url",
+        ] {
+            assert!(!help.contains(hidden), "{hidden} should be hidden:\n{help}");
+        }
+        for shown in ["--build-only", "--repo-root", "--skip-install", "--server"] {
+            assert!(help.contains(shown), "{shown} should be shown:\n{help}");
+        }
+    }
+
+    #[test]
+    fn a_publish_without_a_token_points_to_the_ways_that_need_none() {
+        assert!(PUBLISH_NEEDS_TOKEN.contains("statecraft design-system add"));
+        assert!(PUBLISH_NEEDS_TOKEN.contains("publish_local_design_system"));
+    }
+
+    #[tokio::test]
+    async fn tokens_create_notes_that_a_local_mode_token_stays_on_this_computer() {
+        let local = json_server(r#"{"status":"success","value":{"localSingleUser":true}}"#).await;
+        let note = local_mode_token_note(&ConvexHttpClient::new(local)).await.unwrap();
+        assert_eq!(note, Some(LOCAL_MODE_TOKEN_NOTE));
+
+        let team = json_server(r#"{"status":"success","value":{"localSingleUser":false}}"#).await;
+        let note = local_mode_token_note(&ConvexHttpClient::new(team)).await.unwrap();
+        assert_eq!(note, None);
+    }
+
+    #[tokio::test]
+    async fn journey_survey_reads_a_folder_only_in_local_mode() {
+        let local = json_server(r#"{"status":"success","value":{"localSingleUser":true}}"#).await;
+        assert!(check_survey_folder_allowed(&ConvexHttpClient::new(local)).await.is_ok());
+
+        let team = json_server(r#"{"status":"success","value":{"localSingleUser":false}}"#).await;
+        let err = check_survey_folder_allowed(&ConvexHttpClient::new(team)).await.unwrap_err();
+        assert_eq!(err.to_string(), SURVEY_FOLDER_NEEDS_LOCAL_MODE);
     }
 }
 
@@ -11506,7 +16257,7 @@ async fn cmd_design_system_serve(
 }
 
 const LOCAL_MODE_UPDATE_REFUSAL: &str = "Local mode does not update design systems from a repository. \
-Publish from the folder on this computer instead, for example with `statecraft publish`.";
+Add the folder on this computer instead, with `statecraft design-system add <folder>`.";
 
 async fn cmd_design_system_update(ds_ref: &str, wait: bool) -> Result<()> {
     let client = signed_in_client()?;

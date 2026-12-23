@@ -6,6 +6,8 @@ import {
   agentStopError,
   chooseAgentRoute,
   decideAgentTask,
+  handoffParentRunId,
+  handoffWorkRun,
   agentTaskReply,
   agentWorkOpen,
   MAX_INLINE_MCP_CHARS,
@@ -179,4 +181,21 @@ test('a large task is paged below Claude Code inline MCP threshold so --tools ""
   const page2 = String(agentTaskReply(view, { runId: 'p97run', offset: 40_000 }).content[0].text);
   assert.match(page2, /### commit_state/);
   assert.match(page2, /End of text:/);
+});
+
+test('a picked journey and a PR review render use their parent run\'s handoff', () => {
+  assert.equal(handoffParentRunId({ kind: 'journeyImport', parentRunId: 'survey' }), 'survey');
+  assert.equal(handoffParentRunId({ kind: 'journeyImport', prReviewParentId: 'review' }), 'review');
+  assert.equal(handoffParentRunId({ kind: 'journeyImport' }), undefined);
+  assert.equal(handoffParentRunId({ kind: 'figmaImport', parentRunId: 'survey' }), undefined);
+  assert.equal(handoffParentRunId(null), undefined);
+});
+
+test('a picked survey has work for its agent while any pick still builds', () => {
+  const survey = { status: 'done' };
+  assert.equal(handoffWorkRun(survey, [{ status: 'idle' }, { status: 'queued' }])?.status, 'building');
+  assert.equal(handoffWorkRun(survey, [{ status: 'idle' }, { status: 'failed' }, { status: 'done' }])?.status, 'done');
+  assert.equal(handoffWorkRun(survey, [])?.status, 'done');
+  assert.equal(handoffWorkRun({ status: 'awaiting_pick' }, [{ status: 'building' }])?.status, 'awaiting_pick');
+  assert.equal(handoffWorkRun(null, [{ status: 'building' }]), null);
 });

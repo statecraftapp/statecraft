@@ -19,7 +19,7 @@ import { action, internalQuery, mutation, query } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import type { QueryCtx } from './_generated/server';
 import { requireMembership } from './workspaces';
-import { requireServiceToken, peekServiceToken, normalizeBearer } from './serviceTokens';
+import { peekWorkerToken, requireWorkerToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
@@ -30,7 +30,7 @@ import { readDesignSystemBody } from './lib/designSystemBodies';
 const SCOPE = 'journey:run';
 
 const LOCAL_MODE_REFUSAL =
-  'Local mode does not update design systems from a repository. Publish from the folder on this computer instead, for example with `statecraft publish`.';
+  'Local mode does not update design systems from a repository. Add the folder on this computer instead, with `statecraft design-system add <folder>`.';
 
 /** Ask the worker to update the design system from its repo. */
 export const requestRepoUpdate = mutation({
@@ -80,7 +80,7 @@ export const getRepoUpdate = query({
 export const claimRepoUpdate = mutation({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     const queued = await ctx.db
       .query('designSystems')
       .withIndex('by_repo_update_status', (q) => q.eq('repoUpdate.status', 'queued'))
@@ -129,8 +129,7 @@ export const getRepoCredentialForUpdate = action({
 export const _resolveForCredential = internalQuery({
   args: { serviceToken: v.string(), designSystemId: v.id('designSystems'), attemptId: v.string() },
   handler: async (ctx, { serviceToken, designSystemId, attemptId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved || !resolved.scopes.includes(SCOPE)) throwAppError('TOKEN_INVALID', { hint: 'service' });
+    await peekWorkerToken(ctx, serviceToken, SCOPE);
     const row = await ctx.db.get(designSystemId);
     if (!row?.repoUpdate || row.repoUpdate.attemptId !== attemptId) {
       throwAppError('CONFLICT', { resource: 'design-system', hint: 'stale-repo-update' });
@@ -143,7 +142,7 @@ export const _resolveForCredential = internalQuery({
 export const mintPublishTokenForUpdate = mutation({
   args: { serviceToken: v.string(), designSystemId: v.id('designSystems'), attemptId: v.string() },
   handler: async (ctx, { serviceToken, designSystemId, attemptId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     const row = await ctx.db.get(designSystemId);
     if (!row?.repoUpdate || row.repoUpdate.status !== 'running' || row.repoUpdate.attemptId !== attemptId) {
       throwAppError('CONFLICT', { resource: 'design-system', hint: 'stale-repo-update' });
@@ -163,6 +162,7 @@ export const mintPublishTokenForUpdate = mutation({
       name: `[auto] Update from repo — ${row.slug}`,
       tokenHash,
       scopes: ['bundle:publish'],
+      boundDesignSystemId: designSystemId,
       createdAt: now,
       expiresAt: now + 45 * 60 * 1000,
     });
@@ -183,7 +183,7 @@ export const finishRepoUpdate = mutation({
     devServer: v.optional(v.union(DEV_SERVER_SHAPE, v.null())),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), SCOPE);
+    await requireWorkerToken(ctx, args.serviceToken, SCOPE);
     const now = Date.now();
     if (args.tokenIdToRevoke) {
       const tok = await ctx.db.get(args.tokenIdToRevoke);
@@ -213,7 +213,7 @@ export const finishRepoUpdate = mutation({
 export const startHosting = mutation({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     // An update the restart cut short runs again.
     const running = await ctx.db
       .query('designSystems')
@@ -241,7 +241,7 @@ export const startHosting = mutation({
 export const clearHostingForLocalMode = mutation({
   args: { serviceToken: v.string() },
   handler: async (ctx, { serviceToken }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     if (repoUpdatesEnabled()) {
       throwAppError('CONFLICT', {
         resource: 'design-system',
@@ -280,7 +280,7 @@ export const clearHostingForLocalMode = mutation({
 export const reconcileHosting = mutation({
   args: { serviceToken: v.string(), clones: v.array(v.string()) },
   handler: async (ctx, { serviceToken, clones }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     const rows = [
       ...(await ctx.db
         .query('designSystems')
@@ -307,7 +307,7 @@ export const reconcileHosting = mutation({
 export const devServerPath = mutation({
   args: { serviceToken: v.string(), designSystemId: v.id('designSystems'), port: v.number() },
   handler: async (ctx, { serviceToken, designSystemId, port }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     return signedDevServerPath(designSystemId, port);
   },
 });
@@ -320,7 +320,7 @@ export const setHostedDevServer = mutation({
     devServer: v.union(DEV_SERVER_SHAPE, v.null()),
   },
   handler: async (ctx, { serviceToken, designSystemId, devServer }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), SCOPE);
+    await requireWorkerToken(ctx, serviceToken, SCOPE);
     const row = await ctx.db.get(designSystemId);
     if (!row) return;
     // The repository was removed while the server was starting. The next

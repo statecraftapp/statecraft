@@ -20,7 +20,7 @@ it end-to-end before editing anything.
     _design-systems/
       _reference.md             ← component catalog for this workspace (generated)
       _status.md                ← validation status for each DS (generated)
-      <design-system>.yaml      ← EDITABLE (except built-ins)
+      <design-system>.yaml      ← EDITABLE (except built-in ones)
     <project-slug>/
       project.json              ← EDITABLE: name, goal, description, designSystemId
       transitions.json          ← EDITABLE: transition graph
@@ -64,14 +64,19 @@ and none of its files will ever reach the canvas. The project has to
 exist on the server first; the folder then materialises on the next sync
 (~2 seconds) and you can author states in it.
 
+A project's folder usually has the project's slug as its name. If that name
+was already in use, the folder has a number, such as `checkout-2`. The
+workspace's `AGENTS.md` lists each folder and its project. Do not delete
+`.statecraft-sync.json` or `.sync-state.json`: they link folders to
+projects.
+
 You have three ways to make that row exist:
 
 - `statecraft project create --workspace <ws-slug> --name "<name>" --design-system <ds-slug>`
   — the agent-friendly path. No browser handoff, returns the new
   `<ws-slug>/<project-slug>` ref the user can then point you at.
-  See the CLI section below for the full surface (`workspace`,
-  `project`, `design-system` all have `create / list / rename /
-  rm` verbs).
+  The CLI section below lists every `workspace`, `project` and
+  `design-system` command.
 - The Statecraft web app's project picker.
 - The Statecraft desktop app.
 
@@ -203,13 +208,15 @@ match. Transitions survive that, because `transitions.json` keys off the state
 
 ## Deleting a state
 
-Remove the entry from `_order.json`. That is the delete signal, and the daemon
-archives the source file to `_trash/` on its next write.
+Delete its file. About 10 seconds later the state moves to Trash for everyone in the
+workspace. Restoring it in the app brings back the same file. Until then, a file
+saved with that name is not uploaded. Use another name.
 
-Deleting the file alone does **not** delete the state — the daemon rewrites it
-from the doc. The asymmetry is deliberate: an atomic save is an unlink followed
-by a rename, so a file that is momentarily absent is normal, and inferring a
-delete from it would destroy states people are editing.
+To rename a state, rename its file. Do not change the content in the same step.
+
+Removing its entry in `_order.json` does **not** delete the state. Sync puts the
+entry back. Deleting a project's folder moves the whole project to Trash for
+everyone, so confirm with the user first.
 
 ## Sketches & drafts — just unwired states
 
@@ -259,8 +266,9 @@ stripped from your source.
 The workspace's YAML files in `<workspace-slug>/_design-systems/` define
 which components are in scope for every state. You can edit them in place to
 add components, change props, or tune tokens — the canvas picks up the
-change. Built-in systems (shadcn, Ant Design, Material UI, Radix, plain
-HTML) are **read-only** locally: the app rewrites them on workspace load.
+change. Some older workspaces also have design systems that Statecraft added
+itself. The workspace's `AGENTS.md` marks each of these *(built-in —
+read-only)*. Sync ignores edits to their YAML files.
 
 **Editing a `<slug>.yaml` changes *which* components are in scope, their
 catalog snippets, and their tokens — it does NOT change what a component
@@ -268,55 +276,64 @@ looks like or does.** A component's implementation lives in the design
 system's own source (its repo / package), not in Statecraft. So a request
 to restyle or rework a component *everywhere it's used* ("make all buttons
 pill-shaped", "give Card a shadow globally") is never a YAML edit. For
-`kind: live` / CI-managed systems the Statecraft-side DS YAML is a
+live and CI-managed systems the Statecraft-side DS YAML is a
 **read-only mirror of `statecraft.yaml`** and hand-edits are rejected;
 change the repo's `statecraft.yaml` instead.
 
 **To change what a component IS, edit its source.** If you have the repo
 checked out, the shortest path is the obvious one: edit the component file
-and let it republish (`kind: live` design systems rebuild on save, so every
+and let it republish (live design systems rebuild on save, so every
 project in the workspace renders against your change within a second or so).
 
 If the request came from a designer and you want the change to exist as a
 *proposal* rather than a commit, use component editing:
 
 ```
-statecraft component list <ws>/<ds>            # which components have pending edits
-statecraft component edit <ws>/<ds> Button     # scaffold Button as a project
-statecraft component revert <ws>/<ds> Button   # drop that pending edit
+statecraft component list <ws>/<ds>            # pending edits, and whether the preview includes them
+statecraft component edit <ws>/<ds> Button     # make a pending edit for Button
+statecraft component revert <ws>/<ds> Button   # delete that pending edit
 ```
 
 `component edit` creates an ordinary project folder at
 `<workspace>/component-<name>/` and writes `_component.json` naming the
-component and the **exact repo file its frames must reconcile with**. It
-does no inlining — that part is yours: read that file and write
-`states/*`, one frame per meaningful variant (default, disabled,
-loading, each size). Remember each state file is a single expression, so
-express each variant literally rather than declaring shared helpers.
+component and the **exact repo file its states must match**. It does no
+inlining — that part is yours: read that file and write `states/*`, one
+state per meaningful variant (default, disabled, loading, each size).
+Remember each state file is a single expression, so express each variant
+literally rather than declaring shared helpers.
 
-Those frames are then a **pending edit**: visible to everyone in the
-workspace, not in the repo, and resolved only by a handoff (which opens a
-pull request, or writes into this working tree for a folder-imported
-system) or by `component revert`. `statecraft design-system preview status
-<ws>/<ds>` reports what the *workspace* is currently seeing — a preview
-bundle a designer may be reviewing against, which you can't otherwise
-observe from here. `statecraft publish --clear-pending-edits` clears them
-all once the change has really landed; leave it off otherwise.
+Those states are then a **pending edit**: visible to everyone in the
+workspace and not in the repo. To hand it off, run
+`statecraft export <ws>/component-<name> --repo <owner/name>`: an agent
+changes the component's source file to match and opens a pull request.
+`--as` and `--state` do not apply to a component project. A handoff from
+the editor opens a pull request, or writes into this working tree for a
+folder-imported system. Neither handoff ends the pending edit. Only
+`component revert` (one component) or
+`statecraft design-system publish --clear-pending-edits` (every pending
+edit in the design system) ends it. Use the flag only once the change has
+really landed. `component list` also says whether the workspace's preview
+includes each pending edit, and when that preview was built.
 
 Creating a *new* design system. Pick the path that matches the user's
 starting point:
 
-- **Real component library on disk** (any framework, any setup) — run
-  `statecraft live register` from inside the repo. This registers a
-  `kind: live` design system that the daemon rebuilds and publishes
-  continuously on every save. (This verb was called `statecraft import`
-  before 3.6.0; the old name still works.) `--framework <react|vue>`, `--repo-root
-  <path>`, `--slug <s>`, and `--entry <p>` are all required (no
-  defaults — past silent guessing rabbit-holed users); off-TTY the CLI
-  errors with the missing flag rather than guessing `cwd` / `react`.
-- **No code on disk yet** — point at an npm package, a self-hosted ESM
-  bundle URL, a CSS framework, or just an empty stub:
-  `statecraft design-system create --workspace <ws> --name "<name>" --from {none|npm|url|css} …`.
+- **Real component library on disk** (any framework, any setup) — if
+  you have Statecraft's tools (`statecraft mcp`), call
+  `start_design_system_import` and follow the steps it gives. The user
+  reviews the import and presses Publish in Statecraft. Without the tools,
+  write `statecraft.yaml` in the repo, then run
+  `statecraft design-system add <folder> --manifest statecraft.yaml`.
+  This adds a `kind: live` design system that the daemon rebuilds and
+  publishes on every save. The manifest's `slug:` names the design system.
+  Without `--manifest`, `add` asks questions on a terminal. Off a
+  terminal it needs `--slug`, `--framework`, `--entry` and
+  `--bundler` as flags, so an agent usually passes `--manifest`.
+- **No code on disk yet** — point at an npm package, a CSS framework, or
+  just an empty stub:
+  `statecraft design-system create --workspace <ws> --name "<name>" --from {none|npm|css} …`.
+  The npm and CSS starters load code from esm.sh, so they need internet
+  access.
   This is the only door to a from-scratch design system — the editor
   used to offer the same four starter templates as a form and no
   longer does, because nobody hand-authors a design system in the UI.
@@ -348,7 +365,7 @@ this component render?" — check `_status.md` first. A FAIL there will
 override anything in `_reference.md`.
 
 The same daemon-side check runs continuously for every `kind: live`
-design system registered with `statecraft live register`: each save
+design system added with `statecraft design-system add`: each save
 re-bundles, re-validates, and rewrites `_status.md`. The canvas keeps
 serving the last-good bundle on a FAIL; always read `_status.md` after
 registering rather than waiting on the canvas — the CLI exits as soon as
@@ -367,44 +384,65 @@ in the browser:
   the top-level container. `create --name "<name>"` returns the slug.
   `rm` cascades projects + design systems + members; prompts for
   confirmation unless `--yes` is passed.
-- `statecraft project create | list | update | rm` — `create`
-  requires `--workspace` and `--design-system` (a state renders
-  inside the DS's iframe, so the binding has to be set first).
+- `statecraft project create | list | update | rm | trash | restore | import | resync` — `create`
+  requires `--design-system` (a state renders inside the DS's
+  iframe, so the binding has to be set first). Leave it out to list
+  the workspace's design systems. `--workspace` is required on a
+  team server. In Local mode it defaults to the user's only workspace.
+  The same `--workspace` rule applies to `design-system create`,
+  `design-system import start` and `journey import` / `survey`.
   `update <ws-slug>/<project-slug>` patches `--name` / `--goal` /
   `--description` / `--design-system` without touching the body.
-  `rm` prompts unless `--yes`.
-- `statecraft project status <ws>/<project> [--state <slug>] [--wait]` —
-  per-state parse + scope errors. Without `--wait` it snapshots and exits;
-  the same information is in `<project>/_status.md`, which the daemon
-  rewrites after every save. `--wait` blocks for a **fresh** report, so on a
-  project nobody is editing it waits until it times out. That is not a
-  failure — there is nothing new to report.
+  To rename a project, use `update --name`. There is no `rename`.
+  `rm` moves the project to Trash for everyone in the workspace. It
+  prompts unless `--yes`. `trash` lists the projects in Trash with
+  their IDs. `restore <id>` brings one back with the same files. It
+  takes the ID from `trash`, not `<ws-slug>/<project-slug>`.
+  `import <folder> --workspace <ws-slug> --design-system <ds-slug>`
+  makes a new project from a project folder, such as one left behind
+  after a project was deleted for good. The folder does not change.
+  `resync <ws-slug>/<project-slug>` sends the project's edited files to
+  the server now and writes the app's changes to the files. Run it when
+  `_status.md` says edits were not sent.
+- `statecraft project errors <ws>/<project> [--state <name>] [--wait]` —
+  shows the errors Statecraft has stored for each state. Sync stores one when
+  it saves a state that does not parse or uses a name the design system does
+  not have. A browser stores one when a state fails to render. An agent run
+  stores one when a state it built fails. It runs no check and needs no sync
+  folder. `--state` takes the state's name, its slug in `_order.json`, or
+  its ID. When 2 states share a name, give the slug. Exits 1 when any state has an error. `<project>/_status.md` has the
+  same save errors. `--wait` waits for a **new** report, so on a project
+  nobody is editing it waits until it times out. That is not a failure: there
+  is nothing new to report.
 - `statecraft project check <ws>/<project>` — renders every state against the
   design system's locally built bundle and reports the ones that throw. This
-  is the headless answer to "does it actually render?": no browser, no canvas,
-  no network. It catches what `status` structurally cannot — a state that
-  parses, resolves every name, and still throws on mount for want of a
-  context provider. Needs the design system built on this machine
-  (`statecraft live build --wait`).
+  is the headless answer to "does it actually render?": no browser and no
+  canvas. It catches what `project errors` cannot see until someone opens a
+  browser: a state that parses, resolves every name, and still throws on
+  mount for want of a context provider. It also prints the stored errors from
+  `project errors`, which do not change its exit code. Needs the design
+  system built on this machine
+  (`statecraft design-system rebuild <ws>/<slug> --wait`). When it cannot
+  render, it still prints the stored errors, says why, and exits 2.
 - `statecraft design-system create | list | rename | rm` —
-  `create --from {none|npm|url|css}` picks a starter template (see
+  `create --from {none|npm|css}` picks a starter template (see
   Design Systems section above for which to pick) — there is no editor
   equivalent, this verb is the only from-scratch path. `rm` refuses if any
   project still references the DS — surface the error to the user.
-  `design-system preview status <ws>/<ds>` reports whether the
-  workspace has a component-editing preview built, and over which
-  components. Read-only; there is no `preview build` verb, because
-  editing the component in the repo rebuilds faster than a preview can.
 - `statecraft component list | edit | revert` — edit a design system's
   components as projects (see Design systems above). `edit` is
   mechanical: it locates the source and lays down the folder, and the
   inlining is yours. `revert` deletes the component project for the
-  whole workspace, so confirm with the user first.
+  whole workspace, so confirm with the user first. `list --json` gives
+  `inPreview` on each component and `preview.builtAt` /
+  `preview.building`.
 - `statecraft design-system connect <ws>/<ds> --folder <path>` (or
-  `--repo <owner/name>`) — records WHERE a design system's source
-  lives. If `component list`/`edit` refuses with "no repo on record",
+  `--repo <owner/name>`) — records where a design system's code is. Use
+  it for a design system made from YAML, an npm package or a stylesheet,
+  for one added on another computer, or to point it at a GitHub or GitLab
+  repository. If `component list`/`edit` refuses with "no repo on record",
   this is the fix: rows created before that column existed have none,
-  including `kind: live` ones this machine already builds from. It
+  including live ones this machine already builds from. It
   records a location, not a catalogue — if the *components* are stale,
   re-import instead.
 
@@ -413,29 +451,31 @@ Resource refs accept either an id or
 the daemon then adopts — `project.json` at `project create`,
 `_component.json` at `component edit`, and this file at
 `sync` — never content the daemon owns (state source, `_order.json`,
-the mirrors). Server-side creations and deletions reach the folder
-through the daemon's own reconcile pass (~2 seconds).
+the mirrors). New projects reach the folder through the daemon's own
+reconcile pass (~5 seconds). Deleting a project in the app moves it to
+Trash. Sync sends any unsent edits, then removes the project's files.
+Restoring it brings them back. Other files in the folder stay.
 
 **Bringing in a real component library:**
 
-- `statecraft live register --repo-root <path> --slug <s> --workspace <id|slug> (--manifest <path> | --framework <react|vue> --entry <p> [build flags…])`
-  — register a `kind: live` design system whose bundle is rebuilt
-  and published continuously by the daemon on every save. Two modes
-  (issue #49): pass `--manifest <path>` to point at an existing
-  `statecraft.yaml` (the build source of truth — daemon + `publish`
-  both read it), OR pass the build flags (`--framework` / `--entry` /
-  `--frame` / `--install-cwd` / `--tailwind` / …) to GENERATE a
-  `statecraft.yaml` (default `<repo-root>/statecraft.yaml`). The two
-  are mutually exclusive. `--repo-root` has no default; off-TTY the CLI
-  errors with the missing flag rather than silently using `cwd`.
-  After registration succeeds, the CLI prints the path to
-  `_design-systems/_status.md` — read that file to confirm the first
-  build succeeded; install/bundle errors won't appear in your shell
-  output. The daemon picks up the new sidecar via its 5 s watcher
-  reconcile and kicks off the first build within seconds (no need to
-  save a file to nudge it). If `_status.md` doesn't flip to
-  `Status: OK` or `FAIL` after ~30 s, run
-  `statecraft live build --slug <s>` to force a fresh build.
+- `statecraft design-system add <folder> --manifest <path> [--workspace <ws>] [--wait]`
+  — add a `kind: live` design system that the daemon rebuilds and
+  publishes on every save. `<folder>` is required; type `.` for the
+  current folder. `--manifest` names the `statecraft.yaml`, which holds
+  every build setting. The daemon and `design-system publish` both read
+  it. Its `slug:` names the design system; give `--slug` only when the
+  file has none. Without `--manifest`, `add` asks for each setting on a
+  terminal, including the bundler (`build.bundler`) and its config file,
+  and writes `<folder>/statecraft.yaml`. Off a terminal it needs
+  `--slug`, `--framework`, `--entry` and `--bundler` (and
+  `--bundler-config` for webpack, Rspack, Rollup, tsup and tsdown) as
+  flags. Writing the manifest and passing `--manifest` is simpler.
+  After `add` succeeds, read `_design-systems/_status.md` to confirm the
+  first build worked; install and bundle errors do not appear in your
+  shell output. Or pass `--wait` to wait for the first build. The daemon
+  picks up the new design system within seconds. If `_status.md` does
+  not show `Status: OK` or `FAIL` after about 30 seconds, run
+  `statecraft design-system rebuild <ws>/<slug>`.
 
   **After `Status: OK`, populate `scope:` and `components:` in
   the YAML.** Both are engineer-authored — the daemon writes
@@ -462,52 +502,65 @@ through the daemon's own reconcile pass (~2 seconds).
   server's import agent reads the codebase, works out framework / entry /
   install / Tailwind / CSS engine / frame, curates the component
   catalogue, and proves it with real builds. It uses an Anthropic API
-  key (yours, or the server's) and takes minutes, so prefer `live register` when
+  key (yours, or the server's) and takes minutes, so prefer `design-system add` when
   you can read the repo and work the config out yourself — that needs no
   API key and is instant.
   `--folder` serves a local checkout from this machine, so the command
   must keep running for the whole import (no git host needed). The run
-  parks for review: `import status <run>`, then `import publish <run>`
+  parks for review: `import status <run>`, then `import accept <run>`
   or `import refine <run> "<what to change>"`. It ends by producing a
-  `statecraft.yaml` you can commit and then hand to `live register`
-  for rebuild-on-save.
+  `statecraft.yaml`. Save it with
+  `import accept <run> --wait --write-manifest statecraft.yaml`. It
+  does not replace an existing file unless you add `--force`. Commit
+  it, and pass it to `design-system add . --manifest statecraft.yaml`
+  to rebuild on each save.
 
 - `statecraft journey import <repo> | --folder <path> --workspace <ws> --design-system <ds> --journey "<name>" --summary "<what it covers>" [--wait]`
   — an agent reads the codebase and rebuilds one user journey as a
   new project, one state per screen, in the design system's framework.
-  It uses an Anthropic API key (yours, or the server's) and takes minutes; if you
-  are going to write the states yourself, `project create` needs no
-  API key. `--folder` serves a local
-  checkout from this machine, so keep the command running and pass
-  `--wait`. `journey survey <repo>` lists the journeys an agent finds
-  first, and `journey pick` builds the ones you choose; survey has no
-  `--folder` form.
+  It takes minutes. It uses Statecraft's Anthropic key if it has one
+  (yours, or the server's). Without a key, your coding agent (Claude Code
+  or Codex) does the work: the command starts it on this computer and
+  waits until the run ends. Pass `--agent claude-code` or
+  `--agent codex` when both are installed. If you are going to write
+  the states yourself, `project create` needs neither.
+  `--folder` reads a checkout on this machine. In Local mode
+  the command can exit before the run ends. On a team server it sends the
+  files itself, so keep it running and pass `--wait`.
+  `journey survey <repo> | --folder <path> --design-system <ds> --wait`
+  lists the journeys an agent finds. Add `--pick <id>,<id>` or
+  `--pick all` to build those journeys when the list is ready, or run
+  `journey pick <run-id> <id>...` later. Each picked journey builds as a
+  separate run. Survey takes `--folder` only in Local mode.
+  `journey pick` and `journey refine <run-id> "<change>"` start your
+  coding agent again when the run used it, and wait until it finishes.
 
-- `statecraft live list | build | rm` — inspect and manage
-  the per-machine `kind: live` registry.
-  - `live list` — table (workspace, slug, framework, manifest path,
-    repo) of every `kind: live` DS registered on this machine,
-    with stale-repo paths flagged inline.
-  - **To edit build config there is no `live update` verb (issue #49):**
-    the manifest (`statecraft.yaml`) is the single source of truth for the
-    build — edit it (the `install:` / `build:` / `tailwind.build:` /
-    `cssEngine:` / `aliases:` / etc. blocks) and save; the daemon
-    rebuilds. The same file is what `statecraft publish` reads from CI.
-  - `live build --slug <s> [--workspace <ws>]` — **manually force a
-    rebuild without modifying source.** Bumps the mtime on the
-    sidecar's manifest file so the running daemon's watcher fires a
-    normal debounced rebuild within ~150 ms. Useful for: forcing a
-    republish after editing the YAML's `scope:` / `components:` /
-    `additionalModules:` without touching component source, retrying
-    a failed build after fixing the cause externally (`yarn install`
-    in a terminal, `nvm install <v>`, etc.), or as a generic
-    "rebuild now" lever from scripts. No-op if the daemon isn't
-    running — the resume-on-startup mtime walk picks the touch up on
-    next daemon start. Errors clearly if the slug isn't registered
-    locally.
-  - `live rm --slug <s> [--workspace <ws>]` —
-    deregister from this machine; doesn't touch the server record so
-    collaborators keep rendering the last-published bundle.
+- `statecraft design-system list --this-computer | rebuild | status | stop-building`
+  — inspect and manage the `kind: live` design systems this computer
+  rebuilds.
+  - `list --this-computer` — table (workspace, slug, framework, manifest
+    path, folder) of each design system this computer rebuilds, with
+    missing folders flagged. `--json` prints an array.
+  - **To change build settings there is no update command:**
+    `statecraft.yaml` holds every build setting. Edit it (the `install:` /
+    `build:` / `tailwind.build:` / `cssEngine:` / `aliases:` / etc. blocks)
+    and save; the daemon rebuilds. `design-system publish` reads the same
+    file in CI.
+  - `rebuild <ws>/<slug>` — **force a rebuild without changing code.**
+    Updates the date on the manifest file so the running daemon rebuilds
+    within about 150 ms. Use it after editing the YAML's `scope:` /
+    `components:` / `additionalModules:` without touching component code,
+    to retry a failed build after fixing the cause (`yarn install` in a
+    terminal, `nvm install <v>`, etc.), or from scripts. Sync must be
+    running; otherwise the daemon picks the change up when it next starts.
+    `--wait` waits for the build.
+  - `status <ws>/<slug> [--wait]` — the last build, from the server, so
+    it works from any computer.
+  - `stop-building <ws>/<slug>` — stop rebuilding on this computer. The
+    design system stays on the server, so others keep the last published
+    build.
+  - In `rebuild`, `status` and `stop-building`, the bare `<slug>` works
+    only when the user belongs to 1 workspace.
 
 **Sync + auth:**
 
@@ -516,25 +569,33 @@ through the daemon's own reconcile pass (~2 seconds).
   and `statecraft local start` run this in the background; run it
   yourself on machines that use neither.
   Also persists `<folder>` as the default for subsequent verbs so
-  `import` / `project create` print resolved paths instead of
+  `design-system add` / `project create` print resolved paths instead of
   `<sync-folder>` placeholders.
 - `statecraft config get | set | unset | list` — per-machine settings.
-  Today the only key is `sync-folder` (the same value the desktop
-  app's sync folder setting writes, and what `sync` persists above), so
+  There are 2 keys. `sync-folder` is the same value the desktop app's
+  sync folder setting writes, and what `sync` persists above, so
   e.g. `statecraft config set sync-folder ~/work` is the headless way
-  to pre-configure a sync root before running the daemon. `get` exits
-  1 if the key is unset, 2 if the key is unknown.
-- `statecraft login` / `logout` — manage stored auth. `login` opens
-  a browser to sign in (the only path that works for Google / GitHub
-  accounts). With no TTY it falls back to email + password, which needs
-  `--email <addr>` and the password in `STATECRAFT_PASSWORD`; that's
-  the form to use when driving the CLI from a script or an agent.
-  `--signup` creates a new account via the password flow.
+  to pre-configure a sync root before running the daemon. `deployment`
+  is the server this machine uses; `statecraft local start` and
+  `statecraft login <server>` set it. `get` exits 1 if the key is
+  unset, 2 if the key is unknown.
+- `statecraft login [<server>]` / `logout` — manage stored auth.
+  `login https://editor.example.com` signs in to that team server and
+  saves it; with no address, `login` signs in to the saved server.
+  `login` opens a browser to sign in (the only path that works for
+  Google / GitHub accounts). With no TTY it falls back to email +
+  password, which needs `--email <addr>` and the password in
+  `STATECRAFT_PASSWORD`; that's the form to use when driving the CLI
+  from a script or an agent. Accounts are created in the browser, not
+  from the CLI.
 
 When the user asks to "turn this repo into a Statecraft design system",
 "import our Tailwind tokens", or "pull our component library into
-Statecraft", reach for `statecraft live register` from inside the repo
-if you can work out the build config, or `statecraft design-system import`
+Statecraft", call `start_design_system_import` if you have Statecraft's
+tools, so the user can review the import and press Publish. Without the
+tools, write `statecraft.yaml` and run
+`statecraft design-system add . --manifest statecraft.yaml` from inside
+the repo if you can work out the build config, or `statecraft design-system import`
 to have the import agent work it out — don't route them through the web UI. When they want a quick scratch
 workspace, throw-away project, or stub design system pointing at
 `@mui/material`, the CRUD verbs above are faster than the GUI — and
@@ -545,10 +606,19 @@ hand-authoring form.
 
 - Writes propagate to the canvas in ~2 seconds.
 - There is no commit/push step — the daemon is always-on.
-- If your local clock diverges from the server far enough that a merge is
-  ambiguous (multi-day offline edits), the canvas copy wins on reconnection.
-- Deletes are first-class: delete the file, and the corresponding resource
-  is deleted server-side after the next sync.
+- If a state's code changes in the app and in its file, the newer change
+  stays. The other one is kept in the frame's history in the app, so
+  nothing is lost. Statecraft corrects for the difference between this
+  computer's clock and the server's.
+- If a state's name or size, a transition or a sticky note changes in both
+  places, the app's version stays. The file's version is listed in
+  `_status.md` in the project's folder.
+- Deleting a state's file or a project's folder moves it to Trash for
+  everyone in the workspace. It is not deleted for good. Restoring it in
+  the app, or with `statecraft project restore`, brings back the same
+  files.
+- Sync never removes a file with edits the server does not have, or a
+  file that is not part of the project.
 
 ## What not to edit
 
@@ -557,7 +627,8 @@ hand-authoring form.
 - `_component.json` — written from the server's record of which component a
   `component-…` project edits. Rewritten on every reconcile. The *frames*
   in that folder are yours to edit; this file is not.
-- Built-in design-system YAML files.
+- YAML files of design systems marked *(built-in — read-only)* in the
+  workspace's `AGENTS.md`.
 - Any file with a `GENERATED` header (this one, per-workspace `AGENTS.md`,
   `_design-systems/_reference.md`, and `_design-systems/_status.md`).
 
@@ -578,11 +649,11 @@ hand-authoring form.
   matches the element's `data-pid`. Checking the files against each other
   will not catch this; the id is what the click looks up.
 - Changed a component's source and the canvas still shows the old one? For a
-  `kind: live` design system, check `_design-systems/_status.md` — a failed
+  live design system, check `_design-systems/_status.md` — a failed
   rebuild leaves the last good bundle serving. If someone is viewing a
-  **preview** (`design-system preview status`), they are deliberately not
-  seeing the repo: a preview is a snapshot built from pending component edits
-  and only changes when it is rebuilt.
+  **preview**, they are deliberately not seeing the repo: a preview is a
+  snapshot built from pending component edits and only changes when it is
+  rebuilt.
 - Asked to restyle a component everywhere and unsure whether to edit the repo
   or make a pending edit? Edit the repo if the change is agreed; use
   `statecraft component edit` if it is a proposal a designer should see and

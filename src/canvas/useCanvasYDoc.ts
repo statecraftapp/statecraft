@@ -13,6 +13,7 @@
 
 import * as Y from 'yjs'
 import { onPortMessage, postOnPort, type DocPortMessage } from '../bridge/protocol'
+import { ORIGIN_ADD_FRAME } from '../collab/frameTrash'
 import { ORIGIN_FROM_PARENT } from '../collab/yjsSchema'
 
 let _doc: Y.Doc | null = null
@@ -96,6 +97,7 @@ export function attachCanvasYDoc({ docPort, onReady }: AttachOptions): () => voi
       kind: 'update',
       bytes,
       origin: 'canvas',
+      addsFrame: origin === ORIGIN_ADD_FRAME,
     })
   }
   doc.on('update', localHandler)

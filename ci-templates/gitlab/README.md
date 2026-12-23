@@ -44,14 +44,19 @@ journey your merge request touches.
    This is a *separate* credential from step 2's: that one is the CI job's, this
    one is Statecraft's.
 
-4. **Include the template** in `.gitlab-ci.yml`:
+4. **Add your server's address** as a CI/CD variable named
+   `STATECRAFT_BASE_URL`. Use the editor address, for example
+   `https://editor.statecraft.example.com`. It has no default, so the job
+   stops at startup without it.
+
+5. **Include the template** in `.gitlab-ci.yml`:
 
    ```yaml
    include:
-     - remote: 'https://raw.githubusercontent.com/statecraftapp/statecraft/v1/ci-templates/gitlab/statecraft-pr-review.yml'
+     - remote: 'https://raw.githubusercontent.com/statecraftapp/statecraft/v3/ci-templates/gitlab/statecraft-pr-review.yml'
    ```
 
-5. Set `slug:` and `install.packageManager` (for example `pnpm@9.15.0`, `npm`,
+6. Set `slug:` and `install.packageManager` (for example `pnpm@9.15.0`, `npm`,
    or `yarn`, unless `package.json` already sets `packageManager`) in
    `statecraft.yaml`. Override the slug with `STATECRAFT_DESIGN_SYSTEM` if
    preferred, or set `STATECRAFT_MANIFEST` (for example

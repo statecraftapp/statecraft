@@ -399,7 +399,7 @@ function BrowserTeamServerGuide() {
   const connection = useQuery(api.agentRuns.myConnection, {});
   const { loading: keyLoading, ready: keyReady } = useAnthropicKeyReady();
   const origin = runtimeConfig().editorOrigin ?? window.location.origin;
-  const connectCmd = `statecraft login --server ${origin} && statecraft mcp install`;
+  const connectCmd = `statecraft login ${origin} && statecraft mcp install`;
   const syncCmd = 'statecraft sync ~/Statecraft';
   const mac = isMacPlatform();
 
@@ -461,7 +461,7 @@ function BrowserTeamServerGuide() {
                   <code>statecraft mcp</code>.
                 </ListItem>
                 <ListItem>
-                  Build and watch a local design system with <code>statecraft live register</code>,
+                  Build and watch a local design system with <code>statecraft design-system add</code>,
                   connect component sources with <code>statecraft design-system connect --folder</code>,
                   or preview branch changes with <code>statecraft pr-review</code>.
                 </ListItem>

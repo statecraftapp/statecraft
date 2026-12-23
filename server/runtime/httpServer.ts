@@ -21,6 +21,7 @@ import {
   type StatecraftSqliteEngine,
   type WriteSet,
 } from './sqliteEngine.js';
+import { OLD_SYNC_CLIENT } from '../../convex/lib/syncVersion.js';
 
 const MAX_RPC_BODY_BYTES = 64 * 1024 * 1024; // 64 MiB
 
@@ -46,6 +47,8 @@ export interface HttpBackendServerOptions {
   ) => Promise<void>;
   /** Awaited before a custom HTTP action (`convex/http.ts`) runs. */
   beforeHttpAction?: (pathname: string) => Promise<void>;
+  /** Called when sync from version 2.0.1 or earlier asks for its projects. */
+  onOldSync?: (identity: UserIdentity) => Promise<void>;
   onError?: (label: string, err: unknown) => void;
 }
 
@@ -154,6 +157,7 @@ export class StatecraftHttpBackend {
   ) => boolean;
   private readonly beforeRpc?: HttpBackendServerOptions['beforeRpc'];
   private readonly beforeHttpAction?: HttpBackendServerOptions['beforeHttpAction'];
+  private readonly onOldSync?: HttpBackendServerOptions['onOldSync'];
   private readonly onError?: (label: string, err: unknown) => void;
 
   private readonly wss: WebSocketServer;
@@ -168,6 +172,7 @@ export class StatecraftHttpBackend {
     this.onUpgradeHook = opts.onUpgrade;
     this.beforeRpc = opts.beforeRpc;
     this.beforeHttpAction = opts.beforeHttpAction;
+    this.onOldSync = opts.onOldSync;
     this.onError = opts.onError;
 
     this.wss = new WebSocketServer({
@@ -519,6 +524,21 @@ export class StatecraftHttpBackend {
         }),
       );
       return;
+    }
+
+    // Sync from 2.0.1 or earlier. The functions refuse its other calls, but
+    // `append` accepts a call with no version from an open browser tab.
+    if (req.headers['convex-client'] === OLD_SYNC_CLIENT) {
+      if (parsed.path === 'projects:listAllAccessible' && identity && this.onOldSync) {
+        try {
+          await this.onOldSync(identity);
+        } catch (err) {
+          this.onError?.('onOldSync', err);
+        }
+      }
+      if (parsed.path === 'yjsUpdates:append') {
+        decodedArgs.syncVersion = 0;
+      }
     }
 
     // 3. Execute function & return `{ status: "success", value }` or `{ status: "error", ... }`

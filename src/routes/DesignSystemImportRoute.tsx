@@ -714,7 +714,7 @@ function ExportAdvancedCard({ run }: { run: Run }) {
             </IconTile>
           }
           title="CLI command"
-          status="statecraft live register, with the config the agent worked out."
+          status="Put the downloaded statecraft.yaml in your repository, then run this command there. Replace <name> with the design system's short name."
           trailing={
             <Button
               size="sm"
@@ -738,56 +738,16 @@ function ExportAdvancedCard({ run }: { run: Run }) {
 }
 
 function buildCliCommand(run: Run): string | null {
-  const cfg = run.proposedConfig;
-  if (!cfg?.framework) return null;
-  // Use `live register` rather than `import` (issue #247). The command hands
-  // the config the agent just worked out to the local daemon for
-  // rebuild-on-save. `statecraft import` is the pre-rename spelling and still
-  // works as a hidden alias, but the copy button should teach the current one.
-  const parts = ['statecraft live register', `--framework ${cfg.framework}`];
-  if (cfg.entry) parts.push(`--entry ${cfg.entry}`);
-  if (cfg.installCwd) parts.push(`--install-cwd ${cfg.installCwd}`);
-  if (cfg.packageManager) parts.push(`--package-manager ${cfg.packageManager}`);
-  if (cfg.tailwindMode && cfg.tailwindMode !== 'none') {
-    parts.push(`--tailwind ${cfg.tailwindMode}`);
-    for (const p of cfg.tailwindGlobalsCss ?? []) parts.push(`--tailwind-css ${p}`);
-    if (cfg.tailwindConfig) parts.push(`--tailwind-config ${cfg.tailwindConfig}`);
-  }
-  if (cfg.cssEngine) parts.push(`--css-engine ${cfg.cssEngine}`);
-  if (cfg.pandaConfig) parts.push(`--panda-config ${cfg.pandaConfig}`);
-  for (const c of cfg.resolveConditions ?? []) parts.push(`--resolve-condition ${c}`);
-  if (cfg.frame) parts.push(`--frame ${cfg.frame}`);
-  if (cfg.frameInstall) parts.push(`--frame-install ${cfg.frameInstall}`);
-  for (const a of cfg.aliases ?? []) {
-    if (a.path) parts.push(`--alias ${a.name}=${a.path}`);
-  }
-
-  // Several config keys are manifest-only by design. A multi-line module body
-  // does not belong on a command line, so `frameSource`, `pluginsSource`,
-  // `frameInstallSource`, `entrySource` and inline `aliases[].source` have no
-  // flag. Emitting a command that silently drops them would hand the user a
-  // different design system than the one the agent verified, so name them
-  // instead of pretending the command is complete.
-  const manifestOnly: string[] = [];
-  if (cfg.entrySource) manifestOnly.push('build.entrySource');
-  if (cfg.frameSource) manifestOnly.push('build.frameSource');
-  if (cfg.frameInstallSource) manifestOnly.push('build.frameInstallSource');
-  if (cfg.plugins || cfg.pluginsSource) manifestOnly.push('build.pluginsSource');
-  if ((cfg.aliases ?? []).some((a) => a.source)) manifestOnly.push('aliases[].source');
-  if (cfg.workspaceBuildCommand) manifestOnly.push('install.workspaceBuildCommand');
-
+  if (!run.generatedManifest) return null;
+  // The command reads every setting from the downloaded statecraft.yaml, so
+  // nothing the agent worked out is lost on the command line. The file has
+  // no `slug:` until the design system is published, so the command names it.
+  const parts = ['statecraft design-system add . --manifest statecraft.yaml', '--slug <name>'];
   // On a team server the CLI must sign in to this server first.
   const login = runtimeConfig().localMode
     ? ''
-    : `statecraft login --server ${runtimeConfig().editorOrigin ?? window.location.origin}\n`;
-  const cmd = login + parts.join(' \\\n  ');
-  if (manifestOnly.length === 0) return cmd;
-  return (
-    `# This command does NOT carry ${manifestOnly.join(', ')} —\n` +
-    `# those have no CLI flag and live only in statecraft.yaml. Publish the\n` +
-    `# import instead, or commit the generated manifest and use --manifest.\n` +
-    cmd
-  );
+    : `statecraft login ${runtimeConfig().editorOrigin ?? window.location.origin}\n`;
+  return login + parts.join(' ');
 }
 
 function LiveInterventionInput({ runId }: { runId: Id<'runs'> }) {

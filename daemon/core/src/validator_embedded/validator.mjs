@@ -13128,7 +13128,7 @@ const BuildZ = object({
     "With `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, the most memory in megabytes the dev server's Node process may use for JavaScript, for example 4096. Leave it out to use Node's default, which depends on the computer's memory."
   )
 }).describe(
-  "CI-publish build configuration. Only consulted by `statecraft publish`; the runtime resolver ignores it."
+  "CI-publish build configuration. Only consulted by `statecraft design-system publish`; the runtime resolver ignores it."
 );
 const DesignSystemYamlZ = object({
   name: string$1().min(1).optional(),
@@ -13149,7 +13149,7 @@ const DesignSystemYamlZ = object({
   // them out of the canvas palette, where they would render as broken
   // pseudo-components (`<useToast />`, `<buttonVariants />`).
   // `_design-systems/<slug>.exports.txt` lists the bundle's named exports
-  // so authoring agents have a copy-from list. `statecraft publish` warns
+  // so authoring agents have a copy-from list. `statecraft design-system publish` warns
   // when bundle exports aren't represented here; `--strict-scope` fails on
   // mismatch.
   scope: array(string$1().min(1)).default([]),
@@ -13389,7 +13389,7 @@ const RESOLVE_ERROR_HINTS = [
     pattern: /doesn't provide an export named:\s*['"]?([\w$]+)['"]?/,
     build: (m) => ({
       title: `esm.sh cannot see a named export for \`${m[1]}\` on one of your transitive dependencies.`,
-      suggestion: `This is the CJS→ESM conversion gap where dynamic re-exports are invisible to static analysis. Add the owning package to \`source.external\` in your YAML, then register an importmap entry for it in \`index.html\` with \`?exports=${m[1]}\` appended — esm.sh will synthesize the named export from the default. (See \`convex/builtin/antDesign.ts\` for a working example.)`
+      suggestion: `This is the CJS→ESM conversion gap where dynamic re-exports are invisible to static analysis. Add the owning package to \`source.external\` in your YAML, then register an importmap entry for it in \`index.html\` with \`?exports=${m[1]}\` appended — esm.sh will synthesize the named export from the default.`
     })
   },
   {

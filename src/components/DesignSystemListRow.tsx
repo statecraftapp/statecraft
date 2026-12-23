@@ -2,8 +2,7 @@ import type { ReactNode } from "react";
 import { IconTile, ListRow, Stack, Tag, Text } from "../ui";
 
 // A 44×44 chip built from the design system's own colours (up to 5 bands), or a
-// neutral initial chip when there are no colour tokens. Shared by the workspace
-// design-systems list and the Template Gallery so both read as one system.
+// neutral initial chip when there are no colour tokens.
 export function DsPaletteChip({
   colors,
   name,
@@ -71,9 +70,7 @@ export function LoadKindBadge({
   );
 }
 
-// The shared presentational row used by both the workspace design-systems list
-// (right = actions menu, onClick = open detail) and the Template Gallery
-// (right = Install button). Callers pass already-computed display props — this
+// The row in the workspace design-systems list. Callers pass already-computed display props — this
 // component resolves no adapters/queries itself.
 export function DsListRow({
   paletteColors,

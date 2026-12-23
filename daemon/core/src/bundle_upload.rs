@@ -124,10 +124,8 @@ impl FailureText<'_> {
     }
 
     fn publish_suggestion(&self) -> Option<String> {
-        join_sentences([
-            Some("Check the design system isn't oversized or marked read-only."),
-            self.retry_hint,
-        ])
+        // The server's own message says what is wrong.
+        join_sentences([self.retry_hint])
     }
 
     fn transport(&self, title: &str, detail: String, source: anyhow::Error) -> UploadFailure {
@@ -324,10 +322,7 @@ mod tests {
     fn no_suggestion_when_there_is_nothing_to_say() {
         let local = FailureText { local_mode: true, retry_hint: None };
         assert_eq!(local.transport_suggestion(), None);
-        assert_eq!(
-            local.publish_suggestion().as_deref(),
-            Some("Check the design system isn't oversized or marked read-only."),
-        );
+        assert_eq!(local.publish_suggestion(), None);
     }
 
     #[test]

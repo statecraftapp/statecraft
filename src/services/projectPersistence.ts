@@ -5,6 +5,7 @@ import type { Id } from '../../convex/_generated/dataModel'
 import { requireConvex } from '../lib/convex'
 import { yDocToProject } from '../collab/yjsSchema'
 import { chunk, YJS_BYTES_CHUNK_SIZE } from '../collab/chunk'
+import { SYNC_VERSION } from '../../convex/lib/syncVersion'
 
 export function slugify(name: string): string {
   return name
@@ -74,12 +75,13 @@ export async function duplicateProjectFile(
   // and project it; the log is the same one the editor and play viewer read.
   const metas = await client.query(api.yjsUpdates.listIdsForProject, {
     projectId: sourceProjectId as Id<'projects'>,
+    syncVersion: SYNC_VERSION,
   })
   const doc = new Y.Doc()
   if (metas.length > 0) {
     const byId = new Map<string, ArrayBuffer>()
     for (const slice of chunk(metas.map((m) => m._id), YJS_BYTES_CHUNK_SIZE)) {
-      const rows = await client.query(api.yjsUpdates.getBytes, { ids: slice })
+      const rows = await client.query(api.yjsUpdates.getBytes, { ids: slice, syncVersion: SYNC_VERSION })
       for (const r of rows) byId.set(r._id, r.bytes)
     }
     for (const meta of metas) {
@@ -208,14 +210,6 @@ export async function rebaseProjectFramework(
     designSystemId,
     framework,
     body,
-  })
-}
-
-export async function deleteProjectFile(projectId: string): Promise<void> {
-  if (!projectId) return
-  const client = requireConvex()
-  await client.mutation(api.projects.remove, {
-    projectId: projectId as Id<'projects'>,
   })
 }
 

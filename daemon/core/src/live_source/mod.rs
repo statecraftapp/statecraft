@@ -1,4 +1,4 @@
-//! `kind: live` design-system support — registry I/O, CLI init flow,
+//! Live design-system support — registry I/O, CLI init flow,
 //! and the daemon's continuous build-and-publish loop.
 //!
 //! Module map:
@@ -19,135 +19,63 @@ pub mod row_schema_check;
 pub mod scope_detect;
 pub mod sidecar;
 
-/// Quick check that a YAML body declares `source.kind === 'live'`. Mirrors
-/// the same line-scan helper in `convex/designSystems.ts` so Rust- and
-/// server-side reasoning agree on what counts as a live source.
-///
-/// Recognises four spellings during the rename transition window:
-///   - `source.kind: live` (canonical parsed form)
-///   - `source.live: true` (canonical shorthand)
-///   - `source.kind: local` (legacy parsed form)
-///   - `source.local: true` (legacy shorthand)
-/// Scoped to the `source:` block so a stray `local: true` / `live: true`
-/// elsewhere in the YAML can't trick the check. Legacy spellings are dropped
-/// in the hard-cutover follow-up PR.
+/// Whether a manifest declares a live source, in any YAML style.
 pub fn yaml_is_live_source(yaml: &str) -> bool {
-    let mut in_source = false;
-    for line in yaml.lines() {
-        // Top-level YAML keys start at column 0 with an ASCII letter.
-        if line
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphabetic())
-            .unwrap_or(false)
-        {
-            if line.trim_start().starts_with("source:")
-                || line.trim_start().starts_with("source :")
-            {
-                in_source = true;
-                continue;
-            }
-            if in_source {
-                return false; // exited source block without a match
-            }
-            continue;
-        }
-        if !in_source {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("kind:") || trimmed.starts_with("kind :") {
-            let value = trimmed
-                .splitn(2, ':')
-                .nth(1)
-                .map(str::trim)
-                .unwrap_or("");
-            if value == "live" {
-                return true;
-            }
-        }
-        if trimmed.starts_with("live:") || trimmed.starts_with("live :") {
-            let value = trimmed
-                .splitn(2, ':')
-                .nth(1)
-                .map(str::trim)
-                .unwrap_or("");
-            if value == "true" {
-                return true;
-            }
-        }
-    }
-    false
+    yaml_source_kind(yaml) == "live"
 }
 
-/// Parse `source.kind` out of a YAML body and return a stable kind token:
-/// `"live" | "npm" | "css" | "none" | "host" | "unknown"`. Mirrors the same
-/// line-scan style as [`yaml_is_live_source`] (no full YAML parse, because the
-/// `serde_yaml` dep isn't pulled into this crate) and recognises both the
-/// canonical `source.kind: <name>` form and the boolean / value shorthands
-/// (`source.live: true`, `source.npm: <pkg>`,
-/// `source.css: true`, `source.none: true`, `source.host: <name>`). Returns
-/// `"unknown"` when the YAML doesn't parse or no recognised key was found
-/// inside the `source:` block — callers should render that as a neutral
-/// badge rather than guessing.
+/// The kind of source a manifest declares: `"live" | "npm" | "css" | "none" |
+/// "host" | "unknown"`. The rule is the one `src/adapters/yamlSchema.ts`
+/// (`SourceInputZ`) applies: exactly 1 of `live: true`, `none: true`,
+/// `css: true`, `npm: <pkg>` or `host: <name>`. Anything else, including
+/// `kind: live`, is `"unknown"`. `convex/lib/liveSource.ts` follows the same
+/// rules.
 pub fn yaml_source_kind(yaml: &str) -> &'static str {
-    let mut in_source = false;
-    for line in yaml.lines() {
-        if line
-            .chars()
-            .next()
-            .map(|c| c.is_ascii_alphabetic())
-            .unwrap_or(false)
-        {
-            if line.trim_start().starts_with("source:")
-                || line.trim_start().starts_with("source :")
-            {
-                in_source = true;
-                continue;
-            }
-            if in_source {
-                return "unknown";
-            }
-            continue;
-        }
-        if !in_source {
-            continue;
-        }
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("kind:") || trimmed.starts_with("kind :") {
-            let value = trimmed.splitn(2, ':').nth(1).map(str::trim).unwrap_or("");
-            match value {
-                "live" => return "live",
-                "npm" => return "npm",
-                "css" => return "css",
-                "none" => return "none",
-                "host" => return "host",
-                _ => {}
-            }
-        }
-        if (trimmed.starts_with("live:") || trimmed.starts_with("live :"))
-            && trimmed.splitn(2, ':').nth(1).map(str::trim) == Some("true")
-        {
-            return "live";
-        }
-        if (trimmed.starts_with("none:") || trimmed.starts_with("none :"))
-            && trimmed.splitn(2, ':').nth(1).map(str::trim) == Some("true")
-        {
-            return "none";
-        }
-        if (trimmed.starts_with("css:") || trimmed.starts_with("css :"))
-            && trimmed.splitn(2, ':').nth(1).map(str::trim) == Some("true")
-        {
-            return "css";
-        }
-        if trimmed.starts_with("npm:") || trimmed.starts_with("npm :") {
-            return "npm";
-        }
-        if trimmed.starts_with("host:") || trimmed.starts_with("host :") {
-            return "host";
-        }
+    source_block(yaml).map_or("unknown", |source| source_kind(&source))
+}
+
+/// [`yaml_source_kind`] for a `source:` value that is already parsed.
+pub fn source_kind(source: &serde_yaml::Value) -> &'static str {
+    let Some(map) = source.as_mapping() else {
+        return "unknown";
+    };
+    let get = |k: &str| map.get(serde_yaml::Value::String(k.to_string()));
+    let flag = |k: &str| get(k).and_then(|v| v.as_bool()) == Some(true);
+    let named = |k: &str| get(k).and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty());
+    let kinds = [
+        ("live", flag("live")),
+        ("none", flag("none")),
+        ("css", flag("css")),
+        ("npm", named("npm")),
+        ("host", named("host")),
+    ];
+    let mut set = kinds.iter().filter(|(_, on)| *on);
+    match (set.next(), set.next()) {
+        (Some((kind, _)), None) => kind,
+        _ => "unknown",
     }
-    "unknown"
+}
+
+/// The value of the top-level `source:` key. When the whole file is not valid
+/// YAML, only the `source:` block is read, so a mistake elsewhere in the file
+/// does not change the answer.
+fn source_block(yaml: &str) -> Option<serde_yaml::Value> {
+    let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
+    if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(yaml) {
+        return doc.get("source").cloned();
+    }
+    // The block ends at the next line that starts at column 0 and is not a
+    // comment or a flow collection's closing bracket.
+    let ends_block = |line: &str| line.starts_with(|c: char| !c.is_whitespace() && !matches!(c, '#' | ']' | '}'));
+    let is_source = |line: &str| {
+        line.strip_prefix("source")
+            .is_some_and(|rest| rest.trim_start().starts_with(':'))
+    };
+    let mut lines = yaml.lines().skip_while(|line| !is_source(line));
+    let mut block = vec![lines.next()?];
+    block.extend(lines.take_while(|line| !ends_block(line)));
+    let parsed: serde_yaml::Value = serde_yaml::from_str(&block.join("\n")).ok()?;
+    parsed.get("source").cloned()
 }
 
 #[cfg(test)]
@@ -155,90 +83,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_kind_live() {
-        assert!(yaml_is_live_source(
-            "name: Acme\nsource:\n  kind: live\nscope: []\n"
-        ));
+    fn detects_live_in_every_yaml_style() {
+        for source in [
+            "source:\n  live: true",
+            "source: { live: true }",
+            "source: {live: true} # built from this repository",
+            "source: {\n  live: true\n}",
+            "source:\n  { live: true }",
+            "source:\n  live: true # built from this repository",
+            "source:\n  \"live\": true",
+            "source:\r\n  live: true\r",
+            "source:\n  live: true\n  deps: { react: \"^18\" }",
+        ] {
+            assert!(yaml_is_live_source(&format!("name: Acme\n{source}\nscope: []\n")), "{source}");
+        }
     }
 
     #[test]
-    fn detects_live_shorthand() {
-        assert!(yaml_is_live_source(
-            "name: Acme\nsource:\n  live: true\nscope: []\n"
-        ));
+    fn the_start_and_end_of_the_file_do_not_change_the_answer() {
+        assert!(yaml_is_live_source("\u{feff}source: { live: true }\nscope: []\n"));
+        assert!(yaml_is_live_source("---\nsource:\n  live: true\n---\n"));
+        assert!(yaml_is_live_source("---\nsource:\n  live: true\n...\n"));
+        assert!(yaml_is_live_source("\"name\": Acme\n\"source\": { live: true }\n"));
     }
 
     #[test]
-    fn rejects_other_kinds() {
-        assert!(!yaml_is_live_source(
-            "name: Acme\nsource:\n  npm: react-aria\n  version: 3.0.0\n"
-        ));
-        assert!(!yaml_is_live_source(
-            "name: Acme\nsource:\n  url: https://example.com/bundle.js\n"
-        ));
-        assert!(!yaml_is_live_source(
-            "name: Acme\nsource:\n  none: true\n"
-        ));
+    fn other_sources_are_not_live() {
+        for source in [
+            "source: { none: true }",
+            "source: { live: false }",
+            "source:\n  npm: foo",
+            "source:",
+            "source: live",
+            "source: { live: true",
+            "source:\n  kind: live",
+            "source: { kind: live }",
+            "source: { live: true, npm: foo }",
+            "source:\n  url: https://example.com/bundle.js",
+        ] {
+            assert!(!yaml_is_live_source(&format!("name: Acme\n{source}\nfeatures:\n  live: true\n")), "{source}");
+        }
+        assert!(!yaml_is_live_source("name: Acme\nfeatures: { live: true }\n"));
+        assert!(!yaml_is_live_source("name: Acme\nfeatures:\n  source: { live: true }\n"));
+        assert!(!yaml_is_live_source(""));
     }
 
     #[test]
-    fn ignores_live_outside_source_block() {
-        // A `live: true` in some other YAML field shouldn't match.
-        assert!(!yaml_is_live_source(
-            "name: Acme\nsource:\n  npm: foo\n  version: 1.0.0\nfeatures:\n  live: true\n"
-        ));
+    fn a_mistake_elsewhere_does_not_change_the_answer() {
+        assert!(yaml_is_live_source("name: [Acme\nsource: { live: true }\nscope: [\n"));
+        assert!(yaml_is_live_source("name: [Acme\nsource:\n  live: true\n_x: [\n"));
+        assert!(yaml_is_live_source("name: [Acme\nsource:\n  live: true\n\"scope\": [\n"));
+        assert!(yaml_is_live_source("name: [Acme\nsource:\n  live: true\n# a comment\n  # another\nscope: [\n"));
     }
 
     #[test]
-    fn yaml_source_kind_canonical_forms() {
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  kind: live\n"),
-            "live"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  kind: npm\n"),
-            "npm"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  kind: css\n"),
-            "css"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  kind: none\n"),
-            "none"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  kind: host\n"),
-            "host"
-        );
-    }
-
-    #[test]
-    fn yaml_source_kind_shorthand_forms() {
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  live: true\n"),
-            "live"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  npm: react-aria\n  version: 3\n"),
-            "npm"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  css: true\n"),
-            "css"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  none: true\n"),
-            "none"
-        );
-        assert_eq!(
-            yaml_source_kind("name: Acme\nsource:\n  host: shadcn\n"),
-            "host"
-        );
-    }
-
-    #[test]
-    fn yaml_source_kind_returns_unknown_when_no_source_block() {
+    fn source_kinds() {
+        assert_eq!(yaml_source_kind("name: Acme\nsource:\n  live: true\n"), "live");
+        assert_eq!(yaml_source_kind("name: Acme\nsource:\n  npm: react-aria\n  version: 3\n"), "npm");
+        assert_eq!(yaml_source_kind("name: Acme\nsource:\n  css: true\n"), "css");
+        assert_eq!(yaml_source_kind("name: Acme\nsource:\n  none: true\n"), "none");
+        assert_eq!(yaml_source_kind("name: Acme\nsource:\n  host: shadcn\n"), "host");
+        assert_eq!(yaml_source_kind("name: Acme\nsource:\n  kind: npm\n"), "unknown");
+        assert_eq!(yaml_source_kind("name: Acme\nsource: { npm: \"\" }\n"), "unknown");
         assert_eq!(yaml_source_kind("name: Acme\nscope: []\n"), "unknown");
         assert_eq!(yaml_source_kind(""), "unknown");
     }

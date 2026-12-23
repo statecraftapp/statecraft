@@ -669,6 +669,12 @@
           "markdownDescription": "Enables the list_live_design_systems command without any pre-configured scope."
         },
         {
+          "description": "Enables the list_project_folders command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-list-project-folders",
+          "markdownDescription": "Enables the list_project_folders command without any pre-configured scope."
+        },
+        {
           "description": "Enables the list_workspaces command without any pre-configured scope.",
           "type": "string",
           "const": "allow-list-workspaces",
@@ -735,10 +741,22 @@
           "markdownDescription": "Enables the pick_import_folder command without any pre-configured scope."
         },
         {
+          "description": "Enables the project_folder_imported command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-project-folder-imported",
+          "markdownDescription": "Enables the project_folder_imported command without any pre-configured scope."
+        },
+        {
           "description": "Enables the read_manifest_slug command without any pre-configured scope.",
           "type": "string",
           "const": "allow-read-manifest-slug",
           "markdownDescription": "Enables the read_manifest_slug command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the read_project_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-read-project-folder",
+          "markdownDescription": "Enables the read_project_folder command without any pre-configured scope."
         },
         {
           "description": "Enables the register_live_manifest command without any pre-configured scope.",
@@ -981,6 +999,12 @@
           "markdownDescription": "Denies the list_live_design_systems command without any pre-configured scope."
         },
         {
+          "description": "Denies the list_project_folders command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-list-project-folders",
+          "markdownDescription": "Denies the list_project_folders command without any pre-configured scope."
+        },
+        {
           "description": "Denies the list_workspaces command without any pre-configured scope.",
           "type": "string",
           "const": "deny-list-workspaces",
@@ -1047,10 +1071,22 @@
           "markdownDescription": "Denies the pick_import_folder command without any pre-configured scope."
         },
         {
+          "description": "Denies the project_folder_imported command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-project-folder-imported",
+          "markdownDescription": "Denies the project_folder_imported command without any pre-configured scope."
+        },
+        {
           "description": "Denies the read_manifest_slug command without any pre-configured scope.",
           "type": "string",
           "const": "deny-read-manifest-slug",
           "markdownDescription": "Denies the read_manifest_slug command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the read_project_folder command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-read-project-folder",
+          "markdownDescription": "Denies the read_project_folder command without any pre-configured scope."
         },
         {
           "description": "Denies the register_live_manifest command without any pre-configured scope.",

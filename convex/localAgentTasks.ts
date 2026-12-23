@@ -26,12 +26,15 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
 import { auth } from './auth';
-import { normalizeBearer, peekServiceToken, resolveServiceToken } from './serviceTokens';
+import { peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
+import { isTerminal } from './lib/runs';
 import {
   agentRunOutcome,
   agentWorkOpen,
   decideAgentTask,
+  handoffParentRunId,
+  handoffWorkRun,
   parseTaskTools,
   type AgentRunOutcome,
   type AgentTaskView,
@@ -104,42 +107,96 @@ async function handoffForRun(ctx: QueryCtx, runId: Id<'runs'>) {
 /**
  * The handoff a run's tasks go to. A PR review's render runs use their
  * parent's, so one agent session carries out the survey and every render.
+ * Journeys picked from a survey use the survey's in the same way.
  */
 async function handoffServing(ctx: QueryCtx, runId: Id<'runs'>) {
   const own = await handoffForRun(ctx, runId);
   if (own) return own;
-  const run = await ctx.db.get(runId);
-  if (run?.kind === 'journeyImport' && run.prReviewParentId) {
-    return await handoffForRun(ctx, run.prReviewParentId);
+  const parentId = handoffParentRunId(await ctx.db.get(runId));
+  return parentId ? await handoffForRun(ctx, parentId) : null;
+}
+
+/**
+ * The handoff's run as its coding agent sees it. A survey whose journeys
+ * were picked counts as building while any pick still builds.
+ */
+async function handoffWorkState(ctx: QueryCtx, handoff: Doc<'localAgentHandoffs'>) {
+  const run = await ctx.db.get(handoff.runId);
+  if (run?.kind !== 'journeyImport' || run.status !== 'done') return run;
+  const children = await ctx.db
+    .query('runs')
+    .withIndex('by_parent', (q) => q.eq('parentRunId', handoff.runId))
+    .collect();
+  return handoffWorkRun(run, children);
+}
+
+/**
+ * Clear what the last coding agent on a run's handoff reported when it
+ * stopped. Called when the user gives the run new work, such as a
+ * refinement or picked journeys, before a new agent starts.
+ */
+export async function clearServingAgentError(ctx: MutationCtx, runId: Id<'runs'>): Promise<void> {
+  const handoff = await handoffServing(ctx, runId);
+  if (handoff?.agentError) await ctx.db.patch(handoff._id, { agentError: undefined });
+}
+
+/**
+ * True when a run on a shared coding agent must wait to be claimed. A
+ * survey's picked journeys share the survey's agent session, and a PR
+ * review's render runs share the review's. The agent works on 1 of them at
+ * a time, so the worker claims one only when no sibling on the same handoff
+ * is still held by a worker. A waiting run then holds none of the worker's
+ * parallel slots.
+ *
+ * A sibling counts as held while its run has not ended and its run token is
+ * still live. A run that fails or times out has ended, and a token lasts at
+ * most 3 hours, so a stuck sibling cannot hold up the rest for longer.
+ */
+export async function waitsForAgentSibling(ctx: QueryCtx, run: Doc<'runs'>): Promise<boolean> {
+  const parentId = handoffParentRunId(run);
+  if (parentId === undefined) return false;
+  if (await handoffForRun(ctx, run._id)) return false;
+  if (!(await handoffForRun(ctx, parentId))) return false;
+  const siblings =
+    run.kind === 'journeyImport' && run.prReviewParentId !== undefined
+      ? ctx.db.query('runs').withIndex('by_pr_review_parent', (q) => q.eq('prReviewParentId', parentId))
+      : ctx.db.query('runs').withIndex('by_parent', (q) => q.eq('parentRunId', parentId));
+  const now = Date.now();
+  for await (const sibling of siblings) {
+    // A PR review's design system build is not a sibling: it does not use the agent.
+    if (sibling.kind !== 'journeyImport') continue;
+    if (sibling._id === run._id || isTerminal(sibling.status)) continue;
+    const tokens = await ctx.db
+      .query('serviceTokens')
+      .withIndex('by_run', (q) => q.eq('runId', sibling._id))
+      .collect();
+    if (tokens.some((t) => t.expiresAt === undefined || t.expiresAt > now)) return true;
+  }
+  return false;
+}
+
+// The task the agent works on next: the oldest open task whose run has not
+// ended. A run that fails or times out can leave its task open, and the
+// tasks queued behind it must not wait for it.
+async function oldestOpenTask(ctx: QueryCtx, handoffId: Id<'localAgentHandoffs'>) {
+  const open = ctx.db
+    .query('localAgentTasks')
+    .withIndex('by_handoff_status', (q) => q.eq('handoffId', handoffId).eq('status', 'open'))
+    .order('asc');
+  for await (const task of open) {
+    const run = await ctx.db.get(task.runId);
+    if (run && !isTerminal(run.status)) return task;
   }
   return null;
 }
 
-async function oldestOpenTask(ctx: QueryCtx, handoffId: Id<'localAgentHandoffs'>) {
-  return await ctx.db
-    .query('localAgentTasks')
-    .withIndex('by_handoff_status', (q) => q.eq('handoffId', handoffId).eq('status', 'open'))
-    .order('asc')
-    .first();
-}
-
 // ------------------------------------------------------------ worker side
-
-async function requireWorker(ctx: MutationCtx, serviceToken: string) {
-  const resolved = await resolveServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!resolved || resolved.scopes.length === 0) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-}
-
-async function peekWorker(ctx: QueryCtx, serviceToken: string) {
-  const row = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-  if (!row) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-}
 
 /** Is the model part of this run carried out by the user's coding agent? */
 export const workerHandoff = query({
   args: { serviceToken: v.string(), runId: v.id('runs') },
   handler: async (ctx, { serviceToken, runId }) => {
-    await peekWorker(ctx, serviceToken);
+    await peekRunToken(ctx, serviceToken, runId);
     const handoff = await handoffServing(ctx, runId);
     return handoff ? { handoffId: handoff._id, agentName: handoff.agentName } : null;
   },
@@ -157,7 +214,7 @@ export const workerPublishTask = mutation({
     imageUrl: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    await requireWorker(ctx, args.serviceToken);
+    await requireRunToken(ctx, args.serviceToken, args.runId);
     const handoff = await handoffServing(ctx, args.runId);
     if (!handoff) throwAppError('NOT_FOUND', { resource: 'run', message: 'This run is not handed to a coding agent.' });
     const stale = await ctx.db
@@ -187,17 +244,23 @@ export const workerPublishTask = mutation({
 export const workerPoll = query({
   args: { serviceToken: v.string(), taskId: v.id('localAgentTasks') },
   handler: async (ctx, { serviceToken, taskId }) => {
-    await peekWorker(ctx, serviceToken);
     const task = await ctx.db.get(taskId);
     if (!task) return null;
+    await peekRunToken(ctx, serviceToken, task.runId);
     const handoff = await ctx.db.get(task.handoffId);
     const calls = await ctx.db
       .query('localAgentToolCalls')
       .withIndex('by_task_status', (q) => q.eq('taskId', taskId).eq('status', 'pending'))
       .order('asc')
       .take(20);
+    // Tasks on 1 handoff are read oldest first. A task behind another open
+    // task waits, and the worker does not count that wait against its pickup
+    // limit. Picked journeys and PR review renders rarely wait here:
+    // `waitsForAgentSibling` keeps one unclaimed while a sibling runs.
+    const front = task.status === 'open' ? await oldestOpenTask(ctx, task.handoffId) : null;
     return {
       status: task.status,
+      queuedBehind: !!front && front._id !== task._id,
       summary: task.summary ?? null,
       createdAt: task.createdAt,
       lastSeenAt: handoff?.lastSeenAt ?? null,
@@ -216,9 +279,11 @@ export const workerCompleteCall = mutation({
     isError: v.boolean(),
   },
   handler: async (ctx, { serviceToken, callId, result, isError }) => {
-    await requireWorker(ctx, serviceToken);
     const call = await ctx.db.get(callId);
-    if (!call || call.status === 'done') return;
+    const task = call ? await ctx.db.get(call.taskId) : null;
+    if (!call || !task) return;
+    await requireRunToken(ctx, serviceToken, task.runId);
+    if (call.status === 'done') return;
     await ctx.db.patch(callId, {
       status: 'done',
       result: result.slice(0, MAX_RESULT_CHARS),
@@ -234,9 +299,10 @@ export const workerEndTask = mutation({
     status: v.union(v.literal('finished'), v.literal('cancelled')),
   },
   handler: async (ctx, { serviceToken, taskId, status }) => {
-    await requireWorker(ctx, serviceToken);
     const task = await ctx.db.get(taskId);
-    if (!task || task.status !== 'open') return;
+    if (!task) return;
+    await requireRunToken(ctx, serviceToken, task.runId);
+    if (task.status !== 'open') return;
     await ctx.db.patch(taskId, { status, updatedAt: Date.now() });
   },
 });
@@ -262,7 +328,7 @@ export const _agentTask = internalMutation({
     const own = await ownHandoff(ctx, userId, runId);
     if (!own.ok) return own;
     await ctx.db.patch(own.handoff._id, { lastSeenAt: Date.now(), agentError: undefined });
-    const run = await ctx.db.get(own.handoff.runId);
+    const run = await handoffWorkState(ctx, own.handoff);
     const task = await oldestOpenTask(ctx, own.handoff._id);
     return decideAgentTask(run, task);
   },
@@ -369,6 +435,23 @@ export const forRun = query({
 });
 
 /**
+ * The run a coding agent must be started on to carry out this run's model
+ * part, and the agent the run started with. A journey picked from a survey
+ * gives the survey's run. Null when the run uses Statecraft's key, or the
+ * handoff is someone else's. `statecraft journey pick` and `refine` use this.
+ */
+export const handoffRunFor = query({
+  args: { runId: v.id('runs') },
+  handler: async (ctx, { runId }) => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) return null;
+    const handoff = await handoffServing(ctx, runId);
+    if (!handoff || handoff.userId !== userId) return null;
+    return { runId: handoff.runId, agentName: handoff.agentName };
+  },
+});
+
+/**
  * The desktop app starts the user's coding agent on this run. Clears what an
  * earlier agent session reported when it ended. Leaves `lastSeenAt` alone:
  * only the agent itself sets it, so the worker can tell whether an agent has
@@ -404,7 +487,7 @@ export const reportAgentStopped = mutation({
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
     const handoff = await handoffForRun(ctx, runId);
     if (!handoff || handoff.userId !== userId) return null;
-    const run = await ctx.db.get(handoff.runId);
+    const run = await handoffWorkState(ctx, handoff);
     const task = await oldestOpenTask(ctx, handoff._id);
     const outcome = agentRunOutcome(run);
     if (!agentWorkOpen(run, task)) {

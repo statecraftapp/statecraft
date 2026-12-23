@@ -37,14 +37,14 @@ export function ConnectYourCode({
   source,
   onBack,
   onNoAdmin,
-  onPickLibrary,
+  onUsePlainHtml,
   onStarted,
 }: {
   workspaceId: Id<'workspaces'>;
   source: Extract<ImportSource, 'github' | 'gitlab' | 'git'>;
   onBack: () => void;
   onNoAdmin: () => void;
-  onPickLibrary?: () => void;
+  onUsePlainHtml?: () => void;
   onStarted: (runId: string) => void;
 }) {
   const create = useMutation(api.designSystemImports.create);
@@ -143,7 +143,7 @@ export function ConnectYourCode({
 
         <InlineAnthropicKeyGate
           workspaceId={workspaceId}
-          onPickLibrary={onPickLibrary}
+          onUsePlainHtml={onUsePlainHtml}
         />
 
         <Stack gap={4}>

@@ -14,7 +14,7 @@ test('the Import menu always offers to trace a page', () => {
 })
 
 test('Figma shows only once the server says it has a Figma app', () => {
-  assert.deepEqual(projectImportRows(true).map((r) => r.key), ['figma', 'trace'])
-  assert.deepEqual(projectImportRows(false).map((r) => r.key), ['trace'])
-  assert.deepEqual(projectImportRows(undefined).map((r) => r.key), ['trace'])
+  assert.deepEqual(projectImportRows(true).map((r) => r.key), ['figma', 'trace', 'folder'])
+  assert.deepEqual(projectImportRows(false).map((r) => r.key), ['trace', 'folder'])
+  assert.deepEqual(projectImportRows(undefined).map((r) => r.key), ['trace', 'folder'])
 })

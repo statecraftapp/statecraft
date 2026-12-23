@@ -57,18 +57,40 @@ import {
 import type { Id } from '../../../../convex/_generated/dataModel.js';
 import { describeError } from '../errors.js';
 import { recordFailure } from '../failRun.js';
+import { fetchRunKey } from '../runKey.js';
+import { setRunQueued } from '../runEnvelope.js';
 
-// How long we wait for every spawned child journey-import run to reach a
-// terminal state before declaring the PR-review run done with whatever
-// children did finish. Real renders typically take 30–120s; cap at 30 min
-// to bound a stuck child without livelocking the PR-review run.
+// How long the run waits for the DS build child, and how long it waits for
+// the next render child to end. When that time passes, the run is done with
+// whatever children did finish. Real renders typically take 30–120s; the cap
+// of 30 minutes bounds a stuck child without livelocking the PR-review run.
 const CHILD_POLL_MAX_MS = 30 * 60_000;
 const CHILD_POLL_INTERVAL_MS = 2_000;
+
+/**
+ * The time limit on waiting for render children. Renders on a coding agent
+ * run 1 at a time, so the last one may start long after the first. The
+ * clock restarts each time another child ends. The limit then counts 1
+ * render's time, not its siblings' as well.
+ */
+export function renderWaitLimit(start: number, maxMs = CHILD_POLL_MAX_MS) {
+  let since = start;
+  let ended = 0;
+  return {
+    /** True when no child has ended for longer than `maxMs`. */
+    passed(endedCount: number, now: number): boolean {
+      if (endedCount > ended) {
+        ended = endedCount;
+        since = now;
+      }
+      return now - since > maxMs;
+    },
+  };
+}
 
 export async function processPrReviewRun(args: {
   client: ConvexClientWrapper;
   serviceToken: string;
-  anthropicApiKey: string;
   workerName: string;
   run: ClaimedPrReviewRun;
   /**
@@ -80,7 +102,7 @@ export async function processPrReviewRun(args: {
    */
   setWaiting?: (waiting: boolean) => void;
 }): Promise<void> {
-  const { client, serviceToken, anthropicApiKey, workerName, run } = args;
+  const { client, serviceToken, workerName, run } = args;
   const setWaiting = args.setWaiting ?? (() => {});
   // Captured at claim time. Every write-side mutation threads this so
   // mid-flight writes get fenced if a newer push re-claims the row. See
@@ -140,24 +162,8 @@ export async function processPrReviewRun(args: {
     return;
   }
 
-  // BYO-key handoff: prefer the triggering user's stored Anthropic key for
-  // the survey. Children spawned later resolve their own override via the
-  // journey-import path. Falls back to the shared key on lookup failure.
-  let runApiKey = anthropicApiKey;
-  try {
-    const override = await client.getKeyOverrideForRun(
-      serviceToken,
-      run._id,
-    );
-    if (override) {
-      runApiKey = override;
-    }
-  } catch (err) {
-    log.error('pr-review byo key lookup failed (using shared key)', {
-      runId: run._id,
-      error: String(err),
-    });
-  }
+  // The run owner's own Anthropic key, or else the server's shared key.
+  const { apiKey: runApiKey } = await fetchRunKey(client, serviceToken, run._id);
 
   let prMetadata: PrMetadata;
   let diffText: string;
@@ -735,6 +741,7 @@ export async function processPrReviewRun(args: {
     });
 
     const start = Date.now();
+    const waitLimit = renderWaitLimit(start);
     let lastReportedCount = -1;
     // `cancel_requested` is included so a child that's been cancelled
     // individually doesn't spin-wait until CHILD_POLL_MAX_MS. journeyImports'
@@ -747,8 +754,12 @@ export async function processPrReviewRun(args: {
       'cancel_requested',
     ]);
     // Every exit from this loop returns, and the worker stops counting the run
-    // when it ends, so there is no matching `setWaiting(false)`.
+    // when it ends, so there is no matching `setWaiting(false)`. The run's
+    // own time limit also stops while it waits, because renders on a coding
+    // agent run 1 at a time. `waitLimit` and the run's wall-clock limit still
+    // end a wait that stops moving.
     setWaiting(true);
+    setRunQueued(true);
     while (true) {
       // Combined cancel + supersession check. If a newer push to the same PR
       // bumped attemptId on the row, this worker is now stale — exit before
@@ -790,6 +801,7 @@ export async function processPrReviewRun(args: {
 
       const results = await client.getPrReviewChildJourneyImportProjects(
         serviceToken,
+        run._id,
         childRunIds.map((c) => c.childRunId),
       );
       const terminalCount = results.filter((r) => terminalStatuses.has(r.status)).length;
@@ -843,7 +855,7 @@ export async function processPrReviewRun(args: {
         });
         return;
       }
-      if (Date.now() - start > CHILD_POLL_MAX_MS) {
+      if (waitLimit.passed(terminalCount, Date.now())) {
         // Timeout: surface whatever children did complete and stop.
         const previewLinks = results
           .map((r) => {

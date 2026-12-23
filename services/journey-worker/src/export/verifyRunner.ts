@@ -9,114 +9,30 @@
 // when it is needed and installed, and the `node:` block's version, run
 // through its manager when one is named. A missing tool stops verify with a
 // message, and with the command that installs it when there is one. Verify
-// never installs Corepack or Node itself. `spawnAndCollect` /
-// `stripAnsi` / `tailLines` are copied from dsImport/bundlerRunner.ts.
+// never installs Corepack or Node itself.
 
-import { spawn } from 'node:child_process';
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 import { parse as parseYaml } from 'yaml';
 
-import { buildChildEnv } from '../childEnv.js';
+import { openTree, runBuild, type BuildResult } from '../buildHost/index.js';
 import { log } from '../log.js';
 import { isWorkerCopy } from '../workerCopies.js';
-import { resolveInside } from '../pathInside.js';
+import { readInside, resolveInside } from '../pathInside.js';
 
-const SIGTERM_GRACE_MS = 5_000;
 const INSTALL_TIMEOUT_MS = 10 * 60 * 1000;
 const CMD_TIMEOUT_MS = 8 * 60 * 1000;
 
 // `verify` executes the repo's own toolchain (lint configs, tsconfig, an
-// override shell string), so its children get `buildChildEnv` (childEnv.ts),
-// never the worker's own environment.
-export function buildVerifyEnv(): NodeJS.ProcessEnv {
-  return buildChildEnv({ CI: '1', GIT_TERMINAL_PROMPT: '0' });
-}
-
-type SpawnResult =
-  | { kind: 'ok'; exitCode: number; stdout: string; stderr: string }
-  | { kind: 'timeout'; stdout: string; stderr: string }
-  | { kind: 'cancelled'; stdout: string; stderr: string }
-  | { kind: 'spawn_failed'; message: string };
-
-function spawnAndCollect(
+// override shell string), so it runs through the build host.
+function runCommand(
   bin: string,
   args: string[],
   cwd: string,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<SpawnResult> {
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let cancelled = false;
-    let settled = false;
-
-    const child = spawn(bin, args, {
-      cwd,
-      env: buildVerifyEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    const killGroup = (sig: NodeJS.Signals) => {
-      try {
-        if (typeof child.pid === 'number') process.kill(-child.pid, sig);
-        else child.kill(sig);
-      } catch {
-        try {
-          child.kill(sig);
-        } catch {
-          /* already dead */
-        }
-      }
-    };
-
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      resolve({ kind: 'spawn_failed', message: err.message });
-    });
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killGroup('SIGKILL');
-    }, timeoutMs);
-
-    let onAbort: (() => void) | undefined;
-    let killGraceTimer: NodeJS.Timeout | undefined;
-    if (signal) {
-      onAbort = () => {
-        if (settled || cancelled || timedOut) return;
-        cancelled = true;
-        killGroup('SIGTERM');
-        killGraceTimer = setTimeout(() => {
-          if (!settled) killGroup('SIGKILL');
-        }, SIGTERM_GRACE_MS);
-      };
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (killGraceTimer) clearTimeout(killGraceTimer);
-      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      if (cancelled) resolve({ kind: 'cancelled', stdout, stderr });
-      else if (timedOut) resolve({ kind: 'timeout', stdout, stderr });
-      else resolve({ kind: 'ok', exitCode: typeof code === 'number' ? code : -1, stdout, stderr });
-    });
-  });
+): Promise<BuildResult> {
+  return runBuild({ bin, args, cwd, env: { CI: '1', GIT_TERMINAL_PROMPT: '0' }, timeoutMs, signal });
 }
 
 function stripAnsi(s: string): string {
@@ -209,7 +125,7 @@ async function readManifestBlock(repoRoot: string, key: 'install' | 'node'): Pro
   for (const name of ['statecraft.yaml', 'statecraft.yml']) {
     let text: string;
     try {
-      text = await fs.readFile(path.join(repoRoot, name), 'utf8');
+      text = await readInside(repoRoot, name);
     } catch {
       continue;
     }
@@ -251,7 +167,7 @@ export async function resolveDeclaredPackageManager(repoRoot: string): Promise<P
 
   let fromPackageJson: ReturnType<typeof parsePmSpec>;
   try {
-    const pkg = JSON.parse(await fs.readFile(path.join(installCwd, 'package.json'), 'utf8')) as {
+    const pkg = JSON.parse(await readInside(repoRoot, path.relative(repoRoot, path.join(installCwd, 'package.json')))) as {
       packageManager?: unknown;
     };
     fromPackageJson = parsePmSpec(pkg.packageManager);
@@ -504,14 +420,14 @@ export function wrapForNode(choice: { manager?: VersionManagerName; version?: st
 async function managerHasVersion(manager: VersionManagerName, version: string, cwd: string): Promise<boolean | { error: string }> {
   const listed = (out: string, token: string) => out.split('\n').some((l) => l.trim().split(/\s+/).includes(token));
   if (manager === 'fnm') {
-    const res = await spawnAndCollect('fnm', ['list'], cwd, 30_000);
+    const res = await runCommand('fnm', ['list'], cwd, 30_000);
     if (res.kind === 'spawn_failed') return { error: `\`fnm list\` could not start: ${res.message}` };
     if (res.kind !== 'ok' || res.exitCode !== 0) return { error: '`fnm list` failed' };
     return listed(res.stdout, `v${version}`);
   }
   if (manager === 'volta') {
     const listVolta = async (): Promise<boolean | { error: string }> => {
-      const res = await spawnAndCollect('volta', ['list', 'node', '--format', 'plain'], cwd, 30_000);
+      const res = await runCommand('volta', ['list', 'node', '--format', 'plain'], cwd, 30_000);
       if (res.kind === 'spawn_failed') return { error: `\`volta list\` could not start: ${res.message}` };
       if (res.kind !== 'ok' || res.exitCode !== 0) return { error: '`volta list` failed' };
       return listed(res.stdout, `node@${version}`);
@@ -521,13 +437,13 @@ async function managerHasVersion(manager: VersionManagerName, version: string, c
     // an install command by hand: fetch an exact pinned version on demand.
     // `volta fetch` downloads it without changing any default.
     if (have === false && process.env.STATECRAFT_NODE_AUTO_FETCH === '1' && /^\d+\.\d+\.\d+$/.test(version)) {
-      const fetched = await spawnAndCollect('volta', ['fetch', `node@${version}`], cwd, 300_000);
+      const fetched = await runCommand('volta', ['fetch', `node@${version}`], cwd, 300_000);
       if (fetched.kind === 'ok' && fetched.exitCode === 0) return listVolta();
     }
     return have;
   }
   const script = `${NVM_LOAD} || exit 3; nvm which ${shellQuote(version)} >/dev/null 2>&1`;
-  const res = await spawnAndCollect('bash', ['-c', script], cwd, 30_000);
+  const res = await runCommand('bash', ['-c', script], cwd, 30_000);
   if (res.kind === 'spawn_failed') return { error: `bash could not start: ${res.message}` };
   if (res.kind !== 'ok') return { error: '`nvm which` did not finish' };
   if (res.exitCode === 3) return { error: 'nvm.sh is not in $NVM_DIR or ~/.nvm' };
@@ -536,7 +452,7 @@ async function managerHasVersion(manager: VersionManagerName, version: string, c
 
 /** `node --version` in `cwd`, so a Volta pin in the folder's package.json applies. */
 async function runningNodeVersion(cwd: string): Promise<string | undefined> {
-  const res = await spawnAndCollect('node', ['--version'], cwd, 30_000);
+  const res = await runCommand('node', ['--version'], cwd, 30_000);
   if (res.kind !== 'ok' || res.exitCode !== 0) return undefined;
   return res.stdout.trim().replace(/^v/, '') || undefined;
 }
@@ -582,7 +498,7 @@ async function probePackageManagerVersion(
   cwd: string,
 ): Promise<string | undefined> {
   try {
-    const res = await spawnAndCollect(run.bin, [...run.args, '--version'], cwd, 30_000);
+    const res = await runCommand(run.bin, [...run.args, '--version'], cwd, 30_000);
     const v = res.kind === 'ok' && res.exitCode === 0 ? res.stdout.trim().split('\n').pop() : undefined;
     log.info(`[verify] package manager: ${label} ${v ?? '(version unknown)'}`);
     return v;
@@ -667,6 +583,11 @@ export async function runVerify(args: {
   }
   const pm = declared.pm;
 
+  // Where the commands run. On a team server that is the build account's copy
+  // of the worker's tree, updated here with the files the agent has written.
+  const tree = await openTree(repoRoot);
+  const installCwd = tree.path(declared.installCwd);
+
   // The Node every command runs under, from the `node:` block.
   const nodeBlock = await readNodeBlock(repoRoot);
   if (!nodeBlock.ok) {
@@ -674,8 +595,8 @@ export async function runVerify(args: {
   }
   const nodeChoice = await chooseVerifyNode(
     nodeBlock.node,
-    nodeBlock.node ? await runningNodeVersion(declared.installCwd) : undefined,
-    (manager, version) => managerHasVersion(manager, version, declared.installCwd),
+    nodeBlock.node ? await runningNodeVersion(installCwd) : undefined,
+    (manager, version) => managerHasVersion(manager, version, installCwd),
   );
   if (!nodeChoice.ok) return withSetupFolder(nodeChoice.result, repoRoot, declared.installCwd);
   const underNode = (bin: string, args: string[]) => wrapForNode(nodeChoice, bin, args);
@@ -694,19 +615,19 @@ export async function runVerify(args: {
     // `resolveDeclaredPackageManager` sets `pm` whenever there is no install command.
     const runner = await choosePackageManagerRunner({ ...declared, pm: pm! }, async (bin) => {
       const probe = underNode(bin, ['--version']);
-      const res = await spawnAndCollect(probe.bin, probe.args, declared.installCwd, 30_000);
+      const res = await runCommand(probe.bin, probe.args, installCwd, 30_000);
       return res.kind === 'ok' && res.exitCode === 0;
     });
     if (!runner.ok) return withSetupFolder(runner.result, repoRoot, declared.installCwd);
     const { bin, prefix } = runner;
-    const probed = await probePackageManagerVersion(underNode(bin, prefix), [bin, ...prefix].join(' '), declared.installCwd);
+    const probed = await probePackageManagerVersion(underNode(bin, prefix), [bin, ...prefix].join(' '), installCwd);
     const yarnMajor = pm === 'yarn' ? majorOf(declared.version) ?? majorOf(probed) : undefined;
     installBin = bin;
     installArgs = [...prefix, ...installArgsFor(pm!, yarnMajor)];
     installLabel = [bin, ...installArgs].join(' ');
   }
   const wrappedInstall = underNode(installBin, installArgs);
-  const install = await spawnAndCollect(wrappedInstall.bin, wrappedInstall.args, declared.installCwd, INSTALL_TIMEOUT_MS, signal);
+  const install = await runCommand(wrappedInstall.bin, wrappedInstall.args, installCwd, INSTALL_TIMEOUT_MS, signal);
   if (install.kind === 'cancelled') return { ok: false, phase: 'install', classifiedError: 'cancelled' };
   if (install.kind === 'timeout') {
     return { ok: false, phase: 'install', classifiedError: 'install_timeout', hint: 'Dependency install exceeded the time budget.' };
@@ -720,7 +641,7 @@ export async function runVerify(args: {
       phase: 'install',
       classifiedError: 'install_failed',
       hint: `\`${installLabel}\` exited ${install.exitCode}. The repo may pin a package manager or Node version this environment lacks.`,
-      stderrTail: tailLines(install.stderr || install.stdout, 40),
+      stderrTail: tree.toSourceText(tailLines(install.stderr || install.stdout, 40)),
     };
   }
 
@@ -732,7 +653,7 @@ export async function runVerify(args: {
 
   // 3. Run in order; first failure wins.
   for (const c of commands) {
-    const res = await spawnAndCollect(c.bin, c.args, repoRoot, CMD_TIMEOUT_MS, signal);
+    const res = await runCommand(c.bin, c.args, tree.root, CMD_TIMEOUT_MS, signal);
     if (res.kind === 'cancelled') return { ok: false, phase: c.phase, classifiedError: 'cancelled' };
     if (res.kind === 'timeout') {
       return { ok: false, phase: c.phase, classifiedError: 'timeout', hint: `\`${c.label}\` exceeded the time budget.` };
@@ -746,7 +667,7 @@ export async function runVerify(args: {
         phase: c.phase,
         classifiedError: `${c.phase}_failed`,
         hint: `\`${c.label}\` exited ${res.exitCode}. Read the errors below, fix the offending files, then verify again.`,
-        stderrTail: tailLines(`${res.stdout}\n${res.stderr}`, 60),
+        stderrTail: tree.toSourceText(tailLines(`${res.stdout}\n${res.stderr}`, 60)),
       };
     }
   }

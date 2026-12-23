@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use tokio::sync::Mutex;
 
 use crate::agent_docs::{
@@ -26,11 +26,11 @@ use crate::agent_docs::{
     ProjectDocSummary, WorkspaceSummary,
 };
 use crate::auth::{self, StoredAuth};
-use crate::convex_client::{ConvexHttpClient, ProjectSummary};
+use crate::convex_client::{ConvexHttpClient, ProjectState, ProjectSummary};
 use crate::daemon_status;
-use crate::folder_claims::{FolderClaim, FolderClaims};
+use crate::folder_links::{FolderLinks, Live, Removal, Unlisted, Wanted};
+use crate::folder_removal::{self, Removed};
 use crate::locks::lock_recover;
-use crate::serializer;
 use crate::session;
 use crate::sync_engine::SyncEngine;
 use crate::watcher::{self, EngineRoutes, RootWatcher, CANARY_INTERVAL};
@@ -126,6 +126,43 @@ pub struct SyncHooks {
     pub on_auth_gone: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// A file that is missing for less than this can be a save or a move.
+const DELETE_AFTER: Duration = Duration::from_secs(10);
+/// Send a set at this age even if more items are still being deleted.
+const DELETE_BY: Duration = Duration::from_secs(60);
+/// The server accepts 1,000 items.
+const MAX_DELETES: usize = 1000;
+
+/// Items whose folder or file is gone, and for how long.
+#[derive(Default)]
+struct MissingItems {
+    projects: Vec<(String, Duration)>,
+    /// `(project ID, frame ID)`.
+    frames: Vec<((String, String), Duration)>,
+}
+
+impl MissingItems {
+    /// The set to send, or `None` while items are still going missing.
+    #[allow(clippy::type_complexity)]
+    fn ready(self) -> Option<(Vec<String>, Vec<(String, String)>)> {
+        let ages = || {
+            let projects = self.projects.iter().map(|(_, age)| *age);
+            projects.chain(self.frames.iter().map(|(_, age)| *age))
+        };
+        let (newest, oldest) = (ages().min()?, ages().max()?);
+        if newest < DELETE_AFTER && oldest < DELETE_BY {
+            return None;
+        }
+        fn old_enough<T>(items: Vec<(T, Duration)>, most: usize) -> Vec<T> {
+            let old = items.into_iter().filter(|(_, age)| *age >= DELETE_AFTER);
+            old.map(|(item, _)| item).take(most).collect()
+        }
+        let projects = old_enough(self.projects, MAX_DELETES);
+        let frames = old_enough(self.frames, MAX_DELETES - projects.len());
+        Some((projects, frames))
+    }
+}
+
 #[derive(Default)]
 pub struct SyncDaemon {
     inner: Mutex<Inner>,
@@ -137,6 +174,8 @@ pub struct SyncDaemon {
     /// reconcile and held for the life of the process, so a second sync
     /// process cannot become another writer to the same folders.
     sync_lock: std::sync::Mutex<Option<crate::sync_lock::SyncLock>>,
+    /// The claim on the sync folder itself, and which folder it is.
+    folder_lock: std::sync::Mutex<Option<(PathBuf, Option<crate::sync_lock::SyncLock>)>>,
     hooks: OnceLock<SyncHooks>,
 }
 
@@ -184,6 +223,13 @@ struct Inner {
     /// Without this, `added_projects` cannot tell "already syncing" from
     /// "recorded as current but has no engine", and the second case is never
     /// retried.
+    /// Projects whose folder is gone, and when that was first seen.
+    missing_folders: HashMap<String, Instant>,
+    /// The ID of the set of deletes that is being sent, by workspace. It stays
+    /// the same until the server answers.
+    delete_batches: HashMap<String, String>,
+    /// Projects in Trash whose files could not be removed, and when to try again.
+    removal_failures: HashMap<String, EngineFailure>,
     engine_failures: HashMap<String, EngineFailure>,
     /// Epoch-millis timestamp of the most recent successful sync —
     /// either the background discovery loop's `reconcile_projects` or
@@ -608,6 +654,9 @@ impl SyncDaemon {
         // session or sync folder must get a fresh, immediate attempt rather
         // than sitting out a stale 15-minute wait against a different account.
         g.engine_failures.clear();
+        g.removal_failures.clear();
+        g.missing_folders.clear();
+        g.delete_batches.clear();
         // Reset the loading flags so the next sign-in starts in
         // "Loading projects…" state rather than flashing an empty list.
         g.projects_loaded = false;
@@ -754,17 +803,9 @@ impl SyncDaemon {
             }
             g.engines.clone()
         };
-        // Off the health loop entirely, and off the async workers:
-        // `rescan_disk` is blocking disk I/O, one per project, 119 of them on
-        // this machine. Awaiting that inline would stall the loop that writes
-        // the heartbeat, which is how a healthy daemon started reporting
-        // itself wedged. Restarts are rare; a restart storm is the case that
-        // must not take the health signal down with it.
-        tokio::task::spawn_blocking(move || {
-            for engine in engines {
-                engine.rescan_disk();
-            }
-        });
+        for engine in engines {
+            engine.check_files();
+        }
     }
 
     /// Spawn one sync engine + watcher per accessible project under `folder`.
@@ -801,10 +842,16 @@ impl SyncDaemon {
         // `projects_error` reports what went wrong, and leaving `startup`
         // mid-flight would make a failure read as a hang.
         g.startup = daemon_status::StartupPhase::Ready;
-        g.projects_error = result
-            .as_ref()
-            .err()
-            .map(|e| format!("{e:#}"));
+        let error = result.as_ref().err().map(|e| format!("{e:#}"));
+        // This runs every few seconds, so log a problem once, when it starts.
+        match &error {
+            Some(now) if g.projects_error.as_ref() != Some(now) => {
+                tracing::warn!("sync cannot update its projects: {now}");
+            }
+            None if g.projects_error.is_some() => tracing::info!("sync is working again"),
+            _ => {}
+        }
+        g.projects_error = error;
         if result.is_ok() {
             g.last_sync_at_ms = Some(now_epoch_ms());
         }
@@ -859,46 +906,14 @@ impl SyncDaemon {
             }
         }
 
-        // Force-push any project whose recent flushes failed (local doc ahead
-        // of the cloud, e.g. a burst append that was dropped). Gated on
-        // `flush_failures > 0` so a healthy project's "Sync now" doesn't append
-        // a redundant full-state blob to the update log every click. Failures
-        // are logged rather than fatal: one stuck project shouldn't block the
-        // rest.
-        let proj_engines: Vec<Arc<SyncEngine>> = {
+        // Check every project's files now. This also sends edits again that the
+        // server has not had yet.
+        let projects: Vec<Arc<SyncEngine>> = {
             let g = self.inner.lock().await;
             g.engines.clone()
         };
-        let proj_engines_for_rescan = proj_engines.clone();
-        for eng in proj_engines {
-            if eng.flush_failures() > 0 {
-                // Pull before pushing. The loop above pulls only the *workspace*
-                // engines, so until now "Sync now" uploaded a project's whole
-                // local doc without ever refreshing it — and the project poll
-                // backs off to `POLL_MAX_MS`, or `PARK_POLL_MS` once parked, so
-                // that doc could be stale. `push_full_state` refuses an
-                // unhydrated doc anyway; pulling first is what lets a project
-                // that simply hadn't caught up succeed instead of being refused.
-                if let Err(err) = eng.pull_now().await {
-                    tracing::warn!(
-                        "sync_now: project engine {} pull failed: {err:#}",
-                        eng.project_id
-                    );
-                }
-                if let Err(err) = eng.push_full_state().await {
-                    tracing::warn!(
-                        "sync_now: project engine {} full-state push failed: {err:#}",
-                        eng.project_id
-                    );
-                }
-            }
-        }
-
-        // Re-ingest from disk unconditionally. If the watcher had stopped, the
-        // 20s rescan backstop would get there eventually, but the user clicked
-        // a button, so they should see their edits land now.
-        for eng in proj_engines_for_rescan {
-            eng.rescan_disk();
+        for eng in projects {
+            eng.check_files();
         }
 
         self.inner.lock().await.last_sync_at_ms = Some(now_epoch_ms());
@@ -914,6 +929,13 @@ impl SyncDaemon {
         match slot.as_mut() {
             Some(lock) => lock.record(Some(folder)),
             None => *slot = Some(crate::sync_lock::try_acquire(Some(folder))?),
+        }
+        // Another installation, with its own settings, can use the same folder.
+        // A missing folder has nothing to lock, and is reported below.
+        let mut held = lock_recover(&self.folder_lock);
+        if held.as_ref().is_none_or(|(path, _)| path != folder) && folder.is_dir() {
+            *held = None;
+            *held = Some((folder.to_path_buf(), crate::sync_lock::try_acquire_folder(folder)?));
         }
         Ok(())
     }
@@ -931,7 +953,6 @@ impl SyncDaemon {
             folder_epoch,
             auth,
             current_statuses,
-            current_workspaces,
             current_ws_engine_ids,
             engine_project_ids,
             engine_failures,
@@ -949,23 +970,25 @@ impl SyncDaemon {
             // not the engine started; see `added_projects` below.
             let engine_ids: HashSet<String> =
                 g.engines.iter().map(|e| e.project_id.clone()).collect();
-            // `g.workspaces` carries a slug for every materialised workspace,
-            // including empty ones that have no `ProjectStatus` row, so we can
-            // resolve `workspace_id → slug` when archiving a removed workspace's
-            // folder below.
             (
                 folder,
                 folder_epoch,
                 auth,
                 g.projects.clone(),
-                g.workspaces.clone(),
                 ws_ids,
                 engine_ids,
                 g.engine_failures.clone(),
             )
         };
-        std::fs::create_dir_all(&folder)
-            .with_context(|| format!("creating {}", folder.display()))?;
+        // Whoever chose the folder created it. If it is gone, it was moved or
+        // its drive is not connected, and an empty copy must not replace it.
+        if !folder.is_dir() {
+            bail!(
+                "Statecraft cannot find your sync folder, {}. Syncing is paused. Put the \
+                 folder back or choose another one.",
+                folder.display()
+            );
+        }
 
         let client = ConvexHttpClient::new(auth.deployment_url.clone())
             .with_token(&auth.token)
@@ -1008,22 +1031,55 @@ impl SyncDaemon {
         let session_id = session::load_or_create()
             .context("loading daemon session id")?;
 
-        // Idempotent setup: layout migration + sync-root docs. `write_if_changed`
-        // and the migration's existence checks make these no-ops when there's
-        // nothing to do, so running every reconcile is cheap.
-        let known_project_slugs: HashSet<String> =
-            fetched.iter().map(|p| p.slug.clone()).collect();
-        let workspace_slug_by_project: HashMap<String, String> = fetched
-            .iter()
-            .map(|p| (p.slug.clone(), p.workspace_slug.clone()))
-            .collect();
-        if let Err(err) = migrate_flat_layout(
-            &folder,
-            &known_project_slugs,
-            &workspace_slug_by_project,
-        ) {
-            tracing::warn!("layout migration failed (continuing): {err:#}");
-        }
+        let server_id = match client.server_id().await {
+            Ok(id) => id,
+            Err(err) => {
+                if is_auth_expired(&err) {
+                    let _ = auth::mark_expired();
+                    self.mark_auth_expired().await;
+                }
+                return Err(err).context("reading the server's ID");
+            }
+        };
+        // Projects that have a folder here and are not in the list. The list alone
+        // is not a reason to remove anything, so ask about each one. If that
+        // fails, every link and file stays.
+        let listed: HashSet<String> = fetched.iter().map(|p| p.id.clone()).collect();
+        let unlisted = FolderLinks::open(&folder, &server_id)?.unlisted(&listed);
+        let ids: Vec<String> = unlisted.iter().map(|u| u.project_id.clone()).collect();
+        let (unlisted, trashed_ids): (Vec<(Unlisted, ProjectState)>, HashSet<String>) =
+            match client.project_states(&ids).await {
+                Ok(states) => {
+                    let found: Vec<_> = unlisted.into_iter().zip(states).collect();
+                    let keep = found
+                        .iter()
+                        .filter(|(_, s)| matches!(s, ProjectState::Trash | ProjectState::Live))
+                        .map(|(u, _)| u.project_id.clone())
+                        .collect();
+                    (found, keep)
+                }
+                Err(err) => {
+                    tracing::warn!("asking about projects that are not listed failed: {err:#}");
+                    (Vec::new(), ids.into_iter().collect())
+                }
+            };
+        let live = Live {
+            trashed_ids,
+            workspace_ids: fetched_ws.iter().map(|w| w.id.clone()).collect(),
+            project_ids: fetched.iter().map(|p| p.id.clone()).collect(),
+            project_slugs: fetched
+                .iter()
+                .map(|p| (p.workspace_id.clone(), p.slug.clone()))
+                .collect(),
+        };
+        // Fails, and so pauses syncing, when the folder was replaced or emptied.
+        let workspace_folders: HashMap<String, PathBuf> = {
+            let wanted: Vec<(&str, &str)> =
+                fetched_ws.iter().map(|w| (w.id.as_str(), w.slug.as_str())).collect();
+            let nothing_runs = current_ws_engine_ids.is_empty() && engine_project_ids.is_empty();
+            FolderLinks::open(&folder, &server_id)?.link_workspaces(&wanted, &live, nothing_runs)?
+        };
+
         // AGENTS.md is fetched from the Convex deployment so prompt edits
         // land on the next reconcile without a tray rebuild; falls back to
         // embedded on any fetch failure.
@@ -1100,41 +1156,6 @@ impl SyncDaemon {
             .cloned()
             .collect();
 
-        // Slug lookups for the archive step below. Projects carry both their
-        // own slug and their workspace's; workspaces (incl. empty ones) come
-        // from the snapshot of `g.workspaces`.
-        let project_slugs_by_id: HashMap<String, (String, String, String)> = current_statuses
-            .iter()
-            .map(|s| {
-                (
-                    s.id.clone(),
-                    (s.workspace_id.clone(), s.workspace_slug.clone(), s.slug.clone()),
-                )
-            })
-            .collect();
-        let ws_slug_by_id: HashMap<String, String> = current_workspaces
-            .iter()
-            .map(|w| (w.id.clone(), w.slug.clone()))
-            .collect();
-
-        // Defensive: if a (non-error) fetch comes back completely empty while
-        // we previously had at least one project or workspace, treat it as an
-        // anomaly and suppress archiving for this tick. Engines still stop as
-        // before; folders stay put until a confirmed non-empty reconcile.
-        // Archiving is non-destructive, so this is belt-and-suspenders on top
-        // of the error early-returns above.
-        let archive_suppressed = fetched.is_empty()
-            && fetched_workspaces.is_empty()
-            && (!current_statuses.is_empty() || !current_ws_engine_ids.is_empty());
-        if archive_suppressed && (!removed_project_ids.is_empty() || !removed_ws_ids.is_empty()) {
-            tracing::warn!(
-                "reconcile: fetch returned zero projects and zero workspaces while \
-                 {} projects / {} ws engines were live — suppressing archive this tick",
-                current_statuses.len(),
-                current_ws_engine_ids.len(),
-            );
-        }
-
         tracing::info!(
             "reconcile: fetched {} projects in {} workspaces; current {} projects in {} workspaces; \
              add {} projects, add {} workspaces, remove {} projects, remove {} workspaces",
@@ -1204,182 +1225,61 @@ impl SyncDaemon {
             engine.stop().await;
         }
 
-        // --- Archive phase --------------------------------------------------
-        // Now that engines are stopped (no flush can race the move), relocate
-        // the on-disk folders of anything the user deleted or lost access to
-        // into `_archived/`. Best-effort: a failure here is logged but never
-        // aborts the reconcile. Skipped entirely on the empty-fetch anomaly.
-        if !archive_suppressed {
-            // Whole removed workspaces are archived as a unit, since their
-            // folder carries `_design-systems` and any child projects, so we
-            // skip per-project archiving for projects whose workspace is also
-            // going.
-            for ws_id in &removed_ws_ids {
-                if let Some(ws_slug) = ws_slug_by_id.get(ws_id) {
-                    match serializer::archive_folder(&folder, Path::new(ws_slug)) {
-                        Ok(Some(dest)) => tracing::info!(
-                            "reconcile: archived workspace {ws_slug} → {}",
-                            dest.display()
-                        ),
-                        Ok(None) => {}
-                        Err(err) => tracing::warn!(
-                            "reconcile: archiving workspace {ws_slug} failed: {err:#}"
-                        ),
-                    }
-                }
-            }
-            for proj_id in &removed_project_ids {
-                let Some((ws_id, ws_slug, proj_slug)) = project_slugs_by_id.get(proj_id) else {
-                    continue;
-                };
-                // The parent workspace folder was already archived as a unit.
-                if removed_ws_ids.contains(ws_id) {
-                    continue;
-                }
-                let rel = Path::new(ws_slug).join(proj_slug);
-                match serializer::archive_folder(&folder, &rel) {
-                    Ok(Some(dest)) => tracing::info!(
-                        "reconcile: archived project {ws_slug}/{proj_slug} → {}",
-                        dest.display()
-                    ),
-                    Ok(None) => {}
-                    Err(err) => tracing::warn!(
-                        "reconcile: archiving project {ws_slug}/{proj_slug} failed: {err:#}"
-                    ),
-                }
-            }
+        // Nothing syncs these folders now. The folder of a project that this
+        // account cannot open stays, and so does the folder of a workspace.
+        if let Err(err) = self.remove_unlisted(&client, &folder, &server_id, unlisted).await {
+            tracing::warn!("removing the files of deleted projects failed: {err:#}");
         }
 
-        // --- Reslug phase ---------------------------------------------------
-        // A project whose id is unchanged but whose slug changed (its name went
-        // from the onboarding default to a real one; see `projects.ts`
-        // `update`, slug-follows-name-until-real) must have its on-disk folder
-        // moved to match, or it would keep syncing to the stale
-        // `untitled-project*` folder. Stop the engine first (flush, no move
-        // race), move `<ws>/<old_slug>` → `<ws>/<new_slug>`, then restart at the
-        // new path. Scoped to project-slug changes within the same workspace; a
-        // workspace rename (ws_slug change) is a separate, broader move.
-        let reslugged: Vec<(&ProjectSummary, String)> = fetched
-            .iter()
-            .filter_map(|p| {
-                let (_ws_id, old_ws_slug, old_slug) = project_slugs_by_id.get(&p.id)?;
-                if *old_ws_slug == p.workspace_slug && *old_slug != p.slug {
-                    Some((p, old_slug.clone()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut reslug_engines: Vec<Arc<SyncEngine>> = Vec::new();
-        if !reslugged.is_empty() {
-            // Pull the stale engines out + unroute under the lock, then move
-            // folders and restart outside it (mirrors removal/archive ordering:
-            // never await while holding the lock).
-            let to_move: Vec<(Arc<SyncEngine>, &ProjectSummary, String)> = {
-                let mut g = self.inner.lock().await;
-                let mut out = Vec::new();
-                for (p, old_slug) in &reslugged {
-                    if let Some(pos) = g.engines.iter().position(|e| e.project_id == p.id) {
-                        let engine = g.engines.remove(pos);
-                        lock_recover(&g.routes).remove(&engine.project_folder);
-                        out.push((engine, *p, old_slug.clone()));
-                    }
-                }
-                out
-            };
-            for (engine, p, old_slug) in to_move {
-                let old_folder = engine.project_folder.clone();
-                engine.stop().await;
-                let new_folder = folder.join(&p.workspace_slug).join(&p.slug);
-                // Move the folder; on failure fall back to the old folder so
-                // the project keeps syncing (its folder name just stays stale)
-                // rather than being torn down, since we already stopped and
-                // unrouted it.
-                let (target, moved) = match serializer::move_project_folder(&old_folder, &new_folder)
-                {
-                    Ok(()) => {
-                        tracing::info!(
-                            "reconcile: moved reslugged project {} folder {} → {}",
-                            p.id,
-                            old_slug,
-                            p.slug,
-                        );
-                        (new_folder, true)
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            "reconcile: moving reslugged project {} folder {} → {} failed: \
-                             {err:#} — keeping it on the old folder for now",
-                            p.id,
-                            old_slug,
-                            p.slug,
-                        );
-                        (old_folder, false)
-                    }
-                };
-                match SyncEngine::start(p.id.clone(), target, client.clone(), session_id.clone())
-                    .await
-                {
-                    Ok(eng) => {
-                        if moved {
-                            tracing::info!(
-                                "reconcile: restarted engine for reslugged project {}",
-                                p.slug
-                            );
-                        }
-                        reslug_engines.push(eng);
-                    }
-                    Err(err) => tracing::warn!(
-                        "reconcile: engine restart failed for reslugged {}: {err:#}",
-                        p.slug
-                    ),
-                }
-            }
-        }
+        // Fails if the sync folder or its marker went a moment ago.
+        let missing = self.send_local_deletes(&client, &folder, &server_id, &fetched).await?;
 
-        // --- History resets ---------------------------------------------------
-        // An engine whose project history was reset on the server (for example
-        // by a framework rebase) holds content from before the reset and has
-        // stopped syncing it (`SyncEngine::needs_restart`). Restart each on its
-        // own folder: a fresh engine rebuilds its doc from the current history
-        // and rewrites the folder from it. Same lock discipline as the reslug
-        // restart above: pull out under the lock, stop and start outside it.
-        let reset_engines: Vec<Arc<SyncEngine>> = {
-            let mut g = self.inner.lock().await;
-            let mut out = Vec::new();
-            let mut i = 0;
-            while i < g.engines.len() {
-                if g.engines[i].needs_restart() {
-                    let engine = g.engines.remove(i);
-                    lock_recover(&g.routes).remove(&engine.project_folder);
-                    out.push(engine);
-                } else {
-                    i += 1;
-                }
-            }
-            out
+        // --- Restart phase ----------------------------------------------------
+        // Stop the engines that need a fresh start, so the project phase below
+        // links and starts them again:
+        //
+        // - the project was renamed, and its folder may follow the new name
+        // - the sync folder was chosen again, so the project has no link to it
+        // - the folder is gone from its place, because it was moved or deleted
+        // - the project's history was reset on the server (for example by a
+        //   framework rebase), so the engine holds content from before it
+        let unlinked: HashSet<String> = {
+            let links = FolderLinks::open(&folder, &server_id)?;
+            fetched
+                .iter()
+                .filter(|p| !missing.contains(&p.id) && links.needs_link(&p.id, &p.slug))
+                .map(|p| p.id.clone())
+                .collect()
         };
-        for engine in reset_engines {
-            let pid = engine.project_id.clone();
-            let project_folder = engine.project_folder.clone();
-            engine.stop().await;
-            match SyncEngine::start(pid.clone(), project_folder, client.clone(), session_id.clone())
-                .await
-            {
-                Ok(eng) => {
-                    tracing::info!(
-                        "reconcile: restarted engine for project {pid} after its history was reset"
-                    );
-                    reslug_engines.push(eng);
-                }
-                // Dropped from the pool: the next reconcile sees the project as
-                // new and starts it again.
-                Err(err) => tracing::warn!(
-                    "reconcile: restarting engine for project {pid} after a history reset \
-                     failed: {err:#}"
-                ),
+        let to_restart: Vec<Arc<SyncEngine>> = {
+            let mut g = self.inner.lock().await;
+            let (restart, keep): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut g.engines).into_iter().partition(|e| {
+                    e.needs_restart()
+                        || unlinked.contains(&e.project_id)
+                        || (!e.project_folder.is_dir() && !missing.contains(&e.project_id))
+                });
+            g.engines = keep;
+            // The sync folder is known to be in place here.
+            for e in &g.engines {
+                e.write_after_pause();
             }
+            for e in &restart {
+                lock_recover(&g.routes).remove(&e.project_folder);
+            }
+            restart
+        };
+        let restart_ids: HashSet<String> =
+            to_restart.iter().map(|e| e.project_id.clone()).collect();
+        for engine in to_restart {
+            tracing::info!("reconcile: restarting sync for project {}", engine.project_id);
+            engine.stop().await;
         }
+        let added_projects: Vec<&ProjectSummary> = fetched
+            .iter()
+            .filter(|p| restart_ids.contains(&p.id) || added_projects.iter().any(|a| a.id == p.id))
+            .filter(|p| !missing.contains(&p.id))
+            .collect();
 
         // --- Additions phase A: workspaces ----------------------------------
         // Design-system sync, and with it `WorkspaceFolderWatcher`, the only
@@ -1391,11 +1291,7 @@ impl SyncDaemon {
         // every time, because this used to run after every project engine had
         // started, one at a time (issue #265).
         //
-        // What has to stay ahead of it, and does: `migrate_flat_layout` (it
-        // moves `_workspace/<ws>/design-systems` into `<ws>/_design-systems`,
-        // which is this engine's `ds_folder`), and the removal/archive phase
-        // (`archive_folder` moves the whole `<ws>/` directory, and an engine
-        // started on a folder about to be archived would recreate it).
+        // `link_workspaces` has to stay ahead of it: it names the folder.
         //
         // Keep track of which workspace ids we just started so the AGENTS.md
         // regen step below can find them in `added_ws_engines` as well as the
@@ -1403,7 +1299,7 @@ impl SyncDaemon {
         let mut added_ws_engines: Vec<Arc<WorkspaceSyncEngine>> = Vec::new();
         let mut added_ws_watchers: Vec<WorkspaceFolderWatcher> = Vec::new();
         for (ws_id, ws_slug, _ws_name) in &added_workspaces {
-            let workspace_folder = folder.join(ws_slug);
+            let Some(workspace_folder) = workspace_folders.get(ws_id) else { continue };
             let ds_folder = workspace_folder.join("_design-systems");
             match WorkspaceSyncEngine::start(
                 ws_id.clone(),
@@ -1424,10 +1320,11 @@ impl SyncDaemon {
                         added_ws_engines.push(eng);
                         added_ws_watchers.push(w);
                     }
-                    Err(err) => tracing::warn!(
-                        "ws watcher failed for {}: {err:#}",
-                        ds_folder.display()
-                    ),
+                    Err(err) => {
+                        tracing::warn!("ws watcher failed for {}: {err:#}", ds_folder.display());
+                        // Nothing holds this engine, so stop its loops here.
+                        eng.stop().await;
+                    }
                 },
                 Err(err) => tracing::warn!("ws engine failed for {ws_slug}: {err:#}"),
             }
@@ -1478,47 +1375,24 @@ impl SyncDaemon {
         // Spawn new project engines. The single root watcher (started in the
         // commit section once a folder is known) picks them up via the shared
         // routing map, with no per-project OS watch to start here (#189).
-        // Defense-in-depth: refuse to start two engines on the same sync folder
-        // (`<ws>/<slug>`). Convex de-dupes slugs at create, so this shouldn't
-        // happen, but a duplicate slug reaching us would otherwise silently
-        // overwrite one project's folder via the shared routes map. Seed from
-        // the engines that survived the removal phase (and the just-restarted
-        // reslug engines, which aren't back in the pool yet) so an added project
-        // can't clobber a live one either; the first claimant of a folder wins.
-        let mut claims = FolderClaims::new();
-        {
-            let g = self.inner.lock().await;
-            for e in &g.engines {
-                claims.seed(e.project_folder.clone(), e.project_id.clone());
-            }
-        }
-        for e in &reslug_engines {
-            claims.seed(e.project_folder.clone(), e.project_id.clone());
-        }
-        // Two passes, and the split matters. Pass 1 claims folders
-        // synchronously in the fetched order, so first-claimant-wins stays
-        // deterministic; pass 2 starts the engines concurrently. Doing both in
-        // one loop would make which project wins a folder collision depend on
-        // scheduling.
+        // Folders are linked first, in the order the server lists the projects,
+        // and the engines then start at the same time.
+        let project_folders = {
+            let wanted: Vec<Wanted<'_>> = added_projects
+                .iter()
+                .map(|p| Wanted {
+                    project_id: &p.id,
+                    workspace_id: &p.workspace_id,
+                    workspace_slug: &p.workspace_slug,
+                    slug: &p.slug,
+                })
+                .collect();
+            FolderLinks::open(&folder, &server_id)?.link_projects(&wanted, Some(&live))?
+        };
         let mut to_start: Vec<(&ProjectSummary, PathBuf)> =
             Vec::with_capacity(added_projects.len());
         for p in &added_projects {
-            let project_folder = match claims.claim(&folder, &p.workspace_slug, &p.slug, &p.id) {
-                FolderClaim::Available(f) => f,
-                FolderClaim::Collision { folder: clash, owner_project_id } => {
-                    tracing::error!(
-                        "reconcile: project {} ({}/{}) maps to the same sync folder as \
-                         already-synced project {} at {} — refusing to start a second \
-                         engine; this project will NOT sync until its slug is unique",
-                        p.id,
-                        p.workspace_slug,
-                        p.slug,
-                        owner_project_id,
-                        clash.display(),
-                    );
-                    continue;
-                }
-            };
+            let Some(project_folder) = project_folders.get(&p.id).cloned() else { continue };
             // Component-editing projects (issue #164) carry one fact the Y.Doc
             // doesn't: which repo file their frames answer to. The serializer
             // only ever sees the document, so `_component.json` is written from
@@ -1599,10 +1473,6 @@ impl SyncDaemon {
         // don't care, but a stable order keeps boot logs and shutdown
         // comparable between runs.
         added_engines.sort_by(|a, b| a.project_id.cmp(&b.project_id));
-
-        // Restarted reslug engines join the commit section's routing + pool
-        // merge alongside freshly-added ones (and its logout-abort teardown).
-        added_engines.extend(reslug_engines);
 
         // Merge added engines into Inner and rebuild the project-status list
         // from the fetched snapshot. We also capture the
@@ -1748,6 +1618,9 @@ impl SyncDaemon {
                 // wants its workspace-level doc). For existing workspaces,
                 // only regen when project membership changed.
                 !current_ws_engine_ids.contains(*id)
+                    || fetched
+                        .iter()
+                        .any(|p| p.workspace_id == **id && restart_ids.contains(&p.id))
                     || current_projs_by_ws.get(*id) != fetched_projs_by_ws.get(*id)
             })
             .cloned()
@@ -1764,12 +1637,21 @@ impl SyncDaemon {
         // on project-set membership), which left every new Vue project marked
         // React in AGENTS.md permanently — the exact failure the marker exists
         // to prevent.
+        let all_project_folders: HashMap<String, PathBuf> = {
+            let g = self.inner.lock().await;
+            g.engines.iter().map(|e| (e.project_id.clone(), e.project_folder.clone())).collect()
+        };
         let mut projects_by_workspace: HashMap<String, Vec<ProjectDocSummary>> = HashMap::new();
         for s in &statuses {
             projects_by_workspace
                 .entry(s.workspace_id.clone())
                 .or_default()
                 .push(ProjectDocSummary {
+                    folder: folder_in_workspace(
+                        all_project_folders.get(&s.id),
+                        workspace_folders.get(&s.workspace_id),
+                        &s.slug,
+                    ),
                     slug: s.slug.clone(),
                     name: s.name.clone(),
                     framework: s.framework.clone(),
@@ -1805,7 +1687,7 @@ impl SyncDaemon {
                     .unwrap_or_default(),
             };
             let md = workspace_agents_md(&summary);
-            let workspace_folder = folder.join(ws_slug);
+            let Some(workspace_folder) = workspace_folders.get(ws_id) else { continue };
             if let Err(err) = write_if_changed(&workspace_folder.join("AGENTS.md"), &md) {
                 tracing::warn!(
                     "writing workspace AGENTS.md for {} failed: {err:#}",
@@ -1815,6 +1697,183 @@ impl SyncDaemon {
         }
 
         Ok(())
+    }
+
+    /// Move projects and frames to Trash when a person deleted their folders and
+    /// files. Returns the projects whose folder is gone. Nothing may link or
+    /// start them in this pass, because that would make the folder again.
+    async fn send_local_deletes(
+        &self,
+        client: &ConvexHttpClient,
+        root: &Path,
+        server_id: &str,
+        listed: &[ProjectSummary],
+    ) -> Result<HashSet<String>> {
+        let ids: HashSet<String> = listed.iter().map(|p| p.id.clone()).collect();
+        let missing = FolderLinks::open(root, server_id)?.missing(&ids);
+        // By workspace: how long each project and frame has been missing.
+        let mut sets: HashMap<String, MissingItems> = HashMap::new();
+        let engines = {
+            let mut g = self.inner.lock().await;
+            g.missing_folders.retain(|id, _| missing.contains(id));
+            for p in listed {
+                if missing.contains(&p.id) {
+                    let since = *g.missing_folders.entry(p.id.clone()).or_insert_with(Instant::now);
+                    let set = sets.entry(p.workspace_id.clone()).or_default();
+                    set.projects.push((p.id.clone(), since.elapsed()));
+                }
+            }
+            let engines: HashMap<String, Arc<SyncEngine>> =
+                g.engines.iter().map(|e| (e.project_id.clone(), Arc::clone(e))).collect();
+            for p in listed.iter().filter(|p| !missing.contains(&p.id)) {
+                let Some(engine) = engines.get(&p.id) else { continue };
+                for (frame, age) in engine.missing_frames() {
+                    let set = sets.entry(p.workspace_id.clone()).or_default();
+                    set.frames.push(((p.id.clone(), frame), age));
+                }
+            }
+            // The next set in a workspace with nothing missing is a new one.
+            g.delete_batches.retain(|ws, _| sets.contains_key(ws));
+            engines
+        };
+        for (workspace, set) in sets {
+            let Some((projects, frames)) = set.ready() else { continue };
+            let batch = {
+                let mut g = self.inner.lock().await;
+                let new = || uuid::Uuid::new_v4().to_string();
+                g.delete_batches.entry(workspace.clone()).or_insert_with(new).clone()
+            };
+            // The checks above are only true while the sync folder is in place.
+            FolderLinks::open(root, server_id)?;
+            let reply = match client.delete_items(&batch, &workspace, &projects, &frames).await {
+                Ok(reply) => reply,
+                Err(err) => {
+                    tracing::warn!("sending deletes failed, and sync will try again: {err:#}");
+                    continue;
+                }
+            };
+            self.inner.lock().await.delete_batches.remove(&workspace);
+            tracing::info!(
+                "folders or files were deleted: {} project(s) and {} frame(s) are in Trash",
+                reply.projects.len(),
+                reply.frames.len()
+            );
+            // Items that an earlier copy of this set did not have go in the next
+            // set. Items that the server refused come back.
+            let projects: Vec<String> = projects
+                .into_iter()
+                .filter(|id| !reply.repeated || reply.projects.contains(id))
+                .collect();
+            FolderLinks::open(root, server_id)?.set_removal(&projects, Removal::Done)?;
+            let stopped: Vec<Arc<SyncEngine>> = {
+                let mut g = self.inner.lock().await;
+                let (stop, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut g.engines)
+                    .into_iter()
+                    .partition(|e| projects.contains(&e.project_id));
+                g.engines = keep;
+                for e in &stop {
+                    lock_recover(&g.routes).remove(&e.project_folder);
+                }
+                stop
+            };
+            for engine in stopped {
+                engine.stop().await;
+            }
+            let mut by_project: HashMap<String, Vec<String>> = HashMap::new();
+            for item in frames {
+                if !reply.repeated || reply.frames.contains(&item) {
+                    by_project.entry(item.0).or_default().push(item.1);
+                }
+            }
+            for (project, frames) in by_project {
+                let vector = reply.state_vectors.get(&project).map(Vec::as_slice);
+                if let Some(engine) = engines.get(&project) {
+                    engine.settle_missing(&frames, vector).await?;
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Remove the files of projects in Trash and of projects deleted for good.
+    async fn remove_unlisted(
+        &self,
+        client: &ConvexHttpClient,
+        root: &Path,
+        server_id: &str,
+        unlisted: Vec<(Unlisted, ProjectState)>,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let todo: Vec<(Unlisted, ProjectState)> = {
+            let mut g = self.inner.lock().await;
+            g.removal_failures.retain(|id, _| unlisted.iter().any(|(u, _)| u.project_id == *id));
+            unlisted
+                .into_iter()
+                .filter(|(u, state)| {
+                    matches!(state, ProjectState::Trash | ProjectState::Deleted(_))
+                        && u.removal != Some(Removal::Done)
+                        && g.removal_failures.get(&u.project_id).is_none_or(|f| now >= f.retry_after)
+                        // A folder that is still in use is done on the next pass.
+                        && !g.engines.iter().any(|e| e.project_id == u.project_id)
+                })
+                .collect()
+        };
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<String> = todo.iter().map(|(u, _)| u.project_id.clone()).collect();
+        FolderLinks::open(root, server_id)?.set_removal(&ids, Removal::Started)?;
+
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut queued = todo.into_iter();
+        let mut done = Vec::new();
+        loop {
+            while tasks.len() < PROJECT_START_CONCURRENCY {
+                let Some((u, state)) = queued.next() else { break };
+                let client = client.clone();
+                tasks.spawn(async move {
+                    let result = match &state {
+                        ProjectState::Deleted(vector) => {
+                            folder_removal::remove_deleted(&u.folder, vector.as_deref())
+                        }
+                        _ => folder_removal::remove_trashed(&client, &u.project_id, &u.folder).await,
+                    };
+                    (u, state, result)
+                });
+            }
+            let (u, state, result) = match tasks.join_next().await {
+                Some(Ok(answer)) => answer,
+                Some(Err(err)) => {
+                    tracing::warn!("removing a project's files stopped: {err}");
+                    continue;
+                }
+                None => break,
+            };
+            let (id, at) = (&u.project_id, u.folder.display());
+            let again = match &result {
+                Ok(Removed::All) => {
+                    tracing::info!("project {id} was deleted. Its files were removed from {at}");
+                    false
+                }
+                Ok(Removed::Left(files)) => {
+                    tracing::warn!("project {id} was deleted. These stay in {at}: {files:?}");
+                    // Nothing can be sent to a project that was deleted for good.
+                    state == ProjectState::Trash
+                }
+                Err(err) => {
+                    tracing::warn!("project {id} was deleted. Its files stay in {at}: {err:#}");
+                    true
+                }
+            };
+            if again {
+                let mut g = self.inner.lock().await;
+                let next = EngineFailure::next(g.removal_failures.get(id));
+                g.removal_failures.insert(id.clone(), next);
+            } else {
+                done.push(u.project_id);
+            }
+        }
+        FolderLinks::open(root, server_id)?.set_removal(&done, Removal::Done)
     }
 
     /// Long-lived background task that periodically calls `reconcile_projects`
@@ -1902,97 +1961,20 @@ fn is_auth_expired(err: &anyhow::Error) -> bool {
     crate::convex_client::is_session_gone(err)
 }
 
-/// Pre-workspace-segment installs laid projects out flat under `<root>/<slug>/`
-/// and design systems under `<root>/_workspace/<ws-slug>/design-systems/`. Lift
-/// both into the nested layout (`<root>/<ws-slug>/<slug>/` and
-/// `<root>/<ws-slug>/_design-systems/`) in place. Idempotent: the loops skip
-/// anything that's already in its new home or whose destination exists.
-fn migrate_flat_layout(
-    folder: &std::path::Path,
-    known_project_slugs: &HashSet<String>,
-    workspace_slug_by_project: &HashMap<String, String>,
-) -> Result<()> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        if !entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
-            continue;
-        }
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        // `_archived/` holds folders we relocated when their project/workspace
-        // was deleted, never a live project slug, so leave it untouched.
-        if name == "_archived" {
-            continue;
-        }
-        if !known_project_slugs.contains(&name) {
-            continue;
-        }
-        let Some(ws_slug) = workspace_slug_by_project.get(&name) else { continue };
-        let src = folder.join(&name);
-        let dest_dir = folder.join(ws_slug);
-        let dest = dest_dir.join(&name);
-        if dest.exists() {
-            continue;
-        }
-        if let Err(err) = std::fs::create_dir_all(&dest_dir) {
-            tracing::warn!("migrate: create {} failed: {err:#}", dest_dir.display());
-            continue;
-        }
-        match std::fs::rename(&src, &dest) {
-            Ok(()) => tracing::info!(
-                "migrate: moved {} → {}",
-                src.display(),
-                dest.display()
-            ),
-            Err(err) => tracing::warn!(
-                "migrate: rename {} → {} failed: {err:#}",
-                src.display(),
-                dest.display()
-            ),
-        }
+/// Where a project is, seen from its workspace's folder. Usually just a name.
+fn folder_in_workspace(
+    project: Option<&PathBuf>,
+    workspace: Option<&PathBuf>,
+    slug: &str,
+) -> String {
+    let (Some(project), Some(workspace)) = (project, workspace) else { return slug.to_string() };
+    if let Ok(rel) = project.strip_prefix(workspace) {
+        return rel.display().to_string();
     }
-
-    // Design systems: `_workspace/<ws-slug>/design-systems/` → `<ws-slug>/_design-systems/`.
-    let old_root = folder.join("_workspace");
-    if old_root.is_dir() {
-        if let Ok(ws_entries) = std::fs::read_dir(&old_root) {
-            for ws_entry in ws_entries.flatten() {
-                if !ws_entry.file_type().ok().is_some_and(|ft| ft.is_dir()) {
-                    continue;
-                }
-                let Some(ws_slug) = ws_entry.file_name().to_str().map(str::to_owned) else { continue };
-                let src = old_root.join(&ws_slug).join("design-systems");
-                if !src.is_dir() {
-                    continue;
-                }
-                let dest_parent = folder.join(&ws_slug);
-                let dest = dest_parent.join("_design-systems");
-                if dest.exists() {
-                    continue;
-                }
-                if let Err(err) = std::fs::create_dir_all(&dest_parent) {
-                    tracing::warn!("migrate: create {} failed: {err:#}", dest_parent.display());
-                    continue;
-                }
-                match std::fs::rename(&src, &dest) {
-                    Ok(()) => tracing::info!(
-                        "migrate: moved {} → {}",
-                        src.display(),
-                        dest.display()
-                    ),
-                    Err(err) => tracing::warn!(
-                        "migrate: rename {} → {} failed: {err:#}",
-                        src.display(),
-                        dest.display()
-                    ),
-                }
-                let _ = std::fs::remove_dir(old_root.join(&ws_slug));
-            }
-        }
-        let _ = std::fs::remove_dir(&old_root);
+    match workspace.parent().and_then(|root| project.strip_prefix(root).ok()) {
+        Some(rel) => format!("../{}", rel.display()),
+        None => project.display().to_string(),
     }
-    Ok(())
 }
 
 fn now_epoch_ms() -> f64 {

@@ -5,7 +5,7 @@ import { internalMutation, internalQuery, mutation, query } from './_generated/s
 import type { MutationCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
-import { requireServiceToken, normalizeBearer, peekServiceToken } from './serviceTokens';
+import { peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { assertFigmaAccess } from './lib/figmaAccess';
 import { readDesignSystemBody } from './lib/designSystemBodies';
@@ -27,12 +27,14 @@ import {
   listRunTurns,
   listWorkspaceRuns,
   patchRun,
+  requireProjectInRunWorkspace,
   requireRunOfKind,
   type RunOf,
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
+import { getLiveProject } from './lib/liveProject';
 
 // A Figma import is a `runs` row with `kind: 'figmaImport'`. This module is its
 // public facade: the editor's and the worker's `api.figmaImports.*` paths are
@@ -305,6 +307,7 @@ async function mintFigmaProject(
     shareSlug,
     source: 'figma-import',
   });
+  // includes-trash: the row was just made or is being seeded.
   const seedRow = await ctx.db.get(projectId);
   if (seedRow) await insertSeedSnapshotRow(ctx, seedRow, '', `agent:${run._id}`);
   return projectId;
@@ -370,7 +373,7 @@ export const update = mutation({
     }),
   },
   handler: async (ctx, { serviceToken, runId, patch }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
 
     if (patch.status !== undefined) {
@@ -399,7 +402,10 @@ export const update = mutation({
     if (patch.status !== undefined) merged.status = patch.status;
     if (patch.currentPhase !== undefined) merged.currentPhase = patch.currentPhase;
     if (patch.lastError !== undefined) merged.lastError = patch.lastError;
-    if (patch.projectId !== undefined) merged.projectId = patch.projectId;
+    if (patch.projectId !== undefined) {
+      await requireProjectInRunWorkspace(ctx, row, patch.projectId);
+      merged.projectId = patch.projectId;
+    }
     if (patch.figmaFileName !== undefined) merged.figmaFileName = patch.figmaFileName;
     if (patch.figmaScopeName !== undefined) merged.figmaScopeName = patch.figmaScopeName;
     if (patch.frames !== undefined) merged.frames = patch.frames;
@@ -411,11 +417,7 @@ export const update = mutation({
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
@@ -439,11 +441,7 @@ export const getDsForRun = query({
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await getRunOfKind(ctx, runId, KIND);
     if (!row) return { ...VANISHED_RUN_STATUS };
     return { status: row.status };
@@ -464,11 +462,7 @@ export const getRunStatus = query({
 export const getLastTurnIndex = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    const resolved = await peekServiceToken(ctx, normalizeBearer(serviceToken));
-    if (!resolved) throwAppError('TOKEN_INVALID', { hint: 'unknown' });
-    if (!resolved.scopes.includes('journey:run')) {
-      throwAppError('TOKEN_INVALID', { hint: 'missing-scope:journey:run' });
-    }
+    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
     if (!(await getRunOfKind(ctx, runId, KIND))) return -1;
     return lastRunTurnIndex(ctx, runId);
   },
@@ -484,7 +478,7 @@ export const appendTurn = mutation({
     kind: v.union(v.literal('message'), v.literal('tool_use'), v.literal('tool_result'), v.literal('phase')),
   },
   handler: async (ctx, args) => {
-    await requireServiceToken(ctx, normalizeBearer(args.serviceToken), 'journey:run');
+    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
     await requireRunOfKind(ctx, args.runId, KIND);
     await appendRunTurn(ctx, args.runId, {
       turnIndex: args.turnIndex,
@@ -503,10 +497,10 @@ export const appendTurn = mutation({
 export const seedYjsForRun = mutation({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) throwAppError('PRECONDITION', { resource: 'figma-import', hint: 'no-project-yet' });
-    const project = await ctx.db.get(run.projectId);
+    const project = await getLiveProject(ctx, run.projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     if (await hasYjsRows(ctx, project._id)) return { seeded: false };
     await insertSeedSnapshotRow(ctx, project, '', `agent:${runId}`);
@@ -517,7 +511,7 @@ export const seedYjsForRun = mutation({
 export const appendYjsUpdate = mutation({
   args: { serviceToken: v.string(), runId: runIdArg, bytes: v.bytes() },
   handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) throwAppError('PRECONDITION', { resource: 'figma-import', hint: 'no-project-yet' });
     await appendYjsRow(ctx, {
@@ -532,7 +526,7 @@ export const appendYjsUpdate = mutation({
 export const flushProjectBody = mutation({
   args: { serviceToken: v.string(), runId: runIdArg, body: v.string() },
   handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireServiceToken(ctx, normalizeBearer(serviceToken), 'journey:run');
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const run = await requireRunOfKind(ctx, runId, KIND);
     if (!run.projectId) return { flushed: false };
     await ctx.db.patch(run.projectId, { ...summarizeBody(body), updatedAt: Date.now() });

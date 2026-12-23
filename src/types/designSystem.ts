@@ -252,7 +252,7 @@ export interface DesignSystemAdapter {
      * the loaded bundle. Slots between `ThemeWrapper` (YAML providers) and
      * `LiveProvider` (rendered JSX) so the engineer's `<ThemeProvider>` /
      * `<QueryClientProvider>` / route mocks etc. wrap every state's preview.
-     * Primarily used by `kind: live` design systems where the daemon bakes
+     * Primarily used by live design systems where the daemon bakes
      * the engineer's wrapper file into the bundle as a named export, but any
      * source kind that exports `frameComponent` from its module will pick it
      * up automatically.

@@ -20,7 +20,7 @@ use semver::Version;
 use serde::Deserialize;
 
 use crate::convex_client::{ConvexHttpClient, DesignSystemStatus};
-use crate::serializer::atomic_write;
+use crate::serializer::write_in_folder;
 use crate::state_validator::{ErrorClass, StateError};
 
 /// Version this binary was compiled at. Sent implicitly via fallback logic:
@@ -47,7 +47,7 @@ pub fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
     if current.as_deref() == Some(content) {
         return Ok(false);
     }
-    atomic_write(path, content.as_bytes())
+    write_in_folder(path, content.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(true)
 }
@@ -154,6 +154,9 @@ pub struct WorkspaceSummary<'a> {
 
 #[derive(Clone)]
 pub struct ProjectDocSummary {
+    /// The project's folder, seen from the workspace folder. Not always the
+    /// slug: a name that was in use gets a number.
+    pub folder: String,
     pub slug: String,
     pub name: String,
     /// `"react"` or `"vue"`. Drives the state-file extension the recipes
@@ -205,7 +208,12 @@ this file **before** assuming a YAML edit took effect.\n");
         out.push_str("\n## Projects in this folder\n\n");
         for p in &ws.projects {
             let framework = if p.framework == "vue" { " *(Vue)*" } else { "" };
-            let _ = writeln!(out, "- `{}/` — {}{}", p.slug, p.name, framework);
+            let reference = if p.folder == p.slug {
+                String::new()
+            } else {
+                format!(" (in commands: `{}/{}`)", ws.slug, p.slug)
+            };
+            let _ = writeln!(out, "- `{}/` — {}{}{}", p.folder, p.name, framework, reference);
         }
     }
 
@@ -224,10 +232,13 @@ transition's `id` (not its `label`, which is display text and is not unique).\n\
 - **Reorder states:** edit the array order in `<project>/states/_order.json`.\n\
 - **Swap design system for a project:** change `designSystemId` in \
 `<project>/project.json` to another DS id from this workspace.\n\
-- **Import a new design system from a local repo:** run \
-`statecraft live register --repo-root . --framework <react|vue> --slug <slug> --entry <path> --workspace ");
+- **Import a new design system from a local repo:** if you have \
+Statecraft's tools (`statecraft mcp`), call `start_design_system_import` and \
+follow the steps it gives. The user reviews the import and presses Publish in \
+Statecraft. Without the tools, write `statecraft.yaml` and run \
+`statecraft design-system add . --manifest statecraft.yaml --workspace ");
     out.push_str(ws.slug);
-    out.push_str("` from the user's codebase. The daemon then continuously \
+    out.push_str("` from there. The daemon then continuously \
 rebuilds and publishes the bundle on every save; **check \
 `_design-systems/_status.md` to confirm the first build succeeded** \
 (install/bundle errors won't appear in your shell output). If you can't work \
@@ -238,17 +249,20 @@ import start --folder . --workspace ");
 user's Anthropic tokens and takes minutes, so reach for it only when the direct route \
 won't do.\n\
 - **Scaffold from the terminal:** `statecraft workspace`, \
-`statecraft project`, and `statecraft design-system` each carry \
-`create` / `list` / `rename` / `rm` verbs so you don't have to bounce \
-out to the web editor to spin up scratch space.\n\
+`statecraft project` and `statecraft design-system` each have `create`, \
+`list` and `rm` commands, so there is no need to open the web editor for \
+scratch space. To rename, use `workspace rename`, `design-system rename` or \
+`project update --name`. `project rm` moves a project to Trash. \
+`project trash` lists the projects in Trash, and `project restore <id>` \
+brings one back.\n\
 - **Check a project renders:** `<project>/_status.md` carries the static \
 check (parse + unresolved names) and is rewritten after every save. For \
 \"does it actually mount?\", run `statecraft project check ");
     out.push_str(ws.slug);
     out.push_str("/<project>` — it renders every state \
-headlessly against the locally built bundle. `statecraft project status \
---wait` is a different question: it blocks for a *fresh* report, so on a \
-project nobody is editing it waits until it times out.\n\
+headlessly against the locally built bundle. `statecraft project errors \
+<project>` shows the errors already stored from saves, browsers and agent \
+runs, without running a check.\n\
 \n\
 See [`../AGENTS.md`](../AGENTS.md) for the full file-layout, state source \
 rules, reserved-attribute reference, and the rest of the CLI.\n");
@@ -270,7 +284,7 @@ struct DsDoc {
     source: Option<serde_yaml::Value>,
     /// Bare-import names the bundle exposes (`Button`, `Card`, …). Auto-
     /// populated by the daemon's first-build scope-detect pass for
-    /// `kind: live` rows; hand-authored for everything else. Used for
+    /// live rows; hand-authored for everything else. Used for
     /// catalog-completeness detection: when scope is non-empty but
     /// `components[]` is empty, the editor's palette has nothing to
     /// render even though the bundle works in templates.
@@ -294,25 +308,12 @@ struct DsDoc {
 
 impl DsDoc {
     /// True when the design system is a live (continuously-published)
-    /// source. Accepts the `live: true` shorthand and the `kind: live` form.
-    /// Used by the status renderer to tailor the "unchecked" message for live
-    /// design systems, where unchecked means "daemon hasn't built a bundle
-    /// yet" rather than "validator hasn't run".
+    /// source, by the rule in [`crate::live_source::source_kind`]. Used by the
+    /// status renderer to tailor the "unchecked" message for live design
+    /// systems, where unchecked means "daemon hasn't built a bundle yet"
+    /// rather than "validator hasn't run".
     fn is_live_source(&self) -> bool {
-        let Some(source) = self.source.as_ref() else {
-            return false;
-        };
-        if let Some(live) = source.get("live").and_then(|v| v.as_bool()) {
-            if live {
-                return true;
-            }
-        }
-        if let Some(kind) = source.get("kind").and_then(|v| v.as_str()) {
-            if kind == "live" {
-                return true;
-            }
-        }
-        false
+        self.source.as_ref().is_some_and(|s| crate::live_source::source_kind(s) == "live")
     }
 }
 
@@ -770,7 +771,7 @@ When you edit a `<slug>.yaml`, Statecraft re-runs validation ~3 seconds \
 after the save and rewrites this file. If the new status is **FAIL**, \
 your edit was saved but the canvas won't render it — fix per the hint \
 below, re-save, wait for this file to flip back to OK.\n\n\
-For `kind: live` design systems, this file also surfaces \"last \
+For live design systems, this file also surfaces \"last \
 published\" (the most recent successful bundle upload) and \
 build-failure errors. A failed build leaves the previously-published \
 bundle live, so collaborators keep rendering it while you fix the \
@@ -994,7 +995,7 @@ noticed that nothing else will tell you.\n",
             }
         }
 
-        // `kind: live` rows additionally carry a `publishedBundle`
+        // live rows additionally carry a `publishedBundle`
         // metadata blob updated by the daemon on every successful build.
         // Surface it as a "last published" line so the engineer can see at
         // a glance whether their save actually reached Convex or whether
@@ -1164,8 +1165,7 @@ canvas renders correctly without a frame wrapper.",
                 out,
                 "\n**Fix:** open `_design-systems/{}.yaml` and add a `components:` block. \
                  Each entry needs `label`, `tagName`, `category`, `snippet`, and an \
-                 optional `props` schema. See `_reference.md` for the schema and the \
-                 built-in design systems for examples (e.g. `_design-systems/shadcn.yaml`).",
+                 optional `props` schema. See `_reference.md` for the schema.",
                 slug,
             );
         }
@@ -1192,7 +1192,7 @@ canvas renders correctly without a frame wrapper.",
                     let _ = writeln!(
                         out,
                         "\nℹ **Bundle rotated by CI at {}.** A CI runner published a new bundle \
-for this slug (via `statecraft publish`). Your local daemon will publish again on \
+for this slug (via `statecraft design-system publish`). Your local daemon will publish again on \
 the next save (last-write-wins). If both your tray and CI are wired to the same \
 slug, coordinate with your team — one should usually be the canonical publisher.",
                         format_iso8601_utc(*observed_at),
@@ -1201,9 +1201,9 @@ slug, coordinate with your team — one should usually be the canonical publishe
                     let _ = writeln!(
                         out,
                         "\n⚠ **Another daemon is publishing this slug.** Last observed at {}. \
-Two daemons publishing the same `kind: live` design system race on every \
+Two daemons publishing the same live design system race on every \
 save — confirm only one machine is responsible for publishing, and use \
-`statecraft local rm --slug {} --workspace <ws>` on the other.",
+`statecraft design-system stop-building <workspace>/{}` on the other.",
                         format_iso8601_utc(*observed_at),
                         slug,
                     );
@@ -1270,9 +1270,11 @@ pub struct StateStatusItem {
 /// `ds_status_md`.
 pub fn state_status_md(
     items: &[StateStatusItem],
-    flush_failures: u64,
+    send_failures: u64,
+    notes: &[String],
     hydrated: bool,
     source_ext: &str,
+    project_id: Option<&str>,
 ) -> String {
     let mut out = String::from(GENERATED_HEADER);
     out.push_str(
@@ -1302,18 +1304,20 @@ describes both formats.\n",
         );
     }
 
-    // Sync-health banner. `flush_failures > 0` means the local doc has edits
-    // the daemon couldn't push to the cloud (the doc→cloud axis), so the file
-    // would otherwise look cleanly synced when it isn't. The daemon retries on
-    // its own; `project resync` is the manual escape hatch for a stuck push.
-    if flush_failures > 0 {
+    if send_failures > 0 {
+        let project = project_id.unwrap_or("<workspace>/<project>");
         let _ = write!(
             out,
-            "\n> ⚠️ **Sync degraded** — {flush_failures} consecutive failure(s) \
-pushing local edits to the cloud. Your work is saved on disk, but the cloud \
-copy is behind. The daemon is retrying automatically. If this persists, run \
-`statecraft project resync <workspace>/<project>`.\n",
+            "\n> ⚠️ **Edits not sent** — the last {send_failures} attempt(s) to send edits from \
+these files to the app failed. The edits are safe in the files, and sync keeps trying. To try \
+now, run `statecraft project resync {project}`.\n",
         );
+    }
+    if !notes.is_empty() {
+        out.push_str("\n## Sync messages\n\n");
+        for note in notes {
+            let _ = writeln!(out, "- {note}");
+        }
     }
 
     // The other direction, and it has to be said out loud rather than left to
@@ -1627,12 +1631,13 @@ mod tests {
     fn sync_root_documents_cli() {
         let md = sync_root_agents_md();
         // Agents in a synced folder need to know the CLI exists, especially
-        // the two ways to turn a repo into a Statecraft DS (`live register`
+        // the two ways to turn a repo into a Statecraft DS (`design-system add`
         // when you can read the build config out of the repo yourself,
         // `design-system import` when you can't) and the CRUD verbs
         // (`workspace` / `project` / `design-system`) so they don't bounce out
         // to the web editor to scaffold scratch space.
-        assert!(md.contains("statecraft live register"));
+        assert!(md.contains("statecraft design-system add <folder> --manifest"));
+        assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import"));
         assert!(md.contains("statecraft workspace"));
         // The "Creating a new DS" line should point at the CLI rather than
@@ -1685,11 +1690,13 @@ mod tests {
             ],
             projects: vec![
                 ProjectDocSummary {
+                    folder: "onboarding".into(),
                     slug: "onboarding".into(),
                     name: "Onboarding flow".into(),
                     framework: "react".into(),
                 },
                 ProjectDocSummary {
+                    folder: "checkout-2".into(),
                     slug: "checkout".into(),
                     name: "Checkout".into(),
                     framework: "vue".into(),
@@ -1704,12 +1711,13 @@ mod tests {
         // A Vue project is marked, and the add-a-state recipe names both
         // extensions — an agent handed `.jsx` prose writes a file the daemon
         // never adopts (issue: 4 July import feedback).
-        assert!(md.contains("`checkout/` — Checkout *(Vue)*"), "got {md}");
+        assert!(md.contains("`checkout-2/` — Checkout *(Vue)* (in commands: `acme/checkout`)"), "got {md}");
         assert!(md.contains("`onboarding/` — Onboarding flow\n"), "got {md}");
         assert!(md.contains("<slug>.vue"), "got {md}");
         assert!(!md.contains("Read-only"));
         // Both import recipes should be present and slug-interpolated.
-        assert!(md.contains("statecraft live register"));
+        assert!(md.contains("statecraft design-system add . --manifest statecraft.yaml --workspace acme"));
+        assert!(!md.contains("live register"), "the docs teach the new name");
         assert!(md.contains("statecraft design-system import start --folder ."));
         assert!(md.contains("--workspace acme"));
     }
@@ -1911,7 +1919,7 @@ components:
 
     #[test]
     fn ds_status_md_no_css_hint_fires_when_no_css_chunk_at_all() {
-        // `kind: live` row where Vite never emitted a CSS file (no css_hash
+        // live row where Vite never emitted a CSS file (no css_hash
         // present, no css_bytes set). Covers the legacy daemon path that
         // didn't upload an empty CSS blob.
         let ok_status = Some(mk_status(true, "daemon-watcher", "", 1_712_000_000_000.0));
@@ -2220,13 +2228,13 @@ components:
 
     #[test]
     fn state_status_md_empty_input() {
-        let md = state_status_md(&[], 0, true, "jsx");
+        let md = state_status_md(&[], 0, &[], true, "jsx", None);
         assert!(md.contains("GENERATED"));
         assert!(md.contains("No states in this project"));
     }
 
     #[test]
-    fn state_status_md_shows_degraded_banner_when_flush_failing() {
+    fn state_status_md_says_when_edits_are_not_sent() {
         let item = StateStatusItem {
             slug: "landing".into(),
             display_name: "landing".into(),
@@ -2237,13 +2245,14 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        // Healthy: no banner even though everything else renders.
-        assert!(!state_status_md(std::slice::from_ref(&item), 0, true, "jsx").contains("Sync degraded"));
-        // Degraded: banner appears and points at the recovery verb.
-        let md = state_status_md(&[item], 3, true, "jsx");
-        assert!(md.contains("Sync degraded"));
-        assert!(md.contains("3 consecutive failure(s)"));
-        assert!(md.contains("statecraft project resync"));
+        assert!(!state_status_md(std::slice::from_ref(&item), 0, &[], true, "jsx", None).contains("Edits not sent"));
+        let md = state_status_md(&[item], 3, &["A note".into()], true, "jsx", None);
+        assert!(md.contains("Edits not sent"));
+        assert!(md.contains("the last 3 attempt(s)"));
+        assert!(md.contains("## Sync messages\n\n- A note"));
+        assert!(md.contains("statecraft project resync <workspace>/<project>"));
+        let md = state_status_md(&[], 1, &[], true, "jsx", Some("abc123"));
+        assert!(md.contains("statecraft project resync abc123`"));
     }
 
     #[test]
@@ -2279,8 +2288,8 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        let md = state_status_md(&[ok_item, fail_item], 0, true, "jsx");
-        assert!(!md.contains("Sync degraded"));
+        let md = state_status_md(&[ok_item, fail_item], 0, &[], true, "jsx", None);
+        assert!(!md.contains("Edits not sent"));
         assert!(md.contains("## landing  (`states/landing.jsx`)"));
         assert!(md.contains("Status: **OK**"));
         assert!(md.contains("## checkout  (`states/checkout.jsx`)"));
@@ -2321,7 +2330,7 @@ components:
             }),
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx", None);
         assert!(md.contains("Status: **FAIL** — 2 issues"));
         assert!(md.contains("### unresolved-identifier"));
         assert!(md.contains("(static check (local build))"));
@@ -2354,7 +2363,7 @@ components:
             }),
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx", None);
         // Stale runtime errors are excluded from the issue count and the
         // body; only the footer note acknowledges them.
         assert!(md.contains("Status: **OK**"));
@@ -2374,7 +2383,7 @@ components:
             runtime_status: None,
             source_ext: "jsx",
         };
-        let md = state_status_md(&[item], 0, true, "jsx");
+        let md = state_status_md(&[item], 0, &[], true, "jsx", None);
         assert!(md.contains("No runtime report from a canvas"));
     }
 

@@ -1,12 +1,52 @@
-import { useEffect, useId, useRef, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { IconButton } from '../Button/Button'
 import { cx } from '../cx'
 import { space, type Length, type Space } from '../tokens'
 import s from './Modal.module.css'
 
+/** The open dialogs, newest last. Keys go to the newest only. */
+const open: { element: HTMLElement; close: () => void }[] = []
+
+const FOCUSABLE = 'a[href], button, input, select, textarea, iframe, [tabindex], [contenteditable="true"]'
+
+function tabStops(dialog: HTMLElement): HTMLElement[] {
+  return [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (el) => el.tabIndex >= 0 && !el.matches(':disabled') && el.getClientRects().length > 0,
+  )
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  const top = open[open.length - 1]
+  // A menu inside the dialog handles its own Escape.
+  if (!top || e.defaultPrevented) return
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    top.close()
+    return
+  }
+  if (e.key !== 'Tab') return
+  const at = document.activeElement
+  const inside = top.element.contains(at)
+  // Focus in a menu opened from the dialog, which is drawn outside it.
+  if (!inside && at !== document.body) return
+  const stops = tabStops(top.element)
+  if (stops.length === 0) {
+    e.preventDefault()
+    top.element.focus()
+    return
+  }
+  const first = stops[0]
+  const last = stops[stops.length - 1]
+  if (!inside || (e.shiftKey ? at === first || at === top.element : at === last)) {
+    e.preventDefault()
+    ;(e.shiftKey ? last : first).focus()
+  }
+}
+
 /**
  * Centred dialog with a header, Escape-to-close and click-scrim-to-close.
+ * Focus moves in, stays in while it is open, and goes back when it closes.
  * Portals to `document.body`; the tokens live on `:root`, so they resolve there.
  */
 export function Modal({
@@ -42,17 +82,29 @@ export function Modal({
   footer?: ReactNode
   children: ReactNode
 }) {
+  const dialogRef = useRef<HTMLElement>(null)
+  const [openedFrom] = useState(() => document.activeElement)
+  const close = useRef(() => {})
   useEffect(() => {
-    if (!dismissable) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation()
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
+    close.current = () => { if (dismissable) onClose() }
   }, [onClose, dismissable])
+
+  useEffect(() => {
+    const element = dialogRef.current
+    if (!element) return
+    const entry = { element, close: () => close.current() }
+    if (open.length === 0) window.addEventListener('keydown', onKeyDown)
+    open.push(entry)
+    // A field with autoFocus already has it.
+    if (!element.contains(document.activeElement)) element.focus()
+    return () => {
+      open.splice(open.indexOf(entry), 1)
+      if (open.length === 0) window.removeEventListener('keydown', onKeyDown)
+      const at = document.activeElement
+      const lost = !at || at === document.body
+      if (lost && openedFrom instanceof HTMLElement && openedFrom.isConnected) openedFrom.focus()
+    }
+  }, [openedFrom])
 
   const Dialog = onSubmit ? 'form' : 'div'
   const pressedScrim = useRef(false)
@@ -67,6 +119,8 @@ export function Modal({
       onClick={(e) => { if (dismissable && pressedScrim.current && e.target === e.currentTarget) onClose() }}
     >
       <Dialog
+        ref={dialogRef as never}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}

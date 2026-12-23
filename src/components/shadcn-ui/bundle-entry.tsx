@@ -2,7 +2,7 @@
 // `vite.shadcn-bundle.config.ts` into `public/builtin-bundles/shadcn.{js,css}`,
 // which is registered against the `shadcn` host slug in
 // `src/adapters/hostModules.tsx` (bundleUrl + bundleCssUrl) and referenced
-// from the YAML in `convex/builtin/shadcn.ts` via `source.host: shadcn`.
+// from design system YAML via `source.host: shadcn`.
 // Externals are React + the four shared runtime helpers (CVA, Slot, clsx,
 // tailwind-merge) — those resolve via the iframe importmap to singleton
 // instances. Everything else (Radix primitives, lucide icons, the

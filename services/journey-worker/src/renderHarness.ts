@@ -717,6 +717,11 @@ function loadBundleScopeOnce(
     pretendToBeVisual: true,
   });
   const realm = dom.window as unknown as Record<string, unknown>;
+  // JSDOM's window has no TextEncoder or TextDecoder, which browsers have.
+  // Bundles that read them from `globalThis`, such as protobuf's, stop
+  // loading without them. Node's own match the browser's.
+  realm.TextEncoder ??= TextEncoder;
+  realm.TextDecoder ??= TextDecoder;
 
   // Build a tiny module-resolution shim for the bundle's `import` statements.
   // Published kind:live bundles externalize `react` and `react-dom`; the

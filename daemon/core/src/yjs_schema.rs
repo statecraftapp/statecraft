@@ -9,20 +9,18 @@
 //!   snapshots      : Array<Map<...>>  (immutable; data as JSON-ish Any)
 //!   comments       : Array<Map<...>>
 //!   stickyNotes    : Array<Map<...>>
-//!   canvasElements : legacy Array<Map<id, x, y, width?, height?, code: Text,
-//!                    order>>. Free-floating "canvas elements" were unified
-//!                    into ordinary `states`; this array is only read by the
-//!                    one-time fold migration in `sync_engine.rs`.
+//!
+//! A frame can also have `listPosition`, `codeChangedAt`, `codeChangedBy` and
+//! `codeSource`. A frame in Trash has `deletedAt`, and `deletedBy` if known.
 
-use yrs::{Array, ArrayRef, Doc, GetString, Map, MapRef, Out, ReadTxn, TextRef, TransactionMut};
+use yrs::{ArrayRef, Doc, Map, MapRef, Out, ReadTxn, TextRef};
 
-pub const ORIGIN_LOCAL: &[u8] = b"sc-local";
 pub const ORIGIN_REMOTE: &[u8] = b"sc-remote";
-pub const ORIGIN_SEED: &[u8] = b"sc-seed";
 
 pub fn get_meta(doc: &Doc) -> MapRef {
     doc.get_or_insert_map("meta")
 }
+/// Every frame, with those in Trash. See [`in_trash`].
 pub fn get_states(doc: &Doc) -> ArrayRef {
     doc.get_or_insert_array("states")
 }
@@ -38,21 +36,17 @@ pub fn get_comments(doc: &Doc) -> ArrayRef {
 pub fn get_sticky_notes(doc: &Doc) -> ArrayRef {
     doc.get_or_insert_array("stickyNotes")
 }
-/// Convert the `code` child of a state Map to a String. Returns empty string
-/// if the field is missing or not a Text.
-pub fn state_code_string<T: ReadTxn>(tx: &T, state_map: &MapRef) -> String {
-    match state_map.get(tx, "code") {
-        Some(Out::YText(text)) => text.get_string(tx),
-        _ => String::new(),
-    }
-}
-
 /// Get the `Y.Text` inside a state Map, if present.
 pub fn state_code_text<T: ReadTxn>(tx: &T, state_map: &MapRef) -> Option<TextRef> {
     match state_map.get(tx, "code") {
         Some(Out::YText(text)) => Some(text),
         _ => None,
     }
+}
+
+/// A deleted frame stays in the document until it is deleted for good.
+pub fn in_trash<T: ReadTxn>(tx: &T, frame: &MapRef) -> bool {
+    frame.get(tx, "deletedAt").is_some()
 }
 
 /// Read a string key off a Map (missing → empty).
@@ -92,37 +86,4 @@ pub fn map_number<T: ReadTxn>(tx: &T, map: &MapRef, key: &str, default: f64) -> 
         Some(Out::Any(yrs::Any::BigInt(i))) => i as f64,
         _ => default,
     }
-}
-
-/// Find the index of the state whose `id` matches.
-pub fn find_state_index<T: ReadTxn>(tx: &T, states: &ArrayRef, state_id: &str) -> Option<u32> {
-    for i in 0..states.len(tx) {
-        let Some(Out::YMap(m)) = states.get(tx, i) else { continue };
-        if map_string(tx, &m, "id") == state_id {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Iterate every state map with an index.
-pub fn each_state_map<T: ReadTxn, F: FnMut(u32, MapRef)>(
-    tx: &T,
-    states: &ArrayRef,
-    mut f: F,
-) {
-    for i in 0..states.len(tx) {
-        if let Some(Out::YMap(m)) = states.get(tx, i) {
-            f(i, m);
-        }
-    }
-}
-
-/* ---- setters ---- */
-
-pub fn set_map_string(tx: &mut TransactionMut, map: &MapRef, key: &str, value: &str) {
-    map.insert(tx, key, value.to_string());
-}
-pub fn set_map_number(tx: &mut TransactionMut, map: &MapRef, key: &str, value: f64) {
-    map.insert(tx, key, value);
 }

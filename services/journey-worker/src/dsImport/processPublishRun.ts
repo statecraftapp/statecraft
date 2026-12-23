@@ -16,14 +16,15 @@
 // both queues; see services/journey-worker/src/index.ts.
 //
 // The real publish itself is a child `statecraft publish` (no flags, real
-// publish) invoked via spawnAndCollect. Same SIGTERM-grace +
+// publish) invoked via `runPublish`. Same SIGTERM-grace +
 // cancel-signal plumbing as bundlerRunner, so a user-clicked cancel
 // during publish lands cleanly within ~5s.
 
-import { spawn } from 'node:child_process';
-import { buildChildEnv } from '../childEnv.js';
+import { openTree } from '../buildHost/index.js';
+import { runPublish } from './publishCommand.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { resolveInside, writeInside } from '../pathInside.js';
 import { log } from '../log.js';
 import type { ClaimedDsRun, ConvexClientWrapper } from '../convexClient.js';
 import {
@@ -42,7 +43,6 @@ import {
   LocalFolderMissingError,
   folderPathNotRecorded,
   localBuildDir,
-  dsRunStatusReader,
   removeLocalBuildDirIfEnded,
   localFolderPathFor,
   localPublishRoot,
@@ -60,13 +60,12 @@ const BIN = process.env.STATECRAFT_BIN ?? 'statecraft';
 // because the agent iterates; publish is a single shot.
 const PUBLISH_TIMEOUT_MS = 30 * 60 * 1000;
 
-const SIGTERM_GRACE_MS = 5_000;
-
 export async function processPublishRun(
   client: ConvexClientWrapper,
   serviceToken: string,
   folderRelayUrl: string | null,
   run: ClaimedDsRun,
+  readRunStatus: (runId: string) => Promise<string | null>,
 ): Promise<void> {
   log.info('ds-publish: claimed run', {
     runId: run._id,
@@ -114,7 +113,7 @@ export async function processPublishRun(
   if (localPath) {
     try {
       cloneDir = await resolveLocalFolder(localPath);
-      buildDir = await localBuildDir(workerCacheDir(), run._id, dsRunStatusReader(client, serviceToken));
+      buildDir = await localBuildDir(workerCacheDir(), run._id, readRunStatus);
     } catch (err) {
       await failTerminal(
         err instanceof Error ? err.message : String(err),
@@ -248,7 +247,7 @@ export async function processPublishRun(
       // is in a package folder, as it is in most monorepos.
       const manifestRel =
         run.prReviewManifestPath === undefined ? 'statecraft.yaml' : checkoutRelativePath(run.prReviewManifestPath);
-      const repoManifest = manifestRel === null ? null : path.join(cloneDir, manifestRel);
+      const repoManifest = manifestRel === null ? null : resolveInside(cloneDir, manifestRel);
       try {
         if (repoManifest === null) throw new Error('outside the checkout');
         await fs.access(repoManifest);
@@ -263,8 +262,9 @@ export async function processPublishRun(
         manifestPath,
       });
     } else {
-      manifestPath = path.join(buildDir ?? cloneDir, '_statecraft_publish.yaml');
-      dsYamlPath = path.join(buildDir ?? cloneDir, '_dsyaml.yaml');
+      const outDir = buildDir ?? cloneDir;
+      manifestPath = path.join(outDir, '_statecraft_publish.yaml');
+      dsYamlPath = path.join(outDir, '_dsyaml.yaml');
       const statecraftYaml = run.generatedManifest?.statecraftYaml;
       const dsYaml = run.generatedManifest?.dsYaml;
       if (!statecraftYaml || !dsYaml) {
@@ -274,15 +274,17 @@ export async function processPublishRun(
         );
         return;
       }
-      await fs.writeFile(manifestPath, statecraftYaml, 'utf8');
-      await fs.writeFile(dsYamlPath, dsYaml, 'utf8');
+      await writeInside(outDir, '_statecraft_publish.yaml', statecraftYaml);
+      await writeInside(outDir, '_dsyaml.yaml', dsYaml);
     }
 
     // -- Spawn the real `statecraft publish` --------------------------------
     let localScratch: string | undefined;
+    // The folder the build runs in, with the manifest files written above.
+    const tree = await openTree(cloneDir);
     const args = buildPublishArgs(
-      manifestPath,
-      dsYamlPath,
+      tree.path(manifestPath),
+      dsYamlPath && tree.path(dsYamlPath),
       prepared.slug,
       run.proposedConfig ?? {},
     );
@@ -305,7 +307,10 @@ export async function processPublishRun(
       args,
     });
 
-    const result = await spawnAndCollect(BIN, args, cloneDir, minted.token, {
+    const result = await runPublish({
+      args,
+      cwd: tree.root,
+      token: minted.token,
       timeoutMs: PUBLISH_TIMEOUT_MS,
     });
     if (localScratch) await ignoreLocalScratch(cloneDir, localScratch).catch(() => false);
@@ -440,108 +445,6 @@ function buildPublishArgs(
   }
   if (config.skipInstall === true) args.push('--skip-install');
   return args;
-}
-
-export type SpawnOutcome =
-  | { kind: 'ok'; exitCode: number; stdout: string; stderr: string }
-  | { kind: 'timeout'; stdout: string; stderr: string }
-  | { kind: 'spawn_failed'; message: string };
-
-export function spawnAndCollect(
-  bin: string,
-  args: string[],
-  cwd: string,
-  token: string,
-  opts: { timeoutMs: number },
-): Promise<SpawnOutcome> {
-  return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-    let timedOut = false;
-
-    const child = spawn(bin, args, {
-      cwd,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      // Token via env, never argv: keeps it off /proc/<pid>/cmdline
-      // which is world-readable. Inherit PATH + a few others so node /
-      // pnpm / yarn / npm resolve in the worker container.
-      //
-      // VITE_CONVEX_URL pins the CLI to the same deployment the worker is
-      // talking to. The worker reads its deployment from `CONVEX_URL`, but
-      // `statecraft publish` resolves the target from `VITE_CONVEX_URL` and
-      // otherwise falls back to the binary's compiled-in DEFAULT_CONVEX_URL
-      // (prod). Without this, a dev worker mints the publish token + the
-      // pre-created DS row in dev Convex, then the spawned CLI hits prod,
-      // where neither exists, and fails with "token isn't valid, or design
-      // system doesn't exist". (In prod the baked-in default happens to
-      // match, which is why this only bites locally.)
-      // Only the publish token, which is bound to this one design system.
-      // The build runs the repository's own code; see childEnv.ts.
-      env: buildChildEnv({
-        STATECRAFT_TOKEN: token,
-        STATECRAFT_NON_INTERACTIVE: '1',
-        VITE_CONVEX_URL: process.env.VITE_CONVEX_URL ?? process.env.CONVEX_URL ?? '',
-      }),
-      // Detached so we can SIGTERM the process group on timeout.
-      detached: true,
-    });
-
-    const killGroup = (signal: NodeJS.Signals) => {
-      if (!child.pid) return;
-      try {
-        process.kill(-child.pid, signal);
-      } catch {
-        // Group already gone.
-      }
-    };
-
-    let killGraceTimer: NodeJS.Timeout | null = null;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      timedOut = true;
-      killGroup('SIGTERM');
-      killGraceTimer = setTimeout(() => {
-        if (!settled) killGroup('SIGKILL');
-      }, SIGTERM_GRACE_MS);
-    }, opts.timeoutMs);
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-
-    child.on('error', (err: Error) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (killGraceTimer) clearTimeout(killGraceTimer);
-      resolve({
-        kind: 'spawn_failed',
-        message: err.message,
-      });
-    });
-
-    child.on('close', (code: number | null) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (killGraceTimer) clearTimeout(killGraceTimer);
-      if (timedOut) {
-        resolve({ kind: 'timeout', stdout, stderr });
-      } else {
-        resolve({
-          kind: 'ok',
-          exitCode: code ?? -1,
-          stdout,
-          stderr,
-        });
-      }
-    });
-  });
 }
 
 export function pickLastJsonLine(stdout: string): unknown | null {

@@ -30,7 +30,11 @@ export function buildExportSystemPrompt(opts: {
   // agent hunting for N files by guesswork, and what makes "one edit, not
   // several" checkable — the singular clause below already fights the
   // flattening artifacts, and this extends the same instinct across files.
-  const setClause = opts.componentSet?.components.length
+  const setClause = opts.componentSet?.components.length === 1
+    ? ` THIS RUN COVERS ONE COMPONENT from ${opts.componentSet.dsName}: ` +
+      `${opts.componentSet.components[0].name} (${opts.componentSet.components[0].sourcePath || 'source file not recorded'}). ` +
+      'Change that file. Do not change other components unless the frames ask for it.'
+    : opts.componentSet?.components.length
     ? ` THIS RUN COVERS SEVERAL COMPONENTS AT ONCE, all from ${opts.componentSet.dsName}: ` +
       `${opts.componentSet.components.map((c) => `${c.name} (${c.sourcePath || 'source file not recorded'})`).join(', ')}. ` +
       'They were edited together and land together, as ONE change — frames are grouped by component, ' +

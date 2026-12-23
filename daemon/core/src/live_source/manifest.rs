@@ -1897,17 +1897,7 @@ fn native_build_options(
     };
     let config_file = match build.bundler_config.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(file) => Some(existing("bundlerConfig", file)?),
-        // webpack, Rspack, Rollup, tsup and tsdown find their config only from
-        // their command lines, and Statecraft does not guess the file name.
-        None if matches!(
-            choice,
-            BundlerChoice::Webpack
-                | BundlerChoice::Rspack
-                | BundlerChoice::Rollup
-                | BundlerChoice::Tsup
-                | BundlerChoice::Tsdown
-        ) =>
-        {
+        None if choice.needs_config_file() => {
             return Err(ManifestError::BundlerConfigRequired {
                 path: manifest_path.to_path_buf(),
                 bundler: choice.as_str().to_string(),
@@ -2130,16 +2120,15 @@ fn parse_install(
 /// [`IMPORT_SEED_PREAMBLE_MARKERS`] so `eject` recognises + rewrites it
 /// when an engineer switches the DS to the CI-publish flow.
 pub const IMPORT_SEED_PREAMBLE: &str = "\
-# Local design system. Continuously rebuilt from your repo on every save.
+# Local design system. Statecraft rebuilds it from your repo each time you save.
 #
-# Statecraft bundles your entry file with Vite on every save and uploads
-# the bundle to the server. Collaborators fetch it from there — they don't
-# need your repo or a running daemon.
+# Statecraft builds your entry file and uploads the result to the server.
+# Others use it from there. They do not need your repo or your computer.
 #
-# This file is the single source of truth for building — the desktop daemon
-# reads it on every rebuild and `statecraft publish` reads it from CI. Edit
-# it and save and the daemon rebuilds. As you expose new components from the
-# entry, add them to `scope:` so the canvas can reference them by name.";
+# This file holds every build setting. Sync on this computer reads it at
+# each rebuild, and `statecraft design-system publish` reads it in CI. Edit
+# it and save, and Statecraft rebuilds. Add each component you export from
+# the entry to `scope:` so the canvas can use it by name.";
 
 /// Inputs to [`render_manifest_yaml`]. All build-shape config the
 /// generate path collects (from CLI flags / the tray wizard) flows in
@@ -2147,10 +2136,19 @@ pub const IMPORT_SEED_PREAMBLE: &str = "\
 /// back through [`load_manifest`].
 pub struct ManifestRenderArgs<'a> {
     pub name: &'a str,
+    /// Top-level `slug:`, so `design-system add --manifest` and CI publish
+    /// find the same design system. `None` leaves it out.
+    pub slug: Option<&'a str>,
     /// `"react"` or `"vue"`.
     pub framework: &'a str,
     /// Manifest-dir-relative entry path (e.g. `./src/index.ts`).
     pub entry: &'a str,
+    /// `build.bundler`: the repo's own bundler, such as `vite`. `None` uses
+    /// the built-in bundler and leaves the key out.
+    pub bundler: Option<&'a str>,
+    /// `build.bundlerConfig`: manifest-dir-relative path to the bundler's
+    /// config file.
+    pub bundler_config: Option<&'a str>,
     pub frame: Option<&'a str>,
     pub frame_source: Option<&'a str>,
     pub frame_language: Option<&'a str>,
@@ -2209,6 +2207,9 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
     out.push_str("\n\n");
 
     out.push_str(&format!("name: {}\n", yaml_scalar(args.name)));
+    if let Some(slug) = args.slug {
+        out.push_str(&format!("slug: {}\n", yaml_scalar(slug)));
+    }
     // Top-level `framework:` for the editor's create-project picker (Vue
     // DSes only attach to Vue projects). React is the server default, so
     // emit only for non-react. `build.framework` below is always present.
@@ -2237,6 +2238,12 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
     out.push_str("build:\n");
     out.push_str(&format!("  framework: {}\n", args.framework));
     out.push_str(&format!("  entry: {}\n", yaml_scalar(args.entry)));
+    if let Some(bundler) = args.bundler {
+        out.push_str(&format!("  bundler: {}\n", yaml_scalar(bundler)));
+    }
+    if let Some(config) = args.bundler_config {
+        out.push_str(&format!("  bundlerConfig: {}\n", yaml_scalar(config)));
+    }
     if let Some(frame) = args.frame {
         out.push_str(&format!("  frame: {}\n", yaml_scalar(frame)));
     } else if let Some(src) = args.frame_source {
@@ -2808,6 +2815,7 @@ const EJECT_BUILD_COMMENT_MARKER: &str = "Added by `statecraft eject`";
 /// switching into. Engineer-authored leading comments, which match no marker,
 /// are left alone.
 const IMPORT_SEED_PREAMBLE_MARKERS: &[&str] = &[
+    "Statecraft rebuilds it from your repo each time you save",
     "Continuously rebuilt from your repo",
     "Statecraft bundles your entry file with Vite on every save",
 ];
@@ -2817,7 +2825,7 @@ const IMPORT_SEED_PREAMBLE_MARKERS: &[&str] = &[
 /// YAML view in the editor doesn't mislead readers with daemon language.
 pub const CI_MANIFEST_PREAMBLE: &str = "\
 # Statecraft design-system manifest — committed to your repo and
-# consumed by `statecraft publish` from CI. On each publish the bundle
+# consumed by `statecraft design-system publish` from CI. On each publish the bundle
 # at `build.entry` is rebuilt + uploaded, and this YAML body is written
 # to the row's manifest. The web editor shows it read-only with a
 # `Managed by CI` banner — edit this file (PR-reviewed) instead.
@@ -4768,8 +4776,11 @@ mod tests {
         }];
         let yaml = render_manifest_yaml(&ManifestRenderArgs {
             name: "Acme UI",
+            slug: Some("acme-ui"),
             framework: "react",
             entry: "./src/index.tsx",
+            bundler: None,
+            bundler_config: None,
             frame: None,
             frame_source: Some(
                 "import './src/globals.css';\nexport default ({ children }) => children;",
@@ -4801,11 +4812,13 @@ mod tests {
         });
 
         // Preamble carries the eject-detectable marker phrase.
-        assert!(yaml.contains("Statecraft bundles your entry file with Vite on every save"));
+        assert!(yaml.contains(IMPORT_SEED_PREAMBLE_MARKERS[0]));
+        assert!(!yaml.contains("bundler"), "the built-in bundler writes no build.bundler");
 
         // Re-parse the emitted YAML cleanly.
         let path = write_manifest(tmp.path(), &yaml);
         let m = load_manifest(&path).unwrap();
+        assert_eq!(m.slug.as_deref(), Some("acme-ui"));
         assert_eq!(m.build.framework.as_str(), "react");
         assert!(m.build.entry_abs.ends_with("src/index.tsx"));
         assert!(m.build.frame_source.as_deref().unwrap().contains("globals.css"));

@@ -72,6 +72,9 @@ export const _insertMany = internalMutation({
           v.literal('reply'),
           v.literal('invite'),
           v.literal('run'),
+          v.literal('upgrade'),
+          v.literal('oldSync'),
+          v.literal('trash'),
         ),
         title: v.string(),
         body: v.string(),
@@ -83,5 +86,35 @@ export const _insertMany = internalMutation({
     for (const row of rows) {
       await ctx.db.insert('notifications', { ...row, read: false });
     }
+  },
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Tell the signed-in person that sync on one of their computers was refused
+ * because it is too old. The old app cannot show this itself. Old sync asks
+ * again every few seconds, so send at most 1 unread notice, and at most 1 a day.
+ */
+export const oldSyncRefused = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await auth.getUserId(ctx);
+    if (!userId) return;
+    const last = await ctx.db
+      .query('notifications')
+      .withIndex('by_user_created', (q) => q.eq('userId', userId))
+      .order('desc')
+      .filter((q) => q.eq(q.field('kind'), 'oldSync'))
+      .first();
+    if (last && (!last.read || Date.now() - last._creationTime < DAY_MS)) return;
+    await ctx.db.insert('notifications', {
+      userId,
+      kind: 'oldSync',
+      title: 'Syncing is paused on a computer that uses an older version of Statecraft',
+      body: 'Your files have not been changed. Update Statecraft on that computer.',
+      href: 'https://github.com/statecraftapp/statecraft/releases/latest',
+      read: false,
+    });
   },
 });

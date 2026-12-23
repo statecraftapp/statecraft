@@ -17,13 +17,14 @@ the same `runId`, authenticate, and the relay bridges their sockets.
    run and that:
    - **serve** — `secret` hashes to the run's stored `folderRendezvous` secret
      and hasn't expired (minted by `authorizeFolderServe`);
-   - **worker** — the service token carries the `journey:run` scope and
-     `attemptId` matches the run's current claim (fences out a stale worker).
+   - **worker** — the token belongs to this run, carries the `journey:run`
+     scope, and `attemptId` matches the run's current claim (fences out a stale worker).
 3. When a verified **serve** and **worker** for the same `runId` are both
    present, the relay sends each `{ type:'paired' }` and forwards every
    subsequent frame verbatim between them. Closing either closes both.
 
-The relay **stores nothing** and **holds no secrets**. File bytes pass through
+The relay **stores nothing**. Its only secret is `FOLDER_RELAY_VERIFY_SECRET`,
+which proves to the backend that a check came from the relay. File bytes pass through
 but are never written to disk, and the only thing that ever touches the backend is
 the one-time per-connection auth check — per-file traffic never does (that's the
 whole reason a direct socket is used instead of the database as the message bus).
@@ -47,8 +48,13 @@ worker (`services/journey-worker/src/remoteSource.ts`) and daemon
 | Env | Required | Default | Meaning |
 |-----|----------|---------|---------|
 | `CONVEX_SITE_URL` | yes | — | Statecraft backend HTTP-action origin where `/api/folder-relay/verify` lives |
-| `PORT` | no | `8787` (`8080` in Docker) | Listen port |
+| `FOLDER_RELAY_VERIFY_SECRET` | if the backend sets it | — | Shared secret sent with each check. Use the same value on the backend |
+| `PORT` | no | `8787` | Listen port |
+| `HOST` | no | all interfaces | Listen address. The local stack sets `127.0.0.1` |
 | `PAIR_TIMEOUT_MS` | no | `120000` | How long a first-arriving side waits for its peer |
+| `RELAY_MAX_FRAME_BYTES` | no | `8388608` | Largest frame |
+| `RELAY_MAX_SOCKETS` | no | `500` | Most open connections |
+| `RELAY_MAX_CONN_PER_IP` | no | `60` | Most new connections from one address each minute |
 
 Also set, elsewhere, so the two ends know where to dial:
 - Backend: `FOLDER_RELAY_URL=wss://<editor-host>/relay` (read by

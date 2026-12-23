@@ -19,6 +19,11 @@ use crate::auth::{self, StoredAuth};
 use crate::convex_client::ConvexHttpClient;
 use crate::deployment::{self, DeploymentOverride};
 
+/// The error when `node` is not on PATH. The version is the one
+/// `scripts/local/stack.mjs` checks: 22.13 is the first with `node:sqlite`.
+pub const NODE_NOT_FOUND: &str =
+    "Statecraft needs Node.js 22.13 or later, and `node` was not found on PATH.";
+
 /// What the launcher prints once everything is up (`ready {json}`), and what
 /// it records in `stack.json`.
 #[derive(Debug, Clone, Deserialize)]
@@ -41,6 +46,10 @@ pub struct Ready {
 struct StackState {
     pid: i32,
     ready: Ready,
+    /// Set when the launcher has started to stop. The stack is then on its
+    /// way out, so a start waits for it rather than using it.
+    #[serde(default)]
+    stopping: bool,
 }
 
 /// `~/.statecraft/local` (or `~/.statecraft-dev/local` for a dev build), so a
@@ -217,7 +226,7 @@ pub async fn start(opts: &StartOptions, stderr: Stdio) -> Result<(Child, Ready)>
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("Statecraft needs Node.js 22 or later, and `node` was not found on PATH.")
+            anyhow::anyhow!(NODE_NOT_FOUND)
         } else {
             anyhow::Error::new(e).context("starting the local stack")
         }
@@ -272,10 +281,18 @@ pub async fn adopt(ready: &Ready) -> Result<StoredAuth> {
 }
 
 /// The running stack for this data directory, if any.
+/// A stack that has started to stop is not running.
 pub fn running() -> Option<(i32, Ready)> {
+    let state = launcher()?;
+    (!state.stopping).then_some((state.pid, state.ready))
+}
+
+/// The launcher recorded for this data directory, if its process is alive,
+/// whether or not it has started to stop.
+fn launcher() -> Option<StackState> {
     let raw = std::fs::read_to_string(data_dir().ok()?.join("stack.json")).ok()?;
     let state: StackState = serde_json::from_str(&raw).ok()?;
-    pid_alive(state.pid).then_some((state.pid, state.ready))
+    pid_alive(state.pid).then_some(state)
 }
 
 /// What [`stop_and_wait`] found.
@@ -298,10 +315,14 @@ pub const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// `local start` straight after this then starts a new stack, rather than
 /// finding the old launcher and reporting it as running.
 pub fn stop_and_wait(timeout: std::time::Duration) -> Result<Stopped> {
-    let Some((pid, _)) = running() else {
+    let Some(state) = launcher() else {
         return Ok(Stopped::NotRunning);
     };
-    stop_pid(pid)?;
+    let pid = state.pid;
+    // A launcher that is already stopping needs no signal, only the wait.
+    if !state.stopping {
+        stop_pid(pid)?;
+    }
     Ok(if wait_until_gone(pid, timeout, std::time::Duration::from_millis(100)) {
         Stopped::Stopped
     } else {

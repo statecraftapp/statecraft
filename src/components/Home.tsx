@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
-import { useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "../../server/runtime/react";
-import { FigmaLogoIcon, CameraIcon } from "@radix-ui/react-icons";
+import { ArchiveIcon, FigmaLogoIcon, CameraIcon } from "@radix-ui/react-icons";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 import { useProject } from "../store/ProjectContext";
@@ -9,6 +9,11 @@ import { useDesignSystem } from "../store/DesignSystemContext";
 import { useWorkspaceRole } from "../hooks/useWorkspaceRole";
 import { useErrorState } from "../hooks/useErrorState";
 import { ErrorBanner } from "./ErrorBanner";
+import { OldSyncNotice } from "./OldSyncNotice";
+import { DeleteProjectDialog, type Deleted } from "./trash/DeleteProjectDialog";
+import { DeletedNotice } from "./trash/DeletedNotice";
+import { DiskDeletesNotice } from "./trash/DiskDeletesNotice";
+import { FolderImportNotice } from "./folderImport/FolderImportNotice";
 import { prContextLink } from "../utils/repoSourceLabel";
 import { ImportSourceMenuButton } from "./git/ImportSourceMenu";
 import { runtimeConfig } from "../lib/runtimeConfig";
@@ -31,7 +36,6 @@ export const Home: React.FC = () => {
     projects,
     setActiveProjectId,
     createBlankScratchProject,
-    deleteProject,
     duplicateProject,
   } = useProject();
   // `adapters` still backs the journey-import gate (which needs a DS to
@@ -108,6 +112,7 @@ export const Home: React.FC = () => {
   const [isCreatingProject, setIsCreatingProject] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  const [deleted, setDeleted] = useState<Deleted | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [dupName, setDupName] = useState("");
   const [dupGoal, setDupGoal] = useState("");
@@ -162,7 +167,15 @@ export const Home: React.FC = () => {
         title="Projects"
         description="Design and share components, pages and user journeys."
         actions={
-          !readOnly && (
+          <>
+          {wsId && (
+            <Button asChild>
+              <Link to="/w/$workspaceId/trash" params={{ workspaceId: wsId }}>
+                Trash
+              </Link>
+            </Button>
+          )}
+          {!readOnly && (
             <>
             {/* One Import button, not one per source. The source is chosen
                 HERE, in the button, not on the form — which is what stops the
@@ -177,7 +190,7 @@ export const Home: React.FC = () => {
               title={
                 adapters.length === 0
                   ? "Connect a design system first"
-                  : "Import a user journey from your code, or rebuild a design or a live page"
+                  : "Import from your code, a design, a live page or a project folder"
               }
               onPick={(source) =>
                 wsId &&
@@ -190,12 +203,14 @@ export const Home: React.FC = () => {
               // Figma shows only on servers with a Figma app
               // (convex/lib/figmaAccess.ts). See `projectImportRows`.
               extraGroup={{
-                eyebrow: "Design",
+                eyebrow: "Other",
                 rows: projectImportRows(figmaAllowed).map((row) => ({
                   ...row,
                   mark:
                     row.key === "figma" ? (
                       <FigmaLogoIcon width={20} height={20} />
+                    ) : row.key === "folder" ? (
+                      <ArchiveIcon width={20} height={20} />
                     ) : (
                       <CameraIcon width={20} height={20} />
                     ),
@@ -206,7 +221,10 @@ export const Home: React.FC = () => {
                       return;
                     }
                     void navigate({
-                      to: "/w/$workspaceId/figma-import/new",
+                      to:
+                        row.key === "folder"
+                          ? "/w/$workspaceId/folder-import"
+                          : "/w/$workspaceId/figma-import/new",
                       params: { workspaceId: wsId },
                     });
                   },
@@ -222,11 +240,23 @@ export const Home: React.FC = () => {
               {isCreatingProject ? "Creating…" : "New project"}
             </Button>
             </>
-          )
+          )}
+          </>
         }
       />
 
       <Stack gap={6}>
+      <OldSyncNotice />
+      {wsId && deleted && (
+        <DeletedNotice
+          key={deleted.batchId}
+          workspaceId={wsId}
+          deleted={deleted}
+          onDismiss={() => setDeleted(null)}
+        />
+      )}
+      {wsId && <DiskDeletesNotice workspaceId={wsId} readOnly={readOnly} />}
+      {wsId && !readOnly && <FolderImportNotice workspaceId={wsId} />}
       {createErr.error && (
         <ErrorBanner error={createErr.error} onDismiss={createErr.clearError} />
       )}
@@ -380,14 +410,15 @@ export const Home: React.FC = () => {
       )}
 
       {pendingDeleteId && (
-        <DeleteProjectModal
-          projectName={
-            projects.find((p) => p.id === pendingDeleteId)?.name ?? ""
-          }
-          onCancel={() => setPendingDeleteId(null)}
-          onConfirm={() => {
-            deleteProject(pendingDeleteId);
+        <DeleteProjectDialog
+          project={{
+            id: pendingDeleteId as Id<"projects">,
+            name: projects.find((p) => p.id === pendingDeleteId)?.name ?? "",
+          }}
+          onClose={() => setPendingDeleteId(null)}
+          onDeleted={(result) => {
             setPendingDeleteId(null);
+            setDeleted(result);
           }}
         />
       )}
@@ -445,38 +476,6 @@ const DuplicateProjectModal: React.FC<{
         </Field>
         {error && <ErrorBanner error={error} />}
       </Stack>
-    </Modal>
-  );
-};
-
-const DeleteProjectModal: React.FC<{
-  projectName: string;
-  onCancel: () => void;
-  onConfirm: () => void;
-}> = ({ projectName, onCancel, onConfirm }) => {
-  return (
-    <Modal
-      title="Delete project"
-      onClose={onCancel}
-      footer={
-        <>
-          <Button variant="secondary" onClick={onCancel}>
-            Cancel
-          </Button>
-          <Button variant="danger" onClick={onConfirm}>
-            Delete project
-          </Button>
-        </>
-      }
-    >
-      <Text as="p" size="base" lineHeight="normal">
-        Delete{" "}
-        <Text as="strong" weight="semibold">
-          {projectName || "this project"}
-        </Text>
-        ? All its states, transitions, snapshots, and comments will be
-        removed. This cannot be undone.
-      </Text>
     </Modal>
   );
 };

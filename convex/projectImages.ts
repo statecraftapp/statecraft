@@ -8,6 +8,7 @@ import { parseDs } from './lib/dsScope';
 import type { StoredImage } from './lib/handoffImages';
 import { throwAppError, isAppErrorData, type AppErrorData } from './lib/appErrors';
 import { limitImageUpload } from './rateLimits';
+import { getLiveProject } from './lib/liveProject';
 
 // Canvas image drop / paste (issue #198). The canvas iframe is cross-origin and
 // unauthenticated, so it ships the dropped `File` up to the editor over the
@@ -57,7 +58,7 @@ export const generateUploadUrl = mutation({
   handler: async (ctx, { projectId }) => {
     const userId = await auth.getUserId(ctx);
     if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
-    const project = await ctx.db.get(projectId);
+    const project = await getLiveProject(ctx, projectId);
     if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
     await requireMembership(ctx, project.workspaceId, 'editor');
     await limitImageUpload(ctx, userId);
@@ -83,7 +84,7 @@ export const record = mutation({
     try {
       const userId = await auth.getUserId(ctx);
       if (!userId) throwAppError('UNAUTHENTICATED', { action: 'sign-in' });
-      const project = await ctx.db.get(projectId);
+      const project = await getLiveProject(ctx, projectId);
       if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
       await requireMembership(ctx, project.workspaceId, 'editor');
 
@@ -179,7 +180,7 @@ export const handoffAssets = query({
   ): Promise<{ hasImages: boolean; configuredFolder: string | null } | null> => {
     const id = ctx.db.normalizeId('projects', projectId);
     if (!id) return null;
-    const project = await ctx.db.get(id);
+    const project = await getLiveProject(ctx, id);
     if (!project || !(await hasMembership(ctx, project.workspaceId))) return null;
     const image = await ctx.db
       .query('projectImages')

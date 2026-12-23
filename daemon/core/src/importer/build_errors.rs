@@ -511,8 +511,10 @@ pub fn classify(
                  doesn't read that file."
                     .to_string(),
             suggestion: Some(
-                "Re-import (or run `statecraft local update --slug <s>`) with \
-                 `--alias react-native=react-native-web --alias react-native/Libraries=react-native-web/dist/cjs/Libraries`. \
+                "Add 2 entries to `aliases:` in `statecraft.yaml`: `react-native` pointing at \
+                 the `react-native-web` folder in `node_modules`, and `react-native/Libraries` \
+                 pointing at its `dist/cjs/Libraries` folder. Then run \
+                 `statecraft design-system rebuild <workspace>/<slug>`. \
                  The first alias covers the bare specifier; the second handles the deeper imports \
                  some RN-Web codebases reach for. Make sure `react-native-web` is installed in \
                  your repo's deps (it usually is in any web build of an Expo / RN app)."
@@ -943,9 +945,9 @@ fn unresolved_import_error(
             suggestion: Some(format!(
                 "If your project has a `postinstall` that generates `{spec}` (common in \
                  codebases using Nuxt's `nuxt prepare`, husky, patch-package, or any \
-                 custom codegen), re-run `import` with `--run-install-scripts` — or, if \
-                 already registered, `statecraft local update --slug <s> \
-                 --run-install-scripts`. Otherwise check whether the file is committed \
+                 custom codegen), set `install.runInstallScripts: true` in \
+                 `statecraft.yaml` and run `statecraft design-system rebuild \
+                 <workspace>/<slug>`. Otherwise check whether the file is committed \
                  to the repo or genuinely missing."
             )),
             log_path: None,
@@ -990,7 +992,8 @@ fn unresolved_import_error(
              resolve it and the package is on disk but invisible — declare it in \
              `build.extraPackages` (`{}: \"<semver range>\"`), which installs it into \
              the build scratch and serves it to any importer the repo can't satisfy. \
-             Otherwise {install_hint} and re-run `import`, or add `{spec}` to the \
+             Otherwise {install_hint} and run `statecraft design-system rebuild \
+             <workspace>/<slug>`, or add `{spec}` to the \
              `additionalModules` section of the generated YAML.",
             package_name_of(spec),
             package_name_of(spec),
@@ -1478,7 +1481,7 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         );
         let suggestion = err.suggestion.unwrap();
         assert!(
-            suggestion.contains("--run-install-scripts"),
+            suggestion.contains("install.runInstallScripts"),
             "got {suggestion}"
         );
         // The old "npm install ./collections-info.json" advice was
@@ -1498,7 +1501,7 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
             let err = classify(&log, None, &BTreeSet::new()).expect("should classify");
             let suggestion = err.suggestion.unwrap();
             assert!(
-                suggestion.contains("--run-install-scripts"),
+                suggestion.contains("install.runInstallScripts"),
                 "spec={spec}, got {suggestion}"
             );
         }
