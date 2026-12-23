@@ -402,6 +402,7 @@ mod foreign_publish_tests {
             }),
             published_at: Some(published_at),
             publisher_kind: Some("desktop".into()),
+            warnings: Vec::new(),
         }
     }
 

@@ -46,6 +46,9 @@ struct Cli {
     /// the top-level help describes it once, in `TOP_LEVEL_AFTER_HELP`.
     #[arg(long, global = true, hide = true)]
     non_interactive: bool,
+    /// Print log lines on stderr. Same as RUST_LOG=info.
+    #[arg(long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Cmd,
 }
@@ -54,6 +57,22 @@ struct Cli {
 /// flag works on every command but is hidden from each command's own help.
 const TOP_LEVEL_AFTER_HELP: &str =
     "--non-interactive: fail instead of asking questions. Same as STATECRAFT_NON_INTERACTIVE=1.";
+
+/// The log level when RUST_LOG is not set. Log lines go to stderr.
+///
+/// `project resync` runs a sync engine once. Its INFO lines, such as
+/// `[sync:…] stop`, mean nothing to the person who ran it, so it shows only
+/// warnings. A warning gives the reason an edit was not sent. `--verbose`
+/// shows every INFO line. Other commands keep INFO lines.
+fn default_log_filter(cli: &Cli) -> &'static str {
+    const INFO: &str = "info,statecraft_sync_core=info";
+    let quiet = matches!(cli.command, Cmd::Project { command: ProjectCmd::Resync { .. } });
+    if quiet && !cli.verbose {
+        "warn"
+    } else {
+        INFO
+    }
+}
 
 /// Global non-interactive switch — set from the `--non-interactive` flag
 /// or `STATECRAFT_NON_INTERACTIVE` env var at startup. Read by
@@ -104,7 +123,7 @@ enum Cmd {
     Login {
         /// The address you open the editor at, such as
         /// https://editor.example.com. Saved for this computer, so `sync`,
-        /// `live` and the rest use that server from then on.
+        /// `design-system` and the rest use that server from then on.
         /// `statecraft local start` switches back.
         #[arg(value_name = "SERVER", conflicts_with = "server")]
         address: Option<String>,
@@ -263,7 +282,8 @@ enum Cmd {
         /// statecraft.yaml.
         #[arg(long)]
         repo: Option<String>,
-        /// Design system slug. Defaults to `slug:` in statecraft.yaml.
+        /// Design system, as its slug, `workspace/slug` or its ID. Defaults
+        /// to `slug:` in statecraft.yaml.
         #[arg(long = "design-system")]
         design_system: Option<String>,
         /// Workspace, as a slug or ID. Needed only if you belong to more than 1.
@@ -478,7 +498,7 @@ enum Cmd {
         command: ConfigCmd,
     },
     /// Run Statecraft on this machine: database, agent worker and editor,
-    /// with no account. Needs Node.js 22 or later.
+    /// with no account. Needs Node.js 22.13 or later.
     ///
     /// `local start` points this machine (the CLI and the desktop app) at
     /// Statecraft on this computer and signs you in. `statecraft login
@@ -781,7 +801,8 @@ EXAMPLES:
         /// Workspace to make the project in, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long, alias = "ws")]
         workspace: Option<String>,
-        /// Design system the project uses.
+        /// Design system the project uses, as its slug, `workspace/slug` or
+        /// its ID.
         #[arg(long, alias = "ds")]
         design_system: String,
         /// Short name of the journey, for example "Custom domain setup".
@@ -844,7 +865,8 @@ EXAMPLES:
         /// Workspace to make the projects in, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long, alias = "ws")]
         workspace: Option<String>,
-        /// Design system the projects use.
+        /// Design system the projects use, as its slug, `workspace/slug` or
+        /// its ID.
         #[arg(long, alias = "ds")]
         design_system: String,
         /// Branch, tag or commit. Defaults to the repo's default branch.
@@ -1095,7 +1117,7 @@ enum TokensCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Revoke a token. A `publish` that uses it then fails.
+    /// Revoke a token. A `design-system publish` that uses it then fails.
     Revoke {
         /// Workspace, as a slug or ID.
         #[arg(long)]
@@ -1202,8 +1224,8 @@ enum ProjectCmd {
         /// Name of the project. Its slug is made from it.
         #[arg(long)]
         name: String,
-        /// Design system the project uses, as a slug in the workspace or an
-        /// ID. It must exist already. The project keeps it for good. Leave it
+        /// Design system the project uses, as its slug, `workspace/slug` or
+        /// its ID. It must exist already. The project keeps it for good. Leave it
         /// out to list the design systems in the workspace.
         #[arg(long = "design-system")]
         design_system: Option<String>,
@@ -1227,7 +1249,8 @@ enum ProjectCmd {
         /// Workspace, as a slug or ID. Needed on a team server. In Local mode, defaults to your only workspace.
         #[arg(long)]
         workspace: Option<String>,
-        /// Design system slug or id. It must use the project's framework.
+        /// Design system, as its slug, `workspace/slug` or its ID. It must
+        /// use the project's framework.
         #[arg(long = "design-system")]
         design_system: String,
         /// Name for the new project. Defaults to the name in the folder.
@@ -1258,6 +1281,8 @@ enum ProjectCmd {
         goal: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Design system, as its slug, `workspace/slug` or its ID. It must be
+        /// in the project's workspace.
         #[arg(long = "design-system")]
         design_system: Option<String>,
     },
@@ -1979,7 +2004,7 @@ async fn main() -> Result<()> {
     };
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "info,statecraft_sync_core=info".into());
+        .unwrap_or_else(|_| default_log_filter(&cli).into());
     // Log lines go to stderr for every command. Stdout carries command output
     // only: `--json` records, and the MCP stdio stream for `statecraft mcp`.
     tracing_subscriber::fmt()
@@ -5061,12 +5086,12 @@ async fn cmd_project_create(
         anyhow::bail!("--name cannot be empty");
     }
     let client = signed_in_client()?;
-    let ws = resolve_workspace_for_create(&client, workspace_ref).await?;
     let Some(design_system_ref) = design_system_ref else {
+        let ws = resolve_workspace_for_create(&client, workspace_ref).await?;
         let rows = client.list_design_systems_for_workspace(&ws.id).await?;
         anyhow::bail!("{}", missing_design_system_message(&rows));
     };
-    let ds = resolve_design_system_row(&client, &ws.id, design_system_ref).await?;
+    let (ws, ds) = resolve_workspace_and_design_system(&client, workspace_ref, design_system_ref).await?;
 
     // Framework resolution: an explicit --framework flag wins, otherwise
     // inherit from the DS. The DS's framework field is server-defaulted to
@@ -5150,8 +5175,7 @@ async fn cmd_project_import(
         bail!("--name cannot be empty");
     }
     let client = signed_in_client()?;
-    let ws = resolve_workspace_for_create(&client, workspace_ref).await?;
-    let ds = resolve_design_system_row(&client, &ws.id, design_system_ref).await?;
+    let (ws, ds) = resolve_workspace_and_design_system(&client, workspace_ref, design_system_ref).await?;
     let ds_framework = ds.framework.as_deref().unwrap_or("react");
     if ds_framework != project.framework {
         bail!(
@@ -7510,9 +7534,9 @@ async fn resolve_design_system(
     hint: &str,
 ) -> Result<(String, DesignSystemRow)> {
     let name = match parse_workspace_ref(hint) {
-        WorkspaceRef::Full { workspace, name } => {
+        WorkspaceRef::Full { workspace, .. } => {
             let ws = resolve_workspace_summary(client, workspace).await?;
-            let row = resolve_design_system_row(client, &ws.id, name).await?;
+            let row = resolve_design_system_row(client, &ws.id, hint).await?;
             return Ok((ws.slug, row));
         }
         WorkspaceRef::Bare(name) => name,
@@ -9200,17 +9224,10 @@ async fn cmd_local_status(
             std::process::exit(3);
         };
         if json {
-            let payload = serde_json::json!({
-                "slug": meta.slug,
-                "designSystemId": meta.id,
-                "workspaceId": workspace_id,
-                "lastBuild": meta.last_build,
-                "publishedAt": meta.published_at,
-                "publisherKind": meta.publisher_kind,
-            });
-            println!("{}", payload);
+            println!("{}", status_snapshot_json(&meta, &workspace_id));
         } else {
             print_status_snapshot(&meta);
+            print!("{}", status_warnings_text(&meta));
         }
         return Ok(());
     }
@@ -9314,6 +9331,28 @@ fn log_on_this_computer(log_path: &str, home: Option<&std::path::Path>) -> Optio
         (None, _) => std::path::PathBuf::from(log_path),
     };
     path.is_file().then_some(path)
+}
+
+/// The `--json` output of `design-system status` without `--wait`.
+fn status_snapshot_json(
+    meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim,
+    workspace_id: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "slug": meta.slug,
+        "designSystemId": meta.id,
+        "workspaceId": workspace_id,
+        "lastBuild": meta.last_build,
+        "publishedAt": meta.published_at,
+        "publisherKind": meta.publisher_kind,
+        "warnings": meta.warnings,
+    })
+}
+
+/// The warnings from the design system's last check, 1 line each, for the
+/// text output of `design-system status`.
+fn status_warnings_text(meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim) -> String {
+    meta.warnings.iter().map(|w| format!("  Warning: {}\n", w.message)).collect()
 }
 
 fn print_status_snapshot(meta: &statecraft_sync_core::convex_client::DesignSystemMetaSlim) {
@@ -9814,13 +9853,39 @@ async fn resolve_workspace_summary(
     Ok(find_workspace(&workspaces, hint)?.clone())
 }
 
-/// Resolve a design-system reference (slug or id) within a specific
-/// workspace. Returns the full row so callers can show the name in prompts.
+/// Resolve a design system in a known workspace. `hint` is an ID, a slug or
+/// `workspace/slug`, the form `design-system list` prints. The workspace in
+/// `workspace/slug` must be this one. Returns the full row so callers can
+/// show the name in prompts.
+///
+/// Every command that takes a design system resolves it here, or through
+/// [`resolve_design_system`] when it has no workspace yet.
 async fn resolve_design_system_row(
     client: &ConvexHttpClient,
     workspace_id: &str,
     hint: &str,
 ) -> Result<DesignSystemRow> {
+    let hint = match parse_workspace_ref(hint) {
+        WorkspaceRef::Full { workspace, name } => {
+            let workspaces = client.list_my_workspaces().await?;
+            let named = find_workspace(&workspaces, workspace)?;
+            if named.id != workspace_id {
+                let this = workspaces
+                    .iter()
+                    .find(|w| w.id == workspace_id)
+                    .map_or(workspace_id, |w| w.slug.as_str());
+                anyhow::bail!(
+                    "The design system '{workspace}/{name}' is in workspace '{}', but this \
+                     command uses workspace '{this}'. Give a design system in '{this}', or \
+                     use `--workspace {}`.",
+                    named.slug,
+                    named.slug,
+                );
+            }
+            name
+        }
+        WorkspaceRef::Bare(name) => name,
+    };
     let rows = client.list_design_systems_for_workspace(workspace_id).await?;
     if let Some(r) = rows.iter().find(|r| r.id == hint || r.slug == hint) {
         return Ok(r.clone());
@@ -9837,6 +9902,41 @@ async fn resolve_design_system_row(
         );
     }
     anyhow::bail!("Design system '{hint}' not found in this workspace. Available: {avail}");
+}
+
+/// The workspace and design system for a command that takes `--workspace`
+/// and a design system, such as `journey survey` or `project import`. The
+/// design system is an ID, a slug or `workspace/slug`. Without
+/// `--workspace`, the workspace comes from `workspace/slug` or from the
+/// design system's ID.
+async fn resolve_workspace_and_design_system(
+    client: &ConvexHttpClient,
+    workspace: Option<&str>,
+    design_system: &str,
+) -> Result<(WorkspaceSummary, DesignSystemRow)> {
+    let mut hint = workspace_for_design_system(workspace, design_system).map(str::to_string);
+    if hint.is_none() {
+        // The server refuses a slug as an ID, so an error means a slug.
+        if let Ok(row) = client.get_design_system_by_id(design_system.trim()).await {
+            hint = Some(row.workspace_id);
+        }
+    }
+    let ws = resolve_workspace_for_create(client, hint.as_deref()).await?;
+    let row = resolve_design_system_row(client, &ws.id, design_system).await?;
+    Ok((ws, row))
+}
+
+/// The workspace a command works in when it takes `--workspace` and a design
+/// system. `--workspace` wins. Without it, the workspace in a
+/// `workspace/slug` design system is used.
+fn workspace_for_design_system<'a>(workspace: Option<&'a str>, design_system: &'a str) -> Option<&'a str> {
+    match workspace.map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => Some(w),
+        None => match parse_workspace_ref(design_system) {
+            WorkspaceRef::Full { workspace, .. } => Some(workspace),
+            WorkspaceRef::Bare(_) => None,
+        },
+    }
 }
 
 const ADD_DESIGN_SYSTEM_FIRST: &str =
@@ -11375,8 +11475,7 @@ async fn cmd_journey_import(
         AgentImportSource::Folder { label } => format!("folder `{label}`"),
     };
     let client = signed_in_client()?;
-    let ws = resolve_workspace_for_create(&client, workspace).await?;
-    let ds_row = resolve_design_system_row(&client, &ws.id, design_system).await?;
+    let (ws, ds_row) = resolve_workspace_and_design_system(&client, workspace, design_system).await?;
     let framework = ds_row
         .framework
         .clone()
@@ -11528,8 +11627,7 @@ async fn cmd_journey_survey(
     if folder_root.is_some() {
         check_survey_folder_allowed(&client).await?;
     }
-    let ws = resolve_workspace_for_create(&client, workspace).await?;
-    let ds_row = resolve_design_system_row(&client, &ws.id, design_system).await?;
+    let (ws, ds_row) = resolve_workspace_and_design_system(&client, workspace, design_system).await?;
     let framework = ds_row
         .framework
         .clone()
@@ -14293,6 +14391,41 @@ mod tests {
         (format!("http://{addr}"), seen)
     }
 
+    /// Commands that work in a workspace, such as `journey survey` and
+    /// `project create`, accept a design system as an ID, a slug or
+    /// `workspace/slug`. `design-system list` prints the last form.
+    #[tokio::test]
+    async fn a_design_system_in_a_workspace_accepts_every_reference_form() {
+        let (url, _) = routed_server(&[
+            (
+                "workspaces:list",
+                r#"[{"_id":"w1","name":"My workspace","slug":"my-workspace","role":"owner"},
+                    {"_id":"w2","name":"Other","slug":"other","role":"owner"}]"#,
+            ),
+            (
+                "designSystems:listForWorkspace",
+                r#"[{"_id":"ds1","workspaceId":"w1","name":"Twenty","slug":"twenty","yaml":"","updatedAt":0}]"#,
+            ),
+        ])
+        .await;
+        let client = ConvexHttpClient::new(url).with_token("jwt");
+        for hint in ["ds1", "twenty", "my-workspace/twenty", "w1/twenty", " my-workspace/twenty "] {
+            let row = resolve_design_system_row(&client, "w1", hint)
+                .await
+                .unwrap_or_else(|e| panic!("{hint}: {e:#}"));
+            assert_eq!(row.id, "ds1", "{hint}");
+        }
+        let err = resolve_design_system_row(&client, "w1", "other/twenty")
+            .await
+            .expect_err("a design system in another workspace");
+        assert!(err.to_string().contains("other"), "{err:#}");
+
+        // The workspace in `workspace/slug` stands in for `--workspace`.
+        assert_eq!(workspace_for_design_system(None, "my-workspace/twenty"), Some("my-workspace"));
+        assert_eq!(workspace_for_design_system(Some("w1"), "my-workspace/twenty"), Some("w1"));
+        assert_eq!(workspace_for_design_system(None, "twenty"), None);
+    }
+
     /// The run is handed to the coding agent only when Statecraft has no key.
     #[tokio::test]
     async fn a_journey_run_names_the_coding_agent_only_when_there_is_no_key() {
@@ -15233,6 +15366,22 @@ mod tests {
         assert!(local.find_subcommand("sync-now").expect("sync-now").is_hide_set());
     }
 
+    /// `project resync` shows warnings, which give the reason an edit was not
+    /// sent, but not the sync engine's INFO lines. `--verbose` shows them.
+    #[test]
+    fn project_resync_hides_info_log_lines_unless_verbose() {
+        let filter = |args: &[&str]| {
+            let cli = Cli::try_parse_from(args).expect("should parse");
+            default_log_filter(&cli)
+        };
+        assert_eq!(filter(&["statecraft", "project", "resync", "acme/checkout", "--json"]), "warn");
+        assert_eq!(filter(&["statecraft", "project", "resync", "acme/checkout"]), "warn");
+        let verbose = filter(&["statecraft", "project", "resync", "acme/checkout", "--verbose"]);
+        assert!(verbose.starts_with("info"), "{verbose}");
+        // `statecraft sync` runs for a long time and keeps its INFO lines.
+        assert!(filter(&["statecraft", "sync"]).starts_with("info"));
+    }
+
     #[test]
     fn project_resync_takes_a_project_and_is_visible() {
         let cli = Cli::try_parse_from(["statecraft", "project", "resync", "acme/checkout", "--json"])
@@ -15620,6 +15769,26 @@ components:
     }
 
     #[test]
+    fn design_system_status_shows_the_build_warnings() {
+        let meta: statecraft_sync_core::convex_client::DesignSystemMetaSlim = serde_json::from_value(serde_json::json!({
+            "_id": "ds1",
+            "slug": "vben-admin",
+            "warnings": [{ "code": "rebuild_loop_stopped", "message": "Statecraft stopped rebuilding." }],
+        }))
+        .unwrap();
+        let json = status_snapshot_json(&meta, "ws1");
+        assert_eq!(json["warnings"][0]["code"], "rebuild_loop_stopped");
+        assert_eq!(json["warnings"][0]["message"], "Statecraft stopped rebuilding.");
+        assert_eq!(status_warnings_text(&meta), "  Warning: Statecraft stopped rebuilding.\n");
+
+        // A server that sends no warnings gives an empty list.
+        let meta: statecraft_sync_core::convex_client::DesignSystemMetaSlim =
+            serde_json::from_value(serde_json::json!({ "_id": "ds1", "slug": "twenty" })).unwrap();
+        assert_eq!(status_snapshot_json(&meta, "ws1")["warnings"], serde_json::json!([]));
+        assert_eq!(status_warnings_text(&meta), "");
+    }
+
+    #[test]
     fn design_system_status_counts_unknown_and_ambiguous_names_as_not_found() {
         let is_not_found = |e: &anyhow::Error| e.downcast_ref::<NotFound>().is_some();
         let full = vec!["acme/ui".to_string(), "demos/ui".to_string()];
@@ -15743,6 +15912,39 @@ components:
             cmd = cmd.find_subcommand_mut(name).unwrap().clone();
         }
         cmd.render_long_help().to_string()
+    }
+
+    /// Help names the current commands. `live`, top-level `import` and
+    /// top-level `publish` still work as hidden older names, but help must
+    /// not send people to them.
+    #[test]
+    fn help_names_only_current_commands() {
+        fn walk(cmd: &clap::Command, path: String, out: &mut Vec<(String, String)>) {
+            let mut cmd = cmd.clone();
+            out.push((path.clone(), cmd.render_long_help().to_string()));
+            for sub in cmd.get_subcommands().filter(|s| !s.is_hide_set()) {
+                walk(sub, format!("{path} {}", sub.get_name()), out);
+            }
+        }
+        for team in [false, true] {
+            let mut helps = Vec::new();
+            walk(&with_team_help(Cli::command(), team), "statecraft".into(), &mut helps);
+            for (path, help) in helps {
+                let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+                for old in ["`live", "statecraft live", "statecraft import ", "statecraft publish", "A `publish`"] {
+                    assert!(!flat.contains(old), "`{path} --help` names the old command {old:?}: {flat}");
+                }
+            }
+        }
+    }
+
+    /// The local stack needs Node 22.13 or later for `node:sqlite`, so help
+    /// and errors give that version.
+    #[test]
+    fn local_help_gives_the_real_node_minimum() {
+        let help = long_help(&Cli::command(), &["local"]).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("Node.js 22.13 or later"), "{help}");
+        assert!(statecraft_sync_core::local_stack::NODE_NOT_FOUND.contains("Node.js 22.13 or later"));
     }
 
     #[test]

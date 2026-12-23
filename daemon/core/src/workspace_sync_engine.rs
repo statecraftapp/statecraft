@@ -33,7 +33,7 @@ use crate::convex_client::{
     QueryWakeSubscription,
 };
 use crate::locks::lock_recover;
-use crate::live_source::build_loop;
+use crate::live_source::{build_echo, build_loop};
 use crate::serializer::write_in_folder;
 use crate::validator::{self, Outcome, ValidateOptions, ValidatorSource};
 
@@ -135,6 +135,16 @@ const LOCAL_BUILD_DEBOUNCE: Duration = Duration::from_millis(500);
 /// short enough that the next save still triggers a build within a coffee
 /// break.
 const LOCAL_BUILD_BACKOFF_CAP: Duration = Duration::from_secs(5 * 60);
+
+/// What a build request is, for counting rebuild loops.
+enum BuildRequest {
+    /// A file change the folder watcher saw.
+    Change(PathBuf),
+    /// The follow-up a running build queued. Its requests are already counted.
+    FollowUp,
+    /// Anything else.
+    Other,
+}
 
 /// Where a build request came from.
 ///
@@ -852,6 +862,17 @@ impl WorkspaceSyncEngine {
     /// eight existing call sites are all watcher-driven and reading `Watch` at
     /// each of them would be noise. See [`BuildTrigger`] for what `Manual` buys.
     pub fn schedule_live_build_with(self: Arc<Self>, slug: String, trigger: BuildTrigger) {
+        self.schedule_live_build_inner(slug, trigger, BuildRequest::Other);
+    }
+
+    /// `schedule_live_build_with` for a file change the folder watcher saw at
+    /// `path`. A change that arrives during a build is counted apart from
+    /// other requests: see [`crate::live_source::build_echo`].
+    pub fn schedule_live_build_for_change(self: Arc<Self>, slug: String, trigger: BuildTrigger, path: PathBuf) {
+        self.schedule_live_build_inner(slug, trigger, BuildRequest::Change(path));
+    }
+
+    fn schedule_live_build_inner(self: Arc<Self>, slug: String, trigger: BuildTrigger, request: BuildRequest) {
         let engine = Arc::clone(&self);
         tokio::spawn(async move {
             // Acquire the slot lock up-front so we can atomically read +
@@ -861,11 +882,19 @@ impl WorkspaceSyncEngine {
             // before the inner task ever tries to re-acquire it for
             // its Pending→Running transition.
             let mut slots = engine.pending_local_builds.lock().await;
-            match slots.get_mut(&slug) {
-                Some(BuildSlot::Running { .. }) if trigger == BuildTrigger::Initial => {
-                    // The running build is the first build this asks for.
-                    return;
+            if trigger == BuildTrigger::Initial && matches!(slots.get(&slug), Some(BuildSlot::Running { .. })) {
+                // The running build is the first build this asks for.
+                return;
+            }
+            match &request {
+                BuildRequest::Change(path) => {
+                    build_echo::note_request(&engine.workspace_id, &slug, Some(path))
                 }
+                BuildRequest::Other => build_echo::note_request(&engine.workspace_id, &slug, None),
+                // Its requests were recorded when they arrived.
+                BuildRequest::FollowUp => {}
+            }
+            match slots.get_mut(&slug) {
                 Some(BuildSlot::Running { followup_queued }) => {
                     // A build is in flight. Collapse multiple
                     // file-save triggers into a single follow-up so we
@@ -969,6 +998,12 @@ impl WorkspaceSyncEngine {
                     let _build_slot =
                         build_loop::acquire_build_slot(trigger == BuildTrigger::Manual).await;
                     let outcome = build_loop::run_live_build(&engine, &slug, false).await;
+                    // Count a turn of a rebuild loop, and tell the user once
+                    // when changes made during builds stop starting builds.
+                    let unchanged = matches!(outcome, Ok(build_loop::BuildOutcome::NoChange { .. }));
+                    if let Some(paths) = build_echo::finish_build(&engine.workspace_id, &slug, unchanged) {
+                        build_loop::report_rebuild_loop(&engine, &slug, &paths).await;
+                    }
                     // Update the consecutive-failure counter based on
                     // outcome. Cancellation is neither a success nor a
                     // failure — it leaves the count untouched so a
@@ -1032,7 +1067,9 @@ impl WorkspaceSyncEngine {
                             Some(BuildSlot::Running { followup_queued: true })
                         );
                         slots.remove(&slug);
-                        queued
+                        // Not when every request was the build's own writes,
+                        // or a turn of a loop that has been stopped.
+                        queued && build_echo::followup_needed(&engine.workspace_id, &slug)
                     };
                     if should_followup {
                         // INFO: this is the second of the two paths that could
@@ -1048,7 +1085,7 @@ impl WorkspaceSyncEngine {
                         // lands while a manual rebuild is running came from a
                         // user who is sitting there watching it, so it keeps
                         // the lane and the backoff exemption.
-                        Arc::clone(&engine).schedule_live_build_with(slug, trigger);
+                        Arc::clone(&engine).schedule_live_build_inner(slug, trigger, BuildRequest::FollowUp);
                     }
                 }
             });

@@ -16,3 +16,10 @@ test('a persistent bundler cache moves into the scratch folder', () => {
   assert.deepEqual(ownedCache({ type: 'memory' }, '/s'), { type: 'memory' });
   assert.equal(ownedCache(undefined, '/s'), undefined);
 });
+
+test('ownedCache puts the cache in the folder the daemon gives, outside the repo', () => {
+  assert.deepEqual(ownedCache({ type: 'filesystem' }, '/repo/.statecraft-live-build/ui', '/home/.statecraft/live-builds/ui-1/bundler-cache'), {
+    type: 'filesystem',
+    cacheDirectory: '/home/.statecraft/live-builds/ui-1/bundler-cache',
+  });
+});

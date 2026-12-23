@@ -46,6 +46,8 @@ export interface DriverInput {
   bundler: BundlerId;
   /** Scratch directory for generated files. The driver owns `<scratch>/dist`. */
   scratch: string;
+  /** Where webpack and Rspack keep their cache. Outside the repo for a live build. */
+  cacheDir?: string;
   framework: Framework;
   entry: InlineOrPath;
   frame?: InlineOrPath;
@@ -89,6 +91,12 @@ export interface DriverSuccess {
   warnings: DriverWarning[];
   /** Names of the plugins from the user's config that the build ran, when the adapter lists them. */
   plugins?: string[];
+  /**
+   * Absolute paths in the repo that this build's own process wrote, outside
+   * the scratch folder. The daemon ignores watcher events for them, so a
+   * plugin that writes into the repo does not start another build.
+   */
+  repoWrites?: string[];
 }
 
 export interface DriverFailure {

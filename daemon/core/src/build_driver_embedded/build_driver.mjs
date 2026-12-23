@@ -3362,10 +3362,10 @@ function prepareConfig(input, user, bundler, extraRules = [], entryLayer, opts =
     // A persistent cache the repo turns on goes in the scratch folder. In the
     // repo's `node_modules/.cache`, the publish build, the live build and the
     // app's own builds share one cache and reuse each other's module graphs.
-    cache: ownedCache(user.cache, input.scratch),
+    cache: ownedCache(user.cache, input.scratch, input.cacheDir),
     experiments: {
       ...user.experiments ?? {},
-      ...user.experiments?.cache !== void 0 ? { cache: ownedCache(user.experiments.cache, input.scratch) } : {},
+      ...user.experiments?.cache !== void 0 ? { cache: ownedCache(user.experiments.cache, input.scratch, input.cacheDir) } : {},
       outputModule: true
     },
     output: {
@@ -3487,10 +3487,10 @@ function serverOnlyChains(stats, scratch, repoRoot) {
   }
   return [...out.values()];
 }
-function ownedCache(cache, scratch) {
+function ownedCache(cache, scratch, cacheDir) {
   if (!cache || typeof cache !== "object") return cache;
   const c = cache;
-  const directory = path.join(scratch, "bundler-cache");
+  const directory = cacheDir ?? path.join(scratch, "bundler-cache");
   if (c.type === "filesystem") {
     const { cacheLocation: _cacheLocation, ...rest } = c;
     return { ...rest, cacheDirectory: directory };
@@ -5303,6 +5303,9 @@ function watchServeRepoWrites(input, onLiveWarning) {
     paths() {
       return survivingPaths();
     },
+    absolutePaths() {
+      return [...written].sort().map((rel) => path.join(topLevel, rel));
+    },
     takeInitialWarning(plugins) {
       live = true;
       const active = survivingPaths();
@@ -5540,7 +5543,15 @@ ${SERVE_WARNING_PREFIX}${JSON.stringify(warning2)}
     });
   }
   checkClassScanner(input.classScanner, input.styles);
-  const result = await build(input, bundler);
+  const buildWrites = watchServeRepoWrites(input, () => {
+  });
+  let result;
+  try {
+    result = await build(input, bundler);
+  } finally {
+    buildWrites.stop();
+  }
+  result.repoWrites = buildWrites.absolutePaths();
   const argvWarning = commandLineWarning(commandLine.stop(), commandLine.shown);
   if (argvWarning) result.warnings.push(argvWarning);
   result.notes.push(...classScannerNotes(input.classScanner));

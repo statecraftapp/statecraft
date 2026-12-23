@@ -151,6 +151,12 @@ export interface ServeRepoWriteWatcher {
   /** Paths recorded so far, relative to the git top-level or repo root. */
   paths(): string[];
   /**
+   * Every path written so far, absolute, including files removed again. The
+   * daemon's folder watcher sees each of these writes, and must not start
+   * another build because of them.
+   */
+  absolutePaths(): string[];
+  /**
    * Switch from startup collection to live reporting, returning any warning
    * collected before the server became ready.
    */
@@ -327,6 +333,9 @@ export function watchServeRepoWrites(
   return {
     paths() {
       return survivingPaths();
+    },
+    absolutePaths() {
+      return [...written].sort().map((rel) => path.join(topLevel, rel));
     },
     takeInitialWarning(plugins) {
       live = true;

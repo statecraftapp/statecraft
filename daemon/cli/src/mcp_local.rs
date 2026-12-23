@@ -25,7 +25,7 @@ use statecraft_sync_core::importer::bundler::{
 };
 use statecraft_sync_core::importer::uploader::check_bundle_asset_count;
 use statecraft_sync_core::importer::{BuildWarning, ImportError};
-use statecraft_sync_core::live_source::build_loop::{max_mtime_under, write_build_marker};
+use statecraft_sync_core::live_source::build_loop::{source_stamp, write_build_marker};
 use statecraft_sync_core::live_source::init::{init_live, InitLiveArgs, ManifestSource};
 use statecraft_sync_core::live_source::manifest::{
     load_manifest, rewrite_import_seed_preamble, strip_ci_only_blocks, Manifest,
@@ -892,7 +892,9 @@ async fn check_manifest_and_build(
         .and_then(statecraft_sync_core::importer::css_engines::lookup);
     let run_install_scripts = inputs.install.run_install_scripts;
 
-    let artifacts = match build_live_bundle(
+    // The sync program may be building in the same folder.
+    let folder_lock = statecraft_sync_core::importer::bundler::lock_live_build(&scratch).await;
+    let artifacts = build_live_bundle(
         LiveBundleSpec {
             repo_root: &manifest_dir,
             scratch: scratch.clone(),
@@ -932,10 +934,17 @@ async fn check_manifest_and_build(
         run_install_scripts,
         None,
     )
-    .await
-    {
+    .await;
+    // The repo must be left unchanged: the results move to a folder outside
+    // it, and the build's working files go.
+    let kept = statecraft_sync_core::importer::bundler::move_live_build_out_of_repo(&scratch);
+    drop(folder_lock);
+    let artifacts = match artifacts {
         Ok(a) => a,
-        Err(import_err) => {
+        Err(mut import_err) => {
+            if let Some(rel) = import_err.log_path.as_deref().and_then(|p| p.strip_prefix(&scratch).ok()) {
+                import_err.log_path = Some(kept.join(rel));
+            }
             return Err(CheckFailure::Failed {
                 summary: format_import_error(&import_err),
                 structured: build_failure_structured(&slug, &import_err),
@@ -1023,7 +1032,7 @@ async fn check_manifest_and_build(
     let framework_str = manifest.build.framework.as_str();
     let (states_to_check, component_count) =
         extract_component_states(&row_yaml, &manifest.scope, framework_str);
-    let bundle_js_path = scratch.join("dist").join("bundle.js");
+    let bundle_js_path = kept.join("dist").join("bundle.js");
     let render_summary = run_headless_render_check(framework_str, &bundle_js_path, &states_to_check).await;
 
     let js_hash = format!("{:x}", Sha256::digest(&artifacts.js_bytes));
@@ -1039,7 +1048,7 @@ async fn check_manifest_and_build(
         slug,
         row_yaml,
         has_frame,
-        package_exports: statecraft_sync_core::importer::bundler::read_package_exports(&artifacts.scratch_dir),
+        package_exports: statecraft_sync_core::importer::bundler::read_package_exports(&kept),
         js_bytes: artifacts.js_bytes,
         css_bytes: artifacts.css_bytes,
         assets: artifacts.assets,
@@ -1731,8 +1740,8 @@ async fn run_publish_tool(
         saved.context("saving the repository from statecraft.yaml")?;
     }
 
-    if let Some(mtime) = max_mtime_under(&repo_root) {
-        let _ = write_build_marker(&checked.scratch, mtime);
+    if let Some(stamp) = source_stamp(&repo_root) {
+        let _ = write_build_marker(&checked.scratch, &stamp);
     }
 
     let now_ms = now_epoch_ms_f64();

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { mock } from 'node:test'
 import * as Y from 'yjs'
-import { getStates, stateMapFromPlain } from '../../../convex/yjsSchema'
+import { getStates, restoreFrame, stateMapFromPlain, trashFrame } from '../../../convex/yjsSchema'
 import { watchCodeEdits } from '../codeEdits'
 import { ORIGIN_FROM_CANVAS, ORIGIN_LOCAL, ORIGIN_REMOTE } from '../yjsSchema'
 
@@ -76,6 +76,31 @@ test('Undo counts as a new edit and does not undo the time', () => {
     t.undo.undo()
     assert.equal(String(t.frame().get('code')), '<p/>')
     assert.equal(t.at(), 160_000)
+    t.stop()
+  } finally {
+    mock.timers.reset()
+  }
+})
+
+test('Restore and Undo of a delete count as a change to the code at that moment', () => {
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 100_000 })
+  try {
+    const t = setup()
+    // Restore from Trash.
+    t.doc.transact(() => trashFrame(t.frame(), { at: 100_000 }), ORIGIN_LOCAL)
+    assert.equal(t.at(), undefined, 'a delete is not a change to the code')
+    mock.timers.tick(60_000)
+    t.doc.transact(() => restoreFrame(t.frame()), ORIGIN_LOCAL)
+    assert.equal(t.at(), 160_000)
+    assert.equal(t.frame().get('codeChangedBy'), 'sam')
+
+    // Undo of a delete in the editor.
+    mock.timers.tick(60_000)
+    t.doc.transact(() => trashFrame(t.frame(), { at: Date.now() }), ORIGIN_LOCAL)
+    mock.timers.tick(60_000)
+    t.undo.undo()
+    assert.equal(t.frame().get('deletedAt'), undefined)
+    assert.equal(t.at(), 280_000)
     t.stop()
   } finally {
     mock.timers.reset()

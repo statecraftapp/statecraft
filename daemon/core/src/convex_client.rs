@@ -3962,6 +3962,10 @@ pub struct DesignSystemMetaSlim {
     pub published_at: Option<f64>,
     #[serde(rename = "publisherKind", default)]
     pub publisher_kind: Option<String>,
+    /// The warnings in the design system's status, such as a stopped rebuild
+    /// loop. Empty from a server that does not send them.
+    #[serde(default)]
+    pub warnings: Vec<crate::importer::BuildWarning>,
 }
 
 /// Status of an outbound run (proposal #208 / export #186). Shared shape —

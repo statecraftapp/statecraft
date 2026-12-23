@@ -79,8 +79,28 @@
 //! names rotate belongs in
 //! [`crate::workspace_watcher::IGNORED_DIR_NAMES`], which is the only layer
 //! that can see it.
+//!
+//! # Paths the build reports writing
+//!
+//! The build driver records every file its own process writes into the repo,
+//! and the build passes that list to [`record_build_writes`]. During a build
+//! and for [`ECHO_GRACE`] after it, an event for one of those paths is an echo
+//! whatever the file now holds. This covers a plugin that writes new bytes on
+//! every build, such as Vben's `vite:archiver`, which zips the output into
+//! `dist.zip`. A follow-up build asked for only by such paths is not run
+//! ([`followup_needed`]).
+//!
+//! # Stopping a loop that still happens
+//!
+//! A write made by a child process of the build is not in that list. So the
+//! rebuilds are counted: a build asked for only by changes that arrived during
+//! the previous build (or its grace period), and whose bundle came out the
+//! same, is one more turn of a loop. After [`LOOP_LIMIT`] turns in a row,
+//! changes that arrive during a build no longer start another one, and
+//! [`finish_build`] returns the paths so the user can be told. A change made
+//! while no build runs starts a build as usual and resets the count.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -95,10 +115,34 @@ use crate::locks::lock_recover;
 /// save made while reading the canvas gets through.
 const ECHO_GRACE: Duration = Duration::from_secs(2);
 
+/// How many builds in a row may be started only by changes made during the
+/// build before, each with an unchanged bundle, before such changes stop
+/// starting builds.
+pub const LOOP_LIMIT: u32 = 5;
+
 #[derive(Debug)]
 enum Phase {
+    /// No build has run for this slug since the daemon started.
+    Idle,
     Running,
     Finished(Instant),
+}
+
+/// What asked for a build.
+#[derive(Debug, Default, Clone)]
+struct Cause {
+    /// Changed paths that arrived while a build ran, or in its grace period.
+    in_build: Vec<PathBuf>,
+    /// Anything else: a change made while no build ran, a person, the first
+    /// build, the resume sweep.
+    other: bool,
+}
+
+impl Cause {
+    /// Only changes that arrived during a build asked for this.
+    fn only_in_build(&self) -> bool {
+        !self.other && !self.in_build.is_empty()
+    }
 }
 
 #[derive(Debug)]
@@ -111,15 +155,54 @@ struct Record {
     /// finished, so its grace-tail events are not lost). Rotated into
     /// `touched_last_build` when the next build starts.
     touched_this_build: HashMap<PathBuf, Contents>,
+    /// Paths the last build's own process wrote into the repo, as the build
+    /// driver reported them.
+    written_by_build: HashSet<PathBuf>,
+    /// Requests that arrived since the current build started. They ask for
+    /// the next build.
+    pending: Cause,
+    /// The requests that started the current build.
+    this_build: Cause,
+    /// Builds in a row started only by changes made during the build before,
+    /// each with an unchanged bundle.
+    loop_turns: u32,
 }
 
 impl Record {
     fn new() -> Self {
         Self {
-            phase: Phase::Running,
+            phase: Phase::Idle,
             touched_last_build: HashMap::new(),
             touched_this_build: HashMap::new(),
+            written_by_build: HashSet::new(),
+            pending: Cause::default(),
+            this_build: Cause::default(),
+            loop_turns: 0,
         }
+    }
+
+    fn in_window(&self) -> bool {
+        match self.phase {
+            Phase::Idle => false,
+            Phase::Running => true,
+            Phase::Finished(at) => at.elapsed() <= ECHO_GRACE,
+        }
+    }
+
+    fn loop_stopped(&self) -> bool {
+        self.loop_turns >= LOOP_LIMIT
+    }
+}
+
+/// `path` with its folder's symlinks resolved, so `/tmp/x` and
+/// `/private/tmp/x` compare equal. The file itself may not exist.
+fn real_path(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .map(|p| p.join(name))
+            .unwrap_or_else(|_| path.to_path_buf()),
+        _ => path.to_path_buf(),
     }
 }
 
@@ -152,7 +235,83 @@ pub fn record_build_started(workspace_id: &str, slug: &str) {
     let mut map = lock_recover(state());
     let record = map.entry(key(workspace_id, slug)).or_insert_with(Record::new);
     record.touched_last_build = std::mem::take(&mut record.touched_this_build);
+    record.this_build = std::mem::take(&mut record.pending);
     record.phase = Phase::Running;
+}
+
+/// The paths the build's own process wrote into the repo. Replaces the list
+/// from the build before.
+pub fn record_build_writes(workspace_id: &str, slug: &str, paths: &[PathBuf]) {
+    let mut map = lock_recover(state());
+    let record = map.entry(key(workspace_id, slug)).or_insert_with(Record::new);
+    record.written_by_build = paths.iter().map(|p| real_path(p)).collect();
+}
+
+/// Record a request for a build. `changed` is the path of a file change the
+/// watcher saw; `None` is any other request. A change counts as made during a
+/// build when a build for this slug is running or finished within
+/// [`ECHO_GRACE`].
+pub fn note_request(workspace_id: &str, slug: &str, changed: Option<&Path>) {
+    let mut map = lock_recover(state());
+    let record = map.entry(key(workspace_id, slug)).or_insert_with(Record::new);
+    match changed {
+        Some(path) if record.in_window() => record.pending.in_build.push(real_path(path)),
+        _ => record.pending.other = true,
+    }
+}
+
+/// Whether changes made during builds have stopped starting builds for this
+/// slug, and a change arriving now counts as made during one. See
+/// [`LOOP_LIMIT`].
+pub fn loop_stopped_now(workspace_id: &str, slug: &str) -> bool {
+    let map = lock_recover(state());
+    map.get(&key(workspace_id, slug))
+        .is_some_and(|record| record.in_window() && record.loop_stopped())
+}
+
+/// A build ended. `unchanged` is true when it succeeded with the same bundle
+/// as before. Returns the paths that started it when this build made the
+/// count of loop turns reach [`LOOP_LIMIT`], so the caller can tell the user
+/// once.
+pub fn finish_build(workspace_id: &str, slug: &str, unchanged: bool) -> Option<Vec<PathBuf>> {
+    let mut map = lock_recover(state());
+    let record = map.get_mut(&key(workspace_id, slug))?;
+    if unchanged && record.this_build.only_in_build() {
+        record.loop_turns = record.loop_turns.saturating_add(1);
+    } else {
+        record.loop_turns = 0;
+    }
+    if record.loop_turns == LOOP_LIMIT {
+        let mut paths = record.this_build.in_build.clone();
+        paths.sort();
+        paths.dedup();
+        return Some(paths);
+    }
+    None
+}
+
+/// Whether the follow-up build that requests made during the last build
+/// asked for should run. It does not run when every request was a change to a
+/// path that build wrote itself, or when the loop has been stopped and every
+/// request was a change made during a build. Requests it drops are cleared.
+pub fn followup_needed(workspace_id: &str, slug: &str) -> bool {
+    let mut map = lock_recover(state());
+    let Some(record) = map.get_mut(&key(workspace_id, slug)) else {
+        return true;
+    };
+    if !record.pending.only_in_build() {
+        return true;
+    }
+    let all_written = record
+        .pending
+        .in_build
+        .iter()
+        .all(|p| record.written_by_build.contains(p));
+    if all_written || record.loop_stopped() {
+        record.pending = Cause::default();
+        return false;
+    }
+    true
 }
 
 /// A build for `(workspace_id, slug)` has ended, on any outcome — published,
@@ -180,8 +339,9 @@ pub fn note_event(workspace_id: &str, slug: &str, path: &Path) {
 /// Is this event an echo of our own build?
 ///
 /// True only when a build for this slug is running (or finished within
-/// [`ECHO_GRACE`]), the previous build touched this same path, and the path
-/// holds what it held then. A slug we
+/// [`ECHO_GRACE`]), and either the last build reported writing this path, or
+/// the previous build touched this same path and the path holds what it held
+/// then. A slug we
 /// have never built answers `false`. Building is the safe direction: a
 /// needless build costs time, while a dropped save costs the engineer's edit.
 pub fn is_build_echo(workspace_id: &str, slug: &str, path: &Path) -> bool {
@@ -189,12 +349,11 @@ pub fn is_build_echo(workspace_id: &str, slug: &str, path: &Path) -> bool {
     let Some(record) = map.get(&key(workspace_id, slug)) else {
         return false;
     };
-    let in_window = match record.phase {
-        Phase::Running => true,
-        Phase::Finished(at) => at.elapsed() <= ECHO_GRACE,
-    };
-    if !in_window {
+    if !record.in_window() {
         return false;
+    }
+    if record.written_by_build.contains(&real_path(path)) {
+        return true;
     }
     let Some(then) = record.touched_last_build.get(path).copied() else {
         return false;
@@ -394,6 +553,107 @@ mod tests {
 
         forget(ws, slug);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Vben's `vite:archiver` writes `dist.zip` with new bytes on every
+    /// build. The build reports writing it, so its event is an echo whatever
+    /// the bytes, and the follow-up it queued does not run.
+    #[test]
+    fn a_file_the_build_reports_writing_is_an_echo_whatever_its_bytes() {
+        let dir = std::env::temp_dir().join(format!("build-echo-zip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("dist.zip");
+        let (ws, slug) = ("ws11", "vben-admin");
+
+        record_build_started(ws, slug);
+        std::fs::write(&zip, "zip 1").unwrap();
+        note_event(ws, slug, &zip);
+        assert!(!is_build_echo(ws, slug, &zip), "nothing is known about the first build's writes yet");
+        note_request(ws, slug, Some(&zip));
+        record_build_writes(ws, slug, std::slice::from_ref(&zip));
+        assert!(!followup_needed(ws, slug), "the only change was the build's own zip");
+        record_build_finished(ws, slug);
+        assert_eq!(finish_build(ws, slug, false), None);
+
+        record_build_started(ws, slug);
+        std::fs::write(&zip, "zip 2, new bytes").unwrap();
+        note_event(ws, slug, &zip);
+        assert!(is_build_echo(ws, slug, &zip));
+
+        // A person's change to another file during the build still builds.
+        let button = dir.join("Button.vue");
+        std::fs::write(&button, "<button/>").unwrap();
+        assert!(!is_build_echo(ws, slug, &button));
+        note_request(ws, slug, Some(&button));
+        record_build_writes(ws, slug, std::slice::from_ref(&zip));
+        assert!(followup_needed(ws, slug));
+
+        forget(ws, slug);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A loop the build's list cannot see, such as a file a child process
+    /// writes, stops after `LOOP_LIMIT` unchanged builds and is reported once.
+    #[test]
+    fn a_loop_of_unchanged_builds_stops_and_is_reported_once() {
+        let (ws, slug) = ("ws12", "looping");
+        let out = p("out.txt");
+        // The first build: a person asked for it.
+        note_request(ws, slug, None);
+        record_build_started(ws, slug);
+        note_request(ws, slug, Some(&out));
+        assert!(followup_needed(ws, slug));
+        record_build_finished(ws, slug);
+        assert_eq!(finish_build(ws, slug, false), None);
+
+        let mut reported = Vec::new();
+        let mut builds = 0;
+        for turn in 1..=LOOP_LIMIT + 2 {
+            builds = turn;
+            record_build_started(ws, slug);
+            assert!(!loop_stopped_now(ws, slug) || turn > LOOP_LIMIT);
+            note_request(ws, slug, Some(&out));
+            record_build_finished(ws, slug);
+            if let Some(paths) = finish_build(ws, slug, true) {
+                reported.push((turn, paths));
+            }
+            if !followup_needed(ws, slug) {
+                break;
+            }
+        }
+        assert_eq!(builds, LOOP_LIMIT, "no follow-up runs once the loop is stopped");
+        assert_eq!(reported, vec![(LOOP_LIMIT, vec![out.clone()])]);
+        assert!(loop_stopped_now(ws, slug), "a change during the grace period does not build");
+
+        // A change made while no build runs builds again, and resets the count.
+        {
+            let mut map = lock_recover(state());
+            let record = map.get_mut(&key(ws, slug)).unwrap();
+            record.phase = Phase::Finished(Instant::now() - ECHO_GRACE - Duration::from_secs(1));
+        }
+        assert!(!loop_stopped_now(ws, slug));
+        note_request(ws, slug, Some(&out));
+        record_build_started(ws, slug);
+        record_build_finished(ws, slug);
+        assert_eq!(finish_build(ws, slug, true), None);
+        assert!(!loop_stopped_now(ws, slug));
+        forget(ws, slug);
+    }
+
+    /// Builds with a new bundle are not a loop, however they were started.
+    #[test]
+    fn builds_that_change_the_bundle_never_count_as_a_loop() {
+        let (ws, slug) = ("ws13", "busy");
+        record_build_started(ws, slug);
+        record_build_finished(ws, slug);
+        for _ in 0..LOOP_LIMIT * 2 {
+            note_request(ws, slug, Some(&p("src/Button.tsx")));
+            record_build_started(ws, slug);
+            record_build_finished(ws, slug);
+            assert_eq!(finish_build(ws, slug, false), None);
+        }
+        assert!(!loop_stopped_now(ws, slug));
+        forget(ws, slug);
     }
 
     #[test]

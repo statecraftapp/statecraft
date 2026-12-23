@@ -15,6 +15,8 @@ import { Button, Page, PageHeader, Row, Stack, Text } from '../ui';
 import { runtimeConfig } from '../lib/runtimeConfig';
 import { LatestBuildFailedCallout } from '../components/LatestBuildFailedCallout';
 import { DevServerStatusCallout } from '../components/DevServerStatusCallout';
+import { RebuildLoopCallout } from '../components/RebuildLoopCallout';
+import { rebuildLoopNotice } from '../lib/rebuildLoopText';
 import { buildFailureLabel } from '../components/buildFailureText';
 
 // Per-design-system detail page (redesign): a live look at a workspace design
@@ -71,6 +73,7 @@ export function DesignSystemDetailRoute() {
   const buildFailure = row?.buildFailure ?? null;
   const devServer =
     row?.devServerStartedAtMs !== undefined || row?.personalDevServerStartedAtMs !== undefined;
+  const rebuildLoop = rebuildLoopNotice(row?.status);
 
   const breadcrumb = [
     { label: 'Design systems', to: `/w/${workspaceId}/design-systems` },
@@ -210,6 +213,12 @@ export function DesignSystemDetailRoute() {
               personalRunning={row.personalDevServerStartedAtMs !== undefined}
               teamRunning={row.devServerStartedAtMs !== undefined}
             />
+          </Stack>
+        )}
+
+        {rebuildLoop && (
+          <Stack paddingBottom={6}>
+            <RebuildLoopCallout notice={rebuildLoop} />
           </Stack>
         )}
 

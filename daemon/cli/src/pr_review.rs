@@ -81,7 +81,11 @@ pub async fn cmd_pr_review(args: PrReviewArgs) -> Result<()> {
     let base_sha = git(&checkout, &["merge-base", &args.base, "HEAD"])?;
 
     let client = crate::signed_in_client()?;
-    let (workspace_id, _) = crate::resolve_workspace_with_slug(&client, args.workspace.as_deref()).await?;
+    let workspace = crate::workspace_for_design_system(args.workspace.as_deref(), &design_system);
+    let (workspace_id, _) = crate::resolve_workspace_with_slug(&client, workspace).await?;
+    // The server looks the design system up by slug, so send the slug of
+    // whatever reference was given.
+    let design_system = crate::resolve_design_system_row(&client, &workspace_id, &design_system).await?.slug;
 
     let agent = coding_agent::agent_for_run(&client, args.agent.as_deref(), coding_agent::pick_agent).await?;
 

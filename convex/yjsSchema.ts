@@ -204,10 +204,17 @@ export function trashFrame(
   else frame.delete('deletedBatch');
 }
 
-export function restoreFrame(frame: Y.Map<unknown>): void {
+/**
+ * Take a frame out of Trash. A restore by a person counts as a change to the
+ * frame's code at that moment, so pass `changed` for one. A file saved under
+ * the frame's name while it was in Trash is then older than the frame, and
+ * goes to Frame history.
+ */
+export function restoreFrame(frame: Y.Map<unknown>, changed?: { at: number; userId?: string }): void {
   frame.delete('deletedAt');
   frame.delete('deletedBy');
   frame.delete('deletedBatch');
+  if (changed) stampCode(frame, { ...changed, source: 'app' });
 }
 
 /** An entry of another type is a fault in the document, and must not stop a save. */

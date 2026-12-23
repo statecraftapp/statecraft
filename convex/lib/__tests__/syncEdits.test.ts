@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as Y from 'yjs';
-import { frameOrder, getStates, getStickyNotes, getTransitions, seedYDocFromProject, stampCode } from '../../yjsSchema';
+import { frameOrder, getStates, getStickyNotes, getTransitions, restoreFrame, seedYDocFromProject, stampCode, trashFrame } from '../../yjsSchema';
+import { restoreBatchFrames } from '../frameRestore';
 import { sha256Hex } from '../folderRelay';
 import { applySyncEdits, type SyncEdit } from '../syncEdits';
 
@@ -186,4 +187,50 @@ test('an app time in the future does not win for ever', async () => {
   const doc = project();
   typeInApp(doc, 'APP', by.now + 1);
   assert.deepEqual((await save(doc, 2000)).statuses, ['keptFile']);
+});
+
+// A file saved under a frame's name while the frame was in Trash, sent with no
+// base, as sync sends it after a restore.
+const saveWhileInTrash = (doc: Y.Doc, fileTime: number, text = 'FILE') =>
+  applySyncEdits(doc, [{ kind: 'code', frameId: 'a', code: text, fileTime }], by);
+
+test('a restored frame keeps its code, and a file saved while it was in Trash goes to history', async () => {
+  const restores = {
+    'Restore in the editor': (doc: Y.Doc) => restoreFrame(frame(doc), { at: 5000, userId: 'sam' }),
+    'Undo of a delete on disk': (doc: Y.Doc) =>
+      assert.deepEqual(restoreBatchFrames(doc, ['a', 'gone'], 'set-1', { at: 5000, userId: 'sam' }), {
+        restored: 1,
+        gone: 1,
+      }),
+  };
+  for (const [how, restore] of Object.entries(restores)) {
+    const doc = project();
+    typeInApp(doc, 'APP', 2000);
+    trashFrame(frame(doc), { at: 3000, batchId: 'set-1' });
+    restore(doc);
+    const result = await saveWhileInTrash(doc, 4000);
+    assert.deepEqual(result.statuses, ['keptApp'], how);
+    assert.equal(code(doc), 'APP<p>a</p>', how);
+    assert.equal(result.replaced[0].code, 'FILE', how);
+    assert.equal(result.replaced[0].source, 'file', how);
+  }
+});
+
+test('a file edit made after a restore wins', async () => {
+  const doc = project();
+  typeInApp(doc, 'APP', 2000);
+  trashFrame(frame(doc), { at: 3000, batchId: 'set-1' });
+  restoreBatchFrames(doc, ['a'], 'set-1', { at: 5000, userId: 'sam' });
+  const result = await saveWhileInTrash(doc, 6000);
+  assert.deepEqual(result.statuses, ['keptFile']);
+  assert.equal(code(doc), 'FILE');
+  assert.equal(result.replaced[0].code, 'APP<p>a</p>');
+  assert.equal(result.replaced[0].changedAt, 5000);
+});
+
+test('a frame deleted again since the set keeps its new delete', () => {
+  const doc = project();
+  trashFrame(frame(doc), { at: 3000, batchId: 'set-2' });
+  assert.deepEqual(restoreBatchFrames(doc, ['a'], 'set-1', { at: 5000 }), { restored: 0, gone: 0 });
+  assert.equal(frame(doc).get('deletedAt'), 3000);
 });

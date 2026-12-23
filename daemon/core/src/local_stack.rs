@@ -19,6 +19,11 @@ use crate::auth::{self, StoredAuth};
 use crate::convex_client::ConvexHttpClient;
 use crate::deployment::{self, DeploymentOverride};
 
+/// The error when `node` is not on PATH. The version is the one
+/// `scripts/local/stack.mjs` checks: 22.13 is the first with `node:sqlite`.
+pub const NODE_NOT_FOUND: &str =
+    "Statecraft needs Node.js 22.13 or later, and `node` was not found on PATH.";
+
 /// What the launcher prints once everything is up (`ready {json}`), and what
 /// it records in `stack.json`.
 #[derive(Debug, Clone, Deserialize)]
@@ -221,7 +226,7 @@ pub async fn start(opts: &StartOptions, stderr: Stdio) -> Result<(Child, Ready)>
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(stderr);
     let mut child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            anyhow::anyhow!("Statecraft needs Node.js 22 or later, and `node` was not found on PATH.")
+            anyhow::anyhow!(NODE_NOT_FOUND)
         } else {
             anyhow::Error::new(e).context("starting the local stack")
         }

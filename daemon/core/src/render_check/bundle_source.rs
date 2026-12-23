@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::importer::bundler::{scratch_dir_for, LIVE_SCRATCH_DIR};
+use crate::importer::bundler::{kept_live_build_dir, scratch_dir_for, LIVE_SCRATCH_DIR};
 use crate::live_source::{manifest::load_manifest, registry};
 
 /// Where a design system's last local build put its entry bundle.
@@ -58,7 +58,8 @@ pub fn locate(workspace_id: &str, ds_slug: &str) -> Result<LocalBundle, String> 
         LIVE_SCRATCH_DIR,
     );
     Ok(LocalBundle {
-        bundle_js: scratch.join("dist").join("bundle.js"),
+        // The build moves its results out of the repo.
+        bundle_js: kept_live_build_dir(&scratch).join("dist").join("bundle.js"),
         slug: ds_slug.to_string(),
     })
 }

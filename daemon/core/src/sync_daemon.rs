@@ -1320,10 +1320,11 @@ impl SyncDaemon {
                         added_ws_engines.push(eng);
                         added_ws_watchers.push(w);
                     }
-                    Err(err) => tracing::warn!(
-                        "ws watcher failed for {}: {err:#}",
-                        ds_folder.display()
-                    ),
+                    Err(err) => {
+                        tracing::warn!("ws watcher failed for {}: {err:#}", ds_folder.display());
+                        // Nothing holds this engine, so stop its loops here.
+                        eng.stop().await;
+                    }
                 },
                 Err(err) => tracing::warn!("ws engine failed for {ws_slug}: {err:#}"),
             }

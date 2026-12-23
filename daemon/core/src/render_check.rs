@@ -40,7 +40,8 @@
 //!
 //! Only a locally built one. `renderDsComponents` resolves a bundle's relative
 //! chunks against the directory it was read from, so a design system that
-//! code-splits is checkable from `.statecraft-live-build/<slug>/dist/` and not
+//! code-splits is checkable from the build's kept `dist/` folder
+//! (`kept_live_build_dir`) and not
 //! over HTTP, where the chunks are separate URLs with no local tree to walk.
 //! That covers exactly the libraries most likely to need checking.
 //!

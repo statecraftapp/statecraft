@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -85,4 +85,28 @@ test('devServerRepoWriteWarning caps long file lists', () => {
   assert.ok(warning);
   assert.match(warning.message, /\+2 more/);
   assert.match(warning.message, /build\.pluginFilter\.exclude/);
+});
+
+test('absolutePaths lists every repo write a build made, including files removed again', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'sc-repo-writes-build-'));
+  const scratch = path.join(dir, '.statecraft-live-build', 'ui');
+  mkdirSync(path.join(dir, 'apps', 'web'), { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const watcher = watchServeRepoWrites({ repoRoot: dir, scratch }, () => {});
+  try {
+    // An archiver plugin zips the output next to the app's config.
+    writeFileSync(path.join(dir, 'apps', 'web', 'dist.zip'), 'zip');
+    const temp = path.join(dir, 'apps', 'web', 'dist.zip.partial');
+    writeFileSync(temp, 'x');
+    unlinkSync(temp);
+    writeFileSync(path.join(scratch, 'bundle.js'), '');
+  } finally {
+    watcher.stop();
+  }
+  const real = realpathSync(dir);
+  assert.deepEqual(watcher.absolutePaths(), [
+    path.join(real, 'apps', 'web', 'dist.zip'),
+    path.join(real, 'apps', 'web', 'dist.zip.partial'),
+  ]);
+  rmSync(dir, { recursive: true, force: true });
 });

@@ -2531,8 +2531,9 @@ mod tests {
     }
 
     /// A new file is saved under the name of a frame in Trash, then the frame is
-    /// restored. The server must compare times, so that the version it does not
-    /// keep goes to Frame history.
+    /// restored. The restore is the newer change, so the server keeps the
+    /// frame's code and puts the file's code in Frame history. Sync then
+    /// writes the frame's code to the file.
     #[test]
     fn restoring_a_frame_sends_a_new_file_under_its_name_as_a_conflict() {
         let mut p = Project::synced(&TWO);
@@ -2541,8 +2542,10 @@ mod tests {
         assert!(p.file("states/cart.jsx").is_none());
         p.save("states/cart.jsx", "NEW DESIGN");
         p.pass(&[]);
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("NEW DESIGN"), "left alone while in Trash");
         restore(&p, "a");
-        let edits = p.read().unwrap().edits;
+        // With no base, the server compares the file's time with the restore.
+        let edits = p.pass(&["keptApp"]);
         assert!(
             matches!(
                 &edits[..],
@@ -2550,6 +2553,32 @@ mod tests {
             ),
             "{edits:?}"
         );
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("AAA"));
+        assert!(p.messages().contains("Frame history"), "{}", p.messages());
+        assert!(!p.record.as_ref().unwrap().frames["a"].removed);
+        assert_eq!(p.pass(&[]), []);
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("AAA"));
+    }
+
+    /// A file edit made after a restore is based on the restored code, so it
+    /// wins as any other edit does.
+    #[test]
+    fn a_file_edit_after_a_restore_wins() {
+        let mut p = Project::synced(&TWO);
+        trash(&p, "a");
+        p.pass(&[]);
+        p.save("states/cart.jsx", "NEW DESIGN");
+        p.pass(&[]);
+        restore(&p, "a");
+        p.pass(&["keptApp"]);
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("AAA"));
+        p.save("states/cart.jsx", "LATER EDIT");
+        let edits = p.pass(&["applied"]);
+        let [Edit::Code { base_hash, code, .. }] = &edits[..] else { panic!("{edits:?}") };
+        assert_eq!(base_hash.as_deref(), Some(hash(b"AAA").as_str()));
+        assert_eq!(code, "LATER EDIT");
+        assert_eq!(p.file("states/cart.jsx").as_deref(), Some("LATER EDIT"));
+        assert_eq!(p.pass(&[]), []);
     }
 
     /// The server applies a file's edit, and sync records the file's new hash

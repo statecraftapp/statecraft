@@ -1286,6 +1286,9 @@ export const getMetaBySlug = query({
       lastBuild: withCleanBuildText(row).lastBuild ?? null,
       publishedAt: row.publishedBundle?.publishedAt ?? null,
       publisherKind: row.publishedBundle?.publisherKind ?? null,
+      // Non-fatal findings from the last check, such as a stopped rebuild
+      // loop, for `statecraft design-system status`.
+      warnings: (row.status && cleanStatus(row.status).warnings) ?? [],
     };
   },
 });

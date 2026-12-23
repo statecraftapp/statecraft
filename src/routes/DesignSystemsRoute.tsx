@@ -70,6 +70,8 @@ export type SlimDesignSystemRow = {
   devServerStartedAtMs?: number;
   personalDevServerStartedAtMs?: number;
   devServerNotice?: DevServerNotice | null;
+  /** The last check's result. Only its warnings are read here. */
+  status?: { warnings?: Array<{ code: string; message: string }> };
 };
 
 /** A slim row with its bodies joined back on: what the YAML editor edits. */

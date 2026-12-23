@@ -87,6 +87,10 @@ pub struct BundleArtifacts {
     /// DS-import agent's `try_build` result), `run_live_build` into the row's
     /// `status.warnings` and so into `_status.md`.
     pub warnings: Vec<BuildWarning>,
+    /// Absolute paths in the repo that the build's own process wrote, as the
+    /// build driver reported them. The folder watcher ignores changes to
+    /// them, so they do not start another build.
+    pub repo_writes: Vec<PathBuf>,
 }
 
 /// An export of the bundle that comes from an installed npm package, as the
@@ -6822,7 +6826,7 @@ fn write_workspace_build_log(
     stdout: &str,
     stderr: &str,
 ) -> Option<PathBuf> {
-    if fs::create_dir_all(scratch).is_err() {
+    if create_build_folder(scratch).is_err() {
         return None;
     }
     let log_path = scratch.join("workspace-build.log");
@@ -6895,7 +6899,7 @@ fn write_install_log_inner(
     provenance: &str,
     append: bool,
 ) -> Option<PathBuf> {
-    if fs::create_dir_all(scratch).is_err() {
+    if create_build_folder(scratch).is_err() {
         return None;
     }
     let log_path = scratch.join("install.log");
@@ -8157,9 +8161,9 @@ fn strip_ansi(input: &str) -> String {
 // Re-uses the same scratch + Vite + install machinery as `build_bundle`,
 // but driven by an explicit entry file (the engineer's barrel) plus an
 // optional `frameComponent` wrapper, instead of the importer's auto-walk
-// of components dirs. The scratch dir is persistent (one per slug, lives
-// at `<repo>/.statecraft-live-build/<slug>/`), so the daemon's rebuild
-// loop only pays the npm-install cost once per slug per machine.
+// of components dirs. The scratch dir is `<repo>/.statecraft-live-build/<slug>/`.
+// The daemon builds there, then moves the results out of the repo and removes
+// the rest (`move_live_build_out_of_repo`).
 // =====================================================================
 
 pub const LIVE_SCRATCH_DIR: &str = ".statecraft-live-build";
@@ -8247,6 +8251,182 @@ pub fn scratch_dir_for(
     let anchor = install_folder(repo_root, install_cwd_rel);
     let folder = if slug.trim().is_empty() { "_build" } else { slug };
     anchor.join(base).join(folder)
+}
+
+/// Files a live build makes that are read after it: the bundle and the
+/// records the build driver writes. They and every `.log` file are moved out
+/// of the repo by [`move_live_build_out_of_repo`].
+const KEPT_BUILD_FILES: &[&str] = &["dist", "package-exports.json", "node-imports.json"];
+
+/// The dev server's folder inside a live build's scratch. It stays while the
+/// server runs. It must be inside the install folder: the modules the server
+/// generates, such as the entry, the prelude and the frame wrapper, import the
+/// repo's packages, and the bundler finds those in the `node_modules` folders
+/// above the importing file. [`create_build_folder`] gives it a `.gitignore`.
+pub const DEV_SERVER_FOLDER: &str = "serve";
+
+/// Where the results of the live build that uses `scratch` are kept, outside
+/// the repo: `~/.statecraft/live-builds/<slug>-<hash>/`. The hash is of the
+/// scratch path, with the repo folder's symlinks resolved, so two repos with
+/// the same slug do not share a folder.
+pub fn kept_live_build_dir(scratch: &Path) -> PathBuf {
+    let base = crate::auth::state_dir().unwrap_or_else(|_| std::env::temp_dir().join(".statecraft"));
+    kept_dir_under(&base, scratch)
+}
+
+fn kept_dir_under(base: &Path, scratch: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let slug = scratch.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // The scratch and its base folder may not exist. The folder above them
+    // is the repo, or the install folder in it, which does.
+    let resolved = match scratch.parent().and_then(Path::parent) {
+        Some(anchor) => anchor
+            .canonicalize()
+            .map(|a| a.join(scratch.strip_prefix(anchor).unwrap_or(scratch)))
+            .unwrap_or_else(|_| scratch.to_path_buf()),
+        None => scratch.to_path_buf(),
+    };
+    let hash = format!("{:x}", Sha256::digest(resolved.to_string_lossy().as_bytes()));
+    base.join("live-builds").join(format!("{slug}-{}", &hash[..12]))
+}
+
+/// Where a webpack or Rspack build that uses `scratch` keeps its cache: in the
+/// build's kept folder outside the repo, so it survives the removal of the
+/// scratch after each build. `None` for a scratch that is not a live build's,
+/// such as a dev server's, which keeps its cache in its own folder.
+pub fn bundler_cache_dir(scratch: &Path) -> Option<PathBuf> {
+    let base = scratch.parent()?.file_name()?.to_str()?;
+    (base == LIVE_SCRATCH_DIR).then(|| kept_live_build_dir(scratch).join("bundler-cache"))
+}
+
+/// Hold the build folder `scratch` for one build. The sync program and a
+/// coding agent's design system check use the same folder, and each removes
+/// the working files when it finishes, so the second build waits for the
+/// first. The lock is a file in the user's temporary folder, outside the
+/// repo, named like the build's kept folder, so it works across processes.
+/// `None` when the lock cannot be taken, and then the build goes ahead
+/// without it.
+pub async fn lock_live_build(scratch: &Path) -> Option<nix::fcntl::Flock<fs::File>> {
+    let name = kept_live_build_dir(scratch).file_name()?.to_string_lossy().into_owned();
+    let path = std::env::temp_dir().join("statecraft-build-locks").join(format!("{name}.lock"));
+    tokio::task::spawn_blocking(move || lock_file(&path, true)).await.ok().flatten()
+}
+
+fn lock_file(path: &Path, wait: bool) -> Option<nix::fcntl::Flock<fs::File>> {
+    use nix::fcntl::{Flock, FlockArg};
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).ok()?;
+    }
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    let arg = if wait { FlockArg::LockExclusive } else { FlockArg::LockExclusiveNonblock };
+    match Flock::lock(file, arg) {
+        Ok(lock) => Some(lock),
+        Err((_, e)) => {
+            if wait {
+                tracing::warn!("[bundler] could not lock {}: {e}", path.display());
+            }
+            None
+        }
+    }
+}
+
+/// Move a live build's results out of the repo, then remove its working files
+/// from the repo. Returns the folder that now holds the results.
+///
+/// A live build must leave the repo unchanged, but its generated modules have
+/// to sit inside the install folder to find its packages. So the build runs
+/// there, and afterwards only the dev server's folder stays, for as long as
+/// the server runs. Each step is best effort: a file that cannot be moved is
+/// logged and the rest still goes.
+pub fn move_live_build_out_of_repo(scratch: &Path) -> PathBuf {
+    let kept = kept_live_build_dir(scratch);
+    move_build_files(scratch, &kept);
+    kept
+}
+
+pub(super) fn move_build_files(scratch: &Path, kept: &Path) {
+    // A build that stopped before it made its folder has nothing to keep.
+    if !scratch.is_dir() {
+        remove_empty_scratch(scratch);
+        return;
+    }
+    if let Err(e) = fs::create_dir_all(kept) {
+        tracing::warn!("[bundler] could not create {}: {e}", kept.display());
+        return;
+    }
+    let logs: Vec<String> = fs::read_dir(scratch)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.ends_with(".log"))
+                .collect()
+        })
+        .unwrap_or_default();
+    for name in KEPT_BUILD_FILES.iter().copied().chain(logs.iter().map(String::as_str)) {
+        let from = scratch.join(name);
+        let to = kept.join(name);
+        // An old copy goes, so a build that wrote no record leaves none.
+        remove_path(&to);
+        if from.symlink_metadata().is_err() {
+            continue;
+        }
+        if fs::rename(&from, &to).is_err() {
+            // A repo on another disk cannot be renamed into the home folder.
+            if let Err(e) = copy_path(&from, &to) {
+                tracing::warn!("[bundler] could not keep {}: {e}", from.display());
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(scratch) {
+        for entry in entries.flatten() {
+            if entry.file_name() != DEV_SERVER_FOLDER {
+                remove_path(&entry.path());
+            }
+        }
+    }
+    remove_empty_scratch(scratch);
+}
+
+/// Remove `scratch` if it is empty, then its base folder
+/// (`.statecraft-live-build`) if that holds nothing but its `.gitignore`.
+pub fn remove_empty_scratch(scratch: &Path) {
+    let _ = fs::remove_dir(scratch);
+    let Some(base) = scratch.parent() else { return };
+    if base.file_name().and_then(|n| n.to_str()) != Some(LIVE_SCRATCH_DIR) {
+        return;
+    }
+    let only_gitignore = fs::read_dir(base)
+        .map(|entries| entries.flatten().all(|e| e.file_name() == ".gitignore"))
+        .unwrap_or(false);
+    if only_gitignore {
+        let _ = fs::remove_file(base.join(".gitignore"));
+        let _ = fs::remove_dir(base);
+    }
+}
+
+fn remove_path(path: &Path) {
+    let result = match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(_) => return,
+    };
+    if let Err(e) = result {
+        tracing::warn!("[bundler] could not remove {}: {e}", path.display());
+    }
+}
+
+fn copy_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_dir() {
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_path(&entry.path(), &to.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(from, to).map(|_| ())
+    }
 }
 
 /// The folder packages are installed in: `install.installCwd` when it is a
@@ -9339,20 +9519,11 @@ async fn build_legacy_bundle(
         scratch_dir: spec.scratch,
         build_log,
         warnings,
+        // Statecraft's own bundler does not run the repo's plugins.
+        repo_writes: Vec::new(),
     })
 }
 
-/// Create the `<base>/<slug>/` scratch and seed a `.gitignore` next to it so
-/// contents are silently ignored. Idempotent: the second call is a no-op, so
-/// the installed scratch toolchain is reused across rebuilds.
-///
-/// The `.gitignore` goes beside the scratch, derived from `scratch.parent()`.
-/// It used to be built from the `LIVE_SCRATCH_DIR` constant joined onto the
-/// repo root, which was wrong in two ways at once: the CI path's scratch base
-/// is `.statecraft-ci-build`, so that directory was never gitignored (the
-/// write landed in a sibling that may not even exist, and the error was
-/// swallowed by `let _ =`), and a scratch nested under `install_cwd` would
-/// have had the same problem. Deriving the parent covers both.
 /// Delete the repo-root scratch this slug used to build in, once its scratch
 /// has moved under `install.installCwd`.
 ///
@@ -9635,33 +9806,55 @@ fn remove_orphaned_root_scratch(repo_root: &Path, scratch: &Path) {
     }
 }
 
+/// Create a build's `<base>/<slug>/` scratch with its `.gitignore`. Safe to
+/// call again: the scratch's installed toolchain is kept across rebuilds.
 pub(super) fn ensure_local_scratch_dir(scratch: &Path) -> std::io::Result<()> {
-    fs::create_dir_all(scratch)?;
-    let is_scratch_base = |p: &Path| {
+    create_build_folder(scratch)
+}
+
+/// Create a folder that Statecraft builds in. When the folder is inside
+/// Statecraft's own `.statecraft-live-build` or `.statecraft-ci-build`
+/// folder, that folder gets a `.gitignore` holding `*` before anything is
+/// made in it, so the repo's `git status` never shows it. This covers a
+/// build's `<base>/<slug>/` folder and a dev server's
+/// `<base>/<slug>/serve/` folder. Every path that makes such a folder comes
+/// through here.
+///
+/// A build that finishes at the same moment removes the `.gitignore` and its
+/// folder when they hold nothing else (see [`remove_empty_scratch`]), so the
+/// `.gitignore` is checked again once `dir` exists. Git does not list empty
+/// folders, so the repo looks unchanged throughout.
+///
+/// A folder outside those, such as `--scratch-dir /tmp/out`, gets no
+/// `.gitignore`, and nothing is written into its parent.
+pub fn create_build_folder(dir: &Path) -> std::io::Result<()> {
+    let base = dir.ancestors().take(3).find(|p| {
         p.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n == LIVE_SCRATCH_DIR || n == CI_SCRATCH_DIR)
-    };
-    let gi_dir = if scratch.parent().is_some_and(is_scratch_base) {
-        scratch.parent()
-    } else if is_scratch_base(scratch) {
-        Some(scratch)
-    } else {
-        None
-    };
-    if let Some(dir) = gi_dir {
-        // `*` also ignores this `.gitignore`, so the folder never shows in
-        // `git status`. A file holding the earlier seed (`*` then
-        // `!.gitignore`, which kept the folder visible) is rewritten.
-        // Only Statecraft's own `.statecraft-*-build` folder ever receives `*`:
-        // an external `--scratch-dir /tmp/out` must never write `/tmp/.gitignore`.
-        let gi = dir.join(".gitignore");
-        let seeded = fs::read_to_string(&gi).ok();
-        if seeded.is_none() || seeded.as_deref() == Some("*\n!.gitignore\n") {
-            let _ = fs::write(&gi, "*\n");
-        }
+    });
+    if let Some(base) = base {
+        fs::create_dir_all(base)?;
+        seed_build_gitignore(base);
+    }
+    fs::create_dir_all(dir)?;
+    if let Some(base) = base {
+        seed_build_gitignore(base);
     }
     Ok(())
+}
+
+/// Write `*` to the `.gitignore` in Statecraft's build folder `base`. `*`
+/// also ignores the `.gitignore` itself. A file holding an older seed (`*`
+/// then `!.gitignore`, which left the folder visible) is rewritten.
+fn seed_build_gitignore(base: &Path) {
+    let gi = base.join(".gitignore");
+    let seeded = fs::read_to_string(&gi).ok();
+    if seeded.is_none() || seeded.as_deref() == Some("*\n!.gitignore\n") {
+        if let Err(e) = fs::write(&gi, "*\n") {
+            tracing::warn!("[bundler] could not write {}: {e}", gi.display());
+        }
+    }
 }
 
 /// Conventional paths the CLI / tray surface as hint text when asking
@@ -16563,6 +16756,99 @@ mod leave_repo_unchanged_tests {
         let offered = err.command.unwrap();
         assert_eq!(offered.command, "npm install -g corepack");
         assert_eq!(offered.source, SetupCommandSource::Corepack);
+    }
+
+    /// Twenty kept a 1.8 MB `.statecraft-live-build/` after every build. The
+    /// results now leave the repo, and only the dev server's folder stays.
+    #[test]
+    fn a_finished_live_build_leaves_only_the_dev_server_folder_in_the_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        let tools = tmp.path().join("tools/node_modules");
+        fs::create_dir_all(&tools).unwrap();
+        let scratch = scratch_dir_for(&repo, None, "twenty", LIVE_SCRATCH_DIR);
+        ensure_local_scratch_dir(&scratch).unwrap();
+        write(&scratch, "dist/bundle.js", "export const A = 1;\n");
+        write(&scratch, "dist/assets/chunk.js", "");
+        write(&scratch, "build.log", "log");
+        write(&scratch, "package-exports.json", "{}");
+        write(&scratch, "statecraft-entry.js", "");
+        write(&scratch, "peers/react.js", "");
+        write(&scratch, "serve/statecraft-serve-input.json", "{}");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&tools, scratch.join("node_modules")).unwrap();
+
+        let kept = kept_dir_under(&home, &scratch);
+        move_build_files(&scratch, &kept);
+
+        assert!(kept.starts_with(&home));
+        assert_eq!(fs::read_to_string(kept.join("dist/bundle.js")).unwrap(), "export const A = 1;\n");
+        assert!(kept.join("dist/assets/chunk.js").exists());
+        assert!(kept.join("build.log").exists());
+        assert!(kept.join("package-exports.json").exists());
+        assert!(tools.exists(), "the linked build tools are left alone");
+        let left: Vec<String> = fs::read_dir(&scratch)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, vec!["serve".to_string()]);
+
+        // With no dev server, nothing of Statecraft's is left in the repo.
+        fs::remove_dir_all(scratch.join("serve")).unwrap();
+        remove_empty_scratch(&scratch);
+        assert!(!repo.join(LIVE_SCRATCH_DIR).exists());
+    }
+
+    /// A coding agent's check and a sync build of the same design system use
+    /// one folder. The second waits, so neither removes the other's files.
+    #[test]
+    fn a_second_build_of_the_same_folder_waits_for_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = tmp.path().join("kept/build.lock");
+        let first = lock_file(&lock, false).expect("the first build takes the lock");
+        assert!(lock_file(&lock, false).is_none(), "the second build must wait");
+        drop(first);
+        assert!(lock_file(&lock, false).is_some());
+    }
+
+    #[test]
+    fn a_live_build_keeps_the_bundler_cache_outside_the_repo() {
+        let repo = tempfile::tempdir().unwrap();
+        let scratch = scratch_dir_for(repo.path(), None, "ui", LIVE_SCRATCH_DIR);
+        let cache = bundler_cache_dir(&scratch).expect("a live build has a kept cache");
+        assert!(!cache.starts_with(repo.path()));
+        assert!(cache.starts_with(kept_live_build_dir(&scratch)));
+        assert_eq!(bundler_cache_dir(&scratch.join(DEV_SERVER_FOLDER)), None);
+    }
+
+    #[test]
+    fn a_second_build_replaces_the_kept_results() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let home = tmp.path().join("home");
+        let scratch = scratch_dir_for(&repo, None, "ui", LIVE_SCRATCH_DIR);
+        let kept = kept_dir_under(&home, &scratch);
+        write(&scratch, "dist/old-chunk.js", "");
+        write(&scratch, "package-exports.json", "{}");
+        move_build_files(&scratch, &kept);
+        write(&scratch, "dist/bundle.js", "new");
+        move_build_files(&scratch, &kept);
+        assert!(kept.join("dist/bundle.js").exists());
+        assert!(!kept.join("dist/old-chunk.js").exists());
+        assert!(!kept.join("package-exports.json").exists(), "a build that wrote no record leaves none");
+        assert!(!repo.join(LIVE_SCRATCH_DIR).exists());
+    }
+
+    #[test]
+    fn two_repos_with_the_same_slug_keep_their_results_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let a = scratch_dir_for(&tmp.path().join("a"), None, "ui", LIVE_SCRATCH_DIR);
+        let b = scratch_dir_for(&tmp.path().join("b"), None, "ui", LIVE_SCRATCH_DIR);
+        assert_ne!(kept_dir_under(&home, &a), kept_dir_under(&home, &b));
+        assert_eq!(kept_dir_under(&home, &a), kept_dir_under(&home, &a));
     }
 
     #[tokio::test]

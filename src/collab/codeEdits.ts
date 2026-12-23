@@ -69,6 +69,11 @@ export function watchCodeEdits(
         }
       } else if (target instanceof Y.Map && event.keys.has('code')) {
         changed.add(target as Y.Map<unknown>)
+      } else if (target instanceof Y.Map && target.parent === states && event.keys.get('deletedAt')?.action === 'delete') {
+        // A restore, from Trash or by Undo, counts as a change to the code at
+        // this moment. A file saved under the frame's name while it was in
+        // Trash is then older, and goes to Frame history.
+        changed.add(target as Y.Map<unknown>)
       }
     }
     if (changed.size === 0) return

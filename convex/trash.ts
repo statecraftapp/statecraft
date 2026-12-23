@@ -10,7 +10,7 @@ import { deleteProjectCascade } from './projects';
 import { TRASHED_FROM } from './schema';
 import { auth } from './auth';
 import { hasMembership, requireMembership } from './workspaces';
-import { findFrame, restoreFrame, trashedFrames } from './yjsSchema';
+import { restoreBatchFrames } from './lib/frameRestore';
 
 const MAX_ITEMS = 500;
 
@@ -69,9 +69,9 @@ export const undoBatch = mutation({
   handler: async (ctx, { batchId }) => {
     const batch = await batchOf(ctx, batchId);
     if (!batch) throwAppError('NOT_FOUND', { resource: 'trash' });
-    await requireMembership(ctx, batch.workspaceId, 'editor');
+    const { userId } = await requireMembership(ctx, batch.workspaceId, 'editor');
     const projects = await restoreAll(ctx, batch.projectIds, (p) => p.trashBatch === batchId);
-    const result = batch.frames ? { ...projects, ...(await restoreFrames(ctx, batch)) } : projects;
+    const result = batch.frames ? { ...projects, ...(await restoreFrames(ctx, batch, userId)) } : projects;
     if (batch.undoneAt === undefined) await ctx.db.patch(batch._id, { undoneAt: Date.now() });
     return result;
   },
@@ -152,7 +152,7 @@ export const forProject = query({
 });
 
 /** Restore the frames that are still in Trash from this set. */
-async function restoreFrames(ctx: MutationCtx, batch: Doc<'trashBatches'>) {
+async function restoreFrames(ctx: MutationCtx, batch: Doc<'trashBatches'>, userId: string) {
   const result = { frames: 0, framesGone: 0, stillInTrash: [] as string[] };
   for (const [projectId, frameIds] of byProject(batch.frames ?? [])) {
     // includes-trash: the project can be in Trash from another delete.
@@ -161,14 +161,9 @@ async function restoreFrames(ctx: MutationCtx, batch: Doc<'trashBatches'>) {
     const doc =
       project &&
       (await changeProjectDoc(ctx, projectId, (doc) => {
-        const trashed = trashedFrames(doc);
-        for (const id of frameIds) {
-          const frame = trashed.find((m) => m.get('id') === id);
-          if (frame?.get('deletedBatch') === batch.batchId) {
-            restoreFrame(frame);
-            result.frames += 1;
-          } else if (!frame && !findFrame(doc, id)) result.framesGone += 1;
-        }
+        const done = restoreBatchFrames(doc, frameIds, batch.batchId, { at: Date.now(), userId });
+        result.frames += done.restored;
+        result.framesGone += done.gone;
       }));
     if (!doc) result.framesGone += frameIds.length;
     if (project?.trashedAt !== undefined && result.frames > before) {

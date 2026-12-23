@@ -293,6 +293,15 @@ impl WorkspaceFolderWatcher {
     }
 }
 
+/// Dropping a `JoinHandle` does not stop its task. The reconcile loop holds
+/// the engine and the file watcher. It must end with the watcher, or a stopped
+/// engine keeps watching repos and scheduling builds next to its replacement.
+impl Drop for WorkspaceFolderWatcher {
+    fn drop(&mut self) {
+        self.reconcile_handle.abort();
+    }
+}
+
 /// The three actions a reconcile tick can take, derived purely from the
 /// current `local_roots` routing map vs. the desired (registry-derived) map.
 /// Extracted so the diff logic is unit-testable without a live watcher,
@@ -629,6 +638,39 @@ pub fn is_ignored_path(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sync folder change stops the workspace engine and drops its watcher.
+    /// The reconcile loop holds the old engine, so if it outlives the watcher
+    /// the old engine keeps scheduling first builds next to the new engine:
+    /// each new design system then built and published twice.
+    #[tokio::test]
+    async fn dropping_the_watcher_stops_its_reconcile_loop() {
+        let held = Arc::new(());
+        let in_loop = Arc::clone(&held);
+        let reconcile_handle = tokio::spawn(async move {
+            let _engine_stand_in = in_loop;
+            loop {
+                sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let debouncer = new_debouncer(Duration::from_millis(150), None, |_| {}).unwrap();
+        let watcher = WorkspaceFolderWatcher {
+            _debouncer: Arc::new(Mutex::new(debouncer)),
+            reconcile_handle,
+        };
+        drop(watcher);
+        for _ in 0..50 {
+            if Arc::strong_count(&held) == 1 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            Arc::strong_count(&held),
+            1,
+            "the reconcile loop still runs, and still holds the old engine"
+        );
+    }
 
     #[test]
     fn is_ignored_path_catches_install_thrash_dirs() {
@@ -1079,6 +1121,15 @@ async fn handle_path(
                 );
                 return Ok(());
             }
+            // Builds kept changing files that started the next build, and the
+            // user has been told. A change during a build no longer starts one.
+            if !manual && crate::live_source::build_echo::loop_stopped_now(&engine.workspace_id, &slug) {
+                debug!(
+                    "[ws-watcher] not rebuilding {slug} (rebuild loop stopped): {}",
+                    path.display()
+                );
+                return Ok(());
+            }
             // INFO, not debug. Every watcher-driven build was scheduled by a
             // `debug!` line, and the daemon's log carries no DEBUG at all — so
             // when three repos rebuilt 9,738 times in 8.5 hours (#273) nothing
@@ -1094,7 +1145,12 @@ async fn handle_path(
             } else {
                 BuildTrigger::Watch
             };
-            engine.schedule_live_build_with(slug, trigger);
+            if manual {
+                // A person asked, so this is never a turn of a rebuild loop.
+                engine.schedule_live_build_with(slug, trigger);
+            } else {
+                engine.schedule_live_build_for_change(slug, trigger, path.to_path_buf());
+            }
             Ok(())
         }
     }
