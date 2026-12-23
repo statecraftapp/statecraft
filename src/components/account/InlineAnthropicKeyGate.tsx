@@ -49,7 +49,7 @@ export function InlineAnthropicKeyGate({
   // On a team server the CLI must sign in to this server before it can register MCP.
   const mcpSetupCmd = runtimeConfig().localMode
     ? 'statecraft mcp install'
-    : `statecraft login --server ${runtimeConfig().editorOrigin ?? window.location.origin} && statecraft mcp install`;
+    : `statecraft login ${runtimeConfig().editorOrigin ?? window.location.origin} && statecraft mcp install`;
   const workspaceRef =
     (workspaceId && workspaces?.find((w) => w._id === workspaceId)?.slug) ||
     workspaceId ||

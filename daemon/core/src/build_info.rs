@@ -8,7 +8,7 @@
 
 /// The backend used when no deployment is saved in settings
 /// (`deployment.rs`): the one-machine stack `statecraft local start` runs. A
-/// team server is chosen with `statecraft login --server`. Both variants use
+/// team server is chosen with `statecraft login`. Both variants use
 /// the local stack's default port; a dev build differs only in the editor
 /// and canvas ports, which are `npm run dev`'s.
 pub const DEFAULT_CONVEX_URL: &str = "http://127.0.0.1:3290";

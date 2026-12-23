@@ -412,7 +412,7 @@ export function PendingEditsSection({
                       <Text as="p" size="xs" tone="secondary" lineHeight="normal">
                         Connect once with{' '}
                         <code>
-                          statecraft login --server {runtimeConfig().editorOrigin ?? window.location.origin} &amp;&amp; statecraft mcp install
+                          statecraft login {runtimeConfig().editorOrigin ?? window.location.origin} &amp;&amp; statecraft mcp install
                         </code>
                         , then run in your repository:
                       </Text>

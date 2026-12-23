@@ -260,7 +260,7 @@ export function SyncIndicator(props: SyncIndicatorProps) {
                           folder for coding agents:
                         </Text>
                         <CodeBlock wrap>
-                          {`statecraft login --server ${cfg.editorOrigin ?? window.location.origin}\nstatecraft sync ~/Statecraft`}
+                          {`statecraft login ${cfg.editorOrigin ?? window.location.origin}\nstatecraft sync ~/Statecraft`}
                         </CodeBlock>
                       </Stack>
                     )}

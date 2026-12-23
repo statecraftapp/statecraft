@@ -746,7 +746,7 @@ function buildCliCommand(run: Run): string | null {
   // On a team server the CLI must sign in to this server first.
   const login = runtimeConfig().localMode
     ? ''
-    : `statecraft login --server ${runtimeConfig().editorOrigin ?? window.location.origin}\n`;
+    : `statecraft login ${runtimeConfig().editorOrigin ?? window.location.origin}\n`;
   return login + parts.join(' ');
 }
 

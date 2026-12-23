@@ -38,7 +38,7 @@ export function ServerAgentKeyNotice({
   const origin = runtimeConfig().editorOrigin ?? window.location.origin;
   const mcpSetupCmd = localMode
     ? 'statecraft mcp install'
-    : `statecraft login --server ${origin} && statecraft mcp install`;
+    : `statecraft login ${origin} && statecraft mcp install`;
 
   const handleSave = async () => {
     const trimmed = value.trim();

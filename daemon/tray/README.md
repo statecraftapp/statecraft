@@ -112,7 +112,7 @@ side by side and they'll never clobber each other.
 With no server saved in settings, both variants use the one-machine stack
 (`http://127.0.0.1:3290`, `DEFAULT_CONVEX_URL` in
 `daemon/core/src/build_info.rs`). To use a team server, choose **Join a team
-server…** in the app, or run `statecraft login --server <editor URL>`.
+server…** in the app, or run `statecraft login <editor URL>`.
 
 The sync folder path is stored in `settings.json` in the same state
 directory.

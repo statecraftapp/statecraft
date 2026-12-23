@@ -23,7 +23,7 @@ jobs:
   publish:
     runs-on: ubuntu-latest
     steps:
-      - uses: statecraftapp/statecraft/.github/actions/publish@v1
+      - uses: statecraftapp/statecraft/.github/actions/publish@v3
         with:
           statecraft-token: ${{ secrets.STATECRAFT_TOKEN }}
           statecraft-url: https://editor.statecraft.example.com
@@ -43,7 +43,7 @@ a build step before publishing — turn the relevant half off:
         with: { ref: ${{ github.event.release.tag_name }} }
       - run: pnpm install --frozen-lockfile
 
-      - uses: statecraftapp/statecraft/.github/actions/publish@v1
+      - uses: statecraftapp/statecraft/.github/actions/publish@v3
         with:
           statecraft-token: ${{ secrets.STATECRAFT_TOKEN }}
           statecraft-url: https://editor.statecraft.example.com

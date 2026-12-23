@@ -64,7 +64,7 @@ jobs:
       pull-requests: write   # for the sticky comment
       contents: read
     steps:
-      - uses: statecraftapp/statecraft/.github/actions/pr-review@v1
+      - uses: statecraftapp/statecraft/.github/actions/pr-review@v3
         with:
           statecraft-token: ${{ secrets.STATECRAFT_PR_REVIEW_TOKEN }}
           statecraft-base-url: https://editor.statecraft.example.com

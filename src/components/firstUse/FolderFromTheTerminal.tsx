@@ -29,7 +29,7 @@ export function FolderFromTheTerminal({
   // On a team server the CLI must sign in to this server before it can import.
   const command = runtimeConfig().localMode
     ? importCmd
-    : `statecraft login --server ${window.location.origin}\n${importCmd}`;
+    : `statecraft login ${window.location.origin}\n${importCmd}`;
 
   return (
     <FirstUseShell

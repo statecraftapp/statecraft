@@ -101,7 +101,7 @@ inputs:
   statecraft-cli-version:
     description: >
       Statecraft CLI version installed on the runner. Defaults to `latest`;
-      pin a version (for example `1.0.2`) to lock against breaking CLI changes.
+      pin a version (for example `3.0.0`) to lock against breaking CLI changes.
     required: false
     default: 'latest'
 

@@ -6,7 +6,7 @@ Linux host with **Docker Compose**.
 The first person to sign up becomes the server admin. After that, people need an
 email invite or a join link to create an account. To let your whole company sign
 up without one, set `SIGN_UP_EMAILS` (for example `@yourcompany.com`). To
-connect the command line, run `statecraft login --server <editor URL>`.
+connect the command line, run `statecraft login <editor URL>`.
 
 [`../.env.example`](../.env.example) lists every setting, including email,
 sign-in with GitHub, Google or GitLab, and the GitHub App.

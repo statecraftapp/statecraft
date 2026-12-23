@@ -9349,7 +9349,7 @@ async fn build_legacy_bundle(
                      outside the configured content / `@source` globs, or an `@apply` against a \
                      utility that wasn't generated.",
                     "Confirm the file carrying these directives is reached by your Tailwind \
-                     content globs (`--tailwind-config` for v3) / `@source` globs (v4).",
+                     content globs (`tailwind.build.config` in `statecraft.yaml` for v3) or `@source` globs (v4).",
                 )
             };
             return Err(ImportError {

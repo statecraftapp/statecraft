@@ -63,7 +63,7 @@ pub fn is_local() -> bool {
 }
 
 /// The team server this machine is pointed at, if any: a saved deployment
-/// that is not the one-machine stack. `statecraft login --server` and the
+/// that is not the one-machine stack. `statecraft login` and the
 /// desktop app's "Join a team server" both write it.
 pub fn team_server() -> Option<DeploymentOverride> {
     load_override().filter(|o| !o.local)

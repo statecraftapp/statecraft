@@ -492,7 +492,7 @@ enum Cmd {
     /// sets the same value in App settings.
     ///
     /// `deployment` is the server this computer uses. `statecraft local start`
-    /// and `statecraft login --server` set it.
+    /// and `statecraft login` set it.
     Config {
         #[command(subcommand)]
         command: ConfigCmd,
@@ -1140,7 +1140,7 @@ enum ConfigCmd {
     Get {
         /// Setting name: `sync-folder`, the folder sync writes your projects
         /// to, or `deployment`, the server this computer uses. `statecraft
-        /// login --server` and `statecraft local start` set `deployment`.
+        /// login` and `statecraft local start` set `deployment`.
         key: String,
     },
     /// Set a setting. For `sync-folder`, the folder is made if it does not
@@ -1155,7 +1155,7 @@ enum ConfigCmd {
     Unset {
         /// Setting name: `sync-folder`, the folder sync writes your projects
         /// to, or `deployment`, the server this computer uses. `statecraft
-        /// login --server` and `statecraft local start` set `deployment`.
+        /// login` and `statecraft local start` set `deployment`.
         key: String,
     },
     /// Print every setting, one `key = value` per line. A setting with no
@@ -1163,7 +1163,7 @@ enum ConfigCmd {
     ///
     /// `sync-folder` is the folder sync writes your projects to.
     /// `deployment` is the server this computer uses, set by `statecraft
-    /// login --server` or `statecraft local start`.
+    /// login` or `statecraft local start`.
     List {
         /// Print a JSON array in place of the table.
         #[arg(long)]
@@ -4256,7 +4256,7 @@ fn cmd_config_set(key: &str, value: &str) -> Result<()> {
         }
         "deployment" => {
             let _ = value;
-            bail!("`deployment` is set by `statecraft local start`. Use `statecraft login --server <editor URL>` to use a team server, or `statecraft local start` for this machine.");
+            bail!("`deployment` is set by `statecraft local start`. Use `statecraft login <editor URL>` to use a team server, or `statecraft local start` for this machine.");
         }
         _ => unknown_config_key(key),
     }

@@ -399,7 +399,7 @@ function BrowserTeamServerGuide() {
   const connection = useQuery(api.agentRuns.myConnection, {});
   const { loading: keyLoading, ready: keyReady } = useAnthropicKeyReady();
   const origin = runtimeConfig().editorOrigin ?? window.location.origin;
-  const connectCmd = `statecraft login --server ${origin} && statecraft mcp install`;
+  const connectCmd = `statecraft login ${origin} && statecraft mcp install`;
   const syncCmd = 'statecraft sync ~/Statecraft';
   const mac = isMacPlatform();
 

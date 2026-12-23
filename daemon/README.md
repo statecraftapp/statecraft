@@ -26,7 +26,7 @@ are out of date.
 statecraft local start
 
 # Sign in to a team server, using its editor URL
-statecraft login --server https://editor.example.com
+statecraft login https://editor.example.com
 
 # Sign in without a browser
 STATECRAFT_PASSWORD=… statecraft login --email you@example.com

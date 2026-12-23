@@ -277,7 +277,7 @@ On a team server, people import design systems and journeys with their own
 coding agent too. Each person runs this once, with the server's editor address:
 
 ```sh
-statecraft login --server https://editor.statecraft.example.com && statecraft mcp install
+statecraft login https://editor.statecraft.example.com && statecraft mcp install
 ```
 
 The server needs no Anthropic API key for these imports. In the macOS desktop
