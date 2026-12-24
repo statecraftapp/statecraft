@@ -1,0 +1,73 @@
+.card {
+  min-width: 0;
+  border-radius: var(--r-card);
+}
+.plain {
+  background: var(--ink-0);
+  border: 1px solid var(--line-soft);
+}
+/* Recessed: a secondary-surface box with a hairline edge (was QuietPanel). */
+.quiet {
+  background: var(--ink-1);
+  border: var(--bw) solid var(--line-soft);
+}
+.outline {
+  background: transparent;
+  border: 1px solid var(--line-soft);
+}
+.eyebrow {
+  margin-bottom: var(--space-1-5);
+}
+.dashed {
+  background: transparent;
+  border: 1px dashed var(--line-soft);
+}
+/* Raised: a white card on the white page, lifted by a hairline ring. */
+.raised {
+  background: var(--ink-0);
+  border-radius: 14px;
+  box-shadow: var(--shadow-raised);
+  overflow: hidden;
+}
+.slotted {
+  display: flex;
+  flex-direction: column;
+}
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: 15px var(--space-5);
+  border-bottom: 0.5px solid var(--hairline);
+}
+.title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.01em;
+  line-height: var(--lh-tight);
+  color: var(--text-0);
+}
+.headerEnd {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.meta {
+  font-size: var(--fs-sm);
+  color: var(--text-3);
+}
+.body {
+  min-width: 0;
+}
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-3-5) var(--space-5);
+  border-top: 0.5px solid var(--hairline);
+  background: color-mix(in srgb, var(--well) 45%, transparent);
+}

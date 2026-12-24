@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-join-team-server"
+description = "Enables the join_team_server command without any pre-configured scope."
+commands.allow = ["join_team_server"]
+
+[[permission]]
+identifier = "deny-join-team-server"
+description = "Denies the join_team_server command without any pre-configured scope."
+commands.deny = ["join_team_server"]

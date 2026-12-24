@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-current-setup-command"
+description = "Enables the current_setup_command command without any pre-configured scope."
+commands.allow = ["current_setup_command"]
+
+[[permission]]
+identifier = "deny-current-setup-command"
+description = "Denies the current_setup_command command without any pre-configured scope."
+commands.deny = ["current_setup_command"]

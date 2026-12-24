@@ -1,0 +1,106 @@
+name: Typesense Dashboard
+slug: typesense-dashboard
+framework: vue
+
+source:
+  live: true
+
+# `#q-app` is a virtual specifier @quasar/app-vite injects; the repo's own
+# boot files, store and router import `defineBoot` / `defineStore` /
+# `defineRouter` from it. We emit our own Vite config and never load Quasar's
+# app plugin, so nothing supplies it — an inline shim does. Note the shim OWNS
+# the whole export surface of the specifier once aliased, so every name any
+# source file imports from `#q-app` has to be here.
+aliases:
+  - name: "#q-app"
+    source: |
+      export const defineBoot = (fn) => fn;
+      export const defineRouter = (fn) => fn;
+      export const defineStore = (fn) => fn;
+      export const defineSsrCreate = (fn) => fn;
+      export const defineConfig = (c) => c;
+
+build:
+  framework: vue
+  # Quasar ships prebuilt ESM components, so the barrel just re-exports the
+  # package plus its stylesheet. No pluginsSource: we are not compiling the
+  # repo's own .vue files against Quasar's app plugin, only re-exporting the
+  # library.
+  entrySource: |
+    import 'quasar/dist/quasar.css';
+    import '@quasar/extras/material-icons/material-icons.css';
+    export * from 'quasar';
+
+  # Quasar is a PLUGIN — `app.use(Quasar)` — which a frameComponent cannot do.
+  # This is the half of the frame contract that exists for exactly this case.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { Quasar } from 'quasar';
+    export default function installFrame(app: App) {
+      app.use(Quasar, {});
+    }
+
+# Quasar's runtime reads all five at module scope. They are TOP-LEVEL manifest
+# keys, not part of `build:`.
+defines:
+  - key: __QUASAR_VERSION__
+    value: '"2.22.0"'
+  - key: __QUASAR_SSR__
+    value: "false"
+  - key: __QUASAR_SSR_SERVER__
+    value: "false"
+  - key: __QUASAR_SSR_CLIENT__
+    value: "false"
+  - key: __QUASAR_SSR_PWA__
+    value: "false"
+
+install:
+  installCwd: .
+
+docs: |
+  Typesense Dashboard — a Quasar app.
+
+  Principles
+  - Quasar is the design system. Build from `<q-*>` components: `<q-card>`,
+    `<q-input>`, `<q-select>`, `<q-btn>`, `<q-expansion-item>`.
+  - Inputs are `filled` in this app and carry a floating `label`.
+  - Colour comes from Quasar's palette props (`color="primary"`, `dark`), not
+    hex values.
+
+  Don'ts
+  - Do not write raw `<button>` / `<input>`; use `<q-btn>` / `<q-input>`.
+  - Do not hand-roll a dropdown; `<q-select>` is the control.
+
+scope:
+  - QBtn
+  - QInput
+  - QSelect
+  - QCard
+  - QCardSection
+  - QIcon
+  - QExpansionItem
+  - QSeparator
+  - QChip
+  - QToggle
+
+components:
+  - label: Button
+    tagName: QBtn
+    category: Form
+    snippet: "<q-btn label=\"Login\" color=\"primary\" />"
+  - label: Input
+    tagName: QInput
+    category: Form
+    snippet: "<q-input filled label=\"Api Key\" />"
+  - label: Select
+    tagName: QSelect
+    category: Form
+    snippet: "<q-select filled label=\"Protocol\" :model-value=\"'http'\" :options=\"['http','https']\" />"
+  - label: Card
+    tagName: QCard
+    category: Layout
+    snippet: "<q-card><q-card-section>Body</q-card-section></q-card>"
+  - label: Expansion item
+    tagName: QExpansionItem
+    category: Layout
+    snippet: "<q-expansion-item label=\"Advanced settings\" />"

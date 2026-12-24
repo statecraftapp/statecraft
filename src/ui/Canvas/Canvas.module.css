@@ -1,0 +1,333 @@
+/* Chrome the canvas document draws around and over state frames. Geometry
+   (positions, sizes, zoom-compensated widths) arrives as inline style from the
+   component; everything that does not move lives here. */
+
+/* ---- Document + viewport ---- */
+.document {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  width: 100vw;
+  background: var(--canvas-stage);
+  /* The iframe has no .app-container clipping, so a wide floating panel near
+     the edge would otherwise add a scrollbar. */
+  overflow: hidden;
+}
+
+.bootShell {
+  position: relative;
+  height: 100vh;
+  background: var(--canvas-stage);
+}
+.bootStatus {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.viewport {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  /* Stop scroll-chaining / rubber-band reaching the document while panning (WebKit). */
+  overscroll-behavior: none;
+  background-color: var(--canvas-stage);
+}
+
+.transformLayer {
+  position: relative;
+  transform-origin: 0 0;
+  will-change: transform;
+  /* Viewport-sized, never content-sized: see Canvas.tsx on the oversized-layer drift. */
+  min-width: 100%;
+  min-height: 100%;
+}
+.animating {
+  transition: transform 0.3s ease;
+}
+
+.overlayLayer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+.layerSelection { z-index: 99; }
+.layerCursors { z-index: 100; }
+
+.clickAway {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+}
+
+/* ---- State frame ---- */
+.frame {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex-shrink: 0;
+  padding-bottom: 28px;
+}
+
+.positioner {
+  position: relative;
+}
+
+.frameName {
+  font-size: var(--fs-base);
+  font-weight: var(--fw-semibold);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 16rem;
+  cursor: grab;
+}
+.frameNamePointer {
+  cursor: pointer;
+}
+
+.frameNameInput {
+  font-family: inherit;
+  font-size: var(--fs-base);
+  font-weight: var(--fw-semibold);
+  color: inherit;
+  background: var(--ink-0);
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  outline: none;
+  padding: 0 3px;
+  min-width: 0;
+  max-width: 12rem;
+}
+
+.artboard {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  background-color: var(--ink-0);
+  border-radius: var(--r-card);
+  /* Always a 1px border, so turning a project border colour on or off does not
+     shift the content. The colour is project data (--frame-border). */
+  border: 1px solid var(--frame-border, transparent);
+  transition: width 0.2s, height 0.2s;
+}
+.artboardResizing {
+  transition: none;
+}
+.artboardClip {
+  overflow: hidden;
+}
+.artboardSelected {
+  outline: 2px solid var(--accent);
+}
+/* PR-review highlight: an outset ring the iframe child cannot cover. */
+.artboardHighlighted {
+  box-shadow: 0 0 0 2px var(--brand);
+}
+
+.resizeEdge,
+.resizeCorner {
+  position: absolute;
+}
+.resizeEdge { z-index: 30; }
+.resizeCorner { z-index: 31; }
+.resizeNS { cursor: ns-resize; }
+.resizeEW { cursor: ew-resize; }
+.resizeNWSE { cursor: nwse-resize; }
+.resizeNESW { cursor: nesw-resize; }
+.resizeGrip {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--ink-0);
+  border-style: solid;
+  border-color: var(--accent);
+  pointer-events: none;
+}
+
+/* ---- Canvas-level overlays ---- */
+.dropGhost {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent);
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--ink-0);
+  box-shadow: 0 0 0 6px rgba(60, 100, 220, 0.12);
+  pointer-events: none;
+  z-index: 100;
+  opacity: 0.85;
+}
+.dropGhostLabel {
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  color: var(--text-3);
+}
+
+.marquee {
+  position: absolute;
+  border: 1px solid var(--accent);
+  background-color: color-mix(in srgb, var(--accent) 12%, transparent);
+  pointer-events: none;
+  z-index: 6;
+}
+
+.snapGuide {
+  position: absolute;
+  background: var(--accent);
+  pointer-events: none;
+  z-index: 7;
+}
+
+.sizeReadout {
+  position: absolute;
+  background: var(--accent);
+  color: var(--white);
+  font-weight: var(--fw-semibold);
+  line-height: 1.3;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.banner {
+  position: absolute;
+  top: 1rem;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  max-width: 32rem;
+  padding: var(--space-2) var(--space-4);
+  background-color: var(--ink-2);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--r-btn);
+  box-shadow: var(--shadow-md);
+  font-size: var(--fs-base);
+}
+.bannerAccent {
+  border-color: var(--accent);
+  max-width: none;
+}
+.bannerPassive {
+  pointer-events: none;
+  color: var(--text-2);
+  text-align: center;
+}
+
+.transitionLayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 5;
+  overflow: visible;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* ---- Peer presence ---- */
+.peerCursor {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  transition: transform 80ms linear;
+  will-change: transform;
+}
+.peerCursorArrow {
+  display: block;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.4));
+}
+.peerCursorName {
+  display: inline-block;
+  margin-left: 12px;
+  margin-top: -4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  color: var(--white);
+  white-space: nowrap;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+/* ---- Inside a frame host (canvas document, not the user's realm) ---- */
+.hitLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.hitLayerCopy {
+  cursor: copy;
+}
+.hitLayerView {
+  z-index: 20;
+  cursor: crosshair;
+  user-select: auto;
+  -webkit-user-select: auto;
+}
+
+.elementOutline {
+  position: absolute;
+  pointer-events: none;
+  outline-offset: -2px;
+}
+.descentOutline {
+  outline: 2px dotted var(--sc-selection);
+  background: rgba(47, 129, 247, 0.04);
+  z-index: 49;
+}
+.commentOutline {
+  outline: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  border-radius: 2px;
+  z-index: 30;
+}
+
+.dropIndicator {
+  position: absolute;
+  pointer-events: none;
+  z-index: 50;
+  --drop-colour: var(--sc-selection);
+}
+.dropInvalid {
+  --drop-colour: #ff6060;
+}
+.dropInside {
+  outline: 2px dashed var(--drop-colour);
+  outline-offset: -2px;
+  background: rgba(47, 129, 247, 0.08);
+}
+.dropInside.dropInvalid {
+  background: rgba(255, 96, 96, 0.08);
+}
+.dropLine {
+  background: var(--drop-colour);
+  box-shadow: 0 0 0 1px var(--drop-colour);
+}
+
+.floatingAnchor {
+  position: fixed;
+  left: 0;
+  top: 0;
+  visibility: hidden;
+  z-index: 1000;
+}

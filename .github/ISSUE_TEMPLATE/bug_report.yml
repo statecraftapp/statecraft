@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a reproducible bug in Statecraft
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and what was expected instead.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: How is Statecraft running?
+      options:
+        - macOS desktop app
+        - CLI (`statecraft local start`)
+        - Team server (Docker / Railway / Render / Fly.io)
+        - From source (`npm run local` / `npm run dev`)
+        - Browser extension
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Statecraft version
+      description: Output of `statecraft --version` or the Docker image tag.
+      placeholder: "3.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Node.js, and framework/bundler
+      description: e.g. macOS 15 arm64, Node 24, React 19 + Vite 6
+      placeholder: "macOS 15 arm64, Node 24, React 19 + Vite 6"
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps (or a sample `statecraft.yaml` / state file) to trigger the issue.
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Paste terminal output, browser console errors, or `docker compose logs statecraft` (redact secrets).
+      render: text

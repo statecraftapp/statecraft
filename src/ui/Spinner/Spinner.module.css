@@ -1,0 +1,33 @@
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+.spinner {
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: currentColor;
+  animation: spin 0.9s linear infinite;
+}
+/* Wraps any icon so it rotates (was .spin). */
+.spinning {
+  display: inline-flex;
+  animation: spin 0.9s linear infinite;
+  transform-origin: center;
+}
+@keyframes pulse {
+  0%, 100% { opacity: 0.25; transform: scale(0.8); }
+  50% { opacity: 1; transform: scale(1.15); }
+}
+/* "Agent is working" blob (was .chat-working-blob). */
+.pulse {
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: currentColor;
+  animation: pulse 1.4s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .spinner, .spinning { animation-duration: 2.4s; }
+  .pulse { animation: none; opacity: 0.7; }
+}

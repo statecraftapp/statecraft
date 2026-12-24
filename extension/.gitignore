@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.zip
+# Switzer is fetched from Fontshare at build time. Its licence (ITF Free Font
+# License) does not allow the font files in a public repository.
+vendor/fonts/switzer-*.woff2
+# NOTE: the rest of vendor/ is deliberately NOT ignored. The woff2 files and the copied
+# token CSS are build inputs that AMO review needs to see and rebuild from — see
+# the VENDOR_DIR comment in build.mjs. (They used to live in an ignored .fonts/
+# cache, on the rule that this repo keeps no prebuilt binaries; store review is
+# the reason that rule now has an exception.)

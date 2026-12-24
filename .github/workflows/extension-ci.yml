@@ -1,0 +1,65 @@
+name: extension-ci
+
+# Nothing else in CI touches extension/, so before this a broken extension build
+# stayed invisible until someone cut a release tag.
+
+on:
+  pull_request:
+    paths:
+      - 'extension/**'
+      # build.mjs copies these into extension/vendor/styles, so a token change
+      # here can leave the committed copy stale.
+      - 'src/ui/Root/chalk-tokens.css'
+      - 'src/ui/Root/chalk-chrome.css'
+      - '.github/workflows/extension-ci.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'extension/**'
+      - 'src/ui/Root/chalk-tokens.css'
+      - 'src/ui/Root/chalk-chrome.css'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: node build.mjs --zip --source-zip
+
+      - name: Check vendored build inputs are committed
+        run: |
+          if ! git diff --exit-code -- vendor/; then
+            echo "::error::vendor/ is out of date — run 'node build.mjs' and commit the result"
+            exit 1
+          fi
+
+      - name: Verify the source archive rebuilds byte-identically
+        # This is the AMO review pass, run on every PR rather than discovered at
+        # submission time: unpack the source archive somewhere with no access to
+        # the repo, follow REVIEWERS.md, and diff. Any drift that would get the
+        # submission rejected fails here instead.
+        run: |
+          set -euo pipefail
+          SIM="$(mktemp -d)"
+          VERSION="$(node -p 'require("./package.json").version')"
+          unzip -q "dist/statecraft-trace-source-$VERSION.zip" -d "$SIM"
+          cd "$SIM"
+          npm ci --silent
+          node build.mjs --target=firefox
+          diff -r dist/firefox "$GITHUB_WORKSPACE/extension/dist/firefox"
+          echo "Source archive rebuilds identically."

@@ -1,0 +1,137 @@
+name: Ionic Vue boilerplate
+slug: ionic-vue
+framework: vue
+
+source:
+  live: true
+
+# The repo is a Vue CLI app: these four aliases are declared in `vue.config.js`'s
+# `chainWebpack`, which nothing but webpack reads. There is no vite.config to
+# inherit them from, so the manifest is the only place they can come from.
+aliases:
+  - name: "Components/"
+    path: src/components/
+  - name: "Api/"
+    path: src/api/
+  - name: "Enums/"
+    path: src/enums/
+  - name: "Composition/"
+    path: src/composition/
+
+build:
+  framework: vue
+
+  # Ionic ships Stencil web components with Vue wrappers over them. The repo's own
+  # `Button.vue` writes `<ion-button>` / `<ion-icon>` in its template WITHOUT
+  # importing them, which works in the app because `main.js` is not where they are
+  # registered either — they resolve because the scope binds them globally. Our
+  # frame does the same, so binding `IonButton` is what makes the repo's own
+  # wrapper render rather than emit an inert unknown element.
+  entrySource: |
+    import '@ionic/vue/css/core.css';
+    import '@ionic/vue/css/normalize.css';
+    import '@ionic/vue/css/structure.css';
+    import '@ionic/vue/css/typography.css';
+    import '@ionic/vue/css/padding.css';
+    import '@ionic/vue/css/text-alignment.css';
+    import '@ionic/vue/css/flex-utils.css';
+    import '@ionic/vue/css/display.css';
+    export {
+      IonButton, IonLabel, IonIcon, IonSpinner, IonRippleEffect,
+      IonCard, IonCardHeader, IonCardTitle, IonCardSubtitle, IonCardContent,
+      IonItem, IonList, IonInput, IonToggle, IonCheckbox, IonBadge,
+      IonChip, IonProgressBar, IonSegment, IonSegmentButton, IonNote,
+    } from '@ionic/vue';
+    export { default as AppButton } from 'Components/Button.vue';
+    export { default as AppDivider } from 'Components/Divider.vue';
+    export { default as AppNoContent } from 'Components/NoContent.vue';
+
+  # `IonicVue` is a plugin: it configures the Ionic runtime and defines the
+  # custom elements. A component cannot call `app.use`, which is the whole reason
+  # the v1.1 frame contract exists.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { IonicVue } from '@ionic/vue';
+    export default function installFrame(app: App) {
+      app.use(IonicVue);
+    }
+
+scope:
+  - IonButton
+  - IonLabel
+  - IonIcon
+  - IonSpinner
+  - IonRippleEffect
+  - IonCard
+  - IonCardHeader
+  - IonCardTitle
+  - IonCardSubtitle
+  - IonCardContent
+  - IonItem
+  - IonList
+  - IonInput
+  - IonToggle
+  - IonCheckbox
+  - IonBadge
+  - IonChip
+  - IonProgressBar
+  - IonSegment
+  - IonSegmentButton
+  - IonNote
+  - AppButton
+  - AppDivider
+  - AppNoContent
+
+components:
+  - label: Button
+    tagName: IonButton
+    category: Form
+    snippet: "<div><ion-button>Continue</ion-button><ion-button color=\"secondary\">Save and exit</ion-button><ion-button color=\"danger\" fill=\"outline\">Delete</ion-button></div>"
+  - label: Card
+    tagName: IonCard
+    category: Layout
+    snippet: "<ion-card><ion-card-header><ion-card-subtitle>1 to 31 August 2026</ion-card-subtitle><ion-card-title>Monthly revenue</ion-card-title></ion-card-header><ion-card-content>£42,180</ion-card-content></ion-card>"
+  - label: List
+    tagName: IonList
+    category: Data
+    snippet: "<ion-list><ion-item><ion-label>Priya Shah</ion-label><ion-note slot=\"end\">Paid</ion-note></ion-item><ion-item><ion-label>Tom Reed</ion-label><ion-note slot=\"end\">Due</ion-note></ion-item></ion-list>"
+  - label: Input
+    tagName: IonInput
+    category: Form
+    snippet: "<ion-item><ion-input label=\"Email address\" label-placement=\"floating\" placeholder=\"name@example.com\"></ion-input></ion-item>"
+  - label: Toggle
+    tagName: IonToggle
+    category: Form
+    snippet: "<ion-item><ion-toggle>Send me a receipt</ion-toggle></ion-item>"
+  - label: Checkbox
+    tagName: IonCheckbox
+    category: Form
+    snippet: "<ion-item><ion-checkbox>I agree to the terms</ion-checkbox></ion-item>"
+  - label: Badge
+    tagName: IonBadge
+    category: Data
+    snippet: "<div><ion-badge>Paid</ion-badge> <ion-badge color=\"warning\">Due</ion-badge> <ion-badge color=\"danger\">Overdue</ion-badge></div>"
+  - label: Chip
+    tagName: IonChip
+    category: Data
+    snippet: "<div><ion-chip>London</ion-chip><ion-chip color=\"primary\">Leeds</ion-chip></div>"
+  - label: Progress bar
+    tagName: IonProgressBar
+    category: Feedback
+    snippet: "<ion-progress-bar :value=\"0.64\"></ion-progress-bar>"
+  - label: Segment
+    tagName: IonSegment
+    category: Navigation
+    snippet: "<ion-segment value=\"overview\"><ion-segment-button value=\"overview\"><ion-label>Overview</ion-label></ion-segment-button><ion-segment-button value=\"history\"><ion-label>History</ion-label></ion-segment-button></ion-segment>"
+  - label: Spinner
+    tagName: IonSpinner
+    category: Feedback
+    snippet: "<ion-spinner name=\"crescent\"></ion-spinner>"
+  - label: Button (repo)
+    tagName: AppButton
+    category: Form
+    snippet: "<app-button text=\"Continue\" color=\"primary\" />"
+  - label: Divider (repo)
+    tagName: AppDivider
+    category: Layout
+    snippet: "<app-divider text=\"or\" />"

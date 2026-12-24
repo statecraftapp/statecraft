@@ -1,0 +1,225 @@
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1-5);
+}
+.label {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-2);
+}
+.sentenceLabel {
+  display: block;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-2);
+}
+.hint {
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+  color: var(--text-2);
+}
+.error {
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+  color: var(--error);
+}
+
+.input {
+  width: 100%;
+  min-height: 28px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-btn);
+  border: 1px solid var(--border-muted);
+  background-color: var(--ink-0);
+  color: var(--text-0);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+.input:hover:not(:disabled) {
+  border-color: var(--text-2);
+}
+.input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background-color: var(--ink-1);
+}
+.input:disabled {
+  cursor: not-allowed;
+}
+.input::placeholder {
+  color: var(--text-3);
+}
+.input[aria-invalid='true'] {
+  border-color: var(--error);
+}
+/* On an already-secondary surface (modal bodies, recessed panels). */
+.onPanel {
+  background-color: var(--ink-1);
+}
+.monoInput {
+  font-family: var(--font-mono);
+  font-size: var(--fs-sm);
+}
+.sm {
+  min-height: 22px;
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--fs-sm);
+  border-radius: var(--r-chip);
+}
+.textarea:not([rows]) {
+  min-height: 80px;
+}
+.textarea {
+  resize: vertical;
+  line-height: var(--lh-normal);
+}
+.select {
+  appearance: none;
+  -webkit-appearance: none;
+  padding-right: var(--space-8);
+  background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' fill='none' stroke='%2386868b' stroke-width='1.5'/></svg>");
+  background-repeat: no-repeat;
+  background-position: right var(--space-3) center;
+  cursor: pointer;
+}
+
+.checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  border: var(--bw) solid var(--line);
+  border-radius: 3px;
+  background: var(--ink-0);
+  cursor: pointer;
+  display: inline-grid;
+  place-content: center;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.checkbox:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.checkbox:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.checkbox:checked::after {
+  content: '';
+  width: 8px;
+  height: 4px;
+  border-left: 1.5px solid var(--accent-on);
+  border-bottom: 1.5px solid var(--accent-on);
+  transform: translateY(-1px) rotate(-45deg);
+}
+.checkbox:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.checkboxLg {
+  width: 20px;
+  height: 20px;
+  border: 0;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1.5px var(--hairline-strong);
+}
+.checkboxLg:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 1.5px var(--accent);
+}
+.checkboxLg:checked {
+  box-shadow: none;
+}
+.checkboxLg:checked::after {
+  width: 10px;
+  height: 5px;
+  border-left-width: 2.5px;
+  border-bottom-width: 2.5px;
+}
+.checkLabel .checkbox {
+  /* Centre the box on the first line of a label that may wrap. */
+  margin-top: calc((1lh - 14px) / 2);
+}
+.checkbox:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+.checkLabel {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  font-size: var(--fs-base);
+  color: var(--text-0);
+  cursor: pointer;
+}
+/* The large form control on a raised card: 40px, white, a hairline ring and
+   an accent focus ring. Inputs, selects and textareas on the import forms. */
+.lg {
+  min-height: 40px;
+  padding-top: 0;
+  padding-bottom: 0;
+  padding-left: var(--space-3);
+  border-radius: 9px;
+  border-color: var(--hairline-strong);
+  background-color: var(--ink-0);
+  font-size: var(--fs-base);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.lg:not(.select) {
+  padding-right: var(--space-3);
+}
+.lg:hover:not(:disabled),
+.selectShell:hover:not(:has(.overlay:disabled)) .lg {
+  border-color: color-mix(in srgb, var(--text-0) 24%, transparent);
+}
+.lg:focus,
+.selectShell:focus-within .lg {
+  border-color: var(--accent);
+  background-color: var(--ink-0);
+  box-shadow: 0 0 0 3px var(--tint-accent);
+}
+.textarea.lg {
+  min-height: 92px;
+  padding-top: 11px;
+  padding-bottom: 11px;
+  line-height: 1.5;
+}
+
+/* A select whose closed face is a rich row (a tile, a name, grey meta). The
+   native select sits on top, transparent, so it still takes the click, the
+   keyboard and the screen reader. */
+.selectShell {
+  position: relative;
+  display: block;
+  width: 100%;
+}
+.face {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+  font: inherit;
+}
+.overlay:disabled {
+  cursor: not-allowed;
+}
+.selectShell:has(.overlay:disabled) .face {
+  opacity: 0.6;
+}

@@ -1,0 +1,143 @@
+name: Naive UI Admin
+slug: naive-ui-admin
+framework: vue
+
+source:
+  live: true
+
+# Both are in tsconfig.json `paths` too, but `src/styles/index.less` and the
+# component `.vue` <style lang="less"> blocks reach for them, and Less — like
+# Sass — has its own importer that never sees tsconfig paths. Same lesson as
+# v3-admin-vite.
+aliases:
+  - name: "@"
+    path: src
+  - name: "/#/"
+    path: types
+
+build:
+  framework: vue
+  # `src/utils/env.ts` runs `getAppEnvConfig()` at MODULE scope, and in a
+  # production build that reads `window.__PRODUCTION__ADMINPRO__CONF__` — a
+  # global the app's own index.html injects from `_app.config.js`. A bundle has
+  # no index.html, so the destructure threw `Cannot destructure property
+  # 'VITE_GLOB_APP_TITLE' from null` before a single component evaluated.
+  #
+  # This is the issue #257 shape, and the fix is the one #257 built: the
+  # synthesised barrel re-exports `installFrame` FIRST, so this module body is
+  # the first design-system code the bundle evaluates — before the entry, and
+  # long before any app exists. Setting the global here is therefore in time.
+  # Default export, per #260: the barrel reads this file through `default`.
+  frameInstallSource: |
+    const CONF = {
+      VITE_GLOB_APP_TITLE: 'AdminPro',
+      VITE_GLOB_APP_SHORT_NAME: 'AdminPro',
+      VITE_GLOB_API_URL: '',
+      VITE_GLOB_API_URL_PREFIX: '/api',
+      VITE_GLOB_UPLOAD_URL: '',
+      VITE_GLOB_FILE_URL: '',
+      VITE_USE_MOCK: true,
+      VITE_LOGGER_MOCK: false,
+    };
+    window.__PRODUCTION__ADMINPRO__CONF__ = CONF;
+    window.__PRODUCTION____APP__CONF__ = CONF;
+
+    export default function installFrame(_app) {}
+
+  # Naive UI is the design system every screen is built from; the repo's own
+  # seven components are wrappers over it. The barrel exports both, and there
+  # is no such barrel in the repo, so it lives here.
+  #
+  # The local re-exports are NAMED, not `export *`. Two star-exports that both
+  # carry a name are an ambiguous re-export: ESM drops it silently, and rollup
+  # says so only as a warning —
+  #   Conflicting namespaces: ... re-exports "useModal" from one of the modules
+  #   "naive-ui/es/index.mjs" and "src/components/Modal/index.ts" (will be ignored)
+  # — after which the name is simply missing. naive-ui exports `useModal` and so
+  # does this repo's Modal barrel, so `export * from './src/components/Modal'`
+  # takes the wrapper's own hook out of the bundle.
+  entrySource: |
+    import './src/styles/index.less';
+    export * from 'naive-ui';
+    export { AppProvider } from './src/components/Application';
+    export { default as CountTo } from './src/components/CountTo/CountTo.vue';
+    export { default as BasicForm } from './src/components/Form/src/BasicForm.vue';
+    export { default as BasicModal } from './src/components/Modal/src/basicModal.vue';
+    export { default as BasicTable } from './src/components/Table/src/Table.vue';
+    export { default as TableAction } from './src/components/Table/src/components/TableAction.vue';
+    export { default as BasicUpload } from './src/components/Upload/src/BasicUpload.vue';
+
+install:
+  installCwd: .
+
+# Tailwind v3. `tailwindGlobalsCss` is not optional here: the @tailwind
+# directives live in `src/styles/tailwind.css` and nothing else in the build
+# points at that file, so without this the bundle ships Naive UI's CSS and none
+# of the utility classes the app's own markup uses. Note `important: true` in
+# tailwind.config.js — utilities are meant to win over Naive UI's styles.
+tailwind:
+  build:
+    mode: v3
+    config: tailwind.config.js
+    globalsCss:
+      - src/styles/tailwind.css
+
+docs: |
+  Naive UI Admin — an admin template built on Naive UI.
+
+  Principles
+  - Naive UI is the design system. Build screens from `<n-*>` components:
+    `<n-card>`, `<n-input>`, `<n-button>`, `<n-checkbox>`, `<n-form>`.
+  - Tailwind utilities are available and configured `important: true`, so they
+    override Naive UI's own styles when both apply.
+  - Inputs take their icon through the `#prefix` slot, not a prop.
+
+  Don'ts
+  - Do not write raw `<button>` / `<input>`; use `<n-button>` / `<n-input>`.
+  - Do not hard-code the brand blue; it is Naive UI's primary.
+
+scope:
+  - NButton
+  - NInput
+  - NCard
+  - NCheckbox
+  - NForm
+  - NFormItem
+  - NIcon
+  - NSpace
+  - NDivider
+  - NTag
+  - NAvatar
+  - NDataTable
+  - BasicTable
+  - BasicForm
+  - BasicUpload
+  - BasicModal
+  - CountTo
+  - TableAction
+
+components:
+  - label: Button
+    tagName: NButton
+    category: Form
+    snippet: "<n-button type=\"primary\">登录</n-button>"
+  - label: Input
+    tagName: NInput
+    category: Form
+    snippet: "<n-input placeholder=\"admin\" />"
+  - label: Card
+    tagName: NCard
+    category: Layout
+    snippet: "<n-card title=\"Title\">Body</n-card>"
+  - label: Checkbox
+    tagName: NCheckbox
+    category: Form
+    snippet: "<n-checkbox :checked=\"true\">自动登录</n-checkbox>"
+  - label: Tag
+    tagName: NTag
+    category: Data
+    snippet: "<n-tag type=\"success\">Active</n-tag>"
+  - label: Data table
+    tagName: NDataTable
+    category: Data
+    snippet: "<n-data-table :columns=\"[]\" :data=\"[]\" />"

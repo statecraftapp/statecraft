@@ -1,0 +1,48 @@
+# Statecraft on your own server.
+#
+#   1. Point two DNS names at the server: editor.<domain> and canvas.<domain>.
+#   2. cp .env.example .env, then set STATECRAFT_DOMAIN.
+#   3. docker compose up -d
+#   4. docker compose logs statecraft, and fix any "Setup check:" lines.
+#
+# Caddy gets the HTTPS certificates. If something else already handles HTTPS
+# in front of this server, remove the caddy service and send both names to the
+# statecraft container's port 8080.
+services:
+  statecraft:
+    image: ghcr.io/statecraftapp/statecraft:3
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - statecraft-data:/data
+    expose:
+      - "8080"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - statecraft
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      STATECRAFT_DOMAIN: ${STATECRAFT_DOMAIN:?Set STATECRAFT_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    # Route the container's own self-check probes straight to Caddy on the
+    # internal Docker network rather than out to the public IP and back.
+    networks:
+      default:
+        aliases:
+          - editor.${STATECRAFT_DOMAIN}
+          - canvas.${STATECRAFT_DOMAIN}
+
+volumes:
+  statecraft-data:
+  caddy-data:
+  caddy-config:

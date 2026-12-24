@@ -1,0 +1,1216 @@
+name: Swan Lake
+source:
+  live: true
+
+build:
+  framework: react
+
+  # `@swan-io/lake` publishes no barrel and no `main`/`module`/`exports` field —
+  # consumers deep-import `@swan-io/lake/src/components/<Name>`. The entry is
+  # written here rather than into the repo.
+  #
+  # The three font sheets + main.css are what `.storybook/preview.js` imports;
+  # main.css holds every `--color-*` / `--spacing-*` custom property that
+  # `constants/design.ts` reads through `var(...)`, so without it every
+  # component renders with unresolved colours.
+  entrySource: |
+    import "./packages/lake/src/assets/fonts/Inter.css";
+    import "./packages/lake/src/assets/fonts/InterCard.css";
+    import "./packages/lake/src/assets/fonts/RobotoMono.css";
+    import "./packages/lake/src/assets/main.css";
+
+    export { Box } from "./packages/lake/src/components/Box";
+    export { Stack } from "./packages/lake/src/components/Stack";
+    export { Grid } from "./packages/lake/src/components/Grid";
+    export { Space, spacingValues } from "./packages/lake/src/components/Space";
+    export { Fill } from "./packages/lake/src/components/Fill";
+    export { Separator } from "./packages/lake/src/components/Separator";
+    export { ScrollView } from "./packages/lake/src/components/ScrollView";
+    export { ResponsiveContainer } from "./packages/lake/src/components/ResponsiveContainer";
+
+    export { Tile, TileFullWidthContent, TileGrid, TileRows } from "./packages/lake/src/components/Tile";
+    export { TilePlaceholder } from "./packages/lake/src/components/TilePlaceholder";
+
+    export { LakeHeading } from "./packages/lake/src/components/LakeHeading";
+    export { LakeText } from "./packages/lake/src/components/LakeText";
+    export { LakeLabel } from "./packages/lake/src/components/LakeLabel";
+    export { BulletList } from "./packages/lake/src/components/BulletList";
+
+    export { LakeButton, LakeButtonGroup } from "./packages/lake/src/components/LakeButton";
+    export { LakeCopyButton } from "./packages/lake/src/components/LakeCopyButton";
+    export { LakeDownloadButton } from "./packages/lake/src/components/LakeDownloadButton";
+    export { Link } from "./packages/lake/src/components/Link";
+    export { Pressable, PressableText } from "./packages/lake/src/components/Pressable";
+
+    export { LakeTextInput } from "./packages/lake/src/components/LakeTextInput";
+    export { LakeSelect } from "./packages/lake/src/components/LakeSelect";
+    export { LakeCombobox } from "./packages/lake/src/components/LakeCombobox";
+    export { LakeCheckbox, LakeLabelledCheckbox } from "./packages/lake/src/components/LakeCheckbox";
+    export { LakeRadio } from "./packages/lake/src/components/LakeRadio";
+    export { RadioGroup } from "./packages/lake/src/components/RadioGroup";
+    export { LakeTagInput } from "./packages/lake/src/components/LakeTagInput";
+    export { LakeSlider } from "./packages/lake/src/components/LakeSlider";
+    export { MultiSelect } from "./packages/lake/src/components/MultiSelect";
+    export { Switch } from "./packages/lake/src/components/Switch";
+    export { Toggle } from "./packages/lake/src/components/Toggle";
+    export { InputError } from "./packages/lake/src/components/InputError";
+    export { ReadOnlyFieldList } from "./packages/lake/src/components/ReadOnlyFieldList";
+
+    export { LakeAlert } from "./packages/lake/src/components/LakeAlert";
+    export { LakeTooltip, InformationTooltip } from "./packages/lake/src/components/LakeTooltip";
+    export { Tag } from "./packages/lake/src/components/Tag";
+    export { ProjectEnvTag } from "./packages/lake/src/components/ProjectEnvTag";
+    export { EmptyView } from "./packages/lake/src/components/EmptyView";
+    export { LoadingView } from "./packages/lake/src/components/LoadingView";
+    export { Tick } from "./packages/lake/src/components/Tick";
+
+    export { Icon } from "./packages/lake/src/components/Icon";
+    export { BorderedIcon } from "./packages/lake/src/components/BorderedIcon";
+    export { Avatar } from "./packages/lake/src/components/Avatar";
+    export { SwanLogo } from "./packages/lake/src/components/SwanLogo";
+    export { AutoWidthImage } from "./packages/lake/src/components/AutoWidthImage";
+
+    export { LakeStepper, MobileStepper } from "./packages/lake/src/components/LakeStepper";
+    export { ProgressTracker } from "./packages/lake/src/components/ProgressTracker";
+    export { StepDots } from "./packages/lake/src/components/StepDots";
+    export { SegmentedControl } from "./packages/lake/src/components/SegmentedControl";
+    export { TabView, tabsViewHeight } from "./packages/lake/src/components/TabView";
+    export { Breadcrumbs, BreadcrumbsRoot, useCrumb } from "./packages/lake/src/components/Breadcrumbs";
+    export { SidebarNavigationTracker, SidebarNavigationTrackerActiveMarker } from "./packages/lake/src/components/SidebarNavigationTracker";
+    export { FlowPresentation } from "./packages/lake/src/components/FlowPresentation";
+
+    export { Accordion } from "./packages/lake/src/components/Accordion";
+    export { ContextMenu, ContextMenuItem } from "./packages/lake/src/components/ContextMenu";
+    export { QuickActions } from "./packages/lake/src/components/QuickActions";
+    export { Cell, HeaderCell, TextCell, CopyableTextCell, BalanceCell, LinkCell } from "./packages/lake/src/components/Cells";
+    export { PlainListView, PlainListViewPlaceholder } from "./packages/lake/src/components/PlainListView";
+
+    export { WithCurrentColor, useCurrentColor } from "./packages/lake/src/components/WithCurrentColor";
+    export { WithPartnerAccentColor } from "./packages/lake/src/components/WithPartnerAccentColor";
+
+    export { colors, invariantColors, spacings, radii, shadows, texts, backgroundColor, breakpoints } from "./packages/lake/src/constants/design";
+    export { commonStyles } from "./packages/lake/src/constants/commonStyles";
+
+    // LakeCombobox/LakeSelect-style props take @swan-io/boxed containers
+    // (`AsyncData<Result<T[], unknown>>`). Without these in scope the props
+    // cannot be written in state JSX at all.
+    export { AsyncData, Result, Option } from "@swan-io/boxed";
+
+  # `FullViewportLayer` / `RightPanel` portal into `#full-page-layer-root`,
+  # which Swan's app HTML and their Storybook preview both create. The frame
+  # creates it so those components have somewhere to portal to, and paints the
+  # background colour their preview-body.html sets.
+  frameSource: |
+    import { ReactNode, useLayoutEffect } from "react";
+
+    const Frame = ({ children }: { children: ReactNode }) => {
+      useLayoutEffect(() => {
+        const doc = document;
+        doc.body.style.backgroundColor = "var(--color-background-light)";
+        doc.body.style.overflow = "auto";
+        if (doc.getElementById("full-page-layer-root") == null) {
+          const div = doc.createElement("div");
+          div.setAttribute("id", "full-page-layer-root");
+          doc.body.appendChild(div);
+        }
+      }, []);
+
+      return <>{children}</>;
+    };
+
+    export default Frame;
+
+# Lake is authored against react-native and every consumer (their own Vite
+# config, their Storybook config, their vitest config) aliases it to
+# react-native-web. Without this, 78 imports fail to resolve.
+aliases:
+  - name: react-native
+    path: node_modules/react-native-web
+
+# `.storybook/preview-body.html` sets `window.global = window` before any story
+# renders. Parts of the react-native-web-era dependency graph read a bare
+# `global`; the canvas iframe has no such assignment.
+defines:
+  - key: global
+    value: globalThis
+
+install:
+  packageManager: pnpm
+
+scope:
+  - Box
+  - Stack
+  - Grid
+  - Space
+  - Fill
+  - Separator
+  - ScrollView
+  - ResponsiveContainer
+  - Tile
+  - TileFullWidthContent
+  - TileGrid
+  - TileRows
+  - TilePlaceholder
+  - LakeHeading
+  - LakeText
+  - LakeLabel
+  - BulletList
+  - LakeButton
+  - LakeButtonGroup
+  - LakeCopyButton
+  - LakeDownloadButton
+  - Link
+  - Pressable
+  - PressableText
+  - LakeTextInput
+  - LakeSelect
+  - LakeCombobox
+  - LakeCheckbox
+  - LakeLabelledCheckbox
+  - LakeRadio
+  - RadioGroup
+  - LakeTagInput
+  - LakeSlider
+  - MultiSelect
+  - Switch
+  - Toggle
+  - InputError
+  - ReadOnlyFieldList
+  - LakeAlert
+  - LakeTooltip
+  - InformationTooltip
+  - Tag
+  - ProjectEnvTag
+  - EmptyView
+  - LoadingView
+  - Tick
+  - Icon
+  - BorderedIcon
+  - Avatar
+  - SwanLogo
+  - AutoWidthImage
+  - LakeStepper
+  - MobileStepper
+  - ProgressTracker
+  - StepDots
+  - SegmentedControl
+  - TabView
+  - Breadcrumbs
+  - BreadcrumbsRoot
+  - useCrumb
+  - SidebarNavigationTracker
+  - SidebarNavigationTrackerActiveMarker
+  - FlowPresentation
+  - Accordion
+  - ContextMenu
+  - ContextMenuItem
+  - QuickActions
+  - Cell
+  - HeaderCell
+  - TextCell
+  - CopyableTextCell
+  - BalanceCell
+  - LinkCell
+  - PlainListView
+  - PlainListViewPlaceholder
+  - WithCurrentColor
+  - useCurrentColor
+  - WithPartnerAccentColor
+  - colors
+  - invariantColors
+  - spacings
+  - radii
+  - shadows
+  - texts
+  - backgroundColor
+  - breakpoints
+  - commonStyles
+  - AsyncData
+  - Result
+  - Option
+  - spacingValues
+  - tabsViewHeight
+
+components:
+  - label: Box
+    tagName: Box
+    category: Layout
+    snippet: |
+      <Box direction="column" alignItems="stretch">
+        <LakeText>Content</LakeText>
+      </Box>
+    description: Flex container. Lake's View wrapper.
+    props:
+      - name: direction
+        type: string
+        label: Direction
+        group: layout
+        options:
+          - { label: column, value: column }
+          - { label: row, value: row }
+          - { label: column-reverse, value: column-reverse }
+          - { label: row-reverse, value: row-reverse }
+      - name: alignItems
+        type: string
+        label: Align items
+        group: layout
+        options:
+          - { label: stretch, value: stretch }
+          - { label: start, value: start }
+          - { label: center, value: center }
+          - { label: end, value: end }
+          - { label: baseline, value: baseline }
+      - name: justifyContent
+        type: string
+        label: Justify content
+        group: layout
+        options:
+          - { label: normal, value: normal }
+          - { label: start, value: start }
+          - { label: center, value: center }
+          - { label: end, value: end }
+          - { label: spaceBetween, value: spaceBetween }
+          - { label: spaceAround, value: spaceAround }
+      - name: grow
+        type: number
+        label: Grow
+        group: layout
+
+  - label: Stack
+    tagName: Stack
+    category: Layout
+    snippet: |
+      <Stack direction="column" space={16}>
+        <LakeText>First</LakeText>
+        <LakeText>Second</LakeText>
+      </Stack>
+    description: Box with even spacing between children.
+    props:
+      - name: direction
+        type: string
+        label: Direction
+        group: layout
+        options:
+          - { label: column, value: column }
+          - { label: row, value: row }
+      - name: space
+        type: number
+        label: Space
+        group: layout
+        options:
+          - { label: "4", value: 4 }
+          - { label: "8", value: 8 }
+          - { label: "12", value: 12 }
+          - { label: "16", value: 16 }
+          - { label: "24", value: 24 }
+          - { label: "32", value: 32 }
+          - { label: "48", value: 48 }
+
+  - label: Grid
+    tagName: Grid
+    category: Layout
+    snippet: |
+      <Grid numColumns={2} horizontalSpace={24} verticalSpace={24}>
+        <Tile title="One" />
+        <Tile title="Two" />
+      </Grid>
+    description: Fixed-column grid.
+
+  - label: Space
+    tagName: Space
+    category: Layout
+    snippet: |
+      <Space height={24} />
+    description: Vertical or horizontal gap.
+    props:
+      - name: height
+        type: number
+        label: Height
+        group: layout
+      - name: width
+        type: number
+        label: Width
+        group: layout
+
+  - label: Fill
+    tagName: Fill
+    category: Layout
+    snippet: |
+      <Fill minWidth={16} />
+    description: Flexible spacer that pushes siblings apart.
+
+  - label: Separator
+    tagName: Separator
+    category: Layout
+    snippet: |
+      <Separator space={24} />
+    description: Horizontal or vertical rule.
+    props:
+      - name: horizontal
+        type: boolean
+        label: Horizontal
+        group: layout
+      - name: space
+        type: number
+        label: Space
+        group: layout
+
+  - label: Tile
+    tagName: Tile
+    category: Surfaces
+    snippet: |
+      <Tile title="Account balance" description="Available to spend">
+        <LakeHeading level={2} variant="h3">€12,480.65</LakeHeading>
+      </Tile>
+    description: The card surface most Swan screens are built from.
+    props:
+      - name: title
+        type: string
+        label: Title
+        group: content
+      - name: description
+        type: string
+        label: Description
+        group: content
+      - name: collapsible
+        type: boolean
+        label: Collapsible
+        group: state
+      - name: selected
+        type: boolean
+        label: Selected
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: paddingVertical
+        type: number
+        label: Padding vertical
+        group: layout
+      - name: paddingHorizontal
+        type: number
+        label: Padding horizontal
+        group: layout
+
+  - label: Tile grid
+    tagName: TileGrid
+    category: Surfaces
+    snippet: |
+      <TileGrid>
+        <Tile title="One" />
+        <Tile title="Two" />
+      </TileGrid>
+
+  - label: Tile rows
+    tagName: TileRows
+    category: Surfaces
+    snippet: |
+      <TileRows>
+        <Tile title="One" />
+        <Tile title="Two" />
+      </TileRows>
+
+  - label: Tile placeholder
+    tagName: TilePlaceholder
+    category: Surfaces
+    snippet: |
+      <TilePlaceholder />
+    description: Loading skeleton for a tile.
+
+  - label: Heading
+    tagName: LakeHeading
+    category: Typography
+    snippet: |
+      <LakeHeading level={1} variant="h1">Heading</LakeHeading>
+    props:
+      - name: level
+        type: number
+        label: Level
+        group: typography
+        options:
+          - { label: "1", value: 1 }
+          - { label: "2", value: 2 }
+          - { label: "3", value: 3 }
+          - { label: "4", value: 4 }
+          - { label: "5", value: 5 }
+          - { label: "6", value: 6 }
+      - name: variant
+        type: string
+        label: Variant
+        group: typography
+        options:
+          - { label: h1, value: h1 }
+          - { label: h2, value: h2 }
+          - { label: h3, value: h3 }
+          - { label: h4, value: h4 }
+          - { label: h5, value: h5 }
+          - { label: h6, value: h6 }
+      - name: align
+        type: string
+        label: Align
+        group: typography
+        options:
+          - { label: left, value: left }
+          - { label: center, value: center }
+          - { label: right, value: right }
+
+  - label: Text
+    tagName: LakeText
+    category: Typography
+    snippet: |
+      <LakeText variant="regular">Text</LakeText>
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        group: typography
+        options:
+          - { label: semibold, value: semibold }
+          - { label: medium, value: medium }
+          - { label: regular, value: regular }
+          - { label: light, value: light }
+          - { label: smallSemibold, value: smallSemibold }
+          - { label: smallMedium, value: smallMedium }
+          - { label: smallRegular, value: smallRegular }
+      - name: align
+        type: string
+        label: Align
+        group: typography
+        options:
+          - { label: left, value: left }
+          - { label: center, value: center }
+          - { label: right, value: right }
+      - name: color
+        type: color
+        label: Color
+        group: appearance
+
+  - label: Bullet list
+    tagName: BulletList
+    category: Typography
+    snippet: |
+      <BulletList items={["First item", "Second item"]} />
+
+  - label: Label
+    tagName: LakeLabel
+    category: Forms
+    snippet: |
+      <LakeLabel
+        label="Account holder"
+        render={id => <LakeTextInput id={id} value="Marie Dupont" />}
+      />
+    description: Field label. `render` receives the generated input id.
+    props:
+      - name: label
+        type: string
+        label: Label
+        group: content
+      - name: optionalLabel
+        type: string
+        label: Optional label
+        group: content
+      - name: type
+        type: string
+        label: Type
+        group: appearance
+        options:
+          - { label: form, value: form }
+          - { label: formSmall, value: formSmall }
+          - { label: view, value: view }
+          - { label: viewSmall, value: viewSmall }
+          - { label: radioGroup, value: radioGroup }
+
+  - label: Button
+    tagName: LakeButton
+    category: Actions
+    snippet: |
+      <LakeButton mode="primary" color="current">Continue</LakeButton>
+    props:
+      - name: mode
+        type: string
+        label: Mode
+        group: appearance
+        options:
+          - { label: primary, value: primary }
+          - { label: secondary, value: secondary }
+          - { label: tertiary, value: tertiary }
+      - name: color
+        type: string
+        label: Color
+        group: appearance
+        options:
+          - { label: current, value: current }
+          - { label: partner, value: partner }
+          - { label: gray, value: gray }
+          - { label: positive, value: positive }
+          - { label: negative, value: negative }
+          - { label: warning, value: warning }
+          - { label: live, value: live }
+          - { label: sandbox, value: sandbox }
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - { label: large, value: large }
+          - { label: small, value: small }
+      - name: icon
+        type: string
+        label: Icon
+        group: content
+      - name: iconPosition
+        type: string
+        label: Icon position
+        group: content
+        options:
+          - { label: start, value: start }
+          - { label: end, value: end }
+      - name: loading
+        type: boolean
+        label: Loading
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: grow
+        type: boolean
+        label: Grow
+        group: layout
+      - name: pill
+        type: boolean
+        label: Pill
+        group: appearance
+
+  - label: Button group
+    tagName: LakeButtonGroup
+    category: Actions
+    snippet: |
+      <LakeButtonGroup>
+        <LakeButton mode="secondary">Back</LakeButton>
+        <LakeButton mode="primary" color="current">Continue</LakeButton>
+      </LakeButtonGroup>
+
+  - label: Copy button
+    tagName: LakeCopyButton
+    category: Actions
+    snippet: |
+      <LakeCopyButton valueToCopy="FR76 3000 4000 0100 0000 1234 567" copyText="Copy IBAN" copiedText="Copied" />
+
+  - label: Download button
+    tagName: LakeDownloadButton
+    category: Actions
+    snippet: |
+      <LakeDownloadButton url="#" ariaLabel="Download statement" />
+
+  - label: Link
+    tagName: Link
+    category: Actions
+    snippet: |
+      <Link to="#">View details</Link>
+
+  - label: Pressable
+    tagName: Pressable
+    category: Actions
+    snippet: |
+      <Pressable onPress={() => {}}>
+        <LakeText>Press me</LakeText>
+      </Pressable>
+
+  - label: Text input
+    tagName: LakeTextInput
+    category: Forms
+    snippet: |
+      <LakeTextInput value="" placeholder="Enter an amount" />
+    props:
+      - name: placeholder
+        type: string
+        label: Placeholder
+        group: content
+      - name: value
+        type: string
+        label: Value
+        group: content
+      - name: error
+        type: string
+        label: Error
+        group: state
+      - name: help
+        type: string
+        label: Help
+        group: content
+      - name: unit
+        type: string
+        label: Unit
+        group: content
+      - name: icon
+        type: string
+        label: Icon
+        group: content
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: readOnly
+        type: boolean
+        label: Read only
+        group: state
+      - name: valid
+        type: boolean
+        label: Valid
+        group: state
+      - name: validating
+        type: boolean
+        label: Validating
+        group: state
+      - name: multiline
+        type: boolean
+        label: Multiline
+        group: appearance
+
+  - label: Select
+    tagName: LakeSelect
+    category: Forms
+    snippet: |
+      <LakeSelect
+        value="fr"
+        items={[
+          { name: "France", value: "fr" },
+          { name: "Germany", value: "de" },
+        ]}
+        onValueChange={() => {}}
+      />
+    props:
+      - name: placeholder
+        type: string
+        label: Placeholder
+        group: content
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - { label: large, value: large }
+          - { label: small, value: small }
+      - name: mode
+        type: string
+        label: Mode
+        group: appearance
+        options:
+          - { label: normal, value: normal }
+          - { label: borderless, value: borderless }
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: hasSearch
+        type: boolean
+        label: Has search
+        group: state
+
+  - label: Combobox
+    tagName: LakeCombobox
+    category: Forms
+    snippet: |
+      <LakeCombobox
+        value=""
+        placeholder="Search a beneficiary"
+        emptyResult="No match"
+        items={AsyncData.Done(Result.Ok([{ id: "1", name: "Marie Dupont" }]))}
+        keyExtractor={item => item.id}
+        renderItem={item => <LakeText>{item.name}</LakeText>}
+        onValueChange={() => {}}
+        onSelectItem={() => {}}
+      />
+
+  - label: Checkbox
+    tagName: LakeCheckbox
+    category: Forms
+    snippet: |
+      <LakeCheckbox value={true} />
+    props:
+      - name: value
+        type: expression
+        label: Value
+        group: state
+      - name: disabled
+        type: boolean
+        label: Disabled
+        group: state
+      - name: isError
+        type: boolean
+        label: Error
+        group: state
+
+  - label: Labelled checkbox
+    tagName: LakeLabelledCheckbox
+    category: Forms
+    snippet: |
+      <LakeLabelledCheckbox value={true} label="I agree to the terms" onValueChange={() => {}} />
+
+  - label: Radio
+    tagName: LakeRadio
+    category: Forms
+    snippet: |
+      <LakeRadio value={true} />
+
+  - label: Radio group
+    tagName: RadioGroup
+    category: Forms
+    snippet: |
+      <RadioGroup
+        value="individual"
+        items={[
+          { name: "Individual", value: "individual" },
+          { name: "Company", value: "company" },
+        ]}
+        onValueChange={() => {}}
+      />
+
+  - label: Tag input
+    tagName: LakeTagInput
+    category: Forms
+    snippet: |
+      <LakeTagInput values={["marie@example.com"]} onValuesChanged={() => {}} />
+
+  - label: Slider
+    tagName: LakeSlider
+    category: Forms
+    snippet: |
+      <LakeSlider value={50} min={0} max={100} onChange={() => {}} />
+
+  - label: Multi select
+    tagName: MultiSelect
+    category: Forms
+    snippet: |
+      <MultiSelect
+        values={[]}
+        items={[{ name: "France", value: "fr" }]}
+        onValueChange={() => {}}
+      />
+
+  - label: Switch
+    tagName: Switch
+    category: Forms
+    snippet: |
+      <Switch value={true} onValueChange={() => {}} />
+
+  - label: Toggle
+    tagName: Toggle
+    category: Forms
+    snippet: |
+      <Toggle value={true} onToggle={() => {}} labelOn="On" labelOff="Off" />
+
+  - label: Input error
+    tagName: InputError
+    category: Forms
+    snippet: |
+      <InputError message="Enter a valid IBAN" />
+
+  - label: Read-only field list
+    tagName: ReadOnlyFieldList
+    category: Forms
+    snippet: |
+      <ReadOnlyFieldList>
+        <LakeLabel type="view" label="IBAN" render={() => <LakeText>FR76 3000 4000 0100</LakeText>} />
+      </ReadOnlyFieldList>
+
+  - label: Alert
+    tagName: LakeAlert
+    category: Feedback
+    snippet: |
+      <LakeAlert variant="info" title="Your account is being reviewed" />
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        group: appearance
+        options:
+          - { label: info, value: info }
+          - { label: warning, value: warning }
+          - { label: error, value: error }
+          - { label: success, value: success }
+          - { label: neutral, value: neutral }
+      - name: title
+        type: string
+        label: Title
+        group: content
+      - name: subtitle
+        type: string
+        label: Subtitle
+        group: content
+      - name: anchored
+        type: boolean
+        label: Anchored
+        group: appearance
+
+  - label: Tooltip
+    tagName: LakeTooltip
+    category: Feedback
+    snippet: |
+      <LakeTooltip content="Explains the field">
+        <LakeText>Hover me</LakeText>
+      </LakeTooltip>
+
+  - label: Information tooltip
+    tagName: InformationTooltip
+    category: Feedback
+    snippet: |
+      <InformationTooltip text="More about this field" />
+
+  - label: Tag
+    tagName: Tag
+    category: Feedback
+    snippet: |
+      <Tag color="positive" label="Verified" />
+    props:
+      - name: label
+        type: string
+        label: Label
+        group: content
+      - name: color
+        type: string
+        label: Color
+        group: appearance
+        options:
+          - { label: current, value: current }
+          - { label: gray, value: gray }
+          - { label: positive, value: positive }
+          - { label: negative, value: negative }
+          - { label: warning, value: warning }
+          - { label: shakespear, value: shakespear }
+          - { label: darkPink, value: darkPink }
+          - { label: sunglow, value: sunglow }
+      - name: size
+        type: string
+        label: Size
+        group: appearance
+        options:
+          - { label: small, value: small }
+          - { label: large, value: large }
+      - name: icon
+        type: string
+        label: Icon
+        group: content
+
+  - label: Project env tag
+    tagName: ProjectEnvTag
+    category: Feedback
+    snippet: |
+      <ProjectEnvTag projectEnv="Sandbox" iconOnly={false} />
+
+  - label: Empty view
+    tagName: EmptyView
+    category: Feedback
+    snippet: |
+      <EmptyView icon="lake-transfer" title="No transactions yet" subtitle="They will appear here once money moves." />
+
+  - label: Loading view
+    tagName: LoadingView
+    category: Feedback
+    snippet: |
+      <LoadingView />
+
+  - label: Tick
+    tagName: Tick
+    category: Feedback
+    snippet: |
+      <Tick color="positive" />
+
+  - label: Icon
+    tagName: Icon
+    category: Media
+    snippet: |
+      <Icon name="building-bank-regular" size={24} />
+    props:
+      - name: name
+        type: string
+        label: Name
+        group: content
+      - name: size
+        type: number
+        label: Size
+        group: appearance
+      - name: color
+        type: color
+        label: Color
+        group: appearance
+
+  - label: Bordered icon
+    tagName: BorderedIcon
+    category: Media
+    snippet: |
+      <BorderedIcon name="building-bank-regular" color="current" size={32} padding={12} />
+
+  - label: Avatar
+    tagName: Avatar
+    category: Media
+    snippet: |
+      <Avatar size={32} user={{ firstName: "Marie", lastName: "Dupont" }} />
+
+  - label: Swan logo
+    tagName: SwanLogo
+    category: Media
+    snippet: |
+      <SwanLogo color="#16141a" style={{ width: 120 }} />
+
+  - label: Stepper
+    tagName: LakeStepper
+    category: Navigation
+    snippet: |
+      <LakeStepper
+        activeStepId="identity"
+        steps={[
+          { id: "identity", label: "Identity", url: "#", hasErrors: false },
+          { id: "address", label: "Address", url: "#", hasErrors: false },
+          { id: "review", label: "Review", url: "#", hasErrors: false },
+        ]}
+      />
+
+  - label: Mobile stepper
+    tagName: MobileStepper
+    category: Navigation
+    snippet: |
+      <MobileStepper
+        activeStepId="identity"
+        steps={[
+          { id: "identity", label: "Identity", url: "#", hasErrors: false },
+          { id: "address", label: "Address", url: "#", hasErrors: false },
+        ]}
+      />
+
+  - label: Progress tracker
+    tagName: ProgressTracker
+    category: Navigation
+    snippet: |
+      <ProgressTracker
+        steps={[
+          { id: "details", label: "Details", status: "done" },
+          { id: "documents", label: "Documents", status: "active" },
+          { id: "review", label: "Review", status: "future" },
+        ]}
+      />
+
+  - label: Step dots
+    tagName: StepDots
+    category: Navigation
+    snippet: |
+      <StepDots steps={["one", "two", "three", "four"]} currentStep="two" />
+
+  - label: Segmented control
+    tagName: SegmentedControl
+    category: Navigation
+    snippet: |
+      <SegmentedControl
+        selected="all"
+        items={[
+          { id: "all", name: "All" },
+          { id: "in", name: "Received" },
+          { id: "out", name: "Sent" },
+        ]}
+        onValueChange={() => {}}
+      />
+
+  - label: Tab view
+    tagName: TabView
+    category: Navigation
+    snippet: |
+      <TabView
+        activeTabId="overview"
+        tabs={[
+          { id: "overview", label: "Overview" },
+          { id: "history", label: "History", count: 12 },
+        ]}
+        otherLabel="More"
+      />
+
+  - label: Breadcrumbs
+    tagName: Breadcrumbs
+    category: Navigation
+    snippet: |
+      <Breadcrumbs />
+
+  - label: Sidebar navigation tracker
+    tagName: SidebarNavigationTracker
+    category: Navigation
+    snippet: |
+      <SidebarNavigationTracker>
+        <Link to="#">Accounts</Link>
+        <Link to="#">Transactions</Link>
+      </SidebarNavigationTracker>
+
+  - label: Flow presentation
+    tagName: FlowPresentation
+    category: Navigation
+    snippet: |
+      <FlowPresentation
+        mode="mobile"
+        steps={[
+          { label: "Open", icon: "add-circle-regular" },
+          { label: "Verify", icon: "checkmark-circle-regular" },
+        ]}
+      />
+
+  - label: Accordion
+    tagName: Accordion
+    category: Disclosure
+    snippet: |
+      <Accordion trigger={<LakeText>More information</LakeText>}>
+        <LakeText>Hidden detail</LakeText>
+      </Accordion>
+
+  - label: Context menu
+    tagName: ContextMenu
+    category: Disclosure
+    snippet: |
+      <ContextMenu
+        visible={false}
+        onDismiss={() => {}}
+        items={[{ title: "Edit", icon: "edit-regular", onPress: () => {} }]}
+      />
+
+  - label: Quick actions
+    tagName: QuickActions
+    category: Disclosure
+    snippet: |
+      <QuickActions
+        actions={[{ label: "Download", icon: "arrow-download-filled", onPress: () => {} }]}
+      />
+
+  - label: Plain list view
+    tagName: PlainListView
+    category: Data
+    snippet: |
+      <PlainListView
+        data={[{ id: "1", label: "Rent", amount: "-€820.00" }]}
+        keyExtractor={item => item.id}
+        headerHeight={48}
+        rowHeight={56}
+        groupHeaderHeight={48}
+        extraInfo={undefined}
+        columns={[
+          {
+            id: "label",
+            width: "grow",
+            title: "Label",
+            renderTitle: ({ title }) => <HeaderCell text={title} />,
+            renderCell: ({ item }) => <TextCell text={item.label} />,
+          },
+          {
+            id: "amount",
+            width: 160,
+            title: "Amount",
+            renderTitle: ({ title }) => <HeaderCell text={title} />,
+            renderCell: ({ item }) => <TextCell text={item.amount} />,
+          },
+        ]}
+      />
+
+  - label: Header cell
+    tagName: HeaderCell
+    category: Data
+    snippet: |
+      <HeaderCell text="Amount" />
+
+  - label: Text cell
+    tagName: TextCell
+    category: Data
+    snippet: |
+      <TextCell text="Rent" />
+
+  - label: Balance cell
+    tagName: BalanceCell
+    category: Data
+    snippet: |
+      <BalanceCell value={-820} currency="EUR" formatCurrency={(v, c) => `${v} ${c}`} />
+
+  - label: Partner accent colour
+    tagName: WithPartnerAccentColor
+    category: Theming
+    snippet: |
+      <WithPartnerAccentColor color="#6240b5">
+        <LakeButton mode="primary" color="partner">Continue</LakeButton>
+      </WithPartnerAccentColor>
+    description: Derives the whole `--color-partner-*` scale from one brand colour.
+
+tokens:
+  color:
+    swan-900: "var(--color-swan-900)"
+    swan-500: "var(--color-swan-500)"
+    swan-100: "var(--color-swan-100)"
+    swan-50: "var(--color-swan-50)"
+    gray-900: "var(--color-gray-900)"
+    gray-700: "var(--color-gray-700)"
+    gray-500: "var(--color-gray-500)"
+    gray-300: "var(--color-gray-300)"
+    gray-100: "var(--color-gray-100)"
+    gray-50: "var(--color-gray-50)"
+    gray-0: "var(--color-gray-0)"
+    current-primary: "var(--color-current-primary)"
+    partner-primary: "var(--color-partner-primary)"
+    positive-primary: "var(--color-positive-primary)"
+    negative-primary: "var(--color-negative-primary)"
+    warning-primary: "var(--color-warning-primary)"
+    live-primary: "var(--color-live-primary)"
+    sandbox-primary: "var(--color-sandbox-primary)"
+    white: "var(--color-white)"
+    black: "var(--color-black)"
+  spacing:
+    "4": "var(--spacing-4)"
+    "8": "var(--spacing-8)"
+    "12": "var(--spacing-12)"
+    "16": "var(--spacing-16)"
+    "20": "var(--spacing-20)"
+    "24": "var(--spacing-24)"
+    "32": "var(--spacing-32)"
+    "40": "var(--spacing-40)"
+    "48": "var(--spacing-48)"
+    "72": "var(--spacing-72)"
+    "96": "var(--spacing-96)"
+  # `radii:`, `shadow:` and `fontFamily:` used to sit here, each entry reading
+  # back the property it declares. Removed — see issue #301. A declared token
+  # becomes `--<prefix><key>`, so `radii: { "4": "var(--radius-4)" }` emitted
+  # `--radius-4: var(--radius-4)` at `:root`, AFTER Lake's own `main.css`. A
+  # self-reference is invalid at computed-value time, so it resolved to nothing
+  # and overrode the real `--radius-4: 4px` — every rounded corner in the design
+  # system was square, with every signal green.
+  #
+  # `shadow:` and `fontFamily:` were the same six-line mistake twice over, and
+  # were saved only by being misspelt: the categories are `shadows` and
+  # `fontFamilies`, so those entries were dropped before they could do harm.
+  # Correcting the spelling would have broken shadows and typography too.
+  #
+  # `spacing:` above is fine and stays: it maps `--space-4` to Lake's
+  # `--spacing-4`, which is a real alias between two different names. That is
+  # what a `tokens:` entry is for. To keep a design system's own value, say
+  # nothing.
+
+typography:
+  - label: Heading 1
+    snippet: |
+      <LakeHeading level={1} variant="h1">Text</LakeHeading>
+  - label: Heading 2
+    snippet: |
+      <LakeHeading level={2} variant="h2">Text</LakeHeading>
+  - label: Heading 3
+    snippet: |
+      <LakeHeading level={3} variant="h3">Text</LakeHeading>
+  - label: Heading 4
+    snippet: |
+      <LakeHeading level={4} variant="h4">Text</LakeHeading>
+  - label: Body regular
+    snippet: |
+      <LakeText variant="regular">Text</LakeText>
+  - label: Body medium
+    snippet: |
+      <LakeText variant="medium">Text</LakeText>
+  - label: Body semibold
+    snippet: |
+      <LakeText variant="semibold">Text</LakeText>
+  - label: Small regular
+    snippet: |
+      <LakeText variant="smallRegular">Text</LakeText>
+  - label: Small medium
+    snippet: |
+      <LakeText variant="smallMedium">Text</LakeText>

@@ -1,0 +1,704 @@
+name: Fuselage
+slug: fuselage
+
+source:
+  live: true
+
+build:
+  framework: react
+
+  # The barrel `packages/fuselage/src/index.ts` already pulls in the Inter font,
+  # the component SCSS and normalize. What it does NOT pull in is the icon font
+  # sheet — `@rocket.chat/icons/dist/rocketchat.css` is imported by the app
+  # (and by `.storybook/preview.tsx`), not by the library. Without it every
+  # `<Icon>` renders an empty box, which is most of the Rocket.Chat chrome.
+  # Vite builds us a *library*, and lib mode inlines assets, so the .woff2 lands
+  # in bundle.css as a data URI — no CORS hop, no relative-URL problem.
+  entrySource: |
+    import "./packages/icons/dist/rocketchat.css";
+    export * from "./packages/fuselage/src/index";
+
+  # Fuselage reads every colour through `var(--rcx-color-*)`, and nothing in the
+  # library declares those properties — `PaletteStyleTag` writes them into a
+  # `<style>` in the frame document's head. Without it every component renders
+  # with unresolved colours (transparent text on transparent surfaces).
+  #
+  # Two things the library does not ship because the app supplies them:
+  # `box-sizing: border-box` (fuselage's SCSS is written for it — without it
+  # `.rcx-navbar`'s `width: 100%` plus its own padding overflows by 32px) and a
+  # body font. Rocket.Chat's own base CSS sets both; `normalize.css`, which the
+  # Storybook preview loads, sets neither.
+  frameSource: |
+    import type { ReactNode } from 'react';
+    import { PaletteStyleTag } from './packages/fuselage/src/index';
+
+    const BASE_CSS = [
+      '*, *::before, *::after { box-sizing: border-box; }',
+      'html, body { margin: 0; padding: 0; }',
+      'body {',
+      "  font-family: Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;",
+      '  background-color: var(--rcx-color-surface-light);',
+      '  color: var(--rcx-color-font-default);',
+      '}',
+    ].join('\n');
+
+    export default function StatecraftFrame({ children }: { children: ReactNode }) {
+      return (
+        <>
+          <PaletteStyleTag theme='light' />
+          <style>{BASE_CSS}</style>
+          {children}
+        </>
+      );
+    }
+  frameLanguage: tsx
+
+  # Fuselage 0.88 is built against React 19; the canvas pins React 18.3.1 for
+  # identity (one React per frame). Exactly two files reach for a 19-only API —
+  # `import { use } from 'react'` in the Select / MultiSelect filtered anchors —
+  # and in both the argument is a Context, where `useContext` is an exact
+  # substitute. Without this the browser refuses the whole module with
+  # "react does not provide an export named 'use'" and nothing renders.
+  # Nothing else in the library needs React 19 at runtime: every provider is
+  # written `<Ctx.Provider>` rather than the 19 shorthand.
+  #
+  # Second React-19-ism, and a quieter one: `react-is@19` tests
+  # `$$typeof === Symbol.for('react.transitional.element')`, which React 19
+  # stamps on every element and React 18 does not. `NavBarSection` filters its
+  # children with `isElement`, so under React 18 the whole top navigation bar
+  # rendered as an empty strip — a green build, no error, a missing region.
+  # The shim accepts both symbols. Only `isElement` and `isFragment` are reached
+  # from anywhere in this graph (`react-keyed-flatten-children` uses the latter).
+  pluginsSource: |
+    const REACT_IS_SHIM = '\0statecraft:react-is';
+    export default [
+      {
+        name: 'statecraft:react-is-both-element-symbols',
+        enforce: 'pre',
+        resolveId(source) {
+          return source === 'react-is' ? REACT_IS_SHIM : null;
+        },
+        load(id) {
+          if (id !== REACT_IS_SHIM) return null;
+          return [
+            "const ELEMENT = [Symbol.for('react.element'), Symbol.for('react.transitional.element')];",
+            "const FRAGMENT = Symbol.for('react.fragment');",
+            "const tag = (o) => (typeof o === 'object' && o !== null && ELEMENT.indexOf(o.$$typeof) !== -1 ? o.type : undefined);",
+            "export const isElement = (o) => tag(o) !== undefined;",
+            "export const isFragment = (o) => tag(o) === FRAGMENT;",
+            "export const isValidElementType = (t) => typeof t === 'string' || typeof t === 'function' || (typeof t === 'object' && t !== null);",
+            "export const typeOf = (o) => tag(o);",
+            "export default { isElement, isFragment, isValidElementType, typeOf };",
+          ].join('\n');
+        },
+      },
+      {
+        name: 'statecraft:react-use-to-usecontext',
+        enforce: 'pre',
+        transform(code, id) {
+          if (!/(Select|MultiSelect)FilteredAnchor\.tsx$/.test(id)) return null;
+          return {
+            code: code.replace(
+              "import { use, type InputEvent } from 'react';",
+              "import { useContext as use, type InputEvent } from 'react';",
+            ),
+            map: null,
+          };
+        },
+      },
+    ];
+
+install:
+  # Yarn 4 workspaces — the lockfile and the .yarn/releases plugin both live at
+  # the monorepo root, so install has to run there even though the entry is in
+  # packages/fuselage.
+  installCwd: .
+  # --immutable so the build cannot rewrite the repo's yarn.lock.
+  installCommand: yarn install --immutable
+
+  # Nothing in this repo is built on checkout. `packages/fuselage/src` imports
+  # `@rocket.chat/fuselage-tokens/dist/*.json`, `@rocket.chat/css-in-js`,
+  # `@rocket.chat/styled`, `@rocket.chat/fuselage-hooks` and
+  # `@rocket.chat/icons/dist/rocketchat.css` — all of them workspace siblings
+  # whose `main` points at a `dist/` that does not exist until turbo has run.
+  # Building fuselage itself is not needed (and is slow: webpack + tsc + api
+  # extractor); Vite compiles its source directly.
+  workspaceBuildCommand: >-
+    yarn turbo run build
+    --filter=@rocket.chat/fuselage-tokens
+    --filter=@rocket.chat/icons
+    --filter=@rocket.chat/css-in-js
+    --filter=@rocket.chat/fuselage-hooks
+    --filter=@rocket.chat/styled
+    --filter=@rocket.chat/stylis-logical-props-middleware
+    --filter=@rocket.chat/css-supports
+
+# Fuselage's SCSS uses webpack's `~` convention for node_modules
+# (`@use '~@rocket.chat/fuselage-tokens/dist/colors.scss'`), which sass-embedded
+# does not understand. Twelve token sheets use it and they all resolve to the
+# one workspace sibling, so a single alias covers the lot.
+aliases:
+  - name: "~@rocket.chat/fuselage-tokens"
+    path: packages/fuselage-tokens
+
+  # Three workspace siblings ship CommonJS inside a directory their package.json
+  # advertises as ESM (`module: dist/esm/index.js`, emitted by `tsc` with a
+  # CommonJS target; `icons` has no `module` at all and its `main` is CJS).
+  # Rollup resolves the yarn workspace symlink to the real path under
+  # `packages/`, so the file no longer matches commonjsOptions' default
+  # `/node_modules/` include and is parsed as ESM with zero exports — the build
+  # then fails on `cssSupports`, `createLogicalPropertiesMiddleware` and
+  # `default` "imported but not exported". Point each at real ES module source
+  # instead. `icons` ships a genuine `.mjs` beside the CJS one; the other two
+  # are TypeScript that Vite compiles directly.
+  - name: "@rocket.chat/icons"
+    path: packages/icons/dist/index.mjs
+  - name: "@rocket.chat/css-supports"
+    path: packages/css-supports/src/index.ts
+  - name: "@rocket.chat/stylis-logical-props-middleware"
+    path: packages/stylis-logical-props-middleware/src/index.ts
+
+docs: |
+  ## About
+
+  Fuselage is Rocket.Chat's React component library. It is not a generic UI kit —
+  it carries the vocabulary of a team-chat workspace, so a room list is
+  `Sidebar` + `SidebarCollapseGroup` + `SidebarItem`, a message is `Message` +
+  its sub-parts, and a right-hand panel is `Contextualbar`.
+
+  ## Composition
+
+  - Screens are built from four regions: `NavBar` across the top, `Sidebar` on
+    the left, the room content in the middle, `Contextualbar` on the right.
+  - `Box` is the layout primitive. Its props are the token scale, not CSS:
+    `padding`, `paddingInline`, `paddingBlock`, `marginBlockEnd`, `display`,
+    `flexDirection`, `width`, `height`.
+    Sizes are `x` + pixels (`width='x280'`, `size='x36'`).
+  - Compound components are lists of parts, not props. A `Message` is
+    `MessageLeftContainer` + `MessageContainer` (`MessageHeader`, `MessageBody`,
+    `MessageReactions`) + `MessageToolbarWrapper`.
+
+  ## Colour and type
+
+  - Every colour is a palette token read as `var(--rcx-color-*)` —
+    `surface-light`, `surface-room`, `surface-tint`, `font-default`,
+    `font-secondary-info`, `font-hint`, `stroke-extra-light`.
+    The frame mounts `PaletteStyleTag`, which declares them.
+  - Type is Inter, supplied by the library.
+
+  ## Icons
+
+  `<Icon name='hash' size='x20' />`. Names are from `@rocket.chat/icons` —
+  `hash`, `hash-lock`, `team`, `balloon`, `balloons`, `thread`, `kebab`,
+  `magnifier`, `emoji`, `clip`, `send`, `mic`, `plus`, `star`, `pin`, `bell`,
+  `cog`, `user`, `phone`, `at`, `clock`, `quote`, `pencil`, `trash`, `cross`,
+  `arrow-back`, `new-window`, `add-user`, `customize`, `info-circled`.
+
+  ## Don'ts
+
+  - Don't hard-code hex colours. Use `var(--rcx-color-*)`.
+  - Don't put two primary Buttons on one screen. `<Button primary>` once;
+    everything else is `<Button secondary>` or `<IconButton>`.
+  - Don't invent props. Fuselage takes boolean variant props (`primary`,
+    `secondary`, `danger`, `small`, `tiny`) rather than `variant="..."`.
+  - Don't use `<Sidebar>` for anything but the room list, or `<NavBar>` for
+    anything but the top workspace bar.
+
+# Every name below is a named export of the bundle. Scope is the bind-list: a
+# name that is exported but not listed here is a free variable at render, i.e. a
+# blank frame.
+scope:
+  # Layout + primitives
+  - Box
+  - Flex
+  - FlexItem
+  - FlexContainer
+  - Margins
+  - Divider
+  - Scrollable
+  - Tile
+  - Card
+  - CardHeader
+  - CardTitle
+  - CardBody
+  - CardRow
+  - CardCol
+  - CardControls
+  - Grid
+  - GridItem
+
+  # Actions + inputs
+  - Button
+  - ButtonGroup
+  - IconButton
+  - Icon
+  - FramedIcon
+  - TextInput
+  - SearchInput
+  - InputBox
+  - Input
+  - TextAreaInput
+  - Select
+  - CheckBox
+  - ToggleSwitch
+  - RadioButton
+  - Field
+  - FieldLabel
+  - FieldRow
+  - FieldHint
+  - FieldDescription
+  - FieldLabelInfo
+  - FieldLink
+  - FieldError
+  - FieldGroup
+  - Label
+  - Menu
+  - MenuItem
+  - MenuSection
+  - MenuItemIcon
+  - MenuItemContent
+  - MenuItemTitle
+  - MenuItemDescription
+  - Option
+  - OptionIcon
+  - OptionContent
+  - OptionDivider
+  - OptionTitle
+  - OptionAvatar
+  - OptionColumn
+  - OptionDescription
+  - OptionMenu
+  - Options
+
+  # Display + feedback
+  - Avatar
+  - AvatarStack
+  - Badge
+  - Tag
+  - Chip
+  - Callout
+  - Banner
+  - Bubble
+  - StatusBullet
+  - Throbber
+  - Skeleton
+  - ProgressBar
+  - Tabs
+  - TabsItem
+  - Accordion
+  - AccordionItem
+  - Tooltip
+  - CodeSnippet
+  - States
+  - StatesIcon
+  - StatesTitle
+  - StatesSubtitle
+  - StatesActions
+  - StatesAction
+  - StatesLink
+
+  # Tables (admin)
+  - Table
+  - TableHead
+  - TableBody
+  - TableRow
+  - TableCell
+  - TableFoot
+  - TableSelection
+  - Pagination
+
+  # Workspace chrome
+  - NavBar
+  - NavBarSection
+  - NavBarGroup
+  - NavBarItem
+  - NavBarDivider
+
+  # Room list
+  - Sidebar
+  - SidebarSection
+  - SidebarAccordion
+  - SidebarAccordionItem
+  - SidebarCollapseGroup
+  - SidebarCollapseGroupMenu
+  - SidebarBanner
+  - SidebarDivider
+  - SidebarGroupTitle
+  - SidebarFooter
+  - SidebarFooterContent
+  - SidebarListItem
+  - SidebarItem
+  - SidebarItemTitle
+  - SidebarItemIcon
+  - SidebarItemBadge
+  - SidebarItemMenu
+  - SidebarItemAvatarWrapper
+  - SidebarItemCol
+  - SidebarItemRow
+  - SidebarItemContent
+  - SidebarItemTimestamp
+  - SidebarItemStatusBullet
+  - SidebarItemAction
+  - SidebarActions
+  - SidebarLink
+  - SidebarButtonGroup
+
+  # Messages
+  - Message
+  - MessageLeftContainer
+  - MessageContainer
+  - MessageHeader
+  - MessageNameContainer
+  - MessageName
+  - MessageUsername
+  - MessageRoles
+  - MessageRole
+  - MessageTimestamp
+  - MessageBody
+  - MessageHighlight
+  - MessageEmoji
+  - MessageBlock
+  - MessageDivider
+  - MessageReactions
+  - MessageReaction
+  - MessageReactionAction
+  - MessageReactionEmoji
+  - MessageReactionCounter
+  - MessageMetrics
+  - MessageMetricsItem
+  - MessageMetricsItemIcon
+  - MessageMetricsItemLabel
+  - MessageMetricsReply
+  - MessageMetricsFollowing
+  - MessageToolbar
+  - MessageToolbarItem
+  - MessageToolbarWrapper
+  - MessageStatusIndicator
+  - MessageStatusIndicatorItem
+  - MessageSystem
+  - MessageSystemContainer
+  - MessageSystemLeftContainer
+  - MessageSystemBlock
+  - MessageSystemBody
+  - MessageSystemName
+  - MessageSystemTimestamp
+  - MessageGenericPreview
+  - MessageGenericPreviewContent
+  - MessageGenericPreviewTitle
+  - MessageGenericPreviewDescription
+  - MessageGenericPreviewFooter
+  - MessageGenericPreviewThumb
+
+  # Threads
+  - ThreadMessage
+  - ThreadMessageContainer
+  - ThreadMessageLeftContainer
+  - ThreadMessageRow
+  - ThreadMessageBody
+  - ThreadMessageOrigin
+  - ThreadMessageIconThread
+  - ThreadMessageEmoji
+  - ThreadMessageFollow
+  - ThreadMessageUnfollow
+
+  # Right-hand panel
+  - Contextualbar
+  - ContextualbarHeader
+  - ContextualbarTitle
+  - ContextualbarIcon
+  - ContextualbarAction
+  - ContextualbarActions
+  - ContextualbarContent
+  - ContextualbarSection
+  - ContextualbarFooter
+  - ContextualbarButton
+  - ContextualbarEmptyContent
+
+  # Modals + panels
+  - Modal
+  - ModalHeader
+  - ModalHeaderText
+  - ModalTitle
+  - ModalTagline
+  - ModalClose
+  - ModalContent
+  - ModalFooter
+  - ModalFooterControllers
+  - ModalIcon
+  - Sidepanel
+  - SidepanelHeader
+  - SidepanelHeaderTitle
+  - SidepanelList
+  - SidepanelListItem
+  - SidepanelSection
+  - SidepanelDivider
+
+  # Theme
+  - PaletteStyleTag
+
+# The palette. Curated rather than exhaustive: one entry per unit a designer
+# would insert, with a snippet that is already a plausible piece of
+# Rocket.Chat's UI rather than an empty shell.
+components:
+  - label: Box
+    tagName: Box
+    category: Layout
+    snippet: "<Box display=\"flex\" flexDirection=\"column\" padding={16}>\n  <Box fontScale=\"h4\">Section</Box>\n</Box>"
+    description: "The layout primitive. Props are the token scale, not raw CSS."
+    usage: |
+      Sizes are `x` + pixels (`width='x280'`) or plain CSS ('100%'). Spacing
+      props are the full CSS names — `padding`, `paddingInline`,
+      `marginBlockEnd` — this version of Box has no `p`/`pi`/`mbe` aliases.
+      `fontScale` picks a type ramp step: `h1`…`h5`, `p1`, `p2`, `c1`, `micro`.
+    props:
+      - { name: display, type: string, label: Display, group: appearance }
+      - { name: flexDirection, type: string, label: Flex direction, group: appearance }
+      - { name: padding, type: number, label: Padding, group: appearance }
+      - { name: fontScale, type: string, label: Font scale, group: appearance }
+      - { name: color, type: string, label: Colour, group: appearance }
+      - { name: backgroundColor, type: string, label: Background, group: appearance }
+      - { name: width, type: string, label: Width, group: appearance }
+      - { name: height, type: string, label: Height, group: appearance }
+      - { name: children, type: expression, label: Content, group: content }
+
+  - label: Button
+    tagName: Button
+    category: Actions
+    snippet: "<Button primary>Create channel</Button>"
+    description: "Variant is a boolean prop, not a `variant` string."
+    usage: "One `primary` per screen. Everything else is `secondary`, or `danger` for destructive."
+    props:
+      - { name: primary, type: boolean, label: Primary, group: appearance }
+      - { name: secondary, type: boolean, label: Secondary, group: appearance }
+      - { name: danger, type: boolean, label: Danger, group: appearance }
+      - { name: small, type: boolean, label: Small, group: appearance }
+      - { name: disabled, type: boolean, label: Disabled, group: state }
+      - { name: icon, type: string, label: Icon, group: content }
+      - { name: children, type: expression, label: Label, group: content }
+
+  - label: Icon button
+    tagName: IconButton
+    category: Actions
+    snippet: "<IconButton icon=\"kebab\" title=\"More\" small />"
+    description: "A square button carrying only an icon. The whole message toolbar and most of the NavBar are these."
+    props:
+      - { name: icon, type: string, label: Icon, group: content }
+      - { name: title, type: string, label: Title, group: content }
+      - { name: small, type: boolean, label: Small, group: appearance }
+      - { name: tiny, type: boolean, label: Tiny, group: appearance }
+      - { name: secondary, type: boolean, label: Secondary, group: appearance }
+      - { name: danger, type: boolean, label: Danger, group: appearance }
+      - { name: pressed, type: boolean, label: Pressed, group: state }
+
+  - label: Icon
+    tagName: Icon
+    category: Display
+    snippet: "<Icon name=\"hash\" size=\"x20\" />"
+    description: "A glyph from @rocket.chat/icons. 359 names."
+    usage: "Room kinds are `hash` (channel), `hash-lock` (private), `team`, `balloon` (DM), `discussion`."
+    props:
+      - { name: name, type: string, label: Name, group: content }
+      - { name: size, type: string, label: Size, defaultValue: x20, group: appearance }
+      - { name: color, type: string, label: Colour, group: appearance }
+
+  - label: Avatar
+    tagName: Avatar
+    category: Display
+    snippet: "<Avatar size=\"x36\" url=\"https://i.pravatar.cc/72?img=12\" alt=\"avatar\" />"
+    props:
+      - { name: url, type: string, label: URL, group: content }
+      - { name: size, type: string, label: Size, defaultValue: x36, group: appearance }
+      - { name: alt, type: string, label: Alt, group: content }
+
+  - label: Tag
+    tagName: Tag
+    category: Display
+    snippet: "<Tag>Announcements</Tag>"
+    props:
+      - { name: variant, type: string, label: Variant, group: appearance, options: [{label: Primary, value: primary}, {label: Secondary, value: secondary}, {label: Danger, value: danger}] }
+      - { name: children, type: expression, label: Label, group: content }
+
+  - label: Badge
+    tagName: Badge
+    category: Display
+    snippet: "<Badge variant=\"primary\">12</Badge>"
+    props:
+      - { name: variant, type: string, label: Variant, group: appearance }
+      - { name: children, type: expression, label: Count, group: content }
+
+  - label: Callout
+    tagName: Callout
+    category: Feedback
+    snippet: "<Callout type=\"warning\" title=\"Read-only channel\">Only owners can post here.</Callout>"
+    props:
+      - { name: type, type: string, label: Type, group: appearance, options: [{label: Info, value: info}, {label: Success, value: success}, {label: Warning, value: warning}, {label: Danger, value: danger}] }
+      - { name: title, type: string, label: Title, group: content }
+      - { name: children, type: expression, label: Body, group: content }
+
+  - label: Text input
+    tagName: TextInput
+    category: Inputs
+    snippet: "<TextInput placeholder=\"Search\" addon={<Icon name=\"magnifier\" size=\"x20\" />} />"
+    props:
+      - { name: placeholder, type: string, label: Placeholder, group: content }
+      - { name: value, type: string, label: Value, group: content }
+      - { name: small, type: boolean, label: Small, group: appearance }
+      - { name: error, type: string, label: Error, group: state }
+      - { name: addon, type: expression, label: Addon, group: content }
+
+  - label: Field
+    tagName: Field
+    category: Inputs
+    snippet: "<Field>\n  <FieldLabel>Topic</FieldLabel>\n  <FieldRow>\n    <TextInput placeholder=\"What is this channel about?\" />\n  </FieldRow>\n  <FieldHint>Shown under the channel name.</FieldHint>\n</Field>"
+    description: "Label + control + hint/error. Always wrap an input in one on a form."
+
+  - label: Toggle switch
+    tagName: ToggleSwitch
+    category: Inputs
+    snippet: "<ToggleSwitch defaultChecked />"
+    props:
+      - { name: defaultChecked, type: boolean, label: Checked, group: state }
+      - { name: disabled, type: boolean, label: Disabled, group: state }
+
+  - label: Select
+    tagName: Select
+    category: Inputs
+    snippet: "<Select options={[['owner', 'Owner'], ['moderator', 'Moderator'], ['user', 'User']]} placeholder=\"Role\" />"
+    props:
+      - { name: options, type: expression, label: Options, group: content }
+      - { name: placeholder, type: string, label: Placeholder, group: content }
+
+  - label: Top navigation bar
+    tagName: NavBar
+    category: Chrome
+    snippet: "<NavBar>\n  <NavBarSection>\n    <NavBarGroup role=\"toolbar\">\n      <NavBarItem icon=\"home\" title=\"Home\" />\n      <NavBarItem icon=\"magnifier\" title=\"Search\" />\n    </NavBarGroup>\n  </NavBarSection>\n  <NavBarSection>\n    <NavBarGroup>\n      <NavBarItem icon=\"cog\" title=\"Settings\" />\n    </NavBarGroup>\n  </NavBarSection>\n</NavBar>"
+    description: "The workspace bar across the top. Two NavBarSections — leading and trailing."
+
+  - label: Room list sidebar
+    tagName: Sidebar
+    category: Chrome
+    snippet: "<Sidebar>\n  <SidebarSection>\n    <TextInput small placeholder=\"Search\" addon={<Icon name=\"magnifier\" size=\"x20\" />} />\n  </SidebarSection>\n  <SidebarAccordion>\n    <SidebarAccordionItem title=\"Team chat\" defaultExpanded>\n      <SidebarCollapseGroup title=\"Channels\" defaultExpanded>\n        <SidebarListItem>\n          <SidebarItem selected>\n            <SidebarItemIcon icon=\"hash\" />\n            <SidebarItemTitle>general</SidebarItemTitle>\n          </SidebarItem>\n        </SidebarListItem>\n      </SidebarCollapseGroup>\n    </SidebarAccordionItem>\n  </SidebarAccordion>\n</Sidebar>"
+    description: "The room list. Accordion → collapse group → list item, in that order."
+    usage: "Give the Sidebar a fixed width via a wrapping `<Box width='x280'>`. Only the room list uses this component."
+
+  - label: Room row
+    tagName: SidebarListItem
+    category: Chrome
+    snippet: "<SidebarListItem>\n  <SidebarItem>\n    <SidebarItemIcon icon=\"hash\" />\n    <SidebarItemTitle unread>product-design</SidebarItemTitle>\n    <SidebarItemBadge title=\"3 unread messages\" variant=\"primary\">3</SidebarItemBadge>\n    <SidebarItemMenu><Menu mini title=\"Options\"><MenuItem key=\"hide\">Hide</MenuItem></Menu></SidebarItemMenu>\n  </SidebarItem>\n</SidebarListItem>"
+    description: "One room in the list. `selected` on SidebarItem for the open room, `unread` on the title for bold."
+
+  - label: Message
+    tagName: Message
+    category: Message
+    snippet: "<Message>\n  <MessageLeftContainer>\n    <Avatar size=\"x36\" url=\"https://i.pravatar.cc/72?img=32\" alt=\"avatar\" />\n  </MessageLeftContainer>\n  <MessageContainer>\n    <MessageHeader>\n      <MessageNameContainer>\n        <MessageName>Priya Raman</MessageName>{' '}\n        <MessageUsername>@priya.raman</MessageUsername>\n      </MessageNameContainer>\n      <MessageTimestamp>10:42 AM</MessageTimestamp>\n    </MessageHeader>\n    <MessageBody>Ship it.</MessageBody>\n  </MessageContainer>\n</Message>"
+    description: "One human message. Left container = avatar, container = header + body + reactions."
+    usage: |
+      `sequential` on a message from the same author as the one above hides the
+      repeated header. A system event (join, topic change) is `MessageSystem`,
+      not this.
+
+  - label: Message toolbar
+    tagName: MessageToolbarWrapper
+    category: Message
+    snippet: "<MessageToolbarWrapper>\n  <MessageToolbar aria-label=\"Message actions\">\n    <MessageToolbarItem icon=\"emoji\" title=\"React\" />\n    <MessageToolbarItem icon=\"quote\" title=\"Quote\" />\n    <MessageToolbarItem icon=\"thread\" title=\"Reply in thread\" />\n    <MessageToolbarItem icon=\"kebab\" title=\"More\" />\n  </MessageToolbar>\n</MessageToolbarWrapper>"
+    description: "The hover toolbar. Put it last inside a Message."
+
+  - label: Message reactions
+    tagName: MessageReactions
+    category: Message
+    snippet: "<MessageReactions>\n  <MessageReaction mine counter={3}><MessageReactionEmoji>🚀</MessageReactionEmoji><MessageReactionCounter counter={3} /></MessageReaction>\n  <MessageReactionAction />\n</MessageReactions>"
+
+  - label: Message divider
+    tagName: MessageDivider
+    category: Message
+    snippet: "<MessageDivider>Today</MessageDivider>"
+    description: "Date separator, and the unread line when given `unreadLabel`."
+
+  - label: System message
+    tagName: MessageSystem
+    category: Message
+    snippet: "<MessageSystem>\n  <MessageSystemLeftContainer>\n    <Avatar size=\"x18\" url=\"https://i.pravatar.cc/36?img=5\" alt=\"avatar\" />\n  </MessageSystemLeftContainer>\n  <MessageSystemContainer>\n    <MessageSystemBlock>\n      <MessageSystemName>Sam Okafor</MessageSystemName>\n      <MessageSystemBody>added Priya Raman</MessageSystemBody>\n      <MessageSystemTimestamp>09:12 AM</MessageSystemTimestamp>\n    </MessageSystemBlock>\n  </MessageSystemContainer>\n</MessageSystem>"
+
+  - label: Thread message
+    tagName: ThreadMessage
+    category: Message
+    snippet: "<ThreadMessage>\n  <ThreadMessageLeftContainer>\n    <Avatar size=\"x18\" url=\"https://i.pravatar.cc/36?img=8\" alt=\"avatar\" />\n  </ThreadMessageLeftContainer>\n  <ThreadMessageContainer>\n    <ThreadMessageRow>\n      <ThreadMessageBody>Agreed — let's cut the release Thursday.</ThreadMessageBody>\n    </ThreadMessageRow>\n  </ThreadMessageContainer>\n</ThreadMessage>"
+
+  - label: Right-hand panel
+    tagName: Contextualbar
+    category: Chrome
+    snippet: "<Contextualbar position=\"static\" height=\"x540\">\n  <ContextualbarHeader>\n    <ContextualbarIcon name=\"info-circled\" />\n    <ContextualbarTitle>Channel</ContextualbarTitle>\n    <ContextualbarActions>\n      <ContextualbarAction title=\"Close\" name=\"cross\" />\n    </ContextualbarActions>\n  </ContextualbarHeader>\n  <ContextualbarContent>\n    <Box p={24}>Panel body</Box>\n  </ContextualbarContent>\n  <ContextualbarFooter>\n    <ButtonGroup stretch>\n      <Button secondary>Cancel</Button>\n      <Button primary>Save</Button>\n    </ButtonGroup>\n  </ContextualbarFooter>\n</Contextualbar>"
+    description: "The right-hand panel: channel info, members, threads, files, keyboard shortcuts."
+    usage: "Use `position='static'` inside a canvas frame — the default is fixed and will escape the frame."
+
+  - label: Modal
+    tagName: Modal
+    category: Feedback
+    snippet: "<Modal>\n  <ModalHeader>\n    <ModalIcon name=\"hash\" />\n    <ModalTitle>Create channel</ModalTitle>\n    <ModalClose />\n  </ModalHeader>\n  <ModalContent>\n    <Field>\n      <FieldLabel>Name</FieldLabel>\n      <FieldRow><TextInput placeholder=\"channel-name\" /></FieldRow>\n    </Field>\n  </ModalContent>\n  <ModalFooter>\n    <ModalFooterControllers>\n      <Button secondary>Cancel</Button>\n      <Button primary>Create</Button>\n    </ModalFooterControllers>\n  </ModalFooter>\n</Modal>"
+
+  - label: Table
+    tagName: Table
+    category: Data
+    snippet: "<Table>\n  <TableHead>\n    <TableRow>\n      <TableCell>Name</TableCell>\n      <TableCell>Email</TableCell>\n      <TableCell>Roles</TableCell>\n    </TableRow>\n  </TableHead>\n  <TableBody>\n    <TableRow>\n      <TableCell>Priya Raman</TableCell>\n      <TableCell>priya@acme.io</TableCell>\n      <TableCell><Tag>admin</Tag></TableCell>\n    </TableRow>\n  </TableBody>\n</Table>"
+    description: "Admin lists — users, rooms, permissions, integrations."
+
+  - label: Tabs
+    tagName: Tabs
+    category: Navigation
+    snippet: "<Tabs>\n  <TabsItem selected>All</TabsItem>\n  <TabsItem>Pending</TabsItem>\n  <TabsItem>Deactivated</TabsItem>\n</Tabs>"
+
+  - label: Empty state
+    tagName: States
+    category: Feedback
+    snippet: "<States>\n  <StatesIcon name=\"magnifier\" />\n  <StatesTitle>No results</StatesTitle>\n  <StatesSubtitle>Try a different search term.</StatesSubtitle>\n  <StatesActions>\n    <StatesAction>Clear search</StatesAction>\n  </StatesActions>\n</States>"
+    description: "Empty / error / loading placeholder for a pane."
+
+  - label: Banner
+    tagName: Banner
+    category: Feedback
+    snippet: "<Banner icon={<Icon name=\"info-circled\" size=\"x20\" />} title=\"Workspace update\" closeable>A new version of Rocket.Chat is available.</Banner>"
+
+  - label: Menu
+    tagName: Menu
+    category: Actions
+    snippet: "<Menu title=\"Options\" icon=\"kebab\" small>\n  <MenuItem key=\"pin\">Pin</MenuItem>\n  <MenuItem key=\"star\">Star</MenuItem>\n  <MenuItem key=\"copy\">Copy link</MenuItem>\n</Menu>"
+
+  - label: Progress bar
+    tagName: ProgressBar
+    category: Feedback
+    snippet: "<ProgressBar percentage={64} />"
+    props:
+      - { name: percentage, type: number, label: Percentage, group: content }
+      - { name: variant, type: string, label: Variant, group: appearance }
+
+  - label: Throbber
+    tagName: Throbber
+    category: Feedback
+    snippet: "<Throbber />"
+
+  - label: Skeleton
+    tagName: Skeleton
+    category: Feedback
+    snippet: "<Skeleton width=\"100%\" />"
+
+  - label: Status bullet
+    tagName: StatusBullet
+    category: Display
+    snippet: "<StatusBullet status=\"online\" />"
+    props:
+      - { name: status, type: string, label: Status, group: state, options: [{label: Online, value: online}, {label: Away, value: away}, {label: Busy, value: busy}, {label: Offline, value: offline}] }
+
+  - label: Divider
+    tagName: Divider
+    category: Layout
+    snippet: "<Divider />"
+
+  - label: Card
+    tagName: Card
+    category: Layout
+    snippet: "<Card>\n  <CardTitle>Apps</CardTitle>\n  <CardBody>12 installed, 2 need an update.</CardBody>\n  <CardControls><Button small secondary>Manage</Button></CardControls>\n</Card>"
+
+  - label: Code snippet
+    tagName: CodeSnippet
+    category: Display
+    snippet: "<CodeSnippet>https://acme.rocket.chat/channel/product-design</CodeSnippet>"

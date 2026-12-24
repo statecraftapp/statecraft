@@ -1,0 +1,1006 @@
+name: Artsy Palette
+slug: artsy-palette
+
+source:
+  live: true
+
+docs: |
+  `@artsy/palette` is Artsy's design system — the one artsy.net (the
+  open-source `artsy/force` app) is built from. It is styled-components v6 +
+  styled-system: every element takes styled-system props (`p`, `m`, `bg`,
+  `width`, `display`, `flexDirection`, `gap`, …) and every value is a theme
+  token, not a CSS string.
+
+  ## The look
+
+  Artsy is black on white, typographic, and very generous with white space.
+  There is almost no colour, almost no border-radius, and almost no shadow.
+  Get the restraint right and everything else follows.
+
+  - Background is `mono0` (#FFFFFF). Body text is `mono100` (#000000).
+    Secondary text is `mono60` (#707070). Rules and skeleton fills are
+    `mono10` (#E7E7E7).
+  - Blue (`blue100`, #1023D7) is the only accent, and it is used sparingly —
+    a filter count, a link in an inline callout. It is never a page's
+    dominant colour.
+  - Buttons are full-radius pills. Primary is `variant="primaryBlack"`
+    (solid black), secondary is `variant="secondaryBlack"` (1px black
+    outline). `variant="tertiary"` is the quiet text-only one.
+
+  ## Spacing — the scale has SIX steps
+
+  `space` is `0.5` (5px), `1` (10px), `2` (20px), `4` (40px), `6` (60px),
+  `12` (120px). Pass the key, not a pixel value: `<Box p={2}>` is 20px of
+  padding, `<Spacer y={4} />` is a 40px gap. There is no `3`, no `8`, no
+  `16` — a number outside the scale silently resolves to that many *pixels*,
+  which is how a layout ends up with 3px of padding.
+
+  ## Typography — a variant, never a font size
+
+  `<Text variant="sm">`. The variants are `xxxl` (102px), `xxl` (60px),
+  `xl` (40px), `lg` (26px), `lg-display` (26px/32), `md` (20px), `sm`
+  (16px — the body default), `sm-display` (16px/20), `xs` (13px), `xxs`
+  (11px), `bq` (50px). Never set `fontSize`.
+
+  Real Artsy sizes: a page title is `xl`, a section heading is `lg`, a card's
+  artist name and an artwork's price are `sm`, a card's gallery line and
+  metadata are `xs`. `<Text variant="sm" fontWeight="bold">` is how a price
+  and an artist name are emphasised.
+
+  ## Colour props
+
+  `textColor="mono60"` on `Text`, `bg="mono5"` on `Box`, `color="mono10"` on
+  `Separator`, `fill="mono60"` on an icon. Always a token name:
+  `mono0 mono5 mono10 mono15 mono30 mono60 mono100`, `blue10 blue15 blue100
+  blue150 blue200`, `green10 green100 green150`, `yellow10 yellow100
+  yellow150`, `orange10 orange100 orange150`, `red10 red50 red100 red150`.
+
+  ## Icons
+
+  Icons are components from `@artsy/icons` re-exported into scope under their
+  own names — `<HeartStrokeIcon />`, `<ChevronDownIcon fill="mono60" />`.
+  They take `fill` (a colour token) and styled-system Box props. `Pill` takes
+  one as a value: `Icon={FilterIcon}`, never `Icon="FilterIcon"`.
+
+  ## Composition Artsy actually uses
+
+  - An artwork grid card is: image, then a `Text variant="sm"` artist name,
+    then `<Text variant="sm"><i>Title</i>, 2025</Text>`, then a
+    `Text variant="xs" textColor="mono60"` gallery line, then a
+    `Text variant="sm" fontWeight="bold"` price. Titles are always italic;
+    the year after the title is not.
+  - `<Separator />` is a 1px `mono10` rule and is the main structural
+    device — Artsy separates sections with a rule and space, not with cards
+    or shadows.
+  - Loading is `SkeletonBox` (a `mono10` `Box`, size it yourself) and
+    `SkeletonText` (renders its own text as block characters, so it keeps the
+    real line lengths). Use both; that is what force does.
+  - `Message variant="default|info|success|alert|warning|error"` is the
+    inline callout. `variant="default"` is a plain `mono5` panel and is what
+    Artsy uses for a "no results" state.
+
+  ## Don'ts
+
+  - Do not write hex colours, `px` paddings, `rem`, or a `fontSize`. Every
+    one of those has a token.
+  - Do not add `borderRadius` to a container. Artsy containers are square;
+    only `Button`, `Pill` and `Avatar` are rounded, and they round
+    themselves.
+  - Do not add shadows or a card border to group content. Use a `Separator`
+    and space.
+  - There is no `Modal`, no `Heading`, and no `Grid`. Use `ModalDialog`,
+    `Text variant="lg"`, and `GridColumns` + `Column` (a 12-column grid;
+    `<Column span={6}>`).
+  - `Button` has no `type="primary"`. It is `variant`, and the values are
+    `primaryBlack primaryWhite primaryBlue primaryGray secondaryBlack
+    secondaryBlue secondaryWhite secondaryNeutral tertiary`. Sizes are only
+    `small` and `large`.
+  - `Input` and `TextArea` label with `title=`, not `label=`, and take
+    `description=` for help text and `error="message"` for the error state.
+  - Do not use `EntityHeader` for anything that is not a person/partner row;
+    it is deprecated in force in favour of hand-composed rows.
+
+# Every palette element is a styled-components v6 component built on
+# styled-system. There is no stylesheet: the theme object is the token store
+# and colours/spacing/typography are read off it at runtime, so the published
+# bundle ships ~0 KB of static CSS by design.
+cssEngine: styled-components
+
+build:
+  framework: react
+
+  # `packages/palette/src/index.tsx` is the real barrel (elements + helpers +
+  # Theme + utils). Icons are a *peer* of palette, not part of it — force
+  # imports them itself from `@artsy/icons/<Name>Icon` — so they are
+  # re-exported here under their own names. Without them the Artsy chrome
+  # (save heart, filter, chevrons, the mark in the nav) has no glyph source.
+  entrySource: |
+    export * from "./packages/palette/src/index";
+
+    export { default as ArtsyLogoIcon } from "@artsy/icons/ArtsyLogoIcon";
+    export { default as ArtsyMarkIcon } from "@artsy/icons/ArtsyMarkIcon";
+    export { default as AlertFillIcon } from "@artsy/icons/AlertFillIcon";
+    export { default as ArrowUpRightIcon } from "@artsy/icons/ArrowUpRightIcon";
+    export { default as CertificateIcon } from "@artsy/icons/CertificateIcon";
+    export { default as ClockFillIcon } from "@artsy/icons/ClockFillIcon";
+    export { default as GavelIcon } from "@artsy/icons/GavelIcon";
+    export { default as ImageSetIcon } from "@artsy/icons/ImageSetIcon";
+    export { default as MapPinIcon } from "@artsy/icons/MapPinIcon";
+    export { default as MoneyBackIcon } from "@artsy/icons/MoneyBackIcon";
+    export { default as ShowIcon } from "@artsy/icons/ShowIcon";
+    export { default as TagIcon } from "@artsy/icons/TagIcon";
+    export { default as ArtworkIcon } from "@artsy/icons/ArtworkIcon";
+    export { default as BellStrokeIcon } from "@artsy/icons/BellStrokeIcon";
+    export { default as CheckmarkIcon } from "@artsy/icons/CheckmarkIcon";
+    export { default as CheckmarkFillIcon } from "@artsy/icons/CheckmarkFillIcon";
+    export { default as CheckmarkStrokeIcon } from "@artsy/icons/CheckmarkStrokeIcon";
+    export { default as ChevronDownIcon } from "@artsy/icons/ChevronDownIcon";
+    export { default as ChevronLeftIcon } from "@artsy/icons/ChevronLeftIcon";
+    export { default as ChevronRightIcon } from "@artsy/icons/ChevronRightIcon";
+    export { default as ChevronSmallDownIcon } from "@artsy/icons/ChevronSmallDownIcon";
+    export { default as ChevronUpIcon } from "@artsy/icons/ChevronUpIcon";
+    export { default as CloseIcon } from "@artsy/icons/CloseIcon";
+    export { default as CloseStrokeIcon } from "@artsy/icons/CloseStrokeIcon";
+    export { default as EnvelopeIcon } from "@artsy/icons/EnvelopeIcon";
+    export { default as FilterIcon } from "@artsy/icons/FilterIcon";
+    export { default as HeartFillIcon } from "@artsy/icons/HeartFillIcon";
+    export { default as HeartStrokeIcon } from "@artsy/icons/HeartStrokeIcon";
+    export { default as HelpIcon } from "@artsy/icons/HelpIcon";
+    export { default as InfoIcon } from "@artsy/icons/InfoIcon";
+    export { default as InstitutionIcon } from "@artsy/icons/InstitutionIcon";
+    export { default as LockIcon } from "@artsy/icons/LockIcon";
+    export { default as MessageIcon } from "@artsy/icons/MessageIcon";
+    export { default as MoneyFillIcon } from "@artsy/icons/MoneyFillIcon";
+    export { default as MoreIcon } from "@artsy/icons/MoreIcon";
+    export { default as NoArtIcon } from "@artsy/icons/NoArtIcon";
+    export { default as PersonIcon } from "@artsy/icons/PersonIcon";
+    export { default as SearchIcon } from "@artsy/icons/SearchIcon";
+    export { default as ShareIcon } from "@artsy/icons/ShareIcon";
+    export { default as ShieldIcon } from "@artsy/icons/ShieldIcon";
+    export { default as SortIcon } from "@artsy/icons/SortIcon";
+    export { default as StopwatchIcon } from "@artsy/icons/StopwatchIcon";
+    export { default as VerifiedIcon } from "@artsy/icons/VerifiedIcon";
+
+  # `Theme` is palette's ThemeProvider wrapper and `injectGlobalStyles()`
+  # returns the `createGlobalStyle` component force mounts at the root of its
+  # tree. Both are needed: without the provider every `themeGet(...)` read
+  # resolves to nothing, and without the global styles the frame keeps the UA
+  # margin, the UA serif body font and bulleted lists.
+  #
+  # `Theme.tsx` has no default export, so this is `frameSource:` rather than
+  # `frame:` — the synthesised barrel re-exports `installFrame`/`frameComponent`
+  # through a `default`.
+  frameSource: |
+    import type { ReactNode } from "react";
+    import { Theme, injectGlobalStyles } from "./packages/palette/src/index";
+
+    const { GlobalStyles } = injectGlobalStyles();
+
+    export default function StatecraftFrame({ children }: { children: ReactNode }) {
+      return (
+        <Theme>
+          <GlobalStyles />
+          {children}
+        </Theme>
+      );
+    }
+  frameLanguage: tsx
+
+# `@artsy/palette-tokens` is a yarn workspace sibling whose published entry is
+# `dist/`, built by its own `tsc` step (`yarn compile-palette`). Nothing here
+# runs that step, and palette deep-imports the built paths
+# (`@artsy/palette-tokens/dist/themes/v3`). Point both the deep path and the
+# bare specifier at the TypeScript source instead — Vite compiles it directly.
+#
+# Order matters: `@artsy/palette-tokens` on its own also matches the `/dist/...`
+# subpaths (rollup alias treats a string `find` as a prefix), so the more
+# specific entry has to come first.
+aliases:
+  - name: "@artsy/palette-tokens/dist/"
+    path: packages/palette-tokens/src
+  - name: "@artsy/palette-tokens"
+    path: packages/palette-tokens/src/index.ts
+
+install:
+  # yarn CLASSIC workspaces — `yarn.lock` is v1 and there is no `packageManager`
+  # field, so a bare `yarn` resolves to whatever this machine has on PATH
+  # (Berry 3.8.3 here) and Berry rejects `--pure-lockfile` outright. Pin the
+  # major explicitly through corepack, which is the one form that outranks both
+  # a poisoned Last Known Good file and the absent `packageManager` field.
+  #
+  # `--pure-lockfile` is yarn 1's read-but-don't-write flag: the build must not
+  # rewrite the repo's lockfile.
+  installCwd: .
+  installCommand: corepack yarn@1.22.22 install --pure-lockfile --ignore-scripts
+
+scope:
+  - AutocompleteInput
+  - AutocompleteInputOption
+  - AutocompleteInputOptionLabel
+  - Avatar
+  - Banner
+  - BaseTab
+  - BaseTabs
+  - BorderBox
+  - BorderedRadio
+  - Box
+  - Breadcrumbs
+  - Button
+  - CSSGrid
+  - Card
+  - Carousel
+  - CarouselBar
+  - CarouselCell
+  - CarouselNext
+  - CarouselPrevious
+  - CarouselRail
+  - Checkbox
+  - CleanTag
+  - Clickable
+  - Collapse
+  - Column
+  - Drawer
+  - Dropdown
+  - EntityHeader
+  - Expandable
+  - FilterSelect
+  - Flex
+  - FullBleed
+  - GridColumns
+  - HTML
+  - HorizontalOverflow
+  - Image
+  - Input
+  - Join
+  - Label
+  - LabeledInput
+  - Link
+  - Marquee
+  - Message
+  - ModalBase
+  - ModalClose
+  - ModalDialog
+  - ModalDialogContent
+  - MultiSelect
+  - PageLink
+  - Pagination
+  - PaginationSkeleton
+  - PasswordInput
+  - Pill
+  - Popover
+  - ProgressBar
+  - ProgressDots
+  - Radio
+  - RadioGroup
+  - Range
+  - ReadMore
+  - ResponsiveBox
+  - Select
+  - SelectInput
+  - Separator
+  - Shelf
+  - ShelfNext
+  - ShelfPrevious
+  - ShelfScrollBar
+  - ShowMore
+  - Skeleton
+  - SkeletonBox
+  - SkeletonText
+  - Skip
+  - Spacer
+  - Spinner
+  - Stack
+  - StackableBorderBox
+  - Step
+  - Stepper
+  - Sup
+  - Swiper
+  - SwiperCell
+  - SwiperRail
+  - Tab
+  - Tabs
+  - Text
+  - TextArea
+  - Theme
+  - Toast
+  - Toasts
+  - ToastsProvider
+  - Toggle
+  - Tooltip
+  - TriptychCard
+  - VisuallyHidden
+
+  # Icons — components from @artsy/icons, re-exported by the entry above.
+  - AlertFillIcon
+  - ArrowUpRightIcon
+  - ArtsyLogoIcon
+  - ArtsyMarkIcon
+  - ArtworkIcon
+  - BellStrokeIcon
+  - CertificateIcon
+  - CheckmarkFillIcon
+  - CheckmarkIcon
+  - CheckmarkStrokeIcon
+  - ChevronDownIcon
+  - ChevronLeftIcon
+  - ChevronRightIcon
+  - ChevronSmallDownIcon
+  - ChevronUpIcon
+  - ClockFillIcon
+  - CloseIcon
+  - CloseStrokeIcon
+  - EnvelopeIcon
+  - FilterIcon
+  - GavelIcon
+  - HeartFillIcon
+  - HeartStrokeIcon
+  - HelpIcon
+  - ImageSetIcon
+  - InfoIcon
+  - InstitutionIcon
+  - LockIcon
+  - MapPinIcon
+  - MessageIcon
+  - MoneyBackIcon
+  - MoneyFillIcon
+  - MoreIcon
+  - NoArtIcon
+  - PersonIcon
+  - SearchIcon
+  - ShareIcon
+  - ShieldIcon
+  - ShowIcon
+  - SortIcon
+  - StopwatchIcon
+  - TagIcon
+  - VerifiedIcon
+
+components:
+  # ---------------------------------------------------------------- layout
+  - label: Box
+    tagName: Box
+    category: Layout
+    description: The styled-system primitive. Every spacing and colour prop is a theme token.
+    snippet: |
+      <Box p={2}>Content</Box>
+    props:
+      - { name: p, type: string, label: Padding }
+      - { name: m, type: string, label: Margin }
+      - { name: bg, type: string, label: Background }
+      - { name: width, type: string, label: Width }
+
+  - label: Flex
+    tagName: Flex
+    category: Layout
+    snippet: |
+      <Flex flexDirection="row" alignItems="center" gap={1}>
+        <Text variant="sm">One</Text>
+        <Text variant="sm">Two</Text>
+      </Flex>
+    props:
+      - { name: flexDirection, type: string, label: Direction, options: [{label: row, value: row}, {label: column, value: column}] }
+      - { name: alignItems, type: string, label: Align items }
+      - { name: justifyContent, type: string, label: Justify }
+      - { name: gap, type: string, label: Gap }
+
+  - label: Stack
+    tagName: Stack
+    category: Layout
+    description: Vertical stack with one gap between every child.
+    snippet: |
+      <Stack gap={2}>
+        <Text variant="sm">First</Text>
+        <Text variant="sm">Second</Text>
+      </Stack>
+    props:
+      - { name: gap, type: string, label: Gap }
+
+  - label: Grid columns
+    tagName: GridColumns
+    category: Layout
+    description: Artsy's 12-column fluid grid. Children are `Column` with a `span`.
+    snippet: |
+      <GridColumns gridColumnGap={2} gridRowGap={4}>
+        <Column span={6}>
+          <Text variant="sm">Left</Text>
+        </Column>
+        <Column span={6}>
+          <Text variant="sm">Right</Text>
+        </Column>
+      </GridColumns>
+
+  - label: Column
+    tagName: Column
+    category: Layout
+    snippet: |
+      <Column span={4}>
+        <Text variant="sm">Cell</Text>
+      </Column>
+    props:
+      - { name: span, type: number, label: Span (of 12) }
+      - { name: start, type: number, label: Start column }
+
+  - label: Separator
+    tagName: Separator
+    category: Layout
+    description: A 1px mono10 rule. Artsy's main structural device — a rule and space, not a card.
+    snippet: |
+      <Separator />
+    props:
+      - { name: color, type: string, label: Colour }
+
+  - label: Spacer
+    tagName: Spacer
+    category: Layout
+    description: Injects space. `y` is vertical, `x` horizontal; values are space-scale keys.
+    snippet: |
+      <Spacer y={2} />
+    props:
+      - { name: y, type: string, label: Vertical }
+      - { name: x, type: string, label: Horizontal }
+
+  - label: Border box
+    tagName: BorderBox
+    category: Layout
+    snippet: |
+      <BorderBox p={2}>
+        <Text variant="sm">Bordered content</Text>
+      </BorderBox>
+
+  - label: Responsive box
+    tagName: ResponsiveBox
+    category: Layout
+    description: Holds an aspect ratio while an image loads. Force uses it for every artwork thumbnail.
+    snippet: |
+      <ResponsiveBox aspectWidth={4} aspectHeight={3} maxWidth="100%">
+        <Box width="100%" height="100%" bg="mono10" />
+      </ResponsiveBox>
+    props:
+      - { name: aspectWidth, type: number, label: Aspect width }
+      - { name: aspectHeight, type: number, label: Aspect height }
+
+  - label: Join
+    tagName: Join
+    category: Layout
+    description: Inserts a separator between each child.
+    snippet: |
+      <Join separator={<Spacer y={2} />}>
+        <Text variant="sm">One</Text>
+        <Text variant="sm">Two</Text>
+      </Join>
+
+  - label: Full bleed
+    tagName: FullBleed
+    category: Layout
+    snippet: |
+      <FullBleed bg="mono5" py={2}>
+        <Text variant="sm">Edge-to-edge band</Text>
+      </FullBleed>
+
+  # ------------------------------------------------------------ typography
+  - label: Text
+    tagName: Text
+    category: Typography
+    description: The only typography component. Size is a `variant`, never a font size.
+    snippet: |
+      <Text variant="sm">Body text.</Text>
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        options:
+          - { label: "xxxl — 102px", value: xxxl }
+          - { label: "xxl — 60px", value: xxl }
+          - { label: "xl — 40px (page title)", value: xl }
+          - { label: "lg — 26px (section)", value: lg }
+          - { label: "lg-display — 26/32", value: lg-display }
+          - { label: "md — 20px", value: md }
+          - { label: "sm — 16px (body)", value: sm }
+          - { label: "sm-display — 16/20", value: sm-display }
+          - { label: "xs — 13px", value: xs }
+          - { label: "xxs — 11px", value: xxs }
+      - { name: textColor, type: string, label: Colour }
+      - { name: fontWeight, type: string, label: Weight, options: [{label: normal, value: normal}, {label: bold, value: bold}] }
+      - { name: lineClamp, type: number, label: Line clamp }
+
+  - label: Link
+    tagName: Link
+    category: Typography
+    snippet: |
+      <Link href="#">Link text</Link>
+    props:
+      - { name: href, type: string, label: Href }
+      - { name: underline, type: boolean, label: Underline }
+
+  - label: Read more
+    tagName: ReadMore
+    category: Typography
+    description: Truncates HTML at a character count and appends a "Read more" control.
+    snippet: |
+      <ReadMore maxChars={180} content="<p>A long gallery-written description of the work.</p>" />
+    props:
+      - { name: maxChars, type: number, label: Max characters }
+
+  - label: Rich text (HTML)
+    tagName: HTML
+    category: Typography
+    description: Renders gallery-authored HTML with palette's typographic rules applied.
+    snippet: |
+      <HTML variant="sm" html="<p>Gallery copy.</p>" />
+
+  # --------------------------------------------------------------- actions
+  - label: Button
+    tagName: Button
+    category: Actions
+    description: Full-radius pill. primaryBlack is the solid one, secondaryBlack the outlined one.
+    snippet: |
+      <Button variant="primaryBlack" size="large">Purchase</Button>
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        options:
+          - { label: primaryBlack, value: primaryBlack }
+          - { label: primaryWhite, value: primaryWhite }
+          - { label: primaryBlue, value: primaryBlue }
+          - { label: primaryGray, value: primaryGray }
+          - { label: secondaryBlack, value: secondaryBlack }
+          - { label: secondaryBlue, value: secondaryBlue }
+          - { label: secondaryWhite, value: secondaryWhite }
+          - { label: secondaryNeutral, value: secondaryNeutral }
+          - { label: tertiary, value: tertiary }
+      - { name: size, type: string, label: Size, options: [{label: small, value: small}, {label: large, value: large}] }
+      - { name: width, type: string, label: Width }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: loading, type: boolean, label: Loading }
+
+  - label: Clickable
+    tagName: Clickable
+    category: Actions
+    description: An unstyled button. Everything Artsy makes clickable that is not a Button is this.
+    snippet: |
+      <Clickable>
+        <Text variant="xs">Clear all</Text>
+      </Clickable>
+
+  - label: Pill
+    tagName: Pill
+    category: Actions
+    description: The rounded filter control across Collect and artist pages. `Icon` takes a component, not a string.
+    snippet: |
+      <Pill variant="filter" Icon={ChevronDownIcon} iconPosition="right">Medium</Pill>
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        options:
+          - { label: filter, value: filter }
+          - { label: badge, value: badge }
+          - { label: default, value: default }
+          - { label: dotted, value: dotted }
+          - { label: gray, value: gray }
+          - { label: profile, value: profile }
+      - { name: selected, type: boolean, label: Selected }
+      - { name: iconPosition, type: string, label: Icon side, options: [{label: left, value: left}, {label: right, value: right}] }
+
+  # ----------------------------------------------------------------- forms
+  - label: Input
+    tagName: Input
+    category: Forms
+    description: Labels with `title`, help text with `description`, error with `error="message"`.
+    snippet: |
+      <Input title="Email" placeholder="you@example.com" />
+    props:
+      - { name: title, type: string, label: Label }
+      - { name: placeholder, type: string, label: Placeholder }
+      - { name: description, type: string, label: Help text }
+      - { name: error, type: string, label: Error message }
+      - { name: required, type: boolean, label: Required }
+      - { name: disabled, type: boolean, label: Disabled }
+
+  - label: Text area
+    tagName: TextArea
+    category: Forms
+    snippet: |
+      <TextArea title="Message" characterLimit={500} defaultValue="I'm interested in this work." />
+    props:
+      - { name: title, type: string, label: Label }
+      - { name: characterLimit, type: number, label: Character limit }
+      - { name: error, type: string, label: Error message }
+      - { name: required, type: boolean, label: Required }
+
+  - label: Select
+    tagName: Select
+    category: Forms
+    snippet: |
+      <Select
+        title="Sort"
+        options={[
+          { value: "-decayed_merch", text: "Recommended" },
+          { value: "-published_at", text: "Recently added" },
+        ]}
+      />
+    props:
+      - { name: title, type: string, label: Label }
+      - { name: selected, type: string, label: Selected value }
+      - { name: error, type: string, label: Error message }
+
+  - label: Checkbox
+    tagName: Checkbox
+    category: Forms
+    snippet: |
+      <Checkbox selected>Unique</Checkbox>
+    props:
+      - { name: selected, type: boolean, label: Selected }
+      - { name: disabled, type: boolean, label: Disabled }
+      - { name: error, type: boolean, label: Error }
+
+  - label: Radio
+    tagName: Radio
+    category: Forms
+    snippet: |
+      <Radio value="unique" label="Unique" selected />
+
+  - label: Radio group
+    tagName: RadioGroup
+    category: Forms
+    snippet: |
+      <RadioGroup defaultValue="unique">
+        <Radio value="unique" label="Unique" />
+        <Radio value="limited" label="Limited edition" />
+      </RadioGroup>
+
+  - label: Toggle
+    tagName: Toggle
+    category: Forms
+    snippet: |
+      <Toggle selected>Only show works available to buy</Toggle>
+
+  - label: Labeled input
+    tagName: LabeledInput
+    category: Forms
+    snippet: |
+      <LabeledInput label="US$" placeholder="Your max bid" />
+
+  # -------------------------------------------------------------- feedback
+  - label: Message
+    tagName: Message
+    category: Feedback
+    description: The inline callout. `default` is a plain mono5 panel — Artsy's no-results treatment.
+    snippet: |
+      <Message variant="default" title="There aren't any works available that meet the following criteria at this time.">
+        Change your filter criteria to view more works.
+      </Message>
+    props:
+      - name: variant
+        type: string
+        label: Variant
+        options:
+          - { label: default, value: default }
+          - { label: info, value: info }
+          - { label: success, value: success }
+          - { label: alert, value: alert }
+          - { label: warning, value: warning }
+          - { label: error, value: error }
+      - { name: title, type: string, label: Title }
+
+  - label: Banner
+    tagName: Banner
+    category: Feedback
+    description: Full-width band. Takes children, not a `title` — variants are defaultLight, defaultDark, success, error, brand.
+    snippet: |
+      <Banner variant="error" dismissable>
+        <Text variant="sm" fontWeight="bold">Outbid</Text>
+        <Text variant="sm">Your bid wasn't high enough. Please select a higher bid.</Text>
+      </Banner>
+
+  - label: Toast
+    tagName: Toast
+    category: Feedback
+    description: '`id` and `message` are required; `description` is the second line.'
+    snippet: |
+      <Toast id="1" variant="success" message="Message sent" description="Expect a response within 1-3 business days." />
+
+  - label: Spinner
+    tagName: Spinner
+    category: Feedback
+    snippet: |
+      <Spinner size="small" />
+
+  - label: Progress bar
+    tagName: ProgressBar
+    category: Feedback
+    snippet: |
+      <ProgressBar percentComplete={40} />
+
+  - label: Skeleton box
+    tagName: SkeletonBox
+    category: Feedback
+    description: A mono10 Box. Size it yourself — this is force's loading placeholder for images.
+    snippet: |
+      <SkeletonBox width="100%" height={300} />
+
+  - label: Skeleton text
+    tagName: SkeletonText
+    category: Feedback
+    description: Renders its own children as block characters, so a skeleton keeps the real line lengths.
+    snippet: |
+      <SkeletonText variant="sm">Artist name</SkeletonText>
+
+  - label: Skeleton
+    tagName: Skeleton
+    category: Feedback
+    description: Wrapper that makes everything inside it non-interactive while loading.
+    snippet: |
+      <Skeleton>
+        <SkeletonBox width="100%" height={280} />
+        <SkeletonText variant="sm">Artist name</SkeletonText>
+      </Skeleton>
+
+  - label: Tooltip
+    tagName: Tooltip
+    category: Feedback
+    snippet: |
+      <Tooltip content="Save to your collection">
+        <HeartStrokeIcon />
+      </Tooltip>
+
+  # ------------------------------------------------------------ navigation
+  - label: Tabs
+    tagName: Tabs
+    category: Navigation
+    snippet: |
+      <Tabs initialTabIndex={0}>
+        <Tab name="Artworks">
+          <Text variant="sm">Artworks panel</Text>
+        </Tab>
+        <Tab name="Auction Results">
+          <Text variant="sm">Auction results panel</Text>
+        </Tab>
+      </Tabs>
+
+  - label: Tab
+    tagName: Tab
+    category: Navigation
+    snippet: |
+      <Tab name="About">
+        <Text variant="sm">About panel</Text>
+      </Tab>
+
+  - label: Breadcrumbs
+    tagName: Breadcrumbs
+    category: Navigation
+    snippet: |
+      <Breadcrumbs>
+        <Link href="#">Artists</Link>
+        <Link href="#">Banksy</Link>
+      </Breadcrumbs>
+
+  - label: Pagination
+    tagName: Pagination
+    category: Navigation
+    snippet: |
+      <Pagination
+        hasNextPage
+        pageCursors={{ around: [{ page: 1, cursor: "1", isCurrent: true }, { page: 2, cursor: "2", isCurrent: false }] }}
+      />
+
+  - label: Expandable
+    tagName: Expandable
+    category: Navigation
+    description: The disclosure row used down the artwork sidebar ("Shipping and taxes").
+    snippet: |
+      <Expandable label="Shipping and taxes">
+        <Text variant="xs" textColor="mono60">Ships from Los Angeles, CA, US.</Text>
+      </Expandable>
+    props:
+      - { name: label, type: string, label: Label }
+      - { name: expanded, type: boolean, label: Expanded }
+
+  - label: Collapse
+    tagName: Collapse
+    category: Navigation
+    snippet: |
+      <Collapse open>
+        <Text variant="sm">Revealed content</Text>
+      </Collapse>
+
+  - label: Modal dialog
+    tagName: ModalDialog
+    category: Navigation
+    description: palette has no `Modal`. This is the dialog force uses for the inquiry flow.
+    snippet: |
+      <ModalDialog title="Contact Gallery" onClose={() => {}}>
+        <Text variant="sm">Dialog body.</Text>
+      </ModalDialog>
+    props:
+      - { name: title, type: string, label: Title }
+      - { name: width, type: string, label: Width }
+
+  - label: Drawer
+    tagName: Drawer
+    category: Navigation
+    snippet: |
+      <Drawer open anchor="right">
+        <Text variant="sm">Filters</Text>
+      </Drawer>
+
+  - label: Stepper
+    tagName: Stepper
+    category: Navigation
+    snippet: |
+      <Stepper currentStepIndex={1}>
+        <Step name="Your bid" />
+        <Step name="Confirm" />
+      </Stepper>
+
+  # --------------------------------------------------------------- display
+  - label: Image
+    tagName: Image
+    category: Display
+    snippet: |
+      <Image src="https://d32dm0rphc51dk.cloudfront.net/1/large.jpg" alt="Artwork" width="100%" />
+    props:
+      - { name: src, type: string, label: Source }
+      - { name: alt, type: string, label: Alt text }
+      - { name: width, type: string, label: Width }
+      - { name: lazyLoad, type: boolean, label: Lazy load }
+
+  - label: Avatar
+    tagName: Avatar
+    category: Display
+    snippet: |
+      <Avatar size="sm" initials="RE" />
+    props:
+      - { name: size, type: string, label: Size, options: [{label: xxs, value: xxs}, {label: xs, value: xs}, {label: sm, value: sm}, {label: md, value: md}] }
+      - { name: src, type: string, label: Image }
+      - { name: initials, type: string, label: Initials }
+
+  - label: Entity header
+    tagName: EntityHeader
+    category: Display
+    description: Avatar + name + meta + an optional follow button. Force now hand-composes this; use it for a quick partner row.
+    snippet: |
+      <EntityHeader name="RETNA" meta="American, b. 1979" initials="RE" />
+
+  - label: Shelf
+    tagName: Shelf
+    category: Display
+    description: The horizontally scrolling rail Artsy uses for "Other works by".
+    snippet: |
+      <Shelf>
+        <Box width={200}><SkeletonBox width="100%" height={200} /></Box>
+        <Box width={200}><SkeletonBox width="100%" height={200} /></Box>
+      </Shelf>
+
+  - label: Show more
+    tagName: ShowMore
+    category: Display
+    snippet: |
+      <ShowMore>
+        <Text variant="sm">Hidden until expanded.</Text>
+      </ShowMore>
+
+  # ----------------------------------------------------------------- icons
+  - label: Heart (outline)
+    tagName: HeartStrokeIcon
+    category: Icons
+    description: The save control on every artwork card and on the artwork page.
+    snippet: |
+      <HeartStrokeIcon />
+    props:
+      - { name: fill, type: string, label: Fill }
+
+  - label: Heart (filled)
+    tagName: HeartFillIcon
+    category: Icons
+    snippet: |
+      <HeartFillIcon />
+
+  - label: Filter
+    tagName: FilterIcon
+    category: Icons
+    snippet: |
+      <FilterIcon />
+
+  - label: Sort
+    tagName: SortIcon
+    category: Icons
+    snippet: |
+      <SortIcon />
+
+  - label: Search
+    tagName: SearchIcon
+    category: Icons
+    snippet: |
+      <SearchIcon />
+
+  - label: Chevron down
+    tagName: ChevronDownIcon
+    category: Icons
+    snippet: |
+      <ChevronDownIcon />
+
+  - label: Chevron left
+    tagName: ChevronLeftIcon
+    category: Icons
+    snippet: |
+      <ChevronLeftIcon />
+
+  - label: Chevron right
+    tagName: ChevronRightIcon
+    category: Icons
+    snippet: |
+      <ChevronRightIcon />
+
+  - label: Close
+    tagName: CloseIcon
+    category: Icons
+    snippet: |
+      <CloseIcon />
+
+  - label: Share
+    tagName: ShareIcon
+    category: Icons
+    snippet: |
+      <ShareIcon />
+
+  - label: View in room (eye)
+    tagName: ShowIcon
+    category: Icons
+    snippet: |
+      <ShowIcon />
+
+  - label: Certificate
+    tagName: CertificateIcon
+    category: Icons
+    snippet: |
+      <CertificateIcon />
+
+  - label: Artwork (unique work)
+    tagName: ArtworkIcon
+    category: Icons
+    snippet: |
+      <ArtworkIcon />
+
+  - label: Institution / gallery
+    tagName: InstitutionIcon
+    category: Icons
+    snippet: |
+      <InstitutionIcon />
+
+  - label: Gavel (auction)
+    tagName: GavelIcon
+    category: Icons
+    snippet: |
+      <GavelIcon />
+
+  - label: Stopwatch (lot closing)
+    tagName: StopwatchIcon
+    category: Icons
+    snippet: |
+      <StopwatchIcon />
+
+  - label: Artsy mark
+    tagName: ArtsyMarkIcon
+    category: Icons
+    snippet: |
+      <ArtsyMarkIcon />
+
+  - label: Alert (filled)
+    tagName: AlertFillIcon
+    category: Icons
+    snippet: |
+      <AlertFillIcon />
+
+  - label: Info
+    tagName: InfoIcon
+    category: Icons
+    snippet: |
+      <InfoIcon />
+
+  - label: Bell (create alert)
+    tagName: BellStrokeIcon
+    category: Icons
+    snippet: |
+      <BellStrokeIcon />

@@ -1,0 +1,41 @@
+name: Kongponents
+slug: kongponents
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@/"
+    path: src/
+
+# The repo injects `@/styles/globals` into EVERY scss compile through
+# `css.preprocessorOptions.scss.additionalData`, which our bundler never reads.
+# `scssShared` is the manifest's name for exactly that, and without it every
+# component's `<style lang="scss">` fails on the first undefined variable.
+scssShared: src/styles/globals.scss
+
+build:
+  framework: vue
+  # A corporate design system whose theming is a generated CSS-custom-property
+  # contract rather than a preprocessor variable sheet — the axis this repo adds.
+  # `styles/styles.scss` is the one entry that carries the whole contract.
+  entrySource: |
+    import '@/styles/styles.scss';
+    export {
+      KButton, KBadge, KCard, KInput, KLabel, KAlert, KCheckbox,
+      KSkeleton, KTable, KTabs, KTooltip, KSelect, KModal, KEmptyState,
+    } from '@/components';
+  extraPackages:
+    sass: "^1.80.0"
+
+scope: [KButton, KBadge, KCard, KInput, KLabel, KAlert, KCheckbox, KSkeleton, KTable, KTabs, KTooltip, KSelect, KModal, KEmptyState]
+
+components:
+  - {label: Button, tagName: KButton, category: Form, snippet: "<div><k-button appearance=\"primary\">Continue</k-button> <k-button appearance=\"secondary\">Cancel</k-button> <k-button appearance=\"danger\">Delete</k-button></div>"}
+  - {label: Badge, tagName: KBadge, category: Data, snippet: "<div><k-badge appearance=\"success\">Paid</k-badge> <k-badge appearance=\"warning\">Due</k-badge> <k-badge appearance=\"danger\">Overdue</k-badge></div>"}
+  - {label: Card, tagName: KCard, category: Layout, snippet: "<k-card title=\"Monthly revenue\" style=\"width:360px\">£42,180</k-card>"}
+  - {label: Input, tagName: KInput, category: Form, snippet: "<div style=\"width:320px\"><k-label for=\"email\">Email address</k-label><k-input id=\"email\" placeholder=\"name@example.com\" /></div>"}
+  - {label: Alert, tagName: KAlert, category: Feedback, snippet: "<k-alert appearance=\"warning\" message=\"Settle by 31 January 2027.\" style=\"width:420px\" />"}
+  - {label: Checkbox, tagName: KCheckbox, category: Form, snippet: "<k-checkbox :model-value=\"true\" label=\"Send me a receipt\" />"}
+  - {label: Skeleton, tagName: KSkeleton, category: Feedback, snippet: "<div style=\"width:360px\"><k-skeleton /></div>"}
+  - {label: Empty state, tagName: KEmptyState, category: Feedback, snippet: "<k-empty-state title=\"No invoices yet\" message=\"Invoices you raise will appear here.\" />"}

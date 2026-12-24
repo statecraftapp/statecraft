@@ -1,0 +1,79 @@
+.track {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.step {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+.bar {
+  position: relative;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--well);
+  overflow: hidden;
+}
+.done .bar { background: var(--accent); }
+.ok .bar { background: var(--success); }
+.fail .bar { background: var(--error); }
+.turn .bar { background: color-mix(in srgb, var(--accent) 35%, var(--ink-0)); }
+.now .bar { background: var(--tint-accent); }
+.now .bar::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  width: 40%;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: travel 1.6s ease-in-out infinite;
+}
+@keyframes travel {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .now .bar::after {
+    width: 60%;
+    animation: none;
+    transform: none;
+  }
+}
+.label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  color: var(--text-3);
+}
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.done .label, .ok .label { color: var(--text-1); }
+.now .label, .turn .label { color: var(--accent); }
+.fail .label { color: var(--error); }
+.sublabel {
+  margin-top: -5px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.srOnly {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}

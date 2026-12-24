@@ -1,0 +1,164 @@
+name: TDesign starter
+slug: tdesign-starter
+framework: vue
+
+source:
+  live: true
+
+# The repo's own components import `@/...`; the vite config declares this alias
+# and tsconfig does not, so it does not come for free.
+aliases:
+  - name: "@/"
+    path: src/
+
+build:
+  framework: vue
+
+  # `tdesign-vue-next` exports its components UNPREFIXED (`Button`, `Card`), but
+  # every template in this repo — and every line of TDesign's own documentation —
+  # writes `<t-button>`. Vue resolves a kebab tag by trying the raw name, then
+  # camelize, then capitalize, so `t-button` finds `TButton` and finds nothing at
+  # all for `Button`. The alias is therefore load-bearing, not cosmetic.
+  entrySource: |
+    import 'tdesign-vue-next/es/style/index.css';
+    export {
+      Button as TButton,
+      Input as TInput,
+      Card as TCard,
+      Tag as TTag,
+      Select as TSelect,
+      Switch as TSwitch,
+      Alert as TAlert,
+      Avatar as TAvatar,
+      Progress as TProgress,
+      Steps as TSteps,
+      StepItem as TStepItem,
+      Tabs as TTabs,
+      TabPanel as TTabPanel,
+      Divider as TDivider,
+      Space as TSpace,
+      Checkbox as TCheckbox,
+      DatePicker as TDatePicker,
+      Table as TTable,
+    } from 'tdesign-vue-next';
+    export { default as Trend } from '@/components/trend/index.vue';
+    export { default as Result } from '@/components/result/index.vue';
+
+  # A TDesign component renders `<t-icon>`, `<t-loading>` and friends inside its
+  # own template. Those are registered by the plugin, not by us, and a tag the
+  # scope does not name is emitted by Vue as an inert unknown element with no
+  # error — the class that put Quasar on the canvas hollow. So install the plugin
+  # as well as binding the names.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import TDesign from 'tdesign-vue-next';
+    export default function installFrame(app: App) {
+      app.use(TDesign);
+    }
+
+  # `less` is a devDependency of the repo, so it is present in the repo's own
+  # node_modules; the scratch is a sibling and resolves from its own tree.
+  # `vite-svg-loader` is what makes `Result`'s `?component` SVG imports compile.
+  extraPackages:
+    less: "^4.6.7"
+    vite-svg-loader: "^5.1.0"
+
+  pluginsSource: |
+    import svgLoader from 'vite-svg-loader';
+    export default [svgLoader()];
+
+scope:
+  - TButton
+  - TInput
+  - TCard
+  - TTag
+  - TSelect
+  - TSwitch
+  - TAlert
+  - TAvatar
+  - TProgress
+  - TSteps
+  - TStepItem
+  - TTabs
+  - TTabPanel
+  - TDivider
+  - TSpace
+  - TCheckbox
+  - TDatePicker
+  - TTable
+  - Trend
+  - Result
+
+components:
+  - label: Button
+    tagName: TButton
+    category: Form
+    snippet: "<t-space><t-button theme=\"primary\">Primary</t-button><t-button theme=\"default\">Default</t-button><t-button theme=\"danger\">Danger</t-button></t-space>"
+  - label: Input
+    tagName: TInput
+    category: Form
+    snippet: "<t-input placeholder=\"Search customers\" />"
+  - label: Card
+    tagName: TCard
+    category: Layout
+    snippet: "<t-card title=\"Monthly revenue\" :bordered=\"true\">£42,180 this month</t-card>"
+  - label: Tag
+    tagName: TTag
+    category: Data
+    snippet: "<t-space><t-tag theme=\"primary\">Primary</t-tag><t-tag theme=\"success\">Success</t-tag><t-tag theme=\"warning\">Warning</t-tag></t-space>"
+  - label: Select
+    tagName: TSelect
+    category: Form
+    snippet: "<t-select placeholder=\"Choose a region\" :options=\"[{label:'London',value:'ldn'},{label:'Leeds',value:'lds'}]\" />"
+  - label: Switch
+    tagName: TSwitch
+    category: Form
+    snippet: "<t-space><t-switch :value=\"true\" /><t-switch :value=\"false\" /></t-space>"
+  - label: Alert
+    tagName: TAlert
+    category: Feedback
+    snippet: "<t-alert theme=\"warning\" title=\"Payment overdue\" message=\"Settle by 31 January 2027.\" />"
+  - label: Avatar
+    tagName: TAvatar
+    category: Data
+    snippet: "<t-space><t-avatar>DW</t-avatar><t-avatar size=\"large\">AB</t-avatar></t-space>"
+  - label: Progress
+    tagName: TProgress
+    category: Feedback
+    snippet: "<t-progress :percentage=\"64\" />"
+  - label: Steps
+    tagName: TSteps
+    category: Navigation
+    snippet: "<t-steps :current=\"1\"><t-step-item title=\"Details\" /><t-step-item title=\"Income\" /><t-step-item title=\"Check answers\" /></t-steps>"
+  - label: Tabs
+    tagName: TTabs
+    category: Navigation
+    snippet: "<t-tabs :value=\"1\"><t-tab-panel :value=\"1\" label=\"Overview\">Overview</t-tab-panel><t-tab-panel :value=\"2\" label=\"History\">History</t-tab-panel></t-tabs>"
+  - label: Divider
+    tagName: TDivider
+    category: Layout
+    snippet: "<t-divider>Section</t-divider>"
+  - label: Space
+    tagName: TSpace
+    category: Layout
+    snippet: "<t-space :size=\"16\"><t-tag>One</t-tag><t-tag>Two</t-tag></t-space>"
+  - label: Checkbox
+    tagName: TCheckbox
+    category: Form
+    snippet: "<t-checkbox :checked=\"true\">Send me a receipt</t-checkbox>"
+  - label: Date picker
+    tagName: TDatePicker
+    category: Form
+    snippet: "<t-date-picker placeholder=\"Select a date\" />"
+  - label: Table
+    tagName: TTable
+    category: Data
+    snippet: "<t-table row-key=\"id\" :data=\"[{id:1,name:'Priya Shah',status:'Paid'},{id:2,name:'Tom Reed',status:'Due'}]\" :columns=\"[{colKey:'name',title:'Name'},{colKey:'status',title:'Status'}]\" />"
+  - label: Trend (repo)
+    tagName: Trend
+    category: Data
+    snippet: "<trend type=\"up\" describe=\"12.4%\" />"
+  - label: Result (repo)
+    tagName: Result
+    category: Feedback
+    snippet: "<result type=\"404\" title=\"Page not found\" tip=\"Check the address and try again.\" />"

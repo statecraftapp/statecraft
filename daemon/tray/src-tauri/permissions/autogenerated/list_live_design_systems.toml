@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-live-design-systems"
+description = "Enables the list_live_design_systems command without any pre-configured scope."
+commands.allow = ["list_live_design_systems"]
+
+[[permission]]
+identifier = "deny-list-live-design-systems"
+description = "Denies the list_live_design_systems command without any pre-configured scope."
+commands.deny = ["list_live_design_systems"]

@@ -1,0 +1,791 @@
+name: Compound Web
+source:
+  live: true
+
+build:
+  framework: react
+  entrySource: |
+    // Compound Web components
+    export * from "./src/index";
+
+    // Icons from @vector-im/compound-design-tokens, exposed under an `Icon*`
+    // name so a state can pass them to Button's `Icon` prop or render directly.
+    export { default as IconSearch } from "@vector-im/compound-design-tokens/assets/web/icons/search";
+    export { default as IconClose } from "@vector-im/compound-design-tokens/assets/web/icons/close";
+    export { default as IconPlus } from "@vector-im/compound-design-tokens/assets/web/icons/plus";
+    export { default as IconChevronDown } from "@vector-im/compound-design-tokens/assets/web/icons/chevron-down";
+    export { default as IconChevronRight } from "@vector-im/compound-design-tokens/assets/web/icons/chevron-right";
+    export { default as IconChevronLeft } from "@vector-im/compound-design-tokens/assets/web/icons/chevron-left";
+    export { default as IconArrowLeft } from "@vector-im/compound-design-tokens/assets/web/icons/arrow-left";
+    export { default as IconSettings } from "@vector-im/compound-design-tokens/assets/web/icons/settings";
+    export { default as IconThreads } from "@vector-im/compound-design-tokens/assets/web/icons/threads";
+    export { default as IconNotifications } from "@vector-im/compound-design-tokens/assets/web/icons/notifications";
+    export { default as IconNotificationsOff } from "@vector-im/compound-design-tokens/assets/web/icons/notifications-off";
+    export { default as IconVideoCall } from "@vector-im/compound-design-tokens/assets/web/icons/video-call";
+    export { default as IconVoiceCall } from "@vector-im/compound-design-tokens/assets/web/icons/voice-call";
+    export { default as IconInfo } from "@vector-im/compound-design-tokens/assets/web/icons/info";
+    export { default as IconAttachment } from "@vector-im/compound-design-tokens/assets/web/icons/attachment";
+    export { default as IconSend } from "@vector-im/compound-design-tokens/assets/web/icons/send-solid";
+    export { default as IconReaction } from "@vector-im/compound-design-tokens/assets/web/icons/reaction";
+    export { default as IconReply } from "@vector-im/compound-design-tokens/assets/web/icons/reply";
+    export { default as IconMention } from "@vector-im/compound-design-tokens/assets/web/icons/mention";
+    export { default as IconFavourite } from "@vector-im/compound-design-tokens/assets/web/icons/favourite";
+    export { default as IconLeave } from "@vector-im/compound-design-tokens/assets/web/icons/leave";
+    export { default as IconUserAdd } from "@vector-im/compound-design-tokens/assets/web/icons/user-add";
+    export { default as IconUserProfile } from "@vector-im/compound-design-tokens/assets/web/icons/user-profile";
+    export { default as IconOverflowHorizontal } from "@vector-im/compound-design-tokens/assets/web/icons/overflow-horizontal";
+    export { default as IconOverflowVertical } from "@vector-im/compound-design-tokens/assets/web/icons/overflow-vertical";
+    export { default as IconCompose } from "@vector-im/compound-design-tokens/assets/web/icons/compose";
+    export { default as IconChatNew } from "@vector-im/compound-design-tokens/assets/web/icons/chat-new";
+    export { default as IconRoom } from "@vector-im/compound-design-tokens/assets/web/icons/room";
+    export { default as IconHome } from "@vector-im/compound-design-tokens/assets/web/icons/home";
+    export { default as IconLock } from "@vector-im/compound-design-tokens/assets/web/icons/lock";
+    export { default as IconLockOff } from "@vector-im/compound-design-tokens/assets/web/icons/lock-off";
+    export { default as IconPublic } from "@vector-im/compound-design-tokens/assets/web/icons/public";
+    export { default as IconCheck } from "@vector-im/compound-design-tokens/assets/web/icons/check";
+    export { default as IconCheckCircleSolid } from "@vector-im/compound-design-tokens/assets/web/icons/check-circle-solid";
+    export { default as IconError } from "@vector-im/compound-design-tokens/assets/web/icons/error";
+    export { default as IconWarning } from "@vector-im/compound-design-tokens/assets/web/icons/warning";
+    export { default as IconDelete } from "@vector-im/compound-design-tokens/assets/web/icons/delete";
+    export { default as IconEdit } from "@vector-im/compound-design-tokens/assets/web/icons/edit";
+    export { default as IconPin } from "@vector-im/compound-design-tokens/assets/web/icons/pin";
+    export { default as IconShare } from "@vector-im/compound-design-tokens/assets/web/icons/share";
+    export { default as IconLink } from "@vector-im/compound-design-tokens/assets/web/icons/link";
+    export { default as IconFiles } from "@vector-im/compound-design-tokens/assets/web/icons/files";
+    export { default as IconPolls } from "@vector-im/compound-design-tokens/assets/web/icons/polls";
+    export { default as IconMarkerReadReceipts } from "@vector-im/compound-design-tokens/assets/web/icons/marker-read-receipts";
+    export { default as IconVisibilityOn } from "@vector-im/compound-design-tokens/assets/web/icons/visibility-on";
+    export { default as IconVisibilityOff } from "@vector-im/compound-design-tokens/assets/web/icons/visibility-off";
+    export { default as IconAdmin } from "@vector-im/compound-design-tokens/assets/web/icons/admin";
+    export { default as IconKey } from "@vector-im/compound-design-tokens/assets/web/icons/key";
+    export { default as IconBlock } from "@vector-im/compound-design-tokens/assets/web/icons/block";
+    export { default as IconMenu } from "@vector-im/compound-design-tokens/assets/web/icons/menu";
+    export { default as IconSpotlight } from "@vector-im/compound-design-tokens/assets/web/icons/spotlight";
+    export { default as IconExtensions } from "@vector-im/compound-design-tokens/assets/web/icons/extensions";
+    export { default as IconSignOut } from "@vector-im/compound-design-tokens/assets/web/icons/sign-out";
+    export { default as IconGroup } from "@vector-im/compound-design-tokens/assets/web/icons/group";
+    export { default as IconFilter } from "@vector-im/compound-design-tokens/assets/web/icons/filter";
+    export { default as IconEmoji } from "@vector-im/compound-design-tokens/assets/web/icons/sticker";
+    export { default as IconMicOn } from "@vector-im/compound-design-tokens/assets/web/icons/mic-on";
+    export { default as IconPresenceSolid } from "@vector-im/compound-design-tokens/assets/web/icons/presence-solid-8x8";
+    export { default as IconPresenceOutline } from "@vector-im/compound-design-tokens/assets/web/icons/presence-outline-8x8";
+    export { default as IconVerified } from "@vector-im/compound-design-tokens/assets/web/icons/verified";
+    export { default as IconShield } from "@vector-im/compound-design-tokens/assets/web/icons/shield";
+    export { default as IconTime } from "@vector-im/compound-design-tokens/assets/web/icons/time";
+    export { default as IconTextFormatting } from "@vector-im/compound-design-tokens/assets/web/icons/text-formatting";
+    export { default as IconChevronUpDown } from "@vector-im/compound-design-tokens/assets/web/icons/chevron-up-down";
+    export { default as IconExplore } from "@vector-im/compound-design-tokens/assets/web/icons/explore";
+    export { default as IconChat } from "@vector-im/compound-design-tokens/assets/web/icons/chat";
+    export { default as IconCheckCircle } from "@vector-im/compound-design-tokens/assets/web/icons/check-circle";
+    export { default as IconListView } from "@vector-im/compound-design-tokens/assets/web/icons/list-view";
+    export { default as IconAskToJoin } from "@vector-im/compound-design-tokens/assets/web/icons/ask-to-join";
+
+  frameSource: |
+    // Compound Web's rendering context: design tokens, Inter, the library's own
+    // global stylesheet, and the tooltip provider its components expect.
+    import "@vector-im/compound-design-tokens/assets/web/css/compound-design-tokens.css";
+    import "@fontsource/inter/latin-400.css";
+    import "@fontsource/inter/latin-500.css";
+    import "@fontsource/inter/latin-600.css";
+    import "@fontsource/inter/latin-700.css";
+    import "@fontsource/inconsolata/latin-700.css";
+    import "./src/styles/global.css";
+
+    import type { ReactNode } from "react";
+    import { TooltipProvider } from "./src/components/Tooltip/TooltipProvider";
+
+    export default function CompoundFrame({ children }: { children?: ReactNode }) {
+      return (
+        <TooltipProvider>
+          <div
+            className="cpd-theme-light"
+            style={{
+              minHeight: "100%",
+              background: "var(--cpd-color-bg-canvas-default)",
+              color: "var(--cpd-color-text-primary)",
+              font: "var(--cpd-font-body-md-regular)",
+              fontFeatureSettings: "var(--cpd-font-feature-settings)",
+            }}
+          >
+            {children}
+          </div>
+        </TooltipProvider>
+      );
+    }
+  frameLanguage: tsx
+
+install:
+  packageManager: pnpm
+  installCommand: pnpm install --ignore-scripts --config.manage-package-manager-versions=false --config.confirm-modules-purge=false --config.strict-dep-builds=false
+
+scope:
+  - Avatar
+  - AvatarStack
+  - Alert
+  - Badge
+  - BigIcon
+  - Breadcrumb
+  - Button
+  - ChatFilter
+  - Dropdown
+  - Glass
+  - Heading
+  - H1
+  - H2
+  - H3
+  - H4
+  - IconButton
+  - IndicatorIcon
+  - InlineSpinner
+  - Link
+  - Menu
+  - MenuItem
+  - MenuTitle
+  - NavBar
+  - NavItem
+  - PageHeader
+  - Pill
+  - Progress
+  - RadioMenuItem
+  - Search
+  - Separator
+  - Switch
+  - Text
+  - Toast
+  - ToggleMenuItem
+  - CheckboxMenuItem
+  - Tooltip
+  - Unread
+  - UnreadCounter
+  - VisualList
+  - VisualListItem
+  - Form
+  - Field
+  - InlineField
+  - Label
+  - TextControl
+  - TextInput
+  - PasswordControl
+  - PasswordInput
+  - CheckboxControl
+  - CheckboxInput
+  - RadioControl
+  - RadioInput
+  - ToggleControl
+  - ToggleInput
+  - SettingsToggleInput
+  - EditInPlace
+  - HelpMessage
+  - ErrorMessage
+  - IconSearch
+  - IconClose
+  - IconPlus
+  - IconChevronDown
+  - IconChevronRight
+  - IconChevronLeft
+  - IconArrowLeft
+  - IconSettings
+  - IconThreads
+  - IconNotifications
+  - IconNotificationsOff
+  - IconVideoCall
+  - IconVoiceCall
+  - IconInfo
+  - IconAttachment
+  - IconSend
+  - IconReaction
+  - IconReply
+  - IconMention
+  - IconFavourite
+  - IconLeave
+  - IconUserAdd
+  - IconUserProfile
+  - IconOverflowHorizontal
+  - IconOverflowVertical
+  - IconCompose
+  - IconChatNew
+  - IconRoom
+  - IconHome
+  - IconLock
+  - IconLockOff
+  - IconPublic
+  - IconCheck
+  - IconCheckCircleSolid
+  - IconError
+  - IconWarning
+  - IconDelete
+  - IconEdit
+  - IconPin
+  - IconShare
+  - IconLink
+  - IconFiles
+  - IconPolls
+  - IconMarkerReadReceipts
+  - IconVisibilityOn
+  - IconVisibilityOff
+  - IconAdmin
+  - IconKey
+  - IconBlock
+  - IconMenu
+  - IconSpotlight
+  - IconExtensions
+  - IconSignOut
+  - IconGroup
+  - IconFilter
+  - IconEmoji
+  - IconMicOn
+  - IconPresenceSolid
+  - IconPresenceOutline
+  - IconVerified
+  - IconShield
+  - IconTime
+  - IconTextFormatting
+  - IconChevronUpDown
+  - IconExplore
+  - IconChat
+  - IconCheckCircle
+  - IconListView
+  - IconAskToJoin
+
+
+components:
+  - label: Button
+    tagName: Button
+    category: Actions
+    description: Primary action button. Four kinds, two sizes, optional leading icon.
+    snippet: '<Button kind="primary" size="lg">Continue</Button>'
+    props:
+      - name: kind
+        label: Kind
+        type: string
+        defaultValue: primary
+        group: appearance
+        options:
+          - { label: Primary, value: primary }
+          - { label: Secondary, value: secondary }
+          - { label: Tertiary, value: tertiary }
+          - { label: Destructive, value: destructive }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: lg
+        group: appearance
+        options:
+          - { label: Medium, value: md }
+          - { label: Large, value: lg }
+      - name: destructive
+        label: Destructive
+        type: boolean
+        group: appearance
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+      - name: iconOnly
+        label: Icon only
+        type: boolean
+        group: appearance
+  - label: Icon button
+    tagName: IconButton
+    category: Actions
+    description: Square icon-only button. The icon is its child, not a prop.
+    usage: |
+      Write the icon as the CHILD — `<IconButton><IconSearch /></IconButton>`.
+      `indicator` paints a corner dot for unread or error state.
+    snippet: '<IconButton size="32px" kind="primary"><IconOverflowHorizontal /></IconButton>'
+    props:
+      - name: kind
+        label: Kind
+        type: string
+        defaultValue: primary
+        group: appearance
+        options:
+          - { label: Primary, value: primary }
+          - { label: Secondary, value: secondary }
+      - name: size
+        label: Size
+        type: string
+        defaultValue: "32px"
+        group: layout
+      - name: indicator
+        label: Indicator
+        type: string
+        group: state
+        options:
+          - { label: Default, value: default }
+          - { label: Success, value: success }
+          - { label: Critical, value: critical }
+      - name: destructive
+        label: Destructive
+        type: boolean
+        group: appearance
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+      - name: tooltip
+        label: Tooltip
+        type: string
+        group: content
+  - label: Avatar
+    tagName: Avatar
+    category: Data display
+    description: Room or user avatar. `id` seeds the colour, `name` seeds the initial.
+    usage: |
+      `id` and `name` are required. With no `src` it renders the first letter of
+      `name` on a colour derived from `id` — which is what Element does for rooms
+      and people with no picture. `size` is a CSS length string, e.g. "32px".
+      Use `type="square"` for spaces and the default `round` for rooms and people.
+    snippet: '<Avatar id="@alice:matrix.org" name="Alice Bennett" size="32px" />'
+    props:
+      - name: id
+        label: Id
+        type: string
+        group: content
+      - name: name
+        label: Name
+        type: string
+        group: content
+      - name: size
+        label: Size
+        type: string
+        defaultValue: "32px"
+        group: layout
+      - name: type
+        label: Shape
+        type: string
+        defaultValue: round
+        group: appearance
+        options:
+          - { label: Round, value: round }
+          - { label: Square, value: square }
+      - name: src
+        label: Image URL
+        type: string
+        group: content
+  - label: Avatar stack
+    tagName: AvatarStack
+    category: Data display
+    description: Overlapping row of Avatars — the facepile in a room header.
+    snippet: |
+      <AvatarStack>
+        <Avatar id="@alice:matrix.org" name="Alice Bennett" size="24px" />
+        <Avatar id="@rahul:matrix.org" name="Rahul Mehta" size="24px" />
+      </AvatarStack>
+  - label: Text
+    tagName: Text
+    category: Typography
+    description: Body copy. Sizes xs–lg, weights regular / medium / semibold.
+    snippet: '<Text size="md" weight="regular">Send a message…</Text>'
+    props:
+      - name: size
+        label: Size
+        type: string
+        defaultValue: md
+        group: typography
+        options:
+          - { label: Extra small, value: xs }
+          - { label: Small, value: sm }
+          - { label: Medium, value: md }
+          - { label: Large, value: lg }
+      - name: weight
+        label: Weight
+        type: string
+        defaultValue: regular
+        group: typography
+        options:
+          - { label: Regular, value: regular }
+          - { label: Medium, value: medium }
+          - { label: Semibold, value: semibold }
+      - name: as
+        label: Element
+        type: string
+        defaultValue: p
+        group: typography
+  - label: Heading
+    tagName: Heading
+    category: Typography
+    description: Section and page headings. Sizes sm–xl.
+    snippet: '<Heading as="h2" size="md" weight="semibold">Room settings</Heading>'
+    props:
+      - name: size
+        label: Size
+        type: string
+        group: typography
+        options:
+          - { label: Small, value: sm }
+          - { label: Medium, value: md }
+          - { label: Large, value: lg }
+          - { label: Extra large, value: xl }
+      - name: weight
+        label: Weight
+        type: string
+        group: typography
+        options:
+          - { label: Regular, value: regular }
+          - { label: Medium, value: medium }
+          - { label: Semibold, value: semibold }
+      - name: as
+        label: Element
+        type: string
+        defaultValue: h1
+        group: typography
+  - label: Search field
+    tagName: Search
+    category: Inputs
+    description: Rounded search input with a leading magnifier.
+    snippet: '<Search name="search" placeholder="Search" />'
+    props:
+      - name: name
+        label: Name
+        type: string
+        group: content
+      - name: placeholder
+        label: Placeholder
+        type: string
+        group: content
+  - label: Text input
+    tagName: TextInput
+    category: Inputs
+    description: Bare text input. Pair with Label inside a Field for a labelled row.
+    snippet: '<TextInput placeholder="Username" />'
+    props:
+      - name: placeholder
+        label: Placeholder
+        type: string
+        group: content
+      - name: type
+        label: Input type
+        type: string
+        group: content
+      - name: value
+        label: Value
+        type: string
+        group: content
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+  - label: Password input
+    tagName: PasswordInput
+    category: Inputs
+    description: Text input with a show / hide toggle.
+    snippet: '<PasswordInput placeholder="Password" />'
+    props:
+      - name: placeholder
+        label: Placeholder
+        type: string
+        group: content
+  - label: Checkbox
+    tagName: CheckboxInput
+    category: Inputs
+    snippet: '<CheckboxInput />'
+    props:
+      - name: checked
+        label: Checked
+        type: boolean
+        group: state
+  - label: Radio
+    tagName: RadioInput
+    category: Inputs
+    snippet: '<RadioInput name="join-rule" value="invite" />'
+    props:
+      - name: name
+        label: Name
+        type: string
+        group: content
+      - name: value
+        label: Value
+        type: string
+        group: content
+      - name: checked
+        label: Checked
+        type: boolean
+        group: state
+  - label: Toggle
+    tagName: ToggleInput
+    category: Inputs
+    description: The switch used throughout Element's settings.
+    snippet: '<ToggleInput />'
+    props:
+      - name: checked
+        label: Checked
+        type: boolean
+        group: state
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+  - label: Badge
+    tagName: Badge
+    category: Data display
+    description: Small pill label — "Admin", "Public room", "Encrypted".
+    snippet: '<Badge kind="green">Encrypted</Badge>'
+    props:
+      - name: kind
+        label: Kind
+        type: string
+        defaultValue: default
+        group: appearance
+        options:
+          - { label: Default, value: default }
+          - { label: Grey, value: grey }
+          - { label: On solid, value: on-solid }
+          - { label: Blue, value: blue }
+          - { label: Green, value: green }
+          - { label: Red, value: red }
+  - label: Unread counter
+    tagName: UnreadCounter
+    category: Data display
+    description: The count bubble on a room list row.
+    snippet: '<UnreadCounter count={3} />'
+    props:
+      - name: count
+        label: Count
+        type: string
+        group: content
+  - label: Unread dot
+    tagName: Unread
+    category: Data display
+    description: The plain unread dot, no count.
+    snippet: '<Unread />'
+  - label: Activity pill
+    tagName: Pill
+    category: Data display
+    description: Mention / activity marker on a room list row.
+    snippet: '<Pill><IconMention width={16} height={16} /></Pill>'
+  - label: Chat filter
+    tagName: ChatFilter
+    category: Navigation
+    description: The pill filters above Element's room list — Unreads, Favourites, People, Rooms.
+    snippet: '<ChatFilter selected={false}>Unreads</ChatFilter>'
+    props:
+      - name: selected
+        label: Selected
+        type: boolean
+        group: state
+  - label: Nav bar
+    tagName: NavBar
+    category: Navigation
+    description: Tab strip. Wraps NavItem children.
+    snippet: |
+      <NavBar>
+        <NavItem href="#" active>People</NavItem>
+        <NavItem href="#">Files</NavItem>
+      </NavBar>
+  - label: Nav item
+    tagName: NavItem
+    category: Navigation
+    snippet: '<NavItem href="#" active>People</NavItem>'
+    props:
+      - name: active
+        label: Active
+        type: boolean
+        group: state
+      - name: href
+        label: Href
+        type: string
+        group: content
+  - label: Menu item
+    tagName: MenuItem
+    category: Navigation
+    description: A row in a context menu or a settings list. The icon is a prop, not a child.
+    usage: |
+      `label` and `onSelect` are required — pass `onSelect={null}` in a static
+      frame. `Icon` takes the component itself, e.g. `Icon={IconSettings}`.
+      Children render as a secondary line under the label.
+    snippet: '<MenuItem Icon={IconSettings} label="Settings" onSelect={null} />'
+    props:
+      - name: label
+        label: Label
+        type: string
+        group: content
+      - name: kind
+        label: Kind
+        type: string
+        group: appearance
+        options:
+          - { label: Primary, value: primary }
+          - { label: Critical, value: critical }
+      - name: hideChevron
+        label: Hide chevron
+        type: boolean
+        group: appearance
+      - name: disabled
+        label: Disabled
+        type: boolean
+        group: state
+  - label: Menu title
+    tagName: MenuTitle
+    category: Navigation
+    snippet: '<MenuTitle title="Notifications" />'
+    props:
+      - name: title
+        label: Title
+        type: string
+        group: content
+  - label: Separator
+    tagName: Separator
+    category: Layout
+    snippet: '<Separator kind="primary" />'
+    props:
+      - name: kind
+        label: Kind
+        type: string
+        defaultValue: primary
+        group: appearance
+        options:
+          - { label: Primary, value: primary }
+          - { label: Secondary, value: secondary }
+          - { label: Section, value: section }
+      - name: spacing
+        label: Spacing
+        type: string
+        group: layout
+  - label: Alert
+    tagName: Alert
+    category: Feedback
+    description: Inline banner — success, info or critical.
+    snippet: '<Alert type="critical" title="Incorrect username or password">Please try again.</Alert>'
+    props:
+      - name: type
+        label: Type
+        type: string
+        group: appearance
+        options:
+          - { label: Success, value: success }
+          - { label: Critical, value: critical }
+          - { label: Info, value: info }
+      - name: title
+        label: Title
+        type: string
+        group: content
+  - label: Progress
+    tagName: Progress
+    category: Feedback
+    snippet: '<Progress size="sm" value={40} max={100} />'
+    props:
+      - name: size
+        label: Size
+        type: string
+        group: appearance
+        options:
+          - { label: Small, value: sm }
+          - { label: Large, value: lg }
+      - name: value
+        label: Value
+        type: number
+        group: content
+      - name: max
+        label: Max
+        type: number
+        group: content
+      - name: tint
+        label: Tint
+        type: string
+        group: appearance
+        options:
+          - { label: Red, value: red }
+          - { label: Orange, value: orange }
+          - { label: Lime, value: lime }
+          - { label: Green, value: green }
+  - label: Inline spinner
+    tagName: InlineSpinner
+    category: Feedback
+    snippet: '<InlineSpinner />'
+  - label: Link
+    tagName: Link
+    category: Actions
+    snippet: '<Link href="#">Forgot password?</Link>'
+    props:
+      - name: href
+        label: Href
+        type: string
+        group: content
+      - name: size
+        label: Size
+        type: string
+        group: typography
+        options:
+          - { label: Small, value: small }
+          - { label: Medium, value: medium }
+          - { label: Large, value: large }
+  - label: Glass panel
+    tagName: Glass
+    category: Layout
+    description: Frosted container Element uses for menus and floating cards.
+    snippet: |
+      <Glass>
+        <div style={{ background: "var(--cpd-color-bg-canvas-default)", borderRadius: "12px", padding: "var(--cpd-space-4x)" }}>
+          Content
+        </div>
+      </Glass>
+  - label: Big icon
+    tagName: BigIcon
+    category: Data display
+    description: Large circled icon used at the top of empty states and dialogs.
+    snippet: '<BigIcon><IconRoom /></BigIcon>'
+  - label: Search icon
+    tagName: IconSearch
+    category: Icons
+    snippet: '<IconSearch width={20} height={20} />'
+  - label: Close icon
+    tagName: IconClose
+    category: Icons
+    snippet: '<IconClose width={20} height={20} />'
+  - label: Compose icon
+    tagName: IconCompose
+    category: Icons
+    snippet: '<IconCompose width={20} height={20} />'
+  - label: Threads icon
+    tagName: IconThreads
+    category: Icons
+    snippet: '<IconThreads width={20} height={20} />'
+  - label: Video call icon
+    tagName: IconVideoCall
+    category: Icons
+    snippet: '<IconVideoCall width={20} height={20} />'
+  - label: Voice call icon
+    tagName: IconVoiceCall
+    category: Icons
+    snippet: '<IconVoiceCall width={20} height={20} />'
+  - label: Room info icon
+    tagName: IconInfo
+    category: Icons
+    snippet: '<IconInfo width={20} height={20} />'
+  - label: Attachment icon
+    tagName: IconAttachment
+    category: Icons
+    snippet: '<IconAttachment width={20} height={20} />'
+  - label: Emoji icon
+    tagName: IconEmoji
+    category: Icons
+    snippet: '<IconEmoji width={20} height={20} />'
+  - label: Send icon
+    tagName: IconSend
+    category: Icons
+    snippet: '<IconSend width={20} height={20} />'
+  - label: Add people icon
+    tagName: IconUserAdd
+    category: Icons
+    snippet: '<IconUserAdd width={20} height={20} />'
+  - label: Settings icon
+    tagName: IconSettings
+    category: Icons
+    snippet: '<IconSettings width={20} height={20} />'
+  - label: Encryption shield icon
+    tagName: IconShield
+    category: Icons
+    snippet: '<IconShield width={20} height={20} />'
+  - label: Explore icon
+    tagName: IconExplore
+    category: Icons
+    snippet: '<IconExplore width={20} height={20} />'
+  - label: Chat icon
+    tagName: IconChat
+    category: Icons
+    snippet: '<IconChat width={20} height={20} />'
+  - label: Read receipt icon
+    tagName: IconCheckCircle
+    category: Icons
+    snippet: '<IconCheckCircle width={16} height={16} />'

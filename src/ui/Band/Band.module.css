@@ -1,0 +1,9 @@
+/* A full-width strip across the top of a page: an invite, a notice. */
+.band {
+  background: var(--ink-1);
+  border-bottom: 1px solid var(--line-soft);
+  padding: var(--space-4) var(--space-12);
+}
+@media (max-width: 768px) {
+  .band { padding: var(--space-4) var(--space-5); }
+}

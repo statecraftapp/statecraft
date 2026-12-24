@@ -1,0 +1,125 @@
+name: Art Design Pro
+slug: art-design-pro
+framework: vue
+
+source:
+  live: true
+
+# All seven are in tsconfig.json `paths` as well, but `@styles` is reached from
+# SCSS (`additionalData: @use "@styles/core/el-light.scss" as *`) and Sass has
+# its own importer, so the set is restated here.
+aliases:
+  - name: "@"
+    path: src
+  - name: "@views"
+    path: src/views
+  - name: "@imgs"
+    path: src/assets/images
+  - name: "@utils"
+    path: src/utils
+  - name: "@stores"
+    path: src/store
+  - name: "@styles"
+    path: src/assets/styles
+
+build:
+  framework: vue
+  # Element Plus plus the repo's own art-* cards and base components. Only
+  # components that do NOT reach a Pinia store or the router are exported —
+  # a module-scope store call or router construction throws at bundle load,
+  # before installFrame can run (see vue3-element-admin and v3-admin-vite).
+  entrySource: |
+    import 'element-plus/theme-chalk/index.css';
+    export * from 'element-plus';
+    export { default as ArtStatsCard } from './src/components/core/cards/art-stats-card/index.vue';
+    export { default as ArtProgressCard } from './src/components/core/cards/art-progress-card/index.vue';
+    export { default as ArtDataListCard } from './src/components/core/cards/art-data-list-card/index.vue';
+    export { default as ArtTimelineListCard } from './src/components/core/cards/art-timeline-list-card/index.vue';
+    export { default as ArtImageCard } from './src/components/core/cards/art-image-card/index.vue';
+
+  pluginsSource: |
+    import AutoImport from 'unplugin-auto-import/vite';
+    import Components from 'unplugin-vue-components/vite';
+    import ElementPlus from 'unplugin-element-plus/vite';
+    import { ElementPlusResolver } from 'unplugin-vue-components/resolvers';
+    export default [
+      AutoImport({ resolvers: [ElementPlusResolver()], dts: false }),
+      Components({ resolvers: [ElementPlusResolver()], dts: false }),
+      ElementPlus({}),
+    ];
+
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createPinia } from 'pinia';
+    import { createRouter, createMemoryHistory } from 'vue-router';
+    import * as ElementPlusIconsVue from '@element-plus/icons-vue';
+    export default function installFrame(app: App) {
+      app.use(createPinia());
+      app.use(
+        createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: { template: '<div />' } }] }),
+      );
+      for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+        app.component(key, component as any);
+      }
+    }
+
+# TOP-LEVEL, not under `build:` — nesting it there is silently dropped.
+defines:
+  - key: __APP_VERSION__
+    value: '"1.0.0"'
+
+install:
+  installCwd: .
+
+scssShared:
+  - src/assets/styles/core/el-light.scss
+  - src/assets/styles/core/mixin.scss
+
+docs: |
+  Art Design Pro — an Element Plus admin template.
+
+  Principles
+  - Element Plus is the base layer; build screens from `<el-*>` components.
+  - The repo's own `art-*` cards are the dashboard vocabulary: `ArtStatsCard`
+    for a metric tile, `ArtProgressCard`, `ArtDataListCard`.
+
+  Don'ts
+  - Do not write raw `<button>` / `<input>`; use `<el-button>` / `<el-input>`.
+  - Do not hard-code the indigo; it is `--el-color-primary`.
+
+scope:
+  - ElButton
+  - ElInput
+  - ElSelect
+  - ElOption
+  - ElCheckbox
+  - ElCard
+  - ElForm
+  - ElFormItem
+  - ElIcon
+  - ElTag
+  - ArtStatsCard
+  - ArtProgressCard
+  - ArtDataListCard
+
+components:
+  - label: Button
+    tagName: ElButton
+    category: Form
+    snippet: "<el-button type=\"primary\">登录</el-button>"
+  - label: Input
+    tagName: ElInput
+    category: Form
+    snippet: "<el-input placeholder=\"Super\" />"
+  - label: Select
+    tagName: ElSelect
+    category: Form
+    snippet: "<el-select :model-value=\"'超级管理员'\" />"
+  - label: Checkbox
+    tagName: ElCheckbox
+    category: Form
+    snippet: "<el-checkbox>记住密码</el-checkbox>"
+  - label: Stats card
+    tagName: ArtStatsCard
+    category: Data
+    snippet: "<ArtStatsCard />"

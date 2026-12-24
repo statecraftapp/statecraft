@@ -1,0 +1,79 @@
+name: Baserow
+slug: baserow
+framework: vue
+
+source:
+  live: true
+
+aliases:
+  # `modules/core/module.js:41` does `nuxt.options.alias['@baserow'] =
+  # resolve('../../')` — i.e. the WEB-FRONTEND ROOT, reached by resolving two
+  # levels up from the module file. In the manifest that is the manifest's own
+  # directory, which is the closest thing to "the empty string" the table
+  # describes.
+  - name: "@baserow"
+    path: .
+  - name: "@"
+    path: .
+  - name: "#imports"
+    source: |
+      export * from 'vue';
+      export const useNuxtApp = () => ({ hooks: { hook: () => {} } });
+      export const useRoute = () => ({ path: '/', params: {}, query: {}, fullPath: '/' });
+      export const useRouter = () => ({ push: () => {} });
+      export const useRuntimeConfig = () => ({ public: {} });
+      export const useState = (_k, init) => ({ value: init ? init() : undefined });
+      export const useHead = () => {};
+      export const defineNuxtPlugin = (fn) => fn;
+
+build:
+  framework: vue
+  entrySource: |
+    export { default as Alert } from './modules/core/components/Alert.vue';
+    export { default as Badge } from './modules/core/components/Badge.vue';
+    export { default as Button } from './modules/core/components/Button.vue';
+    export { default as Avatar } from './modules/core/components/Avatar.vue';
+
+install:
+  installCwd: .
+  installCommand: npm install --ignore-scripts --legacy-peer-deps
+  # The table's entry for this repo. `.nuxt/` does not exist in a fresh clone
+  # and the aliases above point into the tree it generates.
+  workspaceBuildCommand: npx nuxt prepare
+
+# Baserow's whole stylesheet is SCSS reached from `default.scss`, which the
+# Nuxt app loads itself — nothing in the component graph imports it, so the
+# bundle shipped 0 bytes of CSS until this named it. Top-level key: under
+# `build:` it is refused (#258).
+cssEngineImports:
+  - ./modules/core/assets/scss/default.scss
+
+docs: |
+  Baserow — an open-source Airtable alternative. Its own component set.
+
+  Principles
+  - Build from `<Button>`, `<Badge>`, `<Alert>`, `<Avatar>`.
+  - Variants are props, not classes.
+
+  Don'ts
+  - Do not write raw `<button>`; use `<Button>`.
+
+scope:
+  - Alert
+  - Badge
+  - Button
+  - Avatar
+
+components:
+  - label: Button
+    tagName: Button
+    category: Form
+    snippet: "<Button>Sign in</Button>"
+  - label: Badge
+    tagName: Badge
+    category: Data
+    snippet: "<Badge>New</Badge>"
+  - label: Alert
+    tagName: Alert
+    category: Feedback
+    snippet: "<Alert>Could not reach the backend</Alert>"

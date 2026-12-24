@@ -1,0 +1,110 @@
+.card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--ink-0);
+  border-radius: 14px;
+  box-shadow: var(--shadow-raised);
+  overflow: hidden;
+}
+.top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: 22px var(--space-6) var(--space-5);
+}
+.identity {
+  flex: 1;
+  min-width: 0;
+}
+.title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: var(--fw-semibold);
+  letter-spacing: -0.02em;
+  line-height: var(--lh-tight);
+  color: var(--text-0);
+}
+.facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+.summary {
+  max-width: 72ch;
+  margin: 6px 0 0;
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+  color: var(--text-2);
+}
+.fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.sep {
+  margin-right: 2px;
+  color: var(--text-3);
+}
+.mono {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  letter-spacing: -0.01em;
+}
+.cancel {
+  flex-shrink: 0;
+  align-self: flex-start;
+  padding-top: var(--space-1);
+}
+.progress {
+  padding: 0 var(--space-6);
+}
+.foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-top: 18px;
+  padding: var(--space-4) var(--space-6);
+  border-top: 0.5px solid var(--hairline);
+  background: color-mix(in srgb, var(--well) 45%, transparent);
+}
+.status {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text-1);
+}
+.lead {
+  font-weight: var(--fw-semibold);
+  color: var(--text-0);
+}
+.statusIcon {
+  display: flex;
+  flex-shrink: 0;
+}
+.iconSuccess { color: var(--success); }
+.iconTurn { color: var(--accent); }
+.iconError { color: var(--error); }
+.end {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+.clock {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.flush {
+  margin-top: 0;
+}

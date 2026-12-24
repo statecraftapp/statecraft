@@ -1,0 +1,43 @@
+# Optional Docker Compose overlay: decoupled build-runner container.
+#
+# Runs untrusted repository installs, bundler builds, and render checks in a
+# separate container with Docker cgroup CPU, memory, and PID limits and NO
+# access to the `/data` volume (SQLite database or secrets.json).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.runner.yml up -d
+services:
+  statecraft:
+    environment:
+      STATECRAFT_EXTERNAL_BUILD_RUNNER: "1"
+      STATECRAFT_BUILD_SOCKET: /run/statecraft-build/runner.sock
+    volumes:
+      - statecraft-build-socket:/run/statecraft-build
+    depends_on:
+      - statecraft-runner
+
+  statecraft-runner:
+    image: ghcr.io/statecraftapp/statecraft:3
+    build: ..
+    restart: unless-stopped
+    working_dir: /app/worker/services/journey-worker
+    command: ["node", "--import", "tsx", "src/buildHost/main.ts"]
+    environment:
+      STATECRAFT_BUILD_SOCKET: /run/statecraft-build/runner.sock
+      STATECRAFT_BUILD_SOCKET_GID: "1500"
+      STATECRAFT_BUILD_DIR: /build-data
+      STATECRAFT_BUILD_UIDS: "20000-21999"
+      STATECRAFT_BUILD_MAX_MEMORY_MB: ${STATECRAFT_BUILD_MAX_MEMORY_MB:-3072}
+      STATECRAFT_BUILD_MAX_CPU_SECONDS: ${STATECRAFT_BUILD_MAX_CPU_SECONDS:-600}
+      STATECRAFT_BUILD_MAX_PROCS: ${STATECRAFT_BUILD_MAX_PROCS:-256}
+      NODE_ENV: production
+    volumes:
+      - statecraft-build-socket:/run/statecraft-build
+      - statecraft-build-data:/build-data
+    mem_limit: 4g
+    cpus: 2.0
+    pids_limit: 512
+
+volumes:
+  statecraft-build-socket:
+  statecraft-build-data:

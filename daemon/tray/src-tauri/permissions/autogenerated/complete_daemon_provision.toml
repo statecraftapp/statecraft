@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-complete-daemon-provision"
+description = "Enables the complete_daemon_provision command without any pre-configured scope."
+commands.allow = ["complete_daemon_provision"]
+
+[[permission]]
+identifier = "deny-complete-daemon-provision"
+description = "Denies the complete_daemon_provision command without any pre-configured scope."
+commands.deny = ["complete_daemon_provision"]

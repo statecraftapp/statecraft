@@ -1,0 +1,8 @@
+# Built JavaScript bundles that the Rust daemon embeds with include_str!.
+# Mark them as generated so GitHub leaves them out of language stats and
+# collapses them in diffs. Rebuild them with the build:* scripts in package.json.
+daemon/core/src/*_embedded/*.mjs linguist-generated=true -diff
+backend/_generated/** linguist-generated=true
+backend/*.generated.ts linguist-generated=true
+daemon/tray/src-tauri/gen/** linguist-generated=true
+package-lock.json linguist-generated=true

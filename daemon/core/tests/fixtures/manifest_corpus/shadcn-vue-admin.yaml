@@ -1,0 +1,132 @@
+name: shadcn-vue admin
+slug: shadcn-vue-admin
+framework: vue
+
+source:
+  live: true
+
+aliases:
+  - name: "@/"
+    path: src/
+
+# Tailwind v4, and the repo drives it through `@tailwindcss/vite` rather than a
+# PostCSS config — a different plumbing from the v4 repos in batch 1, all of which
+# came through Nuxt. `themes.css` is a separate file of `.theme-*` blocks; without
+# it every token resolves to the base palette and the frame looks plausible while
+# being the wrong colours, which is the failure mode a screenshot catches and a
+# build does not.
+tailwind:
+  build:
+    mode: v4
+    globalsCss:
+      - src/assets/index.css
+      - src/assets/themes.css
+
+build:
+  framework: vue
+
+  entrySource: |
+    export { Button } from '@/components/ui/button';
+    export { Badge } from '@/components/ui/badge';
+    export {
+      Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter,
+    } from '@/components/ui/card';
+    export { Input } from '@/components/ui/input';
+    export { Label } from '@/components/ui/label';
+    export { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert';
+    export { Avatar, AvatarFallback } from '@/components/ui/avatar';
+    export { Separator } from '@/components/ui/separator';
+    export { Skeleton } from '@/components/ui/skeleton';
+    export { Progress } from '@/components/ui/progress';
+    export { Switch } from '@/components/ui/switch';
+    export { Checkbox } from '@/components/ui/checkbox';
+    export {
+      Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
+    } from '@/components/ui/table';
+    export { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs';
+
+scope:
+  - Button
+  - Badge
+  - Card
+  - CardHeader
+  - CardTitle
+  - CardDescription
+  - CardContent
+  - CardFooter
+  - Input
+  - Label
+  - Alert
+  - AlertTitle
+  - AlertDescription
+  - Avatar
+  - AvatarFallback
+  - Separator
+  - Skeleton
+  - Progress
+  - Switch
+  - Checkbox
+  - Table
+  - TableHeader
+  - TableBody
+  - TableRow
+  - TableHead
+  - TableCell
+  - Tabs
+  - TabsList
+  - TabsTrigger
+  - TabsContent
+
+components:
+  - label: Button
+    tagName: Button
+    category: Form
+    snippet: "<div class=\"flex gap-2\"><Button>Continue</Button><Button variant=\"secondary\">Save and exit</Button><Button variant=\"destructive\">Delete</Button><Button variant=\"outline\">Cancel</Button></div>"
+  - label: Badge
+    tagName: Badge
+    category: Data
+    snippet: "<div class=\"flex gap-2\"><Badge>Paid</Badge><Badge variant=\"secondary\">Draft</Badge><Badge variant=\"destructive\">Overdue</Badge><Badge variant=\"outline\">Archived</Badge></div>"
+  - label: Card
+    tagName: Card
+    category: Layout
+    snippet: "<Card class=\"w-80\"><CardHeader><CardTitle>Monthly revenue</CardTitle><CardDescription>1 to 31 August 2026</CardDescription></CardHeader><CardContent>£42,180</CardContent><CardFooter><Button size=\"sm\">View report</Button></CardFooter></Card>"
+  - label: Input
+    tagName: Input
+    category: Form
+    snippet: "<div class=\"w-72 space-y-2\"><Label for=\"email\">Email address</Label><Input id=\"email\" placeholder=\"name@example.com\" /></div>"
+  - label: Alert
+    tagName: Alert
+    category: Feedback
+    snippet: "<Alert class=\"w-96\"><AlertTitle>Payment overdue</AlertTitle><AlertDescription>Settle by 31 January 2027.</AlertDescription></Alert>"
+  - label: Avatar
+    tagName: Avatar
+    category: Data
+    snippet: "<div class=\"flex gap-2\"><Avatar><AvatarFallback>DW</AvatarFallback></Avatar><Avatar><AvatarFallback>PS</AvatarFallback></Avatar></div>"
+  - label: Separator
+    tagName: Separator
+    category: Layout
+    snippet: "<div class=\"w-72\"><p class=\"text-sm\">Above</p><Separator class=\"my-3\" /><p class=\"text-sm\">Below</p></div>"
+  - label: Skeleton
+    tagName: Skeleton
+    category: Feedback
+    snippet: "<div class=\"space-y-2 w-72\"><Skeleton class=\"h-4 w-full\" /><Skeleton class=\"h-4 w-2/3\" /></div>"
+  - label: Progress
+    tagName: Progress
+    category: Feedback
+    snippet: "<Progress :model-value=\"64\" class=\"w-72\" />"
+  - label: Switch
+    tagName: Switch
+    category: Form
+    snippet: "<div class=\"flex items-center gap-2\"><Switch id=\"receipts\" /><Label for=\"receipts\">Send me a receipt</Label></div>"
+  - label: Checkbox
+    tagName: Checkbox
+    category: Form
+    snippet: "<div class=\"flex items-center gap-2\"><Checkbox id=\"terms\" /><Label for=\"terms\">I agree to the terms</Label></div>"
+  - label: Table
+    tagName: Table
+    category: Data
+    snippet: "<Table class=\"w-96\"><TableHeader><TableRow><TableHead>Name</TableHead><TableHead>Status</TableHead></TableRow></TableHeader><TableBody><TableRow><TableCell>Priya Shah</TableCell><TableCell>Paid</TableCell></TableRow><TableRow><TableCell>Tom Reed</TableCell><TableCell>Due</TableCell></TableRow></TableBody></Table>"
+  - label: Tabs
+    tagName: Tabs
+    category: Navigation
+    snippet: "<Tabs default-value=\"overview\" class=\"w-96\"><TabsList><TabsTrigger value=\"overview\">Overview</TabsTrigger><TabsTrigger value=\"history\">History</TabsTrigger></TabsList><TabsContent value=\"overview\">Overview</TabsContent><TabsContent value=\"history\">History</TabsContent></Tabs>"

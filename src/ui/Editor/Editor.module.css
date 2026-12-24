@@ -1,0 +1,406 @@
+/* Editor chrome that floats over the canvas: the dock, the floating windows,
+   the details card and the status toolbar. Values transcribed from App.css
+   (.panel-dock*, .floating-window*, .details-card*, .status-toolbar). */
+
+/* HIG vibrancy (issue #192): frosted-glass fill, saturate/blur backdrop,
+   hairline border and an inset top highlight. The --material-glass fill is
+   mostly opaque, so it still reads where backdrop-filter is unsupported. */
+.glass {
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+}
+
+/* ---- Floating window ---- */
+.window {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-window), inset 0 1px 0 var(--material-highlight);
+  overflow: hidden;
+}
+.windowAnimating {
+  transition: left 0.2s ease, top 0.2s ease;
+}
+.titlebar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-2) var(--space-2-5);
+  border-bottom: 1px solid var(--border-muted);
+  background: transparent;
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+}
+.titlebar:active {
+  cursor: grabbing;
+}
+.grip {
+  display: inline-flex;
+  flex-shrink: 0;
+  opacity: 0.55;
+}
+.windowTitle {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-0);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.windowBody {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+.resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  background:
+    linear-gradient(135deg, transparent 50%, var(--border-muted) 50%, var(--border-muted) 60%, transparent 60%,
+    transparent 70%, var(--border-muted) 70%, var(--border-muted) 80%, transparent 80%);
+}
+
+/* ---- Panel dock ---- */
+.dock {
+  position: fixed;
+  bottom: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-2);
+  border-radius: 16px;
+  box-shadow: var(--shadow-popover), inset 0 1px 0 var(--material-highlight);
+  z-index: 100;
+}
+.dockButton {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-2) var(--space-3);
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.12s, color 0.12s;
+}
+.dockButton:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+.dockButton.dockActive {
+  background-color: var(--accent);
+  color: var(--accent-on);
+}
+.dockButton:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.dockButton:disabled:hover {
+  background-color: transparent;
+  color: var(--text-2);
+}
+.dockIconOnly {
+  padding: var(--space-2);
+}
+/* The caret beside the Text tool: keeps the icon button's height, tighter sides. */
+.dockSlim {
+  padding-left: 4px;
+  padding-right: 4px;
+}
+.dockIcon {
+  display: inline-flex;
+}
+.dockBadge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 var(--space-1);
+  border-radius: var(--r-pill);
+  background-color: var(--accent);
+  color: var(--accent-on);
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-semibold);
+}
+.dockActive .dockBadge {
+  background-color: var(--accent-on);
+  color: var(--accent);
+}
+.dockItem {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.dockAdd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+.dockAdd:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+.dockAdd.dockActive {
+  background-color: var(--accent);
+  color: var(--accent-on);
+}
+.dockDivider {
+  align-self: stretch;
+  width: 1px;
+  margin: var(--space-1) var(--space-1-5);
+  background: var(--border-muted);
+}
+
+/* ---- Details card ---- */
+.card {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  width: 300px;
+  /* Leave the bottom-left corner clear of the canvas's action bar. */
+  max-height: calc(100vh - 5rem);
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-window), inset 0 1px 0 var(--material-highlight);
+  overflow: hidden;
+}
+.cardHeader {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2-5) var(--space-2-5) var(--space-2-5) var(--space-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+.cardCollapsed .cardHeader {
+  border-bottom: none;
+}
+/* Same box as IconButton; the card's own glyph colours differ per button. */
+.cardIcon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  min-width: 26px;
+  min-height: 26px;
+  padding: var(--space-1-5);
+  border-radius: var(--r-chip);
+  color: var(--text-2);
+  transition: background-color 0.15s, color 0.15s;
+}
+.cardIcon:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+.cardHome {
+  color: var(--text-0);
+}
+.cardRename {
+  opacity: 0.55;
+  /* Optically nudged down to sit on the name's baseline. */
+  transform: translateY(2.5px);
+}
+.cardRename:hover {
+  opacity: 1;
+}
+.cardToggle {
+  margin-left: auto;
+}
+.cardTitle {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cardTitleInput {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  letter-spacing: -0.01em;
+  color: var(--text-0);
+  background-color: var(--ink-0);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--r-btn);
+  padding: var(--space-1) var(--space-1-5);
+  outline: none;
+}
+.cardTitleInput:focus {
+  border-color: var(--accent);
+}
+.cardDone {
+  flex-shrink: 0;
+  padding: var(--space-1) var(--space-2-5);
+  border-radius: var(--r-btn);
+  border: 1px solid var(--accent);
+  background-color: var(--accent);
+  color: var(--accent-on);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+.cardDone:hover {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-soft);
+}
+/* Minimised: the name and the expand icon are one large button. The negative
+   left margin keeps the name where it sits when expanded. */
+.cardExpand {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1-5) var(--space-1-5);
+  margin-left: -0.4rem;
+  border-radius: var(--r-btn);
+  background: none;
+  border: none;
+  color: var(--text-2);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.15s, color 0.15s;
+}
+.cardExpand:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+.cardExpand .cardTitle {
+  flex: 1;
+  color: var(--text-0);
+}
+
+/* ---- Status toolbar ---- */
+.toolbar {
+  position: fixed;
+  top: 0.75rem;
+  right: 0.75rem;
+  /* Pinned above the focus-managed panel stack (details/inspector/windows). */
+  z-index: 100;
+  border-radius: var(--r-card);
+  /* Contained shadow so it does not bleed onto the inspector just below. */
+  box-shadow: var(--shadow-chrome), inset 0 1px 0 var(--material-highlight);
+}
+.toolbarButton {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  background: none;
+  color: var(--text-2);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--r-btn);
+  cursor: pointer;
+}
+.toolbarLabelled {
+  padding: var(--space-1) var(--space-2-5);
+  font-size: var(--fs-sm);
+}
+.toolbarSquare {
+  width: 26px;
+  padding: var(--space-1) 0;
+  font-size: var(--fs-sm);
+}
+.toolbarButton.toolbarActive {
+  background: var(--accent);
+  color: var(--accent-on);
+}
+.toolbarButton:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.toolbarDot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  background: var(--error);
+  border-radius: 50%;
+  pointer-events: none;
+}
+.cluster {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+}
+.clusterNotice {
+  position: absolute;
+  top: calc(100% + 0.5rem);
+  right: 0;
+  z-index: 50;
+  width: 280px;
+}
+.zoom {
+  display: flex;
+  align-items: center;
+  gap: var(--space-0-5);
+  margin-right: var(--space-1);
+}
+.zoomStep {
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 2px;
+  display: flex;
+  align-items: center;
+  color: var(--text-2);
+}
+.zoomReadout {
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: var(--space-0-5) var(--space-1-5);
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+  border-radius: var(--r-card);
+  min-width: 3.25rem;
+  text-align: center;
+}
+.zoomReadout:disabled {
+  cursor: default;
+}
+
+/* An icon drawn facing the other way: Redo is the Undo glyph mirrored. */
+.mirror {
+  display: inline-flex;
+  transform: scaleX(-1);
+}

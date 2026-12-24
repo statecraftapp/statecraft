@@ -1,0 +1,168 @@
+name: V3 Admin Vite
+slug: v3-admin-vite
+framework: vue
+
+source:
+  live: true
+
+aliases:
+  # `@/*` and `@@/*` ARE in tsconfig.json, and vite-tsconfig-paths resolves them
+  # for every TS and .vue <script> import — but not inside SCSS.
+  # `SearchMenu/Result.vue` opens its <style lang="scss"> with
+  # `@import "@@/assets/styles/mixins.scss"`, and Sass has its own importer that
+  # knows nothing about tsconfig paths. Without these two entries the build dies
+  # with "Can't find stylesheet to import".
+  - name: "@"
+    path: src
+  - name: "@@"
+    path: src/common
+
+build:
+  framework: vue
+  #
+  # The repo has no component barrel. It also has only four components of its
+  # own (src/common/components: Notify, Screenfull, SearchMenu, ThemeSwitch) —
+  # every screen in the app is built from ELEMENT PLUS, which is the design
+  # system a designer would actually be working in. So the barrel exports both,
+  # and it lives here rather than in the checkout.
+  #
+  # SearchMenu is deliberately ABSENT. It imports `@@/composables/useDevice`,
+  # which calls `useAppStore()` at MODULE SCOPE (useDevice.ts:4). In the app
+  # that is safe because main.ts installs Pinia before the module is first
+  # imported; in a bundle the whole module graph evaluates on import, before
+  # `installFrame` can run, so it throws
+  # "Cannot read properties of undefined (reading '_s')" at load and takes the
+  # entire design system down with it. No frame hook can fix that ordering.
+  entrySource: |
+    import 'element-plus/dist/index.css';
+    import 'element-plus/theme-chalk/dark/css-vars.css';
+    export * from 'element-plus';
+    export { default as Notify } from './src/common/components/Notify/index.vue';
+    export { default as Screenfull } from './src/common/components/Screenfull/index.vue';
+    export { default as ThemeSwitch } from './src/common/components/ThemeSwitch/index.vue';
+
+  # Copied out of the repo's own vite.config.ts. All three are load-bearing:
+  # the four local components use auto-imported `ref`/`computed` with no import
+  # statement (AutoImport), write Element Plus as kebab-case tags with no
+  # registration (Components + ElementPlusResolver), and carry UnoCSS utility
+  # classes. Without these the build goes green and the bundle throws
+  # `ref is not defined` on the canvas.
+  pluginsSource: |
+    import AutoImport from 'unplugin-auto-import/vite';
+    import Components from 'unplugin-vue-components/vite';
+    import { ElementPlusResolver } from 'unplugin-vue-components/resolvers';
+    import UnoCSS from 'unocss/vite';
+    export default [
+      UnoCSS(),
+      AutoImport({
+        imports: ['vue', 'vue-router', 'pinia'],
+        resolvers: [ElementPlusResolver({ importStyle: false })],
+      }),
+      Components({
+        resolvers: [ElementPlusResolver({ importStyle: false })],
+      }),
+    ];
+
+  # `src/plugins/index.ts` installs four things on the app. Only the icon set is
+  # needed to render components; the permission directive, the SVG sprite and
+  # vxe-table all reach for app state the canvas has no notion of.
+  #
+  # NOTE THE DEFAULT EXPORT. The generated barrel does
+  # `export { default as installFrame } from './import-frame-install.ts'`
+  # (`synthesise_local_entry` in bundler.rs), so this module must DEFAULT-export
+  # the hook. Exporting a named `installFrame` used to fail the build with
+  # "1 name imported but not exported: default" — correct, and no help. Since
+  # issue #260 the shape is stated in the key's own description and a named
+  # export is refused at parse time (`ManifestError::MissingDefaultExport`),
+  # before any build is spent.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createPinia } from 'pinia';
+    import { createRouter, createMemoryHistory } from 'vue-router';
+    import * as ElementPlusIconsVue from '@element-plus/icons-vue';
+    export default function installFrame(app: App) {
+      // The repo's own components reach for Pinia stores (useTheme) and
+      // <router-link>. Without both, the bundle throws
+      // "Cannot read properties of undefined (reading '_s')" — Pinia's store
+      // map — before anything renders.
+      app.use(createPinia());
+      app.use(
+        createRouter({
+          // MEMORY history, not web/hash: the canvas frame is an
+          // `about:srcdoc` document, and any history.replaceState there is a
+          // SecurityError ("cannot be created in a document with origin ...").
+          history: createMemoryHistory(),
+          routes: [{ path: '/', component: { template: '<div />' } }],
+        }),
+      );
+      for (const [key, component] of Object.entries(ElementPlusIconsVue)) {
+        app.component(key, component as any);
+      }
+    }
+
+  # The repo pins unocss 66.7.5 and our bundler's own default is ^66.9.1. Where
+  # both install a package our pin wins, and `uno.config.ts` is read by whatever
+  # major we installed — so the repo's exact version is restated here.
+  extraPackages:
+    unocss: 66.7.5
+
+install:
+  installCwd: .
+
+docs: |
+  V3 Admin Vite — an Element Plus admin template.
+
+  Principles
+  - Element Plus is the design system. Build screens from `<el-*>` components:
+    `<el-form>`, `<el-input>`, `<el-button>`, `<el-card>`, `<el-table>`.
+  - Inputs take a `prefix-icon`; icons are globally registered by name
+    (`User`, `Lock`, `MagicStick`).
+  - The repo's own four components — Notify, Screenfull, SearchMenu,
+    ThemeSwitch — are navbar affordances, not page content.
+
+  Don'ts
+  - Do not write raw `<button>` / `<input>`; use `<el-button>` / `<el-input>`.
+  - Do not hard-code brand blue; Element Plus's primary is `--el-color-primary`.
+
+scope:
+  - ElButton
+  - ElInput
+  - ElForm
+  - ElFormItem
+  - ElCard
+  - ElIcon
+  - ElDropdown
+  - ElTooltip
+  - ElTable
+  - ElTableColumn
+  - ElTag
+  - ElAlert
+  - Notify
+  - Screenfull
+  - ThemeSwitch
+
+components:
+  - label: Button
+    tagName: ElButton
+    category: Form
+    snippet: "<el-button type=\"primary\">登 录</el-button>"
+  - label: Input
+    tagName: ElInput
+    category: Form
+    snippet: "<el-input placeholder=\"admin\" />"
+  - label: Card
+    tagName: ElCard
+    category: Layout
+    snippet: "<el-card><template #header>Header</template>Body</el-card>"
+  - label: Form
+    tagName: ElForm
+    category: Form
+    snippet: "<el-form><el-form-item><el-input placeholder=\"admin\" /></el-form-item></el-form>"
+  - label: Tag
+    tagName: ElTag
+    category: Data
+    snippet: "<el-tag type=\"success\">Active</el-tag>"
+  - label: Theme switch
+    tagName: ThemeSwitch
+    category: Navbar
+    snippet: "<ThemeSwitch />"

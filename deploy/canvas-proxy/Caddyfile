@@ -1,0 +1,10 @@
+{
+	auto_https off
+}
+
+:{$PORT:8080} {
+	request_body {
+		max_size 32MB
+	}
+	reverse_proxy {$STATECRAFT_UPSTREAM:http://statecraft.railway.internal:8080}
+}

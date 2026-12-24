@@ -1,0 +1,91 @@
+/* The admin shell's top bar and the sticky row its section nav sits in.
+   Values transcribed from AppShell's original inline styles. */
+
+.topBar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: 0 var(--space-6);
+  height: 52px;
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--line-soft);
+  background: var(--ink-0);
+  /* The window is the scroll container (#root grows past 100vh), so sticky
+     holds the bar at the viewport top and the nav row sticks beneath it. */
+  position: sticky;
+  top: 0;
+  z-index: 30;
+}
+.topBarNarrow {
+  padding: 0 1rem;
+}
+.topBarEnd {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.logo {
+  color: var(--text-0);
+  display: block;
+  flex-shrink: 0;
+}
+
+/* Pinned directly under the 52px top bar. */
+.navBar {
+  flex-shrink: 0;
+  background: var(--ink-0);
+  position: sticky;
+  top: 52px;
+  z-index: 20;
+}
+
+/* The account menu's avatar. No token carries this gradient: it is the
+   avatar's own flourish and appears nowhere else. */
+.accountAvatar {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #3d63ff, #8a5cff);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--fs-base);
+  font-weight: var(--fw-semibold);
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.accountAvatarImage {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* A workspace's initial in a square chip: beside its name in the top bar
+   (`sm`), and on each row of the switcher. */
+.chip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border-radius: var(--r-chip);
+  font-weight: var(--fw-semibold);
+  width: 24px;
+  height: 24px;
+  font-size: var(--fs-xs);
+  background: var(--ink-2);
+  color: var(--text-0);
+  border: 1px solid var(--line-soft);
+}
+.chipSm {
+  width: 20px;
+  height: 20px;
+  font-size: var(--fs-2xs);
+}
+.chipCurrent {
+  background: var(--accent);
+  color: var(--accent-on);
+  border: none;
+}

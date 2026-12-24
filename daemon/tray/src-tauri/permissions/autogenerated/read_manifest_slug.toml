@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-read-manifest-slug"
+description = "Enables the read_manifest_slug command without any pre-configured scope."
+commands.allow = ["read_manifest_slug"]
+
+[[permission]]
+identifier = "deny-read-manifest-slug"
+description = "Denies the read_manifest_slug command without any pre-configured scope."
+commands.deny = ["read_manifest_slug"]

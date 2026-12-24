@@ -1,0 +1,100 @@
+name: Elk
+slug: elk
+framework: vue
+
+source:
+  live: true
+
+aliases:
+  # Nuxt 4: srcDir is `app/`.
+  - name: "~"
+    path: app
+  - name: "@"
+    path: app
+  # Nuxt's virtual auto-import module. Elk's components use the Vue API and a
+  # few Nuxt composables without importing them. The shim owns the whole export
+  # surface of the specifier once aliased.
+  - name: "#imports"
+    source: |
+      export * from 'vue';
+      export const useNuxtApp = () => ({ hooks: { hook: () => {} } });
+      export const useRoute = () => ({ path: '/', params: {}, query: {}, fullPath: '/' });
+      export const useRouter = () => ({ push: () => {}, replace: () => {} });
+      export const useRuntimeConfig = () => ({ public: {} });
+      export const useAppConfig = () => ({});
+      export const useHead = () => {};
+      export const useState = (_k, init) => ({ value: init ? init() : undefined });
+      export const useColorMode = () => ({ value: 'light', preference: 'light' });
+      export const navigateTo = () => {};
+      export const defineNuxtPlugin = (fn) => fn;
+
+build:
+  framework: vue
+  # Elk's own primitives. Deliberately the uncoupled ones: everything under
+  # account/, status/, conversation/ etc. reaches useMasto(), i18n and Pinia
+  # stores, which is the module-scope-side-effect trap seen on v3-admin-vite and
+  # vue3-element-admin.
+  entrySource: |
+    export { default as CommonAlert } from './app/components/common/CommonAlert.vue';
+    export { default as CommonCheckbox } from './app/components/common/CommonCheckbox.vue';
+    export { default as CommonRadio } from './app/components/common/CommonRadio.vue';
+    export { default as CommonErrorMessage } from './app/components/common/CommonErrorMessage.vue';
+    export { default as CommonNotFound } from './app/components/common/CommonNotFound.vue';
+
+  # Elk styles entirely with UnoCSS — attributify, icons, typography and web
+  # fonts. Without the plugin the components mount with no styling at all, which
+  # is what happened to sakai-vue and shadcn-nuxt-starter.
+  #
+  # `configFile` is load-bearing: elk names its config `unocss.config.ts`, and
+  # UnoCSS's Vite plugin looks for `uno.config.ts` in the Vite root. With no
+  # match it loads defaults, emits nothing for the app's utilities, and the
+  # components mount completely unstyled — with no warning from the build.
+  pluginsSource: |
+    import UnoCSS from 'unocss/vite';
+    export default [UnoCSS({ configFile: 'unocss.config.ts' })];
+
+  # unocss's own preset packages are transitive here (elk depends on
+  # @unocss/nuxt), and under pnpm only a direct dependency resolves from the
+  # scratch.
+  extraPackages:
+    unocss: "^66.5.2"
+    "@unocss/preset-mini": "^66.5.2"
+
+install:
+  installCwd: .
+  # better-sqlite3 has a node-gyp build that fails on current Node, and nothing
+  # in the bundle uses it.
+  installCommand: pnpm install --ignore-scripts
+
+docs: |
+  Elk — a Mastodon web client. UnoCSS, warm amber accent, light and dark.
+
+  Principles
+  - Styling is UnoCSS utilities, in attributify form as well as classes.
+  - `<CommonAlert>`, `<CommonCheckbox>`, `<CommonRadio>` are the form and
+    feedback primitives; everything richer is bound to a Mastodon session.
+
+  Don'ts
+  - Do not write raw `<input type="checkbox">`; use `<CommonCheckbox>`.
+  - Do not hard-code the amber; it is the UnoCSS theme's primary.
+
+scope:
+  - CommonAlert
+  - CommonCheckbox
+  - CommonRadio
+  - CommonErrorMessage
+  - CommonNotFound
+
+components:
+  - label: Alert
+    tagName: CommonAlert
+    category: Feedback
+    snippet: "<CommonAlert>Viewing public data</CommonAlert>"
+  - label: Checkbox
+    tagName: CommonCheckbox
+    category: Form
+    snippet: "<CommonCheckbox label=\"Remember me\" />"
+  - label: Radio
+    tagName: CommonRadio
+    category: Form
+    snippet: "<CommonRadio label=\"Local\" />"

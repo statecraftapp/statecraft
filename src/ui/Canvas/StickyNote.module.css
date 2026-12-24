@@ -1,0 +1,76 @@
+/* A sticky note on the canvas. The paper is always light whatever the theme,
+   so its ink is fixed rather than a theme token, and its colours are note data
+   (--note-paper, --note-edge). */
+.note {
+  position: absolute;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: hidden;
+  padding: 12px;
+  background-color: var(--note-paper);
+  border: 1px solid var(--note-edge);
+  border-radius: 4px;
+  box-shadow: 0 4px 10px rgba(0, 0, 0, 0.12);
+  font-family: sans-serif;
+  font-size: 14px;
+  line-height: 1.4;
+  color: #1a1a1a;
+  cursor: move;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.selected {
+  border: 2px solid var(--accent);
+}
+.editing {
+  cursor: text;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.text {
+  flex: 1;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.placeholder {
+  opacity: 0.4;
+}
+
+.textarea {
+  flex: 1;
+  width: 100%;
+  resize: none;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+  padding: 0;
+}
+
+.signature {
+  flex-shrink: 0;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--note-edge);
+  font-size: 11px;
+  font-style: italic;
+  text-align: right;
+  opacity: 0.55;
+}
+
+.resizeHandle {
+  position: absolute;
+  right: -4px;
+  bottom: -4px;
+  width: 14px;
+  height: 14px;
+  background: var(--accent);
+  border-radius: 2px;
+  cursor: nwse-resize;
+}

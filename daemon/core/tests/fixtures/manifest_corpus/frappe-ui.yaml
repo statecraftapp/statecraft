@@ -1,0 +1,749 @@
+name: Frappe UI
+slug: frappe-ui
+framework: vue
+
+source:
+  live: true
+
+# Tailwind v3, driven from the repo's own `tailwind.config.js` (which presets
+# `tailwind/preset.js` → the Espresso theme plugin). That plugin is where every
+# `--surface-*` / `--ink-*` / `--outline-*` custom property and the whole
+# `text-<size>-<weight>` type scale come from, so pointing `config:` at the real
+# file is what makes the tokens exist at all.
+#
+# `content:` is required even though the repo config has its own: Tailwind
+# resolves relative content globs against the process CWD, which for our build is
+# the scratch dir, not the repo. Absolute globs here catch the real source tree.
+#
+# `globalsCss:` is the repo's own `src/style.css` — the sheet every consuming
+# app imports.
+tailwind:
+  build:
+    mode: v3
+    config: tailwind.config.js
+    globalsCss:
+      - src/style.css
+    content:
+      - src/**/*.{vue,js,ts,jsx,tsx}
+      - icons/**/*.{vue,js,ts,jsx,tsx}
+
+# frappe-ui's lockfile is yarn CLASSIC (v1) and its `resolutions:` block is a
+# yarn-1 field. Corepack with no `packageManager` in package.json resolves a bare
+# `yarn` to whatever its last-known-good is — here 3.8.3 — and Yarn Berry
+# normalises `package.json`, chmods the `bin:` targets and writes `.yarn/` +
+# `.yarnrc.yml` into the tree. Naming the version is what keeps the install a
+# read of this repo rather than an edit of it.
+install:
+  packageManager: yarn
+  installCommand: corepack yarn@1.22.22 install --ignore-scripts --pure-lockfile --non-interactive
+
+build:
+  framework: vue
+
+  # Curated barrel rather than `src/index.ts`. The repo's public entry also
+  # re-exports the data-fetching / resources layer and the Tree + settings
+  # families, which drag socket.io, idb-keyval and highlight.js into a bundle
+  # that renders none of them.
+  entrySource: |
+    // The type scale resolves to `font-family: InterVar, ui-sans-serif, …` and
+    // nothing else in the bundle declares that face — the app that owns this
+    // repo loads it from its own index.html. Importing the sheet here makes the
+    // bundle self-contained: lib mode inlines the two woff2 files as data URIs
+    // (~750 KB), so there is no CORS hop and no relative-URL problem.
+    //
+    // NB: no apostrophes in a comment inside `entrySource`. The daemon rewrites
+    // relative specifiers with a character scanner that treats any quote as the
+    // start of a string literal, so one apostrophe desynchronises it and every
+    // `./` path below is left unrewritten — the build then fails with
+    // `Could not resolve "./src/components/Alert/index.ts"`.
+    import './src/fonts/Inter/inter.css';
+
+    export { Alert } from './src/components/Alert/index.ts';
+    export { Avatar } from './src/components/Avatar/index.ts';
+    export { Badge } from './src/components/Badge/index.ts';
+    export { Breadcrumbs } from './src/components/Breadcrumbs/index.ts';
+    export { Button } from './src/components/Button/index.ts';
+    export { Checkbox } from './src/components/Checkbox/index.ts';
+    export { Dialog } from './src/components/Dialog/index.ts';
+    export { Divider } from './src/components/Divider/index.ts';
+    export { Dropdown } from './src/components/Dropdown/index.ts';
+    export { ErrorMessage } from './src/components/ErrorMessage/index.ts';
+    export { FormControl } from './src/components/FormControl/index.ts';
+    export { FormLabel } from './src/components/FormLabel/index.ts';
+    export { Icon } from './src/components/Icon/index.ts';
+    export { ItemListRow } from './src/components/ItemListRow/index.ts';
+    export { LoadingIndicator } from './src/components/LoadingIndicator/index.ts';
+    export { LoadingText } from './src/components/LoadingText/index.ts';
+    export { Popover } from './src/components/Popover/index.ts';
+    export { Progress } from './src/components/Progress/index.ts';
+    export { Rating } from './src/components/Rating/index.ts';
+    export { ScrollArea } from './src/components/ScrollArea/index.ts';
+    export { Select } from './src/components/Select/index.ts';
+    export { Skeleton } from './src/components/Skeleton/index.ts';
+    export { Spinner } from './src/components/Spinner/index.ts';
+    export { Switch } from './src/components/Switch/index.ts';
+    export { Textarea } from './src/components/Textarea/index.ts';
+    export { TextInput } from './src/components/TextInput/index.ts';
+    export { Tooltip, TooltipProvider } from './src/components/Tooltip/index.ts';
+    export { TabButtons } from './src/components/TabButtons/index.ts';
+    export { Tabs, TabList, TabTrigger, TabPanel } from './src/components/Tabs/index.ts';
+    export {
+      PageHeader, PageHeaderBase, PageHeaderTitle, PageHeaderTarget,
+    } from './src/components/PageHeader/index.ts';
+    export {
+      Sidebar, SidebarItem, SidebarLabel, SidebarHeader, SidebarSection,
+      SidebarCard, SidebarCollapseToggle,
+    } from './src/components/Sidebar/index.ts';
+
+  # `Button`, `SidebarItem`, `RailItem`, `TabTrigger` and `Breadcrumbs` all
+  # import `RouterLink` from vue-router at module scope, and Menu calls
+  # `useRouter()` in setup. Without an installed router those are either a dead
+  # component or a throw. A router is a plugin, so it cannot be installed from
+  # `frameSource` — that is what the frameInstall half of the contract is for.
+  # Memory history because `about:srcdoc` refuses `history.pushState`.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createMemoryHistory, createRouter } from 'vue-router';
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        { path: '/', component: { render: () => null } },
+        { path: '/:pathMatch(.*)*', component: { render: () => null } },
+      ],
+    });
+
+    export default function installFrame(app: App) {
+      app.use(router);
+    }
+
+  # FrappeUIProvider mounts the toast host and the imperative <Dialogs /> outlet.
+  # TooltipProvider is reka-ui's tooltip context, which every <Tooltip> reads.
+  frameSource: |
+    <template>
+      <div class="h-full w-full bg-surface-base text-ink-gray-8 antialiased">
+        <FrappeUIProvider>
+          <TooltipProvider>
+            <slot />
+          </TooltipProvider>
+        </FrappeUIProvider>
+      </div>
+    </template>
+
+    <script setup lang="ts">
+    import { FrappeUIProvider } from './src/components/FrappeUIProvider/index.ts';
+    import { TooltipProvider } from './src/components/Tooltip/index.ts';
+    </script>
+
+  # `Rating` and the shared picker shell import `~icons/lucide/<name>`, a virtual
+  # specifier only the repo's own Vite plugin resolves. The resolver-only export
+  # is enough — every use site imports its icon explicitly, so the auto-import
+  # unplugins are not needed.
+  pluginsSource: |
+    import { lucideIconsPlugin } from './vite/index.js';
+    export default [lucideIconsPlugin()];
+
+scope:
+  - Alert
+  - Avatar
+  - Badge
+  - Breadcrumbs
+  - Button
+  - Checkbox
+  - Dialog
+  - Divider
+  - Dropdown
+  - ErrorMessage
+  - FormControl
+  - FormLabel
+  - Icon
+  - ItemListRow
+  - LoadingIndicator
+  - LoadingText
+  - Popover
+  - Progress
+  - Rating
+  - ScrollArea
+  - Select
+  - Skeleton
+  - Spinner
+  - Switch
+  - Textarea
+  - TextInput
+  - Tooltip
+  - TooltipProvider
+  - TabButtons
+  - Tabs
+  - TabList
+  - TabTrigger
+  - TabPanel
+  - PageHeader
+  - PageHeaderBase
+  - PageHeaderTitle
+  - PageHeaderTarget
+  - Sidebar
+  - SidebarItem
+  - SidebarLabel
+  - SidebarHeader
+  - SidebarSection
+  - SidebarCard
+  - SidebarCollapseToggle
+
+components:
+  - label: "Button"
+    tagName: "Button"
+    category: "Form"
+    snippet: "<div class=\"flex items-center gap-2\"><Button label=\"Create\" theme=\"gray\" variant=\"solid\" /><Button label=\"Reply\" /><Button label=\"Delete\" theme=\"red\" variant=\"subtle\" /></div>"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "theme"
+        label: "Theme"
+        type: "string"
+        options:
+          - { label: "gray", value: "gray" }
+          - { label: "blue", value: "blue" }
+          - { label: "green", value: "green" }
+          - { label: "red", value: "red" }
+      - name: "variant"
+        label: "Variant"
+        type: "string"
+        options:
+          - { label: "solid", value: "solid" }
+          - { label: "subtle", value: "subtle" }
+          - { label: "outline", value: "outline" }
+          - { label: "ghost", value: "ghost" }
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "xs", value: "xs" }
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+      - name: "icon"
+        label: "Icon"
+        type: "icon"
+      - name: "iconLeft"
+        label: "Icon Left"
+        type: "icon"
+      - name: "iconRight"
+        label: "Icon Right"
+        type: "icon"
+      - name: "loading"
+        label: "Loading"
+        type: "boolean"
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Badge"
+    tagName: "Badge"
+    category: "Data"
+    snippet: "<div class=\"flex items-center gap-2\"><Badge label=\"Open\" theme=\"red\" variant=\"subtle\" /><Badge label=\"Replied\" theme=\"blue\" variant=\"subtle\" /><Badge label=\"Fulfilled\" theme=\"green\" variant=\"subtle\" /></div>"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "theme"
+        label: "Theme"
+        type: "string"
+        options:
+          - { label: "gray", value: "gray" }
+          - { label: "blue", value: "blue" }
+          - { label: "green", value: "green" }
+          - { label: "amber", value: "amber" }
+          - { label: "red", value: "red" }
+          - { label: "violet", value: "violet" }
+      - name: "variant"
+        label: "Variant"
+        type: "string"
+        options:
+          - { label: "solid", value: "solid" }
+          - { label: "subtle", value: "subtle" }
+          - { label: "outline", value: "outline" }
+          - { label: "ghost", value: "ghost" }
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+  - label: "Avatar"
+    tagName: "Avatar"
+    category: "Data"
+    snippet: "<div class=\"flex items-center gap-2\"><Avatar label=\"Priya Shah\" size=\"md\" /><Avatar label=\"Tom Reed\" size=\"md\" theme=\"blue\" /></div>"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "image"
+        label: "Image"
+        type: "string"
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "xs", value: "xs" }
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+          - { label: "xl", value: "xl" }
+          - { label: "2xl", value: "2xl" }
+          - { label: "3xl", value: "3xl" }
+      - name: "shape"
+        label: "Shape"
+        type: "string"
+        options:
+          - { label: "circle", value: "circle" }
+          - { label: "square", value: "square" }
+      - name: "theme"
+        label: "Theme"
+        type: "string"
+        options:
+          - { label: "gray", value: "gray" }
+          - { label: "blue", value: "blue" }
+          - { label: "green", value: "green" }
+          - { label: "amber", value: "amber" }
+          - { label: "red", value: "red" }
+          - { label: "violet", value: "violet" }
+  - label: "Text input"
+    tagName: "TextInput"
+    category: "Form"
+    snippet: "<TextInput placeholder=\"A short description\" class=\"w-80\" />"
+    props:
+      - name: "placeholder"
+        label: "Placeholder"
+        type: "string"
+      - name: "modelValue"
+        label: "Value"
+        type: "string"
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+          - { label: "xl", value: "xl" }
+      - name: "variant"
+        label: "Variant"
+        type: "string"
+        options:
+          - { label: "subtle", value: "subtle" }
+          - { label: "outline", value: "outline" }
+          - { label: "ghost", value: "ghost" }
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Textarea"
+    tagName: "Textarea"
+    category: "Form"
+    snippet: "<Textarea placeholder=\"Detailed explanation\" :rows=\"5\" class=\"w-96\" />"
+    props:
+      - name: "placeholder"
+        label: "Placeholder"
+        type: "string"
+      - name: "modelValue"
+        label: "Value"
+        type: "string"
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+          - { label: "xl", value: "xl" }
+      - name: "variant"
+        label: "Variant"
+        type: "string"
+        options:
+          - { label: "subtle", value: "subtle" }
+          - { label: "outline", value: "outline" }
+          - { label: "ghost", value: "ghost" }
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Form control"
+    tagName: "FormControl"
+    category: "Form"
+    snippet: "<FormControl label=\"Subject\" type=\"text\" placeholder=\"A short description\" class=\"w-96\" />"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "description"
+        label: "Description"
+        type: "string"
+      - name: "error"
+        label: "Error"
+        type: "string"
+      - name: "type"
+        label: "Type"
+        type: "string"
+        options:
+          - { label: "text", value: "text" }
+          - { label: "email", value: "email" }
+          - { label: "textarea", value: "textarea" }
+          - { label: "select", value: "select" }
+          - { label: "checkbox", value: "checkbox" }
+          - { label: "date", value: "date" }
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+      - name: "required"
+        label: "Required"
+        type: "boolean"
+  - label: "Select"
+    tagName: "Select"
+    category: "Form"
+    snippet: "<Select placeholder=\"Priority\" :options=\"['Low', 'Medium', 'High', 'Urgent']\" model-value=\"Medium\" class=\"w-56\" />"
+    props:
+      - name: "placeholder"
+        label: "Placeholder"
+        type: "string"
+      - name: "modelValue"
+        label: "Value"
+        type: "string"
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+          - { label: "xl", value: "xl" }
+      - name: "variant"
+        label: "Variant"
+        type: "string"
+        options:
+          - { label: "subtle", value: "subtle" }
+          - { label: "outline", value: "outline" }
+          - { label: "ghost", value: "ghost" }
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Checkbox"
+    tagName: "Checkbox"
+    category: "Form"
+    snippet: "<Checkbox label=\"Notify the contact\" :model-value=\"true\" />"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "modelValue"
+        label: "Checked"
+        type: "boolean"
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Switch"
+    tagName: "Switch"
+    category: "Form"
+    snippet: "<Switch label=\"Email notifications\" :model-value=\"true\" />"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "modelValue"
+        label: "On"
+        type: "boolean"
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Error message"
+    tagName: "ErrorMessage"
+    category: "Feedback"
+    snippet: "<ErrorMessage message=\"Subject is required\" />"
+    props:
+      - name: "message"
+        label: "Message"
+        type: "string"
+  - label: "Alert"
+    tagName: "Alert"
+    category: "Feedback"
+    snippet: "<Alert theme=\"amber\" title=\"Outside working hours\" description=\"The team replies between 9am and 6pm IST, Monday to Friday.\" class=\"w-[520px]\" />"
+    props:
+      - name: "title"
+        label: "Title"
+        type: "string"
+      - name: "description"
+        label: "Description"
+        type: "string"
+      - name: "theme"
+        label: "Theme"
+        type: "string"
+        options:
+          - { label: "gray", value: "gray" }
+          - { label: "blue", value: "blue" }
+          - { label: "green", value: "green" }
+          - { label: "amber", value: "amber" }
+          - { label: "red", value: "red" }
+      - name: "dismissible"
+        label: "Dismissible"
+        type: "boolean"
+  - label: "Icon"
+    tagName: "Icon"
+    category: "Data"
+    snippet: "<div class=\"flex items-center gap-3 text-ink-gray-7\"><Icon name=\"lucide-inbox\" class=\"size-4\" /><Icon name=\"lucide-users\" class=\"size-4\" /><Icon name=\"lucide-bell\" class=\"size-4\" /></div>"
+    props:
+      - name: "name"
+        label: "Name"
+        type: "icon"
+  - label: "Item list row"
+    tagName: "ItemListRow"
+    category: "Data"
+    snippet: "<div class=\"w-[520px]\"><ItemListRow size=\"md\">Printer will not connect over Wi-Fi</ItemListRow><ItemListRow size=\"md\" active>Refund not received</ItemListRow></div>"
+    props:
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+          - { label: "xl", value: "xl" }
+      - name: "active"
+        label: "Active"
+        type: "boolean"
+      - name: "selected"
+        label: "Selected"
+        type: "boolean"
+  - label: "Tabs"
+    tagName: "Tabs"
+    category: "Navigation"
+    snippet: "<Tabs model-value=\"activity\" class=\"w-[560px]\"><TabList><TabTrigger value=\"activity\" label=\"Activity\" /><TabTrigger value=\"emails\" label=\"Emails\" /><TabTrigger value=\"comments\" label=\"Comments\" /></TabList></Tabs>"
+    props:
+      - name: "modelValue"
+        label: "Active tab"
+        type: "string"
+      - name: "variant"
+        label: "Variant"
+        type: "string"
+        options:
+          - { label: "underline", value: "underline" }
+          - { label: "subtle", value: "subtle" }
+          - { label: "ghost", value: "ghost" }
+          - { label: "browser-tab", value: "browser-tab" }
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+  - label: "Tab trigger"
+    tagName: "TabTrigger"
+    category: "Navigation"
+    snippet: "<TabTrigger value=\"emails\" label=\"Emails\" />"
+    props:
+      - name: "value"
+        label: "Value"
+        type: "string"
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "icon"
+        label: "Icon"
+        type: "icon"
+      - name: "disabled"
+        label: "Disabled"
+        type: "boolean"
+  - label: "Breadcrumbs"
+    tagName: "Breadcrumbs"
+    category: "Navigation"
+    snippet: "<Breadcrumbs :items=\"[{ label: 'Tickets' }, { label: '#1043 Printer will not connect' }]\" />"
+  - label: "Sidebar"
+    tagName: "Sidebar"
+    category: "Navigation"
+    snippet: "<Sidebar width=\"240px\" class=\"h-[420px]\"><div class=\"flex h-full flex-col gap-0.5 p-2\"><SidebarItem label=\"Home\" icon=\"lucide-house\" /><SidebarItem label=\"Tickets\" icon=\"lucide-inbox\" active /><SidebarItem label=\"Contacts\" icon=\"lucide-users\" /></div></Sidebar>"
+    props:
+      - name: "width"
+        label: "Width"
+        type: "string"
+      - name: "collapsedWidth"
+        label: "Collapsed Width"
+        type: "string"
+      - name: "disableCollapse"
+        label: "Disable Collapse"
+        type: "boolean"
+  - label: "Sidebar item"
+    tagName: "SidebarItem"
+    category: "Navigation"
+    snippet: "<SidebarItem label=\"Tickets\" icon=\"lucide-inbox\" active />"
+    props:
+      - name: "label"
+        label: "Label"
+        type: "string"
+      - name: "icon"
+        label: "Icon"
+        type: "icon"
+      - name: "active"
+        label: "Active"
+        type: "boolean"
+  - label: "Sidebar label"
+    tagName: "SidebarLabel"
+    category: "Navigation"
+    snippet: "<SidebarLabel divider>Public Views</SidebarLabel>"
+    props:
+      - name: "divider"
+        label: "Divider"
+        type: "boolean"
+  - label: "Divider"
+    tagName: "Divider"
+    category: "Layout"
+    snippet: "<div class=\"w-80\">Above<Divider class=\"my-3\" />Below</div>"
+  - label: "Scroll area"
+    tagName: "ScrollArea"
+    category: "Layout"
+    snippet: "<ScrollArea class=\"h-40 w-80 rounded-4 border border-outline-gray-2 p-3\">Scrollable region</ScrollArea>"
+  - label: "Spinner"
+    tagName: "Spinner"
+    category: "Feedback"
+    snippet: "<Spinner class=\"size-5 text-ink-gray-5\" />"
+  - label: "Loading indicator"
+    tagName: "LoadingIndicator"
+    category: "Feedback"
+    snippet: "<LoadingIndicator class=\"w-6 text-ink-gray-4\" />"
+  - label: "Loading text"
+    tagName: "LoadingText"
+    category: "Feedback"
+    snippet: "<LoadingText text=\"Loading tickets\" />"
+    props:
+      - name: "text"
+        label: "Text"
+        type: "string"
+  - label: "Skeleton"
+    tagName: "Skeleton"
+    category: "Feedback"
+    snippet: "<div class=\"flex w-96 flex-col gap-2\"><Skeleton class=\"h-4 w-full\" /><Skeleton class=\"h-4 w-3/4\" /><Skeleton class=\"h-4 w-1/2\" /></div>"
+  - label: "Progress"
+    tagName: "Progress"
+    category: "Feedback"
+    snippet: "<Progress :value=\"64\" class=\"w-80\" />"
+    props:
+      - name: "value"
+        label: "Value"
+        type: "number"
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+  - label: "Rating"
+    tagName: "Rating"
+    category: "Data"
+    snippet: "<Rating :model-value=\"4\" />"
+    props:
+      - name: "modelValue"
+        label: "Stars"
+        type: "number"
+      - name: "readonly"
+        label: "Readonly"
+        type: "boolean"
+  - label: "Tooltip"
+    tagName: "Tooltip"
+    category: "Feedback"
+    snippet: "<Tooltip text=\"Due 12 March 2026, 17:00\"><Badge label=\"3d\" theme=\"amber\" variant=\"subtle\" /></Tooltip>"
+    props:
+      - name: "text"
+        label: "Text"
+        type: "string"
+  - label: "Dropdown"
+    tagName: "Dropdown"
+    category: "Navigation"
+    snippet: "<Dropdown :options=\"[{ label: 'Open' }, { label: 'Replied' }, { label: 'Resolved' }, { label: 'Closed' }]\"><Button label=\"Open\" icon-right=\"lucide-chevron-down\" /></Dropdown>"
+  - label: "Dialog"
+    tagName: "Dialog"
+    category: "Layout"
+    snippet: "<Dialog :model-value=\"true\" title=\"Assign to\" description=\"Pick an agent to own this ticket.\" />"
+    props:
+      - name: "title"
+        label: "Title"
+        type: "string"
+      - name: "description"
+        label: "Description"
+        type: "string"
+      - name: "size"
+        label: "Size"
+        type: "string"
+        options:
+          - { label: "sm", value: "sm" }
+          - { label: "md", value: "md" }
+          - { label: "lg", value: "lg" }
+          - { label: "xl", value: "xl" }
+  - label: "Page header"
+    tagName: "PageHeader"
+    category: "Layout"
+    snippet: "<PageHeader><template #title><PageHeaderTitle title=\"Tickets\" /></template></PageHeader>"
+
+docs: |
+  # frappe-ui (Frappe's Vue 3 component library)
+
+  Espresso 2.0 tokens. Everything is Tailwind v3 with a custom theme; there are
+  no CSS-in-JS runtimes and no `var(--color-*)` names.
+
+  ## Colour
+
+  Use the semantic scales, not raw hex and not Tailwind's default palette:
+
+  - Surfaces: `bg-surface-base`, `bg-surface-gray-1` … `bg-surface-gray-5`,
+    `bg-surface-sidebar`, plus `bg-surface-{red,blue,green,amber,violet}-2`.
+  - Text: `text-ink-gray-1` … `text-ink-gray-9`, and
+    `text-ink-{red,blue,green,amber}-{5,7}`. `text-ink-gray-9` is the strongest.
+  - Borders: `border-outline-gray-1` … `border-outline-gray-4`.
+
+  Two things that are NOT available even though they look like they should be —
+  the theme only emits what the library itself uses, so `bg-surface-red-1`,
+  `text-ink-red-6`, `text-ink-blue-6` and `text-ink-green-6` produce no CSS. Use
+  the neighbouring step.
+
+  ## Type
+
+  The scale is `text-<size>` plus a weight suffix: `text-sm`, `text-sm-medium`,
+  `text-base`, `text-base-medium`, `text-base-semibold`, `text-lg-medium`,
+  `text-xl-semibold`, `text-2xl-semibold`. Paragraph variants are `text-p-sm`,
+  `text-p-base`, `text-p-lg`. Do not pair a size class with `font-semibold` —
+  the weight is part of the class.
+
+  ## Radius
+
+  `rounded-1` … `rounded-8` (numbered, not `rounded-md`). `rounded` on its own
+  does not exist. `rounded-full` does.
+
+  ## Icons
+
+  Icons are Tailwind utility classes that mask a Lucide SVG:
+  `<span class="lucide-inbox size-4 text-ink-gray-7" />`, or
+  `<Icon name="lucide-inbox" class="size-4" />`. `Button` and `SidebarItem` take
+  the same string in their `icon` / `icon-left` / `icon-right` props.
+
+  Only the icons frappe-ui itself uses are compiled. Safe ones include:
+  house, inbox, users, user, user-plus, user-star, bell, search, plus, check,
+  circle-check, x, chevron-down, chevron-right, chevron-left, chevron-up,
+  chevrons-up-down, ellipsis, more-horizontal, mail, message-square, paperclip,
+  send, star, clock, timer, calendar, list-filter, list, columns-3, download,
+  pencil, trash-2, tag, info, triangle-alert, alert-triangle, arrow-left,
+  arrow-up-down, panel-right-open, lock, log-out, settings, phone, headphones,
+  layout-dashboard, reply, external-link, eye, link, hash, sparkles, globe.
+  `lucide-ticket` and `lucide-book-open` are NOT compiled — write those two as
+  an inline `<svg>`.
+
+  ## Don'ts
+
+  - Do not use `bg-white`, `bg-gray-50`, `text-gray-600` for chrome. They exist
+    (Tailwind's default palette is safelisted) but they do not follow the theme,
+    so a frame built from them is the wrong greys.
+  - Do not put `font-medium` / `font-semibold` next to a `text-<size>` class.
+  - Do not reach for a component that is not in `scope:` — a bundle export that
+    `scope:` omits is a free variable and the frame renders blank.
+  - `Button` uses `label` OR default-slot content, not both.
+  - Every overlay component (`Dialog`, `Dropdown`, `Popover`, `Select`) teleports
+    to the frame body, so it will not be clipped by a parent, but it also will
+    not appear inside a screenshot of a scrolled region.

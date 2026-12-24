@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-install-mcp"
+description = "Enables the install_mcp command without any pre-configured scope."
+commands.allow = ["install_mcp"]
+
+[[permission]]
+identifier = "deny-install-mcp"
+description = "Denies the install_mcp command without any pre-configured scope."
+commands.deny = ["install_mcp"]

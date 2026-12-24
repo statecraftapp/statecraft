@@ -1,0 +1,95 @@
+name: ci
+
+# Runs lint, TypeScript checks, Node tests, repository guards, and Rust tests on
+# every pull request and push to main.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+
+jobs:
+  check:
+    name: Check (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            services/journey-worker/package-lock.json
+            services/relay/package-lock.json
+            daemon/tray/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
+        with:
+          toolchain: '1.94.1'
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon -> target
+          key: linux-ci
+
+      - name: Install npm dependencies
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix services/journey-worker ci --no-audit --no-fund
+          npm --prefix services/relay ci --no-audit --no-fund
+          npm --prefix daemon/tray ci --no-audit --no-fund
+
+      - name: Run repository checks
+        run: npm run check
+
+  tray-macos:
+    name: Tray tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # v1
+        with:
+          toolchain: '1.94.1'
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: daemon -> target
+          key: macos-tray-ci
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            services/journey-worker/package-lock.json
+
+      - name: Install npm dependencies and build embedded bundles
+        run: |
+          npm ci --no-audit --no-fund
+          npm --prefix services/journey-worker ci --no-audit --no-fund
+          npm run build:embedded
+
+      - name: Test macOS desktop tray crate
+        env:
+          TAURI_CONFIG: '{"bundle":{"resources":[]}}'
+        run: cargo test --manifest-path daemon/tray/src-tauri/Cargo.toml

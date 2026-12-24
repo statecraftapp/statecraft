@@ -1,0 +1,72 @@
+name: Vuetify
+slug: vuetify
+framework: vue
+source:
+  live: true
+
+aliases:
+  - name: "@vsrc/"
+    path: packages/vuetify/src/
+  - name: "@/"
+    path: packages/vuetify/src/
+
+# Vuetify's own build replaces two identifiers at compile time; `framework.ts`
+# reads `__VUETIFY_VERSION__` at MODULE scope, so a bundle without them is dead
+# at load — green build, published design system, and the only signal is
+# `__VUETIFY_VERSION__ is not defined` in the frame console. The repo's own dev
+# server fails identically without them, which is what makes this a manifest
+# omission rather than a bundler gap.
+defines:
+  - key: __VUETIFY_VERSION__
+    value: '"3.5.25"'
+  - key: __REQUIRED_VUE__
+    value: '"^3.5.0"'
+
+build:
+  framework: vue
+  # The largest repo in the batch — 1,265 SFCs — and the only one whose styles are
+  # SASS in the INDENTED syntax (`main.sass`, 145 files), which is a different
+  # parser from the `.scss` every other repo here uses.
+  entrySource: |
+    import '@vsrc/styles/main.sass';
+    export {
+      VApp, VMain, VBtn, VCard, VCardTitle, VCardSubtitle, VCardText, VCardActions,
+      VChip, VTextField, VSelect, VSwitch, VCheckbox, VAlert, VAvatar,
+      VProgressLinear, VDivider, VList, VListItem, VTabs, VTab, VTable,
+    } from '@vsrc/components';
+  # `createVuetify()` is a plugin and a component cannot call `app.use` — the whole
+  # reason the v1.1 frame contract exists. The `<v-app>` wrapper is the other half:
+  # without it Vuetify's layout components never register and the theme's CSS
+  # variables never resolve.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createVuetify } from '@vsrc/framework';
+    export default function installFrame(app: App) {
+      app.use(createVuetify());
+    }
+  frameSource: |
+    <template>
+      <v-app>
+        <v-main>
+          <slot />
+        </v-main>
+      </v-app>
+    </template>
+  extraPackages:
+    sass: "^1.80.0"
+
+scope: [VApp, VMain, VBtn, VCard, VCardTitle, VCardSubtitle, VCardText, VCardActions, VChip, VTextField, VSelect, VSwitch, VCheckbox, VAlert, VAvatar, VProgressLinear, VDivider, VList, VListItem, VTabs, VTab, VTable]
+
+components:
+  - {label: Button, tagName: VBtn, category: Form, snippet: "<div><v-btn color=\"primary\">Continue</v-btn> <v-btn>Cancel</v-btn> <v-btn color=\"error\">Delete</v-btn></div>"}
+  - {label: Card, tagName: VCard, category: Layout, snippet: "<v-card width=\"360\"><v-card-title>Monthly revenue</v-card-title><v-card-subtitle>1 to 31 August 2026</v-card-subtitle><v-card-text>£42,180</v-card-text></v-card>"}
+  - {label: Chip, tagName: VChip, category: Data, snippet: "<div><v-chip color=\"success\">Paid</v-chip> <v-chip color=\"warning\">Due</v-chip> <v-chip color=\"error\">Overdue</v-chip></div>"}
+  - {label: Text field, tagName: VTextField, category: Form, snippet: "<v-text-field label=\"Email address\" placeholder=\"name@example.com\" style=\"width:320px\" />"}
+  - {label: Switch, tagName: VSwitch, category: Form, snippet: "<v-switch label=\"Paperless\" :model-value=\"true\" />"}
+  - {label: Checkbox, tagName: VCheckbox, category: Form, snippet: "<v-checkbox label=\"Send me a receipt\" :model-value=\"true\" />"}
+  - {label: Alert, tagName: VAlert, category: Feedback, snippet: "<v-alert type=\"warning\" title=\"Payment overdue\" text=\"Settle by 31 January 2027.\" style=\"width:420px\" />"}
+  - {label: Avatar, tagName: VAvatar, category: Data, snippet: "<div><v-avatar color=\"primary\">DW</v-avatar> <v-avatar color=\"secondary\">PS</v-avatar></div>"}
+  - {label: Progress, tagName: VProgressLinear, category: Feedback, snippet: "<v-progress-linear :model-value=\"64\" style=\"width:320px\" />"}
+  - {label: Divider, tagName: VDivider, category: Layout, snippet: "<div style=\"width:320px\">Above<v-divider class=\"my-3\" />Below</div>"}
+  - {label: List, tagName: VList, category: Data, snippet: "<v-list width=\"320\"><v-list-item title=\"Priya Shah\" subtitle=\"Paid\" /><v-list-item title=\"Tom Reed\" subtitle=\"Due\" /></v-list>"}
+  - {label: Tabs, tagName: VTabs, category: Navigation, snippet: "<v-tabs model-value=\"overview\"><v-tab value=\"overview\">Overview</v-tab><v-tab value=\"history\">History</v-tab></v-tabs>"}

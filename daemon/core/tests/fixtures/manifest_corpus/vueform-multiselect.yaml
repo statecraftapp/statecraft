@@ -1,0 +1,58 @@
+name: Vueform Multiselect
+slug: vueform-multiselect
+framework: vue
+
+source:
+  live: true
+
+build:
+  framework: vue
+  # `src/Multiselect.vue` is the whole library and it has only a DEFAULT export;
+  # `src/index.d.ts` is types, not a runtime barrel. A `scope:` needs NAMED
+  # exports, so the barrel has to exist somewhere — and `entrySource` is what
+  # keeps it out of the user's working tree. The CSS import is the shipped
+  # `themes/default.css`, already checked in, so no SCSS toolchain is involved.
+  entrySource: |
+    import './themes/default.css';
+    export { default as Multiselect } from './src/Multiselect.vue';
+
+install:
+  installCwd: .
+  # Two things have to be true at once here, and the default path cannot do
+  # both. The repo pins no lockfile and its devDeps conflict on peers, so the
+  # install needs `--legacy-peer-deps`; but it also pins `node-sass@7`, whose
+  # node-gyp build fails on modern Node, so it needs `--ignore-scripts`. A
+  # custom `installCommand` is verbatim by contract — it does NOT inherit the
+  # `--ignore-scripts` the default path passes — so both flags are spelled out.
+  # Dropping the second is the trap: the install then dies in node-gyp on a
+  # package nothing in the bundle uses.
+  installCommand: npm install --ignore-scripts --legacy-peer-deps
+
+docs: |
+  @vueform/multiselect — one select/autocomplete component for Vue 3.
+
+  Principles
+  - The library is a single component. `<Multiselect>` covers select,
+    multiselect, tags and autocomplete; the `mode` prop switches between them.
+  - It needs `v-model` and `:options`. Options are a plain array, or
+    `[{ value, label }]` objects.
+  - `mode="tags"` renders chips inside the control; `:searchable="true"` adds
+    the filter input.
+
+  Don'ts
+  - Do not build a dropdown out of divs; this component owns the whole control.
+  - Do not style the internals directly — the theme is `themes/default.css` and
+    its class names are the API.
+
+scope:
+  - Multiselect
+
+components:
+  - label: Select
+    tagName: Multiselect
+    category: Input
+    snippet: "<Multiselect :model-value=\"'Batman'\" :options=\"['Batman', 'Robin', 'Joker']\" />"
+  - label: Multiselect with tags
+    tagName: Multiselect
+    category: Input
+    snippet: "<Multiselect :model-value=\"['Batman', 'Robin']\" :options=\"['Batman', 'Robin', 'Joker']\" mode=\"tags\" :searchable=\"true\" />"

@@ -1,0 +1,125 @@
+name: TeyvatGuide
+slug: teyvatguide
+framework: vue
+
+source:
+  live: true
+
+# TWELVE PREFIX ALIASES. Every name ends in "/" and every path must too — this
+# is Vite's textual prefix form, so `@comp/foo` is rewritten by substituting the
+# prefix. Dropping the trailing slash resolves `@comp/foo` to
+# `<root>/src/componentsfoo`. The repo declares all twelve this way in
+# vite.config.ts; none of them are in tsconfig.json, so none come for free.
+aliases:
+  - name: "@/"
+    path: src/
+  - name: "@styles/"
+    path: src/assets/styles/
+  - name: "@comp/"
+    path: src/components/
+  - name: "@enum/"
+    path: src/enum/
+  - name: "@hooks/"
+    path: src/hooks/
+  - name: "@Bili/"
+    path: src/plugins/Bili/
+  - name: "@Hutao/"
+    path: src/plugins/Hutao/
+  - name: "@Sql/"
+    path: src/plugins/Sqlite/
+  - name: "@Sqlm/"
+    path: src/plugins/Sqlite/modules/
+  - name: "@store/"
+    path: src/store/modules/
+  - name: "@utils/"
+    path: src/utils/
+  - name: "@req/"
+    path: src/request/
+
+build:
+  framework: vue
+  # Named re-exports, not `export * from 'vuetify/components'`. The star form
+  # plus `import * as components` in the frame install pulls EVERY Vuetify
+  # component into the graph and the build fails with "Bundle too large".
+  entrySource: |
+    import 'vuetify/styles';
+    export {
+      VCard, VCardTitle, VCardText, VBtn, VChip, VList, VListItem,
+      VTextField, VSelect, VDivider, VIcon, VRow, VCol, VSheet,
+      VApp, VMain,
+    } from 'vuetify/components';
+
+  # Vuetify needs BOTH halves of the frame contract: createVuetify() on the app
+  # (a component cannot call app.use), and a <v-app> root for layout components
+  # to register against.
+  frameInstallSource: |
+    import type { App } from 'vue';
+    import { createVuetify } from 'vuetify';
+    export default function installFrame(app: App) {
+      // No `components`/`directives` spread: the scope binds each component by
+      // name already, and spreading the full set is what blew the size limit.
+      app.use(createVuetify({ theme: { defaultTheme: 'dark' } }));
+    }
+
+  frameSource: |
+    <template>
+      <v-app>
+        <v-main>
+          <slot />
+        </v-main>
+      </v-app>
+    </template>
+
+install:
+  installCwd: .
+
+docs: |
+  TeyvatGuide — a Tauri desktop app built on Vuetify 4, dark theme.
+
+  Principles
+  - Vuetify is the design system. Every frame is already inside `<v-app>`.
+  - Build from `<v-card>`, `<v-btn>`, `<v-list>`, `<v-chip>`, `<v-text-field>`.
+  - Spacing and colour are Vuetify props: `class="pa-4"`, `color="primary"`,
+    `variant="tonal"`.
+
+  Don'ts
+  - Do not add another `<v-app>`; the frame supplies it.
+  - Do not write raw `<button>` / `<input>`; use `<v-btn>` / `<v-text-field>`.
+
+scope:
+  - VCard
+  - VCardTitle
+  - VCardText
+  - VBtn
+  - VChip
+  - VList
+  - VListItem
+  - VTextField
+  - VSelect
+  - VDivider
+  - VIcon
+  - VRow
+  - VCol
+  - VSheet
+
+components:
+  - label: Button
+    tagName: VBtn
+    category: Form
+    snippet: "<v-btn color=\"primary\">Confirm</v-btn>"
+  - label: Card
+    tagName: VCard
+    category: Layout
+    snippet: "<v-card><v-card-title>Title</v-card-title><v-card-text>Body</v-card-text></v-card>"
+  - label: Chip
+    tagName: VChip
+    category: Data
+    snippet: "<v-chip color=\"primary\">Label</v-chip>"
+  - label: Text field
+    tagName: VTextField
+    category: Form
+    snippet: "<v-text-field label=\"Search\" />"
+  - label: List
+    tagName: VList
+    category: Data
+    snippet: "<v-list><v-list-item title=\"Item\" /></v-list>"

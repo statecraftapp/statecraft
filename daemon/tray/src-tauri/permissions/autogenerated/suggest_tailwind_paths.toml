@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-suggest-tailwind-paths"
+description = "Enables the suggest_tailwind_paths command without any pre-configured scope."
+commands.allow = ["suggest_tailwind_paths"]
+
+[[permission]]
+identifier = "deny-suggest-tailwind-paths"
+description = "Denies the suggest_tailwind_paths command without any pre-configured scope."
+commands.deny = ["suggest_tailwind_paths"]

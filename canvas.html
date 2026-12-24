@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Statecraft canvas</title>
+    <!--
+      Mirrors index.html's React setup so:
+        (a) design-system bundles loaded via esm.sh share one React
+            instance with the canvas's react-live evaluator (otherwise
+            hooks fire against a separate copy and explode);
+        (b) CJS deps that esbuild transforms into `__require('react')`
+            calls (react-simple-code-editor, prismjs, etc.) can resolve
+            their require() through the window shim below.
+
+      The importmap is injected by vite.canvas.config.ts from the same
+      source as index.html's (`pageImportmapEntries` in
+      vite.vendor-modules.ts). React, ReactDOM and the routing libraries
+      are pinned copies served from this origin under /vendor/.
+    -->
+    <!--@host-peers-importmap-->
+    <script>
+      window.__statecraft_modules = Object.create(null);
+      window.require = function (id) {
+        var mod = window.__statecraft_modules[id];
+        if (mod) return (mod && mod.default) || mod;
+        throw new Error('Dynamic require of "' + id + '" is not supported');
+      };
+    </script>
+    <script type="module">
+      import * as R from "react";
+      import * as RD from "react-dom";
+      import * as RDC from "react-dom/client";
+      window.__statecraft_modules["react"] = R;
+      window.__statecraft_modules["react-dom"] = RD;
+      window.__statecraft_modules["react-dom/client"] = RDC;
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/canvas/main.tsx"></script>
+  </body>
+</html>

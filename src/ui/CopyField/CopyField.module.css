@@ -1,0 +1,15 @@
+.field {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-2) var(--space-2-5);
+  font-size: var(--fs-sm);
+  font-family: var(--font-mono);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-btn);
+  background: var(--ink-1);
+  color: var(--text-2);
+}
+.field:focus {
+  outline: none;
+  border-color: var(--accent);
+}

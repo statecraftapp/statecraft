@@ -1,0 +1,875 @@
+.app-container {
+  display: flex;
+  height: 100vh;
+  width: 100vw;
+  overflow: hidden;
+}
+
+.sidebar {
+  width: 280px;
+  background-color: var(--ink-1);
+  border-right: 1px solid var(--line-soft);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+
+.properties-panel {
+  width: 320px;
+  background-color: var(--ink-1);
+  border-left: 1px solid var(--line-soft);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  overflow-y: auto;
+}
+
+/* Canvas-first shell: the canvas fills the viewport; all chrome floats over it
+   (DetailsCard top-left, StatusToolbar top-right, PanelDock bottom-center). */
+.app-canvas-first .main-content {
+  position: relative;
+}
+
+/* ---- Expandable Details card (top-left) — wraps the Sidebar. ---- */
+.details-card {
+  position: fixed;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 50;
+  width: 300px;
+  /* Leave the bottom-left corner clear so a tall card doesn't cover the
+     canvas's floating Undo/Redo/Comment action bar (bottom: 0.75rem). */
+  max-height: calc(100vh - 5rem);
+  display: flex;
+  flex-direction: column;
+  /* HIG vibrancy (issue #192): frosted-glass fill + saturate/blur
+     backdrop + hairline border + inset top highlight. The --material-glass
+     fill is mostly opaque, so the card still reads if backdrop-filter is
+     unsupported. */
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-window), inset 0 1px 0 var(--material-highlight);
+  overflow: hidden;
+}
+
+/* The Sidebar, nested in the card, drops its fixed-column chrome and fills. */
+.details-card .sidebar {
+  width: 100%;
+  flex: 1;
+  min-height: 0;
+  max-height: 100%;
+  border-right: none;
+  background: transparent;
+}
+
+/* Collapsed card keeps the full 300px width — only the Sidebar body is hidden,
+   leaving the header bar (logo + name + expand). */
+
+/* Shared header: Statecraft mark (→ all projects), project name, minimise toggle. */
+.details-card-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2-5) var(--space-2-5) var(--space-2-5) var(--space-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.details-card--collapsed .details-card-header {
+  border-bottom: none;
+}
+
+.details-card-home {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--text-0);
+}
+
+.details-card-title {
+  /* Shrink to the name's width (truncating when long) so the rename pencil
+     hugs the text instead of being pushed to the far edge. */
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.details-card-toggle {
+  /* Pushed to the far right, clear of the name + pencil cluster. */
+  margin-left: auto;
+  flex-shrink: 0;
+  color: var(--text-2);
+}
+
+/* Muted pencil that swaps the name into an inline editor (Done / Esc). */
+.details-card-rename {
+  flex-shrink: 0;
+  opacity: 0.55;
+  /* Optically nudge down — centered on the line box, the glyph reads a hair
+     high next to the name's baseline. */
+  transform: translateY(2.5px);
+}
+
+.details-card-rename:hover {
+  opacity: 1;
+}
+
+/* Inline rename editor: matches the title type, sits in the header row. */
+.details-card-title-input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  letter-spacing: -0.01em;
+  color: var(--text-0);
+  background-color: var(--ink-0);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--r-btn);
+  padding: var(--space-1) var(--space-1-5);
+  outline: none;
+}
+
+.details-card-title-input:focus {
+  border-color: var(--accent);
+}
+
+.details-card-done {
+  flex-shrink: 0;
+  padding: var(--space-1) var(--space-2-5);
+  border-radius: var(--r-btn);
+  border: 1px solid var(--accent);
+  background-color: var(--accent);
+  color: var(--accent-on);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+}
+
+.details-card-done:hover {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-soft);
+}
+
+/* Minimised: the project name + expand icon together are one large button. */
+.details-card-expand {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  /* Symmetric inset gives the hover highlight breathing room; the right value
+     also mirrors the minimise button's .btn-icon padding (0.4rem) so the expand
+     "+" lands in the same spot as the minimise "−" (no horizontal jump on
+     toggle). The negative left margin pulls the highlight back over the gap so
+     the project name itself stays put rather than shifting in by the padding. */
+  padding: var(--space-1-5) var(--space-1-5);
+  margin-left: -0.4rem;
+  border-radius: var(--r-btn);
+  background: none;
+  border: none;
+  color: var(--text-2);
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.15s, color 0.15s;
+}
+
+/* Hover affordance: light the whole name+"+" row so it reads as "click to
+   expand" (the "+" and name brighten via currentColor / text-primary). */
+.details-card-expand:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+
+.details-card-expand .details-card-title {
+  /* Collapsed: name fills the button so the expand "+" stays at the far right. */
+  flex: 1;
+  color: var(--text-0);
+}
+
+/* ---- Lean status toolbar (top-right) — wraps the Toolbar. ---- */
+.status-toolbar {
+  position: fixed;
+  top: 0.75rem;
+  right: 0.75rem;
+  /* Pinned above the focus-managed panel stack (details/inspector/windows). */
+  z-index: 100;
+  /* HIG vibrancy (issue #192). */
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  /* Contained shadow (not --shadow-popover): the inspector sits just below on
+     the same right rail, so a deep popover shadow bled onto it. This keeps the
+     two reading as the same elevation with neither casting onto the other. */
+  box-shadow: var(--shadow-chrome), inset 0 1px 0 var(--material-highlight);
+}
+
+/* Toolbar, re-housed: shed the full-width 60px header chrome. */
+.status-toolbar .toolbar {
+  position: static;
+  height: auto;
+  border-bottom: none;
+  background: transparent;
+  padding: var(--space-1) var(--space-2-5);
+  gap: var(--space-2);
+  justify-content: flex-start;
+  z-index: auto;
+}
+
+/* ---- Bottom-center panel dock — single source of truth for open panels. ---- */
+.panel-dock {
+  position: fixed;
+  bottom: 0.75rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  /* HIG: a translucent macOS control cluster — glass pill with a larger
+     radius + airier 8pt padding (issue #192). */
+  gap: var(--space-1-5);
+  padding: var(--space-2);
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: 16px;
+  box-shadow: var(--shadow-popover), inset 0 1px 0 var(--material-highlight);
+  /* Pinned above the focus-managed panel stack so the dock is always reachable. */
+  z-index: 100;
+}
+
+.panel-dock-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-2) var(--space-3);
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  cursor: pointer;
+  /* Keep every button on one line — never wrap the label or let flex squish a
+     button below its content width (which would wrap "Add state" to two rows). */
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.12s, color 0.12s;
+}
+
+/* Icon-only dock actions (Text/Div tools, Undo/Redo) — square, no label, so the
+   dock stays a single comfortable row. */
+.panel-dock-btn-icon {
+  padding: var(--space-2);
+}
+
+/* Split dock item — a panel toggle with a "+" create sub-button (Add state on
+   States, Add comment on Comments). The toggle and the "+" are each their own
+   fully-rounded chip with just a 2px gap, so they read as a pair without a
+   shared seam — every hover is a complete rounded shape, not a half-pill. */
+.panel-dock-item {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.panel-dock-add {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--space-2);
+  border: none;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background-color 0.12s, color 0.12s;
+}
+.panel-dock-add:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+.panel-dock-add.is-open {
+  background-color: var(--accent);
+  color: var(--accent-on);
+}
+
+.panel-dock-btn:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+
+.panel-dock-btn.is-open {
+  background-color: var(--accent);
+  color: var(--accent-on);
+}
+
+/* Disabled history buttons (Undo/Redo with an empty stack) — dim, no hover. */
+.panel-dock-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.panel-dock-btn:disabled:hover {
+  background-color: transparent;
+  color: var(--text-2);
+}
+
+/* Hairline separators between the dock's three groups (toggles · create ·
+   history). A short vertical rule in the macOS label-opacity border tint. */
+.panel-dock-divider {
+  align-self: stretch;
+  width: 1px;
+  margin: var(--space-1) var(--space-1-5);
+  background: var(--border-muted);
+}
+
+.panel-dock-icon {
+  display: inline-flex;
+}
+
+.panel-dock-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 var(--space-1);
+  border-radius: var(--r-pill);
+  background-color: var(--accent);
+  color: var(--accent-on);
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-semibold);
+}
+
+.panel-dock-btn.is-open .panel-dock-badge {
+  background-color: var(--accent-on);
+  color: var(--accent);
+}
+
+/* ---- Floating dock windows — grip + title to drag, corner to resize.
+   No close control: the dock owns open/close. ---- */
+.floating-window {
+  display: flex;
+  flex-direction: column;
+  /* HIG vibrancy (issue #192). */
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-window), inset 0 1px 0 var(--material-highlight);
+  overflow: hidden;
+}
+
+.floating-window-titlebar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  padding: var(--space-2) var(--space-2-5);
+  /* Transparent over the glass body; a macOS-hairline divider below. */
+  border-bottom: 1px solid var(--border-muted);
+  background: transparent;
+  cursor: grab;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.floating-window-titlebar:active {
+  cursor: grabbing;
+}
+
+.floating-window-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-medium);
+  color: var(--text-0);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.floating-window-close {
+  flex-shrink: 0;
+  padding: var(--space-0-5);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.floating-window-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+}
+
+.floating-window-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 16px;
+  height: 16px;
+  cursor: nwse-resize;
+  /* subtle corner grip */
+  background:
+    linear-gradient(135deg, transparent 50%, var(--border-muted) 50%, var(--border-muted) 60%, transparent 60%,
+    transparent 70%, var(--border-muted) 70%, var(--border-muted) 80%, transparent 80%);
+}
+
+/* One-time hint teaching the contextual inspector (top-right, where the
+   inspector appears). Fades in, auto-dismisses, shown once ever. */
+.inspector-hint {
+  position: fixed;
+  top: 4rem;
+  right: 0.75rem;
+  z-index: 35;
+  max-width: 260px;
+  padding: var(--space-2-5) var(--space-3-5);
+  /* HIG vibrancy (issue #192). */
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--material-highlight);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+  animation: inspector-hint-fade 0.4s ease both;
+}
+
+@keyframes inspector-hint-fade {
+  from { opacity: 0; transform: translateY(-4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* Contextual Properties inspector — floats over the top-right of the canvas
+   and is only mounted while something is selected (see SelectionInspector).
+   Anchored inside the position:relative .canvas-area. */
+.selection-inspector {
+  position: fixed;
+  /* Sits below the top-right StatusToolbar so its header isn't clipped, with
+     enough gap that the toolbar's (now contained) shadow can't reach it. */
+  top: 4.25rem;
+  right: 0.75rem;
+  /* Clears the bottom-center PanelDock with a comfortable gap. The canvas
+     action bars moved into the dock (issue #192), so the dock is now a taller
+     glass pill whose wide cluster reaches under this right-side inspector —
+     leave more room here than the top StatusToolbar clearance so the inspector
+     doesn't crowd it. */
+  bottom: 5.5rem;
+  width: 320px;
+  display: flex;
+  flex-direction: column;
+  /* HIG vibrancy (issue #192). */
+  background: var(--material-glass);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+  backdrop-filter: var(--backdrop-blur);
+  border: 1px solid var(--material-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-overlay), inset 0 1px 0 var(--material-highlight);
+  overflow: hidden;
+  /* z-index set inline from the dock's shared focus order. */
+}
+
+.sidebar-content {
+  flex: 1;
+  overflow-y: auto;
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+
+.sidebar-section {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: var(--space-5);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.sidebar-section:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.section-title {
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-2);
+  margin: 0 0 var(--space-3) 0;
+}
+
+.main-content {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--ink-0);
+  position: relative;
+}
+
+.toolbar {
+  height: 60px;
+  border-bottom: 1px solid var(--line-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 var(--space-6);
+  background-color: var(--ink-0);
+  z-index: 10;
+}
+
+.toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.canvas-area {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background-color: var(--canvas-stage);
+}
+
+.canvas-container {
+  /* Size is driven entirely by the inline width/height the frame computes
+     (see StateFrame in src/canvas/Canvas.tsx). The old max-width:800 /
+     min-height:500 here were legacy single-preview clamps that fought
+     drag-resize — a frame couldn't render shorter than 500px or wider than
+     800px even though the size readout said otherwise. Padding/width are set
+     inline too, so only the visual defaults (background, radius) live here. */
+  background-color: var(--ink-0);
+  border-radius: var(--r-card);
+  display: flex;
+  flex-direction: column;
+  transition: background-color 0.22s ease;
+}
+
+/* Floating toolbars that sit over the canvas — container holds the edge,
+   inner buttons are borderless so the group reads as one chip. */
+.canvas-float-bar {
+  background-color: var(--ink-1);
+  border: 1px solid var(--border-muted);
+  border-radius: var(--r-card);
+  padding: var(--space-1-5) var(--space-2);
+}
+
+.canvas-float-bar .btn-secondary {
+  border-color: transparent;
+}
+
+.canvas-float-bar .btn-secondary:hover {
+  background-color: var(--fill-hover);
+  border-color: transparent;
+  color: var(--text-0);
+}
+
+
+/* ---- Buttons — flat, 1.5px ink border, tight radius.
+   Callers may override padding/font inline for compact variants. ---- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  /* HIG ~28px regular control height (issue #192). */
+  min-height: 28px;
+  padding: var(--space-2) var(--space-4-5);
+  border-radius: var(--r-btn);
+  font-size: var(--fs-base);
+  font-weight: var(--fw-medium);
+  line-height: var(--lh-tight);
+  border: var(--bw) solid transparent;
+  transition: transform 80ms ease, background 120ms ease, border-color 120ms ease, color 120ms ease;
+  cursor: pointer;
+  /* Anchor/<Link>-based buttons must not inherit the UA link underline. */
+  text-decoration: none;
+}
+
+.btn-primary {
+  background-color: var(--accent);
+  color: var(--accent-on);
+  border-color: var(--accent);
+}
+
+.btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-soft);
+  border-color: var(--accent-soft);
+}
+
+/* Solid destructive button — saturated red fill with white text that stays
+   legible in both modes (use for delete/remove confirmations instead of an
+   inline --error fill, which goes pale + low-contrast in dark). */
+.btn-danger {
+  background-color: var(--danger);
+  color: #fff;
+  border-color: var(--danger);
+}
+
+.btn-danger:hover:not(:disabled) {
+  background-color: var(--danger-strong);
+  border-color: var(--danger-strong);
+}
+
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-secondary {
+  background-color: transparent;
+  color: var(--text-1);
+  border: var(--bw) solid var(--border-muted);
+}
+
+.btn-secondary:hover:not(:disabled) {
+  background-color: transparent;
+  color: var(--text-0);
+  border-color: var(--text-0);
+}
+
+/* Borderless tertiary action — the quiet third rung below primary/secondary,
+   for things like "Discard preview" or a "▸ Options" disclosure. .btn already
+   sets a transparent 1.5px border, so the box metrics still match a secondary
+   sitting next to it; only the fill and the resting border colour change. Hover
+   uses the same --fill-hover scrim as .btn-icon.
+
+   This class and .btn-sm below were referenced from nine call sites across the
+   component-editing, preview and handoff surfaces before either existed — the
+   only definition in the repo was .lp-btn-ghost, scoped to the marketing
+   bundle. Every one of those buttons was silently rendering as a bare
+   full-size .btn, so the size hierarchy the markup asked for wasn't there. */
+.btn-ghost {
+  background-color: transparent;
+  color: var(--text-1);
+  border-color: transparent;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+
+/* Compact control (~22px) — the HIG small metric against .btn's 28px regular.
+   A size modifier, not a variant, so it composes: `btn btn-primary btn-sm`. */
+.btn-sm {
+  min-height: 22px;
+  padding: var(--space-1) var(--space-2-5);
+  font-size: var(--fs-sm);
+  border-radius: var(--r-chip);
+}
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  min-height: 26px;
+  padding: var(--space-1-5);
+  border-radius: var(--r-chip);
+  color: var(--text-2);
+  transition: background-color 0.15s, color 0.15s;
+}
+
+.btn-icon:hover {
+  background-color: var(--fill-hover);
+  color: var(--text-0);
+}
+
+.input,
+.textarea {
+  width: 100%;
+  /* HIG ~28px regular control height (issue #192). */
+  min-height: 28px;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--r-btn);
+  border: 1px solid var(--border-muted);
+  background-color: var(--ink-0);
+  color: var(--text-0);
+  font-family: var(--font-sans);
+  font-size: var(--fs-base);
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.input:hover,
+.textarea:hover {
+  border-color: var(--text-2);
+}
+
+.input:focus,
+.textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+  background-color: var(--ink-1);
+}
+
+.textarea {
+  min-height: 80px;
+  resize: vertical;
+}
+
+/* Native <input type="color"> rendered as a filled swatch. The UA shadow DOM
+   adds padding on ::-webkit-color-swatch-wrapper and a border on the swatch,
+   which (with padding:0 on the element alone) still leaves an uncoloured rim on
+   all four edges. Zero them and clip with overflow so the colour reaches the
+   rounded edges. Size + border-radius come from the element's inline style. */
+.color-well {
+  appearance: none;
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  overflow: hidden;
+}
+.color-well::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.color-well::-webkit-color-swatch {
+  border: none;
+}
+.color-well::-moz-color-swatch {
+  border: none;
+}
+
+/* Handoff destination row — hover as a CSS rule so the popover doesn't re-render
+   on pointer move, and so it uses the same scrim as every other hoverable
+   control in the chrome. */
+/* A row in a popover menu — the Handoff destination list, the import-source
+   list. Hover is a CSS rule rather than React state because it was the only
+   JS-driven hover in these surfaces, and it painted --ink-1 where the
+   system's hover scrim is --fill-hover. Named for the shape, not for Handoff,
+   since the import menu is the second consumer. */
+.popover-menu-row {
+  background-color: transparent;
+}
+
+.popover-menu-row:hover:not(:disabled) {
+  background-color: var(--fill-hover);
+}
+
+/* An input sitting on an already-secondary surface — modal bodies, recessed
+   panels — where .input's default --ink-0 fill reads as a raised tile
+   rather than a field. Replaces four inline background patches in HandoffModal. */
+.input-on-panel {
+  background-color: var(--ink-1);
+}
+
+.label {
+  display: block;
+  font-family: var(--font-mono);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-medium);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  margin-bottom: var(--space-2);
+  color: var(--text-2);
+}
+
+.form-group {
+  margin-bottom: var(--space-4);
+}
+
+.badge {
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--r-chip);
+  font-family: var(--font-mono);
+  font-size: var(--fs-3xs);
+  font-weight: var(--fw-medium);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  background-color: transparent;
+  color: var(--text-2);
+  border: 1px solid var(--line-soft);
+}
+
+.badge.active {
+  background-color: var(--accent);
+  color: var(--accent-on);
+  border-color: var(--accent);
+}
+
+/* --- Keyboard-shortcut overlay (Cmd+/) --- */
+
+.shortcuts-body {
+  padding: var(--space-5);
+  overflow-y: auto;
+}
+
+.shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: var(--space-6) var(--space-7);
+}
+
+.shortcuts-group-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.shortcuts-list {
+  margin: 0;
+}
+
+.shortcuts-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-1-5) 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.shortcuts-row:last-child {
+  border-bottom: none;
+}
+.shortcuts-row dt {
+  flex: none;
+}
+.shortcuts-row dd {
+  margin: 0;
+  min-width: 0; /* let long labels wrap instead of widening the row */
+  text-align: right;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+}
+
+.shortcut-key {
+  display: inline-block;
+  min-width: 1.5em;
+  padding: 2px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 5px;
+  background: var(--ink-1);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  text-align: center;
+  color: var(--text-1);
+}
+
+.shortcuts-footnote {
+  margin: var(--space-5) 0 0;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
