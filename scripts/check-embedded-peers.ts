@@ -4,8 +4,9 @@
 // The render check the CLI ships is one self-contained `.mjs` inside a binary,
 // so it has no `node_modules` to resolve from: every peer is compiled in, and
 // `embeddedPeers.ts` is the list of what got compiled. The authority for what a
-// bundle actually emits is `REACT_IDENTITY_EXTERNALS` / `VUE_IDENTITY_EXTERNALS`
-// in `daemon/core/src/importer/bundler.rs`.
+// bundle actually emits is `liveBaselineExternals` derived from the shared
+// `src/adapters/host-peers.json` manifest (read by both `hostPeers.ts` and
+// `daemon/core/src/importer/bundler.rs`).
 //
 // A specifier added there and missed here fails at check time with a message
 // about the worker's `node_modules` — which cannot be true of a binary that has
@@ -18,34 +19,14 @@
 // `requireShim`), and carrying a peer nothing asks for costs bundle size and
 // nothing else. Carrying one short is what breaks.
 
-import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { liveBaselineExternals } from '../src/adapters/hostPeers.ts';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
 
-/** Pull a `const NAME: &[&str] = &[ "a", "b" ];` list out of the Rust source. */
-function rustStringList(source: string, name: string): string[] {
-  const start = source.indexOf(`const ${name}: &[&str] = &[`);
-  if (start === -1) throw new Error(`could not find ${name} in bundler.rs`);
-  const end = source.indexOf('];', start);
-  if (end === -1) throw new Error(`unterminated ${name} in bundler.rs`);
-  const body = source.slice(start, end);
-  // Strip line comments first: the lists carry long rationale blocks, and a
-  // comment mentioning a package in quotes would otherwise read as an entry.
-  const code = body
-    .split('\n')
-    .map((l) => (l.trimStart().startsWith('//') ? '' : l))
-    .join('\n');
-  return [...code.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-}
-
-const bundlerRs = readFileSync(
-  path.join(repoRoot, 'daemon/core/src/importer/bundler.rs'),
-  'utf8',
-);
 const identity = [
-  ...rustStringList(bundlerRs, 'REACT_IDENTITY_EXTERNALS'),
-  ...rustStringList(bundlerRs, 'VUE_IDENTITY_EXTERNALS'),
+  ...liveBaselineExternals('react'),
+  ...liveBaselineExternals('vue'),
 ];
 
 // Specifiers `requireShim` answers before it ever consults the table.

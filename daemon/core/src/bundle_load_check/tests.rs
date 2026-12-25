@@ -629,7 +629,7 @@ async fn a_vue_version_statecraft_does_not_ship_has_no_runtime() {
     assert_eq!(other.fatal_unprovided_imports.len(), 1, "{:?}", other.fatal_unprovided_imports);
     assert_eq!(other.fatal_unprovided_imports[0].module, "vue");
 
-    let shipped = check(vec![bundle], crate::importer::bundler::DEFAULT_VUE_VERSION).await;
+    let shipped = check(vec![bundle], crate::importer::bundler::default_vue_version()).await;
     assert!(shipped.fatal_unprovided_imports.is_empty(), "{:?}", shipped.fatal_unprovided_imports);
 
     let own_vue = check(vec![bundle, ("peers/vue.js", "export const ref = () => {};")], "3.4.0").await;

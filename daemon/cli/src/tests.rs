@@ -1,5 +1,13 @@
+    use std::path::{Path, PathBuf};
+
     use super::*;
     use clap::Parser;
+    use statecraft_sync_core::backend_client::{
+        AgentImportSource, BackendHttpClient, ComponentEditRow, DesignSystemRow, PreviewStatus,
+        StateRenderStatusRow, WorkspaceSummary,
+    };
+    use statecraft_sync_core::live_source::registry;
+    use statecraft_sync_core::state_status::StateLabel;
 
     #[test]
     fn an_older_server_that_refuses_replace_source_path_gets_a_plain_message() {

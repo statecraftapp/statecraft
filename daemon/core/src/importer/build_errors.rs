@@ -859,7 +859,10 @@ fn unresolved_import_error(
     //
     // Matched on the package root, so a subpath import (`@emotion/react/jsx-runtime`)
     // lands here too rather than falling through to the generic advice.
-    if super::bundler::REACT_DROPPED_EXTERNALS.contains(&package_name_of(spec)) {
+    if super::bundler::react_dropped_externals()
+        .iter()
+        .any(|s| s == package_name_of(spec))
+    {
         let pkg = package_name_of(spec);
         return ImportError {
             command: None,

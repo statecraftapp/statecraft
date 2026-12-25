@@ -32,6 +32,7 @@ const FILES = [
   'canvas.html',
   'src/ui/Root/global.css',
   'src/adapters/hostPeers.ts',
+  'src/adapters/host-peers.json',
   'vite.vendor-modules.ts',
   ...fs
     .readdirSync(path.join(ROOT, 'src/components/frameHost'))

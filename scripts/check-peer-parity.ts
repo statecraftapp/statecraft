@@ -1,21 +1,20 @@
 /**
  * Drift guard for the host peer set (issue #74).
  *
- * `src/adapters/hostPeers.ts` is the single source of truth, but three
- * downstream consumers can't import from it directly:
+ * `src/adapters/host-peers.json` is the single source of truth shared directly
+ * by both TypeScript (`src/adapters/hostPeers.ts`) and the Rust daemon
+ * (`daemon/core/src/importer/bundler.rs` via `include_str!`).
  *
- *   - The Rust daemon (`daemon/core/src/importer/bundler.rs`) needs a
- *     hand-maintained `REACT_IDENTITY_EXTERNALS` list.
- *   - The worker (`services/journey-worker/package.json`) installs
- *     `workerResolver: 'worker-node'` specifiers as Node deps so its
- *     render harness can `cjsRequire` them.
- *   - `LOCKED_PEER_SPECIFIERS` is the editor-side guard the YAML schema
- *     enforces; same file but reachable from another file.
+ * This script validates the shared JSON contract and its downstream consumers:
+ *   - `daemon/core/src/importer/bundler.rs` includes `host-peers.json`.
+ *   - `services/journey-worker/package.json` installs every `workerResolver: 'worker-node'`
+ *     specifier as a runtime dependency so its render harness can `cjsRequire` them.
+ *   - `LOCKED_PEER_SPECIFIERS` in `yamlSchema.ts` matches the locked subset.
+ *   - `EXTERNALS_WITHOUT_DEFAULT_EXPORT` and `peerExports.json` match the actual
+ *     `/vendor/` and `/canvas-shims/` files.
+ *   - `buildFrameImportmapEntries` and `applyOwnPeers` enforce the lock rules.
  *
- * This script asserts those three derivative views match HOST_PEERS as
- * sets (order-independent). Run `npm run check-peer-parity`. CI gates on
- * the exit code. A failure here means someone added a peer to one place
- * and forgot another; fix it by syncing both sides.
+ * Run `npm run check-peer-parity`. CI gates on the exit code.
  */
 
 import fs from 'node:fs';
@@ -27,6 +26,7 @@ import peerExports from '../src/adapters/peerExports.json' with { type: 'json' }
 
 import {
   DEFAULT_VUE_VERSION,
+  EXTERNALS_WITHOUT_DEFAULT_EXPORT,
   HOST_PEERS,
   buildFrameImportmapEntries,
   buildImportmapEntries,
@@ -61,59 +61,45 @@ function diffSets(label: string, expected: string[], actual: string[]): void {
 }
 
 // ---------------------------------------------------------------------------
-// Check 1: the Rust externals lists match what `hostPeers.ts` derives.
+// Check 1: shared `host-peers.json` contract and externals partitioning.
 //
-// Since issue #280 `externalSpec` answers two questions with two answers, so
-// this is three assertions rather than one:
+// Since issue #280 `externalSpec` answers two questions with two answers:
 //
-//   1a. The daemon list (`kind: live`) is the IDENTITY subset — the specifiers
-//       that resolve to a locked importmap key. Not `entry.locked`:
-//       `react/jsx-runtime` is an unlocked row that resolves through the
-//       locked `react/` prefix, and inlining it seats a second JSX runtime.
+//   1a. Both TS (`hostPeers.ts`) and Rust (`bundler.rs`) read from the same
+//       `src/adapters/host-peers.json`, and `liveBaselineExternals` ∪
+//       `droppedLiveExternals` is a disjoint partition of `externalSpec`.
 //   1b. The editor's `computeBaseExternals` (`kind: npm`) still covers the
 //       FULL set, so shrinking the live list cannot shrink the npm one by
 //       accident.
 //   1c. Every entry the daemon externalises really does resolve to a locked
-//       key. 1a alone would pass if someone de-locked React and edited both
-//       sides to match.
-//
-// Regex-extract the Rust lists directly from the .rs source; codegen was
-// rejected because the lists change maybe quarterly.
-
-function extractRustList(label: string, source: string): string[] {
-  const re = new RegExp(`const ${label}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`);
-  const match = re.exec(source);
-  if (!match) {
-    throw new Error(`Could not find ${label} in bundler.rs`);
-  }
-  return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-}
+//       key.
 
 const bundlerRs = fs.readFileSync(
   path.join(repoRoot, 'daemon/core/src/importer/bundler.rs'),
   'utf8',
 );
 
-// 1a — the daemon's live externals are the identity subset.
-diffSets(
-  'REACT_IDENTITY_EXTERNALS ↔ liveBaselineExternals("react")',
-  extractRustList('REACT_IDENTITY_EXTERNALS', bundlerRs),
-  liveBaselineExternals('react'),
-);
-diffSets(
-  'VUE_IDENTITY_EXTERNALS ↔ liveBaselineExternals("vue")',
-  extractRustList('VUE_IDENTITY_EXTERNALS', bundlerRs),
-  liveBaselineExternals('vue'),
-);
+// 1a — bundler.rs compiles in the shared host-peers.json manifest directly.
+const expectedInclude = 'include_str!("../../../../src/adapters/host-peers.json")';
+if (!bundlerRs.includes(expectedInclude)) {
+  failures.push('bundler.rs does not include_str! src/adapters/host-peers.json');
+  console.log(`✗ bundler.rs missing \`${expectedInclude}\``);
+} else {
+  console.log('✓ bundler.rs reads shared src/adapters/host-peers.json');
+}
 
-// 1a (cont.) — the dropped list the unresolved-import message reads from is
-// the exact complement, so a peer added to hostPeers.ts cannot land in neither
-// list and silently lose its explanation.
-diffSets(
-  'REACT_DROPPED_EXTERNALS ↔ droppedLiveExternals("react")',
-  extractRustList('REACT_DROPPED_EXTERNALS', bundlerRs),
-  droppedLiveExternals('react'),
-);
+for (const framework of ['react', 'vue'] as const) {
+  const identity = liveBaselineExternals(framework);
+  const dropped = droppedLiveExternals(framework);
+  const allSpecs = HOST_PEERS[framework]
+    .filter((e) => e.externalSpec !== null)
+    .map((e) => e.externalSpec as string);
+  diffSets(
+    `liveBaselineExternals("${framework}") ∪ droppedLiveExternals("${framework}") ↔ externalSpec`,
+    allSpecs,
+    [...identity, ...dropped],
+  );
+}
 
 // 1b — the npm path keeps the full set.
 diffSets(
@@ -124,8 +110,7 @@ diffSets(
     .map((e) => e.externalSpec as string),
 );
 
-// 1c — everything the daemon externalises resolves to a locked key. This is
-// the assertion that survives someone editing both sides of 1a together.
+// 1c — everything the daemon externalises resolves to a locked key.
 for (const framework of ['react', 'vue'] as const) {
   const unlocked = liveBaselineExternals(framework).filter(
     (spec) => !isLockedPeerSpecifier(spec),
@@ -226,23 +211,22 @@ if (missingWorkerDeps.length === 0) {
 }
 
 // ---------------------------------------------------------------------------
-// Check 4: the default Vue version matches between TS (`DEFAULT_VUE_VERSION`
-// in hostPeers.ts, drives the iframe runtime URL) and Rust
-// (`DEFAULT_VUE_VERSION` in bundler.rs, drives the scratch `@vue/compiler-sfc`
-// pin). They must agree or the compiler and runtime diverge (issue #177).
+// Check 4: every Vue `/vendor/` URL in `host-peers.json` uses
+// `DEFAULT_VUE_VERSION`. Both TS and Rust read `defaultVueVersion` from
+// `host-peers.json`, so this guarantees bumping `defaultVueVersion` cannot
+// leave stale Vue importmap URLs behind (issue #177).
 
-const rustVueVersionMatch = /pub const DEFAULT_VUE_VERSION: &str = "([^"]+)";/.exec(
-  bundlerRs,
-);
-if (!rustVueVersionMatch) {
-  failures.push('DEFAULT_VUE_VERSION not found in bundler.rs');
-  console.log('✗ DEFAULT_VUE_VERSION not found in bundler.rs');
-} else if (rustVueVersionMatch[1] !== DEFAULT_VUE_VERSION) {
-  failures.push('DEFAULT_VUE_VERSION ↔ bundler.rs version drift');
-  console.log('✗ DEFAULT_VUE_VERSION ↔ bundler.rs version drift');
-  console.log(`    hostPeers.ts: ${DEFAULT_VUE_VERSION}, bundler.rs: ${rustVueVersionMatch[1]}`);
-} else {
-  console.log(`✓ DEFAULT_VUE_VERSION ↔ bundler.rs (${DEFAULT_VUE_VERSION})`);
+{
+  const mismatched = HOST_PEERS.vue
+    .filter((e) => e.importmapUrl !== null && !e.importmapUrl.includes(`@${DEFAULT_VUE_VERSION}/`))
+    .map((e) => `${e.specifier} -> ${e.importmapUrl}`);
+  if (mismatched.length > 0) {
+    failures.push('host-peers.json Vue importmap URLs do not match defaultVueVersion');
+    console.log(`✗ host-peers.json Vue URLs ↔ defaultVueVersion (${DEFAULT_VUE_VERSION})`);
+    for (const m of mismatched) console.log(`    ${m}`);
+  } else {
+    console.log(`✓ host-peers.json Vue URLs match defaultVueVersion (${DEFAULT_VUE_VERSION})`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -374,7 +358,7 @@ for (const framework of ['react', 'vue'] as const) {
 // whether the pinned file exports one. A claim like that rots silently, so
 // verify it.
 
-const rustNoDefault = extractRustList('EXTERNALS_WITHOUT_DEFAULT_EXPORT', bundlerRs);
+const rustNoDefault = EXTERNALS_WITHOUT_DEFAULT_EXPORT;
 
 // 6a (offline): every entry must be externalised. One that is not can never
 // appear in a bundle, so it is dead weight, usually a peer that was dropped and
@@ -586,26 +570,15 @@ const wantNetwork =
 }
 
 // ---------------------------------------------------------------------------
-// Check 8: the Rust locked-peer mirror matches the TS one, and the merge rule
-// honours it (issue #276).
+// Check 8: the merge rule honours the locked peer list derived from
+// `host-peers.json` (issue #276).
 //
-// `peers:` is refused in three places — the Zod schema, `load_manifest`, and
-// `buildFrameImportmapEntries` — and the first two read a list while the third
-// reads the flag. A design system that got past a stale list would load a
-// second React, which breaks the portal/ref bridge and the fiber walk that
-// stamps `data-pid`, with no error naming the cause.
+// `peers:` is refused in three places — the Zod schema, Rust `load_manifest`
+// (which derives locked keys from `host-peers.json`), and
+// `buildFrameImportmapEntries` — so a design system cannot load a second React
+// or Vue runtime.
 
 const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
-diffSets(
-  'LOCKED_PEER_SPECIFIERS (Rust) ↔ HOST_PEERS[*].locked',
-  extractRustList('LOCKED_PEER_SPECIFIERS', bundlerRs),
-  tsLockedExact,
-);
-diffSets(
-  'LOCKED_PEER_PREFIXES (Rust) ↔ locked subpath prefixes',
-  extractRustList('LOCKED_PEER_PREFIXES', bundlerRs),
-  tsLockedPrefixes,
-);
 
 // The merge rule itself. `src/` has no test framework, and this is the one
 // place that already imports both modules and runs under `npm run check`.

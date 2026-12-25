@@ -19,7 +19,8 @@ use yrs::updates::decoder::Decode;
 use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
 
 use crate::backend_client::{
-    BackendHttpClient, QueryWakeSubscription, StateRenderParseErrorPayload, UpdateMeta,
+    BackendHttpClient, QueryWakeSubscription, StateRenderParseErrorPayload, SyncSubHandle,
+    SyncWsMultiplexer, UpdateMeta,
 };
 use crate::locks::lock_recover;
 use crate::project_files::{self, has_all, HashCache, Matched};
@@ -120,7 +121,18 @@ pub struct SyncEngine {
     /// full startup window before it can park.
     last_activity: Arc<AtomicU64>,
     hydrated: Arc<AtomicBool>,
+    /// Flipped to true once initial startup hydration + first `sync_files` pass
+    /// completes. Used to distinguish post-hydration local edits from startup
+    /// hydration so `/api/yjs/:projectId` stays disconnected until real activity.
+    started: AtomicBool,
     yjs_room_active: Arc<AtomicBool>,
+    /// Stop signal for the lazily-spawned `/api/yjs/:projectId` room client.
+    /// `None` at startup and while parked so the server's `YDocRoomManager` can
+    /// evict idle `Y.Doc` rooms cleanly.
+    yjs_room_stop: Mutex<Option<Arc<Notify>>>,
+    /// Signaled by the live Yjs room client when the server's state vector is
+    /// behind our local doc.
+    server_behind: Arc<Notify>,
     /// The Yjs log generation (oldest row id) this doc was built from. Sent
     /// with appends and room auth, so the server can refuse a doc built before
     /// a reset (`rebaseFramework`).
@@ -139,6 +151,10 @@ pub struct SyncEngine {
     /// Held while `_status.md` is written, so that nothing is written after
     /// `stop` returns.
     stopped: Mutex<bool>,
+    /// RAII handles for subscriptions registered on the shared
+    /// [`SyncWsMultiplexer`]. Cleared in `stop()` so stopped engines never leak
+    /// server-side subscriptions.
+    ws_subs: Mutex<Vec<SyncSubHandle>>,
 }
 
 #[derive(Default)]
@@ -168,6 +184,16 @@ impl SyncEngine {
         client: BackendHttpClient,
         session_id: String,
     ) -> Result<Arc<Self>> {
+        Self::start_with_multiplexer(project_id, project_folder, client, session_id, None).await
+    }
+
+    pub async fn start_with_multiplexer(
+        project_id: String,
+        project_folder: PathBuf,
+        client: BackendHttpClient,
+        session_id: String,
+        ws_mux: Option<Arc<SyncWsMultiplexer>>,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&project_folder)?;
         project_files::put_back(&project_folder)?;
         // yrs defaults to OffsetKind::Bytes (UTF-8); we override to Utf16 so
@@ -189,6 +215,7 @@ impl SyncEngine {
         let (validate_tx, mut validate_rx) = mpsc::channel::<()>(32);
         let (stop_tx, mut stop_rx) = mpsc::channel::<()>(4);
         let yjs_room_active = Arc::new(AtomicBool::new(false));
+        let server_behind = Arc::new(Notify::new());
         let generation: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let generation_stale = Arc::new(AtomicBool::new(false));
 
@@ -233,7 +260,10 @@ impl SyncEngine {
             last_pushed_parse: Arc::new(Mutex::new(HashMap::new())),
             last_activity: Arc::clone(&last_activity),
             hydrated: Arc::new(AtomicBool::new(false)),
+            started: AtomicBool::new(false),
             yjs_room_active: Arc::clone(&yjs_room_active),
+            yjs_room_stop: Mutex::new(None),
+            server_behind: Arc::clone(&server_behind),
             generation: Arc::clone(&generation),
             generation_stale: Arc::clone(&generation_stale),
             write_skipped: AtomicBool::new(false),
@@ -241,6 +271,7 @@ impl SyncEngine {
             notes: Mutex::default(),
             missing: Mutex::default(),
             stopped: Mutex::new(false),
+            ws_subs: Mutex::new(Vec::new()),
         });
         // Initial sync: pull everything, apply, materialize. If the
         // yjsUpdates table is empty (CLI-created project that no
@@ -281,6 +312,7 @@ impl SyncEngine {
             }
         }
         engine.sync_files().await.context("first pass over the files")?;
+        engine.started.store(true, Ordering::Relaxed);
         // The initial `_status.md` write is *scheduled*, not awaited. See the
         // ping just after the validate loop is spawned. It is two per-state
         // serial loops (a `node` spawn each, then a Backend mutation each, none
@@ -329,14 +361,26 @@ impl SyncEngine {
         let validate_tx_for_presence = validate_tx.clone();
         let presence_engine = Arc::clone(&engine);
         tokio::spawn(async move {
+            let stop = presence_engine.stop_notify.notified();
+            tokio::pin!(stop);
             loop {
-                sleep(Duration::from_millis(PRESENCE_PING_MS)).await;
+                if *lock_recover(&presence_engine.stopped) {
+                    break;
+                }
+                tokio::select! {
+                    _ = &mut stop => break,
+                    _ = sleep(Duration::from_millis(PRESENCE_PING_MS)) => {}
+                }
+                if *lock_recover(&presence_engine.stopped) {
+                    break;
+                }
                 // F5: a parked project stops pinging presence entirely. The
                 // workspace "Synced" indicator goes stale after 60s, but no
                 // one is meaningfully watching a project untouched for minutes;
                 // the first edit (local or remote) bumps `last_activity` and
                 // this resumes on the next tick.
                 if presence_engine.is_parked() {
+                    presence_engine.disconnect_yjs_room();
                     continue;
                 }
                 if let Err(err) = presence_engine
@@ -378,47 +422,56 @@ impl SyncEngine {
             }
         });
 
-        // Native binary Yjs room stream (`WS /api/yjs/<project_id>`): exchanges
-        // raw Yjs v1 state-vector diffs (`0x01`) and updates (`0x02`) in `<5ms`
-        // without base64 JSON encoding.
-        let server_behind = Arc::new(Notify::new());
-        engine.client.spawn_yjs_room_client(
-            engine.project_id.clone(),
-            engine.client_id.clone(),
-            Arc::clone(&engine.doc),
-            ORIGIN_REMOTE,
-            Arc::clone(&engine.yjs_room_active),
-            Arc::clone(&engine.generation),
-            Arc::clone(&engine.generation_stale),
-            Arc::clone(&server_behind),
-            Arc::clone(&engine.stop_notify),
-        );
+        // Native binary Yjs room stream (`WS /api/yjs/<project_id>`) starts
+        // disconnected and is spawned lazily via `ensure_yjs_room_connected()`
+        // on the first post-hydration local edit or remote watermark wakeup,
+        // then disconnected when the project parks (`PARK_AFTER_MS`) so the
+        // server's `YDocRoomManager` evicts idle `Y.Doc` rooms cleanly.
 
         // Reactive WebSocket wakeup listener (`WS /api/sync`) using the constant-size
         // (~48-byte) `yjsUpdates:latestWatermarkForProject` query (zero `O(N²)`
         // traffic amplification) + `stateRenderStatus:listForProject`.
         let yjs_wake = Arc::new(Notify::new());
         let runtime_wake = Arc::new(Notify::new());
-        engine.client.spawn_query_wake_listener(
-            vec![
-                QueryWakeSubscription {
-                    path: "yjsUpdates:latestWatermarkForProject".to_string(),
-                    args: serde_json::json!({
-                        "projectId": engine.project_id,
-                        "syncVersion": crate::backend_client::SYNC_VERSION,
-                    }),
-                    wake: Arc::clone(&yjs_wake),
-                },
-                QueryWakeSubscription {
-                    path: "stateRenderStatus:listForProject".to_string(),
-                    args: serde_json::json!({
-                        "projectId": engine.project_id,
-                    }),
-                    wake: Arc::clone(&runtime_wake),
-                },
-            ],
-            Arc::clone(&engine.stop_notify),
-        );
+        if let Some(mux) = ws_mux {
+            let mut subs = lock_recover(&engine.ws_subs);
+            subs.push(mux.subscribe(
+                "yjsUpdates:latestWatermarkForProject",
+                serde_json::json!({
+                    "projectId": engine.project_id,
+                    "syncVersion": crate::backend_client::SYNC_VERSION,
+                }),
+                Arc::clone(&yjs_wake),
+            ));
+            subs.push(mux.subscribe(
+                "stateRenderStatus:listForProject",
+                serde_json::json!({
+                    "projectId": engine.project_id,
+                }),
+                Arc::clone(&runtime_wake),
+            ));
+        } else {
+            engine.client.spawn_query_wake_listener(
+                vec![
+                    QueryWakeSubscription {
+                        path: "yjsUpdates:latestWatermarkForProject".to_string(),
+                        args: serde_json::json!({
+                            "projectId": engine.project_id,
+                            "syncVersion": crate::backend_client::SYNC_VERSION,
+                        }),
+                        wake: Arc::clone(&yjs_wake),
+                    },
+                    QueryWakeSubscription {
+                        path: "stateRenderStatus:listForProject".to_string(),
+                        args: serde_json::json!({
+                            "projectId": engine.project_id,
+                        }),
+                        wake: Arc::clone(&runtime_wake),
+                    },
+                ],
+                Arc::clone(&engine.stop_notify),
+            );
+        }
 
         // Poll loop with reactive WS wakeup + exponential HTTP back-off fallback.
         // While the binary Yjs room WS is live, skip redundant 2s HTTP polls and
@@ -430,8 +483,12 @@ impl SyncEngine {
             let mut interval_ms: u64 = POLL_MIN_MS;
             let mut empty_streak: u32 = 0;
             loop {
+                let parked = poll_engine.is_parked();
+                if parked {
+                    poll_engine.disconnect_yjs_room();
+                }
                 let room_live = poll_engine.yjs_room_active.load(Ordering::Relaxed);
-                let effective_interval = if poll_engine.is_parked() || room_live {
+                let effective_interval = if parked || room_live {
                     PARK_POLL_MS
                 } else {
                     interval_ms
@@ -446,11 +503,16 @@ impl SyncEngine {
                     } => { woke_by_ws = w; }
                     _ = stop_rx.recv() => { info!("[sync:{}] stop", poll_engine.project_id); break; }
                 }
+                if woke_by_ws {
+                    poll_engine.last_activity.store(epoch_ms(), Ordering::Relaxed);
+                    poll_engine.ensure_yjs_room_connected();
+                }
                 if room_live && !woke_by_ws {
                     continue;
                 }
                 match poll_engine.pull_and_apply(false).await {
                     Ok(true) => {
+                        poll_engine.ensure_yjs_room_connected();
                         interval_ms = POLL_MIN_MS;
                         empty_streak = 0;
                     }
@@ -475,8 +537,9 @@ impl SyncEngine {
             }
         });
 
-        // Disk loop: debounce, then send and write files. After every pass, ping the validate loop so the
-        // _status.md gets refreshed too.
+        // Disk loop: debounce, then send and write files. When a pass detects
+        // or applies a change, ping the validate loop so `_status.md` gets
+        // refreshed too.
         let disk_engine = Arc::clone(&engine);
         let validate_tx_for_disk = validate_tx.clone();
         tokio::spawn(async move {
@@ -485,10 +548,11 @@ impl SyncEngine {
                     Some(_) => {
                         sleep(Duration::from_millis(DISK_DEBOUNCE_MS)).await;
                         while disk_rx.try_recv().is_ok() {}
-                        match disk_engine.sync_files().await {
-                            Ok(()) => {
+                        match disk_engine.sync_files_inner().await {
+                            Ok(true) => {
                                 let _ = validate_tx_for_disk.try_send(());
                             }
+                            Ok(false) => {}
                             Err(err) => warn!(
                                 "[sync:{}] disk error: {err:#}",
                                 disk_engine.project_id
@@ -624,7 +688,9 @@ impl SyncEngine {
                         break;
                     }
                     _ = sleep(Duration::from_millis(RESCAN_INTERVAL_MS)) => {
-                        rescan_engine.check_files();
+                        if !rescan_engine.is_parked() {
+                            rescan_engine.check_files();
+                        }
                     }
                 }
             }
@@ -695,15 +761,19 @@ impl SyncEngine {
     /// An error means that files could not be written. A failure to send is in
     /// [`SyncEngine::send_failures`] and is tried again.
     pub async fn sync_files(&self) -> Result<()> {
+        self.sync_files_inner().await.map(|_| ())
+    }
+
+    async fn sync_files_inner(&self) -> Result<bool> {
         let mut guard = self.files.lock().await;
         let files = &mut *guard;
         // Until the whole project is downloaded, a file that looks new may only
         // be missing from the document.
         if !self.is_hydrated() || !self.may_continue() {
-            return Ok(());
+            return Ok(false);
         }
         if !self.has_reply(files).await {
-            return Ok(());
+            return Ok(false);
         }
 
         let old: SyncStateManifest =
@@ -711,6 +781,8 @@ impl SyncEngine {
         if files.record.is_none() {
             files.record = old.matched.clone();
         }
+        let prev_record = files.record.clone();
+        let prev_send_failures = self.send_failures.load(Ordering::Relaxed);
         let generation = lock_recover(&self.generation).clone();
         let Some(reading) = project_files::read(
             &self.doc,
@@ -720,12 +792,15 @@ impl SyncEngine {
             generation.as_deref(),
             &mut files.hashes,
         ) else {
-            *lock_recover(&self.notes) = vec![
+            let next_notes = vec![
                 "`states/_order.json` cannot be read. Sync changes nothing in this project until \
                  it is fixed or removed."
                     .to_string(),
             ];
-            return Ok(());
+            let mut notes_guard = lock_recover(&self.notes);
+            let notes_changed = *notes_guard != next_notes;
+            *notes_guard = next_notes;
+            return Ok(notes_changed);
         };
         let record = files.record.as_mut().expect("read makes the record");
         let missing = reading.missing.clone();
@@ -747,11 +822,15 @@ impl SyncEngine {
             );
         }
 
-        if reading.edits.is_empty() {
+        let had_edits = !reading.edits.is_empty();
+        if !had_edits {
             project_files::settle(record, reading, &[], None);
             self.send_failures.store(0, Ordering::Relaxed);
         } else {
             self.last_activity.store(epoch_ms(), Ordering::Relaxed);
+            if self.started.load(Ordering::Relaxed) {
+                self.ensure_yjs_room_connected();
+            }
             // The IDs of new files must be on disk before the server has them.
             write_matched(&self.project_folder, record)?;
             match send_edits(&self.client, &self.project_id, &reading.edits, generation.as_deref()).await {
@@ -761,19 +840,19 @@ impl SyncEngine {
                     self.send_failures.store(0, Ordering::Relaxed);
                     files.waiting_for = Some(has);
                     if !self.has_reply(files).await {
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
                 Err(err) if format!("{err:#}").contains("stale-generation") => {
                     self.mark_generation_stale();
-                    return Ok(());
+                    return Ok(false);
                 }
                 Err(err) => {
                     self.send_failures.fetch_add(1, Ordering::Relaxed);
                     warn!("[sync:{}] sending edits failed: {err:#}", self.project_id);
                     if reading.older {
                         *lock_recover(&self.notes) = notes;
-                        return Ok(());
+                        return Ok(true);
                     }
                 }
             }
@@ -781,7 +860,7 @@ impl SyncEngine {
 
         // The folder can have gone while the server answered.
         if !self.may_continue() {
-            return Ok(());
+            return Ok(false);
         }
         let record = files.record.as_mut().expect("read makes the record");
         let written = project_files::write(
@@ -794,8 +873,15 @@ impl SyncEngine {
         // Save the record even if a write failed part of the way.
         write_matched(&self.project_folder, record)?;
         notes.extend(record.messages().iter().cloned());
-        *lock_recover(&self.notes) = notes;
-        written
+        let notes_changed = {
+            let mut notes_guard = lock_recover(&self.notes);
+            let changed = *notes_guard != notes;
+            *notes_guard = notes;
+            changed
+        };
+        let record_changed = prev_record.as_ref() != Some(&*record);
+        let failures_changed = self.send_failures.load(Ordering::Relaxed) != prev_send_failures;
+        written.map(|()| had_edits || record_changed || notes_changed || failures_changed)
     }
 
     /// Does the document have the changes in the last reply? Gets them if not.
@@ -903,6 +989,8 @@ impl SyncEngine {
 
     pub async fn stop(&self) {
         *lock_recover(&self.stopped) = true;
+        self.disconnect_yjs_room();
+        lock_recover(&self.ws_subs).clear();
         let _ = self.stop_tx.send(()).await;
         // Wake the rescan loop (and any other `stop_notify` waiter) so it
         // exits before the caller archives the folder out from under it.
@@ -911,10 +999,53 @@ impl SyncEngine {
         let _ = tokio::time::timeout(Duration::from_secs(5), self.files.lock()).await;
     }
 
+    /// Lazily connect the binary `/api/yjs/<project_id>` room WebSocket once a
+    /// project becomes active post-hydration (local disk edit or remote
+    /// watermark wakeup). No-op if already connected, stopped, or stale.
+    fn ensure_yjs_room_connected(&self) {
+        if *lock_recover(&self.stopped) || self.needs_restart() {
+            return;
+        }
+        let room_stop = {
+            let mut slot = lock_recover(&self.yjs_room_stop);
+            if slot.is_some() {
+                return;
+            }
+            let stop = Arc::new(Notify::new());
+            *slot = Some(Arc::clone(&stop));
+            stop
+        };
+        tracing::debug!("[sync:{}] activating live Yjs room WS", self.project_id);
+        self.client.spawn_yjs_room_client(
+            self.project_id.clone(),
+            self.client_id.clone(),
+            Arc::clone(&self.doc),
+            ORIGIN_REMOTE,
+            Arc::clone(&self.yjs_room_active),
+            Arc::clone(&self.generation),
+            Arc::clone(&self.generation_stale),
+            Arc::clone(&self.server_behind),
+            room_stop,
+        );
+    }
+
+    /// Disconnect the binary `/api/yjs/<project_id>` room WebSocket (when the
+    /// project parks or stops) so the server's `YDocRoomManager` can evict the
+    /// idle `Y.Doc` room from RAM.
+    fn disconnect_yjs_room(&self) {
+        let room_stop = lock_recover(&self.yjs_room_stop).take();
+        if let Some(stop) = room_stop {
+            tracing::debug!("[sync:{}] disconnecting idle Yjs room WS", self.project_id);
+            stop.notify_waiters();
+            self.yjs_room_active.store(false, Ordering::Relaxed);
+        }
+    }
+
     /// F5: true when the project has seen no doc activity for `PARK_AFTER_MS`.
-    /// A parked project's presence + runtime-status loops pause and its yjs
-    /// poll drops to `PARK_POLL_MS`; the update observer bumps `last_activity`
-    /// on any change, so the loops un-park on their next tick.
+    /// A parked project's presence + runtime-status loops pause, its live Yjs
+    /// room disconnects, and its yjs poll drops to `PARK_POLL_MS`; the update
+    /// observer bumps `last_activity` on any change, so the loops un-park on
+    /// their next tick.
     fn is_parked(&self) -> bool {
         let last = self.last_activity.load(Ordering::Relaxed);
         epoch_ms().saturating_sub(last) > PARK_AFTER_MS
@@ -1166,6 +1297,7 @@ impl SyncEngine {
 
     fn mark_generation_stale(&self) {
         if !self.generation_stale.swap(true, Ordering::Relaxed) {
+            self.disconnect_yjs_room();
             self.yjs_room_active.store(false, Ordering::Relaxed);
             info!(
                 "[sync:{}] the project's history was reset on the server; \

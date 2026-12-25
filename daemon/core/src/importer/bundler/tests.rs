@@ -1116,7 +1116,7 @@ mod tests {
         // disk has already resolved these, and a hand-typed pin here could
         // only be a stale default — styled-components sat a major behind for
         // three years with nothing watching.
-        for spec in REACT_DROPPED_EXTERNALS {
+        for spec in react_dropped_externals() {
             assert!(
                 !externals.iter().any(|e| e == spec),
                 "{spec} should be inlined from the repo, not externalised",
@@ -1143,13 +1143,19 @@ mod tests {
         // The two lists must not overlap, or the dropped-specifier message
         // would fire for a package we still supply. `check-peer-parity`
         // asserts the other half — that together they cover every
-        // `externalSpec` in `hostPeers.ts`.
-        for spec in REACT_DROPPED_EXTERNALS {
+        // `externalSpec` in `host-peers.json`.
+        let identity = identity_externals(Framework::React);
+        for spec in react_dropped_externals() {
             assert!(
-                !REACT_IDENTITY_EXTERNALS.contains(spec),
+                !identity.iter().any(|id| id == spec),
                 "{spec} is in both lists",
             );
         }
+        assert!(!default_vue_version().is_empty());
+        assert!(!externals_without_default_export().is_empty());
+        assert!(is_locked_peer_specifier("react"));
+        assert!(is_locked_peer_specifier("react/jsx-runtime"));
+        assert!(!is_locked_peer_specifier("styled-components"));
     }
 
     #[test]

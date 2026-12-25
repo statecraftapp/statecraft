@@ -1,0 +1,254 @@
+{
+  "reactVersion": "18.3.1",
+  "defaultVueVersion": "3.5.47",
+  "peers": {
+    "react": [
+      {
+        "specifier": "react",
+        "importmapUrl": "/vendor/react@18.3.1/index.js",
+        "externalSpec": "react",
+        "locked": true,
+        "workerResolver": "pinned-react",
+        "subpathEntries": {
+          "react/jsx-dev-runtime": "/vendor/react@18.3.1/jsx-dev-runtime.js"
+        },
+        "lockedPrefixes": ["react/"]
+      },
+      {
+        "specifier": "react-dom",
+        "importmapUrl": "/vendor/react-dom@18.3.1/index.js",
+        "externalSpec": "react-dom",
+        "locked": true,
+        "workerResolver": "worker-node",
+        "subpathEntries": {
+          "react-dom/client": "/vendor/react-dom@18.3.1/client.js"
+        },
+        "lockedPrefixes": ["react-dom/"]
+      },
+      {
+        "specifier": "react-dom/client",
+        "importmapUrl": null,
+        "externalSpec": null,
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "react/jsx-runtime",
+        "importmapUrl": "/vendor/react@18.3.1/jsx-runtime.js",
+        "externalSpec": "react/jsx-runtime",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "scheduler",
+        "importmapUrl": null,
+        "externalSpec": null,
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@emotion/react",
+        "importmapUrl": "/vendor/@emotion/react@11.14.0/index.js",
+        "externalSpec": "@emotion/react",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@emotion/styled",
+        "importmapUrl": "/vendor/@emotion/styled@11.14.0/index.js",
+        "externalSpec": "@emotion/styled",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@emotion/cache",
+        "importmapUrl": "/vendor/@emotion/cache@11.14.0/index.js",
+        "externalSpec": "@emotion/cache",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@ant-design/cssinjs",
+        "importmapUrl": "/vendor/@ant-design/cssinjs@1.21.1/index.js",
+        "externalSpec": "@ant-design/cssinjs",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@ant-design/colors",
+        "importmapUrl": "/vendor/@ant-design/colors@6.0.0/index.js",
+        "externalSpec": null,
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@ant-design/fast-color",
+        "importmapUrl": "/vendor/@ant-design/fast-color@2.0.6/index.js",
+        "externalSpec": null,
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@rc-component/qrcode",
+        "importmapUrl": "/vendor/@rc-component/qrcode@1.0.0/index.js",
+        "externalSpec": null,
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@griffel/react",
+        "importmapUrl": "/vendor/@griffel/react@1.5.27/index.js",
+        "externalSpec": "@griffel/react",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "class-variance-authority",
+        "importmapUrl": "/vendor/class-variance-authority@0.7.1/index.js",
+        "externalSpec": "class-variance-authority",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "clsx",
+        "importmapUrl": "/vendor/clsx@2.1.1/index.js",
+        "externalSpec": "clsx",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "tailwind-merge",
+        "importmapUrl": "/vendor/tailwind-merge@3.5.0/index.js",
+        "externalSpec": "tailwind-merge",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@radix-ui/react-slot",
+        "importmapUrl": "/vendor/@radix-ui/react-slot@1.2.4/index.js",
+        "externalSpec": "@radix-ui/react-slot",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "styled-components",
+        "importmapUrl": "/vendor/styled-components@5.3.11/index.js",
+        "externalSpec": "styled-components",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "styletron-react",
+        "importmapUrl": "/vendor/styletron-react@6.1.1/index.js",
+        "externalSpec": "styletron-react",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "styletron-engine-atomic",
+        "importmapUrl": "/vendor/styletron-engine-atomic@1.5.0/index.js",
+        "externalSpec": "styletron-engine-atomic",
+        "locked": false,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "react-router-dom",
+        "importmapUrl": "/vendor/react-router-dom@7.18.7/index.js",
+        "externalSpec": "react-router-dom",
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "wouter",
+        "importmapUrl": "/vendor/wouter@3.5.0/index.js",
+        "externalSpec": "wouter",
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "wouter/memory-location",
+        "importmapUrl": "/vendor/wouter@3.5.0/memory-location.js",
+        "externalSpec": "wouter/memory-location",
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@tanstack/react-router",
+        "importmapUrl": "/vendor/@tanstack/react-router@1.168.21/index.js",
+        "externalSpec": "@tanstack/react-router",
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "next/link",
+        "importmapUrl": "/canvas-shims/next-link.js",
+        "externalSpec": "next/link",
+        "locked": true,
+        "workerResolver": "shim"
+      },
+      {
+        "specifier": "next/navigation",
+        "importmapUrl": "/canvas-shims/next-navigation.js",
+        "externalSpec": "next/navigation",
+        "locked": true,
+        "workerResolver": "shim"
+      },
+      {
+        "specifier": "next/router",
+        "importmapUrl": "/canvas-shims/next-router.js",
+        "externalSpec": "next/router",
+        "locked": true,
+        "workerResolver": "shim"
+      }
+    ],
+    "vue": [
+      {
+        "specifier": "vue",
+        "importmapUrl": "/vendor/vue@3.5.47/index.js",
+        "externalSpec": "vue",
+        "locked": true,
+        "workerResolver": "pinned-vue"
+      },
+      {
+        "specifier": "@vue/shared",
+        "importmapUrl": "/vendor/@vue/shared@3.5.47/index.js",
+        "externalSpec": "@vue/shared",
+        "locked": true,
+        "workerResolver": "worker-node"
+      },
+      {
+        "specifier": "@vue/runtime-core",
+        "importmapUrl": "/vendor/vue@3.5.47/index.js",
+        "externalSpec": "@vue/runtime-core",
+        "locked": true,
+        "workerResolver": "pinned-vue"
+      },
+      {
+        "specifier": "@vue/runtime-dom",
+        "importmapUrl": "/vendor/vue@3.5.47/index.js",
+        "externalSpec": "@vue/runtime-dom",
+        "locked": true,
+        "workerResolver": "pinned-vue"
+      }
+    ]
+  },
+  "externalsWithoutDefaultExport": [
+    "vue",
+    "@vue/shared",
+    "@vue/runtime-core",
+    "@vue/runtime-dom",
+    "next/navigation",
+    "@ant-design/cssinjs",
+    "class-variance-authority",
+    "tailwind-merge",
+    "@radix-ui/react-slot",
+    "@emotion/react",
+    "@griffel/react",
+    "styletron-react",
+    "styletron-engine-atomic",
+    "react-router-dom",
+    "wouter",
+    "wouter/memory-location",
+    "@tanstack/react-router"
+  ]
+}

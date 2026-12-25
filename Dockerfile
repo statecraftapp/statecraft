@@ -30,8 +30,9 @@ COPY --from=bundle /src/daemon/core/src/bundle_load_check_embedded/bundle_load_c
 COPY --from=bundle /src/daemon/core/src/render_check_embedded/render_check.mjs daemon/core/src/render_check_embedded/render_check.mjs
 COPY --from=bundle /src/daemon/core/src/state_validator_embedded/state_validator.mjs daemon/core/src/state_validator_embedded/state_validator.mjs
 COPY --from=bundle /src/daemon/core/src/validator_embedded/validator.mjs daemon/core/src/validator_embedded/validator.mjs
-# The CLI compiles in three files from outside daemon/.
+# The CLI compiles in four files from outside daemon/.
 COPY src/utils/tailwind/utilitySurface.json src/utils/tailwind/utilitySurface.json
+COPY src/adapters/host-peers.json src/adapters/host-peers.json
 COPY scripts/validate-ds-loader.mjs scripts/validate-ds-loader.mjs
 COPY services/journey-worker/src/componentImport/componentExtensions.json services/journey-worker/src/componentImport/componentExtensions.json
 RUN cd daemon \

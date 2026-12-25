@@ -5,6 +5,7 @@
 //! wakeups over `WS /api/sync`.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -598,6 +599,9 @@ impl BackendHttpClient {
     /// Reconnects automatically with exponential backoff on disconnects,
     /// refreshes expired JWTs via [`Self::refresh_tokens`], and exits cleanly
     /// as soon as `stop.notify_waiters()` fires.
+    ///
+    /// Prefer [`SyncWsMultiplexer`] when multiple engines share the same server
+    /// session so all subscriptions multiplex over a single `/api/sync` socket.
     pub fn spawn_query_wake_listener(
         &self,
         subs: Vec<QueryWakeSubscription>,
@@ -606,256 +610,15 @@ impl BackendHttpClient {
         if subs.is_empty() {
             return;
         }
-        let Some(ws_url) = ws_sync_url(&self.base_url) else {
-            return;
-        };
-        let client = self.clone();
+        let mux = SyncWsMultiplexer::start(self.clone(), None);
+        let handles: Vec<SyncSubHandle> = subs
+            .into_iter()
+            .map(|sub| mux.subscribe(sub.path, sub.args, sub.wake))
+            .collect();
         tokio::spawn(async move {
-            let stop_fut = stop.notified();
-            tokio::pin!(stop_fut);
-
-            let mut backoff_ms: u64 = 1_000;
-            let mut has_connected_before = false;
-
-            loop {
-                if client.has_refresh_token()
-                    && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
-                {
-                    if let Err(err) = client.refresh_tokens().await {
-                        if is_session_gone(&err) {
-                            tracing::debug!("[ws-sync] session gone; stopping wake listener");
-                            return;
-                        }
-                    }
-                }
-
-                let connect_res = tokio::select! {
-                    _ = &mut stop_fut => return,
-                    res = tokio::time::timeout(Duration::from_secs(10), connect_async(&ws_url)) => res,
-                };
-
-                let mut ws = match connect_res {
-                    Ok(Ok((stream, _resp))) => stream,
-                    Ok(Err(err)) => {
-                        tracing::debug!("[ws-sync] connect {ws_url} failed: {err:#}");
-                        tokio::select! {
-                            _ = &mut stop_fut => return,
-                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                        }
-                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
-                        continue;
-                    }
-                    Err(_) => {
-                        tracing::debug!("[ws-sync] connect {ws_url} timed out");
-                        tokio::select! {
-                            _ = &mut stop_fut => return,
-                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                        }
-                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
-                        continue;
-                    }
-                };
-
-                // Authenticate if this client holds a bearer JWT.
-                let mut auth_ok = true;
-                let current_token = lock_recover(&client.token).clone();
-                if let Some(tok) = current_token {
-                    let auth_msg = json!({
-                        "type": "auth",
-                        "token": tok,
-                        "reqId": 1,
-                    });
-                    if ws
-                        .send(Message::Text(auth_msg.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        auth_ok = false;
-                    } else {
-                        match wait_for_ws_auth_reply(&mut ws, &mut stop_fut).await {
-                            WsAuthOutcome::Stopped => return,
-                            WsAuthOutcome::Ack => {}
-                            WsAuthOutcome::Rejected => {
-                                if client.has_refresh_token() {
-                                    match client.refresh_tokens().await {
-                                        Ok(fresh) => {
-                                            let retry_msg = json!({
-                                                "type": "auth",
-                                                "token": fresh.token,
-                                                "reqId": 2,
-                                            });
-                                            if ws
-                                                .send(Message::Text(retry_msg.to_string().into()))
-                                                .await
-                                                .is_ok()
-                                            {
-                                                match wait_for_ws_auth_reply(&mut ws, &mut stop_fut)
-                                                    .await
-                                                {
-                                                    WsAuthOutcome::Stopped => return,
-                                                    WsAuthOutcome::Ack => {}
-                                                    WsAuthOutcome::Rejected
-                                                    | WsAuthOutcome::Reset
-                                                    | WsAuthOutcome::Disconnected => {
-                                                        auth_ok = false;
-                                                    }
-                                                }
-                                            } else {
-                                                auth_ok = false;
-                                            }
-                                        }
-                                        Err(err) if is_session_gone(&err) => {
-                                            tracing::debug!(
-                                                "[ws-sync] session gone on authError; stopping"
-                                            );
-                                            return;
-                                        }
-                                        Err(_) => {
-                                            auth_ok = false;
-                                        }
-                                    }
-                                } else {
-                                    auth_ok = false;
-                                }
-                            }
-                            WsAuthOutcome::Disconnected | WsAuthOutcome::Reset => {
-                                auth_ok = false;
-                            }
-                        }
-                    }
-                }
-
-                if !auth_ok {
-                    tokio::select! {
-                        _ = &mut stop_fut => return,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                    }
-                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
-                    continue;
-                }
-
-                // Register each subscription id (1-based) on the multiplexed socket.
-                let mut sub_state: HashMap<u64, (bool, bool, Arc<Notify>)> =
-                    HashMap::with_capacity(subs.len());
-                let mut send_failed = false;
-                for (idx, sub) in subs.iter().enumerate() {
-                    let sub_id = (idx + 1) as u64;
-                    let has_since_arg = sub.args.get("since").is_some();
-                    sub_state.insert(sub_id, (false, has_since_arg, Arc::clone(&sub.wake)));
-                    let frame = json!({
-                        "type": "sub",
-                        "id": sub_id,
-                        "path": sub.path,
-                        "args": sub.args,
-                    });
-                    if ws
-                        .send(Message::Text(frame.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        send_failed = true;
-                        break;
-                    }
-                }
-
-                if send_failed {
-                    tokio::select! {
-                        _ = &mut stop_fut => return,
-                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                    }
-                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
-                    continue;
-                }
-
-                // Connection and subscription handshake succeeded.
-                backoff_ms = 1_000;
-                let is_reconnect = has_connected_before;
-                has_connected_before = true;
-
-                let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
-                ping_interval.tick().await; // consume immediate tick
-
-                loop {
-                    tokio::select! {
-                        _ = &mut stop_fut => {
-                            let _ = ws.close(None).await;
-                            return;
-                        }
-                        _ = ping_interval.tick() => {
-                            if client.has_refresh_token()
-                                && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
-                            {
-                                if let Ok(fresh) = client.refresh_tokens().await {
-                                    let reauth = json!({
-                                        "type": "auth",
-                                        "token": fresh.token,
-                                    });
-                                    let _ = ws.send(Message::Text(reauth.to_string().into())).await;
-                                }
-                            }
-                            let ping = json!({ "type": "ping" });
-                            if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        maybe_msg = ws.next() => {
-                            match maybe_msg {
-                                Some(Ok(Message::Text(txt))) => {
-                                    let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) else {
-                                        continue;
-                                    };
-                                    match v.get("type").and_then(Value::as_str) {
-                                        Some("batch") => {
-                                            if let Some(updates) = v.get("updates").and_then(Value::as_array) {
-                                                for item in updates {
-                                                    let Some(id) = item.get("id").and_then(Value::as_u64) else {
-                                                        continue;
-                                                    };
-                                                    let Some((seen_initial, has_since_arg, wake)) = sub_state.get_mut(&id) else {
-                                                        continue;
-                                                    };
-                                                    if !*seen_initial {
-                                                        *seen_initial = true;
-                                                        let non_empty_since_delta = *has_since_arg
-                                                            && item
-                                                                .get("value")
-                                                                .and_then(Value::as_array)
-                                                                .is_some_and(|arr| !arr.is_empty());
-                                                        if is_reconnect || non_empty_since_delta {
-                                                            wake.notify_one();
-                                                        }
-                                                    } else {
-                                                        wake.notify_one();
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Some("authError") => {
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                Some(Ok(Message::Ping(payload))) => {
-                                    if ws.send(Message::Pong(payload)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                                    break;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-
-                tokio::select! {
-                    _ = &mut stop_fut => return,
-                    _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
-                }
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
-            }
+            stop.notified().await;
+            drop(handles);
+            mux.stop();
         });
     }
 
@@ -4229,6 +3992,476 @@ pub struct QueryWakeSubscription {
     pub wake: Arc<Notify>,
 }
 
+/// Callback invoked when the multiplexed `/api/sync` WebSocket discovers
+/// that the server permanently ended the session ([`SessionGone`]).
+pub type SessionGoneFn = Arc<dyn Fn() + Send + Sync>;
+
+struct SubEntry {
+    path: String,
+    args: Value,
+    wake: Arc<Notify>,
+    has_since_arg: bool,
+    seen_initial: bool,
+    wake_on_initial: bool,
+}
+
+enum MuxCommand {
+    Subscribe {
+        id: u64,
+        path: String,
+        args: Value,
+    },
+    Unsubscribe {
+        id: u64,
+    },
+}
+
+/// RAII handle for a subscription registered on a [`SyncWsMultiplexer`].
+///
+/// Dropping the handle removes the entry from the multiplexer registry and
+/// enqueues an `unsub` frame over the shared `/api/sync` socket so stopped
+/// engines never leak server-side subscriptions.
+pub struct SyncSubHandle {
+    id: u64,
+    subs: Arc<Mutex<HashMap<u64, SubEntry>>>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<MuxCommand>,
+}
+
+impl Drop for SyncSubHandle {
+    fn drop(&mut self) {
+        lock_recover(&self.subs).remove(&self.id);
+        let _ = self.cmd_tx.send(MuxCommand::Unsubscribe { id: self.id });
+    }
+}
+
+/// Multiplexed `/api/sync` WebSocket client shared across all project and
+/// workspace engines for one server session.
+///
+/// Maintains a single persistent `WS /api/sync` connection, assigns monotonic
+/// `u64` subscription IDs, dynamically sends `sub` / `unsub` frames as engines
+/// come and go, re-registers all active subscriptions on reconnect (preserving
+/// `is_reconnect` wakeup semantics), refreshes expiring JWTs in-place, and
+/// surfaces [`SessionGone`] via `on_session_gone`.
+pub struct SyncWsMultiplexer {
+    next_sub_id: AtomicU64,
+    subs: Arc<Mutex<HashMap<u64, SubEntry>>>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<MuxCommand>,
+    stopped: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+}
+
+impl SyncWsMultiplexer {
+    pub fn start(
+        client: BackendHttpClient,
+        on_session_gone: Option<SessionGoneFn>,
+    ) -> Arc<Self> {
+        let subs: Arc<Mutex<HashMap<u64, SubEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<MuxCommand>();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop_notify = Arc::new(Notify::new());
+
+        if let Some(ws_url) = ws_sync_url(&client.base_url) {
+            let subs_bg = Arc::clone(&subs);
+            let stopped_bg = Arc::clone(&stopped);
+            let stop_notify_bg = Arc::clone(&stop_notify);
+            tokio::spawn(async move {
+                let stop_fut = stop_notify_bg.notified();
+                tokio::pin!(stop_fut);
+                stop_fut.as_mut().enable();
+                if stopped_bg.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                let notify_session_gone = || {
+                    if let Some(cb) = &on_session_gone {
+                        cb();
+                    }
+                };
+
+                let mut backoff_ms: u64 = 1_000;
+                let mut has_connected_before = false;
+
+                loop {
+                    if stopped_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
+
+                    if client.has_refresh_token()
+                        && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
+                    {
+                        if let Err(err) = client.refresh_tokens().await {
+                            if is_session_gone(&err) {
+                                tracing::debug!("[ws-mux] session gone; stopping multiplexer");
+                                notify_session_gone();
+                                return;
+                            }
+                        }
+                    }
+
+                    let connect_res = tokio::select! {
+                        _ = &mut stop_fut => return,
+                        res = tokio::time::timeout(Duration::from_secs(10), connect_async(&ws_url)) => res,
+                    };
+
+                    let mut ws = match connect_res {
+                        Ok(Ok((stream, _resp))) => stream,
+                        Ok(Err(err)) => {
+                            tracing::debug!("[ws-mux] connect {ws_url} failed: {err:#}");
+                            tokio::select! {
+                                _ = &mut stop_fut => return,
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            }
+                            backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                            continue;
+                        }
+                        Err(_) => {
+                            tracing::debug!("[ws-mux] connect {ws_url} timed out");
+                            tokio::select! {
+                                _ = &mut stop_fut => return,
+                                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                            }
+                            backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                            continue;
+                        }
+                    };
+
+                    // Authenticate if this client holds a bearer JWT.
+                    let mut auth_ok = true;
+                    let current_token = lock_recover(&client.token).clone();
+                    if let Some(tok) = current_token {
+                        let auth_msg = json!({
+                            "type": "auth",
+                            "token": tok,
+                            "reqId": 1,
+                        });
+                        if ws
+                            .send(Message::Text(auth_msg.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            auth_ok = false;
+                        } else {
+                            match wait_for_ws_auth_reply(&mut ws, &mut stop_fut).await {
+                                WsAuthOutcome::Stopped => return,
+                                WsAuthOutcome::Ack => {}
+                                WsAuthOutcome::Rejected => {
+                                    if client.has_refresh_token() {
+                                        match client.refresh_tokens().await {
+                                            Ok(fresh) => {
+                                                let retry_msg = json!({
+                                                    "type": "auth",
+                                                    "token": fresh.token,
+                                                    "reqId": 2,
+                                                });
+                                                if ws
+                                                    .send(Message::Text(retry_msg.to_string().into()))
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    match wait_for_ws_auth_reply(
+                                                        &mut ws,
+                                                        &mut stop_fut,
+                                                    )
+                                                    .await
+                                                    {
+                                                        WsAuthOutcome::Stopped => return,
+                                                        WsAuthOutcome::Ack => {}
+                                                        WsAuthOutcome::Rejected
+                                                        | WsAuthOutcome::Reset
+                                                        | WsAuthOutcome::Disconnected => {
+                                                            auth_ok = false;
+                                                        }
+                                                    }
+                                                } else {
+                                                    auth_ok = false;
+                                                }
+                                            }
+                                            Err(err) if is_session_gone(&err) => {
+                                                tracing::debug!(
+                                                    "[ws-mux] session gone on authError; stopping"
+                                                );
+                                                notify_session_gone();
+                                                return;
+                                            }
+                                            Err(_) => {
+                                                auth_ok = false;
+                                            }
+                                        }
+                                    } else {
+                                        auth_ok = false;
+                                    }
+                                }
+                                WsAuthOutcome::Disconnected | WsAuthOutcome::Reset => {
+                                    auth_ok = false;
+                                }
+                            }
+                        }
+                    }
+
+                    if !auth_ok {
+                        tokio::select! {
+                            _ = &mut stop_fut => return,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                        continue;
+                    }
+
+                    // Drain commands queued while disconnected; `subs_bg` is authoritative
+                    // for all currently-active subscriptions.
+                    while cmd_rx.try_recv().is_ok() {}
+
+                    let is_reconnect = has_connected_before;
+                    let initial_subs: Vec<(u64, String, Value)> = {
+                        let mut guard = lock_recover(&subs_bg);
+                        let mut list: Vec<(u64, String, Value)> = Vec::with_capacity(guard.len());
+                        for (&id, entry) in guard.iter_mut() {
+                            entry.seen_initial = false;
+                            if is_reconnect {
+                                entry.wake_on_initial = true;
+                            }
+                            list.push((id, entry.path.clone(), entry.args.clone()));
+                        }
+                        list.sort_by_key(|(id, _, _)| *id);
+                        list
+                    };
+
+                    let mut sent_ids: HashSet<u64> = HashSet::with_capacity(initial_subs.len());
+                    let mut send_failed = false;
+                    for (id, path, args) in initial_subs {
+                        let frame = json!({
+                            "type": "sub",
+                            "id": id,
+                            "path": path,
+                            "args": args,
+                        });
+                        if ws
+                            .send(Message::Text(frame.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            send_failed = true;
+                            break;
+                        }
+                        sent_ids.insert(id);
+                    }
+
+                    if send_failed {
+                        tokio::select! {
+                            _ = &mut stop_fut => return,
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                        continue;
+                    }
+
+                    // Connection and subscription handshake succeeded.
+                    backoff_ms = 1_000;
+                    has_connected_before = true;
+
+                    let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
+                    ping_interval.tick().await; // consume immediate tick
+
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_fut => {
+                                let _ = ws.close(None).await;
+                                return;
+                            }
+                            maybe_cmd = cmd_rx.recv() => {
+                                match maybe_cmd {
+                                    Some(MuxCommand::Subscribe { id, path, args }) => {
+                                        if sent_ids.contains(&id) {
+                                            continue;
+                                        }
+                                        if !lock_recover(&subs_bg).contains_key(&id) {
+                                            continue;
+                                        }
+                                        let frame = json!({
+                                            "type": "sub",
+                                            "id": id,
+                                            "path": path,
+                                            "args": args,
+                                        });
+                                        if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                            break;
+                                        }
+                                        sent_ids.insert(id);
+                                    }
+                                    Some(MuxCommand::Unsubscribe { id }) => {
+                                        if sent_ids.remove(&id) {
+                                            let frame = json!({
+                                                "type": "unsub",
+                                                "id": id,
+                                            });
+                                            if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        let _ = ws.close(None).await;
+                                        return;
+                                    }
+                                }
+                            }
+                            _ = ping_interval.tick() => {
+                                if client.has_refresh_token()
+                                    && client.jwt_needs_refresh(PROACTIVE_REFRESH_BUFFER)
+                                {
+                                    match client.refresh_tokens().await {
+                                        Ok(fresh) => {
+                                            let reauth = json!({
+                                                "type": "auth",
+                                                "token": fresh.token,
+                                            });
+                                            if ws.send(Message::Text(reauth.to_string().into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Err(err) if is_session_gone(&err) => {
+                                            tracing::debug!(
+                                                "[ws-mux] session gone on proactive refresh; stopping"
+                                            );
+                                            notify_session_gone();
+                                            let _ = ws.close(None).await;
+                                            return;
+                                        }
+                                        Err(err) => {
+                                            tracing::debug!(
+                                                "[ws-mux] proactive refresh failed: {err:#}"
+                                            );
+                                        }
+                                    }
+                                }
+                                let ping = json!({ "type": "ping" });
+                                if ws.send(Message::Text(ping.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            maybe_msg = ws.next() => {
+                                match maybe_msg {
+                                    Some(Ok(Message::Text(txt))) => {
+                                        let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) else {
+                                            continue;
+                                        };
+                                        match v.get("type").and_then(Value::as_str) {
+                                            Some("batch") => {
+                                                if let Some(updates) = v.get("updates").and_then(Value::as_array) {
+                                                    let wakes: Vec<Arc<Notify>> = {
+                                                        let mut guard = lock_recover(&subs_bg);
+                                                        let mut to_wake = Vec::new();
+                                                        for item in updates {
+                                                            let Some(id) = item.get("id").and_then(Value::as_u64) else {
+                                                                continue;
+                                                            };
+                                                            let Some(entry) = guard.get_mut(&id) else {
+                                                                continue;
+                                                            };
+                                                            if !entry.seen_initial {
+                                                                entry.seen_initial = true;
+                                                                let non_empty_since_delta = entry.has_since_arg
+                                                                    && item
+                                                                        .get("value")
+                                                                        .and_then(Value::as_array)
+                                                                        .is_some_and(|arr| !arr.is_empty());
+                                                                if entry.wake_on_initial || non_empty_since_delta {
+                                                                    entry.wake_on_initial = false;
+                                                                    to_wake.push(Arc::clone(&entry.wake));
+                                                                }
+                                                            } else {
+                                                                to_wake.push(Arc::clone(&entry.wake));
+                                                            }
+                                                        }
+                                                        to_wake
+                                                    };
+                                                    for wake in wakes {
+                                                        wake.notify_one();
+                                                    }
+                                                }
+                                            }
+                                            Some("authError") => {
+                                                break;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    Some(Ok(Message::Ping(payload))) => {
+                                        if ws.send(Message::Pong(payload)).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+
+                    tokio::select! {
+                        _ = &mut stop_fut => return,
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                }
+            });
+        }
+
+        Arc::new(Self {
+            next_sub_id: AtomicU64::new(1),
+            subs,
+            cmd_tx,
+            stopped,
+            stop_notify,
+        })
+    }
+
+    /// Register a reactive query subscription on the shared `/api/sync` socket.
+    /// Dropping the returned [`SyncSubHandle`] automatically sends `unsub` and
+    /// removes the subscription from the registry.
+    pub fn subscribe(
+        &self,
+        path: impl Into<String>,
+        args: Value,
+        wake: Arc<Notify>,
+    ) -> SyncSubHandle {
+        let id = self.next_sub_id.fetch_add(1, Ordering::Relaxed);
+        let path = path.into();
+        let has_since_arg = args.get("since").is_some();
+        lock_recover(&self.subs).insert(
+            id,
+            SubEntry {
+                path: path.clone(),
+                args: args.clone(),
+                wake,
+                has_since_arg,
+                seen_initial: false,
+                wake_on_initial: false,
+            },
+        );
+        let _ = self.cmd_tx.send(MuxCommand::Subscribe { id, path, args });
+        SyncSubHandle {
+            id,
+            subs: Arc::clone(&self.subs),
+            cmd_tx: self.cmd_tx.clone(),
+        }
+    }
+
+    /// Close the shared WebSocket and terminate the background task.
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.stop_notify.notify_waiters();
+    }
+}
+
+impl Drop for SyncWsMultiplexer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 enum WsAuthOutcome {
     Ack,
     Rejected,
@@ -5064,6 +5297,203 @@ mod tests {
         assert_eq!(states, vec!["react-initial-1".to_string()]);
 
         stop.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn sync_ws_multiplexer_shares_one_socket_and_unsubs_on_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let (unsub_tx, unsub_rx) = tokio::sync::oneshot::channel::<u64>();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+            // 1. Auth handshake
+            let auth_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let auth_val: Value = serde_json::from_str(&auth_txt).unwrap();
+            assert_eq!(auth_val["type"], "auth");
+            ws.send(Message::Text(
+                json!({ "type": "authAck", "ok": true, "reqId": 1 })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. Receive sub 1 (registered before/during connect)
+            let sub1_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let sub1: Value = serde_json::from_str(&sub1_txt).unwrap();
+            assert_eq!(sub1["type"], "sub");
+            assert_eq!(sub1["id"], 1);
+            assert_eq!(sub1["path"], "yjsUpdates:latestWatermarkForProject");
+
+            // Baseline for sub 1
+            ws.send(Message::Text(
+                json!({
+                    "type": "batch",
+                    "updates": [{ "id": 1, "status": "success", "value": { "ts": 1 } }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. Receive dynamically added sub 2 over the SAME socket
+            let sub2_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let sub2: Value = serde_json::from_str(&sub2_txt).unwrap();
+            assert_eq!(sub2["type"], "sub");
+            assert_eq!(sub2["id"], 2);
+            assert_eq!(sub2["path"], "designSystems:listMetaForWorkspace");
+
+            // Baseline + update for sub 2
+            ws.send(Message::Text(
+                json!({
+                    "type": "batch",
+                    "updates": [{ "id": 2, "status": "success", "value": [] }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "type": "batch",
+                    "updates": [{ "id": 2, "status": "success", "value": [{ "_id": "ds1" }] }]
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 4. Expect unsub for sub 1 when its RAII SyncSubHandle is dropped
+            let unsub_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let unsub_val: Value = serde_json::from_str(&unsub_txt).unwrap();
+            assert_eq!(unsub_val["type"], "unsub");
+            let _ = unsub_tx.send(unsub_val["id"].as_u64().unwrap());
+
+            let _ = ws.next().await;
+        });
+
+        let client = BackendHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
+        let mux = SyncWsMultiplexer::start(client, None);
+
+        let wake1 = Arc::new(Notify::new());
+        let handle1 = mux.subscribe(
+            "yjsUpdates:latestWatermarkForProject",
+            json!({ "projectId": "p1" }),
+            Arc::clone(&wake1),
+        );
+
+        // Give sub 1 a moment to register, then dynamically add sub 2 on the same socket
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let wake2 = Arc::new(Notify::new());
+        let _handle2 = mux.subscribe(
+            "designSystems:listMetaForWorkspace",
+            json!({ "workspaceId": "w1" }),
+            Arc::clone(&wake2),
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), wake2.notified())
+            .await
+            .expect("sub 2 must wake on invalidation batch");
+
+        // Drop handle1 -> must send `unsub` with id 1
+        drop(handle1);
+        let unsubbed_id = tokio::time::timeout(Duration::from_secs(2), unsub_rx)
+            .await
+            .expect("unsub frame must arrive")
+            .unwrap();
+        assert_eq!(unsubbed_id, 1);
+
+        mux.stop();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn sync_ws_multiplexer_reregisters_active_subs_on_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            // Connection #1: auth, accept sub 1, send baseline, then drop socket
+            {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let _ = ws.next().await.unwrap().unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "authAck", "ok": true, "reqId": 1 })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let sub_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let sub_val: Value = serde_json::from_str(&sub_txt).unwrap();
+                assert_eq!(sub_val["type"], "sub");
+                assert_eq!(sub_val["id"], 1);
+                ws.send(Message::Text(
+                    json!({
+                        "type": "batch",
+                        "updates": [{ "id": 1, "status": "success", "value": { "ts": 1 } }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.close(None).await;
+            }
+
+            // Connection #2: expect reconnect auth + re-registered sub 1; baseline MUST wake
+            {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let _ = ws.next().await.unwrap().unwrap();
+                ws.send(Message::Text(
+                    json!({ "type": "authAck", "ok": true, "reqId": 1 })
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+                let sub_txt = ws.next().await.unwrap().unwrap().into_text().unwrap();
+                let sub_val: Value = serde_json::from_str(&sub_txt).unwrap();
+                assert_eq!(sub_val["type"], "sub");
+                assert_eq!(sub_val["id"], 1);
+                ws.send(Message::Text(
+                    json!({
+                        "type": "batch",
+                        "updates": [{ "id": 1, "status": "success", "value": { "ts": 2 } }]
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+                let _ = ws.next().await;
+            }
+        });
+
+        let client = BackendHttpClient::new(format!("http://{addr}")).with_token("test-jwt");
+        let mux = SyncWsMultiplexer::start(client, None);
+        let wake = Arc::new(Notify::new());
+        let _handle = mux.subscribe(
+            "yjsUpdates:latestWatermarkForProject",
+            json!({ "projectId": "p1" }),
+            Arc::clone(&wake),
+        );
+
+        // Wait for reconnect + baseline wakeup (1s initial reconnect backoff)
+        tokio::time::timeout(Duration::from_secs(4), wake.notified())
+            .await
+            .expect("reconnect baseline must wake subscriber");
+
+        mux.stop();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 }

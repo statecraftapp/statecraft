@@ -19,14 +19,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::agent_docs::{
     claude_md_pointer, fetch_sync_root_agents_md, workspace_agents_md, write_if_changed, DsSummary,
     ProjectDocSummary, WorkspaceSummary,
 };
 use crate::auth::{self, StoredAuth};
-use crate::backend_client::{BackendHttpClient, ProjectState, ProjectSummary};
+use crate::backend_client::{BackendHttpClient, ProjectState, ProjectSummary, SyncWsMultiplexer};
 use crate::daemon_status;
 use crate::folder_links::{FolderLinks, Live, Removal, Unlisted, Wanted};
 use crate::folder_removal::{self, Removed};
@@ -177,6 +177,11 @@ pub struct SyncDaemon {
     /// The claim on the sync folder itself, and which folder it is.
     folder_lock: std::sync::Mutex<Option<(PathBuf, Option<crate::sync_lock::SyncLock>)>>,
     hooks: OnceLock<SyncHooks>,
+    /// Set by `SyncWsMultiplexer` when the server permanently terminates the
+    /// session (`SessionGone`) so `run_discovery_loop` triggers
+    /// `mark_auth_expired()` immediately.
+    session_gone_flag: Arc<AtomicBool>,
+    session_gone_notify: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -257,6 +262,19 @@ struct Inner {
     /// otherwise tear down and rebuild every engine on every discovery tick. A floor
     /// turns that from a wedged daemon into a slow one.
     last_folder_switch: Option<Instant>,
+    /// Reusable HTTP client across discovery ticks (and cloned into newly
+    /// started engines) so `reqwest::Client`'s connection pool and TLS session
+    /// cache stay warm instead of being recreated every 5s. Cleared on
+    /// `set_auth`, `mark_auth_expired`, and `stop_all`.
+    http_client: Option<BackendHttpClient>,
+    /// Single multiplexed `/api/sync` WebSocket shared across all project and
+    /// workspace engines for the active server session. Torn down on
+    /// `set_auth`, `mark_auth_expired`, and `stop_all`.
+    ws_mux: Option<Arc<SyncWsMultiplexer>>,
+    /// Cached immutable `server_id` keyed by `(deployment_url, server_id)` so
+    /// discovery ticks don't re-fetch `sync:serverInfo` every 5s. Cleared on
+    /// `set_auth`, `mark_auth_expired`, and `stop_all`.
+    cached_server_id: Option<(String, String)>,
 }
 
 /// How long the root watcher may go without delivering any filesystem event
@@ -515,7 +533,13 @@ impl SyncDaemon {
         if auth.is_some() {
             g.auth_expired = false;
         }
+        self.session_gone_flag.store(false, Ordering::Relaxed);
         g.auth = auth;
+        g.http_client = None;
+        if let Some(mux) = g.ws_mux.take() {
+            mux.stop();
+        }
+        g.cached_server_id = None;
     }
 
     /// Token refresh returned 401 (refresh token itself is expired/revoked).
@@ -523,8 +547,14 @@ impl SyncDaemon {
     async fn mark_auth_expired(&self) {
         {
             let mut g = self.inner.lock().await;
+            self.session_gone_flag.store(false, Ordering::Relaxed);
             g.auth = None;
             g.auth_expired = true;
+            g.http_client = None;
+            if let Some(mux) = g.ws_mux.take() {
+                mux.stop();
+            }
+            g.cached_server_id = None;
         }
         if let Some(cb) = self.hooks().and_then(|h| h.on_auth_gone.clone()) {
             cb();
@@ -662,17 +692,24 @@ impl SyncDaemon {
         g.projects_loaded = false;
         g.startup = daemon_status::StartupPhase::default();
         g.projects_error = None;
+        let cached_client = g.http_client.take();
+        if let Some(mux) = g.ws_mux.take() {
+            mux.stop();
+        }
+        g.cached_server_id = None;
         drop(g);
 
         // Best-effort: delete the attendance rows for this install so the
         // browser's "Synced" indicator stops counting us immediately instead
         // of waiting 60s for the rows to age out.
         if let (Some(auth), Some(sid)) = (auth, session_id) {
-            let client = BackendHttpClient::new(auth.deployment_url)
-                .with_token(&auth.token)
-                .with_refresh_token(auth.refresh_token)
-                .with_persist_callback(auth::persist_refresh_callback())
-                .with_load_callback(auth::load_callback());
+            let client = cached_client.unwrap_or_else(|| {
+                BackendHttpClient::new(auth.deployment_url)
+                    .with_token(&auth.token)
+                    .with_refresh_token(auth.refresh_token)
+                    .with_persist_callback(auth::persist_refresh_callback())
+                    .with_load_callback(auth::load_callback())
+            });
             if let Err(err) = client.attendance_leave(&sid).await {
                 tracing::debug!("attendance_leave on stop_all failed: {err:#}");
             }
@@ -943,6 +980,13 @@ impl SyncDaemon {
     async fn reconcile_projects_inner(&self) -> Result<()> {
         let _guard = self.reconcile_lock.lock().await;
 
+        if self.session_gone_flag.swap(false, Ordering::Relaxed) {
+            tracing::warn!("session expired on multiplexed /api/sync WS");
+            let _ = auth::mark_expired();
+            self.mark_auth_expired().await;
+            bail!("session expired");
+        }
+
         // Snapshot what we need under the inner lock, then release it for
         // the network round-trips. `current_ws_engine_ids` is the set of
         // workspaces we already have a running ws engine for. That is not
@@ -952,17 +996,53 @@ impl SyncDaemon {
             folder,
             folder_epoch,
             auth,
+            client,
+            ws_mux,
+            cached_server_id,
             current_statuses,
             current_ws_engine_ids,
             engine_project_ids,
             engine_failures,
         ) = {
-            let g = self.inner.lock().await;
+            let mut g = self.inner.lock().await;
             let folder = g.folder.clone().context("no folder set")?;
             // Before any engine starts: never be the second writer.
             self.claim_sync_lock(&folder)?;
             let folder_epoch = g.folder_epoch;
             let auth = g.auth.clone().context("not signed in")?;
+            let client = g
+                .http_client
+                .get_or_insert_with(|| {
+                    BackendHttpClient::new(auth.deployment_url.clone())
+                        .with_token(&auth.token)
+                        .with_refresh_token(auth.refresh_token.clone())
+                        .with_persist_callback(auth::persist_refresh_callback())
+                        // Without the load callback this client has no sibling check at
+                        // all: it would POST its cached refresh token even after another
+                        // process rotated it, and this is the loop that calls
+                        // `mark_expired()` on a 401, so the one client missing it was the
+                        // one best placed to log everyone out. See issue #248.
+                        .with_load_callback(auth::load_callback())
+                })
+                .clone();
+            let ws_mux = g
+                .ws_mux
+                .get_or_insert_with(|| {
+                    let flag = Arc::clone(&self.session_gone_flag);
+                    let notify = Arc::clone(&self.session_gone_notify);
+                    SyncWsMultiplexer::start(
+                        client.clone(),
+                        Some(Arc::new(move || {
+                            flag.store(true, Ordering::Relaxed);
+                            notify.notify_waiters();
+                        })),
+                    )
+                })
+                .clone();
+            let cached_server_id = g
+                .cached_server_id
+                .as_ref()
+                .and_then(|(url, id)| (url == &auth.deployment_url).then(|| id.clone()));
             let ws_ids: HashSet<String> =
                 g.ws_engines.iter().map(|e| e.workspace_id.clone()).collect();
             // The projects that actually have a running engine. Deliberately
@@ -974,6 +1054,9 @@ impl SyncDaemon {
                 folder,
                 folder_epoch,
                 auth,
+                client,
+                ws_mux,
+                cached_server_id,
                 g.projects.clone(),
                 ws_ids,
                 engine_ids,
@@ -990,16 +1073,6 @@ impl SyncDaemon {
             );
         }
 
-        let client = BackendHttpClient::new(auth.deployment_url.clone())
-            .with_token(&auth.token)
-            .with_refresh_token(auth.refresh_token.clone())
-            .with_persist_callback(auth::persist_refresh_callback())
-            // Without the load callback this client has no sibling check at
-            // all: it would POST its cached refresh token even after another
-            // process rotated it, and this is the loop that calls
-            // `mark_expired()` on a 401, so the one client missing it was the
-            // one best placed to log everyone out. See issue #248.
-            .with_load_callback(auth::load_callback());
         // Fetch workspaces as well as projects. The workspace list is the
         // source of truth for which folders to materialise: deriving workspaces
         // from the project list alone would miss empty workspaces, leaving
@@ -1031,15 +1104,27 @@ impl SyncDaemon {
         let session_id = session::load_or_create()
             .context("loading daemon session id")?;
 
-        let server_id = match client.server_id().await {
-            Ok(id) => id,
-            Err(err) => {
-                if is_auth_expired(&err) {
-                    let _ = auth::mark_expired();
-                    self.mark_auth_expired().await;
+        let server_id = match cached_server_id {
+            Some(id) => id,
+            None => match client.server_id().await {
+                Ok(id) => {
+                    let mut g = self.inner.lock().await;
+                    if g.auth
+                        .as_ref()
+                        .is_some_and(|a| a.deployment_url == auth.deployment_url)
+                    {
+                        g.cached_server_id = Some((auth.deployment_url.clone(), id.clone()));
+                    }
+                    id
                 }
-                return Err(err).context("reading the server's ID");
-            }
+                Err(err) => {
+                    if is_auth_expired(&err) {
+                        let _ = auth::mark_expired();
+                        self.mark_auth_expired().await;
+                    }
+                    return Err(err).context("reading the server's ID");
+                }
+            },
         };
         // Projects that have a folder here and are not in the list. The list alone
         // is not a reason to remove anything, so ask about each one. If that
@@ -1301,11 +1386,12 @@ impl SyncDaemon {
         for (ws_id, ws_slug, _ws_name) in &added_workspaces {
             let Some(workspace_folder) = workspace_folders.get(ws_id) else { continue };
             let ds_folder = workspace_folder.join("_design-systems");
-            match WorkspaceSyncEngine::start(
+            match WorkspaceSyncEngine::start_with_multiplexer(
                 ws_id.clone(),
                 ds_folder.clone(),
                 client.clone(),
                 session_id.clone(),
+                Some(Arc::clone(&ws_mux)),
             )
             .await
             {
@@ -1436,10 +1522,19 @@ impl SyncDaemon {
                 };
                 let (project_id, slug) = (p.id.clone(), p.slug.clone());
                 let client = client.clone();
+                let ws_mux = Arc::clone(&ws_mux);
                 let session_id = session_id.clone();
                 let failed_id = project_id.clone();
                 starting.spawn(async move {
-                    match SyncEngine::start(project_id, project_folder, client, session_id).await {
+                    match SyncEngine::start_with_multiplexer(
+                        project_id,
+                        project_folder,
+                        client,
+                        session_id,
+                        Some(ws_mux),
+                    )
+                    .await
+                    {
                         Ok(engine) => {
                             tracing::info!("reconcile: started engine for project {slug}");
                             Ok(engine)
@@ -1887,7 +1982,16 @@ impl SyncDaemon {
         // initial reconcile.
         interval.tick().await;
         loop {
-            interval.tick().await;
+            tokio::select! {
+                _ = interval.tick() => {}
+                _ = self.session_gone_notify.notified() => {}
+            }
+            if self.session_gone_flag.swap(false, Ordering::Relaxed) {
+                tracing::warn!("session expired on multiplexed /api/sync WS");
+                let _ = auth::mark_expired();
+                self.mark_auth_expired().await;
+                continue;
+            }
             let ready = {
                 let g = self.inner.lock().await;
                 g.auth.is_some() && g.folder.is_some() && !g.auth_expired

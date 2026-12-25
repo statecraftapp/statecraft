@@ -50,12 +50,16 @@
  * (`liveBaselineExternals`); `kind: npm` has no repo to read from and keeps
  * the full set. See `liveBaselineExternals` below for the whole argument.
  *
- * A parity script (`scripts/check-peer-parity.ts`, added in PR 5) regex-
- * extracts the Rust lists and asserts each against its derivation here, so the
- * daemon never drifts from this file. Codegen was rejected: the lists change
- * maybe quarterly, and codegen adds toolchain complexity for very little
- * return.
+ * The peer table lives in `src/adapters/host-peers.json` and is shared directly
+ * by both TypeScript (via static JSON import here) and the Rust daemon
+ * (`include_str!("../../../../src/adapters/host-peers.json")` in
+ * `daemon/core/src/importer/bundler.rs`), so neither side can drift from the
+ * other. `scripts/check-peer-parity.ts` validates the JSON contract and its
+ * downstream consumers (`peerExports.json`, importmap resolution, worker
+ * `package.json`).
  */
+
+import hostPeersManifest from './host-peers.json';
 
 /**
  * How the journey-worker's headless render harness obtains a module when a
@@ -139,243 +143,6 @@ export function vendorUrl(name: string, version: string, file = 'index'): string
   return `/vendor/${name}@${version}/${file}.js`;
 }
 
-const REACT_VERSION = '18.3.1';
-
-/**
- * React-side peers. Keep the order of this array stable: the parity script
- * compares it set-wise against the daemon's Rust list, but human reviewers
- * compare it sequentially against `index.html`.
- */
-const REACT_PEERS: PeerEntry[] = [
-  // Every /vendor/ file leaves the other vendored packages as bare imports,
-  // so react-dom and the bundle's components share the importmap's React.
-  // `react/jsx-dev-runtime` is there for development builds, such as a
-  // Vite dev server's.
-  {
-    specifier: 'react',
-    importmapUrl: vendorUrl('react', REACT_VERSION),
-    externalSpec: 'react',
-    locked: true,
-    workerResolver: 'pinned-react',
-    subpathEntries: {
-      'react/jsx-dev-runtime': vendorUrl('react', REACT_VERSION, 'jsx-dev-runtime'),
-    },
-    lockedPrefixes: ['react/'],
-  },
-  {
-    specifier: 'react-dom',
-    importmapUrl: vendorUrl('react-dom', REACT_VERSION),
-    externalSpec: 'react-dom',
-    locked: true,
-    workerResolver: 'worker-node',
-    subpathEntries: {
-      'react-dom/client': vendorUrl('react-dom', REACT_VERSION, 'client'),
-    },
-    lockedPrefixes: ['react-dom/'],
-  },
-  // Tracked separately for the locked-peer guard and worker-resolver
-  // bookkeeping; the actual importmap URL lives in `react-dom`'s
-  // `subpathEntries` above so flattening produces a single entry.
-  {
-    specifier: 'react-dom/client',
-    importmapUrl: null,
-    externalSpec: null,
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  // Vite library mode emits bare imports for the automatic JSX runtime;
-  // the daemon externalises it so the bundle stays slim. Unlocked as a row,
-  // but a design system still cannot repoint it, because it falls under the
-  // locked `react/` prefix.
-  {
-    specifier: 'react/jsx-runtime',
-    importmapUrl: vendorUrl('react', REACT_VERSION, 'jsx-runtime'),
-    externalSpec: 'react/jsx-runtime',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  // React's internal task-scheduling package. Two copies would mean two
-  // task queues and broken concurrent-mode behaviour, so it's locked. The
-  // browser pulls it transitively via react's resolved URL; the daemon
-  // doesn't list it as an external because no first-party DS bundle
-  // declares it as a direct peer.
-  {
-    specifier: 'scheduler',
-    importmapUrl: null,
-    externalSpec: null,
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@emotion/react',
-    importmapUrl: vendorUrl('@emotion/react', '11.14.0'),
-    externalSpec: '@emotion/react',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@emotion/styled',
-    importmapUrl: vendorUrl('@emotion/styled', '11.14.0'),
-    externalSpec: '@emotion/styled',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@emotion/cache',
-    importmapUrl: vendorUrl('@emotion/cache', '11.14.0'),
-    externalSpec: '@emotion/cache',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@ant-design/cssinjs',
-    importmapUrl: vendorUrl('@ant-design/cssinjs', '1.21.1'),
-    externalSpec: '@ant-design/cssinjs',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  // Importmap-only conveniences. Useful for url-source bundles that pull these
-  // in directly, but not part of the bundler's externals baseline (no DS YAML
-  // has yet needed them as a declared peer).
-  {
-    specifier: '@ant-design/colors',
-    importmapUrl: vendorUrl('@ant-design/colors', '6.0.0'),
-    externalSpec: null,
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@ant-design/fast-color',
-    importmapUrl: vendorUrl('@ant-design/fast-color', '2.0.6'),
-    externalSpec: null,
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@rc-component/qrcode',
-    importmapUrl: vendorUrl('@rc-component/qrcode', '1.0.0'),
-    externalSpec: null,
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@griffel/react',
-    importmapUrl: vendorUrl('@griffel/react', '1.5.27'),
-    externalSpec: '@griffel/react',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'class-variance-authority',
-    importmapUrl: vendorUrl('class-variance-authority', '0.7.1'),
-    externalSpec: 'class-variance-authority',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'clsx',
-    importmapUrl: vendorUrl('clsx', '2.1.1'),
-    externalSpec: 'clsx',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'tailwind-merge',
-    importmapUrl: vendorUrl('tailwind-merge', '3.5.0'),
-    externalSpec: 'tailwind-merge',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@radix-ui/react-slot',
-    importmapUrl: vendorUrl('@radix-ui/react-slot', '1.2.4'),
-    externalSpec: '@radix-ui/react-slot',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'styled-components',
-    importmapUrl: vendorUrl('styled-components', '5.3.11'),
-    externalSpec: 'styled-components',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'styletron-react',
-    importmapUrl: vendorUrl('styletron-react', '6.1.1'),
-    externalSpec: 'styletron-react',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'styletron-engine-atomic',
-    importmapUrl: vendorUrl('styletron-engine-atomic', '1.5.0'),
-    externalSpec: 'styletron-engine-atomic',
-    locked: false,
-    workerResolver: 'worker-node',
-  },
-  // Routing libraries, pinned so the canvas's `<CanvasRouterIsolation>`
-  // wrapper and any DS bundle that imports these share one module
-  // instance. Without the pin (and the matching daemon-side baseline
-  // external), a bundled `<Link>` and the wrapper's `<MemoryRouter>` live
-  // in two different NavigationContexts; `useContext` returns null and
-  // the canvas crashes with `h.useContext(...) is null`.
-  {
-    specifier: 'react-router-dom',
-    importmapUrl: vendorUrl('react-router-dom', '7.18.7'),
-    externalSpec: 'react-router-dom',
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'wouter',
-    importmapUrl: vendorUrl('wouter', '3.5.0'),
-    externalSpec: 'wouter',
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: 'wouter/memory-location',
-    importmapUrl: vendorUrl('wouter', '3.5.0', 'memory-location'),
-    externalSpec: 'wouter/memory-location',
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  {
-    specifier: '@tanstack/react-router',
-    importmapUrl: vendorUrl('@tanstack/react-router', '1.168.21'),
-    externalSpec: '@tanstack/react-router',
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  // Next.js framework primitives are inert shims. The browser canvas
-  // serves them from `public/canvas-shims/`; the worker provides parallel
-  // Node-side shims in `services/journey-worker/src/peerShims.ts` because
-  // the real next packages are tightly coupled to the `next dev`/
-  // `next build` runtime and do not function standalone.
-  {
-    specifier: 'next/link',
-    importmapUrl: '/canvas-shims/next-link.js',
-    externalSpec: 'next/link',
-    locked: true,
-    workerResolver: 'shim',
-  },
-  {
-    specifier: 'next/navigation',
-    importmapUrl: '/canvas-shims/next-navigation.js',
-    externalSpec: 'next/navigation',
-    locked: true,
-    workerResolver: 'shim',
-  },
-  {
-    specifier: 'next/router',
-    importmapUrl: '/canvas-shims/next-router.js',
-    externalSpec: 'next/router',
-    locked: true,
-    workerResolver: 'shim',
-  },
-];
-
 /**
  * Default in-iframe Vue 3 runtime version. The scratch SFC compiler
  * (`@vue/compiler-sfc`) must match this exact version, because Vue's compiler
@@ -384,14 +151,11 @@ const REACT_PEERS: PeerEntry[] = [
  * toolchain install ETARGETing on a freshly-published `vue` patch whose
  * lockstep `@vue/compiler-*` siblings have not propagated yet (#177).
  *
- * Single source of truth on the TS side. The Rust side mirrors it as
- * `DEFAULT_VUE_VERSION` in `daemon/core/src/importer/bundler.rs`; keep the two
- * in lockstep (same convention as `REACT_IDENTITY_EXTERNALS` /
- * `scripts/check-peer-parity.ts`). A per-design-system `vueVersion` (manifest
- * `--vue-version`) overrides this runtime URL and the scratch compiler pin
- * together.
+ * Loaded from `src/adapters/host-peers.json`, which the Rust daemon reads too.
+ * A per-design-system `vueVersion` (manifest `--vue-version`) overrides this
+ * runtime URL and the scratch compiler pin together.
  */
-export const DEFAULT_VUE_VERSION = '3.5.47';
+export const DEFAULT_VUE_VERSION: string = hostPeersManifest.defaultVueVersion;
 
 /**
  * Address of Statecraft's own Vue 3 runtime with the template compiler
@@ -407,82 +171,24 @@ export function vueSharedUrl(version: string): string | null {
   return version === DEFAULT_VUE_VERSION ? vendorUrl('@vue/shared', version) : null;
 }
 
-const DEFAULT_VUE_RUNTIME = vendorUrl('vue', DEFAULT_VUE_VERSION);
+/**
+ * Externalised specifiers whose importmap pin exports no `default` (issue #262).
+ * Loaded from `src/adapters/host-peers.json`, shared with the Rust daemon's
+ * `scan_external_default_imports` warning check.
+ */
+export const EXTERNALS_WITHOUT_DEFAULT_EXPORT: readonly string[] =
+  hostPeersManifest.externalsWithoutDefaultExport;
 
 /**
- * Vue-side peers. CSS-in-JS for Vue is rare in the wild (Naive UI uses a plain
- * runtime, Element Plus uses scoped CSS), so peers are added lazily as users
- * hit them.
+ * React- and Vue-side host peers, loaded from `src/adapters/host-peers.json`.
  *
  * Every entry with an `externalSpec` needs an `importmapUrl`. The two fields
  * are halves of one contract: `externalSpec` tells the bundler "don't inline
  * this, the host provides it", and `importmapUrl` is the host providing it.
- * Until 2026-09-01 the three `@vue/*` entries declared the first and not the
- * second, so a bundle that imported any of them built green, passed the render
- * check (the worker resolves them from its own node_modules) and then died on
- * the canvas with `Module name, '@vue/shared' does not resolve to a valid URL`,
- * leaving a blank frame with the DS bundle never loaded. vue-vben-admin is the
- * first design system to import one; `scripts/check-peer-parity.ts` now fails
- * the build if the pair is ever split again.
+ * `scripts/check-peer-parity.ts` fails the build if the pair is ever split.
  */
-const VUE_PEERS: PeerEntry[] = [
-  {
-    specifier: 'vue',
-    importmapUrl: DEFAULT_VUE_RUNTIME,
-    externalSpec: 'vue',
-    locked: true,
-    workerResolver: 'pinned-vue',
-  },
-  {
-    // Stateless helpers (`isString`, `hasOwn`, …). A second copy is harmless
-    // at runtime, which is why the worker resolves it from node_modules rather
-    // than folding it into the pinned runtime.
-    //
-    // Locked anyway, and the reason is version lockstep rather than identity:
-    // `buildVueImportmapJson` re-points all four Vue pins together from one
-    // `vueVersion`, passing them as `alsoLocked`, so a design system has never
-    // been able to override this one in practice. Saying so in the row is what
-    // makes `liveBaselineExternals` keep it externalised (issue #280) — a
-    // `@vue/shared` inlined at one version beside a `vue` pinned at another is
-    // a mismatch nothing would report.
-    specifier: '@vue/shared',
-    importmapUrl: vendorUrl('@vue/shared', DEFAULT_VUE_VERSION),
-    externalSpec: '@vue/shared',
-    locked: true,
-    workerResolver: 'worker-node',
-  },
-  {
-    // Deliberately points at the same module as `vue`. `vue`'s dist build
-    // inlines runtime-dom and runtime-core and re-exports their full surface,
-    // and a second runtime copy does more than waste bytes: Vue's vnode markers
-    // (`Fragment`, `Text`, …) are plain `Symbol()` rather than `Symbol.for()`,
-    // so vnodes minted by one copy are silently refused by the other. Same
-    // reasoning as the worker's `pinned-vue`. `buildVueImportmapJson`
-    // re-points all three together when a DS pins its own `vueVersion`.
-    //
-    // Locked for that reason: this alias resolves to the `vue` runtime, so a
-    // design system repointing it lands a second copy just as surely as
-    // repointing `vue` itself would. It read `locked: false` until issue #276,
-    // which was harmless only because no consumer honoured `locked` at all.
-    specifier: '@vue/runtime-core',
-    importmapUrl: DEFAULT_VUE_RUNTIME,
-    externalSpec: '@vue/runtime-core',
-    locked: true,
-    workerResolver: 'pinned-vue',
-  },
-  {
-    specifier: '@vue/runtime-dom',
-    importmapUrl: DEFAULT_VUE_RUNTIME,
-    externalSpec: '@vue/runtime-dom',
-    locked: true,
-    workerResolver: 'pinned-vue',
-  },
-];
-
-export const HOST_PEERS: { react: PeerEntry[]; vue: PeerEntry[] } = {
-  react: REACT_PEERS,
-  vue: VUE_PEERS,
-};
+export const HOST_PEERS: { react: PeerEntry[]; vue: PeerEntry[] } =
+  hostPeersManifest.peers as { react: PeerEntry[]; vue: PeerEntry[] };
 
 /**
  * Flatten a framework's peer list into the `{ specifier: url }` shape an

@@ -30,7 +30,7 @@ use tracing::{info, warn};
 use crate::agent_docs::{ds_reference_md, ds_status_md_with_dev_servers, write_if_changed};
 use crate::backend_client::{
     BackendHttpClient, DesignSystemMeta, DesignSystemStatus, LastBuild, PublishedBundle,
-    QueryWakeSubscription,
+    QueryWakeSubscription, SyncSubHandle, SyncWsMultiplexer,
 };
 use crate::locks::lock_recover;
 use crate::live_source::{build_echo, build_loop};
@@ -317,6 +317,10 @@ pub struct WorkspaceSyncEngine {
     /// because mpsc only delivers to one receiver; the health loop is a
     /// second subscriber that couldn't share the channel.
     stop_notify: Arc<Notify>,
+    /// RAII handles for subscriptions registered on the shared
+    /// [`SyncWsMultiplexer`]. Cleared in `stop()` so stopped engines never leak
+    /// server-side subscriptions.
+    ws_subs: Mutex<Vec<SyncSubHandle>>,
 }
 
 impl WorkspaceSyncEngine {
@@ -325,6 +329,16 @@ impl WorkspaceSyncEngine {
         ds_folder: PathBuf,
         client: BackendHttpClient,
         session_id: String,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_multiplexer(workspace_id, ds_folder, client, session_id, None).await
+    }
+
+    pub async fn start_with_multiplexer(
+        workspace_id: String,
+        ds_folder: PathBuf,
+        client: BackendHttpClient,
+        session_id: String,
+        ws_mux: Option<Arc<SyncWsMultiplexer>>,
     ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(&ds_folder)
             .with_context(|| format!("creating {}", ds_folder.display()))?;
@@ -361,6 +375,7 @@ impl WorkspaceSyncEngine {
             process_registry: crate::process_registry::BuildProcessRegistry::new(),
             stop_tx,
             stop_notify: Arc::clone(&stop_notify),
+            ws_subs: Mutex::new(Vec::new()),
         });
 
         // Initial pull: materialize everything so the folder is populated
@@ -424,14 +439,22 @@ impl WorkspaceSyncEngine {
         // Reactive WebSocket wakeup (`WS /api/sync`) for `<20ms` design-system
         // metadata/YAML updates, paired with exponential HTTP poll fallback.
         let ds_wake = Arc::new(Notify::new());
-        engine.client.spawn_query_wake_listener(
-            vec![QueryWakeSubscription {
-                path: "designSystems:listMetaForWorkspace".to_string(),
-                args: serde_json::json!({ "workspaceId": engine.workspace_id }),
-                wake: Arc::clone(&ds_wake),
-            }],
-            Arc::clone(&stop_notify),
-        );
+        if let Some(mux) = ws_mux {
+            lock_recover(&engine.ws_subs).push(mux.subscribe(
+                "designSystems:listMetaForWorkspace",
+                serde_json::json!({ "workspaceId": engine.workspace_id }),
+                Arc::clone(&ds_wake),
+            ));
+        } else {
+            engine.client.spawn_query_wake_listener(
+                vec![QueryWakeSubscription {
+                    path: "designSystems:listMetaForWorkspace".to_string(),
+                    args: serde_json::json!({ "workspaceId": engine.workspace_id }),
+                    wake: Arc::clone(&ds_wake),
+                }],
+                Arc::clone(&stop_notify),
+            );
+        }
 
         // Poll loop with reactive WS wakeup + exponential back-off (mirrors SyncEngine).
         let poll_engine = Arc::clone(&engine);
@@ -595,6 +618,7 @@ impl WorkspaceSyncEngine {
     }
 
     pub async fn stop(&self) {
+        lock_recover(&self.ws_subs).clear();
         let _ = self.stop_tx.send(()).await;
         self.stop_notify.notify_waiters();
         // Stop the dev servers and tell the server they are gone, so frames

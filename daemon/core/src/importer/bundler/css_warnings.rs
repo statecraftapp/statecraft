@@ -1393,7 +1393,7 @@ pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
     let window = &js[..js.len().min(IMPORT_HEADER_SCAN_BYTES)];
     let mut hits: Vec<&'static str> = Vec::new();
 
-    for spec in EXTERNALS_WITHOUT_DEFAULT_EXPORT {
+    for spec in externals_without_default_export() {
         'spec: for quote in [b'"', b'\''] {
             // Quote-anchored on both sides, so `vue-router` and `my-vue` never
             // match `vue`.
@@ -1434,7 +1434,7 @@ pub(super) fn external_default_imports(js: &[u8]) -> Vec<&'static str> {
                 let Some(idx) = idx else { continue };
 
                 if has_default_binding(&region[idx + 6..]) {
-                    hits.push(spec);
+                    hits.push(spec.as_str());
                     break 'spec;
                 }
             }
