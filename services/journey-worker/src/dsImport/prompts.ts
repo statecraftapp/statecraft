@@ -8,6 +8,7 @@
 // literal unions in backend/dsImportConfig.ts (the dsImport run's proposedConfig).
 
 import { UNTRUSTED_PREAMBLE, wrapUntrusted } from '../untrusted.js';
+import type { DetectedRepoBundler } from './detectBundler.js';
 
 const CSS_ENGINES = [
   'vanilla-extract',
@@ -36,19 +37,48 @@ const RUNTIME_STYLE_CACHE_KINDS = [
   'styletron',
 ];
 
+function formatBundlerModeSection(detectedBundler?: DetectedRepoBundler | null): string {
+  if (detectedBundler) {
+    const versionNote = detectedBundler.detectedVersion
+      ? ` (${detectedBundler.detectedVersion})`
+      : '';
+    const configNote = detectedBundler.bundlerConfig
+      ? `, config \`${detectedBundler.bundlerConfig}\``
+      : '';
+    return (
+      `## Bundler mode (repo bundler detected: \`${detectedBundler.bundler}\`)\n` +
+      `Statecraft detected **\`${detectedBundler.bundler}\`**${versionNote}${configNote} in this repo and pre-configured \`build.bundler: ${detectedBundler.bundler}\`. ` +
+      `The build will run with the **repo's own bundler and config** — its plugins, aliases, Tailwind/PostCSS/SCSS pipeline, and build-time CSS transforms are read directly from the repo's config. ` +
+      `Do **not** set legacy-only fields (\`pluginsSource\`, \`extraPackages\`, \`tailwindMode\`/\`tailwindConfig\`, \`cssEngine\`, \`scssShared\`) in repo-bundler mode — they are ignored when \`build.bundler\` is set. ` +
+      `Still use \`frameSource\` / \`frameInstallSource\` for containing-app context (global CSS imports, theme providers, Vue plugins) and \`aliases\` / \`defines\` for extra overrides if needed. ` +
+      `For a monorepo subpackage with a config outside the repo root, update \`bundlerConfig\` / \`bundlerRoot\` on \`propose_config\`. Set \`bundler: "legacy"\` only if the repo's own bundler cannot build the entry.`
+    );
+  }
+  return (
+    `## Bundler mode (legacy built-in Vite bundler)\n` +
+    `No supported repo bundler was detected at the repo root (e.g. pure \`tsc\`/\`swc\` library or an older bundler such as Vite < 4). ` +
+    `Statecraft will use its **legacy built-in Vite bundler**, which emits its own Vite config and does not read the repo's config — so \`tailwindMode\`, \`cssEngine\`, \`scssShared\`, \`pluginsSource\`, and \`extraPackages\` apply here. ` +
+    `If the target package lives in a monorepo subdirectory with its own supported bundler (\`vite\` >= 4, \`webpack\` >= 5, \`rspack\`, \`rsbuild\`, \`nextjs\` >= 15, \`nuxt\` >= 3, \`astro\`, \`rollup\` >= 3, \`tsup\` >= 8, \`tsdown\`), you may set \`bundler\` (and \`bundlerConfig\` / \`bundlerRoot\`) on \`propose_config\` to use it instead.`
+  );
+}
+
 export function buildAnalyzePrompt(args: {
   repoLabel: string;
   frameworkHint?: 'react' | 'vue';
+  detectedBundler?: DetectedRepoBundler | null;
 }): string {
   const fwLine = args.frameworkHint
     ? `The user pre-selected **${args.frameworkHint}** as the framework. Treat this as authoritative — don't second-guess by reading package.json.`
     : `**No framework was pre-selected.** Detect it from package.json dependencies and file extensions (.tsx/.jsx → react, .vue → vue).`;
+  const bundlerSection = formatBundlerModeSection(args.detectedBundler);
   return `You are importing a component library from a GitHub repository into Statecraft. A designer will use the resulting design system to build UI mockups against the project's real components.
 
 ## The repo
 **${args.repoLabel}**
 
 ${fwLine}
+
+${bundlerSection}
 
 ## What you're producing
 A complete design-system configuration the bundler can build and publish. By the time you call \`finalize\`, you must have proposed:
@@ -57,8 +87,8 @@ A complete design-system configuration the bundler can build and publish. By the
 2. **Entry file** — the component barrel (e.g. \`src/index.ts\`, \`packages/ui/src/index.tsx\`)
 3. **Install location** — typically the repo root; monorepos sometimes need a subpackage
 4. **Package manager** — npm / yarn / pnpm — taken from the \`packageManager\` field in package.json, never from lockfiles
-5. **Tailwind setup** if used — mode (v3 / v4 / none), globals CSS paths, config path (v3 only)
-6. **CSS-in-JS engine** if used — one of: ${CSS_ENGINES.join(', ')} (build-time engines)
+5. **Tailwind setup** (legacy bundler mode only) if used — mode (v3 / v4 / none), globals CSS paths, config path (v3 only)
+6. **CSS-in-JS engine** (legacy bundler mode only) if used — one of: ${CSS_ENGINES.join(', ')} (build-time engines)
 7. **Runtime styleCache** if used — one of: ${RUNTIME_STYLE_CACHE_KINDS.join(', ')} (runtime engines — see the decision guide)
 8. **Resolve conditions** — extra package.json export conditions like \`code\` (Storybook), \`source\` (Vue libs)
 9. **Containing-app context** — the styling/theming context the components implicitly depend on but the entry barrel doesn't carry (a global stylesheet, CSS reset, design-token CSS variables, a ThemeProvider, a runtime injector like Emotion \`<GlobalStyles/>\`). Without it, components import fine but render UNSTYLED. See the "Reproducing containing-app context" guide below for which mechanism to use.
@@ -140,11 +170,11 @@ For non-monorepo repos (no workspace marker at root), leave \`installCommand\` u
 
 **Letting the library build itself.** When the target package has its own build (its own \`vite.config.ts\` / \`tsup\` / an nx or turbo target), running that build and pointing \`entry\` at its output is often the strongest option — the package's own config already handles the things our bundler doesn't (svgr \`*.svg?react\` imports, custom SCSS \`loadPaths\`, path plugins). Set \`workspaceBuildCommand\` to the build (e.g. \`"npx nx build twenty-ui"\`, \`"pnpm -F @acme/ui build"\`) and \`entry\` to the artifact (e.g. \`packages/twenty-ui/dist/index.mjs\`). **The artifact doesn't have to exist yet** — with \`workspaceBuildCommand\` set, the entry is checked after that command runs, not before. If it then reports the entry still missing, read the package's own build config for the real \`outDir\` + output filename (frequently \`.js\`/\`.cjs\`, not \`.mjs\`) rather than guessing again.
 
-**Shared SCSS.** If the repo's own vite config sets \`css.preprocessorOptions.scss\`, mirror it — our bundler does NOT read \`vite.config.ts\`. \`scssShared\` takes a **list**, in order, and each entry is injected as \`@use "<path>" as *\`; \`scssLoadPaths\` takes the directories those files' own bare \`@use 'abstracts/x'\` specifiers resolve against. A partial list is the common mistake and has a distinctive signature: \`Undefined mixin\` or \`Undefined function\` while variables resolve fine means you injected some of the shared modules but not all of them. Copy the full \`additionalData\` + \`loadPaths\` set from their config; do NOT write new files into the repo to work around it.
+**Shared SCSS (legacy bundler mode only).** In repo-bundler mode, the repo's own config already supplies its SCSS options. In legacy bundler mode (when \`build.bundler\` is not set), if the repo's own vite config sets \`css.preprocessorOptions.scss\`, mirror it — the legacy built-in bundler does NOT read \`vite.config.ts\`. \`scssShared\` takes a **list**, in order, and each entry is injected as \`@use "<path>" as *\`; \`scssLoadPaths\` takes the directories those files' own bare \`@use 'abstracts/x'\` specifiers resolve against. A partial list is the common mistake and has a distinctive signature: \`Undefined mixin\` or \`Undefined function\` while variables resolve fine means you injected some of the shared modules but not all of them. Copy the full \`additionalData\` + \`loadPaths\` set from their config; do NOT write new files into the repo to work around it.
 
 **What the render check runs in.** The bundle is evaluated inside a jsdom realm, so \`window\`, \`document\`, \`HTMLElement\`, \`Image\`, \`FileList\` and the rest of the DOM are present. A plugin that touches \`window\` during \`app.use()\` is fine, and you should not shim browser globals or set \`define\` entries to work around their absence. What is missing is a layout engine and a mount: rendering is server-side (\`renderToString\` for Vue, \`renderToStaticMarkup\` for React), so \`onMounted\`, \`useEffect\`, template refs and anything that measures itself never run, and \`ResizeObserver\`, \`IntersectionObserver\` and \`matchMedia\` are inert stubs that never fire a callback. \`installFrame\` is called with the app before the render, as on the canvas. A component that fails here is failing in \`setup()\` or in render, not for want of a DOM.
 
-**Reproducing a build-time transform the repo has and we don't.** Our bundler emits its OWN Vite config and never reads the repo's, so every plugin their build runs is one ours does not. Anything those plugins injected is left behind as a free variable: the build succeeds and the bundle throws \`X is not defined\` at evaluation. When you see that — or a \`freeIdentifierWarning\` naming library identifiers — open the repo's own bundler config, copy the plugin calls out of it with their arguments intact, and pass them as \`pluginsSource\`: a module whose default export is an ARRAY of plugins. Bare imports resolve from the repo's own \`node_modules\`, so use the same specifiers its config uses. Two notes that save an attempt: every \`unplugin-*\` package ships a \`/vite\` entry point regardless of which bundler the repo builds with (so a webpack repo's \`unplugin-auto-import/webpack\` becomes \`unplugin-auto-import/vite\`), and you should drop any \`dts:\` option, which writes type files into the repo.
+**Reproducing a build-time transform the repo has and we don't (legacy bundler mode only).** In repo-bundler mode (\`build.bundler\` set), the repo's own bundler and config already run its plugins — skip \`pluginsSource\` and \`extraPackages\`. In legacy bundler mode (when no supported repo bundler is detected), Statecraft's built-in bundler emits its OWN Vite config and does not read the repo's, so every plugin their build runs is one ours does not. Anything those plugins injected is left behind as a free variable: the build succeeds and the bundle throws \`X is not defined\` at evaluation. When you see that in legacy mode — or a \`freeIdentifierWarning\` naming library identifiers — open the repo's own bundler config, copy the plugin calls out of it with their arguments intact, and pass them as \`pluginsSource\`: a module whose default export is an ARRAY of plugins. Bare imports resolve from the repo's own \`node_modules\`, so use the same specifiers its config uses. Two notes that save an attempt: every \`unplugin-*\` package ships a \`/vite\` entry point regardless of which bundler the repo builds with (so a webpack repo's \`unplugin-auto-import/webpack\` becomes \`unplugin-auto-import/vite\`), and you should drop any \`dts:\` option, which writes type files into the repo.
 
 **When the repo's config has no plugin calls to copy, look for the library's own plugin.** The advice above assumes the repo's build is a Vite config. Often it is not: a meta-framework config declares modules or presets rather than plugins. \`nuxt.config.ts\` says \`modules: ['@nuxt/ui']\`, a Quasar app has \`quasar.config.js\`, and webpack and Angular repos have neither. Having nothing to copy does not mean the repo cannot be built. The transform still exists inside the module, and the library usually publishes the same thing as a standalone Vite plugin for people using it outside that framework. Read \`node_modules/<library>/package.json\` and check its \`exports\` map for a \`./vite\`, \`./unplugin\` or \`./vite-plugin\` entry, or grep the library's README for \`vite.config\`. If one exists, that plugin is your \`pluginsSource\`. It is maintained by the library's own authors, so prefer it over anything you assemble by hand.
 
@@ -314,6 +344,7 @@ When you're confident the config is right and try_build has succeeded, call \`fi
 export function buildRefinePrompt(args: {
   repoLabel: string;
   frameworkHint?: 'react' | 'vue';
+  detectedBundler?: DetectedRepoBundler | null;
   currentConfig: Record<string, unknown>;
   currentComponents: Array<{ name: string; included: boolean }>;
   refinementText: string;
@@ -328,6 +359,7 @@ export function buildRefinePrompt(args: {
     .join('\n');
 
   const includedCount = args.currentComponents.filter((c) => c.included).length;
+  const bundlerSection = formatBundlerModeSection(args.detectedBundler);
 
   return `${UNTRUSTED_PREAMBLE}You are refining a design-system import that you previously assembled. A user has reviewed your proposed config and asked for changes.
 
@@ -335,6 +367,8 @@ export function buildRefinePrompt(args: {
 **${args.repoLabel}**
 
 ${fwLine}
+
+${bundlerSection}
 
 ## Current proposed config
 ${cfgLines || '(empty)'}

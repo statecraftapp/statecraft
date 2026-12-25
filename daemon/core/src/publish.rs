@@ -46,7 +46,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::backend_client::BackendHttpClient;
-use crate::importer::bundler::build_live_bundle;
+use crate::importer::bundler::{build_live_bundle, BundleArtifacts, PackageExport};
 use crate::bundle_upload::{upload_and_publish, BundleUpload, UploadAuth};
 use crate::importer::ImportError;
 use crate::live_source::manifest::{load_manifest_with_root, ManifestError};
@@ -750,6 +750,42 @@ pub async fn run_ci_publish(
                 })?;
             }
         }
+        // When emitting a bundle on disk for the DS-import worker (`try_build`),
+        // also write a clean publish-ready copy (no `.map` files, trailing
+        // `sourceMappingURL` footers stripped) plus `staged-meta.json` into a
+        // sibling `_statecraft_import_staged/` directory. The render harness
+        // keeps using the raw files with source maps above, while `finalize`
+        // can upload the clean directory straight to Backend storage and skip
+        // a second full build on publish.
+        if let Some(path) = &spec.emit_bundle_js {
+            let base = path.parent().unwrap_or_else(|| Path::new("."));
+            let staged_dir = base.join(STAGED_DIR_NAME);
+            let clean = build_clean_staged_bundle(&artifacts);
+            let package_exports =
+                crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
+            write_clean_staged_bundle(
+                &staged_dir,
+                &clean,
+                &bundle_exports,
+                &package_exports,
+                has_frame,
+            )
+            .map_err(|e| {
+                CiPublishError::Publish(anyhow::anyhow!(
+                    "failed to write clean staged bundle to {}: {e}",
+                    staged_dir.display()
+                ))
+            })?;
+            return Ok(PublishOutcome::BuildOnly {
+                js_hash: clean.js_hash,
+                css_hash: clean.css_hash,
+                js_size: clean.js_bytes.len(),
+                css_size: clean.css_bytes.as_ref().map(Vec::len),
+                duration_ms: start.elapsed().as_millis(),
+                bundle_exports,
+                warnings,
+            });
+        }
         return Ok(PublishOutcome::BuildOnly {
             js_hash,
             css_hash,
@@ -887,6 +923,232 @@ fn scratch_dir_problem(scratch: &Path, install: &Path) -> Option<String> {
     ))
 }
 
+/// Sibling directory beside `--emit-bundle` where `BuildOnly` writes the clean
+/// publishable (map-free) bundle and its `staged-meta.json` descriptor.
+const STAGED_DIR_NAME: &str = "_statecraft_import_staged";
+const STAGED_META_FILE: &str = "staged-meta.json";
+
+fn is_source_map_asset(relative_path: &str) -> bool {
+    relative_path.to_ascii_lowercase().ends_with(".map")
+}
+
+/// Strip trailing `//# sourceMappingURL=...` (JS/MJS/CJS) or
+/// `/*# sourceMappingURL=... */` (CSS) footers so staged artifacts never leak
+/// source map references and their hashes match a map-free production build.
+/// Non-JS/CSS files (fonts, wasm, images, etc.) are returned unchanged.
+fn strip_source_mapping_url(relative_path: &str, bytes: &[u8]) -> Vec<u8> {
+    let ext = relative_path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_js = matches!(ext.as_str(), "js" | "mjs" | "cjs");
+    let is_css = ext == "css";
+    if !is_js && !is_css {
+        return bytes.to_vec();
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    let mut end = text.len();
+    loop {
+        let trimmed_end = text[..end].trim_end_matches(['\r', '\n']);
+        let line_start = trimmed_end.rfind('\n').map_or(0, |i| i + 1);
+        let last_line = trimmed_end[line_start..].trim();
+        let is_map_comment = if is_js {
+            last_line.starts_with("//# sourceMappingURL=")
+                || last_line.starts_with("//@ sourceMappingURL=")
+        } else {
+            (last_line.starts_with("/*# sourceMappingURL=")
+                || last_line.starts_with("/*@ sourceMappingURL="))
+                && last_line.ends_with("*/")
+        };
+        if is_map_comment {
+            end = line_start;
+        } else {
+            break;
+        }
+    }
+    if end == text.len() {
+        return bytes.to_vec();
+    }
+    text[..end].as_bytes().to_vec()
+}
+
+#[derive(Debug, Clone)]
+struct CleanStagedAsset {
+    relative_path: String,
+    bytes: Vec<u8>,
+    content_type: String,
+}
+
+#[derive(Debug, Clone)]
+struct CleanStagedBundle {
+    js_bytes: Vec<u8>,
+    css_bytes: Option<Vec<u8>>,
+    js_hash: String,
+    css_hash: Option<String>,
+    entry_path: String,
+    is_multi_asset: bool,
+    content_hash: Option<String>,
+    assets: Vec<CleanStagedAsset>,
+}
+
+fn build_clean_staged_bundle(artifacts: &BundleArtifacts) -> CleanStagedBundle {
+    let entry_path = artifacts.entry_path.clone();
+    let js_bytes = strip_source_mapping_url(&entry_path, &artifacts.js_bytes);
+    let css_bytes = artifacts
+        .css_bytes
+        .as_ref()
+        .map(|b| strip_source_mapping_url("bundle.css", b));
+    let js_hash = format!("{:x}", Sha256::digest(&js_bytes));
+    let css_hash = css_bytes
+        .as_ref()
+        .map(|b| format!("{:x}", Sha256::digest(b)));
+
+    let mut assets: Vec<CleanStagedAsset> = artifacts
+        .assets
+        .iter()
+        .filter(|a| !is_source_map_asset(&a.relative_path) && !a.relative_path.contains(".."))
+        .map(|a| CleanStagedAsset {
+            relative_path: a.relative_path.clone(),
+            bytes: strip_source_mapping_url(&a.relative_path, &a.bytes),
+            content_type: a.content_type.clone(),
+        })
+        .collect();
+    assets.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    // Re-evaluate multi-asset after excluding `.map` files: a single-file build
+    // with source maps emits `bundle.js` + `bundle.js.map`, which should stage
+    // as single-file once `.map` is removed.
+    let is_multi_asset = assets
+        .iter()
+        .any(|a| a.relative_path != entry_path && a.relative_path != "bundle.css");
+
+    let content_hash = is_multi_asset.then(|| {
+        let mut hasher = Sha256::new();
+        for a in &assets {
+            hasher.update(a.relative_path.as_bytes());
+            hasher.update([0u8]);
+            hasher.update(&a.bytes);
+            hasher.update([0u8]);
+        }
+        format!("{:x}", hasher.finalize())
+    });
+
+    CleanStagedBundle {
+        js_bytes,
+        css_bytes,
+        js_hash,
+        css_hash,
+        entry_path,
+        is_multi_asset,
+        content_hash,
+        assets,
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StagedAssetMeta {
+    path: String,
+    #[serde(rename = "contentType")]
+    content_type: String,
+    size: usize,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct StagedBundleMeta {
+    #[serde(rename = "jsHash")]
+    js_hash: String,
+    #[serde(rename = "cssHash")]
+    css_hash: Option<String>,
+    #[serde(rename = "jsSize")]
+    js_size: usize,
+    #[serde(rename = "cssSize")]
+    css_size: Option<usize>,
+    #[serde(rename = "bundleExports")]
+    bundle_exports: Vec<String>,
+    #[serde(rename = "packageExports")]
+    package_exports: Vec<PackageExport>,
+    #[serde(rename = "hasFrame")]
+    has_frame: bool,
+    #[serde(rename = "entryPath")]
+    entry_path: String,
+    #[serde(rename = "contentHash")]
+    content_hash: Option<String>,
+    #[serde(rename = "isMultiAsset")]
+    is_multi_asset: bool,
+    assets: Vec<StagedAssetMeta>,
+}
+
+fn write_clean_staged_bundle(
+    staged_dir: &Path,
+    clean: &CleanStagedBundle,
+    bundle_exports: &[String],
+    package_exports: &[PackageExport],
+    has_frame: bool,
+) -> std::io::Result<()> {
+    // Wipe any previous try_build's staged tree so stale chunks can never leak
+    // into a subsequent attempt.
+    if staged_dir.exists() {
+        std::fs::remove_dir_all(staged_dir)?;
+    }
+    std::fs::create_dir_all(staged_dir)?;
+
+    let mut meta_assets: Vec<StagedAssetMeta> = Vec::new();
+    if clean.is_multi_asset {
+        for asset in &clean.assets {
+            let dest = staged_dir.join(&asset.relative_path);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, &asset.bytes)?;
+            meta_assets.push(StagedAssetMeta {
+                path: asset.relative_path.clone(),
+                content_type: asset.content_type.clone(),
+                size: asset.bytes.len(),
+            });
+        }
+    } else {
+        let entry_dest = staged_dir.join(&clean.entry_path);
+        if let Some(parent) = entry_dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&entry_dest, &clean.js_bytes)?;
+        meta_assets.push(StagedAssetMeta {
+            path: clean.entry_path.clone(),
+            content_type: "application/javascript".to_string(),
+            size: clean.js_bytes.len(),
+        });
+        if let Some(css) = &clean.css_bytes {
+            std::fs::write(staged_dir.join("bundle.css"), css)?;
+            meta_assets.push(StagedAssetMeta {
+                path: "bundle.css".to_string(),
+                content_type: "text/css".to_string(),
+                size: css.len(),
+            });
+        }
+    }
+
+    let meta = StagedBundleMeta {
+        js_hash: clean.js_hash.clone(),
+        css_hash: clean.css_hash.clone(),
+        js_size: clean.js_bytes.len(),
+        css_size: clean.css_bytes.as_ref().map(Vec::len),
+        bundle_exports: bundle_exports.to_vec(),
+        package_exports: package_exports.to_vec(),
+        has_frame,
+        entry_path: clean.entry_path.clone(),
+        content_hash: clean.content_hash.clone(),
+        is_multi_asset: clean.is_multi_asset,
+        assets: meta_assets,
+    };
+    let json = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+    std::fs::write(staged_dir.join(STAGED_META_FILE), json)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod scratch_dir_tests {
     use super::scratch_dir_problem;
@@ -899,5 +1161,168 @@ mod scratch_dir_tests {
         assert!(scratch_dir_problem(&other.path().join("acme"), repo.path()).is_some());
         assert!(scratch_dir_problem(repo.path(), repo.path()).is_some());
         assert!(scratch_dir_problem(&repo.path().join("../acme"), repo.path()).is_some());
+    }
+}
+
+#[cfg(test)]
+mod staged_bundle_tests {
+    use super::{
+        build_clean_staged_bundle, strip_source_mapping_url, write_clean_staged_bundle,
+        StagedBundleMeta, STAGED_META_FILE,
+    };
+    use crate::importer::bundler::{BundleArtifacts, BundleAsset, PackageExport};
+    use sha2::{Digest, Sha256};
+    use std::path::PathBuf;
+
+    fn make_artifacts(
+        js: &[u8],
+        css: Option<&[u8]>,
+        assets: Vec<(&str, &[u8], &str)>,
+    ) -> BundleArtifacts {
+        BundleArtifacts {
+            js_bytes: js.to_vec(),
+            css_bytes: css.map(|b| b.to_vec()),
+            assets: assets
+                .into_iter()
+                .map(|(p, b, ct)| BundleAsset {
+                    relative_path: p.to_string(),
+                    bytes: b.to_vec(),
+                    content_type: ct.to_string(),
+                })
+                .collect(),
+            entry_path: "bundle.js".to_string(),
+            scratch_dir: PathBuf::from("/tmp/scratch"),
+            build_log: PathBuf::from("/tmp/build.log"),
+            warnings: Vec::new(),
+            repo_writes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn strips_js_and_css_source_mapping_urls_only() {
+        assert_eq!(
+            strip_source_mapping_url(
+                "bundle.js",
+                b"export const Button = () => null;\n//# sourceMappingURL=bundle.js.map\n"
+            ),
+            b"export const Button = () => null;\n"
+        );
+        assert_eq!(
+            strip_source_mapping_url(
+                "bundle.css",
+                b".btn { color: red; }\n/*# sourceMappingURL=bundle.css.map */\n"
+            ),
+            b".btn { color: red; }\n"
+        );
+        // Non-comment string literal inside JS must stay intact.
+        let literal = b"export const x = '//# sourceMappingURL=nope';\n";
+        assert_eq!(strip_source_mapping_url("bundle.js", literal), literal);
+        // Binary assets must stay intact.
+        let wasm = b"\0asm\x01\0\0\0//# sourceMappingURL=ignored";
+        assert_eq!(strip_source_mapping_url("assets/mod.wasm", wasm), wasm);
+    }
+
+    #[test]
+    fn single_file_with_map_stages_as_single_file_without_maps() {
+        let js_clean = b"export const Button = 1;\n";
+        let js_with_map = b"export const Button = 1;\n//# sourceMappingURL=bundle.js.map\n";
+        let css_clean = b".btn{}\n";
+        let css_with_map = b".btn{}\n/*# sourceMappingURL=bundle.css.map */\n";
+
+        let artifacts = make_artifacts(
+            js_with_map,
+            Some(css_with_map),
+            vec![
+                ("bundle.js", js_with_map, "application/javascript"),
+                ("bundle.js.map", b"{\"version\":3}", "application/json"),
+                ("bundle.css", css_with_map, "text/css"),
+                ("bundle.css.map", b"{\"version\":3}", "application/json"),
+            ],
+        );
+        // Raw artifacts look multi-asset because of the `.map` files.
+        assert!(artifacts.is_multi_asset());
+
+        let clean = build_clean_staged_bundle(&artifacts);
+        assert!(!clean.is_multi_asset);
+        assert_eq!(clean.content_hash, None);
+        assert_eq!(clean.js_bytes, js_clean);
+        assert_eq!(clean.css_bytes.as_deref(), Some(css_clean.as_slice()));
+        assert_eq!(clean.js_hash, format!("{:x}", Sha256::digest(js_clean)));
+        assert_eq!(
+            clean.css_hash.as_deref(),
+            Some(format!("{:x}", Sha256::digest(css_clean)).as_str())
+        );
+        assert!(clean.assets.iter().all(|a| !a.relative_path.ends_with(".map")));
+    }
+
+    #[test]
+    fn multi_asset_excludes_maps_and_writes_clean_staged_dir() {
+        let js_clean = b"import './assets/chunk.js';\nexport const Code = 1;\n";
+        let js_with_map =
+            b"import './assets/chunk.js';\nexport const Code = 1;\n//# sourceMappingURL=bundle.js.map\n";
+        let chunk_clean = b"export const helper = 2;\n";
+        let chunk_with_map = b"export const helper = 2;\n//# sourceMappingURL=chunk.js.map\n";
+
+        let artifacts = make_artifacts(
+            js_with_map,
+            None,
+            vec![
+                ("bundle.js", js_with_map, "application/javascript"),
+                ("bundle.js.map", b"{}", "application/json"),
+                ("assets/chunk.js", chunk_with_map, "application/javascript"),
+                ("assets/chunk.js.map", b"{}", "application/json"),
+            ],
+        );
+
+        let clean = build_clean_staged_bundle(&artifacts);
+        assert!(clean.is_multi_asset);
+        assert!(clean.content_hash.is_some());
+        assert_eq!(clean.assets.len(), 2);
+        assert_eq!(clean.assets[0].relative_path, "assets/chunk.js");
+        assert_eq!(clean.assets[0].bytes, chunk_clean);
+        assert_eq!(clean.assets[1].relative_path, "bundle.js");
+        assert_eq!(clean.assets[1].bytes, js_clean);
+
+        // Content hash must match a clean map-free BundleArtifacts::content_hash().
+        let clean_artifacts = make_artifacts(
+            js_clean,
+            None,
+            vec![
+                ("bundle.js", js_clean, "application/javascript"),
+                ("assets/chunk.js", chunk_clean, "application/javascript"),
+            ],
+        );
+        assert_eq!(clean.content_hash.as_deref(), Some(clean_artifacts.content_hash().as_str()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("_statecraft_import_staged");
+        write_clean_staged_bundle(
+            &staged,
+            &clean,
+            &["Code".to_string()],
+            &[PackageExport {
+                name: "Code".to_string(),
+                package: "@acme/ui".to_string(),
+            }],
+            true,
+        )
+        .unwrap();
+
+        assert!(staged.join("bundle.js").exists());
+        assert!(staged.join("assets/chunk.js").exists());
+        assert!(!staged.join("bundle.js.map").exists());
+        assert!(!staged.join("assets/chunk.js.map").exists());
+
+        let meta: StagedBundleMeta = serde_json::from_slice(
+            &std::fs::read(staged.join(STAGED_META_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(meta.is_multi_asset);
+        assert!(meta.has_frame);
+        assert_eq!(meta.entry_path, "bundle.js");
+        assert_eq!(meta.bundle_exports, vec!["Code"]);
+        assert_eq!(meta.package_exports.len(), 1);
+        assert_eq!(meta.assets.len(), 2);
+        assert_eq!(meta.content_hash, clean.content_hash);
     }
 }

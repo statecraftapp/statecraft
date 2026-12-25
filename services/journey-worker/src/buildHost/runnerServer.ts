@@ -7,7 +7,7 @@
 //
 // Without accounts it runs everything as itself. Tests use that.
 
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,7 +30,20 @@ import {
 import { copyDir, syncTree } from './treeServer.js';
 
 const HELPER = fileURLToPath(new URL('./treeHelper.ts', import.meta.url));
+const PREBUNDLED_HELPER = fileURLToPath(new URL('../../dist/treeHelper.mjs', import.meta.url));
 const TSX = import.meta.resolve('tsx');
+
+function helperArgs(trees: string): { args: string[]; cwd: string } {
+  if (
+    existsSync(PREBUNDLED_HELPER) &&
+    (!existsSync(HELPER) ||
+      process.env.STATECRAFT_PREBUNDLED_TASKS === '1' ||
+      process.env.NODE_ENV === 'production')
+  ) {
+    return { args: [PREBUNDLED_HELPER, trees], cwd: path.dirname(PREBUNDLED_HELPER) };
+  }
+  return { args: ['--import', TSX, HELPER, trees], cwd: path.dirname(HELPER) };
+}
 
 /** A copy unused for this long is removed. */
 const COPY_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
@@ -126,10 +139,11 @@ async function syncAs(
   frames: Frames,
   req: SyncRequest,
 ): Promise<void> {
+  const { args, cwd } = helperArgs(account.trees);
   const command = accounts.start(account, {
     bin: process.execPath,
-    args: ['--import', TSX, HELPER, account.trees],
-    cwd: path.dirname(HELPER),
+    args,
+    cwd,
     env: { PATH: process.env.PATH },
   });
   const { child } = command;

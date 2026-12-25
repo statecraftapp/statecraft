@@ -1,5 +1,4 @@
 import { v } from '../server/runtime/values';
-import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
@@ -7,7 +6,7 @@ import type { Id } from './_generated/dataModel';
 import { hasMembership, requireMembership } from './workspaces';
 import { auth } from './auth';
 import { isDsImportAwaitingReview } from './lib/dsImportPublish';
-import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
+import { peekLiveRunToken, requireRunToken } from './serviceTokens';
 import { repoSourceFromUrl } from './lib/repoUrl';
 import { throwAppError } from './lib/appErrors';
 import { parseOwnerRepo } from './lib/repoPath';
@@ -22,20 +21,35 @@ import {
   recordLocalFolder,
 } from './lib/folderRelay';
 import { writeDesignSystemBody } from './lib/designSystemBodies';
+import {
+  BUNDLE_MAX_ASSET_COUNT,
+  bundleByteLimits,
+  capMb,
+  overCap,
+} from './lib/operatorLimits';
 import { proposedConfigFields } from './dsImportConfig';
-import { setupCommandValidator } from './runFields';
+import { setupCommandValidator, stagedBundleValidator } from './runFields';
 import {
   appendRunTurn,
   getRunOfKind,
   insertRun,
   lastRunTurnIndex,
-  listRunTurns,
   listWorkspaceRuns,
   patchRun,
   requireRunOfKind,
   type RunOf,
-  VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunAppendQueuedPrompt,
+  makeRunAppendTurn,
+  makeRunCancel,
+  makeRunDrainQueuedPrompts,
+  makeRunGetById,
+  makeRunGetStatus,
+  makeRunGetTurns,
+  makeRunListForWorkspace,
+  makeRunListTurns,
+} from './lib/runEndpointFactories';
 
 // This module is the facade for `runs` rows with `kind: 'dsImport'`. Function
 // names are unchanged; every run id is checked to be this kind.
@@ -72,6 +86,285 @@ async function findAvailableDsSlug(
     candidate = `${baseSlug}-${n++}`;
   }
   throwAppError('INTERNAL', { message: `Could not find an available slug for '${base}' in this workspace.` });
+}
+
+export type StagedBundleAsset = {
+  path: string;
+  storageId: Id<'_storage'>;
+  contentType: string;
+  size: number;
+};
+
+export type StagedBundleValue = {
+  buildConfigHash: string;
+  jsStorageId: Id<'_storage'>;
+  cssStorageId?: Id<'_storage'>;
+  assets?: StagedBundleAsset[];
+  entryPath?: string;
+  contentHash?: string;
+  jsHash: string;
+  cssHash?: string;
+  bundleExports: string[];
+  packageExports?: Array<{ name: string; package: string }>;
+  hasFrame?: boolean;
+};
+
+/**
+ * Deterministic JSON serialization with sorted object keys so two config
+ * snapshots can be compared for semantic equality regardless of key order.
+ */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((k) => record[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(record[k])}`).join(',')}}`;
+}
+
+/**
+ * Extract the top-level `scope:` string array from a generated `dsYaml`.
+ * Returns `null` if no top-level `scope:` block is found or it uses an
+ * unsupported form so the caller safely falls back to the full worker build.
+ */
+export function extractYamlScopeNames(dsYaml: string): string[] | null {
+  const lines = dsYaml.split(/\r?\n/);
+  let scopeStart = -1;
+  let inlineValue = '';
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^scope:\s*(.*)$/.exec(lines[i]);
+    if (match) {
+      scopeStart = i;
+      inlineValue = match[1].trim();
+      break;
+    }
+  }
+  if (scopeStart === -1) return null;
+  if (inlineValue === '[]') return [];
+  if (inlineValue.length > 0 && !inlineValue.startsWith('#')) {
+    // Inline array or unexpected form: let the fallback path handle it.
+    return null;
+  }
+
+  const names: string[] = [];
+  for (let i = scopeStart + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    // Next top-level key ends the `scope:` block.
+    if (!/^\s/.test(line)) break;
+    const trimmed = line.trim();
+    if (trimmed === '[]') return [];
+    const itemMatch = /^-\s+(.+)$/.exec(trimmed);
+    if (!itemMatch) return null;
+    let raw = itemMatch[1].trim();
+    if (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed !== 'string') return null;
+        names.push(parsed);
+      } catch {
+        return null;
+      }
+    } else if (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2) {
+      names.push(raw.slice(1, -1).replace(/''/g, "'"));
+    } else {
+      // Strip trailing YAML comment on unquoted scalar.
+      const commentIdx = raw.indexOf(' #');
+      if (commentIdx !== -1) raw = raw.slice(0, commentIdx).trim();
+      if (!raw) return null;
+      names.push(raw);
+    }
+  }
+  return names;
+}
+
+/**
+ * Pure gate deciding whether `publishToWorkspace` can take the <1s fast-path
+ * using the worker's `stagedBundle` instead of spawning `processPublishRun`.
+ *
+ * Returns `{ ok: false, reason }` whenever anything is missing, stale, or
+ * outside the normal user-import flow (PR-review children, coding-agent runs,
+ * edited config after build, missing scope exports, older worker).
+ */
+export function canUseStagedBundleForFastPublish(row: {
+  prReviewParentId?: unknown;
+  codingAgent?: unknown;
+  generatedManifest?: { dsYaml: string; statecraftYaml: string };
+  stagedBundle?: StagedBundleValue;
+  proposedConfig?: unknown;
+  lastSuccessfulConfig?: unknown;
+  proposedComponents?: Array<{ name: string; included: boolean }>;
+  buildAttempts?: Array<{ ok: boolean; configHash?: string }>;
+}): { ok: true } | { ok: false; reason: string } {
+  if (row.prReviewParentId) return { ok: false, reason: 'pr_review_run' };
+  if (row.codingAgent) return { ok: false, reason: 'coding_agent_run' };
+  const staged = row.stagedBundle;
+  if (!staged) return { ok: false, reason: 'no_staged_bundle' };
+  if (!staged.buildConfigHash) return { ok: false, reason: 'missing_build_config_hash' };
+  if (!row.generatedManifest) return { ok: false, reason: 'no_manifest' };
+  if (staged.bundleExports.length === 0) return { ok: false, reason: 'empty_bundle_exports' };
+
+  // If the run's config was modified after `markReadyForPublish` (e.g. via
+  // `setProposedConfig` during a partial refinement) without re-staging,
+  // refuse the fast path so the full publish builds the latest config.
+  if (row.lastSuccessfulConfig === undefined) {
+    return { ok: false, reason: 'missing_last_successful_config' };
+  }
+  if (canonicalJson(row.proposedConfig ?? {}) !== canonicalJson(row.lastSuccessfulConfig)) {
+    return { ok: false, reason: 'config_diverged_from_staged' };
+  }
+
+  // If the most recent successful build attempt recorded a configHash, it must
+  // match the staged bundle's buildConfigHash.
+  const lastOkAttempt = [...(row.buildAttempts ?? [])].reverse().find((a) => a.ok);
+  if (lastOkAttempt?.configHash && lastOkAttempt.configHash !== staged.buildConfigHash) {
+    return { ok: false, reason: 'build_config_hash_mismatch' };
+  }
+
+  const exportSet = new Set(staged.bundleExports);
+  const scopeNames = extractYamlScopeNames(row.generatedManifest.dsYaml);
+  if (scopeNames === null) return { ok: false, reason: 'unparseable_yaml_scope' };
+  for (const name of scopeNames) {
+    if (!exportSet.has(name)) {
+      return { ok: false, reason: `scope_export_missing:${name}` };
+    }
+  }
+  for (const comp of row.proposedComponents ?? []) {
+    if (comp.included && !exportSet.has(comp.name)) {
+      return { ok: false, reason: `component_export_missing:${comp.name}` };
+    }
+  }
+  return { ok: true };
+}
+
+function collectStagedIds(staged: StagedBundleValue | undefined): Set<Id<'_storage'>> {
+  const ids = new Set<Id<'_storage'>>();
+  if (!staged) return ids;
+  ids.add(staged.jsStorageId);
+  if (staged.cssStorageId) ids.add(staged.cssStorageId);
+  for (const a of staged.assets ?? []) ids.add(a.storageId);
+  return ids;
+}
+
+async function deleteStagedBundleBlobs(
+  ctx: MutationCtx,
+  staged: StagedBundleValue | undefined,
+  keepIds?: Set<Id<'_storage'>>,
+): Promise<void> {
+  if (!staged) return;
+  for (const id of collectStagedIds(staged)) {
+    if (keepIds?.has(id)) continue;
+    try {
+      await ctx.storage.delete(id);
+    } catch {
+      // Ignore already-deleted blobs.
+    }
+  }
+}
+
+async function validateStagedBundleBlobs(
+  ctx: MutationCtx,
+  staged: StagedBundleValue,
+  cleanup?: () => Promise<void>,
+): Promise<{
+  jsBytes: number;
+  cssBytes: number | undefined;
+  multi: { assets: StagedBundleAsset[]; totalBytes: number } | null;
+}> {
+  const fail = async (fn: () => never): Promise<never> => {
+    if (cleanup) await cleanup();
+    return fn();
+  };
+
+  const limits = bundleByteLimits();
+  const jsMeta = await ctx.storage.getMetadata(staged.jsStorageId);
+  if (!jsMeta || overCap(jsMeta.size, limits.jsMaxBytes)) {
+    return fail(() => {
+      if (!jsMeta) throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
+      throwAppError('VALIDATION', {
+        resource: 'bundle-upload',
+        hint: 'js-too-large',
+        message: `Bundle too large — exceeds ${capMb(limits.jsMaxBytes)} MB limit`,
+      });
+    });
+  }
+
+  let cssBytes: number | undefined;
+  if (staged.cssStorageId) {
+    const cssMeta = await ctx.storage.getMetadata(staged.cssStorageId);
+    if (!cssMeta || overCap(cssMeta.size, limits.cssMaxBytes)) {
+      return fail(() => {
+        if (!cssMeta) throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
+        throwAppError('VALIDATION', {
+          resource: 'bundle-css-upload',
+          hint: 'css-too-large',
+          message: `Bundle CSS too large — exceeds ${capMb(limits.cssMaxBytes)} MB limit`,
+        });
+      });
+    }
+    cssBytes = cssMeta.size;
+  }
+
+  if (staged.assets === undefined) {
+    return { jsBytes: jsMeta.size, cssBytes, multi: null };
+  }
+
+  if (
+    staged.assets.length < 1 ||
+    staged.assets.length > BUNDLE_MAX_ASSET_COUNT ||
+    !staged.entryPath ||
+    !staged.contentHash
+  ) {
+    return fail(() =>
+      throwAppError('VALIDATION', {
+        resource: 'bundle-upload',
+        message: `multi-asset bundle requires 1..${BUNDLE_MAX_ASSET_COUNT} assets plus entryPath + contentHash`,
+      }),
+    );
+  }
+
+  const normalizedAssets: StagedBundleAsset[] = [];
+  let totalBytes = 0;
+  for (const a of staged.assets) {
+    const meta = await ctx.storage.getMetadata(a.storageId);
+    if (!meta) {
+      return fail(() => throwAppError('NOT_FOUND', { resource: 'bundle-asset-upload' }));
+    }
+    totalBytes += meta.size;
+    normalizedAssets.push({
+      path: a.path,
+      storageId: a.storageId,
+      contentType: a.contentType,
+      size: meta.size,
+    });
+  }
+
+  if (overCap(totalBytes, limits.totalMaxBytes)) {
+    return fail(() =>
+      throwAppError('VALIDATION', {
+        resource: 'bundle-upload',
+        hint: 'total-too-large',
+        message: `Bundle too large — exceeds ${capMb(limits.totalMaxBytes)} MB total limit`,
+      }),
+    );
+  }
+
+  const entry = normalizedAssets.find((a) => a.path === staged.entryPath);
+  if (!entry || entry.storageId !== staged.jsStorageId) {
+    return fail(() =>
+      throwAppError('VALIDATION', {
+        resource: 'bundle-upload',
+        message: 'multi-asset entry path missing or does not match jsStorageId',
+      }),
+    );
+  }
+
+  return {
+    jsBytes: jsMeta.size,
+    cssBytes,
+    multi: { assets: normalizedAssets, totalBytes },
+  };
 }
 
 // -----------------------------------------------------------------------------
@@ -254,16 +547,7 @@ export const authorizeFolderServe = mutation({
   },
 });
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 // Phase-3-ish refinement: after a run lands in `idle` the user can type a
 // follow-up instruction; we append it as a turn and flip status to `queued`
@@ -406,34 +690,7 @@ export const _expireFolderDispatch = internalMutation({
   },
 });
 
-export const appendQueuedPrompt = mutation({
-  args: {
-    runId: runIdArg,
-    text: v.string(),
-  },
-  handler: async (ctx, { runId, text }) => {
-    const trimmed = text.trim();
-    if (!trimmed) throwAppError('VALIDATION', { resource: 'design-system-import', hint: 'prompt-empty' });
-    if (trimmed.length > 4_000) {
-      throwAppError('VALIDATION', { resource: 'design-system-import', hint: 'prompt-too-long' });
-    }
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    const now = Date.now();
-    const id = `qup_${now}_${Math.random().toString(36).slice(2, 10)}`;
-    const next = row.queuedUserPrompts.concat({
-      id,
-      text: trimmed,
-      ts: now,
-      consumedAt: undefined,
-    });
-    await patchRun(ctx, runId, KIND, {
-      queuedUserPrompts: next,
-      updatedAt: now,
-    });
-    return { promptId: id };
-  },
-});
+export const appendQueuedPrompt = makeRunAppendQueuedPrompt(KIND);
 
 // Phase 4: the "user confirms publish" event. The worker's finalize step now
 // only stages the manifest on the row (status → `idle`) and waits. The user
@@ -462,7 +719,7 @@ export const publishToWorkspace = mutation({
   args: { runId: runIdArg },
   handler: async (ctx, { runId }) => {
     const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
+    const member = await requireMembership(ctx, row.workspaceId, 'editor');
 
     // Idempotent on retry — if the user double-clicks Publish, the second
     // call returns the already-minted id (when the worker has finished)
@@ -501,6 +758,93 @@ export const publishToWorkspace = mutation({
       });
       return { status: 'publishing' as const };
     }
+
+    // Fast-path (<1s publish): when the worker already staged a clean
+    // publish-ready bundle from the last green `try_build` and it matches the
+    // current config + `scope:`, attach its storage IDs straight onto the new
+    // `designSystems` row and mark the run `done` atomically. This eliminates
+    // the second full install+build AND bypasses `folderServedRecently` /
+    // `deferUntilFolderServed` so folder-relay imports publish even after the
+    // user's laptop has disconnected.
+    const fastCheck = canUseStagedBundleForFastPublish(row);
+    if (fastCheck.ok && row.stagedBundle) {
+      const staged = row.stagedBundle;
+      let validated: Awaited<ReturnType<typeof validateStagedBundleBlobs>> | null = null;
+      try {
+        validated = await validateStagedBundleBlobs(ctx, staged);
+      } catch {
+        // Any missing or out-of-cap staged blob falls through cleanly to the
+        // full worker publish path rather than failing the user's click.
+        validated = null;
+      }
+      if (validated) {
+        const proposed = row.proposedConfig ?? {};
+        const dsFramework = proposed.framework ?? row.frameworkHint ?? 'react';
+        const dsName = (proposed.name ?? `Imported ${dsFramework} DS`).trim();
+        if (!dsName) {
+          throwAppError('VALIDATION', {
+            resource: 'design-system-import',
+            hint: 'name-required-to-publish',
+          });
+        }
+        const baseSlug = slugify(proposed.slug ?? dsName);
+        const slug = await findAvailableDsSlug(ctx, row.workspaceId, baseSlug);
+        const now = Date.now();
+        const { jsBytes, cssBytes, multi } = validated;
+
+        const dsId = await ctx.db.insert('designSystems', {
+          workspaceId: row.workspaceId,
+          name: dsName,
+          slug,
+          framework: dsFramework,
+          createdBy: row.userId,
+          updatedAt: now,
+          repoSource: row.repoSource,
+          manifestSource: 'ci',
+          bundleStorageId: staged.jsStorageId,
+          bundleCssStorageId: staged.cssStorageId,
+          bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsBytes,
+          bundleCssBytes: cssBytes,
+          bundleAssets: multi ? multi.assets : undefined,
+          bundleEntryPath: multi ? staged.entryPath : undefined,
+          bundleContentHash: multi ? staged.contentHash : undefined,
+          bundleExports: staged.bundleExports,
+          ...(staged.packageExports !== undefined
+            ? { packageExports: staged.packageExports }
+            : {}),
+          ...(staged.hasFrame !== undefined ? { hasFrame: staged.hasFrame } : {}),
+          publishedBundle: {
+            jsHash: staged.jsHash,
+            cssHash: staged.cssHash,
+            cssBytes,
+            publishedAt: now,
+            publishedBy: member.userId,
+            publisherKind: 'ci',
+          },
+        });
+        await writeDesignSystemBody(ctx, dsId, {
+          yaml: row.generatedManifest.dsYaml,
+          manifestYaml: row.generatedManifest.statecraftYaml,
+          generatedStatecraftYaml: row.generatedManifest.statecraftYaml,
+        });
+        // Ownership of the staged blobs has transferred atomically to
+        // `designSystems`, so clear `stagedBundle` on the run row.
+        await patchRun(ctx, runId, KIND, {
+          finalDesignSystemId: dsId,
+          status: 'done',
+          currentPhase: 'published',
+          lastError: undefined,
+          classifiedHint: undefined,
+          lastErrorCommand: undefined,
+          pendingFolderDispatch: undefined,
+          publishingClaimedAtMs: undefined,
+          stagedBundle: undefined,
+          updatedAt: now,
+        });
+        return { designSystemId: dsId, status: 'done' as const };
+      }
+    }
+
     if (!folderServedRecently(row, Date.now())) {
       await deferUntilFolderServed(ctx, runId, 'publish');
       return { status: 'awaiting_folder_serve' as const };
@@ -747,14 +1091,25 @@ export const completePublishRun = mutation({
         message: 'Design system row does not belong to this run\'s workspace.',
       });
     }
+    const priorStaged = row.stagedBundle;
     const now = Date.now();
     await patchRun(ctx, runId, KIND, {
       finalDesignSystemId: designSystemId,
       status: 'done',
       currentPhase: 'published',
       publishingClaimedAtMs: undefined,
+      stagedBundle: undefined,
       updatedAt: now,
     });
+    if (priorStaged) {
+      const keepIds = new Set<Id<'_storage'>>();
+      if ('bundleStorageId' in ds && ds.bundleStorageId) keepIds.add(ds.bundleStorageId);
+      if ('bundleCssStorageId' in ds && ds.bundleCssStorageId) keepIds.add(ds.bundleCssStorageId);
+      if ('bundleAssets' in ds && ds.bundleAssets) {
+        for (const a of ds.bundleAssets) keepIds.add(a.storageId);
+      }
+      await deleteStagedBundleBlobs(ctx, priorStaged, keepIds);
+    }
     if (tokenIdToRevoke) {
       const tok = await ctx.db.get(tokenIdToRevoke);
       if (tok && 'revokedAt' in tok && tok.revokedAt === undefined) {
@@ -856,27 +1211,8 @@ export const failPublishRun = mutation({
 // Queries — frontend read-side
 // -----------------------------------------------------------------------------
 
-export const getById = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return null;
-    await requireMembership(ctx, row.workspaceId);
-    return row;
-  },
-});
-
-export const listForWorkspace = query({
-  args: {
-    workspaceId: v.id('workspaces'),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, { workspaceId, limit }) => {
-    await requireMembership(ctx, workspaceId);
-    const rows = await listWorkspaceRuns(ctx, workspaceId, KIND, Math.min(limit ?? 50, 200));
-    return rows;
-  },
-});
+export const getById = makeRunGetById(KIND);
+export const listForWorkspace = makeRunListForWorkspace(KIND);
 
 /**
  * The import first use should drop you back into, if any.
@@ -921,16 +1257,7 @@ export const resumableForFirstUse = query({
   },
 });
 
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return [];
-    await requireMembership(ctx, row.workspaceId);
-    const turns = await listRunTurns(ctx, runId);
-    return turns;
-  },
-});
+export const listTurns = makeRunListTurns(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing mutations (service-token gated, scope: journey:run).
@@ -1193,6 +1520,45 @@ export const recordComponentRenderStatus = mutation({
 // finalize fires again, this overwrites the previous staged manifest with
 // the new one. `findDesignSystemId` is left untouched so a later publish
 // still creates exactly one DS row.
+// Worker calls this right before `markReadyForPublish` to mint presigned upload
+// URLs for the clean publish-ready bundle from the last green `try_build`.
+// Reuses the same bundle byte limits and max asset count as `designSystems.ts`.
+export const generateStagedBundleUploadUrls = mutation({
+  args: {
+    serviceToken: v.string(),
+    runId: runIdArg,
+    count: v.number(),
+  },
+  handler: async (ctx, { serviceToken, runId, count }) => {
+    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
+    const row = await requireRunOfKind(ctx, runId, KIND);
+    if (row.finalDesignSystemId || row.status === 'done') {
+      throwAppError('CONFLICT', {
+        resource: 'design-system-import',
+        hint: 'already-published',
+        message: 'This import run has already been published.',
+      });
+    }
+    if (!Number.isInteger(count) || count < 1 || count > BUNDLE_MAX_ASSET_COUNT) {
+      throwAppError('VALIDATION', {
+        resource: 'bundle-upload',
+        message: `bundle asset count must be between 1 and ${BUNDLE_MAX_ASSET_COUNT}`,
+      });
+    }
+    const urls: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      urls.push(await ctx.storage.generateUploadUrl());
+    }
+    return {
+      urls,
+      limits: {
+        ...bundleByteLimits(),
+        maxAssetCount: BUNDLE_MAX_ASSET_COUNT,
+      },
+    };
+  },
+});
+
 export const markReadyForPublish = mutation({
   args: {
     serviceToken: v.string(),
@@ -1205,24 +1571,54 @@ export const markReadyForPublish = mutation({
       statecraftYaml: v.string(),
       dsYaml: v.string(),
     }),
+    // Optional clean publish-ready bundle from the last green `try_build`.
+    // When present, `publishToWorkspace` can attach it in <1s without running
+    // a second full build.
+    stagedBundle: v.optional(stagedBundleValidator),
   },
-  handler: async (ctx, { serviceToken, runId, generatedManifest }) => {
+  handler: async (ctx, { serviceToken, runId, generatedManifest, stagedBundle }) => {
     await requireRunToken(ctx, serviceToken, runId, 'journey:run');
     const row = await requireRunOfKind(ctx, runId, KIND);
     // If the user already published this run, refuse to stage a new
     // manifest — the run is terminal and a refinement would have been
-    // rejected at submitRefinement anyway.
+    // rejected at submitRefinement anyway. Drop any freshly uploaded blobs so
+    // they don't sit around until the storage sweep.
     if (row.finalDesignSystemId) {
+      if (stagedBundle) await deleteStagedBundleBlobs(ctx, stagedBundle);
       return { alreadyPublished: true as const, designSystemId: row.finalDesignSystemId };
     }
+
+    let normalizedStaged: StagedBundleValue | undefined;
+    if (stagedBundle) {
+      const validated = await validateStagedBundleBlobs(ctx, stagedBundle, () =>
+        deleteStagedBundleBlobs(ctx, stagedBundle),
+      );
+      normalizedStaged = {
+        ...stagedBundle,
+        assets: validated.multi ? validated.multi.assets : undefined,
+        entryPath: validated.multi ? stagedBundle.entryPath : undefined,
+        contentHash: validated.multi ? stagedBundle.contentHash : undefined,
+      };
+    }
+
+    const priorStaged = row.stagedBundle;
     const now = Date.now();
     await patchRun(ctx, runId, KIND, {
       generatedManifest,
+      // Always overwrite (or clear when absent) so a refinement that didn't
+      // stage a new bundle cannot accidentally publish a stale pre-refinement
+      // bundle.
+      stagedBundle: normalizedStaged,
       lastSuccessfulConfig: row.proposedConfig ?? {},
       status: 'idle',
       currentPhase: 'awaiting_publish_confirmation',
       updatedAt: now,
     });
+    // Patch-before-delete: remove any prior staged blobs after the row points
+    // to the new generation so a mid-flight failure can't leave dangling refs.
+    if (priorStaged) {
+      await deleteStagedBundleBlobs(ctx, priorStaged, collectStagedIds(normalizedStaged));
+    }
     // The moment the run stops being worker-owned and starts waiting on a
     // person. Scheduled rather than awaited inline so a mail failure can't roll
     // back the row this notification is about.
@@ -1231,96 +1627,10 @@ export const markReadyForPublish = mutation({
   },
 });
 
-export const appendTurn = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    turnIndex: v.number(),
-    role: v.union(
-      v.literal('user'),
-      v.literal('assistant'),
-      v.literal('system'),
-      v.literal('tool'),
-    ),
-    content: v.string(),
-    kind: v.union(
-      v.literal('message'),
-      v.literal('tool_use'),
-      v.literal('tool_result'),
-      v.literal('phase'),
-    ),
-  },
-  handler: async (ctx, args) => {
-    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
-    await requireRunOfKind(ctx, args.runId, KIND);
-    await appendRunTurn(ctx, args.runId, {
-      turnIndex: args.turnIndex,
-      role: args.role,
-      content: args.content,
-      kind: args.kind,
-    });
-  },
-});
-
-export const drainQueuedPrompts = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    const now = Date.now();
-    const drained = row.queuedUserPrompts.filter((p) => p.consumedAt === undefined);
-    if (drained.length === 0) {
-      return { drained: [] as Array<{ id: string; text: string; ts: number }> };
-    }
-    const next = row.queuedUserPrompts.map((p) =>
-      p.consumedAt === undefined ? { ...p, consumedAt: now } : p,
-    );
-    await patchRun(ctx, runId, KIND, {
-      queuedUserPrompts: next,
-      updatedAt: now,
-    });
-    return {
-      drained: drained.map((p) => ({ id: p.id, text: p.text, ts: p.ts })),
-    };
-  },
-});
-
-export const getRunStatus = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return { ...VANISHED_RUN_STATUS };
-    return {
-      status: row.status,
-      queuedCount: row.queuedUserPrompts.filter((p) => p.consumedAt === undefined).length,
-    };
-  },
-});
-
-export const getTurnsForRun = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const turns = await listRunTurns(ctx, runId);
-    return turns.map((t) => ({
-      _id: t._id,
-      turnIndex: t.turnIndex,
-      role: t.role,
-      content: t.content,
-      kind: t.kind,
-    }));
-  },
-});
+export const appendTurn = makeRunAppendTurn(KIND);
+export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
+export const getRunStatus = makeRunGetStatus(KIND);
+export const getTurnsForRun = makeRunGetTurns(KIND);
 
 // Worker-facing action that resolves the DS-import run's read credential.
 // Mirrors `journeyImports.getRepoCredentialForRun` — see that file for the

@@ -333,6 +333,225 @@ export function isMissingBrowserError(message: string): boolean {
   );
 }
 
+const BROWSER_IDLE_TIMEOUT_MS = 60_000;
+
+export interface PoolBrowserContext {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  addInitScript(fn: () => void): Promise<any>;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  newPage(): Promise<any>;
+  close(): Promise<void>;
+}
+
+export interface PoolBrowser {
+  isConnected(): boolean;
+  newContext(options?: Record<string, unknown>): Promise<PoolBrowserContext>;
+  close(): Promise<void>;
+  on?(event: "disconnected", listener: () => void): void;
+}
+
+export interface CaptureBrowserPool {
+  withContext<T>(
+    localMode: boolean,
+    contextOptions: Record<string, unknown>,
+    fn: (context: PoolBrowserContext) => Promise<T>,
+  ): Promise<T>;
+  close(): Promise<void>;
+}
+
+/**
+ * Lazy single-browser pool for headless captures. Reuses one warm Chromium
+ * process across captures while isolating every capture in its own fresh
+ * `BrowserContext` (closed in `finally`), relaunches if the browser
+ * disconnects, and shuts down after an idle timeout so idle workers do not
+ * hold Chromium memory indefinitely.
+ */
+export function createCaptureBrowserPool(opts: {
+  launch: (localMode: boolean) => Promise<PoolBrowser>;
+  idleTimeoutMs?: number;
+}): CaptureBrowserPool {
+  const idleTimeoutMs = opts.idleTimeoutMs ?? BROWSER_IDLE_TIMEOUT_MS;
+  let browser: PoolBrowser | null = null;
+  let browserLocalMode: boolean | null = null;
+  let launchPromise: Promise<PoolBrowser> | null = null;
+  let launchLocalMode: boolean | null = null;
+  let activeContexts = 0;
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let generation = 0;
+
+  function clearIdleTimer(): void {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
+  function scheduleIdleClose(): void {
+    clearIdleTimer();
+    if (activeContexts > 0 || !browser || !browser.isConnected()) return;
+    if (idleTimeoutMs <= 0) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (activeContexts === 0) void close();
+    }, idleTimeoutMs);
+    idleTimer.unref?.();
+  }
+
+  function attachDisconnectListener(b: PoolBrowser): void {
+    b.on?.("disconnected", () => {
+      if (browser === b) {
+        browser = null;
+        browserLocalMode = null;
+        clearIdleTimer();
+      }
+    });
+  }
+
+  async function acquireBrowser(localMode: boolean): Promise<PoolBrowser> {
+    if (browser) {
+      if (browser.isConnected() && browserLocalMode === localMode) {
+        return browser;
+      }
+      const stale = browser;
+      browser = null;
+      browserLocalMode = null;
+      if (stale.isConnected()) {
+        await stale.close().catch(() => undefined);
+      }
+    }
+
+    if (launchPromise) {
+      if (launchLocalMode === localMode) {
+        return launchPromise;
+      }
+      // Wait for an in-flight launch for another mode, then replace it.
+      const other = await launchPromise.catch(() => null);
+      if (other && (browser as PoolBrowser | null) === other) {
+        browser = null;
+        browserLocalMode = null;
+        if (other.isConnected()) {
+          await other.close().catch(() => undefined);
+        }
+      }
+    }
+
+    const launchGen = generation;
+    launchLocalMode = localMode;
+    const pending = opts
+      .launch(localMode)
+      .then(async (launched) => {
+        if (launchPromise === pending) {
+          launchPromise = null;
+          launchLocalMode = null;
+        }
+        if (generation !== launchGen) {
+          await launched.close().catch(() => undefined);
+          throw new Error("Capture browser pool was closed during launch.");
+        }
+        browser = launched;
+        browserLocalMode = localMode;
+        attachDisconnectListener(launched);
+        return launched;
+      })
+      .catch((err) => {
+        if (launchPromise === pending) {
+          launchPromise = null;
+          launchLocalMode = null;
+        }
+        throw err;
+      });
+    launchPromise = pending;
+    return pending;
+  }
+
+  async function close(): Promise<void> {
+    generation++;
+    clearIdleTimer();
+    const toClose = browser;
+    const inFlight = launchPromise;
+    browser = null;
+    browserLocalMode = null;
+    launchPromise = null;
+    launchLocalMode = null;
+    if (toClose) {
+      await toClose.close().catch(() => undefined);
+    }
+    if (inFlight) {
+      await inFlight.then(
+        (b) => b.close().catch(() => undefined),
+        () => undefined,
+      );
+    }
+  }
+
+  async function withContext<T>(
+    localMode: boolean,
+    contextOptions: Record<string, unknown>,
+    fn: (context: PoolBrowserContext) => Promise<T>,
+  ): Promise<T> {
+    clearIdleTimer();
+    activeContexts++;
+    let context: PoolBrowserContext | null = null;
+    try {
+      let b = await acquireBrowser(localMode);
+      try {
+        context = await b.newContext(contextOptions);
+      } catch (err) {
+        if (!b.isConnected()) {
+          if (browser === b) {
+            browser = null;
+            browserLocalMode = null;
+          }
+          b = await acquireBrowser(localMode);
+          context = await b.newContext(contextOptions);
+        } else {
+          throw err;
+        }
+      }
+      return await fn(context);
+    } finally {
+      if (context) await context.close().catch(() => undefined);
+      activeContexts = Math.max(0, activeContexts - 1);
+      if (activeContexts === 0) scheduleIdleClose();
+    }
+  }
+
+  return { withContext, close };
+}
+
+async function launchPlaywrightBrowser(localMode: boolean): Promise<PoolBrowser> {
+  // Optional dependency, loaded lazily so the worker still boots (and the
+  // pasted-HTML path still works) on an image without Playwright/Chromium. A
+  // non-literal specifier keeps this out of the type-checker's module graph.
+  const spec = "playwright";
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let pw: any;
+  try {
+    pw = await import(/* @vite-ignore */ spec);
+  } catch {
+    throw new CaptureError(noBrowserMessage(localMode), "no_chromium");
+  }
+  try {
+    return (await pw.chromium.launch(browserLaunchOptions(localMode))) as PoolBrowser;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (isMissingBrowserError(msg)) {
+      throw new CaptureError(noBrowserMessage(localMode), "no_chromium");
+    }
+    throw err;
+  }
+}
+
+const defaultBrowserPool = createCaptureBrowserPool({
+  launch: launchPlaywrightBrowser,
+  idleTimeoutMs: BROWSER_IDLE_TIMEOUT_MS,
+});
+
+/** Close the shared headless capture browser if one is currently warm. */
+export async function closeCaptureBrowser(): Promise<void> {
+  await defaultBrowserPool.close();
+}
+
 async function captureUrl(rawUrl: string): Promise<CaptureResult> {
   const pre = checkUrlForSsrf(rawUrl, SSRF_OPTS);
   if (!pre.ok) throw new CaptureError(pre.message ?? "URL rejected.", "ssrf");
@@ -348,37 +567,16 @@ async function captureUrl(rawUrl: string): Promise<CaptureResult> {
     );
   }
 
-  // Optional dependency, loaded lazily so the worker still boots (and the
-  // pasted-HTML path still works) on an image without Playwright/Chromium. A
-  // non-literal specifier keeps this out of the type-checker's module graph.
-  const spec = "playwright";
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let pw: any;
   const localMode = isLocalSingleUser();
-  try {
-    pw = await import(/* @vite-ignore */ spec);
-  } catch {
-    throw new CaptureError(noBrowserMessage(localMode), "no_chromium");
-  }
+  const contextOptions = {
+    viewport: VIEWPORT,
+    // A normal desktop UA so sites don't serve a bot/blank shell.
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
+      "(KHTML, like Gecko) Chrome/125.0 Safari/537.36 StatecraftTrace/1.0",
+  };
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let browser: any = null;
-  try {
-    try {
-      browser = await pw.chromium.launch(browserLaunchOptions(localMode));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (isMissingBrowserError(msg)) throw new CaptureError(noBrowserMessage(localMode), "no_chromium");
-      throw err;
-    }
-    const context = await browser.newContext({
-      viewport: VIEWPORT,
-      // A normal desktop UA so sites don't serve a bot/blank shell.
-      userAgent:
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 " +
-        "(KHTML, like Gecko) Chrome/125.0 Safari/537.36 StatecraftTrace/1.0",
-    });
-
+  return defaultBrowserPool.withContext(localMode, contextOptions, async (context) => {
     // `inPageDigest` is serialized and re-evaluated inside the page, so it must
     // reference nothing from module scope. It doesn't in the source, but the
     // worker runs under tsx, whose esbuild pass has `keepNames` on, and that
@@ -492,9 +690,7 @@ async function captureUrl(rawUrl: string): Promise<CaptureResult> {
       screenshot: { mediaType: "image/png", base64, buffer },
       mode: "headless",
     };
-  } finally {
-    if (browser) await browser.close().catch(() => undefined);
-  }
+  });
 }
 
 // Serialized and run inside the page by Playwright. Must be self-contained

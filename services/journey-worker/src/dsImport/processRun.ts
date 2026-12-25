@@ -6,14 +6,19 @@
 // with no bundle attached. Phase 3 replaces the stub with the real Rust
 // bundler and attaches bundle storage ids.
 
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import YAML from 'yaml';
 import { log } from '../log.js';
 import { describeError } from '../errors.js';
 import { recordFailure } from '../failRun.js';
+import { buildsAreSeparate } from '../buildHost/index.js';
 import type {
   ClaimedDsRun,
   BackendClientWrapper,
   ProposedComponent,
   ProposedConfigPatch,
+  StagedBundleInput,
 } from '../backendClient.js';
 import {
   RepoCloneError,
@@ -24,7 +29,14 @@ import {
 } from '../repoIngest/git.js';
 import { toRepoRef } from '../../../../backend/lib/repoCredential.js';
 import { runDsAgent } from './agentLoop.js';
+import {
+  STAGED_DIR_NAME,
+  computeBuildConfigHash,
+  readBuildArtifactBytes,
+  type StagedBuildArtifact,
+} from './bundlerRunner.js';
 import { buildAnalyzePrompt, buildRefinePrompt } from './prompts.js';
+import { detectRepoBundler } from './detectBundler.js';
 import { renderGeneratedManifest } from './manifest.js';
 import { parseDesignSystemYaml } from './yamlValidator.js';
 import { materializeFolderToTemp } from './materializeFolder.js';
@@ -294,6 +306,30 @@ export async function processDsRun(
     ...(run.proposedComponents ?? []),
   ];
 
+  // Detect whether the repo uses a supported native bundler (`build.bundler`).
+  // Seed `proposedConfig` before the agent loop starts so both `try_build` and
+  // `finalize` emit `build.bundler` (and skip legacy-only keys) automatically,
+  // while leaving Vite < 4 and bundler-less repos on the legacy path.
+  const detectedBundler = await detectRepoBundler(cloned.repoRoot, {
+    subDir: proposedConfig.installCwd,
+  });
+  if (detectedBundler && !proposedConfig.bundler) {
+    proposedConfig.bundler = detectedBundler.bundler;
+    if (detectedBundler.bundlerConfig && !proposedConfig.bundlerConfig) {
+      proposedConfig.bundlerConfig = detectedBundler.bundlerConfig;
+    }
+    if (detectedBundler.bundlerRoot && !proposedConfig.bundlerRoot) {
+      proposedConfig.bundlerRoot = detectedBundler.bundlerRoot;
+    }
+    log.info('ds: detected repo bundler', {
+      runId: run._id,
+      bundler: detectedBundler.bundler,
+      bundlerConfig: detectedBundler.bundlerConfig,
+      bundlerRoot: detectedBundler.bundlerRoot,
+      detectedVersion: detectedBundler.detectedVersion,
+    });
+  }
+
   // Flip to analyzing or building depending on mode. The schema's `analyzing`
   // state is the canonical "agent active" status, and `building` is reserved
   // for when try_build is in flight (Phase 3+).
@@ -344,6 +380,7 @@ export async function processDsRun(
     systemPrompt = buildRefinePrompt({
       repoLabel,
       frameworkHint: run.frameworkHint,
+      detectedBundler,
       currentConfig: proposedConfig as Record<string, unknown>,
       currentComponents: proposedComponents.map((c) => ({
         name: c.name,
@@ -356,6 +393,7 @@ export async function processDsRun(
     systemPrompt = buildAnalyzePrompt({
       repoLabel,
       frameworkHint: run.frameworkHint,
+      detectedBundler,
     });
     userMessage = `Analyze the repo (${repoLabel}) and produce a complete design-system import configuration. Start with read_package_json.`;
   }
@@ -512,11 +550,31 @@ export async function processDsRun(
           return;
         }
       }
+      let stagedBundle: StagedBundleInput | undefined;
+      if (result.stagedBuild) {
+        try {
+          stagedBundle = await uploadStagedBundleForRun({
+            client,
+            serviceToken,
+            runId: run._id,
+            proposedConfig,
+            proposedComponents,
+            dsYaml: manifest.dsYaml,
+            staged: result.stagedBuild,
+          });
+        } catch (err) {
+          log.warn('ds: staging bundle upload failed — falling back to manifest-only stage', {
+            runId: run._id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
       try {
         const stageResult = await client.markDsReadyForPublish(
           serviceToken,
           run._id,
           manifest,
+          stagedBundle,
         );
         if (stageResult.alreadyPublished) {
           // Edge case: a refinement re-run on a row the user already
@@ -531,6 +589,7 @@ export async function processDsRun(
         log.info('ds: staged for user-confirmed publish', {
           runId: run._id,
           components: proposedComponents.filter((c) => c.included).length,
+          stagedBundle: Boolean(stagedBundle),
         });
         await client.appendDsTurn(serviceToken, run._id, {
           turnIndex: turnIndex.next++,
@@ -539,6 +598,7 @@ export async function processDsRun(
           content: JSON.stringify({
             phase: 'awaiting_publish_confirmation',
             components: proposedComponents.filter((c) => c.included).length,
+            stagedBundle: Boolean(stagedBundle),
           }),
         });
       } catch (err) {
@@ -581,6 +641,21 @@ export async function processDsRun(
       `Agent loop failed: ${describeError(err)}`,
     );
   } finally {
+    // Clean up any clean staged bundle directory written by `try_build`. On
+    // team servers with separate build accounts, `cloned.cleanup()` removes
+    // the build tree copy; in Local mode, `localFolder.buildDir` survives
+    // until publish so we explicitly remove the staged bundle dir here.
+    if (!buildsAreSeparate()) {
+      const stagedDirs = new Set<string>();
+      if (localFolder?.buildDir) {
+        stagedDirs.add(path.join(localFolder.buildDir, STAGED_DIR_NAME));
+      } else {
+        stagedDirs.add(path.join(cloned.repoRoot, STAGED_DIR_NAME));
+      }
+      for (const dir of stagedDirs) {
+        await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
     try {
       await cloned.cleanup();
     } catch (err) {
@@ -647,4 +722,190 @@ async function fail(
         content: message,
       }),
   });
+}
+
+const STAGED_UPLOAD_CONCURRENCY = 8;
+
+/**
+ * Upload the clean (map-free) staged bundle from the last green `try_build`
+ * when `proposedConfig` still matches `staged.buildConfigHash` and every
+ * component in `dsYaml` `scope:` / included `proposedComponents` is present in
+ * `staged.bundleExports`. Returns `undefined` when staging should be skipped so
+ * `publishToWorkspace` falls back to `processPublishRun`.
+ */
+export async function uploadStagedBundleForRun(opts: {
+  client: Pick<BackendClientWrapper, 'generateStagedBundleUploadUrls'>;
+  serviceToken: string;
+  runId: Id<'runs'>;
+  proposedConfig: ProposedConfigPatch;
+  proposedComponents: ProposedComponent[];
+  dsYaml: string;
+  staged: StagedBuildArtifact;
+  fetchImpl?: typeof fetch;
+}): Promise<StagedBundleInput | undefined> {
+  const { staged } = opts;
+  const currentHash = computeBuildConfigHash(opts.proposedConfig);
+  if (currentHash !== staged.buildConfigHash) {
+    log.info('ds: skipping stagedBundle upload (config changed since last try_build)', {
+      runId: opts.runId,
+    });
+    return undefined;
+  }
+  if (staged.bundleExports.length === 0) {
+    return undefined;
+  }
+
+  const exportSet = new Set(staged.bundleExports);
+  const parsedYaml = YAML.parse(opts.dsYaml) as { scope?: unknown } | null;
+  if (!parsedYaml || !Array.isArray(parsedYaml.scope)) {
+    return undefined;
+  }
+  for (const entry of parsedYaml.scope) {
+    if (typeof entry !== 'string' || !exportSet.has(entry)) {
+      log.info('ds: skipping stagedBundle upload (scope export missing from bundle)', {
+        runId: opts.runId,
+        missing: String(entry),
+      });
+      return undefined;
+    }
+  }
+  for (const comp of opts.proposedComponents) {
+    if (comp.included && !exportSet.has(comp.name)) {
+      log.info('ds: skipping stagedBundle upload (included component missing from bundle)', {
+        runId: opts.runId,
+        missing: comp.name,
+      });
+      return undefined;
+    }
+  }
+
+  // Filter out `.map` files as defense in depth (publish.rs already excludes them).
+  const cleanAssets = staged.assets.filter(
+    (a) => !a.path.toLowerCase().endsWith('.map') && !a.path.includes('..'),
+  );
+  const filesToUpload = staged.isMultiAsset
+    ? cleanAssets
+    : cleanAssets.filter(
+        (a) => a.path === staged.entryPath || a.path === 'bundle.css',
+      );
+  if (filesToUpload.length === 0) return undefined;
+
+  const { urls, limits } = await opts.client.generateStagedBundleUploadUrls(
+    opts.serviceToken,
+    opts.runId,
+    filesToUpload.length,
+  );
+  if (urls.length !== filesToUpload.length) {
+    throw new Error(
+      `Expected ${filesToUpload.length} upload URLs, got ${urls.length}`,
+    );
+  }
+
+  // Pre-check byte limits before POSTing blobs.
+  const entryAsset = filesToUpload.find((a) => a.path === staged.entryPath);
+  if (!entryAsset) return undefined;
+  const cssAsset = filesToUpload.find((a) => a.path === 'bundle.css');
+  if (limits.jsMaxBytes !== null && entryAsset.size > limits.jsMaxBytes) {
+    log.warn('ds: staged JS exceeds server limit — skipping stage', {
+      runId: opts.runId,
+      size: entryAsset.size,
+      limit: limits.jsMaxBytes,
+    });
+    return undefined;
+  }
+  if (
+    cssAsset &&
+    limits.cssMaxBytes !== null &&
+    cssAsset.size > limits.cssMaxBytes
+  ) {
+    log.warn('ds: staged CSS exceeds server limit — skipping stage', {
+      runId: opts.runId,
+      size: cssAsset.size,
+      limit: limits.cssMaxBytes,
+    });
+    return undefined;
+  }
+  if (staged.isMultiAsset) {
+    const totalSize = filesToUpload.reduce((sum, a) => sum + a.size, 0);
+    if (
+      filesToUpload.length > limits.maxAssetCount ||
+      (limits.totalMaxBytes !== null && totalSize > limits.totalMaxBytes)
+    ) {
+      log.warn('ds: staged multi-asset bundle exceeds server limit — skipping stage', {
+        runId: opts.runId,
+        count: filesToUpload.length,
+        totalSize,
+      });
+      return undefined;
+    }
+  }
+
+  const doFetch = opts.fetchImpl ?? fetch;
+  const uploaded: Array<{
+    path: string;
+    storageId: Id<'_storage'>;
+    contentType: string;
+    size: number;
+  }> = new Array(filesToUpload.length);
+
+  let nextIdx = 0;
+  const worker = async () => {
+    for (;;) {
+      const idx = nextIdx++;
+      if (idx >= filesToUpload.length) return;
+      const asset = filesToUpload[idx];
+      const filePath = path.join(staged.stagedDir, asset.path);
+      const bytes = await readBuildArtifactBytes(filePath, staged.stagedDir);
+      const res = await doFetch(urls[idx], {
+        method: 'POST',
+        headers: { 'Content-Type': asset.contentType },
+        body: new Uint8Array(bytes),
+      });
+      if (!res.ok) {
+        throw new Error(
+          `Upload failed for ${asset.path}: HTTP ${res.status}`,
+        );
+      }
+      const body = (await res.json()) as { storageId?: string };
+      if (!body.storageId) {
+        throw new Error(`Upload response missing storageId for ${asset.path}`);
+      }
+      uploaded[idx] = {
+        path: asset.path,
+        storageId: body.storageId as Id<'_storage'>,
+        contentType: asset.contentType,
+        size: bytes.length,
+      };
+    }
+  };
+
+  const workers = Array.from(
+    { length: Math.min(STAGED_UPLOAD_CONCURRENCY, filesToUpload.length) },
+    () => worker(),
+  );
+  await Promise.all(workers);
+
+  const uploadedEntry = uploaded.find((u) => u.path === staged.entryPath);
+  if (!uploadedEntry) return undefined;
+  const uploadedCss = uploaded.find((u) => u.path === 'bundle.css');
+
+  return {
+    buildConfigHash: staged.buildConfigHash,
+    jsStorageId: uploadedEntry.storageId,
+    ...(uploadedCss ? { cssStorageId: uploadedCss.storageId } : {}),
+    ...(staged.isMultiAsset && staged.contentHash
+      ? {
+          assets: uploaded,
+          entryPath: staged.entryPath,
+          contentHash: staged.contentHash,
+        }
+      : {}),
+    jsHash: staged.jsHash,
+    ...(staged.cssHash ? { cssHash: staged.cssHash } : {}),
+    bundleExports: staged.bundleExports,
+    ...(staged.packageExports.length > 0
+      ? { packageExports: staged.packageExports }
+      : {}),
+    hasFrame: staged.hasFrame,
+  };
 }

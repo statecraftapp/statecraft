@@ -14,10 +14,11 @@
 // to match what the Rust daemon parses) and the daemon wires it into the
 // bundle build.
 
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { log } from '../log.js';
-import { openTree, runBuild, type BuildResult } from '../buildHost/index.js';
+import { buildsAreSeparate, openTree, runBuild, startBuild, type BuildResult } from '../buildHost/index.js';
 import { checkBundle, readBuildLogs } from '../buildTasks/index.js';
 import { stripAnsi, tailLines } from '../buildTasks/buildLogs.js';
 import type { ComponentRenderResult } from '../renderHarness.js';
@@ -73,12 +74,15 @@ const VERSION_GATED_KEYS: Array<{ key: string; since: string; needs: (c: Propose
   {
     key: 'build.plugins / build.pluginsSource',
     since: '3.6.3',
-    needs: (c) => c.plugins != null || c.pluginsSource != null,
+    needs: (c) => (!c.bundler || c.bundler === 'legacy') && (c.plugins != null || c.pluginsSource != null),
   },
   {
     key: 'build.extraPackages',
     since: '3.6.3',
-    needs: (c) => c.extraPackages != null && Object.keys(c.extraPackages).length > 0,
+    needs: (c) =>
+      (!c.bundler || c.bundler === 'legacy') &&
+      c.extraPackages != null &&
+      Object.keys(c.extraPackages).length > 0,
   },
   {
     // A 3.6.4 binary has `peers` in SERVER_OWNED_KEYS and drops the key with
@@ -158,8 +162,178 @@ async function readCliVersion(): Promise<string | null> {
 // production.
 const BUILD_TIMEOUT_MS = Number(process.env.DS_BUILD_TIMEOUT_MS ?? 20 * 60 * 1000);
 
+export const STAGED_DIR_NAME = '_statecraft_import_staged';
+export const STAGED_META_FILE = 'staged-meta.json';
+
+export interface StagedBuildArtifact {
+  buildConfigHash: string;
+  /** Directory holding the clean map-free bundle files (in `tree.root`). */
+  stagedDir: string;
+  jsHash: string;
+  cssHash?: string;
+  jsSize: number;
+  cssSize?: number;
+  bundleExports: string[];
+  packageExports: Array<{ name: string; package: string }>;
+  hasFrame: boolean;
+  entryPath: string;
+  contentHash?: string;
+  isMultiAsset: boolean;
+  assets: Array<{ path: string; contentType: string; size: number }>;
+}
+
+/**
+ * Canonical SHA-256 hash of every config input that affects the built JS/CSS
+ * bundle (`renderCiBuildBlocks(config)` + `styleCache` + `peers` + `framework`).
+ * Non-build metadata (name, docs, tokens, typography, component descriptions)
+ * is intentionally excluded so editing those after `try_build` does not
+ * invalidate the staged bundle.
+ */
+export function computeBuildConfigHash(config: ProposedConfigPatch): string {
+  const buildBlocks = renderCiBuildBlocks(config).join('\n');
+  const styleCache =
+    config.styleCache && config.styleCache !== 'none' ? config.styleCache : 'none';
+  const peers = [...(config.peers ?? [])]
+    .map((p) => ({ specifier: p.specifier, url: p.url }))
+    .sort(
+      (a, b) =>
+        a.specifier.localeCompare(b.specifier) || a.url.localeCompare(b.url),
+    );
+  const framework = config.framework ?? 'react';
+
+  const hash = createHash('sha256');
+  hash.update(buildBlocks);
+  hash.update('\0');
+  hash.update(styleCache);
+  hash.update('\0');
+  hash.update(JSON.stringify(peers));
+  hash.update('\0');
+  hash.update(framework);
+  return hash.digest('hex');
+}
+
+/**
+ * Read a file from the build directory. In Local mode (same account) this reads
+ * straight from disk; on a team server with separate build accounts it streams
+ * raw bytes through `startBuild` without an 8 MB stdout truncation cap.
+ */
+export async function readBuildArtifactBytes(
+  filePath: string,
+  cwd: string,
+): Promise<Buffer> {
+  if (!buildsAreSeparate()) {
+    return fs.readFile(filePath);
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    const proc = startBuild({ bin: '/bin/cat', args: [filePath], cwd });
+    const chunks: Buffer[] = [];
+    let stderr = '';
+    proc.stdout.on('data', (chunk: Buffer) => {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    proc.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    proc.events.once('error', (err: Error) => reject(err));
+    proc.events.once('close', (code: number | null) => {
+      if (code === 0) {
+        resolve(Buffer.concat(chunks));
+      } else {
+        reject(new Error(`Failed to read build artifact ${filePath} (exit ${code}): ${stderr.trim()}`));
+      }
+    });
+    proc.endInput();
+  });
+}
+
+async function readStagedBuildArtifact(
+  stagedDir: string,
+  buildConfigHash: string,
+): Promise<StagedBuildArtifact | undefined> {
+  const metaPath = path.join(stagedDir, STAGED_META_FILE);
+  let raw: Buffer;
+  try {
+    raw = await readBuildArtifactBytes(metaPath, stagedDir);
+  } catch {
+    // Older `statecraft` CLI binary that does not write staged-meta.json.
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw.toString('utf8')) as {
+      jsHash?: unknown;
+      cssHash?: unknown;
+      jsSize?: unknown;
+      cssSize?: unknown;
+      bundleExports?: unknown;
+      packageExports?: unknown;
+      hasFrame?: unknown;
+      entryPath?: unknown;
+      contentHash?: unknown;
+      isMultiAsset?: unknown;
+      assets?: unknown;
+    };
+    if (
+      typeof parsed.jsHash !== 'string' ||
+      !parsed.jsHash ||
+      typeof parsed.jsSize !== 'number' ||
+      typeof parsed.entryPath !== 'string' ||
+      !parsed.entryPath ||
+      !Array.isArray(parsed.bundleExports) ||
+      !Array.isArray(parsed.assets)
+    ) {
+      return undefined;
+    }
+    const assets = (parsed.assets as Array<Record<string, unknown>>)
+      .filter(
+        (a): a is { path: string; contentType: string; size: number } =>
+          typeof a.path === 'string' &&
+          !a.path.toLowerCase().endsWith('.map') &&
+          !a.path.includes('..') &&
+          typeof a.contentType === 'string' &&
+          typeof a.size === 'number',
+      )
+      .map((a) => ({ path: a.path, contentType: a.contentType, size: a.size }));
+    if (assets.length === 0) return undefined;
+    const packageExports = Array.isArray(parsed.packageExports)
+      ? (parsed.packageExports as Array<Record<string, unknown>>)
+          .filter(
+            (p): p is { name: string; package: string } =>
+              typeof p.name === 'string' && typeof p.package === 'string',
+          )
+          .map((p) => ({ name: p.name, package: p.package }))
+      : [];
+    return {
+      buildConfigHash,
+      stagedDir,
+      jsHash: parsed.jsHash,
+      cssHash: typeof parsed.cssHash === 'string' ? parsed.cssHash : undefined,
+      jsSize: parsed.jsSize,
+      cssSize: typeof parsed.cssSize === 'number' ? parsed.cssSize : undefined,
+      bundleExports: parsed.bundleExports.filter((e): e is string => typeof e === 'string'),
+      packageExports,
+      hasFrame: Boolean(parsed.hasFrame),
+      entryPath: parsed.entryPath,
+      contentHash: typeof parsed.contentHash === 'string' ? parsed.contentHash : undefined,
+      isMultiAsset: Boolean(parsed.isMultiAsset),
+      assets,
+    };
+  } catch (err) {
+    log.warn('ds: failed to parse staged-meta.json', {
+      metaPath,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
 export interface DryBuildOutcome {
   attempt: BuildAttemptInput;
+  /**
+   * Clean publish-ready bundle metadata from `BuildOnly`'s `_statecraft_import_staged/`
+   * directory. Kept out of `payload` so the agent's tool_result stays compact;
+   * `processRun` uploads it on `finalize` when `buildConfigHash` still matches.
+   */
+  stagedBuild?: StagedBuildArtifact;
   // Free-form fields the agent might want to see in the tool_result. Phase
   // 1's stub returned a fixed shape, and we keep it stable so the agent's
   // prompts do not need rewording each time the underlying binary's JSON
@@ -487,6 +661,10 @@ export async function runDryBuild(opts: {
         });
       }
 
+      const buildConfigHash = computeBuildConfigHash(opts.proposedConfig);
+      const stagedDir = path.join(path.dirname(bundleJsAbs), STAGED_DIR_NAME);
+      const stagedBuild = await readStagedBuildArtifact(stagedDir, buildConfigHash);
+
       return {
         attempt: {
           attemptId: opts.attemptId,
@@ -494,7 +672,9 @@ export async function runDryBuild(opts: {
           completedAtMs,
           phase: 'done',
           ok: true,
+          configHash: buildConfigHash,
         },
+        stagedBuild,
         payload: {
           ok: true,
           phase: 'done',
@@ -668,7 +848,7 @@ async function runBundleChecks(
 // packageManager / installCwd overrides into the repo install. Without it the
 // daemon uses the `packageManager` field in package.json, and fails when that
 // is missing too.
-function renderMinimalManifest(
+export function renderMinimalManifest(
   config: ProposedConfigPatch,
   components: ProposedComponent[],
 ): string {

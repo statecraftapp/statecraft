@@ -47,6 +47,7 @@ import { processProposalRun } from './proposal/processRun.js';
 import { processExportRun } from './export/processRun.js';
 import { processFigmaRun } from './figmaImport/processRun.js';
 import { processTraceRun } from './trace/processRun.js';
+import { closeCaptureBrowser } from './trace/capture.js';
 import { processComponentImportRun } from './componentImport/processRun.js';
 import { processPreviewRun } from './preview/processRun.js';
 import { startTrackedRun, type RunKind } from './runEnvelope.js';
@@ -480,6 +481,7 @@ async function main() {
     );
   }
   stopAllDevServers();
+  await closeCaptureBrowser().catch(() => {});
   await Promise.race([Promise.all([hosting, dsHealth]), sleep(1000)]);
   log.info('exit');
   process.exit(0);

@@ -18,7 +18,7 @@ import type { Id } from '../../../../backend/_generated/dataModel.js';
 import { renderGeneratedManifest, type GeneratedManifest } from './manifest.js';
 import { wrapUntrusted } from '../untrusted.js';
 import { parseDesignSystemYaml } from './yamlValidator.js';
-import { runDryBuild } from './bundlerRunner.js';
+import { runDryBuild, type StagedBuildArtifact } from './bundlerRunner.js';
 import type { OfferedSetupCommand } from './setupCommand.js';
 import type { ComponentRenderResult } from '../renderHarness.js';
 
@@ -213,6 +213,10 @@ export interface DsToolContext {
   folderSetupNeeded: { value: string | null };
   // The command that message offers the user to run, if any.
   folderSetupCommand: { value: OfferedSetupCommand | null };
+  // Clean publish-ready staged bundle metadata from the most recent successful
+  // try_build (cleared on a subsequent failed try_build). Consumed by
+  // processRun on finalize to upload stagedBundle for <1s publish.
+  lastStagedBuild: { value: StagedBuildArtifact | null };
 }
 
 /** Whether the agent may see `rel`. Always true outside Local mode. */
@@ -397,6 +401,36 @@ export function makeDsTools(ctx: DsToolContext) {
       "Record (or update) your current best guess at the import configuration. Fields are partial-merged — call this multiple times as you discover more. Required fields by the time you call try_build: framework, entry. Other fields detected as needed.",
     inputSchema: z.object({
       framework: z.enum(['react', 'vue']).optional(),
+      bundler: z
+        .enum([
+          'legacy',
+          'vite',
+          'webpack',
+          'rspack',
+          'rsbuild',
+          'nextjs',
+          'nuxt',
+          'astro',
+          'rollup',
+          'tsup',
+          'tsdown',
+        ])
+        .optional()
+        .describe(
+          "Which bundler builds the design system (`build.bundler`). When Statecraft detects a supported repo bundler (vite >= 4, webpack >= 5, rspack, rsbuild, nextjs >= 15, nuxt >= 3, astro, rollup >= 3, tsup >= 8, tsdown), it is pre-configured to build using the repo's own bundler and config. Set to `legacy` only if you need to fall back to Statecraft's built-in Vite bundler.",
+        ),
+      bundlerConfig: z
+        .string()
+        .optional()
+        .describe(
+          'Repo-relative path to the repo bundler config file (`build.bundlerConfig`), e.g. `webpack.config.js` or `packages/ui/vite.config.ts`. Required for webpack, rspack, rollup, tsup, and tsdown.',
+        ),
+      bundlerRoot: z
+        .string()
+        .optional()
+        .describe(
+          'Repo-relative directory containing the bundler config (`build.bundlerRoot`), for monorepo subpackages when the config is not at repo root.',
+        ),
       name: z.string().optional().describe('Display name for the design system in the workspace'),
       docs: z
         .string()
@@ -493,19 +527,19 @@ export function makeDsTools(ctx: DsToolContext) {
         .string()
         .optional()
         .describe(
-          "Repo-relative path to an EXISTING module whose default export is an array of Vite plugins. Use only when such a file already exists; otherwise write the calls inline via `pluginsSource`.",
+          "Legacy bundler mode only (ignored when `bundler` is set to a repo bundler, which reads the repo's own config). Repo-relative path to an EXISTING module whose default export is an array of Vite plugins. Use only when such a file already exists; otherwise write the calls inline via `pluginsSource`.",
         ),
       pluginsSource: z
         .string()
         .optional()
         .describe(
-          "Inline module source whose DEFAULT EXPORT IS AN ARRAY of Vite plugins, spread into our generated config after the framework plugin. This is how you reproduce a build-time transform the repo's own bundler applies and ours does not — our bundler emits its own Vite config and NEVER reads the repo's. Copy the plugin calls out of the repo's own config, keeping their arguments: `import AutoImport from 'unplugin-auto-import/vite'; import Components from 'unplugin-vue-components/vite'; import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'; export default [AutoImport({ imports: ['vue','pinia'], resolvers: [ElementPlusResolver()] }), Components({ resolvers: [ElementPlusResolver()] })];`. Bare imports are resolved from the build scratch, which sits inside the repo and so reaches the repo's own node_modules — but under pnpm ONLY A DIRECT DEPENDENCY is resolvable, so a package the repo gets transitively (a Nuxt app's `unplugin-vue-components`, pulled in by `@nuxt/kit`) fails with `ERR_MODULE_NOT_FOUND` naming a package that is plainly on disk. Add those to `extraPackages`. Use the same package specifiers the repo's config uses — including `/vite` subpath entries (`unplugin-auto-import/vite`), which every unplugin-based package ships regardless of which bundler the repo itself builds with. Do NOT add a `dts:` option (it writes files into the repo). Ordering is not yours to set: Vite plugins declare their own `enforce`, and ours are spread after the framework plugin. Mutually exclusive with `plugins`.",
+          "Legacy bundler mode only (ignored when `bundler` is set to a repo bundler, which reads the repo's own config). Inline module source whose DEFAULT EXPORT IS AN ARRAY of Vite plugins, spread into Statecraft's built-in Vite config after the framework plugin. Use this in legacy mode to reproduce a build-time transform the repo's own bundler applies and our built-in Vite config does not. Copy the plugin calls out of the repo's own config, keeping their arguments: `import AutoImport from 'unplugin-auto-import/vite'; import Components from 'unplugin-vue-components/vite'; import { ElementPlusResolver } from 'unplugin-vue-components/resolvers'; export default [AutoImport({ imports: ['vue','pinia'], resolvers: [ElementPlusResolver()] }), Components({ resolvers: [ElementPlusResolver()] })];`. Bare imports are resolved from the build scratch, which sits inside the repo and so reaches the repo's own node_modules — but under pnpm ONLY A DIRECT DEPENDENCY is resolvable, so a package the repo gets transitively (a Nuxt app's `unplugin-vue-components`, pulled in by `@nuxt/kit`) fails with `ERR_MODULE_NOT_FOUND` naming a package that is plainly on disk. Add those to `extraPackages`. Use the same package specifiers the repo's config uses — including `/vite` subpath entries (`unplugin-auto-import/vite`), which every unplugin-based package ships regardless of which bundler the repo itself builds with. Do NOT add a `dts:` option (it writes files into the repo). Ordering is not yours to set: Vite plugins declare their own `enforce`, and ours are spread after the framework plugin. Mutually exclusive with `plugins`.",
         ),
       extraPackages: z
         .record(z.string(), z.string())
         .optional()
         .describe(
-          "npm packages to install into the BUILD SCRATCH, as name -> semver range: `{ \"unplugin-vue-components\": \"^32.1.0\" }`. Three uses, none of which has another fix. (1) A package your `pluginsSource` or `frameInstallSource` imports that the repo only depends on TRANSITIVELY — pnpm will not resolve it and the build dies with `ERR_MODULE_NOT_FOUND` for a package that is on disk. (2) Pinning a package OUR scratch also installs, when the repo's own config was written against a different version — e.g. a repo whose `uno.config.ts` targets `unocss@66.7.5` while our default is `^66.9.1`, where `@unocss/core` then throws reading the config shape. (3) A package a REPO-OWNED file imports and the repo cannot resolve, which Rollup reports as `failed to resolve import \"X\" from \"<a file in the repo>\"` — Nuxt's generated `.nuxt/app.config.mjs` importing a transitive `defu` is the canonical case. A listed package is offered to ANY importer as a fallback, so this works; but it is a fallback only, so a package the repo CAN resolve keeps its own copy and listing it changes nothing. Listing a peer (`vue`, `react`) also changes nothing — peers resolve through the iframe importmap at render time and are never served from the scratch; to change WHICH version a peer resolves to, use `peers`. Do NOT use it to add a runtime dependency the repo could simply declare itself; that belongs in the repo. Never tell the user to `pnpm add` instead — writing to their package.json is what the manifest exists to avoid.",
+          "Legacy bundler mode only (ignored when `bundler` is set to a repo bundler). npm packages to install into the BUILD SCRATCH, as name -> semver range: `{ \"unplugin-vue-components\": \"^32.1.0\" }`. Three uses in legacy mode, none of which has another fix. (1) A package your `pluginsSource` or `frameInstallSource` imports that the repo only depends on TRANSITIVELY — pnpm will not resolve it and the build dies with `ERR_MODULE_NOT_FOUND` for a package that is on disk. (2) Pinning a package OUR scratch also installs, when the repo's own config was written against a different version — e.g. a repo whose `uno.config.ts` targets `unocss@66.7.5` while our default is `^66.9.1`, where `@unocss/core` then throws reading the config shape. (3) A package a REPO-OWNED file imports and the repo cannot resolve, which Rollup reports as `failed to resolve import \"X\" from \"<a file in the repo>\"` — Nuxt's generated `.nuxt/app.config.mjs` importing a transitive `defu` is the canonical case. A listed package is offered to ANY importer as a fallback, so this works; but it is a fallback only, so a package the repo CAN resolve keeps its own copy and listing it changes nothing. Listing a peer (`vue`, `react`) also changes nothing — peers resolve through the iframe importmap at render time and are never served from the scratch; to change WHICH version a peer resolves to, use `peers`. Do NOT use it to add a runtime dependency the repo could simply declare itself; that belongs in the repo. Never tell the user to `pnpm add` instead — writing to their package.json is what the manifest exists to avoid.",
         ),
       frame: z
         .string()
@@ -778,6 +812,9 @@ export function makeDsTools(ctx: DsToolContext) {
       ctx.recentClassifiedErrors.values.push(
         outcome.attempt.ok ? '__ok__' : outcome.attempt.classifiedError ?? 'build_failed',
       );
+      ctx.lastStagedBuild.value = outcome.attempt.ok
+        ? (outcome.stagedBuild ?? null)
+        : null;
       if (outcome.payload.folderSetupNeeded) {
         ctx.folderSetupNeeded.value = outcome.payload.folderSetupNeeded;
         ctx.folderSetupCommand.value = outcome.payload.folderSetupCommand ?? null;
@@ -964,6 +1001,9 @@ export function makeDsTools(ctx: DsToolContext) {
       // function body that the daemon lets through: two different answers on
       // two paths, the defect #275 was filed about. The shape now only chooses
       // the wording below.
+      const usingRepoBundler = Boolean(
+        ctx.proposedConfig.bundler && ctx.proposedConfig.bundler !== 'legacy',
+      );
       const fatalNames = (freeIdentifiers?.free ?? [])
         .filter((f) => f.loadFatal === true)
         .map((f) => f.name);
@@ -989,16 +1029,16 @@ export function makeDsTools(ctx: DsToolContext) {
               ? `These look like build-time constants the repo's own bundler substitutes. Add ` +
                 `them to \`defines\`:\n\ndefines:\n${yaml}\n\n` +
                 `Use the value the repo's own config declares where you can find it (check its ` +
-                `vite.config for \`define:\`); "false" is the right default for a feature flag. ` +
+                `bundler config for \`define:\`); "false" is the right default for a feature flag. ` +
                 `The value is embedded VERBATIM, so a STRING needs its own quotes inside it: ` +
                 `value: "\\"1.2.3\\"".\n\n`
               : '') +
             (others.length > 0
               ? `${others.join(', ')} ${others.length === 1 ? 'is' : 'are'} not build-time ` +
-                `constant(s), so \`defines\` is the wrong fix. Either the repo's build applies a ` +
-                `transform ours does not (an auto-import plugin is the usual one) — carry it ` +
-                `over with \`pluginsSource\` — or the app's own index.html supplied it with a ` +
-                `script tag, in which case supply it from \`frameSource\` or drop the component.`
+                `constant(s), so \`defines\` is the wrong fix. ` +
+                (usingRepoBundler
+                  ? `Check whether the repo's bundler config points at the right \`bundlerConfig\` / \`bundlerRoot\`, or whether the app's own index.html supplied it with a script tag — in which case supply it from \`frameSource\` or drop the component.`
+                  : `Either the repo's build applies a transform ours does not (an auto-import plugin is the usual one) — carry it over with \`pluginsSource\` — or the app's own index.html supplied it with a script tag, in which case supply it from \`frameSource\` or drop the component.`)
               : ''),
         });
       }
@@ -1028,9 +1068,11 @@ export function makeDsTools(ctx: DsToolContext) {
               : 'This is a STATIC read of the bundle and could not be confirmed at runtime (no component rendered, so nothing was loaded to check against). A name here may still be one the bundle defines itself as it evaluates. ') +
             'Each one throws `X is not defined` as soon as the code touching it runs, and a GREEN render check does NOT clear that: the render check only executes each component\'s first render, and these lines are usually behind a click, a route or a tab. ' +
             'There are two causes and they need DIFFERENT fixes, so identify which one each name is before changing anything. ' +
-            "(1) A BUILD TRANSFORM THE REPO RUNS AND WE DO NOT — our bundler emits its own Vite config and never reads the repo's, so anything " +
-            '`unplugin-auto-import` / `unplugin-vue-components` would have injected (`defineStore`, `ElMessage`, `useRoute`, `useI18n`, auto-registered tags) is left behind. ' +
-            'Fix: set `pluginsSource` on propose_config, copying the plugin calls out of the repo\'s own bundler config with their arguments intact. A missing `define:` value belongs in `defines` the same way. ' +
+            (usingRepoBundler
+              ? `(1) A BUILD-TIME DEFINE OR CONFIG MISMATCH — this build ran with \`build.bundler: ${ctx.proposedConfig.bundler}\` using the repo's own config. Check whether \`bundlerConfig\` / \`bundlerRoot\` points at the right config file, or add a missing build-time constant via \`defines\`. `
+              : "(1) A BUILD TRANSFORM THE REPO RUNS AND WE DO NOT — in legacy mode our built-in bundler emits its own Vite config and never reads the repo's, so anything " +
+                '`unplugin-auto-import` / `unplugin-vue-components` would have injected (`defineStore`, `ElMessage`, `useRoute`, `useI18n`, auto-registered tags) is left behind. ' +
+                'Fix: set `pluginsSource` on propose_config, copying the plugin calls out of the repo\'s own bundler config with their arguments intact. A missing `define:` value belongs in `defines` the same way. ') +
             '(2) A GLOBAL NOTHING SUPPLIES — the repo\'s `index.html` loaded a script tag, or the component expects a host-provided library. No plugin fixes that: supply it from `frameSource` (import the package and assign it before use), or drop the component that needs it. ' +
             'Check the repo\'s `index.html` and its bundler config to tell the two apart. Then re-run try_build and confirm the name is gone.'
           : undefined;

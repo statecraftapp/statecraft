@@ -112,7 +112,7 @@ async function buildBackend() {
 // same relative paths, so the worker's imports that reach out of its package
 // (backend/_generated, server/runtime, scripts/, src/adapters) resolve as they
 // do in the repo. scripts/check-worker-image-files.mjs checks the list covers them.
-function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {}) {
+async function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {}) {
   const crossPlatform = workerOs !== process.platform || workerCpu !== process.arch;
   step(`Staging the agent worker (${workerOs}-${workerCpu})`);
   const listed = JSON.parse(
@@ -127,6 +127,33 @@ function buildWorker({ os: workerOs = targetOs, cpu: workerCpu = targetCpu } = {
     if (fs.statSync(from).isDirectory()) copyDir(from, to);
     else fs.copyFileSync(from, to);
   }
+  // Pre-bundle child-process entrypoints so `buildTasks/index.ts` and
+  // `buildHost/runnerServer.ts` can spawn plain `node` without `tsx` (avoiding
+  // per-spawn esbuild IPC inside restricted `build-<uid>` accounts).
+  const workerDist = path.join(root, 'services/journey-worker/dist');
+  fs.mkdirSync(workerDist, { recursive: true });
+  await Promise.all([
+    esbuild({
+      entryPoints: [path.join(repo, 'services/journey-worker/src/buildTasks/child.ts')],
+      outfile: path.join(workerDist, 'buildTasks-child.mjs'),
+      bundle: true,
+      packages: 'external',
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      logLevel: 'warning',
+    }),
+    esbuild({
+      entryPoints: [path.join(repo, 'services/journey-worker/src/buildHost/treeHelper.ts')],
+      outfile: path.join(workerDist, 'treeHelper.mjs'),
+      bundle: true,
+      packages: 'external',
+      platform: 'node',
+      format: 'esm',
+      target: 'node22',
+      logLevel: 'warning',
+    }),
+  ]);
   // Install at the bundle root rather than inside the package, with no
   // symlinks: the desktop app copies this tree as a Tauri resource, which
   // does not keep symlinks. Node resolves by walking up, so the worker package and
@@ -262,13 +289,13 @@ async function main() {
   fs.mkdirSync(out, { recursive: true });
   if (fromBundle) {
     copySharedFromBundle(fromBundle);
-    if (!flag('--skip-worker')) buildWorker();
+    if (!flag('--skip-worker')) await buildWorker();
     step(`Done: ${out}`);
     return;
   }
   const functionsHash = await buildBackend();
   if (!flag('--skip-web')) await buildWeb();
-  if (!flag('--skip-worker')) buildWorker();
+  if (!flag('--skip-worker')) await buildWorker();
   await buildRelay();
   await buildLauncher();
   fs.writeFileSync(

@@ -38,10 +38,20 @@
 
 import { compileFunction } from 'node:vm';
 import { createRequire } from 'node:module';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { existsSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve as resolvePath } from 'node:path';
+import { basename, dirname, join, relative, resolve as resolvePath } from 'node:path';
 import type { TraceMap } from '@jridgewell/trace-mapping';
 import {
   attributeStack,
@@ -511,6 +521,238 @@ function importMetaValue(baseDir: string | undefined): Record<string, unknown> {
   };
 }
 
+// ------ Babel ESM→CJS transform cache -------------------------------------
+//
+// Transforming a code-split design system (e.g. 128+ chunks) through
+// `@babel/standalone` is synchronous and CPU-bound. Two layers avoid redundant
+// work without altering output or source-map composition:
+//
+//   1. An in-memory bounded LRU cache keyed by SHA-256 of version + filename +
+//      source + inputSourceMap. Eliminates repeated transforms across
+//      `loadBundleScopeFromText`'s up-to-8× bare-global retry loop and across
+//      repeated renders within the same process.
+//   2. An optional bounded on-disk cache (using `STATECRAFT_BABEL_CACHE_DIR` or
+//      `os.tmpdir()/statecraft-babel-cache`; disabled when set to `0`/`false`/
+//      `off`/`none`). Lets repeated `tsx` child-process checks reuse previous
+//      transforms across invocations. Writes are atomic (unique temp file +
+//      rename) and every filesystem error is swallowed so read-only/sandboxed
+//      environments never fail.
+
+const BABEL_CACHE_VERSION = 'sc-esm-cjs-v1';
+const MEMORY_TRANSFORM_CACHE_MAX = 512;
+const DISK_TRANSFORM_CACHE_MAX = 1024;
+const DISK_PRUNE_INTERVAL = 64;
+
+export interface CachedModuleTransform {
+  code: string;
+  map: unknown;
+}
+
+export interface BabelTransformCacheStats {
+  memoryHits: number;
+  diskHits: number;
+  misses: number;
+  memorySize: number;
+}
+
+const memoryTransformCache = new Map<string, CachedModuleTransform>();
+const transformCacheStats = { memoryHits: 0, diskHits: 0, misses: 0 };
+let diskWritesSincePrune = 0;
+
+/** Reset the in-memory Babel transform cache and stats. Intended for tests. */
+export function clearBabelTransformCache(): void {
+  memoryTransformCache.clear();
+  transformCacheStats.memoryHits = 0;
+  transformCacheStats.diskHits = 0;
+  transformCacheStats.misses = 0;
+  diskWritesSincePrune = 0;
+}
+
+/** Snapshot of in-process Babel transform cache counters. Intended for tests/diagnostics. */
+export function getBabelTransformCacheStats(): BabelTransformCacheStats {
+  return {
+    memoryHits: transformCacheStats.memoryHits,
+    diskHits: transformCacheStats.diskHits,
+    misses: transformCacheStats.misses,
+    memorySize: memoryTransformCache.size,
+  };
+}
+
+function resolveDiskCacheDir(overrideDir?: string | null): string | null {
+  if (overrideDir === null) return null;
+  const raw = overrideDir !== undefined ? overrideDir : process.env.STATECRAFT_BABEL_CACHE_DIR;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (!trimmed || /^(0|false|off|none)$/i.test(trimmed)) return null;
+    return trimmed;
+  }
+  return join(tmpdir(), 'statecraft-babel-cache');
+}
+
+function computeModuleTransformKey(
+  source: string,
+  filename: string,
+  inputSourceMap: unknown,
+): string {
+  const hash = createHash('sha256');
+  hash.update(BABEL_CACHE_VERSION);
+  hash.update('\0');
+  hash.update(filename);
+  hash.update('\0');
+  hash.update(source);
+  hash.update('\0');
+  if (inputSourceMap !== undefined) {
+    hash.update('map:');
+    hash.update(JSON.stringify(inputSourceMap));
+  } else {
+    hash.update('nomap');
+  }
+  return hash.digest('hex');
+}
+
+function memoryCacheGet(key: string): CachedModuleTransform | undefined {
+  const hit = memoryTransformCache.get(key);
+  if (hit === undefined) return undefined;
+  // Refresh LRU recency.
+  memoryTransformCache.delete(key);
+  memoryTransformCache.set(key, hit);
+  return hit;
+}
+
+function memoryCacheSet(key: string, value: CachedModuleTransform): void {
+  if (memoryTransformCache.has(key)) memoryTransformCache.delete(key);
+  memoryTransformCache.set(key, value);
+  while (memoryTransformCache.size > MEMORY_TRANSFORM_CACHE_MAX) {
+    const oldest = memoryTransformCache.keys().next().value;
+    if (oldest === undefined) break;
+    memoryTransformCache.delete(oldest);
+  }
+}
+
+function diskCacheRead(cacheDir: string, key: string): CachedModuleTransform | null {
+  try {
+    const filePath = join(cacheDir, `${key}.json`);
+    const raw = readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as { code?: unknown; map?: unknown };
+    if (typeof parsed?.code !== 'string') return null;
+    const map = parsed.map === undefined ? null : parsed.map;
+    if (map !== null && typeof map !== 'object') return null;
+    return { code: parsed.code, map };
+  } catch {
+    return null;
+  }
+}
+
+function pruneDiskCacheIfNeeded(cacheDir: string): void {
+  diskWritesSincePrune++;
+  if (diskWritesSincePrune < DISK_PRUNE_INTERVAL) return;
+  diskWritesSincePrune = 0;
+  try {
+    const entries = readdirSync(cacheDir).filter((name) => name.endsWith('.json'));
+    if (entries.length <= DISK_TRANSFORM_CACHE_MAX) return;
+    const targetCount = Math.floor(DISK_TRANSFORM_CACHE_MAX * 0.75);
+    const withMtime = entries
+      .map((name) => {
+        const full = join(cacheDir, name);
+        try {
+          return { full, mtimeMs: statSync(full).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((x): x is { full: string; mtimeMs: number } => x !== null)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const toRemove = withMtime.length - targetCount;
+    for (let i = 0; i < toRemove; i++) {
+      try {
+        unlinkSync(withMtime[i].full);
+      } catch {
+        // Concurrent process may have already removed it.
+      }
+    }
+  } catch {
+    // Best-effort pruning only.
+  }
+}
+
+function diskCacheWrite(cacheDir: string, key: string, value: CachedModuleTransform): void {
+  let tmpPath: string | undefined;
+  try {
+    mkdirSync(cacheDir, { recursive: true });
+    const targetPath = join(cacheDir, `${key}.json`);
+    tmpPath = join(cacheDir, `${key}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`);
+    writeFileSync(tmpPath, JSON.stringify({ code: value.code, map: value.map ?? null }), 'utf8');
+    renameSync(tmpPath, targetPath);
+    tmpPath = undefined;
+    pruneDiskCacheIfNeeded(cacheDir);
+  } catch {
+    if (tmpPath) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failures.
+      }
+    }
+  }
+}
+
+/**
+ * Transform an ESM bundle or chunk to CommonJS via `@babel/standalone`,
+ * preserving `importMetaPlugin` and `inputSourceMap` composition, backed by
+ * the in-memory LRU cache and optional on-disk content-hash cache.
+ */
+export function transformModuleToCjs(
+  source: string,
+  filename: string,
+  inputSourceMap: unknown,
+  opts?: {
+    cacheDir?: string | null;
+    cacheKeyFilename?: string;
+    transformFn?: typeof babelTransform;
+  },
+): CachedModuleTransform {
+  const key = computeModuleTransformKey(
+    source,
+    opts?.cacheKeyFilename ?? filename,
+    inputSourceMap,
+  );
+  const memHit = memoryCacheGet(key);
+  if (memHit !== undefined) {
+    transformCacheStats.memoryHits++;
+    return memHit;
+  }
+
+  const diskDir = resolveDiskCacheDir(opts?.cacheDir);
+  if (diskDir) {
+    const diskHit = diskCacheRead(diskDir, key);
+    if (diskHit !== null) {
+      transformCacheStats.diskHits++;
+      memoryCacheSet(key, diskHit);
+      return diskHit;
+    }
+  }
+
+  transformCacheStats.misses++;
+  const runBabel = opts?.transformFn ?? babelTransform;
+  const transformed = runBabel(source, {
+    presets: [['env', { targets: { node: '20' }, modules: 'cjs' }]],
+    plugins: [importMetaPlugin],
+    filename,
+    sourceMaps: Boolean(inputSourceMap),
+    // Babel's own map type declares non-null `sources`; the spec allows null
+    // entries, so the two shapes differ only in strictness.
+    inputSourceMap: inputSourceMap as never,
+  });
+  if (!transformed.code) throw new Error('Babel returned no code');
+  const result: CachedModuleTransform = {
+    code: transformed.code,
+    map: transformed.map ?? null,
+  };
+  memoryCacheSet(key, result);
+  if (diskDir) diskCacheWrite(diskDir, key, result);
+  return result;
+}
+
 /**
  * Download the bundle JS, evaluate it in a JSDOM realm, and return the
  * named exports as a flat scope object. Throws if the bundle can't be
@@ -764,18 +1006,10 @@ function loadBundleScopeOnce(
   let cjsCode: string;
   try {
     const inputSourceMap = readSourceMap(entryFilename, bundleJs) ?? undefined;
-    const transformed = babelTransform(bundleJs, {
-      presets: [
-        ['env', { targets: { node: '20' }, modules: 'cjs' }],
-      ],
-      plugins: [importMetaPlugin],
-      filename: entryFilename,
-      sourceMaps: Boolean(inputSourceMap),
-      // Babel's own map type declares non-null `sources`; the spec allows null
-      // entries, so the two shapes differ only in strictness.
-      inputSourceMap: inputSourceMap as never,
+    const entryCacheName = baseDir ? relative(baseDir, entryFilename) : basename(entryFilename);
+    const transformed = transformModuleToCjs(bundleJs, entryFilename, inputSourceMap, {
+      cacheKeyFilename: entryCacheName,
     });
-    if (!transformed.code) throw new Error('Babel returned no code');
     cjsCode = transformed.code;
     moduleMaps.set(entryFilename, toTraceMap(transformed.map));
   } catch (err) {
@@ -1087,14 +1321,10 @@ function loadBundleScopeOnce(
     try {
       const chunkSrc = readFileSync(abs, 'utf8');
       const inputSourceMap = readSourceMap(abs, chunkSrc) ?? undefined;
-      const transformed = babelTransform(chunkSrc, {
-        presets: [['env', { targets: { node: '20' }, modules: 'cjs' }]],
-        plugins: [importMetaPlugin],
-        filename: abs,
-        sourceMaps: Boolean(inputSourceMap),
-        inputSourceMap: inputSourceMap as never,
+      const chunkCacheName = baseDir ? relative(baseDir, abs) : basename(abs);
+      const transformed = transformModuleToCjs(chunkSrc, abs, inputSourceMap, {
+        cacheKeyFilename: chunkCacheName,
       });
-      if (!transformed.code) throw new Error('Babel returned no code');
       chunkCjs = transformed.code;
       moduleMaps.set(abs, toTraceMap(transformed.map));
     } catch (err) {

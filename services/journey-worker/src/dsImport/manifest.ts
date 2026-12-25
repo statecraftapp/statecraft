@@ -390,9 +390,15 @@ function renderStatecraftYaml(
 // styleCache itself.
 export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
   const out: string[] = [];
+  const isRepoBundler = Boolean(config.bundler && config.bundler !== 'legacy');
 
   out.push(`build:`);
   if (config.framework) out.push(`  framework: ${config.framework}`);
+  if (isRepoBundler) {
+    out.push(`  bundler: ${config.bundler}`);
+    if (config.bundlerConfig) out.push(`  bundlerConfig: ${yamlString(config.bundlerConfig)}`);
+    if (config.bundlerRoot) out.push(`  bundlerRoot: ${yamlString(config.bundlerRoot)}`);
+  }
   if (config.entrySource) {
     out.push(...renderYamlBlockScalar('entrySource', config.entrySource, 2));
   } else if (config.entry) out.push(`  entry: ${config.entry}`);
@@ -410,18 +416,23 @@ export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
   else if (config.frameInstallSource) {
     out.push(...renderYamlBlockScalar('frameInstallSource', config.frameInstallSource, 2));
   }
-  // Extra Vite plugins the repo's own build applies and ours does not. Same
-  // path-or-inline exclusivity again. It rides `build:`, so it is CI-only and
-  // never reaches the editor row.
-  if (config.plugins) out.push(`  plugins: ${config.plugins}`);
-  else if (config.pluginsSource) {
-    out.push(...renderYamlBlockScalar('pluginsSource', config.pluginsSource, 2));
-  }
-  // Scratch-only npm packages. Rides `build:` too, so CI-only.
-  if (config.extraPackages && Object.keys(config.extraPackages).length > 0) {
-    out.push('  extraPackages:');
-    for (const [name, range] of Object.entries(config.extraPackages)) {
-      out.push(`    ${JSON.stringify(name)}: ${JSON.stringify(range)}`);
+  // Legacy-only keys: when `build.bundler` selects the repo's own bundler, the
+  // repo's own config supplies plugins and there is no built-in Vite scratch
+  // package.json. Emit these only in legacy mode.
+  if (!isRepoBundler) {
+    // Extra Vite plugins the repo's own build applies and ours does not. Same
+    // path-or-inline exclusivity again. It rides `build:`, so it is CI-only and
+    // never reaches the editor row.
+    if (config.plugins) out.push(`  plugins: ${config.plugins}`);
+    else if (config.pluginsSource) {
+      out.push(...renderYamlBlockScalar('pluginsSource', config.pluginsSource, 2));
+    }
+    // Scratch-only npm packages. Rides `build:` too, so CI-only.
+    if (config.extraPackages && Object.keys(config.extraPackages).length > 0) {
+      out.push('  extraPackages:');
+      for (const [name, range] of Object.entries(config.extraPackages)) {
+        out.push(`    ${JSON.stringify(name)}: ${JSON.stringify(range)}`);
+      }
     }
   }
 
@@ -469,31 +480,36 @@ export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
     out.push(`  version: ${yamlQuotedString(config.nodeVersion)}`);
   }
 
-  // Tailwind build config is nested under `tailwind.build:`, the only shape the
-  // Rust `load_manifest` parses (and `strip_ci_only_blocks` strips). A flat
-  // `tailwind:\n  mode:` silently parses as no-Tailwind on the Rust side.
-  if (config.tailwindMode && config.tailwindMode !== 'none') {
-    out.push(``, `tailwind:`, `  build:`);
-    out.push(`    mode: ${config.tailwindMode}`);
-    if (config.tailwindGlobalsCss?.length) {
-      out.push(`    globalsCss:`);
-      for (const p of config.tailwindGlobalsCss) out.push(`      - ${p}`);
+  // Legacy-only CSS / resolver blocks: in repo-bundler mode, the repo's own
+  // bundler config already handles Tailwind, CSS engines, resolve conditions,
+  // and SCSS preprocessors.
+  if (!isRepoBundler) {
+    // Tailwind build config is nested under `tailwind.build:`, the only shape the
+    // Rust `load_manifest` parses (and `strip_ci_only_blocks` strips). A flat
+    // `tailwind:\n  mode:` silently parses as no-Tailwind on the Rust side.
+    if (config.tailwindMode && config.tailwindMode !== 'none') {
+      out.push(``, `tailwind:`, `  build:`);
+      out.push(`    mode: ${config.tailwindMode}`);
+      if (config.tailwindGlobalsCss?.length) {
+        out.push(`    globalsCss:`);
+        for (const p of config.tailwindGlobalsCss) out.push(`      - ${p}`);
+      }
+      if (config.tailwindConfig) out.push(`    config: ${config.tailwindConfig}`);
+      if (config.tailwindContent?.length) {
+        out.push(`    content:`);
+        for (const p of config.tailwindContent) out.push(`      - ${yamlString(p)}`);
+      }
     }
-    if (config.tailwindConfig) out.push(`    config: ${config.tailwindConfig}`);
-    if (config.tailwindContent?.length) {
-      out.push(`    content:`);
-      for (const p of config.tailwindContent) out.push(`      - ${yamlString(p)}`);
+
+    if (config.cssEngine) {
+      out.push(``, `cssEngine: ${config.cssEngine}`);
+      if (config.pandaConfig) out.push(`pandaConfig: ${config.pandaConfig}`);
     }
-  }
 
-  if (config.cssEngine) {
-    out.push(``, `cssEngine: ${config.cssEngine}`);
-    if (config.pandaConfig) out.push(`pandaConfig: ${config.pandaConfig}`);
-  }
-
-  if (config.resolveConditions?.length) {
-    out.push(``, `resolveConditions:`);
-    for (const c of config.resolveConditions) out.push(`  - ${c}`);
+    if (config.resolveConditions?.length) {
+      out.push(``, `resolveConditions:`);
+      for (const c of config.resolveConditions) out.push(`  - ${c}`);
+    }
   }
 
   if (config.aliases?.length) {
@@ -508,25 +524,26 @@ export function renderCiBuildBlocks(config: ProposedConfigPatch): string[] {
     }
   }
 
-  // Scalar or list (issue #249). A single path stays a scalar, which is what
-  // most manifests are, and a one-element sequence reads as churn in a diff.
-  const scssShared = Array.isArray(config.scssShared)
-    ? config.scssShared.filter((s) => s.trim())
-    : config.scssShared?.trim()
-      ? [config.scssShared.trim()]
-      : [];
-  if (scssShared.length === 1) {
-    out.push(``, `scssShared: ${yamlString(scssShared[0])}`);
-  } else if (scssShared.length > 1) {
-    out.push(``, `scssShared:`);
-    for (const s of scssShared) out.push(`  - ${yamlString(s)}`);
-  }
+  if (!isRepoBundler) {
+    // Scalar or list (issue #249). A single path stays a scalar, which is what
+    // most manifests are, and a one-element sequence reads as churn in a diff.
+    const scssShared = Array.isArray(config.scssShared)
+      ? config.scssShared.filter((s) => s.trim())
+      : config.scssShared?.trim()
+        ? [config.scssShared.trim()]
+        : [];
+    if (scssShared.length === 1) {
+      out.push(``, `scssShared: ${yamlString(scssShared[0])}`);
+    } else if (scssShared.length > 1) {
+      out.push(``, `scssShared:`);
+      for (const s of scssShared) out.push(`  - ${yamlString(s)}`);
+    }
 
-  if (config.scssLoadPaths?.length) {
-    out.push(``, `scssLoadPaths:`);
-    for (const p of config.scssLoadPaths) out.push(`  - ${yamlString(p)}`);
+    if (config.scssLoadPaths?.length) {
+      out.push(``, `scssLoadPaths:`);
+      for (const p of config.scssLoadPaths) out.push(`  - ${yamlString(p)}`);
+    }
   }
-
 
   if (config.defines?.length) {
     out.push(``, `defines:`);

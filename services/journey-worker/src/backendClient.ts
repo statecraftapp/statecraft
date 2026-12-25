@@ -11,6 +11,7 @@ import type { RepoCredential } from '../../../backend/lib/repoCredential.js';
 import { api } from '../../../backend/_generated/api.js';
 import type { Id } from '../../../backend/_generated/dataModel.js';
 import type { OfferedSetupCommand } from './dsImport/setupCommand.js';
+import type { RepoBundler } from './dsImport/detectBundler.js';
 
 // The subset of a run module's Backend functions `ProjectMutator` writes
 // through. `api.journeyImports` and `api.traceRuns` both satisfy this
@@ -189,15 +190,31 @@ export interface BackendClientWrapper {
   ): Promise<void>;
 
   // Phase 4: worker call when the agent's `finalize` validates cleanly.
-  // Stages the manifest on the run row and lands in `idle`. The user confirms
+  // Stages the manifest (and optional clean publish-ready bundle from the last
+  // green `try_build`) on the run row and lands in `idle`. The user confirms
   // the actual publish via `designSystemImports.publishToWorkspace` from the
   // editor. `alreadyPublished: true` is returned only on the pathological
   // re-claim case where the user already published this run (a second finalize
   // coming in after a terminal `done` is a no-op).
+  generateStagedBundleUploadUrls(
+    token: string,
+    runId: Id<'runs'>,
+    count: number,
+  ): Promise<{
+    urls: string[];
+    limits: {
+      jsMaxBytes: number | null;
+      cssMaxBytes: number | null;
+      totalMaxBytes: number | null;
+      maxAssetCount: number;
+    };
+  }>;
+
   markDsReadyForPublish(
     token: string,
     runId: Id<'runs'>,
     generatedManifest: { statecraftYaml: string; dsYaml: string },
+    stagedBundle?: StagedBundleInput,
   ): Promise<
     | { alreadyPublished: true; designSystemId: Id<'designSystems'> }
     | { alreadyPublished: false }
@@ -606,6 +623,15 @@ export interface DsRunPatch {
 
 export interface ProposedConfigPatch {
   framework?: 'react' | 'vue';
+  /**
+   * Repo bundler (`build.bundler`), or `'legacy'` / omitted for Statecraft's
+   * built-in Vite bundler.
+   */
+  bundler?: RepoBundler | 'legacy';
+  /** Repo-relative path to the bundler config (`build.bundlerConfig`). */
+  bundlerConfig?: string;
+  /** Repo-relative directory containing the bundler config (`build.bundlerRoot`). */
+  bundlerRoot?: string;
   name?: string;
   /**
    * System-level design documentation (Markdown) distilled from the repo's
@@ -706,6 +732,25 @@ export interface ProposedComponent {
   snippet?: string;
   category?: string;
   props?: ProposedComponentProp[];
+}
+
+export interface StagedBundleInput {
+  buildConfigHash: string;
+  jsStorageId: Id<'_storage'>;
+  cssStorageId?: Id<'_storage'>;
+  assets?: Array<{
+    path: string;
+    storageId: Id<'_storage'>;
+    contentType: string;
+    size: number;
+  }>;
+  entryPath?: string;
+  contentHash?: string;
+  jsHash: string;
+  cssHash?: string;
+  bundleExports: string[];
+  packageExports?: Array<{ name: string; package: string }>;
+  hasFrame?: boolean;
 }
 
 export interface ProposedComponentProp {
@@ -1147,10 +1192,16 @@ export function makeBackendClient(url: string): BackendClientWrapper {
     },
 
     async setProposedConfig(token, runId, patch) {
+      // `bundler` / `bundlerConfig` / `bundlerRoot` are kept in worker memory
+      // (`ctx.proposedConfig`) and rendered into `generatedManifest.statecraftYaml`,
+      // but are not in `backend/dsImportConfig.ts` yet. Strip them so the
+      // strict `v.object(proposedConfigFields)` validator accepts the patch.
+      const { bundler: _b, bundlerConfig: _bc, bundlerRoot: _br, ...backendPatch } = patch;
+      if (Object.keys(backendPatch).length === 0) return;
       await raw.mutation(api.designSystemImports.setProposedConfig, {
         serviceToken: token,
         runId,
-        patch,
+        patch: backendPatch,
       });
     },
 
@@ -1179,11 +1230,20 @@ export function makeBackendClient(url: string): BackendClientWrapper {
       });
     },
 
-    async markDsReadyForPublish(token, runId, generatedManifest) {
+    async generateStagedBundleUploadUrls(token, runId, count) {
+      return raw.mutation(api.designSystemImports.generateStagedBundleUploadUrls, {
+        serviceToken: token,
+        runId,
+        count,
+      });
+    },
+
+    async markDsReadyForPublish(token, runId, generatedManifest, stagedBundle) {
       return raw.mutation(api.designSystemImports.markReadyForPublish, {
         serviceToken: token,
         runId,
         generatedManifest,
+        ...(stagedBundle ? { stagedBundle } : {}),
       });
     },
 

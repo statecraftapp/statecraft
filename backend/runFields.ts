@@ -544,6 +544,29 @@ export const journeyImportRunValidator = v.object({
 // worker; with it, a worker is publishing. See
 // `ARCHITECTURE.md`.
 
+export const stagedBundleAssetValidator = v.object({
+  path: v.string(),
+  storageId: v.id('_storage'),
+  contentType: v.string(),
+  size: v.number(),
+});
+
+export const stagedBundleValidator = v.object({
+  buildConfigHash: v.string(),
+  jsStorageId: v.id('_storage'),
+  cssStorageId: v.optional(v.id('_storage')),
+  assets: v.optional(v.array(stagedBundleAssetValidator)),
+  entryPath: v.optional(v.string()),
+  contentHash: v.optional(v.string()),
+  jsHash: v.string(),
+  cssHash: v.optional(v.string()),
+  bundleExports: v.array(v.string()),
+  packageExports: v.optional(
+    v.array(v.object({ name: v.string(), package: v.string() })),
+  ),
+  hasFrame: v.optional(v.boolean()),
+});
+
 export const dsImportRunValidator = v.object({
   kind: v.literal('dsImport'),
   ...runSharedFields,
@@ -690,6 +713,12 @@ export const dsImportRunValidator = v.object({
       dsYaml: v.string(),
     }),
   ),
+  // Clean publish-ready bundle uploaded by the worker at `finalize` time from
+  // the last green `try_build`. When `publishToWorkspace` sees a matching
+  // `buildConfigHash` and every `scope:` component in `bundleExports`, it
+  // attaches these storage IDs directly to the new `designSystems` row and
+  // finishes in <1s without claiming a publish worker or re-reading a folder.
+  stagedBundle: v.optional(stagedBundleValidator),
   // Per-component render-validation status from the last successful
   // try_build's headless render check (worker mounts each included
   // component against the built bundle inside the frame wrapper). The

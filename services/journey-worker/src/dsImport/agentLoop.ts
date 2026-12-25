@@ -25,6 +25,7 @@ import type { ComponentRenderResult } from '../renderHarness.js';
 import type { Id } from '../../../../backend/_generated/dataModel.js';
 import { resolveWorkerAnthropicModel } from '../model.js';
 import type { OfferedSetupCommand } from './setupCommand.js';
+import type { StagedBuildArtifact } from './bundlerRunner.js';
 
 const MAX_TOKENS = 64_000;
 const MAX_ITERATIONS = 100;
@@ -73,6 +74,9 @@ export interface DsAgentResult {
   folderSetupNeeded: string | null;
   // The command that message offers the user to run, or null.
   folderSetupCommand: OfferedSetupCommand | null;
+  // Clean publish-ready bundle metadata from the most recent successful
+  // try_build, or null if unavailable (older CLI, failed build, etc.).
+  stagedBuild: StagedBuildArtifact | null;
 }
 
 interface ToolDef {
@@ -119,6 +123,7 @@ export async function runDsAgent(opts: {
     localFolder: opts.localFolder,
     folderSetupNeeded: { value: null },
     folderSetupCommand: { value: null },
+    lastStagedBuild: { value: null },
   };
   const tools = makeDsTools(toolCtx);
 
@@ -457,5 +462,6 @@ export async function runDsAgent(opts: {
         .find((v) => v !== '__ok__') ?? null,
     folderSetupNeeded: toolCtx.folderSetupNeeded.value,
     folderSetupCommand: toolCtx.folderSetupCommand.value,
+    stagedBuild: toolCtx.lastStagedBuild.value,
   };
 }
