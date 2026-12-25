@@ -23,6 +23,8 @@ import { setRuntimeError, clearRuntimeError } from '../utils/runtimeErrorStore';
 import { validateStateJsx } from '../utils/astUtils';
 import { validateVueTemplate } from '../utils/vueAstUtils';
 
+const EMPTY_SCOPE: Record<string, unknown> = Object.freeze({});
+
 /**
  * Placeholder JSX rendered in place of any code the banned-identifier
  * walker has flagged. Defined as a string so react-live / the Vue runtime
@@ -419,7 +421,7 @@ export const IframeStateFrame: React.FC<Props> = ({
         // failures but never success, so without this a fixed template would
         // stay flagged until the frame was recreated.
         clearRuntimeError(stateId);
-        runtime.setSource(safeCodeToRender, adapter.scope ?? {});
+        runtime.setSource(safeCodeToRender, adapter.scope ?? EMPTY_SCOPE);
     }, [framework, handle, safeCodeToRender, adapter.scope, stateId]);
 
     // Selection / hover outline CSS for Vue. Mirrors the <style> block inside

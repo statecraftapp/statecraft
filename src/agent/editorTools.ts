@@ -7,7 +7,7 @@
 // tools call `ctx.recordCheckpoint(projectId)` before their first write so the
 // per-turn rollback checkpoint can capture pre-edit content.
 
-import * as Babel from '@babel/standalone';
+import { parseJsxCached } from '../utils/jsxParser';
 import { parse as vueParse } from '@vue/compiler-dom';
 import {
   wrapMultiRootJsx,
@@ -114,13 +114,7 @@ function validateProposed(
     validateVueTemplate(SCRATCH_STATE_ID, code);
   } else {
     try {
-      // @babel/standalone's bundled parser isn't in its published types.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (Babel as any).packages.parser.parse(`(() => (${wrapMultiRootJsx(code)}))`, {
-        sourceType: 'module',
-        plugins: ['jsx'],
-        errorRecovery: false,
-      });
+      parseJsxCached(`(() => (${wrapMultiRootJsx(code)}))`);
     } catch (err) {
       return { ok: false, error: `JSX parse error: ${err instanceof Error ? err.message : String(err)}` };
     }

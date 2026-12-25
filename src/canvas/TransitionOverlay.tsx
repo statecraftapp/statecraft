@@ -2,7 +2,7 @@
 import React, { RefObject, useMemo } from "react";
 import { useFramePositions, FrameRect } from "../hooks/useFramePositions";
 import { Transition, State } from "../types";
-import { useProject } from "./contexts/CanvasProjectContext";
+import { useProjectSelector } from "./contexts/CanvasProjectContext";
 import { TransitionLayer } from "../ui/Canvas/Canvas";
 
 interface TransitionOverlayProps {
@@ -691,7 +691,7 @@ function computeArrows(
   return arrows;
 }
 
-export const TransitionOverlay: React.FC<TransitionOverlayProps> = ({
+export const TransitionOverlay: React.FC<TransitionOverlayProps> = React.memo(({
   transitions,
   states,
   transformLayerRef,
@@ -700,7 +700,8 @@ export const TransitionOverlay: React.FC<TransitionOverlayProps> = ({
 }) => {
   const stateIds = useMemo(() => states.map((s) => s.id), [states]);
   const positions = useFramePositions(stateIds, transformLayerRef, measureToken);
-  const { selectedTransitionId, setSelectedTransitionId } = useProject();
+  const selectedTransitionId = useProjectSelector((s) => s.selectedTransitionId);
+  const setSelectedTransitionId = useProjectSelector((s) => s.setSelectedTransitionId);
 
   const arrows = useMemo(
     () => computeArrows(transitions, positions),
@@ -827,4 +828,4 @@ export const TransitionOverlay: React.FC<TransitionOverlayProps> = ({
       })}
     </TransitionLayer>
   );
-};
+});

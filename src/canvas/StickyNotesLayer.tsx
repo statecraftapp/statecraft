@@ -1,7 +1,7 @@
 // Canvas-bundle sticky-notes layer. The color palette is shared with the
 // editor's PropertiesPanel via `src/utils/stickyNoteColors.ts`.
 import React, { useEffect, useRef, useState } from 'react';
-import { useProject } from './contexts/CanvasProjectContext';
+import { shallowEqual, useProjectSelector } from './contexts/CanvasProjectContext';
 import { StickyNote } from '../types';
 import { COLORS } from '../utils/stickyNoteColors';
 import { runtimeConfig } from '../lib/runtimeConfig';
@@ -19,8 +19,21 @@ interface Props {
     isViewerMode: boolean;
 }
 
-export const StickyNotesLayer: React.FC<Props> = ({ notes, scale, isViewerMode }) => {
-    const { updateStickyNote, removeStickyNote, selectedStickyNoteId, setSelectedStickyNoteId } = useProject();
+export const StickyNotesLayer: React.FC<Props> = React.memo(({ notes, scale, isViewerMode }) => {
+    const {
+        updateStickyNote,
+        removeStickyNote,
+        selectedStickyNoteId,
+        setSelectedStickyNoteId,
+    } = useProjectSelector(
+        (s) => ({
+            updateStickyNote: s.updateStickyNote,
+            removeStickyNote: s.removeStickyNote,
+            selectedStickyNoteId: s.selectedStickyNoteId,
+            setSelectedStickyNoteId: s.setSelectedStickyNoteId,
+        }),
+        shallowEqual,
+    );
     const [editingId, setEditingId] = useState<string | null>(null);
 
     useEffect(() => {
@@ -75,7 +88,7 @@ export const StickyNotesLayer: React.FC<Props> = ({ notes, scale, isViewerMode }
             ))}
         </>
     );
-};
+});
 
 interface ViewProps {
     note: StickyNote;

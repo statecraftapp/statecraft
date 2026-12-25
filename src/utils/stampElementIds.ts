@@ -53,12 +53,30 @@ const EDIT_HOST_ATTR = 'data-sc-edit-host';
 const MARKER_ATTRS = [ELEMENT_ID_ATTR, PID_ATTR, TRANSITION_ATTR] as const;
 type MarkerAttr = (typeof MARKER_ATTRS)[number];
 
+/** Elements already inspected by `stampOne`, so nodes legitimately lacking optional
+ *  markers like `data-transition` don't re-climb up to 256 React fibers on every
+ *  subsequent `MutationObserver` callback. */
+const inspectedElements = new WeakSet<Element>();
+
+/** Documents that `stampElementIds` has walked, and the subset known to contain at
+ *  least one open shadow root. Lets `queryDeep` / `queryAllDeep` use native
+ *  `querySelector` / `querySelectorAll` on the common shadow-free path. */
+const stampedDocs = new WeakSet<Document>();
+const docsWithShadow = new WeakSet<Document>();
+
+/** Most recently observed `__reactFiber$xxx` property name; checked first before
+ *  scanning `Object.keys(el)`. */
+let lastFiberKey: string | null = null;
+
 /** An element that may host an open shadow root, without asserting the host realm's
  *  `Element` constructor (the frame lives in an iframe, so `instanceof` lies). */
 type MaybeShadowHost = Element & { shadowRoot?: ShadowRoot | null };
 
 const openShadowRoot = (el: Element): ShadowRoot | null =>
   (el as MaybeShadowHost).shadowRoot ?? null;
+
+const getOwnerDoc = (root: ParentNode): Document | null =>
+  root.nodeType === 9 ? (root as Document) : root.ownerDocument;
 
 /**
  * Walk every element under `root`, descending into open shadow roots, and ensure it
@@ -72,16 +90,23 @@ const openShadowRoot = (el: Element): ShadowRoot | null =>
  * would never get stamped.
  */
 export function stampElementIds(root: Element, onShadowRoot?: (sr: ShadowRoot) => void): void {
+  const doc = getOwnerDoc(root);
+  if (doc) stampedDocs.add(doc);
   stampOne(root);
   const sr = openShadowRoot(root);
   if (sr) {
+    if (doc) docsWithShadow.add(doc);
     onShadowRoot?.(sr);
-    stampTree(sr, onShadowRoot);
+    stampTree(sr, onShadowRoot, doc);
   }
-  stampTree(root, onShadowRoot);
+  stampTree(root, onShadowRoot, doc);
 }
 
-function stampTree(root: ParentNode, onShadowRoot?: (sr: ShadowRoot) => void): void {
+function stampTree(
+  root: ParentNode,
+  onShadowRoot: ((sr: ShadowRoot) => void) | undefined,
+  doc: Document | null,
+): void {
   // Caution: `root` lives inside an iframe, so `instanceof HTMLElement` against the
   // host realm's constructor would return false on every node. `querySelectorAll`
   // returns Elements without any cross-realm identity check.
@@ -89,8 +114,9 @@ function stampTree(root: ParentNode, onShadowRoot?: (sr: ShadowRoot) => void): v
     stampOne(el);
     const sr = openShadowRoot(el);
     if (sr) {
+      if (doc) docsWithShadow.add(doc);
       onShadowRoot?.(sr);
-      stampTree(sr, onShadowRoot);
+      stampTree(sr, onShadowRoot, doc);
     }
   }
 }
@@ -101,6 +127,8 @@ function stampOne(el: Element): void {
   // `findElementAtPoint` resolves clicks to a phantom node that vanishes on
   // blur.
   if (el.hasAttribute(EDIT_HOST_ATTR)) return;
+  if (inspectedElements.has(el)) return;
+  inspectedElements.add(el);
 
   const missing = MARKER_ATTRS.filter((attr) => !el.hasAttribute(attr));
   if (missing.length === 0) return;
@@ -121,17 +149,22 @@ function stampOne(el: Element): void {
  *
  * Uses the same `__reactFiber$xxx` access pattern as React DevTools. The property
  * name carries a random suffix per React build to discourage abuse, so we look it up
- * by prefix on each call rather than caching.
+ * by prefix when the last-seen key isn't present on the node.
  */
 function findMarkersViaFiber(
   el: Element,
   wanted: readonly MarkerAttr[],
 ): Partial<Record<MarkerAttr, string>> {
   const found: Partial<Record<MarkerAttr, string>> = {};
-  const fiberKey = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
-  if (!fiberKey) return found;
+  const record = el as unknown as Record<string, unknown>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let fiber: any = (el as unknown as Record<string, unknown>)[fiberKey];
+  let fiber: any = lastFiberKey && lastFiberKey in record ? record[lastFiberKey] : undefined;
+  if (!fiber) {
+    const fiberKey = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+    if (!fiberKey) return found;
+    lastFiberKey = fiberKey;
+    fiber = record[fiberKey];
+  }
 
   let remaining = wanted.length;
   // Hard cap on the climb depth so a malformed tree can't lock the browser in a
@@ -165,6 +198,10 @@ function findMarkersViaFiber(
  */
 export function queryDeep(root: ParentNode | null, selector: string): Element | null {
   if (!root) return null;
+  const doc = getOwnerDoc(root);
+  if (doc && stampedDocs.has(doc) && !docsWithShadow.has(doc)) {
+    return root.querySelector(selector);
+  }
   for (const el of root.querySelectorAll('*')) {
     if (el.matches(selector)) return el;
     const sr = openShadowRoot(el);
@@ -178,8 +215,12 @@ export function queryDeep(root: ParentNode | null, selector: string): Element | 
 
 /** `querySelectorAll`, but it descends into open shadow roots. Document order. */
 export function queryAllDeep(root: ParentNode | null, selector: string): Element[] {
+  if (!root) return [];
+  const doc = getOwnerDoc(root);
+  if (doc && stampedDocs.has(doc) && !docsWithShadow.has(doc)) {
+    return Array.from(root.querySelectorAll(selector));
+  }
   const out: Element[] = [];
-  if (!root) return out;
   collectDeep(root, selector, out);
   return out;
 }

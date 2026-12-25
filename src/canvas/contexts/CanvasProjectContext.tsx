@@ -93,8 +93,14 @@ import {
 import { isEditableTarget } from '../../lib/isEditableTarget'
 import { useCanvasProject } from '../useCanvasProject'
 import { subscribeCanvasYDoc } from '../useCanvasYDoc'
+import {
+  useProjectSelectorStore,
+  useStoreProjectSelector,
+  type ProjectSelectorStore,
+} from '../../store/projectSelectorStore'
 
 const CanvasProjectCtx = createContext<ProjectContextType | undefined>(undefined)
+const CanvasProjectStoreCtx = createContext<ProjectSelectorStore | undefined>(undefined)
 
 function editorOnlyStub(action: string): () => void {
   return () => {
@@ -192,10 +198,19 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
       setSelectedStickyNoteIdState(null)
     }
   }, [])
+  const activeStateIdRef = useRef(activeStateId)
+  activeStateIdRef.current = activeStateId
+  const selectedStateIdsRef = useRef(selectedStateIds)
+  selectedStateIdsRef.current = selectedStateIds
+  const bridgedProjectRef = useRef(bridgedProject)
+  bridgedProjectRef.current = bridgedProject
+
   const toggleStateSelection = useCallback((id: string) => {
-    const base = selectedStateIds.length >= 2
-      ? selectedStateIds
-      : (activeStateId ? [activeStateId] : [])
+    const curSelected = selectedStateIdsRef.current
+    const curActive = activeStateIdRef.current
+    const base = curSelected.length >= 2
+      ? curSelected
+      : (curActive ? [curActive] : [])
     const next = base.includes(id) ? base.filter((x) => x !== id) : [...base, id]
     if (next.length >= 2) {
       setSelectedStateIdsState(next)
@@ -207,7 +222,7 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
     setSelectedElementIdsState([])
     setSelectedTransitionIdState(null)
     setSelectedStickyNoteIdState(null)
-  }, [selectedStateIds, activeStateId])
+  }, [])
   const setSelectedTransitionId = useCallback((id: string | null) => {
     setSelectedTransitionIdState(id)
     if (id) {
@@ -550,12 +565,13 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
       const frame = findStateMap(doc, stateId)
       if (frame) trashFrame(frame, { at: Date.now() })
     })
-    if (activeStateId === stateId && bridgedProject) {
-      const remaining = bridgedProject.states.filter((s) => s.id !== stateId)
+    const curProject = bridgedProjectRef.current
+    if (activeStateIdRef.current === stateId && curProject) {
+      const remaining = curProject.states.filter((s) => s.id !== stateId)
       setActiveStateId(remaining[0]?.id || '')
       setActiveElementId(null)
     }
-  }, [withYDoc, activeStateId, bridgedProject, setActiveElementId])
+  }, [withYDoc, setActiveElementId])
 
   const addTransition = useCallback((transition: Transition) => {
     withYDoc((doc) => {
@@ -1309,11 +1325,52 @@ export const CanvasProjectProvider: React.FC<{ children: React.ReactNode }> = ({
     ],
   )
 
-  return <CanvasProjectCtx.Provider value={value}>{children}</CanvasProjectCtx.Provider>
+  const selectorStore = useProjectSelectorStore(value)
+
+  return (
+    <CanvasProjectStoreCtx.Provider value={selectorStore}>
+      <CanvasProjectCtx.Provider value={value}>{children}</CanvasProjectCtx.Provider>
+    </CanvasProjectStoreCtx.Provider>
+  )
 }
 
 export function useProject(): ProjectContextType {
   const ctx = useContext(CanvasProjectCtx)
   if (!ctx) throw new Error('useProject must be used within CanvasProjectProvider')
   return ctx
+}
+
+export function useProjectSelector<T>(
+  selector: (ctx: ProjectContextType) => T,
+  isEqual?: (a: T, b: T) => boolean,
+): T {
+  const store = useContext(CanvasProjectStoreCtx)
+  if (!store) throw new Error('useProjectSelector must be used within CanvasProjectProvider')
+  return useStoreProjectSelector(store, selector, isEqual)
+}
+
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== 'object' || a === null || typeof b !== 'object' || b === null) {
+    return false
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false
+    }
+    return true
+  }
+  const keysA = Object.keys(a as Record<string, unknown>)
+  const keysB = Object.keys(b as Record<string, unknown>)
+  if (keysA.length !== keysB.length) return false
+  for (const key of keysA) {
+    if (
+      !Object.prototype.hasOwnProperty.call(b, key) ||
+      !Object.is((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key])
+    ) {
+      return false
+    }
+  }
+  return true
 }

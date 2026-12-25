@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { LiveProvider } from 'react-live';
 import { CanvasRouterIsolation } from './routerIsolation';
-import { useProject } from './contexts/CanvasProjectContext';
+import { shallowEqual, useProjectSelector } from './contexts/CanvasProjectContext';
 import { useDesignSystem } from './contexts/CanvasDesignSystemContext';
 import { Comment, State } from '../types';
 import { PreviewOrError, ReportLiveError } from '../components/DebouncedLiveError';
@@ -14,7 +14,12 @@ import { useRuntimeError } from '../utils/runtimeErrorStore';
 import { isDivToolSnippet, isTextToolSnippet } from '../utils/textRoles';
 import { AdapterStatusCard } from '../components/AdapterStatusCard';
 import { IframeStateFrame, IframeReadyPayload } from './IframeStateFrame';
-import { acquireCanvasMountSlot } from './canvasMountQueue';
+import {
+    acquireCanvasMountSlot,
+    promoteCanvasMountSlot,
+    setCanvasMountPriority,
+    CanvasMountToken,
+} from './canvasMountQueue';
 import { toFrameLocalCoords, toHostCoords } from '../components/frameHost/frameCoords';
 import { closestDeep, queryAllDeep, queryDeep } from '../utils/stampElementIds';
 import { Stack } from '../ui';
@@ -152,6 +157,12 @@ interface Props {
      * as a design artboard rather than the app's chrome colour.
      */
     frameBackground?: string;
+    /**
+     * Whether this frame currently intersects the canvas viewport (with margin).
+     * Drives 2-tier boot-queue priority (`'visible'` vs `'offscreen'`); defaults
+     * to `true` so callers without viewport tracking stay high-priority.
+     */
+    isVisible?: boolean;
 }
 
 // All `data-pid` values present in a source string. Used to identify a freshly
@@ -185,27 +196,89 @@ const EDIT_HOST_STYLE: Record<string, string> = {
     '-webkit-user-select': 'text',
 };
 
+const EMPTY_ELEMENT_IDS: string[] = [];
+
 export const FrameBody: React.FC<Props> = React.memo(({
-    state, isActive, isViewerMode, showComments, snapshotComments = [], canvasScale = 1, clientToCanvas, onReadyChange, onIframeReady, onEmptyPointerDown, onFrameMoveStart, framework = 'react', frameBackground,
+    state, isActive, isViewerMode, showComments, snapshotComments = [], canvasScale = 1, clientToCanvas, onReadyChange, onIframeReady, onEmptyPointerDown, onFrameMoveStart, framework = 'react', frameBackground, isVisible = true,
 }) => {
+    const elementPrefix = `${state.id}-el-`;
+    // Scoped array slice with its own shallowEqual comparator so selecting
+    // elements in another frame returns the same EMPTY_ELEMENT_IDS reference
+    // and never re-renders this FrameBody.
+    const selectedElementIds = useProjectSelector(
+        (s) => {
+            const mine = s.selectedElementIds.filter((id) => id.startsWith(elementPrefix));
+            return mine.length > 0 ? mine : EMPTY_ELEMENT_IDS;
+        },
+        shallowEqual,
+    );
     const {
-        setActiveStateId, updateStateCode, updateTwoStateCodes, createFrameFromElement, createFramesFromElements,
-        resolveComment, addComment, selectedElementIds, setSelectedElementIds,
-        activeElementId, setActiveElementId, toggleElementSelection,
-        enteredContainerId, setEnteredContainerId,
-        enteredFrameId, setEnteredFrameId,
-        editingElementId, setEditingElementId,
-        placementSnippet, setPlacementSnippet,
-        commentPlacementMode, setCommentPlacementMode,
-        pickElementForTransitionId, setPickElementForTransitionId, attachTransitionToElement,
-        pickStateForTransitionId, setPickStateForTransitionId, updateTransition,
-        focusedCommentTarget, setFocusedCommentTarget,
-    } = useProject();
-    const isEditingThisFrame = !!editingElementId && editingElementId.startsWith(`${state.id}-el-`);
-    // Figma-strict click model: this frame is in element-editing mode only when
-    // it's the "entered" frame. Otherwise a click selects the whole frame and a
-    // double-click steps inside.
-    const isEntered = enteredFrameId === state.id;
+        isEditingThisFrame,
+        isEntered,
+        activeElementId,
+        enteredContainerId,
+        focusedCommentTargetId,
+        placementSnippet,
+        commentPlacementMode,
+        pickElementForTransitionId,
+        pickStateForTransitionId,
+        setActiveStateId,
+        updateStateCode,
+        updateTwoStateCodes,
+        createFrameFromElement,
+        createFramesFromElements,
+        resolveComment,
+        addComment,
+        setSelectedElementIds,
+        setActiveElementId,
+        toggleElementSelection,
+        setEnteredContainerId,
+        setEnteredFrameId,
+        setEditingElementId,
+        setPlacementSnippet,
+        setCommentPlacementMode,
+        setPickElementForTransitionId,
+        attachTransitionToElement,
+        setPickStateForTransitionId,
+        updateTransition,
+        setFocusedCommentTarget,
+    } = useProjectSelector(
+        (s) => ({
+            isEditingThisFrame: !!s.editingElementId && s.editingElementId.startsWith(elementPrefix),
+            // Figma-strict click model: this frame is in element-editing mode only when
+            // it's the "entered" frame. Otherwise a click selects the whole frame and a
+            // double-click steps inside.
+            isEntered: s.enteredFrameId === state.id,
+            activeElementId: s.activeElementId && s.activeElementId.startsWith(elementPrefix) ? s.activeElementId : null,
+            enteredContainerId: s.enteredContainerId && s.enteredContainerId.startsWith(elementPrefix) ? s.enteredContainerId : null,
+            focusedCommentTargetId: s.focusedCommentTarget?.stateId === state.id ? s.focusedCommentTarget.targetId : null,
+            placementSnippet: s.placementSnippet,
+            commentPlacementMode: s.commentPlacementMode,
+            pickElementForTransitionId: s.pickElementForTransitionId,
+            pickStateForTransitionId: s.pickStateForTransitionId,
+            setActiveStateId: s.setActiveStateId,
+            updateStateCode: s.updateStateCode,
+            updateTwoStateCodes: s.updateTwoStateCodes,
+            createFrameFromElement: s.createFrameFromElement,
+            createFramesFromElements: s.createFramesFromElements,
+            resolveComment: s.resolveComment,
+            addComment: s.addComment,
+            setSelectedElementIds: s.setSelectedElementIds,
+            setActiveElementId: s.setActiveElementId,
+            toggleElementSelection: s.toggleElementSelection,
+            setEnteredContainerId: s.setEnteredContainerId,
+            setEnteredFrameId: s.setEnteredFrameId,
+            setEditingElementId: s.setEditingElementId,
+            setPlacementSnippet: s.setPlacementSnippet,
+            setCommentPlacementMode: s.setCommentPlacementMode,
+            setPickElementForTransitionId: s.setPickElementForTransitionId,
+            attachTransitionToElement: s.attachTransitionToElement,
+            setPickStateForTransitionId: s.setPickStateForTransitionId,
+            updateTransition: s.updateTransition,
+            setFocusedCommentTarget: s.setFocusedCommentTarget,
+        }),
+        shallowEqual,
+    );
     const runtimeError = useRuntimeError(state.id);
     const editRef = useRef<{
         textNode: Text;
@@ -286,12 +359,18 @@ export const FrameBody: React.FC<Props> = React.memo(({
     // cheap and stays ungated.
     const adapterRenderable = activeAdapterStatus.kind === 'ready' || activeAdapterStatus.kind === 'none';
     const wantsIframe = hasCode && useIframe && adapterRenderable;
+    const isVisibleRef = useRef(isVisible);
+    isVisibleRef.current = isVisible;
+    const mountSlotTokenRef = useRef<CanvasMountToken | null>(null);
     const [bootSlotGranted, setBootSlotGranted] = useState(false);
     useEffect(() => {
         if (!wantsIframe) { setBootSlotGranted(false); return; }
         let cancelled = false;
         let watchdog: ReturnType<typeof setTimeout> | null = null;
-        acquireCanvasMountSlot().then((release) => {
+        const token: CanvasMountToken = {};
+        mountSlotTokenRef.current = token;
+        acquireCanvasMountSlot(isVisibleRef.current ? 'visible' : 'offscreen', token).then((release) => {
+            if (mountSlotTokenRef.current === token) mountSlotTokenRef.current = null;
             if (cancelled) { release(); return; }
             bootReleaseRef.current = release;
             setBootSlotGranted(true);
@@ -301,11 +380,25 @@ export const FrameBody: React.FC<Props> = React.memo(({
         });
         return () => {
             cancelled = true;
+            if (mountSlotTokenRef.current === token) mountSlotTokenRef.current = null;
             if (watchdog) clearTimeout(watchdog);
             releaseBootSlot();
             setBootSlotGranted(false);
         };
     }, [wantsIframe, releaseBootSlot]);
+
+    // If this frame pans into or out of view while still waiting in the boot
+    // queue, promote/demote its waiter immediately without touching an
+    // already-granted iframe.
+    useEffect(() => {
+        const token = mountSlotTokenRef.current;
+        if (!token) return;
+        if (isVisible) {
+            promoteCanvasMountSlot(token);
+        } else {
+            setCanvasMountPriority(token, 'offscreen');
+        }
+    }, [isVisible]);
 
     useEffect(() => {
         if (!onReadyChange) return;
@@ -507,11 +600,11 @@ export const FrameBody: React.FC<Props> = React.memo(({
     const [commentingElementId, setCommentingElementId] = useState<string | null>(null);
 
     useEffect(() => {
-        if (focusedCommentTarget?.stateId === state.id) {
-            setCommentingElementId(focusedCommentTarget.targetId);
+        if (focusedCommentTargetId) {
+            setCommentingElementId(focusedCommentTargetId);
             setFocusedCommentTarget(null);
         }
-    }, [focusedCommentTarget, state.id, setFocusedCommentTarget]);
+    }, [focusedCommentTargetId, setFocusedCommentTarget]);
 
     const [pinPositions, setPinPositions] = useState<{ elementId: string; x: number; y: number }[]>([]);
     const threadRef = useRef<HTMLDivElement>(null);
@@ -724,6 +817,17 @@ export const FrameBody: React.FC<Props> = React.memo(({
             return;
         }
         let rafId = 0;
+        const setRectIfChanged = (left: number, top: number, width: number, height: number) => {
+            setHighlightRect((prev) =>
+                prev &&
+                prev.left === left &&
+                prev.top === top &&
+                prev.width === width &&
+                prev.height === height
+                    ? prev
+                    : { left, top, width, height }
+            );
+        };
         const tick = () => {
             const frame = getDomFrame();
             const root = frame.queryRoot;
@@ -731,23 +835,18 @@ export const FrameBody: React.FC<Props> = React.memo(({
             if (el) {
                 const elRect = el.getBoundingClientRect();
                 if (useIframe && iframeHandle) {
-                    setHighlightRect({
-                        left: elRect.left,
-                        top: elRect.top,
-                        width: elRect.width,
-                        height: elRect.height,
-                    });
+                    setRectIfChanged(elRect.left, elRect.top, elRect.width, elRect.height);
                 } else {
                     const container = frameRef.current;
                     if (container) {
                         const containerRect = container.getBoundingClientRect();
                         const scale = container.offsetWidth > 0 ? containerRect.width / container.offsetWidth : 1;
-                        setHighlightRect({
-                            left: (elRect.left - containerRect.left) / scale,
-                            top: (elRect.top - containerRect.top) / scale,
-                            width: elRect.width / scale,
-                            height: elRect.height / scale,
-                        });
+                        setRectIfChanged(
+                            (elRect.left - containerRect.left) / scale,
+                            (elRect.top - containerRect.top) / scale,
+                            elRect.width / scale,
+                            elRect.height / scale,
+                        );
                     }
                 }
             } else {
@@ -956,7 +1055,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             // Object level: a single click selects the whole frame, never an element.
             e.stopPropagation();
             e.preventDefault();
-            if (enteredFrameId) setEnteredFrameId(null); // leave any other entered frame
+            setEnteredFrameId(null); // leave any other entered frame
             if (!isActive) setActiveStateId(state.id);
             setActiveElementId(null);
             setEnteredContainerId(null);

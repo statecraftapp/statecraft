@@ -1,4 +1,28 @@
-import * as Babel from '@babel/standalone';
+import {
+    astTypes,
+    parseJsxCached,
+    parseJsxStrict,
+    walkJsx,
+    type AstVisitor,
+} from './jsxParser';
+
+const runJsxPlugins = (
+    code: string,
+    opts?: {
+        presets?: string[];
+        plugins?: Array<(api: { types: typeof astTypes }) => { visitor: AstVisitor }>;
+    }
+): void => {
+    const plugins = opts?.plugins;
+    if (!plugins || plugins.length === 0) {
+        parseJsxStrict(code);
+        return;
+    }
+    for (const plugin of plugins) {
+        const { visitor } = plugin({ types: astTypes });
+        walkJsx(code, visitor);
+    }
+};
 import {
     clearParseError,
     setBannedIdentifierError,
@@ -84,7 +108,7 @@ export const ensurePersistentIds = (code: string, taken?: Set<string>): string =
     const edits: Edit[] = [];
     const seen = taken ?? new Set<string>();
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function ensurePidsPlugin({ types: t }: any) {
@@ -161,7 +185,7 @@ export const dedupTransitionAttributes = (code: string, taken?: Set<string>): st
     const spans: Array<{ start: number; end: number }> = [];
     const seen = taken ?? new Set<string>();
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function dedupTransitionPlugin({ types: t }: any) {
@@ -208,7 +232,7 @@ export const dedupTransitionAttributes = (code: string, taken?: Set<string>): st
 export const regeneratePidsInCode = (code: string): string => {
     const edits: Array<{ start: number; end: number; text: string }> = [];
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function rewritePidsPlugin({ types: t }: any) {
@@ -245,7 +269,7 @@ export const regeneratePidsInCode = (code: string): string => {
 export const getPidsInCode = (code: string): Set<string> => {
     const pids = new Set<string>();
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function collectPidsPlugin({ types: t }: any) {
@@ -283,7 +307,7 @@ export const getPidForElementId = (code: string, targetId: string, stateId: stri
     let found: string | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findPidPlugin({ types: t }: any) {
@@ -323,7 +347,7 @@ export const getElementIdForPid = (code: string, pid: string, stateId: string): 
     let found: string | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findElPlugin({ types: t }: any) {
@@ -382,7 +406,7 @@ export const wrapMultiRootJsx = (code: string): string => {
     let isSingleJsxRoot = false;
     let parsedAsProgram = false;
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function inspectTopLevelJsxPlugin({ types: t }: any) {
@@ -415,7 +439,7 @@ export const wrapMultiRootJsx = (code: string): string => {
     // only parses as fragment children) renders correctly only when wrapped.
     // Verify the wrapped form parses before committing to it.
     try {
-        Babel.transform(wrapped, { presets: ['react'] });
+        runJsxPlugins(wrapped, { presets: ['react'] });
         return wrapped;
     } catch {
         return code;
@@ -432,7 +456,7 @@ export const wrapMultiRootJsx = (code: string): string => {
  */
 export const checkJsxParse = (code: string): unknown | null => {
     try {
-        Babel.transform(wrapMultiRootJsx(code), { presets: ['react'] });
+        runJsxPlugins(wrapMultiRootJsx(code), { presets: ['react'] });
         return null;
     } catch (e) {
         return e;
@@ -444,45 +468,46 @@ export const checkJsxParse = (code: string): unknown | null => {
  * The ID is the start and end position of the node in the format "start:end".
  */
 export const injectElementIds = (code: string, stateId: string): string => {
+    type Edit = { pos: number; text: string };
+    const edits: Edit[] = [];
     try {
         let elementIndex = 0;
-        const out = Babel.transform(code, {
-            presets: ['react'],
-            plugins: [
-                function injectIdsPlugin({ types: t }: any) {
-                    return {
-                        visitor: {
-                            JSXOpeningElement(path: any) {
-                                // Skip fragments
-                                if (t.isJSXFragment(path.parent)) return;
+        walkJsx(code, {
+            JSXOpeningElement(path) {
+                // Skip fragments
+                if (astTypes.isJSXFragment(path.parent)) return;
 
-                                const id = `${stateId}-el-${elementIndex++}`;
+                const id = `${stateId}-el-${elementIndex++}`;
 
-                                // Check if data-element-id already exists
-                                const hasId = path.node.attributes.some(
-                                    (attr: any) => t.isJSXAttribute(attr) && attr.name.name === 'data-element-id'
-                                );
+                // Check if data-element-id already exists
+                const hasId = path.node.attributes.some(
+                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                    (attr: any) => astTypes.isJSXAttribute(attr) && attr.name?.name === 'data-element-id'
+                );
 
-                                if (!hasId) {
-                                    path.node.attributes.push(
-                                        t.jsxAttribute(
-                                            t.jsxIdentifier('data-element-id'),
-                                            t.stringLiteral(id)
-                                        )
-                                    );
-                                }
-                            }
-                        }
-                    };
+                if (!hasId) {
+                    const openingEnd = path.node.end;
+                    if (typeof openingEnd !== 'number') return;
+                    // Insert right before `>` or `/>` so trailing `{...props}` spreads
+                    // cannot overwrite `data-element-id` (matching the prior `.attributes.push`).
+                    const insertPos = path.node.selfClosing ? openingEnd - 2 : openingEnd - 1;
+                    if (insertPos < 0) return;
+                    edits.push({ pos: insertPos, text: ` data-element-id="${id}"` });
                 }
-            ]
+            },
         });
-        return out.code || '';
     } catch {
         // Parse errors are owned by `useStateSourceValidation` (root-level),
         // not produced as a render-time side-effect here.
         return code;
     }
+    if (edits.length === 0) return code;
+    edits.sort((a, b) => b.pos - a.pos);
+    let out = code;
+    for (const e of edits) {
+        out = out.substring(0, e.pos) + e.text + out.substring(e.pos);
+    }
+    return out;
 };
 
 export interface ExtractedProps {
@@ -511,7 +536,7 @@ export const getElementInfo = (code: string, targetId: string, stateId: string):
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function extractInfoPlugin({ types: t }: any) {
@@ -617,7 +642,7 @@ export const updateElementProp = (
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function updatePropPlugin({ types: t }: any) {
@@ -759,7 +784,7 @@ export const findElementAtPosition = (code: string, position: number, stateId: s
     // Since Babel visits top-down, the last node we visit that contains the position will be the deepest.
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findNodePlugin({ types: t }: any) {
@@ -826,7 +851,7 @@ export const insertChildElement = (
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function insertChildPlugin({ types: t }: any) {
@@ -915,51 +940,48 @@ export const getAncestorChain = (tree: ElementTreeItem[], elementId: string): st
 
 export const getElementTree = (code: string, stateId: string): ElementTreeItem[] => {
     const tree: ElementTreeItem[] = [];
+    const nodeToTreeItem = new WeakMap<object, ElementTreeItem>();
     try {
         let elementIndex = 0;
         // Wrap multi-root source so it parses and its N roots become top-level
         // tree items, matching the Fragment-wrapped render path. The wrapper
         // fragment is never visited (no JSXOpeningElement), so element indices
         // line up exactly with `injectElementIds(wrapMultiRootJsx(...))`.
-        Babel.transform(wrapMultiRootJsx(code), {
-            presets: ['react'],
-            plugins: [
-                function extractTreePlugin({ types: t }: any) {
-                    return {
-                        visitor: {
-                            JSXOpeningElement(path: any) {
-                                if (t.isJSXFragment(path.parent)) return;
+        walkJsx(wrapMultiRootJsx(code), {
+            JSXOpeningElement(path) {
+                if (astTypes.isJSXFragment(path.parent)) return;
 
-                                const currentId = `${stateId}-el-${elementIndex++}`;
-                                let name = 'Unknown';
-                                if (t.isJSXIdentifier(path.node.name)) {
-                                    name = path.node.name.name;
-                                } else if (t.isJSXMemberExpression(path.node.name)) {
-                                    name = `${path.node.name.object.name}.${path.node.name.property.name}`;
-                                }
-
-                                const item: ElementTreeItem = { id: currentId, name, children: [] };
-                                (path.parentPath.node as any)._treeItem = item;
-
-                                let parentPath = path.parentPath.parentPath;
-                                let appended = false;
-                                while (parentPath) {
-                                    if (t.isJSXElement(parentPath.node) && (parentPath.node as any)._treeItem) {
-                                        (parentPath.node as any)._treeItem.children.push(item);
-                                        appended = true;
-                                        break;
-                                    }
-                                    parentPath = parentPath.parentPath;
-                                }
-
-                                if (!appended) {
-                                    tree.push(item);
-                                }
-                            }
-                        }
-                    };
+                const currentId = `${stateId}-el-${elementIndex++}`;
+                let name = 'Unknown';
+                if (astTypes.isJSXIdentifier(path.node.name)) {
+                    name = path.node.name.name;
+                } else if (astTypes.isJSXMemberExpression(path.node.name)) {
+                    name = `${path.node.name.object.name}.${path.node.name.property.name}`;
                 }
-            ]
+
+                const item: ElementTreeItem = { id: currentId, name, children: [] };
+                if (path.parentPath?.node) {
+                    nodeToTreeItem.set(path.parentPath.node, item);
+                }
+
+                let parentPath = path.parentPath?.parentPath ?? null;
+                let appended = false;
+                while (parentPath) {
+                    const parentItem = astTypes.isJSXElement(parentPath.node)
+                        ? nodeToTreeItem.get(parentPath.node)
+                        : undefined;
+                    if (parentItem) {
+                        parentItem.children.push(item);
+                        appended = true;
+                        break;
+                    }
+                    parentPath = parentPath.parentPath;
+                }
+
+                if (!appended) {
+                    tree.push(item);
+                }
+            },
         });
     } catch {
         // Parse errors are surfaced by `useStateSourceValidation`, not here.
@@ -989,7 +1011,7 @@ export const moveElement = (
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findBoundsPlugin({ types: t }: any) {
@@ -1480,7 +1502,7 @@ export const removeElement = (
     let bounds: { start: number; end: number } | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function removeElementPlugin({ types: t }: any) {
@@ -1524,7 +1546,7 @@ export const getElementSource = (
     let result: string | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function extractSourcePlugin({ types: t }: any) {
@@ -1576,7 +1598,7 @@ export const changeElementTag = (
     let bounds: TagBounds | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findTagPlugin({ types: t }: any) {
@@ -1731,7 +1753,7 @@ export const parseSnippetOpening = (snippet: string): SnippetOpening | null => {
     const src = snippet.trim();
     let found: SnippetOpening | null = null;
     try {
-        Babel.transform(src, {
+        runJsxPlugins(src, {
             presets: ['react'],
             plugins: [
                 function findOpening({ types: t }: any) {
@@ -1819,7 +1841,7 @@ export const applyTextStyle = (
     let declined = false;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findElement({ types: t }: any) {
@@ -1987,7 +2009,7 @@ export const addMarkerToElement = (
     let alreadyPresent = false;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function addMarkerPlugin({ types: t }: any) {
@@ -2034,7 +2056,7 @@ export const findMarkedElementId = (
     let found: string | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findMarkerPlugin({ types: t }: any) {
@@ -2068,7 +2090,7 @@ export const findMarkedElementId = (
 export const removeMarker = (code: string, markerName: string): string => {
     const spans: Array<{ start: number; end: number }> = [];
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function removeMarkerPlugin({ types: t }: any) {
@@ -2148,7 +2170,7 @@ export const insertSnippetAtPosition = (
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findTargetPlugin({ types: t }: any) {
@@ -2223,7 +2245,7 @@ export const getElementText = (
     let result: TextChildInfo | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function getTextPlugin({ types: t }: any) {
@@ -2312,7 +2334,7 @@ export const findTextOccurrencesInSubtree = (
     let rootEnd: number | null = null;
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findRootPlugin({ types: t }: any) {
@@ -2344,7 +2366,7 @@ export const findTextOccurrencesInSubtree = (
         && node.start >= rootStart! && node.end <= rootEnd!;
 
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function collectPlugin({ types: t }: any) {
@@ -2456,7 +2478,7 @@ export const updateTextOccurrence = (
 export const getOutermostPid = (code: string): string | null => {
     let found: string | null = null;
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findOutermost({ types: t }: any) {
@@ -2545,7 +2567,7 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
         return null;
     };
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function findTrigger({ types: t }: any) {
@@ -2618,7 +2640,7 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
 export const parseTransitionProps = (code: string): Array<{ pid: string; transitionId: string }> => {
     const out: Array<{ pid: string; transitionId: string }> = [];
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function collect({ types: t }: any) {
@@ -2662,7 +2684,7 @@ export const updateElementPropByPid = (
 ): string | null => {
     let newCode: string | null = null;
     try {
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function updatePlugin({ types: t }: any) {
@@ -2738,7 +2760,7 @@ export const getStyleObjectEntries = (
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function readStylePlugin({ types: t }: any) {
@@ -2807,7 +2829,7 @@ export const updateStyleObjectProperty = (
 
     try {
         let elementIndex = 0;
-        Babel.transform(code, {
+        runJsxPlugins(code, {
             presets: ['react'],
             plugins: [
                 function updateStylePlugin({ types: t }: any) {
@@ -3029,11 +3051,7 @@ export const validateStateJsx = (stateId: string, code: string): boolean => {
         // Fragment so the ban walker runs on multi-root source instead of
         // failing open.
         const wrapped = `(() => (${wrapMultiRootJsx(code)}))`;
-        ast = (Babel as any).packages.parser.parse(wrapped, {
-            sourceType: 'module',
-            plugins: ['jsx'],
-            errorRecovery: false,
-        });
+        ast = parseJsxCached(wrapped);
     } catch {
         // Parse failed. `ensurePersistentIds` will have already set a
         // parse-class error, and the ban check is moot when the code

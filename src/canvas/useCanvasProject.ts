@@ -37,7 +37,7 @@ export function useCanvasProject(): Project | null {
       activeDoc = doc
       const refresh = () => {
         try {
-          setProject(yDocToProject(doc))
+          setProject((prev) => yDocToProject(doc, prev ?? undefined))
         } catch (err) {
           console.error('[canvas] yDocToProject failed', err)
           setProject(null)

@@ -265,6 +265,9 @@ const VUE_BOOTSTRAP_MODULE = `
 let createApp;
 let defineComponent;
 let h;
+let shallowRef;
+let nextTick;
+let onErrorCaptured;
 try {
     const missingEl = document.querySelector('script[data-sc-missing-runtime]');
     if (missingEl) throw new Error(JSON.parse(missingEl.textContent || '""'));
@@ -272,6 +275,9 @@ try {
     createApp = mod.createApp;
     defineComponent = mod.defineComponent;
     h = mod.h;
+    shallowRef = mod.shallowRef;
+    nextTick = mod.nextTick;
+    onErrorCaptured = mod.onErrorCaptured;
 } catch (importErr) {
     const message = 'Vue import failed: ' + (importErr && importErr.message || importErr);
     try { window.parent.postMessage({ type: 'sc:vue-error', message }, '*'); } catch {}
@@ -341,6 +347,7 @@ function applyBundle(config, bundleMod) {
     return missing;
 }
 
+let bundleGeneration = 0;
 let lastMountArgs = null;
 const bundleConfigEl = document.querySelector('script[data-sc-bundle="config"]');
 if (bundleConfigEl) {
@@ -379,6 +386,7 @@ if (bundleConfigEl) {
             // template again with them, in place of a full reload.
             window.addEventListener('statecraft:entry-update', function (event) {
                 if (!event.detail) return;
+                bundleGeneration++;
                 applyBundle(config, event.detail);
                 if (lastMountArgs) window.__sc.mount(lastMountArgs[0], lastMountArgs[1]);
             });
@@ -582,30 +590,85 @@ function reportError(err) {
     }
 }
 
-// Counts mount calls, so a mount that waits for an async installFrame does
-// not finish after a newer one has started.
+const EMPTY_RAW_SCOPE = Object.freeze({});
+
+function shallowEqualObjects(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+        const k = keysA[i];
+        if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+    }
+    return true;
+}
+
+// Memoize materializeVueCssScope by (bundleGeneration, rawScope) so repeated
+// keystrokes don't rebuild CSS wrapper component definitions on every edit.
+let scopeVersion = 0;
+let cachedScopeBundleGen = -1;
+let cachedRawScope = null;
+let cachedMaterializedScope = null;
+
+function resolveScope(normalizedRaw) {
+    if (
+        cachedMaterializedScope !== null
+        && cachedScopeBundleGen === bundleGeneration
+        && shallowEqualObjects(cachedRawScope, normalizedRaw)
+    ) {
+        return cachedMaterializedScope;
+    }
+    // Merge: iframe-loaded bundle exports first (kind: live /
+    // npm / url Vue), then whatever the parent passed (kind: css
+    // wrapper specs, additionalModules, etc). Parent values win
+    // on collision so a workspace's additionalModules can layer
+    // over the primary bundle if explicitly declared.
+    // Materialise any css-wrapper specs into Vue components
+    // afterwards. Non-spec entries pass through unchanged.
+    const merged = { ...iframeScope, ...normalizedRaw };
+    cachedMaterializedScope = materializeVueCssScope(merged);
+    cachedScopeBundleGen = bundleGeneration;
+    cachedRawScope = normalizedRaw;
+    scopeVersion++;
+    return cachedMaterializedScope;
+}
+
+// Persistent-shell state for the guarded fast path. When the app is already
+// mounted and neither the bundle, rawScope, hasFrame, nor iframeInstallFrame
+// changed, we swap activeView.value inside the existing shell instead of
+// tearing down and recreating the entire Vue app and its plugins.
+let activeView = null;
+let mountedBundleGen = -1;
+let mountedRawScope = null;
+let mountedHasFrame = false;
+let mountedInstallFrame = null;
+let lastFinalTemplate = null;
+let lastScopeVersion = -1;
+
+// Counts mount calls, so a mount that waits for an async installFrame or
+// nextTick does not finish after a newer one has started.
 let mountGeneration = 0;
+
+function resetMountedState() {
+    activeView = null;
+    mountedBundleGen = -1;
+    mountedRawScope = null;
+    mountedHasFrame = false;
+    mountedInstallFrame = null;
+    lastFinalTemplate = null;
+    lastScopeVersion = -1;
+}
 
 window.__sc = {
     ready: true,
     mount(source, rawScope) {
         lastMountArgs = [source, rawScope];
-        const generation = ++mountGeneration;
         postToDevServer(source || '');
         try {
-            if (app) {
-                app.unmount();
-                app = null;
-            }
-            // Merge: iframe-loaded bundle exports first (kind: live /
-            // npm / url Vue), then whatever the parent passed (kind: css
-            // wrapper specs, additionalModules, etc). Parent values win
-            // on collision so a workspace's additionalModules can layer
-            // over the primary bundle if explicitly declared.
-            // Materialise any css-wrapper specs into Vue components
-            // afterwards. Non-spec entries pass through unchanged.
-            const merged = { ...iframeScope, ...(rawScope || {}) };
-            const scope = materializeVueCssScope(merged);
+            const normalizedRaw = rawScope || EMPTY_RAW_SCOPE;
+            const scope = resolveScope(normalizedRaw);
             const userTemplate = extractTemplate(source || '').trim() || '<div></div>';
             // Frame component support: when the bundle exports a
             // frameComponent (set via --frame on init-local), wrap the
@@ -617,18 +680,87 @@ window.__sc = {
             // NOTE: this whole module is inside a template literal in
             // buildVueFrameSrcdoc.ts; backticks in comments would close it
             // early, so identifiers here are not backtick-quoted.
-            const hasFrame = scope && scope.frameComponent != null
-                && (typeof scope.frameComponent === 'function' || typeof scope.frameComponent === 'object');
+            const hasFrame = !!(scope && scope.frameComponent != null
+                && (typeof scope.frameComponent === 'function' || typeof scope.frameComponent === 'object'));
             const finalTemplate = hasFrame
                 ? '<FrameComponent>' + userTemplate + '</FrameComponent>'
                 : userTemplate;
-            const Component = {
-                template: finalTemplate,
+
+            if (app && finalTemplate === lastFinalTemplate && scopeVersion === lastScopeVersion) {
+                return;
+            }
+
+            const generation = ++mountGeneration;
+            const canFastSwap =
+                app !== null
+                && activeView !== null
+                && bundleGeneration === mountedBundleGen
+                && hasFrame === mountedHasFrame
+                && iframeInstallFrame === mountedInstallFrame
+                && shallowEqualObjects(normalizedRaw, mountedRawScope);
+
+            if (canFastSwap) {
+                activeView.value = defineComponent({
+                    template: userTemplate,
+                    setup() {
+                        return scope || {};
+                    },
+                });
+                lastFinalTemplate = finalTemplate;
+                lastScopeVersion = scopeVersion;
+                nextTick().then(() => {
+                    if (generation !== mountGeneration) return;
+                    window.parent.postMessage({ type: 'sc:vue-mounted' }, '*');
+                });
+                return;
+            }
+
+            if (app) {
+                app.unmount();
+                app = null;
+            }
+            resetMountedState();
+
+            const viewRef = shallowRef(
+                defineComponent({
+                    template: userTemplate,
+                    setup() {
+                        return scope || {};
+                    },
+                }),
+            );
+            const Shell = defineComponent({
                 setup() {
-                    return scope || {};
+                    onErrorCaptured((err) => {
+                        reportError(err);
+                        viewRef.value = null;
+                        lastFinalTemplate = null;
+                        return false;
+                    });
+                    return () => {
+                        const view = viewRef.value;
+                        const child = view ? h(view) : null;
+                        if (hasFrame) {
+                            return h(
+                                scope.frameComponent,
+                                null,
+                                child ? { default: () => child } : undefined,
+                            );
+                        }
+                        return child;
+                    };
                 },
+            });
+            const next = createApp(Shell);
+            const mountMeta = {
+                viewRef,
+                bundleGen: bundleGeneration,
+                rawScope: normalizedRaw,
+                hasFrame,
+                installFrame: iframeInstallFrame,
+                finalTemplate,
+                scopeVersion,
             };
-            const next = createApp(Component);
             // Install app-level plugins before registering scope globals, so a
             // name the YAML scope[] declares still wins over the same name the
             // plugin registered. Vuetify installs all ~90 of its components
@@ -652,15 +784,15 @@ window.__sc = {
             // design system creates, finishes before the frame mounts.
             if (installing && typeof installing.then === 'function') {
                 installing.then(
-                    () => finishMount(next, scope, hasFrame, generation),
+                    () => finishMount(next, scope, hasFrame, generation, mountMeta),
                     (installErr) => {
                         reportError(installErr);
-                        finishMount(next, scope, hasFrame, generation);
+                        finishMount(next, scope, hasFrame, generation, mountMeta);
                     },
                 );
                 return;
             }
-            finishMount(next, scope, hasFrame, generation);
+            finishMount(next, scope, hasFrame, generation, mountMeta);
         } catch (err) {
             reportError(err);
         }
@@ -671,10 +803,11 @@ window.__sc = {
             try { app.unmount(); } catch { /* noop */ }
             app = null;
         }
+        resetMountedState();
     },
 };
 
-function finishMount(next, scope, hasFrame, generation) {
+function finishMount(next, scope, hasFrame, generation, mountMeta) {
         if (generation !== mountGeneration) return;
         try {
             // Register every entry of scope that looks like a Vue component
@@ -707,6 +840,13 @@ function finishMount(next, scope, hasFrame, generation) {
             next.config.errorHandler = (err) => reportError(err);
             next.mount('#frame-root');
             app = next;
+            activeView = mountMeta.viewRef;
+            mountedBundleGen = mountMeta.bundleGen;
+            mountedRawScope = mountMeta.rawScope;
+            mountedHasFrame = mountMeta.hasFrame;
+            mountedInstallFrame = mountMeta.installFrame;
+            lastFinalTemplate = mountMeta.finalTemplate;
+            lastScopeVersion = mountMeta.scopeVersion;
             window.parent.postMessage({ type: 'sc:vue-mounted' }, '*');
         } catch (err) {
             reportError(err);

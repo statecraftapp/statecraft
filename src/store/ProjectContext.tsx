@@ -93,6 +93,11 @@ import {
 // bundle's CanvasProjectContext can target the same shape without
 // pulling in this provider's Backend imports.
 import type { ProjectContextType, OnboardingDsChoice } from './projectContextValue';
+import {
+  useProjectSelectorStore,
+  useStoreProjectSelector,
+  type ProjectSelectorStore,
+} from './projectSelectorStore';
 
 
 // Per-project flag (set at scratch-create, cleared on a deliberate onboarding
@@ -102,6 +107,28 @@ const onboardingPendingKey = (projectId: string) =>
   `statecraft:onboarding-pending:${projectId}`;
 
 const ProjectContext = createContext<ProjectContextType | undefined>(undefined);
+const ProjectStoreContext = createContext<ProjectSelectorStore | undefined>(undefined);
+
+function sameTrashedFrames(a: TrashedFrame[], b: TrashedFrame[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.deletedAt !== y.deletedAt ||
+      x.deletedBy !== y.deletedBy ||
+      x.joins.length !== y.joins.length
+    ) {
+      return false;
+    }
+    for (let j = 0; j < x.joins.length; j++) {
+      if (x.joins[j] !== y.joins[j]) return false;
+    }
+  }
+  return true;
+}
 
 // --- Frame unification: legacy canvas-element fold ---
 // "Canvas elements" (free-floating drafts) were unified into ordinary frames
@@ -509,10 +536,17 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [deletedFrameIds, setDeletedFrameIds] = useState<string[]>([]);
   useEffect(() => {
     setDeletedFrameIds([]);
-    if (!ydoc) { setActiveProjection(null); setFramesInTrash([]); return; }
+    if (!ydoc) {
+      setActiveProjection(null);
+      setFramesInTrash((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
     const fire = () => {
-      setActiveProjection(yDocToProject(ydoc));
-      setFramesInTrash(listTrash(ydoc));
+      setActiveProjection((prev) => yDocToProject(ydoc, prev ?? undefined));
+      setFramesInTrash((prev) => {
+        const next = listTrash(ydoc);
+        return sameTrashedFrames(prev, next) ? prev : next;
+      });
     };
     fire();
     ydoc.on('update', fire);
@@ -2073,8 +2107,12 @@ export const ProjectProvider: React.FC<{ children: React.ReactNode }> = ({ child
     ],
   );
 
+  const selectorStore = useProjectSelectorStore(contextValue);
+
   return (
-    <ProjectContext.Provider value={contextValue}>{children}</ProjectContext.Provider>
+    <ProjectStoreContext.Provider value={selectorStore}>
+      <ProjectContext.Provider value={contextValue}>{children}</ProjectContext.Provider>
+    </ProjectStoreContext.Provider>
   );
 };
 
@@ -2085,3 +2123,14 @@ export const useProject = () => {
   }
   return context;
 };
+
+export function useProjectSelector<T>(
+  selector: (ctx: ProjectContextType) => T,
+  isEqual?: (a: T, b: T) => boolean,
+): T {
+  const store = useContext(ProjectStoreContext);
+  if (!store) {
+    throw new Error('useProjectSelector must be used within a ProjectProvider');
+  }
+  return useStoreProjectSelector(store, selector, isEqual);
+}

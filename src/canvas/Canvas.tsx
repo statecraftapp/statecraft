@@ -5,7 +5,7 @@
 // were folded into the editor-side bottom-center PanelDock — so no floating
 // action chrome renders inside the canvas iframe any more.
 import React, { useRef, useState, useEffect, useMemo, useCallback } from 'react';
-import { useProject } from './contexts/CanvasProjectContext';
+import { shallowEqual, useProject, useProjectSelector } from './contexts/CanvasProjectContext';
 import { useDesignSystem } from './contexts/CanvasDesignSystemContext';
 import { State, Comment } from '../types';
 import { CanvasLoadingOverlay } from '../components/CanvasLoadingOverlay';
@@ -101,6 +101,24 @@ interface CanvasProps {
     viewerWidthOverride?: number | 'auto' | null;
 }
 
+const FRAME_WIDTH_OPTIONS: FrameSizePreset[] = [
+    { label: 'Responsive', value: 'auto' },
+    { label: 'Mobile S', value: 320 },
+    { label: 'Mobile M', value: 375 },
+    { label: 'Mobile L', value: 414 },
+    { label: 'Tablet', value: 768 },
+    { label: 'Laptop', value: 1024 },
+    { label: 'Desktop', value: 1440 },
+];
+const FRAME_HEIGHT_OPTIONS: FrameSizePreset[] = [
+    { label: 'Short', value: 480 },
+    { label: 'Default', value: 600 },
+    { label: 'Mobile', value: 667 },
+    { label: 'Laptop', value: 800 },
+    { label: 'Desktop', value: 900 },
+    { label: 'Tablet', value: 1024 },
+];
+
 /**
  * A state frame on the canvas. Thin chrome wrapper around <FrameBody />:
  * header (name + W/H selectors), canvas-container div with state-driven
@@ -136,10 +154,13 @@ const StateFrame: React.FC<{
     resizeOverride?: { width: number; height: number } | null,
     // Whether to draw the resize handles (single object-level selection only).
     showResizeHandles?: boolean,
-}> = React.memo(({ state, isActive, isSelected = false, isViewerMode, showComments, snapshotComments = [], viewerWidthOverride, canvasScale = 1, clientToCanvas, onReadyChange, onNamePointerDown, onResizePointerDown, resizeOverride = null, showResizeHandles = false }) => {
+    // Whether this frame intersects the canvas viewport (+margin) for boot-queue prioritization.
+    isVisible?: boolean,
+}> = React.memo(({ state, isActive, isSelected = false, isViewerMode, showComments, snapshotComments = [], viewerWidthOverride, canvasScale = 1, clientToCanvas, onReadyChange, onNamePointerDown, onResizePointerDown, resizeOverride = null, showResizeHandles = false, isVisible = true }) => {
     const {
-        projects,
-        activeProjectId,
+        frameBackground,
+        frameBorderColor,
+        framework,
         setActiveStateId,
         setActiveElementId,
         toggleStateSelection,
@@ -148,10 +169,22 @@ const StateFrame: React.FC<{
         updateTransition,
         pickStateForTransitionId,
         setPickStateForTransitionId,
-    } = useProject();
-    const activeProject = projects.find((p) => p.id === activeProjectId);
-    const frameBackground = activeProject?.frameBackground?.trim() || undefined;
-    const frameBorderColor = activeProject?.frameBorderColor?.trim() || undefined;
+    } = useProjectSelector((s) => {
+        const activeProject = s.projects.find((p) => p.id === s.activeProjectId);
+        return {
+            frameBackground: activeProject?.frameBackground?.trim() || undefined,
+            frameBorderColor: activeProject?.frameBorderColor?.trim() || undefined,
+            framework: activeProject?.framework ?? ('react' as const),
+            setActiveStateId: s.setActiveStateId,
+            setActiveElementId: s.setActiveElementId,
+            toggleStateSelection: s.toggleStateSelection,
+            updateState: s.updateState,
+            removeState: s.removeState,
+            updateTransition: s.updateTransition,
+            pickStateForTransitionId: s.pickStateForTransitionId,
+            setPickStateForTransitionId: s.setPickStateForTransitionId,
+        };
+    }, shallowEqual);
     // PR-review preview only: set by the render agent on frames the PR changed.
     // Presence drives an IKB highlight ring + header badge + a one-line note.
     // Never present on manual / journey-import projects, so this is inert there.
@@ -221,23 +254,10 @@ const StateFrame: React.FC<{
         return () => clearTimeout(t);
     }, [autoHeight, state.height, state.id, isViewerMode, updateState]);
 
-    const widthOptions: FrameSizePreset[] = [
-        { label: 'Responsive', value: 'auto' },
-        { label: 'Mobile S', value: 320 },
-        { label: 'Mobile M', value: 375 },
-        { label: 'Mobile L', value: 414 },
-        { label: 'Tablet', value: 768 },
-        { label: 'Laptop', value: 1024 },
-        { label: 'Desktop', value: 1440 },
-    ];
-    const heightOptions: FrameSizePreset[] = [
-        { label: 'Short', value: 480 },
-        { label: 'Default', value: 600 },
-        { label: 'Mobile', value: 667 },
-        { label: 'Laptop', value: 800 },
-        { label: 'Desktop', value: 900 },
-        { label: 'Tablet', value: 1024 },
-    ];
+    const handleFrameMoveStart = useCallback(
+        (e: React.PointerEvent) => onNamePointerDown?.(state.id, e),
+        [onNamePointerDown, state.id]
+    );
 
     return (
         <CanvasFrame id={`frame-${state.id}`}>
@@ -318,7 +338,7 @@ const StateFrame: React.FC<{
                         <FrameSizeInput
                             dim="W"
                             value={resizeOverride ? resizeOverride.width : (state.width ?? 320)}
-                            presets={widthOptions}
+                            presets={FRAME_WIDTH_OPTIONS}
                             allowAuto
                             min={24}
                             title="Frame width"
@@ -327,7 +347,7 @@ const StateFrame: React.FC<{
                         <FrameSizeInput
                             dim="H"
                             value={resizeOverride ? resizeOverride.height : (state.height ?? 600)}
-                            presets={heightOptions}
+                            presets={FRAME_HEIGHT_OPTIONS}
                             min={24}
                             title="Frame height"
                             onChange={(v) => updateState(state.id, { height: typeof v === 'number' ? v : (state.height ?? 600) })}
@@ -378,9 +398,10 @@ const StateFrame: React.FC<{
                         clientToCanvas={clientToCanvas}
                         onReadyChange={onReadyChange}
                         onIframeReady={setIframeHandle}
-                        onFrameMoveStart={(e) => onNamePointerDown?.(state.id, e)}
-                        framework={activeProject?.framework ?? 'react'}
+                        onFrameMoveStart={handleFrameMoveStart}
+                        framework={framework}
                         frameBackground={frameBackground}
+                        isVisible={isVisible}
                     />
                 </FrameArtboard>
 
@@ -1213,37 +1234,95 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         });
     }
 
-    const registerFrameRef = useCallback((id: string) => (el: HTMLDivElement | null) => {
-        const ro = frameResizeObserverRef.current;
-        const observed = observedFramesRef.current;
-        const prev = observed.get(id);
-        if (prev && prev !== el) {
-            ro?.unobserve(prev);
-            observed.delete(id);
+    // Viewport visibility tracking via a single shared IntersectionObserver
+    // (200px margin gives frames just outside the viewport a head start).
+    // `null` before the first observer callback so fresh zoom-to-fit opens
+    // treat all frames as visible until measured.
+    const [visibleStateIds, setVisibleStateIds] = useState<Set<string> | null>(null);
+    const frameIntersectionObserverRef = useRef<IntersectionObserver | null>(null);
+
+    if (!frameIntersectionObserverRef.current && typeof IntersectionObserver !== 'undefined') {
+        frameIntersectionObserverRef.current = new IntersectionObserver(
+            (entries) => {
+                setVisibleStateIds((prev) => {
+                    const next = new Set(prev ?? []);
+                    let changed = prev === null;
+                    for (const entry of entries) {
+                        const el = entry.target as HTMLElement;
+                        const id = el.dataset.frameWrapperId;
+                        if (!id) continue;
+                        if (entry.isIntersecting) {
+                            if (!next.has(id)) { next.add(id); changed = true; }
+                        } else {
+                            if (next.has(id)) { next.delete(id); changed = true; }
+                        }
+                    }
+                    return changed ? next : prev;
+                });
+            },
+            { root: null, rootMargin: '200px' },
+        );
+    }
+
+    const frameRefCallbacksRef = useRef<Map<string, (el: HTMLDivElement | null) => void>>(new Map());
+
+    const registerFrameRef = useCallback((id: string) => {
+        let cb = frameRefCallbacksRef.current.get(id);
+        if (!cb) {
+            cb = (el: HTMLDivElement | null) => {
+                const ro = frameResizeObserverRef.current;
+                const io = frameIntersectionObserverRef.current;
+                const observed = observedFramesRef.current;
+                const prev = observed.get(id);
+                if (prev && prev !== el) {
+                    ro?.unobserve(prev);
+                    io?.unobserve(prev);
+                    observed.delete(id);
+                }
+                if (el && prev !== el) {
+                    el.dataset.frameWrapperId = id;
+                    ro?.observe(el);
+                    io?.observe(el);
+                    observed.set(id, el);
+                }
+            };
+            frameRefCallbacksRef.current.set(id, cb);
         }
-        if (el && prev !== el) {
-            el.dataset.frameWrapperId = id;
-            ro?.observe(el);
-            observed.set(id, el);
-        }
+        return cb;
     }, []);
 
     useEffect(() => {
         return () => {
             frameResizeObserverRef.current?.disconnect();
             frameResizeObserverRef.current = null;
+            frameIntersectionObserverRef.current?.disconnect();
+            frameIntersectionObserverRef.current = null;
             observedFramesRef.current.clear();
+            frameRefCallbacksRef.current.clear();
         };
     }, []);
 
-    // Drop measured heights for states that no longer exist.
+    // Drop measured heights, visibility entries, and cached ref callbacks for states that no longer exist.
     useEffect(() => {
         const ids = new Set((currentDataSource?.states ?? []).map((s: State) => s.id));
+        for (const id of frameRefCallbacksRef.current.keys()) {
+            if (!ids.has(id)) frameRefCallbacksRef.current.delete(id);
+        }
         setFrameHeights(prev => {
             let changed = false;
             const next = new Map<string, number>();
             for (const [id, h] of prev) {
                 if (ids.has(id)) next.set(id, h);
+                else changed = true;
+            }
+            return changed ? next : prev;
+        });
+        setVisibleStateIds(prev => {
+            if (!prev) return prev;
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of prev) {
+                if (ids.has(id)) next.add(id);
                 else changed = true;
             }
             return changed ? next : prev;
@@ -1309,16 +1388,22 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         prevStateIdsRef.current = currentStateIds;
         didMountRef.current = true;
     }, [currentStateIds]);
-    // Ready-gate: every frame mounts (issue #222), so "all ready" counts all
-    // current frames — plus freshly-added states treated as pre-ready. Non-iframe
-    // and empty frames report ready synchronously, so this reaches its terminal
-    // value once the coded frames have booted, and keeps the streamed
-    // "Rendering states N/M" meaningful.
+    // Ready-gate: every frame mounts (issue #222), but only frames currently in
+    // the viewport block initial readiness (Win #6). Offscreen frames continue
+    // trickle-booting in the background via `canvasMountQueue` so
+    // `stateRenderStatus` and `autoHeight` stay accurate without holding the
+    // loading overlay open. Before the first IntersectionObserver callback (or
+    // if no frames intersect the viewport), fall back to all current frames.
+    const trackedFrameIds = useMemo(() => {
+        if (!visibleStateIds || visibleStateIds.size === 0) return currentStateIds;
+        const visible = currentStateIds.filter((id) => visibleStateIds.has(id));
+        return visible.length > 0 ? visible : currentStateIds;
+    }, [currentStateIds, visibleStateIds]);
     let readyFrameCount = 0;
-    for (const id of currentStateIds) {
+    for (const id of trackedFrameIds) {
         if (readyStateIds.has(id) || preReadyNewIds.includes(id)) readyFrameCount++;
     }
-    const totalFrames = currentStateIds.length;
+    const totalFrames = trackedFrameIds.length;
     // Keep the original `&& > 0` guard: with no frames we stay "not ready" and
     // lean on the 3s escape hatch / project-hydration gate (avoids a premature
     // canvas-ready on a transiently empty projection).
@@ -1425,6 +1510,11 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         setTimeout(cleanup, 0);
     }, []);
 
+    const activeDragCleanupRef = useRef<(() => void) | null>(null);
+    useEffect(() => () => {
+        activeDragCleanupRef.current?.();
+    }, []);
+
     // Drag the *name* of a frame to reposition it. If the grabbed frame is
     // part of the current multi-selection, the whole group moves by the same
     // delta; otherwise it becomes the sole selection and moves alone.
@@ -1434,6 +1524,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         // A pending transition pick consumes the click — don't hijack it.
         if (pickStateForTransitionIdRef.current) return;
         e.stopPropagation();
+        activeDragCleanupRef.current?.();
 
         const startClientX = e.clientX;
         const startClientY = e.clientY;
@@ -1453,16 +1544,16 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         let moved = false;
         let snappedDx = 0;
         let snappedDy = 0;
+        let latestClientX = startClientX;
+        let latestClientY = startClientY;
+        let latestAltKey = e.altKey;
+        let rafId: number | null = null;
         isDraggingRef.current = true;
 
-        const onMove = (ev: PointerEvent) => {
-            if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) >= FRAME_DRAG_THRESHOLD) {
-                moved = true;
-            }
-            if (!moved) return;
+        const computeSnappedDelta = (clientX: number, clientY: number, altKey: boolean) => {
             const scale = liveTransformRef.current.scale || 1;
-            const rawDx = (ev.clientX - startClientX) / scale;
-            const rawDy = (ev.clientY - startClientY) / scale;
+            const rawDx = (clientX - startClientX) / scale;
+            const rawDy = (clientY - startClientY) / scale;
             // Bounding box of the moving group at the proposed (unsnapped) spot.
             let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
             for (const r of baseRects.values()) {
@@ -1472,22 +1563,65 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
                 maxY = Math.max(maxY, r.y + rawDy + r.height);
             }
             // Alt bypasses snapping (Figma convention).
-            const snap = ev.altKey
+            const snap = altKey
                 ? { adjustX: 0, adjustY: 0, guides: [] as SnapGuide[] }
                 : computeSnap({ x: minX, y: minY, width: maxX - minX, height: maxY - minY }, staticRects, SNAP_THRESHOLD_PX / scale);
-            snappedDx = rawDx + snap.adjustX;
-            snappedDy = rawDy + snap.adjustY;
-            setFrameDrag({ ids: movingIds, dx: snappedDx, dy: snappedDy });
-            setSnapGuides(snap.guides);
+            return {
+                dx: rawDx + snap.adjustX,
+                dy: rawDy + snap.adjustY,
+                guides: snap.guides,
+            };
         };
-        const cleanup = () => {
+
+        const flushFrame = () => {
+            rafId = null;
+            if (!moved) return;
+            const res = computeSnappedDelta(latestClientX, latestClientY, latestAltKey);
+            snappedDx = res.dx;
+            snappedDy = res.dy;
+            setFrameDrag({ ids: movingIds, dx: snappedDx, dy: snappedDy });
+            setSnapGuides(res.guides);
+        };
+
+        const onMove = (ev: PointerEvent) => {
+            latestClientX = ev.clientX;
+            latestClientY = ev.clientY;
+            latestAltKey = ev.altKey;
+            if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) >= FRAME_DRAG_THRESHOLD) {
+                moved = true;
+            }
+            if (!moved) return;
+            if (rafId === null) {
+                rafId = requestAnimationFrame(flushFrame);
+            }
+        };
+        const detach = () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onCancel);
             window.removeEventListener('keydown', onKey);
             isDraggingRef.current = false;
+            if (activeDragCleanupRef.current === detach) activeDragCleanupRef.current = null;
+        };
+        const cleanup = () => {
+            detach();
             setSnapGuides([]);
         };
-        const onUp = () => {
+        const onUp = (ev: PointerEvent) => {
+            // Flush the final pointer position synchronously so drops are exact
+            // even when pointermove/pointerup arrive after the last rAF tick.
+            if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) >= FRAME_DRAG_THRESHOLD) {
+                moved = true;
+            }
+            if (moved) {
+                const finalRes = computeSnappedDelta(ev.clientX, ev.clientY, ev.altKey);
+                snappedDx = finalRes.dx;
+                snappedDy = finalRes.dy;
+            }
             cleanup();
             if (moved) {
                 const moves = ids
@@ -1501,11 +1635,17 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             }
             setFrameDrag(null);
         };
+        const onCancel = () => {
+            cleanup();
+            setFrameDrag(null);
+        };
         const onKey = (ke: KeyboardEvent) => {
             if (ke.key === 'Escape') { cleanup(); setFrameDrag(null); }
         };
+        activeDragCleanupRef.current = detach;
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onCancel);
         window.addEventListener('keydown', onKey);
     }, [isReadOnly, updateStatePositions, suppressNextClick]);
 
@@ -1521,6 +1661,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         if (pickStateForTransitionIdRef.current) return;
         e.stopPropagation();
         e.preventDefault();
+        activeDragCleanupRef.current?.();
 
         const pos = layoutRef.current.positions.get(stateId);
         if (!pos) return;
@@ -1554,6 +1695,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         let shiftHeld = e.shiftKey;
         let altHeld = e.altKey;
         let last = { ...start };
+        let rafId: number | null = null;
         isDraggingRef.current = true;
 
         // Resolve a proposed box from raw world-space deltas + modifier state.
@@ -1599,7 +1741,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             return { x, y, width, height };
         };
 
-        const apply = () => {
+        const resolveBox = () => {
             const scale = liveTransformRef.current.scale || 1;
             const rawDx = (lastClientX - startClientX) / scale;
             const rawDy = (lastClientY - startClientY) / scale;
@@ -1623,16 +1765,39 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
                 guides = snap.guides;
             }
             last = box;
+            return { box, guides };
+        };
+
+        const apply = () => {
+            const { box, guides } = resolveBox();
             setFrameResize({ id: stateId, x: box.x, y: box.y, width: box.width, height: box.height, chromeH });
             setSnapGuides(guides);
         };
 
-        const cleanup = () => {
+        const scheduleApply = () => {
+            if (rafId === null) {
+                rafId = requestAnimationFrame(() => {
+                    rafId = null;
+                    if (moved) apply();
+                });
+            }
+        };
+
+        const detach = () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onCancel);
             window.removeEventListener('keydown', onKey);
             window.removeEventListener('keyup', onKey);
             isDraggingRef.current = false;
+            if (activeDragCleanupRef.current === detach) activeDragCleanupRef.current = null;
+        };
+        const cleanup = () => {
+            detach();
             setSnapGuides([]);
         };
         const onMove = (ev: PointerEvent) => {
@@ -1643,9 +1808,17 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) >= FRAME_DRAG_THRESHOLD) {
                 moved = true;
             }
-            if (moved) apply();
+            if (moved) scheduleApply();
         };
-        const onUp = () => {
+        const onUp = (ev: PointerEvent) => {
+            lastClientX = ev.clientX;
+            lastClientY = ev.clientY;
+            shiftHeld = ev.shiftKey;
+            altHeld = ev.altKey;
+            if (!moved && Math.hypot(ev.clientX - startClientX, ev.clientY - startClientY) >= FRAME_DRAG_THRESHOLD) {
+                moved = true;
+            }
+            if (moved) resolveBox();
             cleanup();
             if (moved) {
                 updateState(stateId, {
@@ -1658,15 +1831,21 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             }
             setFrameResize(null);
         };
+        const onCancel = () => {
+            cleanup();
+            setFrameResize(null);
+        };
         // Toggling Shift/Alt mid-drag re-resolves the box without mouse motion.
         const onKey = (ke: KeyboardEvent) => {
             if (ke.key === 'Escape') { cleanup(); setFrameResize(null); return; }
             shiftHeld = ke.shiftKey;
             altHeld = ke.altKey;
-            if (moved) apply();
+            if (moved) scheduleApply();
         };
+        activeDragCleanupRef.current = detach;
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onCancel);
         window.addEventListener('keydown', onKey);
         window.addEventListener('keyup', onKey);
     }, [isReadOnly, updateState, suppressNextClick]);
@@ -1682,29 +1861,52 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
         if (target.closest('[data-sticky-note-id]')) return;
         if (target.closest('[data-canvas-element-id]')) return;
         if (stickyPlacementMode || placementSnippet || commentPlacementMode) return;
+        activeDragCleanupRef.current?.();
 
         const start = clientToCanvas(e.clientX, e.clientY);
         let moved = false;
+        let latestClientX = e.clientX;
+        let latestClientY = e.clientY;
+        let rafId: number | null = null;
         setMarquee({ x0: start.x, y0: start.y, x1: start.x, y1: start.y });
         isDraggingRef.current = true;
 
-        const onMove = (ev: PointerEvent) => {
-            const p = clientToCanvas(ev.clientX, ev.clientY);
+        const flushMarquee = () => {
+            rafId = null;
+            const p = clientToCanvas(latestClientX, latestClientY);
             const scale = liveTransformRef.current.scale || 1;
             if (!moved && Math.hypot(p.x - start.x, p.y - start.y) * scale >= FRAME_DRAG_THRESHOLD) {
                 moved = true;
             }
             setMarquee({ x0: start.x, y0: start.y, x1: p.x, y1: p.y });
         };
-        const cleanup = () => {
+
+        const onMove = (ev: PointerEvent) => {
+            latestClientX = ev.clientX;
+            latestClientY = ev.clientY;
+            if (rafId === null) {
+                rafId = requestAnimationFrame(flushMarquee);
+            }
+        };
+        const detach = () => {
+            if (rafId !== null) {
+                cancelAnimationFrame(rafId);
+                rafId = null;
+            }
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            window.removeEventListener('pointercancel', onCancel);
             window.removeEventListener('keydown', onKey);
             isDraggingRef.current = false;
+            if (activeDragCleanupRef.current === detach) activeDragCleanupRef.current = null;
         };
         const onUp = (ev: PointerEvent) => {
-            cleanup();
             const end = clientToCanvas(ev.clientX, ev.clientY);
+            const scale = liveTransformRef.current.scale || 1;
+            if (!moved && Math.hypot(end.x - start.x, end.y - start.y) * scale >= FRAME_DRAG_THRESHOLD) {
+                moved = true;
+            }
+            detach();
             setMarquee(null);
             if (!moved) return; // a plain click — let handleCanvasClick deselect
             const rx0 = Math.min(start.x, end.x);
@@ -1720,11 +1922,17 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
             setSelectedStateIds(hits);
             suppressNextClick();
         };
-        const onKey = (ke: KeyboardEvent) => {
-            if (ke.key === 'Escape') { cleanup(); setMarquee(null); }
+        const onCancel = () => {
+            detach();
+            setMarquee(null);
         };
+        const onKey = (ke: KeyboardEvent) => {
+            if (ke.key === 'Escape') { detach(); setMarquee(null); }
+        };
+        activeDragCleanupRef.current = detach;
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onCancel);
         window.addEventListener('keydown', onKey);
     }, [isReadOnly, clientToCanvas, setSelectedStateIds, suppressNextClick, stickyPlacementMode, placementSnippet, commentPlacementMode]);
 
@@ -1822,6 +2030,7 @@ export const Canvas: React.FC<CanvasProps> = ({ showTransitions, onZoomChange, o
                                     onResizePointerDown={beginFrameResize}
                                     resizeOverride={resizing ? { width: resizing.width, height: resizing.height } : null}
                                     showResizeHandles={showResizeHandles}
+                                    isVisible={visibleStateIds === null ? true : visibleStateIds.has(state.id)}
                                 />
                             </Stack>
                         );
