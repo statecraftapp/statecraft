@@ -25,13 +25,11 @@
 
 import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
-import { cancelRunRow } from './runFailure';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { requireMembership } from './workspaces';
 import { peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
-import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { resolveProjectDesign } from './lib/outboundRun';
 import { checkUrlForSsrf, privateHostsAllowed } from './lib/ssrfGuard';
 import { readDesignSystemBody } from './lib/designSystemBodies';
@@ -40,9 +38,7 @@ import {
   insertSeedSnapshotRow,
   mintUniqueShareSlug,
   slugify,
-  summarizeBody,
 } from './projects';
-import { appendYjsRow, hasYjsRows } from './lib/yjsLog';
 import { queuedUserPromptValidator, traceCaptureValidator } from './runFields';
 import {
   appendRunTurn,
@@ -50,14 +46,23 @@ import {
   insertRun,
   isTerminal,
   lastRunTurnIndex,
-  listRunTurns,
-  listWorkspaceRuns,
   patchRun,
   requireProjectInRunWorkspace,
   requireRunOfKind,
   type RunPatch,
-  VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunAppendQueuedPrompt,
+  makeRunAppendTurn,
+  makeRunCancel,
+  makeRunDrainQueuedPrompts,
+  makeRunGetStatus,
+  makeRunGetTurns,
+  makeRunListForWorkspace,
+  makeRunListTurns,
+  makeRunYjsReads,
+  makeRunYjsWrites,
+} from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { getLiveProject } from './lib/liveProject';
 
@@ -287,16 +292,7 @@ export const dispatchClientRun = mutation({
   },
 });
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 // Post-build refinement — mirrors journeyImports.submitRefinement. Appends a
 // user turn and flips idle→queued so the worker re-claims; the worker detects
@@ -335,23 +331,7 @@ export const submitRefinement = mutation({
   },
 });
 
-export const appendQueuedPrompt = mutation({
-  args: { runId: runIdArg, text: v.string() },
-  handler: async (ctx, { runId, text }) => {
-    const trimmed = text.trim();
-    if (!trimmed) throwAppError('VALIDATION', { resource: 'trace', hint: 'prompt-empty' });
-    if (trimmed.length > 4_000) throwAppError('VALIDATION', { resource: 'trace', hint: 'prompt-too-long' });
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    const now = Date.now();
-    const id = `qup_${now}_${Math.random().toString(36).slice(2, 10)}`;
-    await patchRun(ctx, runId, KIND, {
-      queuedUserPrompts: row.queuedUserPrompts.concat({ id, text: trimmed, ts: now, consumedAt: undefined }),
-      updatedAt: now,
-    });
-    return { promptId: id };
-  },
-});
+export const appendQueuedPrompt = makeRunAppendQueuedPrompt(KIND);
 
 export const getById = query({
   args: { runId: runIdArg },
@@ -376,23 +356,8 @@ export const getById = query({
   },
 });
 
-export const listForWorkspace = query({
-  args: { workspaceId: v.id('workspaces'), limit: v.optional(v.number()) },
-  handler: async (ctx, { workspaceId, limit }) => {
-    await requireMembership(ctx, workspaceId);
-    return listWorkspaceRuns(ctx, workspaceId, KIND, Math.min(limit ?? 50, 200));
-  },
-});
-
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return [];
-    await requireMembership(ctx, row.workspaceId);
-    return listRunTurns(ctx, runId);
-  },
-});
+export const listForWorkspace = makeRunListForWorkspace(KIND);
+export const listTurns = makeRunListTurns(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing (service-token authenticated). Argument shapes mirror
@@ -555,73 +520,10 @@ export const attachScreenshot = mutation({
   },
 });
 
-export const appendTurn = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    turnIndex: v.number(),
-    role: v.union(v.literal('user'), v.literal('assistant'), v.literal('system'), v.literal('tool')),
-    content: v.string(),
-    kind: v.union(v.literal('message'), v.literal('tool_use'), v.literal('tool_result'), v.literal('phase')),
-  },
-  handler: async (ctx, args) => {
-    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
-    await requireRunOfKind(ctx, args.runId, KIND);
-    await appendRunTurn(ctx, args.runId, {
-      turnIndex: args.turnIndex,
-      role: args.role,
-      content: args.content,
-      kind: args.kind,
-    });
-  },
-});
-
-export const getTurnsForRun = query({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    if (!(await getRunOfKind(ctx, runId, KIND))) return [];
-    const turns = await listRunTurns(ctx, runId);
-    return turns.map((t) => ({
-      _id: t._id,
-      turnIndex: t.turnIndex,
-      role: t.role,
-      content: t.content,
-      kind: t.kind,
-    }));
-  },
-});
-
-export const drainQueuedPrompts = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    const now = Date.now();
-    const drained = row.queuedUserPrompts.filter((p) => p.consumedAt === undefined);
-    if (drained.length === 0) return { drained: [] as Array<{ id: string; text: string; ts: number }> };
-    await patchRun(ctx, runId, KIND, {
-      queuedUserPrompts: row.queuedUserPrompts.map((p) =>
-        p.consumedAt === undefined ? { ...p, consumedAt: now } : p,
-      ),
-      updatedAt: now,
-    });
-    return { drained: drained.map((p) => ({ id: p.id, text: p.text, ts: p.ts })) };
-  },
-});
-
-export const getRunStatus = query({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return { ...VANISHED_RUN_STATUS };
-    return {
-      status: row.status,
-      queuedCount: row.queuedUserPrompts.filter((p) => p.consumedAt === undefined).length,
-    };
-  },
-});
+export const appendTurn = makeRunAppendTurn(KIND);
+export const getTurnsForRun = makeRunGetTurns(KIND);
+export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
+export const getRunStatus = makeRunGetStatus(KIND);
 
 // -- Project + yjs materialization (mirrors journeyImports) -------------------
 
@@ -680,65 +582,8 @@ export const mintProjectForRun = mutation({
   },
 });
 
-export const seedYjsForRun = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) throwAppError('PRECONDITION', { resource: 'trace', hint: 'no-project-yet' });
-    const project = await getLiveProject(ctx, run.projectId);
-    if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
-    if (await hasYjsRows(ctx, project._id)) return { seeded: false };
-    await insertSeedSnapshotRow(ctx, project, '', `agent:${runId}`);
-    return { seeded: true };
-  },
-});
-
-export const appendYjsUpdate = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg, bytes: v.bytes() },
-  handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) throwAppError('PRECONDITION', { resource: 'trace', hint: 'no-project-yet' });
-    await appendYjsRow(ctx, {
-      projectId: run.projectId,
-      clientId: `agent:${runId}`,
-      bytes,
-      kind: 'update',
-    });
-  },
-});
-
-export const flushProjectBody = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg, body: v.string() },
-  handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return { flushed: false };
-    await ctx.db.patch(run.projectId, { ...summarizeBody(body), updatedAt: Date.now() });
-    return { flushed: true };
-  },
-});
-
-export const listYjsIdsForRun = query({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return [];
-    return readYjsIdsForProject(ctx, run.projectId);
-  },
-});
-
-export const getYjsBytesForRun = query({
-  args: { serviceToken: v.string(), runId: runIdArg, ids: v.array(v.id('yjsUpdates')) },
-  handler: async (ctx, { serviceToken, runId, ids }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return [];
-    return readYjsBytesForProject(ctx, run.projectId, ids);
-  },
-});
+export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
+export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
 // -----------------------------------------------------------------------------
 // Dev helpers (bypass user auth for `npx backend run` smoke tests).

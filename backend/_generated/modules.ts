@@ -82,6 +82,7 @@ import * as lib_repoPath from "../lib/repoPath.js";
 import * as lib_repoUpdate from "../lib/repoUpdate.js";
 import * as lib_repoUrl from "../lib/repoUrl.js";
 import * as lib_runCancel from "../lib/runCancel.js";
+import * as lib_runEndpointFactories from "../lib/runEndpointFactories.js";
 import * as lib_runs from "../lib/runs.js";
 import * as lib_secretBox from "../lib/secretBox.js";
 import * as lib_serverAdmin from "../lib/serverAdmin.js";
@@ -221,6 +222,7 @@ export const backendModules: Record<string, Record<string, unknown>> = {
   "lib/repoUpdate": lib_repoUpdate,
   "lib/repoUrl": lib_repoUrl,
   "lib/runCancel": lib_runCancel,
+  "lib/runEndpointFactories": lib_runEndpointFactories,
   "lib/runs": lib_runs,
   "lib/secretBox": lib_secretBox,
   "lib/serverAdmin": lib_serverAdmin,

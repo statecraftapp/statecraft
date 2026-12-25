@@ -58,14 +58,19 @@ import {
   appendRunTurn,
   getRunOfKind,
   insertRun,
-  listRunTurns,
-  listWorkspaceRuns,
   newAttemptId,
   patchRun,
   requireRunOfKind,
   type RunOf,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunCancel,
+  makeRunGetById,
+  makeRunGetTurns,
+  makeRunListForWorkspace,
+  makeRunListTurns,
+} from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { checkoutRelativePath, prReviewChildSource } from './lib/prReviewChildSource';
 import { keepEndedPreview, keepPreviewAtRunEnd } from './lib/prReviewEphemeral';
@@ -927,37 +932,9 @@ export const _mintEphemeralPublishTokenFromHttp = internalMutation({
 // by the GitHub Action when it polls for terminal status.
 // -----------------------------------------------------------------------------
 
-export const getById = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return null;
-    await requireMembership(ctx, row.workspaceId);
-    return row;
-  },
-});
-
-export const listForWorkspace = query({
-  args: {
-    workspaceId: v.id('workspaces'),
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, { workspaceId, limit }) => {
-    await requireMembership(ctx, workspaceId);
-    const rows = await listWorkspaceRuns(ctx, workspaceId, KIND, Math.min(limit ?? 50, 200));
-    return rows;
-  },
-});
-
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return [];
-    await requireMembership(ctx, row.workspaceId);
-    return listRunTurns(ctx, runId);
-  },
-});
+export const getById = makeRunGetById(KIND);
+export const listForWorkspace = makeRunListForWorkspace(KIND);
+export const listTurns = makeRunListTurns(KIND);
 
 // Public-token poll target for the GitHub Action: returns the run's terminal
 // status + preview links without requiring a user session. Auth is by bearer
@@ -1001,16 +978,7 @@ export const pollStatusByToken = query({
   },
 });
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 // Token-authed cancel, mirrors `pollStatusByToken`. The GitHub Action calls
 // this from a SIGTERM/SIGINT trap in run.sh so a workflow-level "Cancel"
@@ -1311,23 +1279,7 @@ export const getJourneyYjsBytes = query({
   },
 });
 
-export const getTurnsForRun = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'prreview:run');
-    const turns = await listRunTurns(ctx, runId);
-    return turns.map((t) => ({
-      _id: t._id,
-      turnIndex: t.turnIndex,
-      role: t.role,
-      content: t.content,
-      kind: t.kind,
-    }));
-  },
-});
+export const getTurnsForRun = makeRunGetTurns(KIND);
 
 // Worker-scoped credential resolution, mirroring
 // `journeyImports.getRepoCredentialForRun`. Uses the run's `userId`

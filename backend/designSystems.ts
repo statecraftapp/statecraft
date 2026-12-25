@@ -124,8 +124,8 @@ type BundleAssetInput = {
  * size from storage metadata so a client can't under-report usage), enforces
  * the total-size cap, and checks the entry blob matches `bundleStorageId`.
  * Returns the rebuilt manifest + total bytes, or `null` for the single-file
- * path (`bundleAssets` absent). On any failure it runs `cleanup` (dropping the
- * freshly uploaded blobs) and throws.
+ * path (`bundleAssets` absent). Runs inside the caller's `cleanupNew()` error
+ * boundary so any failure drops the freshly uploaded blobs.
  */
 async function validateMultiAssetUpload(
   ctx: MutationCtx,
@@ -135,7 +135,6 @@ async function validateMultiAssetUpload(
     bundleEntryPath?: string;
     bundleContentHash?: string;
   },
-  cleanup: () => Promise<void>,
 ): Promise<{ assets: BundleAssetInput[]; totalBytes: number } | null> {
   const { bundleStorageId, bundleAssets, bundleEntryPath, bundleContentHash } =
     params;
@@ -146,7 +145,6 @@ async function validateMultiAssetUpload(
     !bundleEntryPath ||
     !bundleContentHash
   ) {
-    await cleanup();
     throwAppError('VALIDATION', {
       resource: 'bundle-upload',
       message: `multi-asset bundle requires 1..${BUNDLE_MAX_ASSET_COUNT} assets plus bundleEntryPath + bundleContentHash`,
@@ -157,7 +155,6 @@ async function validateMultiAssetUpload(
   for (const a of bundleAssets) {
     const meta = await ctx.storage.getMetadata(a.storageId);
     if (!meta) {
-      await cleanup();
       throwAppError('NOT_FOUND', { resource: 'bundle-asset-upload' });
     }
     totalBytes += meta.size;
@@ -170,7 +167,6 @@ async function validateMultiAssetUpload(
   }
   const totalCap = bundleByteLimits().totalMaxBytes;
   if (overCap(totalBytes, totalCap)) {
-    await cleanup();
     throwAppError('VALIDATION', {
       resource: 'bundle-upload',
       hint: 'total-too-large',
@@ -179,13 +175,160 @@ async function validateMultiAssetUpload(
   }
   const entry = assets.find((a) => a.path === bundleEntryPath);
   if (!entry || entry.storageId !== bundleStorageId) {
-    await cleanup();
     throwAppError('VALIDATION', {
       resource: 'bundle-upload',
       message: 'multi-asset entry path missing or does not match bundleStorageId',
     });
   }
   return { assets, totalBytes };
+}
+
+type PublishActor =
+  | { kind: 'desktop'; userId: Id<'users'>; workspaceId: Id<'workspaces'>; secrets: readonly string[] }
+  | { kind: 'ci'; userId: Id<'users'>; workspaceId: Id<'workspaces'>; tokenId: Id<'workspaceApiTokens'>; secrets: readonly string[] };
+
+type WorkspaceAuth =
+  | { kind: 'desktop'; workspaceId: Id<'workspaces'> }
+  | { kind: 'ci'; token: string };
+
+type DesignSystemAuth =
+  | { kind: 'desktop' }
+  | { kind: 'ci'; token: string };
+
+async function resolveWorkspaceActor(
+  ctx: MutationCtx,
+  authInput: WorkspaceAuth,
+): Promise<PublishActor> {
+  if (authInput.kind === 'ci') {
+    const resolved = await requirePublishToken(ctx, authInput.token);
+    await requireMembershipForUser(ctx, resolved.workspaceId, resolved.userId, 'editor');
+    return {
+      kind: 'ci',
+      userId: resolved.userId,
+      workspaceId: resolved.workspaceId,
+      tokenId: resolved.tokenId,
+      secrets: [authInput.token],
+    };
+  }
+  const member = await requireMembership(ctx, authInput.workspaceId, 'editor');
+  return {
+    kind: 'desktop',
+    userId: member.userId,
+    workspaceId: authInput.workspaceId,
+    secrets: [],
+  };
+}
+
+async function resolveDesignSystemActor(
+  ctx: MutationCtx,
+  designSystemId: Id<'designSystems'>,
+  authInput: DesignSystemAuth,
+  opts: { allowMissing: true },
+): Promise<{ row: Doc<'designSystems'>; actor: PublishActor } | null>;
+async function resolveDesignSystemActor(
+  ctx: MutationCtx,
+  designSystemId: Id<'designSystems'>,
+  authInput: DesignSystemAuth,
+  opts?: { allowMissing?: false },
+): Promise<{ row: Doc<'designSystems'>; actor: PublishActor }>;
+async function resolveDesignSystemActor(
+  ctx: MutationCtx,
+  designSystemId: Id<'designSystems'>,
+  authInput: DesignSystemAuth,
+  opts?: { allowMissing?: boolean },
+): Promise<{ row: Doc<'designSystems'>; actor: PublishActor } | null> {
+  if (authInput.kind === 'ci') {
+    const resolved = await requirePublishToken(ctx, authInput.token, designSystemId);
+    const row = await ctx.db.get(designSystemId);
+    if (!row) {
+      if (opts?.allowMissing) return null;
+      throwAppError('NOT_FOUND', { resource: 'design-system' });
+    }
+    if (row.workspaceId !== resolved.workspaceId) {
+      throwAppError('TOKEN_INVALID', {
+        hint: 'wrong-workspace',
+        message: `Design system '${row.slug}' is not in this token's workspace`,
+      });
+    }
+    await requireMembershipForUser(ctx, row.workspaceId, resolved.userId, 'editor');
+    return {
+      row,
+      actor: {
+        kind: 'ci',
+        userId: resolved.userId,
+        workspaceId: resolved.workspaceId,
+        tokenId: resolved.tokenId,
+        secrets: [authInput.token],
+      },
+    };
+  }
+
+  const row = await ctx.db.get(designSystemId);
+  if (!row) {
+    if (opts?.allowMissing) return null;
+    throwAppError('NOT_FOUND', { resource: 'design-system' });
+  }
+  const member = await requireMembership(ctx, row.workspaceId, 'editor');
+  return {
+    row,
+    actor: {
+      kind: 'desktop',
+      userId: member.userId,
+      workspaceId: row.workspaceId,
+      secrets: [],
+    },
+  };
+}
+
+async function deleteStorageBlobs(
+  ctx: MutationCtx,
+  ids: Iterable<Id<'_storage'> | undefined>,
+): Promise<void> {
+  const seen = new Set<Id<'_storage'>>();
+  for (const id of ids) {
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    try {
+      await ctx.storage.delete(id);
+    } catch {
+      // Already gone, ignore.
+    }
+  }
+}
+
+async function validateBundleBlobs(
+  ctx: MutationCtx,
+  bundleStorageId: Id<'_storage'>,
+  bundleCssStorageId: Id<'_storage'> | undefined,
+): Promise<{ jsBytes: number; cssBytes: number | undefined }> {
+  const limits = bundleByteLimits();
+  const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
+  if (!jsMeta) {
+    throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
+  }
+  if (overCap(jsMeta.size, limits.jsMaxBytes)) {
+    throwAppError('VALIDATION', {
+      resource: 'bundle-upload',
+      hint: 'js-too-large',
+      message: `Bundle too large — exceeds ${capMb(limits.jsMaxBytes)} MB limit`,
+    });
+  }
+  let cssBytes: number | undefined;
+  if (bundleCssStorageId) {
+    const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
+    if (!cssMeta) {
+      throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
+    }
+    if (overCap(cssMeta.size, limits.cssMaxBytes)) {
+      throwAppError('VALIDATION', {
+        resource: 'bundle-css-upload',
+        hint: 'css-too-large',
+        message: `Bundle CSS too large — exceeds ${capMb(limits.cssMaxBytes)} MB limit`,
+      });
+    }
+    cssBytes = cssMeta.size;
+  }
+  return { jsBytes: jsMeta.size, cssBytes };
 }
 
 // Both bundle blobs carry the JSDoc-style placeholder strings in the YAML the
@@ -1162,16 +1305,24 @@ async function recordBuildUpdate(
   if (next !== null) await ctx.db.patch(row._id, { lastBuild: next });
 }
 
+async function recordBuildStateCore(
+  ctx: MutationCtx,
+  designSystemId: Id<'designSystems'>,
+  update: BuildStateUpdate,
+  authInput: DesignSystemAuth,
+) {
+  const target = await resolveDesignSystemActor(ctx, designSystemId, authInput, { allowMissing: true });
+  if (!target) return;
+  await recordBuildUpdate(ctx, target.row, target.actor.userId, update, target.actor.secrets);
+}
+
 export const recordBuildState = mutation({
   args: {
     designSystemId: v.id('designSystems'),
     update: BUILD_STATE_UPDATE_SHAPE,
   },
   handler: async (ctx, { designSystemId, update }) => {
-    const row = await ctx.db.get(designSystemId);
-    if (!row) return;
-    const { userId } = await requireMembership(ctx, row.workspaceId, 'editor');
-    await recordBuildUpdate(ctx, row, userId, update);
+    await recordBuildStateCore(ctx, designSystemId, update, { kind: 'desktop' });
   },
 });
 
@@ -1248,22 +1399,7 @@ export const recordBuildStateViaToken = mutation({
     update: BUILD_STATE_UPDATE_SHAPE,
   },
   handler: async (ctx, { token, designSystemId, update }) => {
-    const resolved = await requirePublishToken(ctx, token, designSystemId);
-    const row = await ctx.db.get(designSystemId);
-    if (!row) return;
-    if (row.workspaceId !== resolved.workspaceId) {
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-workspace',
-        message: `Design system '${row.slug}' is not in this token's workspace`,
-      });
-    }
-    await requireMembershipForUser(
-      ctx,
-      row.workspaceId,
-      resolved.userId,
-      'editor',
-    );
-    await recordBuildUpdate(ctx, row, resolved.userId, update, [token]);
+    await recordBuildStateCore(ctx, designSystemId, update, { kind: 'ci', token });
   },
 });
 
@@ -1396,20 +1532,7 @@ export const remove = mutation({
     await deleteMemberBuildFailures(ctx, designSystemId);
     await ctx.db.delete(designSystemId);
 
-    if (row.bundleStorageId) {
-      try {
-        await ctx.storage.delete(row.bundleStorageId);
-      } catch {
-        // Already gone, ignore.
-      }
-    }
-    if (row.bundleCssStorageId) {
-      try {
-        await ctx.storage.delete(row.bundleCssStorageId);
-      } catch {
-        // Already gone, ignore.
-      }
-    }
+    await deleteStorageBlobs(ctx, [row.bundleStorageId, row.bundleCssStorageId]);
   },
 });
 
@@ -1493,6 +1616,31 @@ export const lookupBundleAsset = internalQuery({
   },
 });
 
+async function generateBundleUploadUrlsCore(ctx: MutationCtx, authInput: WorkspaceAuth) {
+  await resolveWorkspaceActor(ctx, authInput);
+  const js = await ctx.storage.generateUploadUrl();
+  const css = await ctx.storage.generateUploadUrl();
+  return { js, css };
+}
+
+async function generateBundleAssetUploadUrlsCore(
+  ctx: MutationCtx,
+  count: number,
+  authInput: WorkspaceAuth,
+) {
+  await resolveWorkspaceActor(ctx, authInput);
+  if (!Number.isInteger(count) || count < 1 || count > BUNDLE_MAX_ASSET_COUNT) {
+    throwAppError('VALIDATION', {
+      message: `bundle asset count must be between 1 and ${BUNDLE_MAX_ASSET_COUNT}`,
+    });
+  }
+  const urls: string[] = [];
+  for (let i = 0; i < count; i++) {
+    urls.push(await ctx.storage.generateUploadUrl());
+  }
+  return urls;
+}
+
 /**
  * Produce two presigned upload URLs, one for the JS bundle, one for the
  * optional CSS. The client (the live-source daemon / CLI publish) PUTs the
@@ -1502,12 +1650,8 @@ export const lookupBundleAsset = internalQuery({
  */
 export const generateBundleUploadUrls = mutation({
   args: { workspaceId: v.id('workspaces') },
-  handler: async (ctx, { workspaceId }) => {
-    await requireMembership(ctx, workspaceId, 'editor');
-    const js = await ctx.storage.generateUploadUrl();
-    const css = await ctx.storage.generateUploadUrl();
-    return { js, css };
-  },
+  handler: async (ctx, { workspaceId }) =>
+    generateBundleUploadUrlsCore(ctx, { kind: 'desktop', workspaceId }),
 });
 
 /**
@@ -1519,19 +1663,8 @@ export const generateBundleUploadUrls = mutation({
  */
 export const generateBundleAssetUploadUrls = mutation({
   args: { workspaceId: v.id('workspaces'), count: v.number() },
-  handler: async (ctx, { workspaceId, count }) => {
-    await requireMembership(ctx, workspaceId, 'editor');
-    if (!Number.isInteger(count) || count < 1 || count > BUNDLE_MAX_ASSET_COUNT) {
-      throwAppError('VALIDATION', {
-        message: `bundle asset count must be between 1 and ${BUNDLE_MAX_ASSET_COUNT}`,
-      });
-    }
-    const urls: string[] = [];
-    for (let i = 0; i < count; i++) {
-      urls.push(await ctx.storage.generateUploadUrl());
-    }
-    return urls;
-  },
+  handler: async (ctx, { workspaceId, count }) =>
+    generateBundleAssetUploadUrlsCore(ctx, count, { kind: 'desktop', workspaceId }),
 });
 
 /**
@@ -1553,71 +1686,24 @@ export const updateBundle = mutation({
     ctx,
     { designSystemId, bundleStorageId, bundleCssStorageId, yaml },
   ) => {
-    const cleanupNew = async () => {
-      try {
-        await ctx.storage.delete(bundleStorageId);
-      } catch {
-        // Ignore.
-      }
-      if (bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(bundleCssStorageId);
-        } catch {
-          // Ignore.
-        }
-      }
-    };
+    const cleanupNew = () => deleteStorageBlobs(ctx, [bundleStorageId, bundleCssStorageId]);
 
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      await cleanupNew();
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
+    let row: Doc<'designSystems'>;
+    let jsBytes: number;
+    let cssBytes: number | undefined;
     try {
-      await requireMembership(ctx, row.workspaceId, 'editor');
+      ({ row } = await resolveDesignSystemActor(ctx, designSystemId, { kind: 'desktop' }));
+      if (row.builtinKey) {
+        throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-reimport' });
+      }
+      ({ jsBytes, cssBytes } = await validateBundleBlobs(ctx, bundleStorageId, bundleCssStorageId));
     } catch (err) {
       await cleanupNew();
       throw err;
     }
 
-    if (row.builtinKey) {
-      await cleanupNew();
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-reimport' });
-    }
-
-    const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
-      await cleanupNew();
-      if (!jsMeta) {
-        throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
-      }
-      throwAppError('VALIDATION', {
-        resource: 'bundle-upload',
-        hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
-      });
-    }
-    let cssBytes: number | undefined;
-    if (bundleCssStorageId) {
-      const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
-        await cleanupNew();
-        if (!cssMeta) {
-          throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
-        }
-        throwAppError('VALIDATION', {
-          resource: 'bundle-css-upload',
-          hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
-        });
-      }
-      cssBytes = cssMeta.size;
-    }
-
     const priorJs = row.bundleStorageId;
     const priorCss = row.bundleCssStorageId;
-
 
     const patch: {
       bundleStorageId: Id<'_storage'>;
@@ -1629,7 +1715,7 @@ export const updateBundle = mutation({
     } = {
       bundleStorageId,
       bundleCssStorageId,
-      bundleBytes: jsMeta.size,
+      bundleBytes: jsBytes,
       bundleCssBytes: cssBytes,
       updatedAt: Date.now(),
     };
@@ -1655,22 +1741,265 @@ export const updateBundle = mutation({
 
     // Patch-before-delete: the new blobs are live before the old ones
     // disappear, so a concurrent render can never see a broken reference.
-    if (priorJs) {
-      try {
-        await ctx.storage.delete(priorJs);
-      } catch {
-        // Ignore.
-      }
-    }
-    if (priorCss) {
-      try {
-        await ctx.storage.delete(priorCss);
-      } catch {
-        // Ignore.
-      }
-    }
+    await deleteStorageBlobs(ctx, [priorJs, priorCss]);
   },
 });
+
+const legacyBundlePublishArgs = {
+  designSystemId: v.id('designSystems'),
+  bundleStorageId: v.id('_storage'),
+  bundleCssStorageId: v.optional(v.id('_storage')),
+  jsHash: v.string(),
+  cssHash: v.optional(v.string()),
+  // Snapshot of the bundle's named exports. Pure metadata, surfaced
+  // in `_design-systems/<slug>.exports.txt` and the editor's
+  // available-exports hint. Optional so older clients that haven't
+  // upgraded to send it keep working; new clients always send it.
+  bundleExports: v.optional(v.array(v.string())),
+};
+
+type PublishBundleParams = {
+  designSystemId: Id<'designSystems'>;
+  bundleStorageId: Id<'_storage'>;
+  bundleCssStorageId?: Id<'_storage'>;
+  jsHash: string;
+  cssHash?: string;
+  bundleExports?: string[];
+  packageExports?: Array<{ name: string; package: string }>;
+  yaml?: string;
+  manifestYaml?: string;
+  hasFrame?: boolean;
+  bundleAssets?: BundleAssetInput[];
+  bundleEntryPath?: string;
+  bundleContentHash?: string;
+};
+
+async function publishBundleCore(
+  ctx: MutationCtx,
+  params: PublishBundleParams,
+  authInput: DesignSystemAuth,
+  opts: {
+    builtinHint: string;
+    rejectCiManaged: boolean;
+    incomingYamlHint?: 'manifest-source-flip' | 'manifest-source-required';
+    supportsMultiAsset: boolean;
+  },
+): Promise<void> {
+  const {
+    designSystemId,
+    bundleStorageId,
+    bundleCssStorageId,
+    jsHash,
+    cssHash,
+    bundleExports,
+    packageExports,
+    yaml,
+    manifestYaml,
+    hasFrame,
+    bundleAssets,
+    bundleEntryPath,
+    bundleContentHash,
+  } = params;
+
+  const cleanupNew = () =>
+    deleteStorageBlobs(ctx, [
+      bundleStorageId,
+      bundleCssStorageId,
+      ...(bundleAssets ?? []).map((a) => a.storageId),
+    ]);
+
+  let row: Doc<'designSystems'>;
+  let actor: PublishActor;
+  let jsBytes: number;
+  let cssBytes: number | undefined;
+  let multi: { assets: BundleAssetInput[]; totalBytes: number } | null = null;
+
+  try {
+    ({ row, actor } = await resolveDesignSystemActor(ctx, designSystemId, authInput));
+
+    if (row.builtinKey) {
+      throwAppError('CONFLICT', { resource: 'design-system', hint: opts.builtinHint });
+    }
+
+    if (opts.incomingYamlHint === 'manifest-source-required' && yaml !== undefined && !yamlIsLiveSource(yaml)) {
+      throwAppError('VALIDATION', {
+        resource: 'design-system',
+        hint: 'manifest-source-required',
+        message: SENT_MANIFEST_NOT_LIVE,
+      });
+    }
+
+    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
+      throwAppError('CONFLICT', {
+        resource: 'design-system',
+        hint: 'wrong-source-kind',
+        message: NOT_LIVE_SOURCE,
+      });
+    }
+
+    if (opts.incomingYamlHint === 'manifest-source-flip' && yaml !== undefined && !yamlIsLiveSource(yaml)) {
+      throwAppError('VALIDATION', {
+        resource: 'design-system',
+        hint: 'manifest-source-flip',
+        message: SENT_MANIFEST_NOT_LIVE,
+      });
+    }
+
+    // CI-managed rows reject the legacy token mutations: once the engineer has
+    // ejected to a repo manifest and switched their CI to
+    // `publishLiveManifestViaToken`, an older binary running in parallel would
+    // otherwise rotate the bundle without rewriting the YAML and the row's
+    // manifest would diverge from the repo.
+    if (opts.rejectCiManaged && row.manifestSource === 'ci') {
+      throwAppError('CONFLICT', {
+        resource: 'design-system',
+        hint: 'v2-managed',
+        message: 'This design system is managed by statecraft publish v2 (manifest in the repo). Upgrade your CI binary.',
+      });
+    }
+
+    ({ jsBytes, cssBytes } = await validateBundleBlobs(ctx, bundleStorageId, bundleCssStorageId));
+
+    if (opts.supportsMultiAsset) {
+      multi = await validateMultiAssetUpload(ctx, {
+        bundleStorageId,
+        bundleAssets,
+        bundleEntryPath,
+        bundleContentHash,
+      });
+    }
+  } catch (err) {
+    await cleanupNew();
+    throw err;
+  }
+
+  const priorJs = row.bundleStorageId;
+  const priorCss = row.bundleCssStorageId;
+  const priorAssetIds = opts.supportsMultiAsset ? (row.bundleAssets ?? []).map((a) => a.storageId) : [];
+  const now = Date.now();
+
+  await ctx.db.patch(designSystemId, {
+    bundleStorageId,
+    bundleCssStorageId,
+    // For a multi-asset bundle `bundleBytes` carries the non-CSS total (entry
+    // + worker + chunks) and `bundleCssBytes` the CSS, so the two sum to the
+    // true on-disk size. `bundleAssets`/`bundleEntryPath`/`bundleContentHash`
+    // are set for multi-asset and cleared (undefined) for single-file so a DS
+    // that drops its worker reverts to one-file cleanly.
+    bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsBytes,
+    bundleCssBytes: cssBytes,
+    ...(opts.supportsMultiAsset
+      ? {
+          bundleAssets: multi ? multi.assets : undefined,
+          bundleEntryPath: multi ? bundleEntryPath : undefined,
+          bundleContentHash: multi ? bundleContentHash : undefined,
+        }
+      : {}),
+    bundleExports: bundleExports ?? row.bundleExports,
+    ...(packageExports !== undefined ? { packageExports } : {}),
+    // Mirror the stripped manifest onto the row and flip to manifest-managed
+    // when the caller sends it. Absent → older daemon → leave untouched.
+    ...(yaml !== undefined ? { manifestSource: actor.kind } : {}),
+    ...(hasFrame !== undefined ? { hasFrame } : {}),
+    publishedBundle: {
+      jsHash,
+      cssHash,
+      cssBytes,
+      publishedAt: now,
+      publishedBy: actor.userId,
+      publisherKind: actor.kind,
+      ...(actor.kind === 'ci' ? { publisherTokenId: actor.tokenId } : {}),
+    },
+    updatedAt: now,
+  });
+
+  // `yaml` is absent when an older daemon publishes. Mirror the row's
+  // conditional exactly, or a legacy publish would blank the stored body.
+  if (yaml !== undefined || manifestYaml !== undefined) {
+    await writeDesignSystemBody(ctx, designSystemId, { yaml, manifestYaml });
+  }
+
+  // Patch-before-delete: the new blobs are live before the old ones
+  // disappear, so a concurrent render can never see a broken reference.
+  await deleteStorageBlobs(ctx, [priorJs, priorCss, ...priorAssetIds]);
+}
+
+async function updateManifestCore(
+  ctx: MutationCtx,
+  params: {
+    designSystemId: Id<'designSystems'>;
+    yaml: string;
+    manifestYaml?: string;
+    bundleExports?: string[];
+    packageExports?: Array<{ name: string; package: string }>;
+    hasFrame?: boolean;
+    manifestPath?: string;
+  },
+  authInput: DesignSystemAuth,
+  opts: {
+    builtinHint: string;
+    skipIfUnchanged: boolean;
+  },
+): Promise<void> {
+  const manifestPath = cleanManifestPath(params.manifestPath);
+  const { row, actor } = await resolveDesignSystemActor(ctx, params.designSystemId, authInput);
+
+  if (row.builtinKey) {
+    throwAppError('CONFLICT', { resource: 'design-system', hint: opts.builtinHint });
+  }
+  if (!yamlIsLiveSource(params.yaml)) {
+    throwAppError('VALIDATION', {
+      resource: 'design-system',
+      hint: 'manifest-source-required',
+      message: SENT_MANIFEST_NOT_LIVE,
+    });
+  }
+  const storedBody = await readDesignSystemBody(ctx, row);
+  if (!yamlIsLiveSource(storedBody.yaml)) {
+    throwAppError('CONFLICT', {
+      resource: 'design-system',
+      hint: 'wrong-source-kind',
+      message: NOT_LIVE_SOURCE,
+    });
+  }
+
+  if (opts.skipIfUnchanged) {
+    // Idempotence guard: nothing to do when the row already matches what we'd
+    // write, avoiding `updatedAt` churn on repeated no-op rebuilds.
+    const exportsUnchanged =
+      params.bundleExports === undefined ||
+      JSON.stringify(params.bundleExports) === JSON.stringify(row.bundleExports ?? []);
+    const frameUnchanged =
+      params.hasFrame === undefined || params.hasFrame === (row.hasFrame ?? false);
+    const manifestPathUnchanged =
+      manifestPath === undefined || manifestPath === row.manifestPath;
+    const manifestYamlUnchanged =
+      params.manifestYaml === undefined || params.manifestYaml === storedBody.manifestYaml;
+    if (
+      storedBody.yaml === params.yaml &&
+      row.manifestSource === actor.kind &&
+      exportsUnchanged &&
+      frameUnchanged &&
+      manifestYamlUnchanged &&
+      manifestPathUnchanged
+    ) {
+      return;
+    }
+  }
+
+  await ctx.db.patch(params.designSystemId, {
+    manifestSource: actor.kind,
+    ...(params.bundleExports !== undefined ? { bundleExports: params.bundleExports } : {}),
+    ...(params.packageExports !== undefined ? { packageExports: params.packageExports } : {}),
+    ...(params.hasFrame !== undefined ? { hasFrame: params.hasFrame } : {}),
+    ...(manifestPath !== undefined ? { manifestPath } : {}),
+    updatedAt: Date.now(),
+  });
+  await writeDesignSystemBody(ctx, params.designSystemId, {
+    yaml: params.yaml,
+    manifestYaml: params.manifestYaml,
+  });
+}
 
 /**
  * Continuous-publish entry point for live design systems. Called by
@@ -1690,133 +2019,13 @@ export const updateBundle = mutation({
  * on the same builtin guard `updateBundle` uses.
  */
 export const publishLocalBundle = mutation({
-  args: {
-    designSystemId: v.id('designSystems'),
-    bundleStorageId: v.id('_storage'),
-    bundleCssStorageId: v.optional(v.id('_storage')),
-    jsHash: v.string(),
-    cssHash: v.optional(v.string()),
-    // Snapshot of the bundle's named exports. Pure metadata, surfaced
-    // in `_design-systems/<slug>.exports.txt` and the editor's
-    // available-exports hint. Optional so older clients that haven't
-    // upgraded to send it keep working; new clients always send it.
-    bundleExports: v.optional(v.array(v.string())),
-  },
-  handler: async (
-    ctx,
-    { designSystemId, bundleStorageId, bundleCssStorageId, jsHash, cssHash, bundleExports },
-  ) => {
-    const cleanupNew = async () => {
-      try {
-        await ctx.storage.delete(bundleStorageId);
-      } catch {
-        // Ignore.
-      }
-      if (bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(bundleCssStorageId);
-        } catch {
-          // Ignore.
-        }
-      }
-    };
-
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      await cleanupNew();
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    let member;
-    try {
-      member = await requireMembership(ctx, row.workspaceId, 'editor');
-    } catch (err) {
-      await cleanupNew();
-      throw err;
-    }
-
-    if (row.builtinKey) {
-      await cleanupNew();
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-publish-local' });
-    }
-
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-
-    const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
-      await cleanupNew();
-      if (!jsMeta) {
-        throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
-      }
-      throwAppError('VALIDATION', {
-        resource: 'bundle-upload',
-        hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
-      });
-    }
-    let cssBytes: number | undefined;
-    if (bundleCssStorageId) {
-      const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
-        await cleanupNew();
-        if (!cssMeta) {
-          throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
-        }
-        throwAppError('VALIDATION', {
-          resource: 'bundle-css-upload',
-          hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
-        });
-      }
-      cssBytes = cssMeta.size;
-    }
-
-    const priorJs = row.bundleStorageId;
-    const priorCss = row.bundleCssStorageId;
-    const now = Date.now();
-
-
-    await ctx.db.patch(designSystemId, {
-      bundleStorageId,
-      bundleCssStorageId,
-      bundleBytes: jsMeta.size,
-      bundleCssBytes: cssBytes,
-      bundleExports: bundleExports ?? row.bundleExports,
-      publishedBundle: {
-        jsHash,
-        cssHash,
-        cssBytes,
-        publishedAt: now,
-        publishedBy: member.userId,
-        publisherKind: 'desktop',
-      },
-      updatedAt: now,
-    });
-
-    // Patch-before-delete: the new blobs are live before the old ones
-    // disappear, so a concurrent render can never see a broken reference.
-    if (priorJs) {
-      try {
-        await ctx.storage.delete(priorJs);
-      } catch {
-        // Ignore.
-      }
-    }
-    if (priorCss) {
-      try {
-        await ctx.storage.delete(priorCss);
-      } catch {
-        // Ignore.
-      }
-    }
-  },
+  args: legacyBundlePublishArgs,
+  handler: async (ctx, args) =>
+    publishBundleCore(ctx, args, { kind: 'desktop' }, {
+      builtinHint: 'builtin-immutable-publish-local',
+      rejectCiManaged: false,
+      supportsMultiAsset: false,
+    }),
 });
 
 /**
@@ -1830,18 +2039,8 @@ export const publishLocalBundle = mutation({
  */
 export const generateBundleUploadUrlsViaToken = mutation({
   args: { token: v.string() },
-  handler: async (ctx, { token }) => {
-    const resolved = await requirePublishToken(ctx, token);
-    await requireMembershipForUser(
-      ctx,
-      resolved.workspaceId,
-      resolved.userId,
-      'editor',
-    );
-    const js = await ctx.storage.generateUploadUrl();
-    const css = await ctx.storage.generateUploadUrl();
-    return { js, css };
-  },
+  handler: async (ctx, { token }) =>
+    generateBundleUploadUrlsCore(ctx, { kind: 'ci', token }),
 });
 
 /**
@@ -1849,25 +2048,8 @@ export const generateBundleUploadUrlsViaToken = mutation({
  */
 export const generateBundleAssetUploadUrlsViaToken = mutation({
   args: { token: v.string(), count: v.number() },
-  handler: async (ctx, { token, count }) => {
-    const resolved = await requirePublishToken(ctx, token);
-    await requireMembershipForUser(
-      ctx,
-      resolved.workspaceId,
-      resolved.userId,
-      'editor',
-    );
-    if (!Number.isInteger(count) || count < 1 || count > BUNDLE_MAX_ASSET_COUNT) {
-      throwAppError('VALIDATION', {
-        message: `bundle asset count must be between 1 and ${BUNDLE_MAX_ASSET_COUNT}`,
-      });
-    }
-    const urls: string[] = [];
-    for (let i = 0; i < count; i++) {
-      urls.push(await ctx.storage.generateUploadUrl());
-    }
-    return urls;
-  },
+  handler: async (ctx, { token, count }) =>
+    generateBundleAssetUploadUrlsCore(ctx, count, { kind: 'ci', token }),
 });
 
 /**
@@ -1887,155 +2069,14 @@ export const generateBundleAssetUploadUrlsViaToken = mutation({
 export const publishLocalBundleViaToken = mutation({
   args: {
     token: v.string(),
-    designSystemId: v.id('designSystems'),
-    bundleStorageId: v.id('_storage'),
-    bundleCssStorageId: v.optional(v.id('_storage')),
-    jsHash: v.string(),
-    cssHash: v.optional(v.string()),
-    bundleExports: v.optional(v.array(v.string())),
+    ...legacyBundlePublishArgs,
   },
-  handler: async (
-    ctx,
-    { token, designSystemId, bundleStorageId, bundleCssStorageId, jsHash, cssHash, bundleExports },
-  ) => {
-    const cleanupNew = async () => {
-      try {
-        await ctx.storage.delete(bundleStorageId);
-      } catch {
-        // Ignore.
-      }
-      if (bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(bundleCssStorageId);
-        } catch {
-          // Ignore.
-        }
-      }
-    };
-
-    const resolved = await requirePublishToken(ctx, token, designSystemId).catch(async (err: unknown) => {
-      await cleanupNew();
-      throw err;
-    });
-
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      await cleanupNew();
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    if (row.workspaceId !== resolved.workspaceId) {
-      await cleanupNew();
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-workspace',
-        message: `Design system '${row.slug}' is not in this token's workspace`,
-      });
-    }
-
-    try {
-      await requireMembershipForUser(
-        ctx,
-        row.workspaceId,
-        resolved.userId,
-        'editor',
-      );
-    } catch (err) {
-      await cleanupNew();
-      throw err;
-    }
-
-    if (row.builtinKey) {
-      await cleanupNew();
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-publish-local' });
-    }
-
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-
-    // CI-managed rows reject the legacy mutation. See the equivalent
-    // guard in `publishLiveBundleViaToken` above.
-    if (row.manifestSource === 'ci') {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'v2-managed',
-        message: 'This design system is managed by statecraft publish v2 (manifest in the repo). Upgrade your CI binary.',
-      });
-    }
-
-    const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
-      await cleanupNew();
-      if (!jsMeta) {
-        throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
-      }
-      throwAppError('VALIDATION', {
-        resource: 'bundle-upload',
-        hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
-      });
-    }
-    let cssBytes: number | undefined;
-    if (bundleCssStorageId) {
-      const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
-        await cleanupNew();
-        if (!cssMeta) {
-          throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
-        }
-        throwAppError('VALIDATION', {
-          resource: 'bundle-css-upload',
-          hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
-        });
-      }
-      cssBytes = cssMeta.size;
-    }
-
-    const priorJs = row.bundleStorageId;
-    const priorCss = row.bundleCssStorageId;
-    const now = Date.now();
-
-
-    await ctx.db.patch(designSystemId, {
-      bundleStorageId,
-      bundleCssStorageId,
-      bundleBytes: jsMeta.size,
-      bundleCssBytes: cssBytes,
-      bundleExports: bundleExports ?? row.bundleExports,
-      publishedBundle: {
-        jsHash,
-        cssHash,
-        cssBytes,
-        publishedAt: now,
-        publishedBy: resolved.userId,
-        publisherKind: 'ci',
-        publisherTokenId: resolved.tokenId,
-      },
-      updatedAt: now,
-    });
-
-    if (priorJs) {
-      try {
-        await ctx.storage.delete(priorJs);
-      } catch {
-        // Ignore.
-      }
-    }
-    if (priorCss) {
-      try {
-        await ctx.storage.delete(priorCss);
-      } catch {
-        // Ignore.
-      }
-    }
-  },
+  handler: async (ctx, { token, ...args }) =>
+    publishBundleCore(ctx, args, { kind: 'ci', token }, {
+      builtinHint: 'builtin-immutable-publish-local',
+      rejectCiManaged: true,
+      supportsMultiAsset: false,
+    }),
 });
 
 /**
@@ -2051,12 +2092,7 @@ export const publishLocalBundleViaToken = mutation({
  */
 export const publishLiveBundle = mutation({
   args: {
-    designSystemId: v.id('designSystems'),
-    bundleStorageId: v.id('_storage'),
-    bundleCssStorageId: v.optional(v.id('_storage')),
-    jsHash: v.string(),
-    cssHash: v.optional(v.string()),
-    bundleExports: v.optional(v.array(v.string())),
+    ...legacyBundlePublishArgs,
     // Stripped manifest YAML (build/CI blocks removed) the daemon mirrors
     // onto the row so `scope:`/`components:` edits in `statecraft.yaml` reach
     // the canvas palette (issue #49 follow-up). When present the row's `yaml`
@@ -2075,192 +2111,13 @@ export const publishLiveBundle = mutation({
     packageExports: packageExportsArg,
     ...multiAssetPublishArgs,
   },
-  handler: async (
-    ctx,
-    {
-      designSystemId,
-      bundleStorageId,
-      bundleCssStorageId,
-      jsHash,
-      cssHash,
-      bundleExports,
-      packageExports,
-      yaml,
-      manifestYaml,
-      hasFrame,
-      bundleAssets,
-      bundleEntryPath,
-      bundleContentHash,
-    },
-  ) => {
-    const cleanupNew = async () => {
-      try {
-        await ctx.storage.delete(bundleStorageId);
-      } catch {
-        // Ignore.
-      }
-      if (bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(bundleCssStorageId);
-        } catch {
-          // Ignore.
-        }
-      }
-      // Multi-asset: drop every freshly uploaded chunk too (the entry + css
-      // are handled above, so skip them).
-      for (const a of bundleAssets ?? []) {
-        if (a.storageId === bundleStorageId || a.storageId === bundleCssStorageId) {
-          continue;
-        }
-        try {
-          await ctx.storage.delete(a.storageId);
-        } catch {
-          // Ignore.
-        }
-      }
-    };
-
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      await cleanupNew();
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    let member;
-    try {
-      member = await requireMembership(ctx, row.workspaceId, 'editor');
-    } catch (err) {
-      await cleanupNew();
-      throw err;
-    }
-
-    if (row.builtinKey) {
-      await cleanupNew();
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-publish-live' });
-    }
-
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-    if (yaml !== undefined && !yamlIsLiveSource(yaml)) {
-      await cleanupNew();
-      throwAppError('VALIDATION', {
-        resource: 'design-system',
-        hint: 'manifest-source-flip',
-        message: SENT_MANIFEST_NOT_LIVE,
-      });
-    }
-
-    const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
-      await cleanupNew();
-      if (!jsMeta) {
-        throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
-      }
-      throwAppError('VALIDATION', {
-        resource: 'bundle-upload',
-        hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
-      });
-    }
-    let cssBytes: number | undefined;
-    if (bundleCssStorageId) {
-      const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
-        await cleanupNew();
-        if (!cssMeta) {
-          throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
-        }
-        throwAppError('VALIDATION', {
-          resource: 'bundle-css-upload',
-          hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
-        });
-      }
-      cssBytes = cssMeta.size;
-    }
-
-    const priorJs = row.bundleStorageId;
-    const priorCss = row.bundleCssStorageId;
-    const now = Date.now();
-
-    // Multi-asset (code-split / Web Worker) validation. Returns null for the
-    // single-file path. Runs after the entry + css blob checks above and uses
-    // `cleanupNew`, so a failure drops every freshly uploaded chunk.
-    const multi = await validateMultiAssetUpload(
-      ctx,
-      { bundleStorageId, bundleAssets, bundleEntryPath, bundleContentHash },
-      cleanupNew,
-    );
-
-
-    await ctx.db.patch(designSystemId, {
-      bundleStorageId,
-      bundleCssStorageId,
-      // For a multi-asset bundle `bundleBytes` carries the non-CSS total (entry
-      // + worker + chunks) and `bundleCssBytes` the CSS, so the two sum to the
-      // true on-disk size. `bundleAssets`/`bundleEntryPath`/
-      // `bundleContentHash` are set for multi-asset and cleared (undefined) for
-      // single-file so a DS that drops its worker reverts to one-file cleanly.
-      bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsMeta.size,
-      bundleCssBytes: cssBytes,
-      bundleAssets: multi ? multi.assets : undefined,
-      bundleEntryPath: multi ? bundleEntryPath : undefined,
-      bundleContentHash: multi ? bundleContentHash : undefined,
-      bundleExports: bundleExports ?? row.bundleExports,
-      ...(packageExports !== undefined ? { packageExports } : {}),
-      // Mirror the stripped manifest onto the row and flip to manifest-
-      // managed when the daemon sends it (issue #49 follow-up), so
-      // `scope:`/`components:` edits in `statecraft.yaml` reach the palette.
-      // Absent → an older daemon → leave `yaml`/`manifestSource` untouched.
-      ...(yaml !== undefined ? { manifestSource: 'desktop' as const } : {}),
-      ...(hasFrame !== undefined ? { hasFrame } : {}),
-      publishedBundle: {
-        jsHash,
-        cssHash,
-        cssBytes,
-        publishedAt: now,
-        publishedBy: member.userId,
-        publisherKind: 'desktop',
-      },
-      updatedAt: now,
-    });
-    // `yaml` is absent when an older daemon publishes. Mirror the row's
-    // conditional exactly, or a legacy publish would blank the stored body.
-    if (yaml !== undefined || manifestYaml !== undefined) {
-      await writeDesignSystemBody(ctx, designSystemId, { yaml, manifestYaml });
-    }
-
-    if (priorJs) {
-      try {
-        await ctx.storage.delete(priorJs);
-      } catch {
-        // Ignore.
-      }
-    }
-    if (priorCss) {
-      try {
-        await ctx.storage.delete(priorCss);
-      } catch {
-        // Ignore.
-      }
-    }
-    // Multi-asset prior generation: drop the rest of the previous build's
-    // chunks (entry + css already handled above).
-    for (const a of row.bundleAssets ?? []) {
-      if (a.storageId === priorJs || a.storageId === priorCss) continue;
-      try {
-        await ctx.storage.delete(a.storageId);
-      } catch {
-        // Ignore.
-      }
-    }
-  },
+  handler: async (ctx, args) =>
+    publishBundleCore(ctx, args, { kind: 'desktop' }, {
+      builtinHint: 'builtin-immutable-publish-live',
+      rejectCiManaged: false,
+      incomingYamlHint: 'manifest-source-flip',
+      supportsMultiAsset: true,
+    }),
 });
 
 /**
@@ -2302,77 +2159,11 @@ export const pushLiveManifest = mutation({
     // value must never overwrite a known one.
     manifestPath: v.optional(v.string()),
   },
-  handler: async (
-    ctx,
-    { designSystemId, yaml, manifestYaml, bundleExports, hasFrame, manifestPath: rawManifestPath },
-  ) => {
-    const manifestPath = cleanManifestPath(rawManifestPath);
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    await requireMembership(ctx, row.workspaceId, 'editor');
-
-    if (row.builtinKey) {
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-manifest-push' });
-    }
-    if (!yamlIsLiveSource(yaml)) {
-      throwAppError('VALIDATION', {
-        resource: 'design-system',
-        hint: 'manifest-source-required',
-        message: SENT_MANIFEST_NOT_LIVE,
-      });
-    }
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-
-    // Idempotence guard: nothing to do when the row already matches what we'd
-    // write, meaning same YAML, already manifest-managed, and the exports list
-    // unchanged. The daemon always sends `bundleExports` (so an
-    // `=== undefined` check never fired); compare it against the stored value
-    // instead, treating "not sent" as "no change". This avoids `updatedAt`
-    // churn (and the attendant `--wait`/status noise) on repeated no-op
-    // rebuilds, such as the resume-on-startup rebuild every time the daemon
-    // launches.
-    const exportsUnchanged =
-      bundleExports === undefined ||
-      JSON.stringify(bundleExports) === JSON.stringify(row.bundleExports ?? []);
-    // A frame add/remove changes nothing else observable on the row (build
-    // config is stripped, `frameComponent` is filtered out of exports), so
-    // it must be part of the "unchanged?" check or it'd never propagate.
-    const frameUnchanged =
-      hasFrame === undefined || hasFrame === (row.hasFrame ?? false);
-    const manifestPathUnchanged =
-      manifestPath === undefined || manifestPath === row.manifestPath;
-    const storedBody = await readDesignSystemBody(ctx, row);
-    const manifestYamlUnchanged =
-      manifestYaml === undefined || manifestYaml === storedBody.manifestYaml;
-    if (
-      storedBody.yaml === yaml &&
-      row.manifestSource === 'desktop' &&
-      exportsUnchanged &&
-      frameUnchanged &&
-      manifestYamlUnchanged &&
-      manifestPathUnchanged
-    ) {
-      return;
-    }
-
-    await ctx.db.patch(designSystemId, {
-      manifestSource: 'desktop',
-      ...(bundleExports !== undefined ? { bundleExports } : {}),
-      ...(hasFrame !== undefined ? { hasFrame } : {}),
-      ...(manifestPath !== undefined ? { manifestPath } : {}),
-      updatedAt: Date.now(),
-    });
-    await writeDesignSystemBody(ctx, designSystemId, { yaml, manifestYaml });
-  },
+  handler: async (ctx, args) =>
+    updateManifestCore(ctx, args, { kind: 'desktop' }, {
+      builtinHint: 'builtin-immutable-manifest-push',
+      skipIfUnchanged: true,
+    }),
 });
 
 /**
@@ -2389,163 +2180,18 @@ export const pushLiveManifest = mutation({
 export const publishLiveBundleViaToken = mutation({
   args: {
     token: v.string(),
-    designSystemId: v.id('designSystems'),
-    bundleStorageId: v.id('_storage'),
-    bundleCssStorageId: v.optional(v.id('_storage')),
-    jsHash: v.string(),
-    cssHash: v.optional(v.string()),
     // Optional export list; older CLI binaries don't send it. New
     // binaries call `publishLiveManifestViaToken` instead, which always
     // sends both the YAML and the exports together; this legacy entry
     // point is kept only for back-compat.
-    bundleExports: v.optional(v.array(v.string())),
+    ...legacyBundlePublishArgs,
   },
-  handler: async (
-    ctx,
-    { token, designSystemId, bundleStorageId, bundleCssStorageId, jsHash, cssHash, bundleExports },
-  ) => {
-    const cleanupNew = async () => {
-      try {
-        await ctx.storage.delete(bundleStorageId);
-      } catch {
-        // Ignore.
-      }
-      if (bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(bundleCssStorageId);
-        } catch {
-          // Ignore.
-        }
-      }
-    };
-
-    const resolved = await requirePublishToken(ctx, token, designSystemId).catch(async (err: unknown) => {
-      await cleanupNew();
-      throw err;
-    });
-
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      await cleanupNew();
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    if (row.workspaceId !== resolved.workspaceId) {
-      await cleanupNew();
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-workspace',
-        message: `Design system '${row.slug}' is not in this token's workspace`,
-      });
-    }
-
-    try {
-      await requireMembershipForUser(
-        ctx,
-        row.workspaceId,
-        resolved.userId,
-        'editor',
-      );
-    } catch (err) {
-      await cleanupNew();
-      throw err;
-    }
-
-    if (row.builtinKey) {
-      await cleanupNew();
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-publish-live' });
-    }
-
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-
-    // CI-managed rows reject the legacy mutation: once the engineer has
-    // ejected to a repo manifest and switched their CI to
-    // `publishLiveManifestViaToken`, an older binary running in parallel
-    // would otherwise rotate the bundle without rewriting the YAML and
-    // the row's manifest would diverge from the repo. Refuse and point at
-    // the upgrade.
-    if (row.manifestSource === 'ci') {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'v2-managed',
-        message: 'This design system is managed by statecraft publish v2 (manifest in the repo). Upgrade your CI binary.',
-      });
-    }
-
-    const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
-      await cleanupNew();
-      if (!jsMeta) {
-        throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
-      }
-      throwAppError('VALIDATION', {
-        resource: 'bundle-upload',
-        hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
-      });
-    }
-    let cssBytes: number | undefined;
-    if (bundleCssStorageId) {
-      const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
-        await cleanupNew();
-        if (!cssMeta) {
-          throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
-        }
-        throwAppError('VALIDATION', {
-          resource: 'bundle-css-upload',
-          hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
-        });
-      }
-      cssBytes = cssMeta.size;
-    }
-
-    const priorJs = row.bundleStorageId;
-    const priorCss = row.bundleCssStorageId;
-    const now = Date.now();
-
-
-    await ctx.db.patch(designSystemId, {
-      bundleStorageId,
-      bundleCssStorageId,
-      bundleBytes: jsMeta.size,
-      bundleCssBytes: cssBytes,
-      bundleExports: bundleExports ?? row.bundleExports,
-      publishedBundle: {
-        jsHash,
-        cssHash,
-        cssBytes,
-        publishedAt: now,
-        publishedBy: resolved.userId,
-        publisherKind: 'ci',
-        publisherTokenId: resolved.tokenId,
-      },
-      updatedAt: now,
-    });
-
-    if (priorJs) {
-      try {
-        await ctx.storage.delete(priorJs);
-      } catch {
-        // Ignore.
-      }
-    }
-    if (priorCss) {
-      try {
-        await ctx.storage.delete(priorCss);
-      } catch {
-        // Ignore.
-      }
-    }
-  },
+  handler: async (ctx, { token, ...args }) =>
+    publishBundleCore(ctx, args, { kind: 'ci', token }, {
+      builtinHint: 'builtin-immutable-publish-live',
+      rejectCiManaged: true,
+      supportsMultiAsset: false,
+    }),
 });
 
 /**
@@ -2589,204 +2235,13 @@ export const publishLiveManifestViaToken = mutation({
     hasFrame: v.optional(v.boolean()),
     ...multiAssetPublishArgs,
   },
-  handler: async (
-    ctx,
-    {
-      token,
-      designSystemId,
-      yaml,
-      manifestYaml,
-      bundleExports,
-      packageExports,
-      bundleStorageId,
-      bundleCssStorageId,
-      jsHash,
-      cssHash,
-      hasFrame,
-      bundleAssets,
-      bundleEntryPath,
-      bundleContentHash,
-    },
-  ) => {
-    const cleanupNew = async () => {
-      try {
-        await ctx.storage.delete(bundleStorageId);
-      } catch {
-        // Ignore.
-      }
-      if (bundleCssStorageId) {
-        try {
-          await ctx.storage.delete(bundleCssStorageId);
-        } catch {
-          // Ignore.
-        }
-      }
-      // Multi-asset: drop every freshly uploaded chunk too (entry + css above).
-      for (const a of bundleAssets ?? []) {
-        if (a.storageId === bundleStorageId || a.storageId === bundleCssStorageId) {
-          continue;
-        }
-        try {
-          await ctx.storage.delete(a.storageId);
-        } catch {
-          // Ignore.
-        }
-      }
-    };
-
-    const resolved = await requirePublishToken(ctx, token, designSystemId).catch(async (err: unknown) => {
-      await cleanupNew();
-      throw err;
-    });
-
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      await cleanupNew();
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    if (row.workspaceId !== resolved.workspaceId) {
-      await cleanupNew();
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-workspace',
-        message: `Design system '${row.slug}' is not in this token's workspace`,
-      });
-    }
-
-    try {
-      await requireMembershipForUser(
-        ctx,
-        row.workspaceId,
-        resolved.userId,
-        'editor',
-      );
-    } catch (err) {
-      await cleanupNew();
-      throw err;
-    }
-
-    if (row.builtinKey) {
-      await cleanupNew();
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-manifest-publish' });
-    }
-
-    // The manifest itself must declare `live: true`, because the CI flow is
-    // for repos producing a live bundle. The incoming YAML is checked, not the
-    // row's existing one, so a CI publish cannot change the source type.
-    if (!yamlIsLiveSource(yaml)) {
-      await cleanupNew();
-      throwAppError('VALIDATION', {
-        resource: 'design-system',
-        hint: 'manifest-source-required',
-        message: SENT_MANIFEST_NOT_LIVE,
-      });
-    }
-    // The row must also be live, as defence in depth against a
-    // misrouted slug pointing at e.g. an npm-source row.
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      await cleanupNew();
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-
-    const jsMeta = await ctx.storage.getMetadata(bundleStorageId);
-    if (!jsMeta || overCap(jsMeta.size, bundleByteLimits().jsMaxBytes)) {
-      await cleanupNew();
-      if (!jsMeta) {
-        throwAppError('NOT_FOUND', { resource: 'bundle-upload' });
-      }
-      throwAppError('VALIDATION', {
-        resource: 'bundle-upload',
-        hint: 'js-too-large',
-        message: `Bundle too large — exceeds ${capMb(bundleByteLimits().jsMaxBytes)} MB limit`,
-      });
-    }
-    let cssBytes: number | undefined;
-    if (bundleCssStorageId) {
-      const cssMeta = await ctx.storage.getMetadata(bundleCssStorageId);
-      if (!cssMeta || overCap(cssMeta.size, bundleByteLimits().cssMaxBytes)) {
-        await cleanupNew();
-        if (!cssMeta) {
-          throwAppError('NOT_FOUND', { resource: 'bundle-css-upload' });
-        }
-        throwAppError('VALIDATION', {
-          resource: 'bundle-css-upload',
-          hint: 'css-too-large',
-          message: `Bundle CSS too large — exceeds ${capMb(bundleByteLimits().cssMaxBytes)} MB limit`,
-        });
-      }
-      cssBytes = cssMeta.size;
-    }
-
-    const priorJs = row.bundleStorageId;
-    const priorCss = row.bundleCssStorageId;
-    const now = Date.now();
-
-    // Multi-asset (code-split / Web Worker) validation, see the desktop
-    // `publishLiveBundle`. Returns null for the single-file path.
-    const multi = await validateMultiAssetUpload(
-      ctx,
-      { bundleStorageId, bundleAssets, bundleEntryPath, bundleContentHash },
-      cleanupNew,
-    );
-
-
-    await ctx.db.patch(designSystemId, {
-      bundleStorageId,
-      bundleCssStorageId,
-      // Multi-asset: `bundleBytes` is the non-CSS total so the two sum to the
-      // true on-disk size; the manifest fields are set for multi-asset and
-      // cleared (undefined) for single-file.
-      bundleBytes: multi ? multi.totalBytes - (cssBytes ?? 0) : jsMeta.size,
-      bundleCssBytes: cssBytes,
-      bundleAssets: multi ? multi.assets : undefined,
-      bundleEntryPath: multi ? bundleEntryPath : undefined,
-      bundleContentHash: multi ? bundleContentHash : undefined,
-      bundleExports,
-      ...(packageExports !== undefined ? { packageExports } : {}),
-      manifestSource: 'ci',
-      ...(hasFrame !== undefined ? { hasFrame } : {}),
-      publishedBundle: {
-        jsHash,
-        cssHash,
-        cssBytes,
-        publishedAt: now,
-        publishedBy: resolved.userId,
-        publisherKind: 'ci',
-        publisherTokenId: resolved.tokenId,
-      },
-      updatedAt: now,
-    });
-    await writeDesignSystemBody(ctx, designSystemId, { yaml, manifestYaml });
-
-    if (priorJs) {
-      try {
-        await ctx.storage.delete(priorJs);
-      } catch {
-        // Ignore.
-      }
-    }
-    if (priorCss) {
-      try {
-        await ctx.storage.delete(priorCss);
-      } catch {
-        // Ignore.
-      }
-    }
-    // Multi-asset prior generation: drop the rest of the previous build's
-    // chunks (entry + css already handled above).
-    for (const a of row.bundleAssets ?? []) {
-      if (a.storageId === priorJs || a.storageId === priorCss) continue;
-      try {
-        await ctx.storage.delete(a.storageId);
-      } catch {
-        // Ignore.
-      }
-    }
-  },
+  handler: async (ctx, { token, ...args }) =>
+    publishBundleCore(ctx, args, { kind: 'ci', token }, {
+      builtinHint: 'builtin-immutable-manifest-publish',
+      rejectCiManaged: false,
+      incomingYamlHint: 'manifest-source-required',
+      supportsMultiAsset: true,
+    }),
 });
 
 /**
@@ -2823,61 +2278,11 @@ export const updateManifestViaToken = mutation({
     // recorded.
     manifestPath: v.optional(v.string()),
   },
-  handler: async (
-    ctx,
-    { token, designSystemId, yaml, manifestYaml, bundleExports, packageExports, hasFrame, manifestPath: rawManifestPath },
-  ) => {
-    const manifestPath = cleanManifestPath(rawManifestPath);
-    const resolved = await requirePublishToken(ctx, token, designSystemId);
-
-    const row = await ctx.db.get(designSystemId);
-    if (!row) {
-      throwAppError('NOT_FOUND', { resource: 'design-system' });
-    }
-
-    if (row.workspaceId !== resolved.workspaceId) {
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-workspace',
-        message: `Design system '${row.slug}' is not in this token's workspace`,
-      });
-    }
-
-    await requireMembershipForUser(
-      ctx,
-      row.workspaceId,
-      resolved.userId,
-      'editor',
-    );
-
-    if (row.builtinKey) {
-      throwAppError('CONFLICT', { resource: 'design-system', hint: 'builtin-immutable-manifest-publish' });
-    }
-
-    if (!yamlIsLiveSource(yaml)) {
-      throwAppError('VALIDATION', {
-        resource: 'design-system',
-        hint: 'manifest-source-required',
-        message: SENT_MANIFEST_NOT_LIVE,
-      });
-    }
-    if (!yamlIsLiveSource((await readDesignSystemBody(ctx, row)).yaml)) {
-      throwAppError('CONFLICT', {
-        resource: 'design-system',
-        hint: 'wrong-source-kind',
-        message: NOT_LIVE_SOURCE,
-      });
-    }
-
-    await ctx.db.patch(designSystemId, {
-      bundleExports,
-      ...(packageExports !== undefined ? { packageExports } : {}),
-      manifestSource: 'ci',
-      ...(hasFrame !== undefined ? { hasFrame } : {}),
-      ...(manifestPath !== undefined ? { manifestPath } : {}),
-      updatedAt: Date.now(),
-    });
-    await writeDesignSystemBody(ctx, designSystemId, { yaml, manifestYaml });
-  },
+  handler: async (ctx, { token, ...args }) =>
+    updateManifestCore(ctx, args, { kind: 'ci', token }, {
+      builtinHint: 'builtin-immutable-manifest-publish',
+      skipIfUnchanged: false,
+    }),
 });
 
 /**
@@ -3227,6 +2632,17 @@ async function applyManifestRepo(
   if (changed) await queueRepoUpdate(ctx, row._id, userId);
 }
 
+async function setRepoFromManifestCore(
+  ctx: MutationCtx,
+  designSystemId: Id<'designSystems'>,
+  repo: { url: string; branch?: string } | null,
+  manifestPath: string | undefined,
+  authInput: DesignSystemAuth,
+) {
+  const { row, actor } = await resolveDesignSystemActor(ctx, designSystemId, authInput);
+  await applyManifestRepo(ctx, row, actor.userId, repo, manifestPath);
+}
+
 /** Save the manifest's `repo:` block. Called by the desktop app after a publish. */
 export const setRepoFromManifest = mutation({
   args: {
@@ -3235,10 +2651,7 @@ export const setRepoFromManifest = mutation({
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, { designSystemId, repo, manifestPath }) => {
-    const row = await ctx.db.get(designSystemId);
-    if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    const member = await requireMembership(ctx, row!.workspaceId, 'editor');
-    await applyManifestRepo(ctx, row!, member.userId, repo, manifestPath);
+    await setRepoFromManifestCore(ctx, designSystemId, repo, manifestPath, { kind: 'desktop' });
   },
 });
 
@@ -3251,16 +2664,6 @@ export const setRepoFromManifestViaToken = mutation({
     manifestPath: v.optional(v.string()),
   },
   handler: async (ctx, { token, designSystemId, repo, manifestPath }) => {
-    const resolved = await requirePublishToken(ctx, token, designSystemId);
-    const row = await ctx.db.get(designSystemId);
-    if (!row) throwAppError('NOT_FOUND', { resource: 'design-system' });
-    if (row!.workspaceId !== resolved.workspaceId) {
-      throwAppError('TOKEN_INVALID', {
-        hint: 'wrong-workspace',
-        message: `Design system '${row!.slug}' is not in this token's workspace`,
-      });
-    }
-    await requireMembershipForUser(ctx, row!.workspaceId, resolved.userId, 'editor');
-    await applyManifestRepo(ctx, row!, resolved.userId, repo, manifestPath);
+    await setRepoFromManifestCore(ctx, designSystemId, repo, manifestPath, { kind: 'ci', token });
   },
 });

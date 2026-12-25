@@ -1,5 +1,4 @@
 import { v } from '../server/runtime/values';
-import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -7,10 +6,8 @@ import { requireMembership } from './workspaces';
 import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
-import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { pickedJourneyRun } from './lib/journeyPick';
 import { clearServingAgentError, openLocalAgentHandoff } from './localAgentTasks';
-import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { parseOwnerRepo } from './lib/repoPath';
 import { gitRepoSourceFields } from './repoSourceFields';
 import { assertGitRepoSource, findServerInstallationForOwner, resolveRepoCredential, toRepoRef } from './lib/gitCredential';
@@ -20,24 +17,33 @@ import {
   insertSeedSnapshotRow,
   mintUniqueShareSlug,
   slugify,
-  summarizeBody,
 } from './projects';
-import { appendYjsRow, hasYjsRows } from './lib/yjsLog';
 import {
   appendRunTurn,
   getRunOfKind,
   insertRun,
   lastRunTurnIndex,
   listRunTurns,
-  listWorkspaceRuns,
   patchRun,
   requireProjectInRunWorkspace,
   requireRunOfKind,
   type RunOf,
-  VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunAppendQueuedPrompt,
+  makeRunAppendTurn,
+  makeRunAuthorizeFolderServe,
+  makeRunCancel,
+  makeRunDrainQueuedPrompts,
+  makeRunGetById,
+  makeRunGetStatus,
+  makeRunGetTurns,
+  makeRunListForWorkspace,
+  makeRunListTurns,
+  makeRunYjsReads,
+  makeRunYjsWrites,
+} from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
-import { getLiveProject } from './lib/liveProject';
 
 // This module is the facade for `runs` rows with `kind: 'journeyImport'`.
 // Function names are unchanged; every run id is checked to be this kind.
@@ -214,52 +220,12 @@ export const create = mutation({
 // before it dials the relay. Verifies the caller owns this folder-import run,
 // mints a fresh rendezvous secret, stores only its hash on the row, and hands
 // back the plaintext + the relay endpoint exactly once.
-export const authorizeFolderServe = mutation({
-  // `localPath` is Local mode only: the daemon records the folder's path and
-  // the worker reads it directly, with no relay. See `recordLocalFolder`.
-  args: { runId: runIdArg, localPath: v.optional(v.string()) },
-  handler: async (ctx, { runId, localPath }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    // Any workspace member could read the run, but only its owner may serve
-    // files from their own machine for it — bind the serve grant to userId.
-    const member = await requireMembership(ctx, row.workspaceId, 'editor');
-    if (row.userId !== member.userId) {
-      throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'journey-import' });
-    }
-    if (localPath !== undefined) {
-      const fields = recordLocalFolder(row, 'journey-import', localPath);
-      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: Date.now() });
-      return { runId, direct: true as const };
-    }
-    // Folder-kind / not-terminal / relay-configured checks + secret minting are
-    // shared with DS import — see backend/lib/folderRelay.ts.
-    const grant = await mintFolderGrant(row, 'journey-import');
-    await patchRun(ctx, runId, KIND, {
-      folderRendezvous: { secretHash: grant.secretHash, expiresAt: grant.expiresAt },
-      updatedAt: Date.now(),
-    });
-    return {
-      runId,
-      secret: grant.secret,
-      relayUrl: grant.relayUrl,
-      expiresAt: grant.expiresAt,
-    };
-  },
-});
+export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND);
 
 // The relay's per-side verify (`_verifyFolderRelay`) lives in
 // backend/folderRelay.ts.
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next turn
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 // Phase 3 — refinement. After a build lands in `idle` the user can type a
 // follow-up instruction; we append it as a turn and flip the run back to
@@ -322,32 +288,7 @@ export const submitRefinement = mutation({
   },
 });
 
-export const appendQueuedPrompt = mutation({
-  args: {
-    runId: runIdArg,
-    text: v.string(),
-  },
-  handler: async (ctx, { runId, text }) => {
-    const trimmed = text.trim();
-    if (!trimmed) throwAppError('VALIDATION', { resource: 'journey-import', hint: 'prompt-empty' });
-    if (trimmed.length > 4_000) throwAppError('VALIDATION', { resource: 'journey-import', hint: 'prompt-too-long' });
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    const now = Date.now();
-    const id = `qup_${now}_${Math.random().toString(36).slice(2, 10)}`;
-    const next = row.queuedUserPrompts.concat({
-      id,
-      text: trimmed,
-      ts: now,
-      consumedAt: undefined,
-    });
-    await patchRun(ctx, runId, KIND, {
-      queuedUserPrompts: next,
-      updatedAt: now,
-    });
-    return { promptId: id };
-  },
-});
+export const appendQueuedPrompt = makeRunAppendQueuedPrompt(KIND);
 
 // User picks N journeys from a survey parent's `journeys[]`. We spawn one
 // child run per pick (each in `queued` status, ready for the worker to claim)
@@ -425,40 +366,9 @@ export const markJourneysPicked = mutation({
 // Queries — frontend / read-side
 // -----------------------------------------------------------------------------
 
-export const getById = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return null;
-    await requireMembership(ctx, row.workspaceId);
-    return row;
-  },
-});
-
-export const listForWorkspace = query({
-  args: {
-    workspaceId: v.id('workspaces'),
-    // Pagination cap; defaults to 50 which is plenty for the dashboard. The
-    // frontend can paginate via creation-time cursors later if needed.
-    limit: v.optional(v.number()),
-  },
-  handler: async (ctx, { workspaceId, limit }) => {
-    await requireMembership(ctx, workspaceId);
-    const rows = await listWorkspaceRuns(ctx, workspaceId, KIND, Math.min(limit ?? 50, 200));
-    return rows;
-  },
-});
-
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return [];
-    await requireMembership(ctx, row.workspaceId);
-    const turns = await listRunTurns(ctx, runId);
-    return turns;
-  },
-});
+export const getById = makeRunGetById(KIND);
+export const listForWorkspace = makeRunListForWorkspace(KIND);
+export const listTurns = makeRunListTurns(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing mutations (service-token authenticated)
@@ -701,52 +611,12 @@ export const _findServerInstallationForOwner = internalQuery({
 //
 // Called by the agent loop between turns (after writing tool_results,
 // before the next messages.create). See Phase 4 plan.
-export const drainQueuedPrompts = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    const now = Date.now();
-    const drained = row.queuedUserPrompts.filter((p) => p.consumedAt === undefined);
-    if (drained.length === 0) {
-      return { drained: [] as Array<{ id: string; text: string; ts: number }> };
-    }
-    const next = row.queuedUserPrompts.map((p) =>
-      p.consumedAt === undefined ? { ...p, consumedAt: now } : p,
-    );
-    await patchRun(ctx, runId, KIND, {
-      queuedUserPrompts: next,
-      updatedAt: now,
-    });
-    return {
-      drained: drained.map((p) => ({ id: p.id, text: p.text, ts: p.ts })),
-    };
-  },
-});
+export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
 
 // Worker-scoped lightweight status read. Used at turn boundaries to check
 // for `cancel_requested` without re-fetching the entire run row (which
 // includes the journeys[] array — potentially large in survey runs).
-export const getRunStatus = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return { ...VANISHED_RUN_STATUS };
-    return {
-      status: row.status,
-      // Count of queued (unconsumed) prompts — lets the worker decide
-      // whether to bother calling drainQueuedPrompts.
-      queuedCount: row.queuedUserPrompts.filter((p) => p.consumedAt === undefined).length,
-    };
-  },
-});
+export const getRunStatus = makeRunGetStatus(KIND);
 
 // Worker-scoped hydration of a run's project Y.Doc, split into a metadata
 // query plus a chunked bytes query. Used by Phase 3 refinement: when a
@@ -758,89 +628,18 @@ export const getRunStatus = query({
 // appends record no left-origin and the CRDT places them at unpredictable
 // positions in the canvas's state ordering. Service-token gated, bypassing
 // the user-auth gate on `yjsUpdates:listIdsForProject`.
-export const listYjsIdsForRun = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return [];
-    return readYjsIdsForProject(ctx, run.projectId);
-  },
-});
-
-export const getYjsBytesForRun = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    ids: v.array(v.id('yjsUpdates')),
-  },
-  handler: async (ctx, { serviceToken, runId, ids }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return [];
-    return readYjsBytesForProject(ctx, run.projectId, ids);
-  },
-});
-
+export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
 // Worker-scoped fetch of a run's transcript turns. Used by Phase 3
 // refinement to pluck the latest user/message turn (the refinement prompt)
 // at the start of a refinement run.
-export const getTurnsForRun = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const turns = await listRunTurns(ctx, runId);
-    return turns.map((t) => ({
-      _id: t._id,
-      turnIndex: t.turnIndex,
-      role: t.role,
-      content: t.content,
-      kind: t.kind,
-    }));
-  },
-});
+export const getTurnsForRun = makeRunGetTurns(KIND);
 
 // Append a transcript turn. The worker calls this after each agent
 // message/tool-use/tool-result so the frontend's read-only transcript stays
 // live. `turnIndex` is worker-supplied (0-based, monotonically increasing
 // per run); the table's `by_run` compound index orders correctly.
-export const appendTurn = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    turnIndex: v.number(),
-    role: v.union(
-      v.literal('user'),
-      v.literal('assistant'),
-      v.literal('system'),
-      v.literal('tool'),
-    ),
-    content: v.string(),
-    kind: v.union(
-      v.literal('message'),
-      v.literal('tool_use'),
-      v.literal('tool_result'),
-      v.literal('phase'),
-    ),
-  },
-  handler: async (ctx, args) => {
-    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
-    await requireRunOfKind(ctx, args.runId, KIND);
-    await appendRunTurn(ctx, args.runId, {
-      turnIndex: args.turnIndex,
-      role: args.role,
-      content: args.content,
-      kind: args.kind,
-    });
-  },
-});
+export const appendTurn = makeRunAppendTurn(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing project + yjs materialization mutations.
@@ -959,73 +758,7 @@ export const mintProjectForRun = mutation({
 // fallback for a mint that somehow left the log empty. An empty snapshot is
 // correct: the agent's subsequent `appendYjsUpdate` calls build the real
 // content on top of it, and the body no longer exists.
-export const seedYjsForRun = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-  },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) throwAppError('PRECONDITION', { resource: 'journey-import', hint: 'no-project-yet' });
-    const project = await getLiveProject(ctx, run.projectId);
-    if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
-    if (await hasYjsRows(ctx, project._id)) return { seeded: false };
-
-    await insertSeedSnapshotRow(ctx, project, '', `agent:${runId}`);
-    return { seeded: true };
-  },
-});
-
-// Append a y.js update produced by the worker's local Y.Doc. The worker
-// captures update bytes via `observe_update_v1` after every `transact_mut`
-// and forwards them here. `clientId` is hardcoded to `agent:<runId>` so the
-// frontend's echo-suppression doesn't drop user-side edits made concurrently.
-export const appendYjsUpdate = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    bytes: v.bytes(),
-  },
-  handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) throwAppError('PRECONDITION', { resource: 'journey-import', hint: 'no-project-yet' });
-    await appendYjsRow(ctx, {
-      projectId: run.projectId,
-      clientId: `agent:${runId}`,
-      bytes,
-      kind: 'update',
-    });
-  },
-});
-
-// Refresh the denormalized Home-list counts on the `projects` row from the
-// run's final doc projection. `appendYjsUpdate` only writes binary deltas to
-// `yjsUpdates`; the Home list query reads counts off the `projects` row, so
-// without this the freshly-imported project shows "0 states · 0 transitions"
-// until the editor's debounced checkpoint catches up. The worker calls this
-// once in its terminal `finally` block (see ProjectMutator.flushBody), passing
-// the full body JSON — since issue #196 (Phase 4) the body is no longer
-// persisted; we only derive the counts from it. The `body` arg is kept so the
-// worker's call stays the same.
-export const flushProjectBody = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    body: v.string(),
-  },
-  handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return { flushed: false };
-    await ctx.db.patch(run.projectId, {
-      ...summarizeBody(body),
-      updatedAt: Date.now(),
-    });
-    return { flushed: true };
-  },
-});
+export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 
 // -----------------------------------------------------------------------------
 // Dev-only: get a run's status from the Backend CLI without user auth.

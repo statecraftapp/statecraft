@@ -24,7 +24,6 @@
 import { v } from '../server/runtime/values';
 import { componentPackage } from './lib/packageExports';
 import { openLocalAgentHandoff } from './localAgentTasks';
-import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { QueryCtx } from './_generated/server';
@@ -33,9 +32,6 @@ import { requireMembership } from './workspaces';
 import { peekLiveRunToken, peekRunToken, requireRunToken } from './serviceTokens';
 import { throwAppError } from './lib/appErrors';
 import { readDesignSystemBody } from './lib/designSystemBodies';
-import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
-import { drainPrompts } from './lib/outboundRun';
-import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { connectedFolderSource } from './lib/connectedFolder';
 import { localSingleUserEnabled } from './localUser';
 import { componentProjectMeta } from './lib/componentNaming';
@@ -45,23 +41,29 @@ import {
   findAvailableProjectSlug,
   insertSeedSnapshotRow,
   slugify,
-  summarizeBody,
 } from './projects';
-import { appendYjsRow, hasYjsRows } from './lib/yjsLog';
 import { queuedUserPromptValidator } from './runFields';
 import {
-  appendRunTurn,
   getRunOfKind,
   insertRun,
   isTerminal,
-  listRunTurns,
-  listWorkspaceRuns,
   patchRun,
   requireProjectInRunWorkspace,
   requireRunOfKind,
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunAppendTurn,
+  makeRunAuthorizeFolderServe,
+  makeRunCancel,
+  makeRunDrainQueuedPrompts,
+  makeRunGetTurnsFull,
+  makeRunListAllForWorkspace,
+  makeRunListTurns,
+  makeRunYjsReads,
+  makeRunYjsWrites,
+} from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 import { getLiveProject, liveComponentProject } from './lib/liveProject';
 
@@ -271,16 +273,7 @@ export const create = mutation({
   },
 });
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 /**
  * Folder-imported design systems (issue #244). User-JWT gated; called by the
@@ -293,39 +286,7 @@ export const cancel = mutation({
  * on the handoff path, so no amount of reuse can turn an inline serve socket
  * into a writing one.
  */
-export const authorizeFolderServe = mutation({
-  // `localPath`: Local mode only. See `journeyImports.authorizeFolderServe`.
-  args: { runId: runIdArg, localPath: v.optional(v.string()) },
-  handler: async (ctx, { runId, localPath }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    // Any workspace member can read the run, but only its owner may serve files
-    // from their own machine for it — bind the serve grant to userId.
-    const member = await requireMembership(ctx, row.workspaceId, 'editor');
-    if (row.userId !== member.userId) {
-      throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'component-import' });
-    }
-    if (localPath !== undefined) {
-      const fields = recordLocalFolder(row, 'component-import', localPath);
-      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: Date.now() });
-      return { runId, direct: true as const };
-    }
-    const grant = await mintFolderGrant(row, 'component-import');
-    await patchRun(ctx, runId, KIND, {
-      folderRendezvous: {
-        secretHash: grant.secretHash,
-        expiresAt: grant.expiresAt,
-        mode: grant.mode,
-      },
-      updatedAt: Date.now(),
-    });
-    return {
-      runId,
-      secret: grant.secret,
-      relayUrl: grant.relayUrl,
-      expiresAt: grant.expiresAt,
-    };
-  },
-});
+export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND, { includeMode: true });
 
 export const submitRefinement = mutation({
   args: { runId: runIdArg, text: v.string() },
@@ -359,23 +320,8 @@ export const getById = query({
   },
 });
 
-export const listForWorkspace = query({
-  args: { workspaceId: v.id('workspaces') },
-  handler: async (ctx, { workspaceId }) => {
-    await requireMembership(ctx, workspaceId);
-    return listWorkspaceRuns(ctx, workspaceId, KIND, 200);
-  },
-});
-
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const run = await getRunOfKind(ctx, runId, KIND);
-    if (!run) return [];
-    await requireMembership(ctx, run.workspaceId);
-    return listRunTurns(ctx, runId);
-  },
-});
+export const listForWorkspace = makeRunListAllForWorkspace(KIND);
+export const listTurns = makeRunListTurns(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing. Every function here is service-token gated, not user-auth
@@ -468,55 +414,9 @@ export const update = mutation({
   },
 });
 
-export const appendTurn = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    turnIndex: v.number(),
-    role: v.union(
-      v.literal('user'),
-      v.literal('assistant'),
-      v.literal('system'),
-      v.literal('tool'),
-    ),
-    content: v.string(),
-    kind: v.union(
-      v.literal('message'),
-      v.literal('tool_use'),
-      v.literal('tool_result'),
-      v.literal('phase'),
-    ),
-  },
-  handler: async (ctx, { serviceToken, runId, turnIndex, role, content, kind }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    await requireRunOfKind(ctx, runId, KIND);
-    await appendRunTurn(ctx, runId, { turnIndex, role, content, kind });
-  },
-});
-
-export const getTurnsForRun = query({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    if (!(await getRunOfKind(ctx, runId, KIND))) return [];
-    return listRunTurns(ctx, runId);
-  },
-});
-
-export const drainQueuedPrompts = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    const { next, drained } = drainPrompts(run.queuedUserPrompts, Date.now());
-    if (drained.length > 0) {
-      await patchRun(ctx, runId, KIND, { queuedUserPrompts: next, updatedAt: Date.now() });
-    }
-    // Wrapped in `{ drained }` to match journeyImports/traceRuns exactly. The
-    // shared agent loop reads this shape; a bare array silently drains nothing.
-    return { drained };
-  },
-});
+export const appendTurn = makeRunAppendTurn(KIND);
+export const getTurnsForRun = makeRunGetTurnsFull(KIND);
+export const drainQueuedPrompts = makeRunDrainQueuedPrompts(KIND);
 
 export const getRunStatus = query({
   args: { serviceToken: v.string(), runId: runIdArg },
@@ -699,73 +599,8 @@ export const mintProjectForRun = mutation({
   },
 });
 
-export const seedYjsForRun = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) {
-      throwAppError('PRECONDITION', { resource: 'component-import', hint: 'no-project-yet' });
-    }
-    const project = await getLiveProject(ctx, run.projectId!);
-    if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
-    if (await hasYjsRows(ctx, project!._id)) return { seeded: false };
-    await insertSeedSnapshotRow(ctx, project!, '', `agent:${runId}`);
-    return { seeded: true };
-  },
-});
-
-export const appendYjsUpdate = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg, bytes: v.bytes() },
-  handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) {
-      throwAppError('PRECONDITION', { resource: 'component-import', hint: 'no-project-yet' });
-    }
-    await appendYjsRow(ctx, {
-      projectId: run.projectId!,
-      clientId: `agent:${runId}`,
-      bytes,
-      kind: 'update',
-    });
-  },
-});
-
-export const flushProjectBody = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg, body: v.string() },
-  handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return { flushed: false };
-    await ctx.db.patch(run.projectId!, { ...summarizeBody(body), updatedAt: Date.now() });
-    return { flushed: true };
-  },
-});
-
-export const listYjsIdsForRun = query({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return [];
-    return readYjsIdsForProject(ctx, run.projectId!);
-  },
-});
-
-export const getYjsBytesForRun = query({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    ids: v.array(v.id('yjsUpdates')),
-  },
-  handler: async (ctx, { serviceToken, runId, ids }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return [];
-    return readYjsBytesForProject(ctx, run.projectId!, ids);
-  },
-});
+export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
+export const { listYjsIdsForRun, getYjsBytesForRun } = makeRunYjsReads(KIND);
 
 // -----------------------------------------------------------------------------
 // Dev helpers (bypass user auth for `npx backend run` smoke tests).

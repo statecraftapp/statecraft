@@ -1,6 +1,5 @@
 import { v } from '../server/runtime/values';
 import { openLocalAgentHandoff } from './localAgentTasks';
-import { cancelRunRow } from './runFailure';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
@@ -14,18 +13,13 @@ import {
   insertSeedSnapshotRow,
   mintUniqueShareSlug,
   slugify,
-  summarizeBody,
 } from './projects';
-import { appendYjsRow, hasYjsRows } from './lib/yjsLog';
 import { figmaFrameValidator } from './runFields';
 import {
-  appendRunTurn,
   getRunOfKind,
   insertRun,
   isTerminal,
   lastRunTurnIndex,
-  listRunTurns,
-  listWorkspaceRuns,
   patchRun,
   requireProjectInRunWorkspace,
   requireRunOfKind,
@@ -33,8 +27,15 @@ import {
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunAppendTurn,
+  makeRunCancel,
+  makeRunGetById,
+  makeRunListForWorkspace,
+  makeRunListTurns,
+  makeRunYjsWrites,
+} from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
-import { getLiveProject } from './lib/liveProject';
 
 // A Figma import is a `runs` row with `kind: 'figmaImport'`. This module is its
 // public facade: the editor's and the worker's `api.figmaImports.*` paths are
@@ -166,16 +167,7 @@ export const create = mutation({
   },
 });
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 // The divergent pick step: mint one project, mark the picked frames, and
 // re-queue the same run (projectId now set) so the build phase claims it and
@@ -317,33 +309,9 @@ async function mintFigmaProject(
 // Queries: frontend / read-side
 // -----------------------------------------------------------------------------
 
-export const getById = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return null;
-    await requireMembership(ctx, row.workspaceId);
-    return row;
-  },
-});
-
-export const listForWorkspace = query({
-  args: { workspaceId: v.id('workspaces'), limit: v.optional(v.number()) },
-  handler: async (ctx, { workspaceId, limit }) => {
-    await requireMembership(ctx, workspaceId);
-    return listWorkspaceRuns(ctx, workspaceId, KIND, Math.min(limit ?? 50, 200));
-  },
-});
-
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await getRunOfKind(ctx, runId, KIND);
-    if (!row) return [];
-    await requireMembership(ctx, row.workspaceId);
-    return listRunTurns(ctx, runId);
-  },
-});
+export const getById = makeRunGetById(KIND);
+export const listForWorkspace = makeRunListForWorkspace(KIND);
+export const listTurns = makeRunListTurns(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing (service-token authenticated, reuses the `journey:run` scope).
@@ -468,71 +436,14 @@ export const getLastTurnIndex = query({
   },
 });
 
-export const appendTurn = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    turnIndex: v.number(),
-    role: v.union(v.literal('user'), v.literal('assistant'), v.literal('system'), v.literal('tool')),
-    content: v.string(),
-    kind: v.union(v.literal('message'), v.literal('tool_use'), v.literal('tool_result'), v.literal('phase')),
-  },
-  handler: async (ctx, args) => {
-    await requireRunToken(ctx, args.serviceToken, args.runId, 'journey:run');
-    await requireRunOfKind(ctx, args.runId, KIND);
-    await appendRunTurn(ctx, args.runId, {
-      turnIndex: args.turnIndex,
-      role: args.role,
-      content: args.content,
-      kind: args.kind,
-    });
-  },
-});
+export const appendTurn = makeRunAppendTurn(KIND);
 
 // -----------------------------------------------------------------------------
 // Worker-facing yjs materialization. The project is minted by markFramesPicked
 // (user-authed), so the worker only seeds (idempotent no-op) + appends + flushes.
 // -----------------------------------------------------------------------------
 
-export const seedYjsForRun = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) throwAppError('PRECONDITION', { resource: 'figma-import', hint: 'no-project-yet' });
-    const project = await getLiveProject(ctx, run.projectId);
-    if (!project) throwAppError('NOT_FOUND', { resource: 'project' });
-    if (await hasYjsRows(ctx, project._id)) return { seeded: false };
-    await insertSeedSnapshotRow(ctx, project, '', `agent:${runId}`);
-    return { seeded: true };
-  },
-});
-
-export const appendYjsUpdate = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg, bytes: v.bytes() },
-  handler: async (ctx, { serviceToken, runId, bytes }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) throwAppError('PRECONDITION', { resource: 'figma-import', hint: 'no-project-yet' });
-    await appendYjsRow(ctx, {
-      projectId: run.projectId,
-      clientId: `agent:${runId}`,
-      bytes,
-      kind: 'update',
-    });
-  },
-});
-
-export const flushProjectBody = mutation({
-  args: { serviceToken: v.string(), runId: runIdArg, body: v.string() },
-  handler: async (ctx, { serviceToken, runId, body }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    const run = await requireRunOfKind(ctx, runId, KIND);
-    if (!run.projectId) return { flushed: false };
-    await ctx.db.patch(run.projectId, { ...summarizeBody(body), updatedAt: Date.now() });
-    return { flushed: true };
-  },
-});
+export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 
 // -----------------------------------------------------------------------------
 // Dev-only helpers (no user auth) for `backend run` smoke tests.

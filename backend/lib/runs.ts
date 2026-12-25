@@ -25,7 +25,7 @@ export type RunPatch<K extends RunKind> = Partial<
 >;
 
 /** The `resource` name each kind reports in an AppError. */
-const RESOURCE: Record<RunKind, string> = {
+export const RUN_RESOURCE: Record<RunKind, string> = {
   figmaImport: 'figma-import',
   trace: 'trace',
   componentImport: 'component-import',
@@ -141,7 +141,7 @@ export async function requireRunOfKind<K extends RunKind>(
   kind: K,
 ): Promise<RunOf<K>> {
   const row = await getRunOfKind(ctx, runId, kind);
-  if (!row) throwAppError('NOT_FOUND', { resource: RESOURCE[kind] });
+  if (!row) throwAppError('NOT_FOUND', { resource: RUN_RESOURCE[kind] });
   return row;
 }
 

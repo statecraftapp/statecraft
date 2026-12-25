@@ -86,6 +86,7 @@ import type * as lib_repoPath from "../lib/repoPath.js";
 import type * as lib_repoUpdate from "../lib/repoUpdate.js";
 import type * as lib_repoUrl from "../lib/repoUrl.js";
 import type * as lib_runCancel from "../lib/runCancel.js";
+import type * as lib_runEndpointFactories from "../lib/runEndpointFactories.js";
 import type * as lib_runs from "../lib/runs.js";
 import type * as lib_secretBox from "../lib/secretBox.js";
 import type * as lib_serverAdmin from "../lib/serverAdmin.js";
@@ -232,6 +233,7 @@ declare const fullApi: ApiFromModules<{
   "lib/repoUpdate": typeof lib_repoUpdate;
   "lib/repoUrl": typeof lib_repoUrl;
   "lib/runCancel": typeof lib_runCancel;
+  "lib/runEndpointFactories": typeof lib_runEndpointFactories;
   "lib/runs": typeof lib_runs;
   "lib/secretBox": typeof lib_secretBox;
   "lib/serverAdmin": typeof lib_serverAdmin;

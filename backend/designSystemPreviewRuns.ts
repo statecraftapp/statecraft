@@ -29,7 +29,6 @@
 //                          └─ cancel_requested → idle | failed
 
 import { v } from '../server/runtime/values';
-import { cancelRunRow } from './runFailure';
 import { internal } from './_generated/api';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { QueryCtx } from './_generated/server';
@@ -41,7 +40,6 @@ import { readDesignSystemBody, writeDesignSystemBody } from './lib/designSystemB
 
 import { readYjsIdsForProject, readYjsBytesForProject } from './lib/yjsRunReads';
 import { assertComponentPreviewable } from './componentImports';
-import { mintFolderGrant, recordLocalFolder } from './lib/folderRelay';
 import { resolveRepoCredential, toRepoRef } from './lib/gitCredential';
 import type { RepoCredential, RepoRef } from './lib/repoCredential';
 import {
@@ -50,18 +48,24 @@ import {
   resolveComponentSetContext,
 } from './lib/pendingEdits';
 import {
-  appendRunTurn,
   getRunOfKind,
   insertRun,
   isTerminal,
-  listRunTurns,
-  listWorkspaceRuns,
   patchRun,
   requireRunOfKind,
   type RunOf,
   type RunPatch,
   VANISHED_RUN_STATUS,
 } from './lib/runs';
+import {
+  makeRunAppendTurn,
+  makeRunAuthorizeFolderServe,
+  makeRunCancel,
+  makeRunGetById,
+  makeRunGetTurnsFull,
+  makeRunListAllForWorkspace,
+  makeRunListTurns,
+} from './lib/runEndpointFactories';
 
 // This module is the facade for `runs` rows with `kind: 'previewBuild'`.
 // Function names are unchanged; every run id is checked to be this kind.
@@ -145,16 +149,7 @@ export const create = mutation({
   },
 });
 
-export const cancel = mutation({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    await requireMembership(ctx, row.workspaceId, 'editor');
-    // A held row gets `cancel_requested` and the worker stops at its next
-    // boundary. A row no worker holds is ended here. See `cancelRunRow`.
-    await cancelRunRow(ctx, row);
-  },
-});
+export const cancel = makeRunCancel(KIND);
 
 /**
  * Folder-imported design systems (issue #244). The preview build needs the whole
@@ -164,37 +159,7 @@ export const cancel = mutation({
  *
  * See the identical mutation on `componentImports`.
  */
-export const authorizeFolderServe = mutation({
-  // `localPath`: Local mode only. See `journeyImports.authorizeFolderServe`.
-  args: { runId: runIdArg, localPath: v.optional(v.string()) },
-  handler: async (ctx, { runId, localPath }) => {
-    const row = await requireRunOfKind(ctx, runId, KIND);
-    const member = await requireMembership(ctx, row.workspaceId, 'editor');
-    if (row.userId !== member.userId) {
-      throwAppError('FORBIDDEN_MEMBERSHIP', { resource: 'preview-build' });
-    }
-    if (localPath !== undefined) {
-      const fields = recordLocalFolder(row, 'preview-build', localPath);
-      await patchRun(ctx, runId, KIND, { ...fields, updatedAt: Date.now() });
-      return { runId, direct: true as const };
-    }
-    const grant = await mintFolderGrant(row, 'preview-build');
-    await patchRun(ctx, runId, KIND, {
-      folderRendezvous: {
-        secretHash: grant.secretHash,
-        expiresAt: grant.expiresAt,
-        mode: grant.mode,
-      },
-      updatedAt: Date.now(),
-    });
-    return {
-      runId,
-      secret: grant.secret,
-      relayUrl: grant.relayUrl,
-      expiresAt: grant.expiresAt,
-    };
-  },
-});
+export const authorizeFolderServe = makeRunAuthorizeFolderServe(KIND, { includeMode: true });
 
 /**
  * Everything the DS detail page's Preview section needs: whether a preview
@@ -286,24 +251,8 @@ export const getStatusForDesignSystem = query({
   },
 });
 
-export const getById = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const run = await getRunOfKind(ctx, runId, KIND);
-    if (!run) return null;
-    const member = await requireMembership(ctx, run.workspaceId);
-    if (!member) return null;
-    return run;
-  },
-});
-
-export const listForWorkspace = query({
-  args: { workspaceId: v.id('workspaces') },
-  handler: async (ctx, { workspaceId }) => {
-    await requireMembership(ctx, workspaceId);
-    return listWorkspaceRuns(ctx, workspaceId, KIND, 200);
-  },
-});
+export const getById = makeRunGetById(KIND);
+export const listForWorkspace = makeRunListAllForWorkspace(KIND);
 
 /**
  * Discard the preview. Deletes the preview design-system row; no project cleanup
@@ -406,41 +355,8 @@ export const update = mutation({
 // single opaque string.
 // -----------------------------------------------------------------------------
 
-export const listTurns = query({
-  args: { runId: runIdArg },
-  handler: async (ctx, { runId }) => {
-    const run = await getRunOfKind(ctx, runId, KIND);
-    if (!run) return [];
-    await requireMembership(ctx, run.workspaceId);
-    return listRunTurns(ctx, runId);
-  },
-});
-
-export const appendTurn = mutation({
-  args: {
-    serviceToken: v.string(),
-    runId: runIdArg,
-    turnIndex: v.number(),
-    role: v.union(
-      v.literal('user'),
-      v.literal('assistant'),
-      v.literal('system'),
-      v.literal('tool'),
-    ),
-    content: v.string(),
-    kind: v.union(
-      v.literal('message'),
-      v.literal('tool_use'),
-      v.literal('tool_result'),
-      v.literal('phase'),
-    ),
-  },
-  handler: async (ctx, { serviceToken, runId, turnIndex, role, content, kind }) => {
-    await requireRunToken(ctx, serviceToken, runId, 'journey:run');
-    await requireRunOfKind(ctx, runId, KIND);
-    await appendRunTurn(ctx, runId, { turnIndex, role, content, kind });
-  },
-});
+export const listTurns = makeRunListTurns(KIND);
+export const appendTurn = makeRunAppendTurn(KIND);
 
 /**
  * Worker-side status poll, service-token gated.
@@ -465,14 +381,7 @@ export const getRunStatus = query({
   },
 });
 
-export const getTurnsForRun = query({
-  args: { serviceToken: v.string(), runId: runIdArg },
-  handler: async (ctx, { serviceToken, runId }) => {
-    await peekRunToken(ctx, serviceToken, runId, 'journey:run');
-    if (!(await getRunOfKind(ctx, runId, KIND))) return [];
-    return listRunTurns(ctx, runId);
-  },
-});
+export const getTurnsForRun = makeRunGetTurnsFull(KIND);
 
 export const getBuildContextForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
