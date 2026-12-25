@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import {
   BackendError,
   extractIdTableTag,
@@ -695,6 +695,8 @@ export class StatecraftSqliteEngine {
   private lastCreationTime = 0;
   private walCheckpointTimer: ReturnType<typeof setInterval> | null = null;
   private presenceSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private static readonly STMT_CACHE_MAX = 256;
+  private readonly stmtCaches = new Map<DatabaseSync, Map<string, StatementSync>>();
   private closePromise: Promise<void> | null = null;
   private closed = false;
 
@@ -865,6 +867,27 @@ export class StatecraftSqliteEngine {
     this.ephemeralDb.exec(ddl);
   }
 
+  private prepareCached(db: DatabaseSync, sql: string): StatementSync {
+    let cache = this.stmtCaches.get(db);
+    if (!cache) {
+      cache = new Map();
+      this.stmtCaches.set(db, cache);
+    }
+    const hit = cache.get(sql);
+    if (hit) {
+      cache.delete(sql);
+      cache.set(sql, hit);
+      return hit;
+    }
+    const stmt = db.prepare(sql);
+    if (cache.size >= StatecraftSqliteEngine.STMT_CACHE_MAX) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey !== undefined) cache.delete(oldestKey);
+    }
+    cache.set(sql, stmt);
+    return stmt;
+  }
+
   /**
    * Sweep abandoned rows from the ephemeral `:memory:` `presence` table.
    * Defaults to a 5-minute staleness cutoff (`presence` active window is 30–60s).
@@ -883,16 +906,17 @@ export class StatecraftSqliteEngine {
     let swept = 0;
     try {
       if (this.closed) return 0;
-      const rows = this.ephemeralDb
-        .prepare(
-          `SELECT _id FROM "presence" WHERE json_extract(doc, '$."lastSeen"') < ?`,
-        )
-        .all(cutoffMs) as Array<{ _id: string }>;
+      const rows = this.prepareCached(
+        this.ephemeralDb,
+        `SELECT _id FROM "presence" WHERE json_extract(doc, '$."lastSeen"') < ?`,
+      ).all(cutoffMs) as Array<{ _id: string }>;
       if (rows.length === 0) return 0;
-      const delDoc = this.ephemeralDb.prepare(
+      const delDoc = this.prepareCached(
+        this.ephemeralDb,
         `DELETE FROM "presence" WHERE _id = ?`,
       );
-      const delBlobs = this.ephemeralDb.prepare(
+      const delBlobs = this.prepareCached(
+        this.ephemeralDb,
         `DELETE FROM "_doc_blobs" WHERE tableName = 'presence' AND docId = ?`,
       );
       const pending = createEmptyWriteSet();
@@ -973,18 +997,17 @@ export class StatecraftSqliteEngine {
   isAuthSessionLive(sessionId: string, expectedUserId?: string): boolean {
     if (this.closed || !this.tables.has('authSessions')) return false;
     try {
-      const row = this.readerDb
-        .prepare(`SELECT json(doc) AS docJson FROM "authSessions" WHERE _id = ?`)
-        .get(sessionId) as { docJson: string } | undefined;
+      const row = this.prepareCached(
+        this.readerDb,
+        `SELECT json_extract(doc, '$."userId"') AS userId, json_extract(doc, '$."expirationTime"') AS expirationTime FROM "authSessions" WHERE _id = ?`,
+      ).get(sessionId) as
+        | { userId: unknown; expirationTime: unknown }
+        | undefined;
       if (!row) return false;
-      const doc = JSON.parse(row.docJson) as {
-        userId?: string;
-        expirationTime?: number;
-      };
-      if (expectedUserId && doc.userId !== expectedUserId) return false;
+      if (expectedUserId && row.userId !== expectedUserId) return false;
       if (
-        typeof doc.expirationTime === 'number' &&
-        doc.expirationTime <= Date.now()
+        typeof row.expirationTime === 'number' &&
+        row.expirationTime <= Date.now()
       ) {
         return false;
       }
@@ -1225,25 +1248,23 @@ export class StatecraftSqliteEngine {
     );
     const encodedJson = JSON.stringify(sqlDoc);
     if (isUpdate) {
-      targetDb
-        .prepare(
-          `UPDATE ${quoteSqlIdent(tableName)} SET doc = jsonb(?) WHERE _id = ?`,
-        )
-        .run(encodedJson, docId);
-      targetDb
-        .prepare(
-          `DELETE FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
-        )
-        .run(tableName, docId);
+      this.prepareCached(
+        targetDb,
+        `UPDATE ${quoteSqlIdent(tableName)} SET doc = jsonb(?) WHERE _id = ?`,
+      ).run(encodedJson, docId);
+      this.prepareCached(
+        targetDb,
+        `DELETE FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
+      ).run(tableName, docId);
     } else {
-      targetDb
-        .prepare(
-          `INSERT INTO ${quoteSqlIdent(tableName)} (_id, _creationTime, doc) VALUES (?, ?, jsonb(?))`,
-        )
-        .run(docId, creationTime!, encodedJson);
+      this.prepareCached(
+        targetDb,
+        `INSERT INTO ${quoteSqlIdent(tableName)} (_id, _creationTime, doc) VALUES (?, ?, jsonb(?))`,
+      ).run(docId, creationTime!, encodedJson);
     }
     if (blobs.length > 0) {
-      const insBlob = targetDb.prepare(
+      const insBlob = this.prepareCached(
+        targetDb,
         `INSERT INTO "_doc_blobs" (tableName, docId, slot, data) VALUES (?, ?, ?, ?)`,
       );
       for (let slot = 0; slot < blobs.length; slot++) {
@@ -1308,11 +1329,10 @@ export class StatecraftSqliteEngine {
   ): RateLimitResult {
     const now = Date.now();
     const capacity = config.capacity ?? config.rate;
-    const row = db
-      .prepare(
-        `SELECT tokens, updatedAtMs FROM "_rate_limits" WHERE bucket = ? AND key = ?`,
-      )
-      .get(name, key) as { tokens: number; updatedAtMs: number } | undefined;
+    const row = this.prepareCached(
+      db,
+      `SELECT tokens, updatedAtMs FROM "_rate_limits" WHERE bucket = ? AND key = ?`,
+    ).get(name, key) as { tokens: number; updatedAtMs: number } | undefined;
 
     let available = capacity;
     let updatedAtMs = now;
@@ -1344,7 +1364,8 @@ export class StatecraftSqliteEngine {
           ? updatedAtMs + config.period - now
           : Math.ceil((deficit / config.rate) * config.period);
       if (row && config.kind === 'token bucket') {
-        db.prepare(
+        this.prepareCached(
+          db,
           `UPDATE "_rate_limits" SET tokens = ?, updatedAtMs = ? WHERE bucket = ? AND key = ?`,
         ).run(available, updatedAtMs, name, key);
       }
@@ -1352,7 +1373,8 @@ export class StatecraftSqliteEngine {
     }
 
     const remaining = available - count;
-    db.prepare(
+    this.prepareCached(
+      db,
       `INSERT INTO "_rate_limits" (bucket, key, tokens, updatedAtMs)
        VALUES (?, ?, ?, ?)
        ON CONFLICT(bucket, key) DO UPDATE SET tokens = excluded.tokens, updatedAtMs = excluded.updatedAtMs`,
@@ -1365,6 +1387,41 @@ export class StatecraftSqliteEngine {
   // Row Hydration & DatabaseReader / DatabaseWriter Construction
   // -------------------------------------------------------------------------
 
+  private loadBlobsForDocs(
+    targetDb: DatabaseSync,
+    tableName: string,
+    docIds: readonly string[],
+  ): Map<string, Map<number, Uint8Array>> {
+    const out = new Map<string, Map<number, Uint8Array>>();
+    if (docIds.length === 0) return out;
+    // Chunk below SQLite's bind-parameter limit (999) to avoid N+1 per-row blob queries.
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < docIds.length; i += CHUNK_SIZE) {
+      const chunk = docIds.slice(i, i + CHUNK_SIZE);
+      const rows = (
+        chunk.length === 1
+          ? this.prepareCached(
+              targetDb,
+              `SELECT docId, slot, data FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
+            ).all(tableName, chunk[0]!)
+          : targetDb
+              .prepare(
+                `SELECT docId, slot, data FROM "_doc_blobs" WHERE tableName = ? AND docId IN (${chunk.map(() => '?').join(', ')})`,
+              )
+              .all(tableName, ...chunk)
+      ) as Array<{ docId: string; slot: number; data: Uint8Array }>;
+      for (const r of rows) {
+        let docMap = out.get(r.docId);
+        if (!docMap) {
+          docMap = new Map();
+          out.set(r.docId, docMap);
+        }
+        docMap.set(Number(r.slot), r.data);
+      }
+    }
+    return out;
+  }
+
   private hydrateUserRow(
     targetDb: DatabaseSync,
     tableName: string,
@@ -1373,14 +1430,14 @@ export class StatecraftSqliteEngine {
       _creationTime: number;
       docJson: string;
     },
+    preloadedBlobMap?: Map<number, Uint8Array> | null,
   ): Record<string, unknown> {
-    let blobMap: Map<number, Uint8Array> | null = null;
-    if (raw.docJson.includes('"$blob"')) {
-      const rows = targetDb
-        .prepare(
-          `SELECT slot, data FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
-        )
-        .all(tableName, raw._id) as Array<{ slot: number; data: Uint8Array }>;
+    let blobMap: Map<number, Uint8Array> | null = preloadedBlobMap ?? null;
+    if (preloadedBlobMap === undefined && raw.docJson.includes('"$blob"')) {
+      const rows = this.prepareCached(
+        targetDb,
+        `SELECT slot, data FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
+      ).all(tableName, raw._id) as Array<{ slot: number; data: Uint8Array }>;
       blobMap = new Map();
       for (const r of rows) {
         blobMap.set(Number(r.slot), r.data);
@@ -1489,20 +1546,20 @@ export class StatecraftSqliteEngine {
         info.name === '_storage'
           ? '_id, _creationTime, sha256, size, contentType'
           : '_id, _creationTime, name, argsJson, scheduledTime, completedTime, stateKind, errorText';
-      const row = targetDb
-        .prepare(`SELECT ${cols} FROM ${qTable} WHERE _id = ?`)
-        .get(rawId) as Record<string, unknown> | undefined;
+      const row = this.prepareCached(
+        targetDb,
+        `SELECT ${cols} FROM ${qTable} WHERE _id = ?`,
+      ).get(rawId) as Record<string, unknown> | undefined;
       if (readSet) {
         readSet.docs.add(`${info.name}:${rawId}`);
       }
       return row ? this.hydrateSystemRow(info.name, row) : null;
     }
 
-    const row = targetDb
-      .prepare(
-        `SELECT _id, _creationTime, json(doc) AS docJson FROM ${qTable} WHERE _id = ?`,
-      )
-      .get(rawId) as
+    const row = this.prepareCached(
+      targetDb,
+      `SELECT _id, _creationTime, json(doc) AS docJson FROM ${qTable} WHERE _id = ?`,
+    ).get(rawId) as
       | { _id: string; _creationTime: number; docJson: string }
       | undefined;
 
@@ -1818,14 +1875,15 @@ export class StatecraftSqliteEngine {
         Number.isFinite(sqlLimit) &&
         filterPredicates.length === 0;
       if (canPushLimitToSql) {
-        sql += ` LIMIT ${Math.max(0, Math.floor(sqlLimit))}`;
+        sql += ` LIMIT ?`;
+        sqlParams.push(Math.max(0, Math.floor(sqlLimit)));
       }
 
       const compiledAsts = filterPredicates.map((fn) =>
         fn(createFilterBuilder()),
       );
 
-      const stmt = targetDb.prepare(sql);
+      const stmt = this.prepareCached(targetDb, sql);
       const out: Record<string, unknown>[] = [];
 
       if (
@@ -1852,6 +1910,18 @@ export class StatecraftSqliteEngine {
       }
 
       const rawRows = stmt.all(...sqlParams) as Array<Record<string, unknown>>;
+      let preloadedBlobs: Map<string, Map<number, Uint8Array>> | undefined;
+      if (!info.isSystem && rawRows.length > 0) {
+        const blobDocIds: string[] = [];
+        for (const rawRow of rawRows) {
+          if ((rawRow as { docJson: string }).docJson.includes('"$blob"')) {
+            blobDocIds.push((rawRow as { _id: string })._id);
+          }
+        }
+        if (blobDocIds.length > 0) {
+          preloadedBlobs = this.loadBlobsForDocs(targetDb, info.name, blobDocIds);
+        }
+      }
       for (const rawRow of rawRows) {
         const doc = info.isSystem
           ? this.hydrateSystemRow(info.name, rawRow)
@@ -1859,6 +1929,9 @@ export class StatecraftSqliteEngine {
               targetDb,
               info.name,
               rawRow as { _id: string; _creationTime: number; docJson: string },
+              preloadedBlobs
+                ? (preloadedBlobs.get((rawRow as { _id: string })._id) ?? null)
+                : undefined,
             );
         if (
           compiledAsts.length === 0 ||
@@ -2198,14 +2271,14 @@ export class StatecraftSqliteEngine {
         }
         const targetDb = info.isEphemeral ? this.ephemeralDb : this.writerDb;
         if (info.isEphemeral) this.markEphemeralDirtyFn?.();
-        targetDb
-          .prepare(`DELETE FROM ${quoteSqlIdent(info.name)} WHERE _id = ?`)
-          .run(rawId);
-        targetDb
-          .prepare(
-            `DELETE FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
-          )
-          .run(info.name, rawId);
+        this.prepareCached(
+          targetDb,
+          `DELETE FROM ${quoteSqlIdent(info.name)} WHERE _id = ?`,
+        ).run(rawId);
+        this.prepareCached(
+          targetDb,
+          `DELETE FROM "_doc_blobs" WHERE tableName = ? AND docId = ?`,
+        ).run(info.name, rawId);
         frame.writeSet.tables.add(info.name);
         frame.writeSet.docs.add(`${info.name}:${rawId}`);
         this.recordDocIndexKeys(info, existing, frame.writeSet);
@@ -2681,6 +2754,7 @@ export class StatecraftSqliteEngine {
       await this.scheduler.stopAsync();
       const release = await this.writerMutex.acquire();
       try {
+        this.stmtCaches.clear();
         try {
           this.writerDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
         } catch {

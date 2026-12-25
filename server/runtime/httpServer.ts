@@ -14,9 +14,6 @@ import {
 import type { UserIdentity } from './server.js';
 import {
   createEmptyReadSet,
-  createEmptyWriteSet,
-  mergeWriteSetInto,
-  readSetIntersectsWriteSet,
   type ReadSet,
   type StatecraftSqliteEngine,
   type WriteSet,
@@ -52,10 +49,16 @@ export interface HttpBackendServerOptions {
   onError?: (label: string, err: unknown) => void;
 }
 
+interface IndexedSub {
+  readonly client: ConnectedSyncClient;
+  readonly sub: ActiveWsSubscription;
+}
+
 interface ActiveWsSubscription {
   readonly id: number;
   readonly path: string;
   readonly args: Record<string, unknown>;
+  indexEntry: IndexedSub;
   readSet: ReadSet;
   lastPayloadJson: string | null;
 }
@@ -66,8 +69,27 @@ interface ConnectedSyncClient {
   sessionId: string | null;
   readonly subs: Map<number, ActiveWsSubscription>;
   opChain: Promise<void>;
-  pendingWriteSet: WriteSet | null;
+  readonly pendingSubIds: Set<number>;
+  pendingSessionCheck: boolean;
   drainingInvalidations: boolean;
+}
+
+function addToMapSet<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(value);
+}
+
+function removeFromMapSet<K, V>(map: Map<K, Set<V>>, key: K, value: V): void {
+  const set = map.get(key);
+  if (!set) return;
+  set.delete(value);
+  if (set.size === 0) {
+    map.delete(key);
+  }
 }
 
 function extractSessionIdFromIdentity(
@@ -162,6 +184,11 @@ export class StatecraftHttpBackend {
 
   private readonly wss: WebSocketServer;
   private readonly clients = new Set<ConnectedSyncClient>();
+  private readonly subsByTable = new Map<string, Set<IndexedSub>>();
+  private readonly subsByIndexKey = new Map<string, Set<IndexedSub>>();
+  private readonly subsByDoc = new Map<string, Set<IndexedSub>>();
+  private readonly wildcardSubs = new Set<IndexedSub>();
+  private readonly clientsBySessionId = new Map<string, Set<ConnectedSyncClient>>();
   private readonly unsubscribeEngineCommit: () => void;
 
   constructor(opts: HttpBackendServerOptions) {
@@ -620,6 +647,82 @@ export class StatecraftHttpBackend {
     client.opChain = client.opChain.then(run, run);
   }
 
+  private indexSub(sub: ActiveWsSubscription): void {
+    const entry = sub.indexEntry;
+    for (const table of sub.readSet.tables) {
+      if (table === '*') {
+        this.wildcardSubs.add(entry);
+      } else {
+        addToMapSet(this.subsByTable, table, entry);
+      }
+    }
+    for (const key of sub.readSet.indexKeys) {
+      addToMapSet(this.subsByIndexKey, key, entry);
+    }
+    for (const docKey of sub.readSet.docs) {
+      addToMapSet(this.subsByDoc, docKey, entry);
+    }
+  }
+
+  private unindexSub(sub: ActiveWsSubscription): void {
+    const entry = sub.indexEntry;
+    for (const table of sub.readSet.tables) {
+      if (table === '*') {
+        this.wildcardSubs.delete(entry);
+      } else {
+        removeFromMapSet(this.subsByTable, table, entry);
+      }
+    }
+    for (const key of sub.readSet.indexKeys) {
+      removeFromMapSet(this.subsByIndexKey, key, entry);
+    }
+    for (const docKey of sub.readSet.docs) {
+      removeFromMapSet(this.subsByDoc, docKey, entry);
+    }
+  }
+
+  private setClientSessionId(
+    client: ConnectedSyncClient,
+    nextSessionId: string | null,
+  ): void {
+    if (client.sessionId === nextSessionId) return;
+    if (client.sessionId !== null) {
+      removeFromMapSet(this.clientsBySessionId, client.sessionId, client);
+    }
+    client.sessionId = nextSessionId;
+    if (nextSessionId !== null && this.clients.has(client)) {
+      addToMapSet(this.clientsBySessionId, nextSessionId, client);
+    }
+  }
+
+  private cleanupClient(client: ConnectedSyncClient): void {
+    this.clients.delete(client);
+    this.setClientSessionId(client, null);
+    for (const sub of client.subs.values()) {
+      this.unindexSub(sub);
+    }
+    client.subs.clear();
+    client.pendingSubIds.clear();
+    client.pendingSessionCheck = false;
+  }
+
+  /** Diagnostic snapshot of inverted index sizes (primarily for unit tests). */
+  getSubscriptionIndexStats(): {
+    tables: number;
+    indexKeys: number;
+    docs: number;
+    wildcards: number;
+    sessions: number;
+  } {
+    return {
+      tables: this.subsByTable.size,
+      indexKeys: this.subsByIndexKey.size,
+      docs: this.subsByDoc.size,
+      wildcards: this.wildcardSubs.size,
+      sessions: this.clientsBySessionId.size,
+    };
+  }
+
   private handleWsConnection(ws: WebSocket): void {
     const client: ConnectedSyncClient = {
       ws,
@@ -627,23 +730,38 @@ export class StatecraftHttpBackend {
       sessionId: null,
       subs: new Map(),
       opChain: Promise.resolve(),
-      pendingWriteSet: null,
+      pendingSubIds: new Set(),
+      pendingSessionCheck: false,
       drainingInvalidations: false,
     };
     this.clients.add(client);
 
     ws.on('message', (data: RawData) => {
-      this.enqueueClientOp(client, () => this.handleWsMessage(client, data));
+      let msg: Record<string, unknown>;
+      try {
+        const str =
+          typeof data === 'string'
+            ? data
+            : Buffer.isBuffer(data)
+              ? data.toString('utf8')
+              : Array.isArray(data)
+                ? Buffer.concat(data).toString('utf8')
+                : Buffer.from(data as ArrayBuffer).toString('utf8');
+        msg = JSON.parse(str);
+      } catch {
+        return;
+      }
+      if (msg.type === 'ping') {
+        this.sendWsJson(client.ws, { type: 'pong' });
+        return;
+      }
+      this.enqueueClientOp(client, () => this.handleWsMessage(client, msg));
     });
     ws.on('close', () => {
-      this.clients.delete(client);
-      client.subs.clear();
-      client.pendingWriteSet = null;
+      this.cleanupClient(client);
     });
     ws.on('error', () => {
-      this.clients.delete(client);
-      client.subs.clear();
-      client.pendingWriteSet = null;
+      this.cleanupClient(client);
     });
   }
 
@@ -670,7 +788,11 @@ export class StatecraftHttpBackend {
         sub.args,
         { identity: client.identity, readSet },
       );
+      this.unindexSub(sub);
       sub.readSet = readSet;
+      if (this.clients.has(client) && client.subs.get(sub.id) === sub) {
+        this.indexSub(sub);
+      }
       const wireVal = backendToJson(value);
       const frame = {
         id: sub.id,
@@ -693,7 +815,11 @@ export class StatecraftHttpBackend {
       ) {
         readSet.tables.add('*');
       }
+      this.unindexSub(sub);
       sub.readSet = readSet;
+      if (this.clients.has(client) && client.subs.get(sub.id) === sub) {
+        this.indexSub(sub);
+      }
       const errInfo = serializeErrorPayload(err);
       const frame = {
         id: sub.id,
@@ -710,21 +836,8 @@ export class StatecraftHttpBackend {
 
   private async handleWsMessage(
     client: ConnectedSyncClient,
-    raw: RawData,
+    msg: Record<string, unknown>,
   ): Promise<void> {
-    let msg: Record<string, unknown>;
-    try {
-      const str =
-        typeof raw === 'string'
-          ? raw
-          : Buffer.isBuffer(raw)
-            ? raw.toString('utf8')
-            : Buffer.from(raw as ArrayBuffer).toString('utf8');
-      msg = JSON.parse(str);
-    } catch {
-      return;
-    }
-
     switch (msg.type) {
       case 'ping': {
         this.sendWsJson(client.ws, { type: 'pong' });
@@ -734,15 +847,17 @@ export class StatecraftHttpBackend {
       case 'auth': {
         const token = typeof msg.token === 'string' && msg.token ? msg.token : null;
         const reqId = typeof msg.reqId === 'number' ? msg.reqId : undefined;
+        const prevSubject = client.identity?.subject ?? null;
+        const prevSessionId = client.sessionId;
         if (!token) {
           client.identity = null;
-          client.sessionId = null;
+          this.setClientSessionId(client, null);
           this.sendWsJson(client.ws, { type: 'authAck', ok: true, reqId });
         } else {
           const id = await this.verifyJwt(token);
           if (!id) {
             client.identity = null;
-            client.sessionId = null;
+            this.setClientSessionId(client, null);
             this.sendWsJson(client.ws, {
               type: 'authError',
               reason: 'token_expired',
@@ -751,8 +866,17 @@ export class StatecraftHttpBackend {
             return;
           }
           client.identity = id;
-          client.sessionId = extractSessionIdFromIdentity(id);
+          this.setClientSessionId(client, extractSessionIdFromIdentity(id));
           this.sendWsJson(client.ws, { type: 'authAck', ok: true, reqId });
+        }
+        const nextSubject = client.identity?.subject ?? null;
+        const nextSessionId = client.sessionId;
+        if (
+          prevSubject !== null &&
+          nextSubject === prevSubject &&
+          nextSessionId === prevSessionId
+        ) {
+          return;
         }
         // Re-evaluate all existing subscriptions under the new auth identity.
         const updates: Record<string, unknown>[] = [];
@@ -782,13 +906,19 @@ export class StatecraftHttpBackend {
           });
           return;
         }
+        const prev = client.subs.get(id);
+        if (prev) {
+          this.unindexSub(prev);
+        }
         const sub: ActiveWsSubscription = {
           id,
           path,
           args: decodedArgs,
+          indexEntry: null as unknown as IndexedSub,
           readSet: createEmptyReadSet(),
           lastPayloadJson: null,
         };
+        sub.indexEntry = { client, sub };
         client.subs.set(id, sub);
         const { frame } = await this.evaluateSub(client, sub);
         this.sendWsJson(client.ws, { type: 'batch', updates: [frame] });
@@ -797,7 +927,12 @@ export class StatecraftHttpBackend {
 
       case 'unsub': {
         const id = Number(msg.id);
-        client.subs.delete(id);
+        const existing = client.subs.get(id);
+        if (existing) {
+          this.unindexSub(existing);
+          client.subs.delete(id);
+          client.pendingSubIds.delete(id);
+        }
         return;
       }
 
@@ -807,21 +942,62 @@ export class StatecraftHttpBackend {
   }
 
   private scheduleInvalidations(writeSet: WriteSet): void {
-    for (const client of this.clients) {
-      if (client.ws.readyState !== WebSocket.OPEN) {
-        continue;
+    const touchedClients = new Set<ConnectedSyncClient>();
+    const markSubDirty = (entry: IndexedSub): void => {
+      if (entry.client.ws.readyState !== WebSocket.OPEN) return;
+      entry.client.pendingSubIds.add(entry.sub.id);
+      touchedClients.add(entry.client);
+    };
+
+    for (const table of writeSet.tables) {
+      const subs = this.subsByTable.get(table);
+      if (subs) {
+        for (const entry of subs) markSubDirty(entry);
       }
-      const touchesClientSession =
-        client.sessionId !== null &&
-        (writeSet.docs.has(`authSessions:${client.sessionId}`) ||
-          writeSet.tables.has('authSessions'));
-      if (client.subs.size === 0 && !touchesClientSession) {
-        continue;
+    }
+
+    for (const key of writeSet.indexKeys) {
+      const subs = this.subsByIndexKey.get(key);
+      if (subs) {
+        for (const entry of subs) markSubDirty(entry);
       }
-      if (!client.pendingWriteSet) {
-        client.pendingWriteSet = createEmptyWriteSet();
+    }
+
+    let sawAuthSessionDoc = false;
+    for (const docKey of writeSet.docs) {
+      const subs = this.subsByDoc.get(docKey);
+      if (subs) {
+        for (const entry of subs) markSubDirty(entry);
       }
-      mergeWriteSetInto(client.pendingWriteSet, writeSet);
+      if (docKey.startsWith('authSessions:')) {
+        sawAuthSessionDoc = true;
+        const sid = docKey.slice('authSessions:'.length);
+        const sessionClients = this.clientsBySessionId.get(sid);
+        if (sessionClients) {
+          for (const client of sessionClients) {
+            if (client.ws.readyState !== WebSocket.OPEN) continue;
+            client.pendingSessionCheck = true;
+            touchedClients.add(client);
+          }
+        }
+      }
+    }
+
+    if (writeSet.tables.has('authSessions') && !sawAuthSessionDoc) {
+      for (const sessionClients of this.clientsBySessionId.values()) {
+        for (const client of sessionClients) {
+          if (client.ws.readyState !== WebSocket.OPEN) continue;
+          client.pendingSessionCheck = true;
+          touchedClients.add(client);
+        }
+      }
+    }
+
+    if (this.wildcardSubs.size > 0) {
+      for (const entry of this.wildcardSubs) markSubDirty(entry);
+    }
+
+    for (const client of touchedClients) {
       if (!client.drainingInvalidations) {
         client.drainingInvalidations = true;
         this.enqueueClientOp(client, () => this.drainClientInvalidations(client));
@@ -834,22 +1010,20 @@ export class StatecraftHttpBackend {
   ): Promise<void> {
     try {
       while (
-        client.pendingWriteSet !== null &&
+        (client.pendingSessionCheck || client.pendingSubIds.size > 0) &&
         client.ws.readyState === WebSocket.OPEN
       ) {
-        const writeSet = client.pendingWriteSet;
-        client.pendingWriteSet = null;
+        const checkSession = client.pendingSessionCheck;
+        client.pendingSessionCheck = false;
+        const dirtySubIds = Array.from(client.pendingSubIds);
+        client.pendingSubIds.clear();
 
         // Immediately evict identity if this client's `authSessions` row was deleted or expired.
         let sessionRevoked = false;
-        if (
-          client.sessionId !== null &&
-          (writeSet.docs.has(`authSessions:${client.sessionId}`) ||
-            writeSet.tables.has('authSessions'))
-        ) {
+        if (checkSession && client.sessionId !== null) {
           if (!this.engine.isAuthSessionLive(client.sessionId)) {
             client.identity = null;
-            client.sessionId = null;
+            this.setClientSessionId(client, null);
             sessionRevoked = true;
             this.sendWsJson(client.ws, {
               type: 'authError',
@@ -860,18 +1034,19 @@ export class StatecraftHttpBackend {
 
         if (client.subs.size === 0) continue;
         const updates: Record<string, unknown>[] = [];
-        for (const sub of client.subs.values()) {
-          if (
-            !sessionRevoked &&
-            !readSetIntersectsWriteSet(sub.readSet, writeSet)
-          ) {
-            continue;
-          }
-          if (sessionRevoked) {
+        if (sessionRevoked) {
+          for (const sub of client.subs.values()) {
             sub.lastPayloadJson = null;
+            const res = await this.evaluateSub(client, sub);
+            if (res.changed) updates.push(res.frame);
           }
-          const res = await this.evaluateSub(client, sub);
-          if (res.changed) updates.push(res.frame);
+        } else {
+          for (const subId of dirtySubIds) {
+            const sub = client.subs.get(subId);
+            if (!sub) continue;
+            const res = await this.evaluateSub(client, sub);
+            if (res.changed) updates.push(res.frame);
+          }
         }
         if (updates.length > 0) {
           this.sendWsJson(client.ws, { type: 'batch', updates });
@@ -880,7 +1055,7 @@ export class StatecraftHttpBackend {
     } finally {
       client.drainingInvalidations = false;
       if (
-        client.pendingWriteSet !== null &&
+        (client.pendingSessionCheck || client.pendingSubIds.size > 0) &&
         client.ws.readyState === WebSocket.OPEN
       ) {
         client.drainingInvalidations = true;
@@ -916,6 +1091,11 @@ export class StatecraftHttpBackend {
       }
     }
     this.clients.clear();
+    this.subsByTable.clear();
+    this.subsByIndexKey.clear();
+    this.subsByDoc.clear();
+    this.wildcardSubs.clear();
+    this.clientsBySessionId.clear();
     this.wss.close();
   }
 }

@@ -437,7 +437,10 @@ export const _deleteConnectionsForUser = internalMutation({
       .withIndex('by_user', (q) => q.eq('userId', userId))
       .collect();
     for (const c of conns) await ctx.db.delete(c._id);
-    const states = await ctx.db.query('figmaOAuthStates').collect();
-    for (const s of states) if (s.userId === userId) await ctx.db.delete(s._id);
+    const states = await ctx.db
+      .query('figmaOAuthStates')
+      .withIndex('by_user', (q) => q.eq('userId', userId))
+      .collect();
+    for (const s of states) await ctx.db.delete(s._id);
   },
 });

@@ -70,29 +70,59 @@ test('with no installation anywhere, there is no credential', async () => {
 });
 
 /** A stand-in for a Backend query context over the users and installations tables. */
-function fakeQueryCtx(users: string[], installs: ReturnType<typeof install>[]) {
+function fakeQueryCtx(
+  users: string[],
+  installs: Array<ReturnType<typeof install> & { accountLoginLower?: string }>,
+) {
   return {
     db: {
       get: async (id: string) => (users.includes(id) ? { _id: id } : null),
       query: (table: string) => {
         assert.equal(table, 'githubInstallations');
-        return { collect: async () => installs };
+        return {
+          withIndex: (
+            indexName: string,
+            cb: (q: { eq: (field: string, val: unknown) => unknown }) => unknown,
+          ) => {
+            assert.equal(indexName, 'by_account_login_lower');
+            let target: unknown;
+            cb({
+              eq: (field: string, val: unknown) => {
+                assert.equal(field, 'accountLoginLower');
+                target = val;
+                return {};
+              },
+            });
+            return {
+              collect: async () =>
+                installs.filter((row) => row.accountLoginLower === target),
+            };
+          },
+          collect: async () => installs,
+        };
       },
     },
   } as unknown as QueryCtx;
 }
 
 test('a server installation is found for any member, but not for the installer or a stranger', async () => {
-  const installs = [install(ADMIN, 'Acme', 7), install(ADMIN, 'other', 8)];
+  // Covers both legacy rows (no accountLoginLower) and normalized rows.
+  const installs = [
+    install(ADMIN, 'Acme', 7),
+    { ...install(ADMIN, 'OtherOrg', 8), accountLoginLower: 'otherorg' },
+  ];
   const ctx = fakeQueryCtx([ME, ADMIN], installs);
   assert.equal((await findServerInstallationForOwner(ctx, ME, 'acme'))?.installationId, 7);
+  assert.equal((await findServerInstallationForOwner(ctx, ME, 'OTHERORG'))?.installationId, 8);
   assert.equal(await findServerInstallationForOwner(ctx, ME, 'nobody'), null);
   assert.equal(await findServerInstallationForOwner(ctx, ADMIN, 'acme'), null);
   assert.equal(await findServerInstallationForOwner(ctx, 'users:gone' as Id<'users'>, 'acme'), null);
 });
 
 test('a suspended server installation is not used', async () => {
-  const ctx = fakeQueryCtx([ME, ADMIN], [install(ADMIN, 'acme', 7, Date.now())]);
+  const ctx = fakeQueryCtx([ME, ADMIN], [
+    { ...install(ADMIN, 'acme', 7, Date.now()), accountLoginLower: 'acme' },
+  ]);
   assert.equal(await findServerInstallationForOwner(ctx, ME, 'acme'), null);
 });
 

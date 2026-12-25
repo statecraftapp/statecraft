@@ -232,10 +232,12 @@ async function applyInstallationEvent(ctx: MutationCtx, payload: WebhookEnvelope
         q.eq('userId', userId).eq('installationId', installationId),
       )
       .unique();
+    const accountLoginLower = accountLogin.toLowerCase();
     if (existing) {
       // Re-install: refresh metadata, invalidate cache.
       await ctx.db.patch(existing._id, {
         accountLogin,
+        accountLoginLower,
         accountType,
         accountId,
         repositorySelection,
@@ -249,6 +251,7 @@ async function applyInstallationEvent(ctx: MutationCtx, payload: WebhookEnvelope
         userId,
         installationId,
         accountLogin,
+        accountLoginLower,
         accountType,
         accountId,
         repositorySelection,

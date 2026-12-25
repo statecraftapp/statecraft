@@ -303,9 +303,12 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
   // invitedBy field is non-optional so we can't null it out — delete the
   // rows. Accepted invites carry no operational state beyond the audit
   // trail, so dropping them is acceptable.
-  const sentInvites = await ctx.db.query('workspaceInvites').collect();
+  const sentInvites = await ctx.db
+    .query('workspaceInvites')
+    .withIndex('by_invited_by', (q) => q.eq('invitedBy', userId))
+    .collect();
   for (const inv of sentInvites) {
-    if (inv.invitedBy === userId) await ctx.db.delete(inv._id);
+    await ctx.db.delete(inv._id);
   }
 
   // Per-user tables — straightforward.
@@ -332,13 +335,19 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
   for (const n of notifs) await ctx.db.delete(n._id);
 
   // Ephemeral: attendance + presence rows the user left behind.
-  const attendanceRows = await ctx.db.query('attendance').collect();
+  const attendanceRows = await ctx.db
+    .query('attendance')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect();
   for (const row of attendanceRows) {
-    if (row.userId === userId) await ctx.db.delete(row._id);
+    await ctx.db.delete(row._id);
   }
-  const presenceRows = await ctx.db.query('presence').collect();
+  const presenceRows = await ctx.db
+    .query('presence')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect();
   for (const row of presenceRows) {
-    if (row.userId === userId) await ctx.db.delete(row._id);
+    await ctx.db.delete(row._id);
   }
 
   // GitHub App installations the user owns. Drop the cached short-lived
@@ -360,9 +369,12 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     for (const t of tokens) await ctx.db.delete(t._id);
     await ctx.db.delete(install._id);
   }
-  const oauthStates = await ctx.db.query('githubUserOAuthStates').collect();
+  const oauthStates = await ctx.db
+    .query('githubUserOAuthStates')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect();
   for (const s of oauthStates) {
-    if (s.userId === userId) await ctx.db.delete(s._id);
+    await ctx.db.delete(s._id);
   }
 
   // Figma account connection + any pending Figma OAuth state rows.
@@ -371,9 +383,12 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
     .withIndex('by_user', (q) => q.eq('userId', userId))
     .collect();
   for (const c of figmaConns) await ctx.db.delete(c._id);
-  const figmaStates = await ctx.db.query('figmaOAuthStates').collect();
+  const figmaStates = await ctx.db
+    .query('figmaOAuthStates')
+    .withIndex('by_user', (q) => q.eq('userId', userId))
+    .collect();
   for (const s of figmaStates) {
-    if (s.userId === userId) await ctx.db.delete(s._id);
+    await ctx.db.delete(s._id);
   }
 
   // Auth cleanup: accounts + verification codes tied to them, sessions +
@@ -403,12 +418,12 @@ export async function deleteUserAndData(ctx: MutationCtx, user: Doc<'users'>): P
       .withIndex('sessionId', (q) => q.eq('sessionId', sess._id))
       .collect();
     for (const r of refresh) await ctx.db.delete(r._id);
-    // authVerifiers has an optional sessionId with no dedicated index —
-    // scan and match. Verifiers are PKCE scratch space with short TTL;
-    // leftover orphans from other users would be a different code path.
-    const verifiers = await ctx.db.query('authVerifiers').collect();
+    const verifiers = await ctx.db
+      .query('authVerifiers')
+      .withIndex('sessionId', (q) => q.eq('sessionId', sess._id))
+      .collect();
     for (const vfr of verifiers) {
-      if (vfr.sessionId === sess._id) await ctx.db.delete(vfr._id);
+      await ctx.db.delete(vfr._id);
     }
     await ctx.db.delete(sess._id);
   }

@@ -174,10 +174,20 @@ export async function findServerInstallationForOwner(
 ): Promise<Doc<'githubInstallations'> | null> {
   if (!(await ctx.db.get(userId))) return null;
   const owner = accountLogin.toLowerCase();
-  // One row per installation per installer, so the table stays small.
-  const rows = await ctx.db.query('githubInstallations').collect();
+  const indexedRows = await ctx.db
+    .query('githubInstallations')
+    .withIndex('by_account_login_lower', (q) => q.eq('accountLoginLower', owner))
+    .collect();
+  const match = indexedRows.find((r) => r.userId !== userId && r.suspendedAt == null);
+  if (match) return match;
+  // Back-compat for rows written before `accountLoginLower` was populated:
+  // only visits rows where `accountLoginLower` is unset.
+  const legacyRows = await ctx.db
+    .query('githubInstallations')
+    .withIndex('by_account_login_lower', (q) => q.eq('accountLoginLower', undefined))
+    .collect();
   return (
-    rows.find(
+    legacyRows.find(
       (r) => r.userId !== userId && r.suspendedAt == null && r.accountLogin.toLowerCase() === owner,
     ) ?? null
   );

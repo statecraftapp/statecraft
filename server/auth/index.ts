@@ -87,7 +87,9 @@ export const authTables = {
     codeVerifier: v.optional(v.string()),
     redirectTo: v.optional(v.string()),
     expirationTime: v.optional(v.number()),
-  }).index('signature', ['signature']),
+  })
+    .index('signature', ['signature'])
+    .index('sessionId', ['sessionId']),
 
   authRateLimits: defineTable({
     identifier: v.string(),

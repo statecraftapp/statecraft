@@ -64,7 +64,8 @@ export default defineSchema({
   })
     .index('by_token', ['token'])
     .index('by_email', ['email'])
-    .index('by_workspace', ['workspaceId']),
+    .index('by_workspace', ['workspaceId'])
+    .index('by_invited_by', ['invitedBy']),
 
   // The reusable team join links, as distinct from the single-use per-email
   // `workspaceInvites` row above. At most one row per (workspace, role): a
@@ -944,7 +945,8 @@ export default defineSchema({
   })
     .index('by_project', ['projectId'])
     .index('by_session', ['sessionId'])
-    .index('by_project_session', ['projectId', 'sessionId']),
+    .index('by_project_session', ['projectId', 'sessionId'])
+    .index('by_user', ['userId']),
 
   // Workspace-scoped daemon presence. Mirrors `attendance` but keyed by
   // workspaceId, so the "Synced" indicator on workspace-level surfaces
@@ -1136,7 +1138,8 @@ export default defineSchema({
   })
     .index('by_project', ['projectId'])
     .index('by_session', ['sessionId'])
-    .index('by_project_session', ['projectId', 'sessionId']),
+    .index('by_project_session', ['projectId', 'sessionId'])
+    .index('by_user', ['userId']),
 
   // ── Runs ─────────────────────────────────────────────────────────────
   // Every agent run, one arm per kind, discriminated on `kind`. Arms live in
@@ -1257,6 +1260,9 @@ export default defineSchema({
     userId: v.id('users'),
     installationId: v.number(),
     accountLogin: v.string(),
+    // Lowercased copy of `accountLogin` for case-insensitive indexed lookup in
+    // `findServerInstallationForOwner`. Optional for back-compat with existing rows.
+    accountLoginLower: v.optional(v.string()),
     accountType: v.union(v.literal('User'), v.literal('Organization')),
     accountId: v.number(),
     repositorySelection: v.union(v.literal('all'), v.literal('selected')),
@@ -1279,7 +1285,8 @@ export default defineSchema({
   })
     .index('by_user', ['userId'])
     .index('by_installation', ['installationId'])
-    .index('by_user_installation', ['userId', 'installationId']),
+    .index('by_user_installation', ['userId', 'installationId'])
+    .index('by_account_login_lower', ['accountLoginLower']),
 
   // Cached installation access tokens. GitHub installation tokens expire in
   // 1 hour; we reuse them across runs that fall inside the window to avoid a
@@ -1329,7 +1336,9 @@ export default defineSchema({
     // callback, which persists a credential.
     provider: v.optional(v.union(v.literal('github'), v.literal('gitlab'))),
     createdAt: v.number(),
-  }).index('by_state', ['state']),
+  })
+    .index('by_state', ['state'])
+    .index('by_user', ['userId']),
 
 
 
@@ -1449,7 +1458,9 @@ export default defineSchema({
     userId: v.id('users'),
     redirectTo: v.string(),
     createdAt: v.number(),
-  }).index('by_state', ['state']),
+  })
+    .index('by_state', ['state'])
+    .index('by_user', ['userId']),
 
   // Requests that send a git access token to a git host, waiting for the
   // worker to run them (`backend/gitHostRequests.ts`). Backend cannot look up a
