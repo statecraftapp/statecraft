@@ -177,10 +177,14 @@ export const status = query({
     const userId = await auth.getUserId(ctx);
     if (!userId || !(await isServerAdmin(ctx, userId))) return null;
     const row = await singleton(ctx);
-    const set = Object.fromEntries(SETTINGS.map((name) => [name, Boolean(env(name))])) as Record<
-      (typeof SETTINGS)[number],
-      boolean
-    >;
+    const set = Object.fromEntries(
+      SETTINGS.map((name) => [
+        name,
+        name === 'STATECRAFT_BLOCK_PRIVATE_HOSTS' || name === 'STATECRAFT_ALLOW_PRIVATE_HOSTS'
+          ? env(name) === 'true'
+          : Boolean(env(name)),
+      ]),
+    ) as Record<(typeof SETTINGS)[number], boolean>;
     const listed = adminEmails();
     return {
       editorUrl: env('APP_URL') ?? null,

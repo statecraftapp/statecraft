@@ -481,7 +481,7 @@ export function makeDsTools(ctx: DsToolContext) {
         .enum(['none', 'emotion', 'antd-cssinjs', 'griffel', 'styled-components', 'styletron'])
         .optional()
         .describe(
-          'Runtime CSS-in-JS engine the DS injects styles via. Distinct from cssEngine (which is for build-time compilers like vanilla-extract). See the analyze prompt\'s "Runtime CSS-in-JS (styleCache)" section for the package→kind signal map. If unsure, set anyway — try_build will hard-fail with the exact YAML snippet if wrong.',
+          'Runtime CSS-in-JS engine the DS injects styles via. Distinct from cssEngine (which is for build-time compilers like vanilla-extract). See the analyze prompt\'s "Runtime CSS-in-JS (styleCache)" section for the package→kind signal map. When in doubt, leave it unset — the preview renders the same either way.',
         ),
       tokens: z
         .record(z.string(), z.record(z.string(), z.string()))
@@ -594,7 +594,7 @@ export function makeDsTools(ctx: DsToolContext) {
   const tryBuild = betaZodTool({
     name: 'try_build',
     description:
-      "Run the real bundler with the current proposedConfig via `statecraft publish --build-only`. Returns { ok, phase, classifiedError?, hint?, bytes?, bundleExports?, warnings? }. Slow — minutes per call (install + bundle, no upload). Use it to verify your config when you think you have enough; on failure, read the hint, adjust proposedConfig, try again. Hard cap: 5 attempts per run.",
+      "Run the real bundler with the current proposedConfig via `statecraft design-system publish --build-only`. Returns { ok, phase, classifiedError?, hint?, bytes?, bundleExports?, warnings? }. Slow — minutes per call (install + bundle, no upload). Use it to verify your config when you think you have enough; on failure, read the hint, adjust proposedConfig, try again. Hard cap: 5 attempts per run.",
     inputSchema: z.object({}),
     run: async () => {
       if (ctx.buildAttemptCount.current >= MAX_TRY_BUILD_ATTEMPTS) {
@@ -717,9 +717,12 @@ export function makeDsTools(ctx: DsToolContext) {
       const runtimeCssInJs =
         ctx.proposedConfig.styleCache !== undefined &&
         ctx.proposedConfig.styleCache !== 'none';
+      const cssFixHint = ctx.proposedConfig.bundler
+        ? "list the app's global stylesheet(s) (including any Tailwind CSS entry) in `styles` and set `classScanner` if using Tailwind/UnoCSS/Panda, or add a `frameSource` that imports the stylesheet and mounts any provider/injector the app uses."
+        : "for Tailwind, check tailwindMode + tailwindGlobalsCss (+ tailwindContent if classes are being purged); otherwise add a `frameSource` that imports the global stylesheet (e.g. `import './src/styles/globals.css'`) and mounts any provider/injector the app uses.";
       const cssWarning =
         outcome.attempt.ok && cssBytes === 0 && !runtimeCssInJs
-          ? "Build succeeded but emitted 0 KB of CSS — components will most likely render UNSTYLED on the canvas. The styling context the entry barrel relies on (a global stylesheet, CSS reset, or theme provider) never entered the bundle. Fix it: for Tailwind, check tailwindMode + tailwindGlobalsCss (+ tailwindContent if classes are being purged); otherwise add a `frameSource` that imports the global stylesheet (e.g. `import './src/styles/globals.css'`) and mounts any provider/injector the app uses. Then re-run try_build and confirm CSS bytes are non-zero. (If this DS injects all styles at runtime via CSS-in-JS, set styleCache and ignore this.)"
+          ? `Build succeeded but emitted 0 KB of CSS — components will most likely render UNSTYLED on the canvas. The styling context the entry barrel relies on (a global stylesheet, CSS reset, or theme provider) never entered the bundle. Fix it: ${cssFixHint} Then re-run try_build and confirm CSS bytes are non-zero. (If this DS injects all styles at runtime via CSS-in-JS, set styleCache and ignore this.)`
           : undefined;
 
       // Stash full per-component render results for the UI; surface only failures to the agent.

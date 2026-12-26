@@ -166,8 +166,8 @@ inside a sandboxed iframe.
   template makes the whole file compile as a template, and the frame throws.
   \`_status.md\` reports both. There is no place to declare a \`ref\` — write
   literal values into the markup; a state is a frame, not an app.
-- One root element inside \`<template>\`. (An inner \`<template #slot>\` is slot
-  syntax and is fine — it is not read as the SFC block.)
+- Vue 3 templates may have multiple top-level nodes. (An inner \`<template #slot>\`
+  is slot syntax and is fine — it is not read as the SFC block.)
 - Directives work normally: \`v-if\`, \`:prop\`, \`@click\`, \`{{ interpolation }}\`.
 - **A static attribute is a string and only a string.** Vue does not coerce
   \`count="3"\` for a \`Number\` prop — write \`:count="3"\`. Same for booleans and
@@ -342,7 +342,7 @@ changes the component's source file to match and opens a pull request.
 the editor opens a pull request, or writes into this working tree for a
 folder-imported system. Neither handoff ends the pending edit. Only
 \`component revert\` (one component) or
-\`statecraft design-system publish --clear-pending-edits\` (every pending
+\`statecraft design-system publish --manifest statecraft.yaml --clear-pending-edits\` (every pending
 edit in the design system) ends it. Use the flag only once the change has
 really landed. \`component list\` also says whether the workspace's preview
 includes each pending edit, and when that preview was built.
@@ -518,7 +518,7 @@ Restoring it brings them back. Other files in the folder stay.
   you want exposed in states into \`scope:\`. Then author
   \`components:\` (catalog with snippets, props, categories) so the
   editor's palette can render insertable entries. Each \`components:\`
-  entry needs a \`label\`, \`category\`, \`snippet\`, and optional
+  entry needs a \`label\`, \`tagName\`, \`category\`, \`snippet\`, and optional
   \`props\` schema we can't fabricate. Without \`components:\`, the
   editor's palette is empty and the user can't drag/insert anything in
   the canvas — half of Statecraft's value disappears.
@@ -578,7 +578,7 @@ Restoring it brings them back. Other files in the folder stay.
   - **To change local build settings, edit \`statecraft.yaml\`** (the
     \`install:\` / \`build:\` / \`tailwind.build:\` / \`cssEngine:\` / \`aliases:\`
     blocks) and save; the daemon rebuilds automatically.
-  - \`publish [--manifest <path>] [--slug <slug>] [--dry-run] [--build-only] [--clear-pending-edits]\`
+  - \`publish --manifest <path> [--slug <slug>] [--dry-run] [--build-only] [--clear-pending-edits]\`
     — one-shot build and upload (also used in CI with \`--token\` /
     \`STATECRAFT_TOKEN\`).
   - \`update <ws>/<slug> [--no-wait]\` — trigger a server-side update from
@@ -604,11 +604,12 @@ Restoring it brings them back. Other files in the folder stay.
 - \`statecraft export <ws>/<project> --repo <owner/name> [--as route|file] [--state <name>] [--wait]\`
   — hand off a project (or component edit) to a pull request in a repo
   (or into the local working tree for a folder-imported design system).
-- \`statecraft propose <ws>/<project> --destination github-issue|markdown|linear|notion [--out <path>] [--wait]\`
+- \`statecraft propose <ws>/<project> --repo <owner/name> [--destination github-issue|markdown|linear|notion] [--out <path>] [--wait]\`
   — generate a structured specification from a project and publish or
-  write it out.
-- \`statecraft pr-review <pr-url-or-number>\` — generate visual flow
-  previews for a pull request from this machine.
+  write it out (defaults to \`github-issue\`).
+- \`statecraft pr-review --base <branch-or-sha> [--pr <number>] [--wait]\`
+  — generate visual flow previews for the current branch diff from this
+  machine.
 
 **Sync, local server, MCP & auth:**
 
@@ -638,11 +639,12 @@ Restoring it brings them back. Other files in the folder stay.
   — manage and inspect stored auth. \`login https://editor.example.com\`
   signs in to that team server and saves it; with no address, \`login\`
   signs in to the saved server. \`login\` opens a browser to sign in (the
-  only path that works for Google / GitHub accounts). With \`--no-browser\`
-  or no TTY it falls back to email + password (\`--email <addr>\` and
-  \`STATECRAFT_PASSWORD\`); that's the form to use when driving the CLI
-  from a script or an agent. Accounts are created in the browser, not
-  from the CLI.
+  only path that works for Google / GitHub accounts); \`--no-browser\`
+  prints the sign-in URL instead of launching a browser. With no TTY (and
+  without \`--no-browser\`), \`login\` falls back to email + password
+  (\`--email <addr>\` and \`STATECRAFT_PASSWORD\`); that's the form to use
+  when driving the CLI from a script or an agent. Accounts are created in
+  the browser, not from the CLI.
 - \`statecraft tokens create | list | revoke\` — manage workspace API
   tokens (for CI publish and PR review workflows).
 

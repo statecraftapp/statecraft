@@ -6,8 +6,7 @@ name: extension-release
 #
 # Chrome is UNLISTED (in the store, installable by link, not searchable) and
 # Firefox is LISTED on AMO. Both are store-hosted, so users get automatic
-# updates and neither needs developer mode — which is what unblocks deleting the
-# server-side Chromium capture path.
+# updates and neither needs developer mode.
 #
 # Visibility is a per-store dashboard setting that persists across API
 # publishes; this workflow never touches it.
@@ -75,6 +74,9 @@ jobs:
       - name: Build (release) and package
         # --release refuses to bake a non-prod Backend/editor URL into a store
         # build, and pins the Backend host permission. See build.mjs.
+        env:
+          STATECRAFT_BACKEND_URL: ${{ vars.STATECRAFT_BACKEND_URL }}
+          STATECRAFT_SITE_URL: ${{ vars.STATECRAFT_SITE_URL }}
         run: node build.mjs --release --zip --source-zip
 
       - name: Check vendored build inputs are committed

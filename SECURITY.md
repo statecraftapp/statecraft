@@ -52,10 +52,10 @@ What limits it:
 ### Local mode
 
 In local (single-user) mode Statecraft trusts the local machine and the account
-that runs it. There is no password. Everything listens on `127.0.0.1`. Requests
-need a per-install secret, because any website can send requests to
-`127.0.0.1`. The editor's servers refuse unknown `Host` headers, which stops
-DNS rebinding.
+that runs it. There is no password. Everything listens on loopback
+(`127.0.0.1` / `::1`). Requests need a per-install secret, because any website
+can send requests to `127.0.0.1`. The editor's servers refuse unknown `Host`
+headers, which stops DNS rebinding.
 
 Data and secrets are in `~/.statecraft/local/`. Anyone who can read your files
 as you can read them.

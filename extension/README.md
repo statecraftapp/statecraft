@@ -143,12 +143,20 @@ git tag extension-v0.2.0 && git push origin extension-v0.2.0
 ```
 
 `.github/workflows/extension-release.yml` then typechecks, builds with
-`--release`, packages, and uploads to both stores. Store visibility is a
+`--release` (using the `STATECRAFT_BACKEND_URL` and `STATECRAFT_SITE_URL`
+repository variables), packages, and uploads to AMO automatically; Chrome
+uploads are manual by default (the workflow opens a reminder issue with the zip
+attached unless the `CWS_*` secrets are configured). Store visibility is a
 dashboard setting and is never touched by CI. `workflow_dispatch` runs
-everything up to (and excluding) the two upload steps, as a dry run.
+everything up to (and excluding) the upload steps, as a dry run.
 
-Locally, `node build.mjs --release --zip --source-zip` produces the exact
-artifacts CI uploads, in `dist/`.
+Locally, the following produces the exact artifacts CI uploads, in `dist/`:
+
+```sh
+STATECRAFT_BACKEND_URL=https://editor.statecraft.example.com \
+STATECRAFT_SITE_URL=https://editor.statecraft.example.com \
+node build.mjs --release --zip --source-zip
+```
 
 ### Why `vendor/` exists
 

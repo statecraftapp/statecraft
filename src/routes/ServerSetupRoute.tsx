@@ -672,7 +672,8 @@ function GithubAppSection({ status, editor }: { status: Status; editor: string }
               </TextLink>
               , or under your organisation&apos;s settings. Use these URLs:
             </Step>
-            <CopyField size="sm" label="Callback URL and setup URL" value={`${editor}/api/github/oauth-callback`} />
+            <CopyField size="sm" label="Callback URL" value={`${editor}/api/github/oauth-callback`} />
+            <CopyField size="sm" label="Setup URL" value={`${editor}/account/github-installed`} />
             <CopyField size="sm" label="Webhook URL" value={`${editor}/api/github/webhook`} />
             <Step>
               Give it these repository permissions: Contents, Pull requests and Issues set to read and write, and
@@ -734,7 +735,9 @@ function BuildRunnerSummary({ status }: { status: Status }) {
       <span>
         {caps.length > 0
           ? `Active prlimit caps: ${caps.join(', ')}.`
-          : 'No per-build prlimit caps configured. Set STATECRAFT_BUILD_MAX_* or use deploy/docker-compose.runner.yml to add resource ceilings.'}
+          : external
+            ? 'Per-build prlimit caps are configured on the external runner container (deploy/docker-compose.runner.yml sets default caps and Docker cgroup ceilings).'
+            : 'No per-build prlimit caps configured. Set STATECRAFT_BUILD_MAX_* or use deploy/docker-compose.runner.yml to add resource ceilings.'}
       </span>
     </Stack>
   );
@@ -791,9 +794,9 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
         {gitlab.missing.length === 0 ? null : (
           <HowTo>
             <Step>
-              Create an application in GitLab under User settings &gt; Applications with this redirect URI. Then set
-              its ID and secret, and restart the server. For a GitLab other than gitlab.com, also set GITLAB_URL to
-              its address.
+              Create an application in GitLab under User settings &gt; Applications with this redirect URI and scopes
+              read_api and read_repository (plus api if you want merge requests / handoffs). Then set its ID and
+              secret, and restart the server. For a GitLab other than gitlab.com, also set GITLAB_URL to its address.
             </Step>
             <CopyField size="sm" label="Redirect URI" value={`${editor}/api/gitlab/oauth-callback`} />
             <SettingList status={status} names={['GITLAB_OAUTH_CLIENT_ID', 'GITLAB_OAUTH_CLIENT_SECRET']} />
@@ -808,7 +811,8 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
               <TextLink href="https://www.figma.com/developers/apps" target="_blank" rel="noreferrer">
                 figma.com/developers/apps
               </TextLink>{' '}
-              with this callback URL. Then set its client ID and secret, and restart the server.
+              with this callback URL and scopes current_user:read, file_content:read, and file_metadata:read. Then set
+              its client ID and secret, and restart the server.
             </Step>
             <CopyField size="sm" label="Callback URL" value={`${editor}/api/figma/oauth-callback`} />
             <SettingList status={status} names={['FIGMA_CLIENT_ID', 'FIGMA_CLIENT_SECRET']} />

@@ -33,7 +33,7 @@ published from its code.
      with `publish_local_design_system`.
 4. End the pending edit when the change is merged and published. Handing off
    does not end it. A CI job ends every pending edit in the design system
-   with `design-system publish --clear-pending-edits`. Or end 1 by hand with
+   with `design-system publish --manifest statecraft.yaml --clear-pending-edits`. Or end 1 by hand with
    `component revert`.
 
 `component list` shows which components have pending edits, and whether the

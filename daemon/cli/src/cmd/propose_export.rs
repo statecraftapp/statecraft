@@ -321,7 +321,7 @@ pub(crate) async fn cmd_propose(
 
 /// Printed after a component handoff starts. The run does not end the edit.
 pub(crate) const COMPONENT_HANDOFF_PENDING_NOTE: &str = "The pending edit stays until the change is published \
-     with `design-system publish --clear-pending-edits`, or you run `component revert`.";
+     with `design-system publish --manifest statecraft.yaml --clear-pending-edits`, or you run `component revert`.";
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn cmd_export(

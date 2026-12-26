@@ -199,7 +199,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
             No API tokens yet. Create one above, then use it in your CI workflow:
           </Text>
           <CodeBlock>
-{`- uses: statecraftapp/statecraft/.github/actions/publish@v1
+{`- uses: statecraftapp/statecraft/.github/actions/publish@v3
   with:
     statecraft-token: \${{ secrets.STATECRAFT_TOKEN }}
     statecraft-url: ${serverAddress}

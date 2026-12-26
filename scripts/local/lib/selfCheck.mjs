@@ -39,6 +39,10 @@ const GROUPS = [
     label: 'The GitHub App',
     names: ['GITHUB_APP_ID', 'GITHUB_APP_SLUG', 'GITHUB_APP_PRIVATE_KEY', 'GITHUB_APP_WEBHOOK_SECRET'],
   },
+  {
+    label: 'GitHub App user sign-in',
+    names: ['GITHUB_APP_CLIENT_ID', 'GITHUB_APP_CLIENT_SECRET'],
+  },
   { label: 'GitLab sign-in', names: ['GITLAB_OAUTH_CLIENT_ID', 'GITLAB_OAUTH_CLIENT_SECRET'] },
   { label: 'Figma import', names: ['FIGMA_CLIENT_ID', 'FIGMA_CLIENT_SECRET'] },
 ];

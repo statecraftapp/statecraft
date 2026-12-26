@@ -74,8 +74,8 @@ The `/vendor/<pkg>@<version>/` bundles (all host-peer packages listed in
 `src/adapters/host-peers.json`, including React, ReactDOM, Vue, routers, and
 CSS-in-JS / styling helpers) are built from the installed npm packages by
 `vite.vendor-modules.ts` during every editor and canvas build, and are not
-committed. Each package carries its own permissive licence (MIT, ISC, or
-Unlicense; see [Full dependency lists](#full-dependency-lists)).
+committed. Each package carries its own permissive licence (MIT, Apache-2.0,
+ISC, or Unlicense; see [Full dependency lists](#full-dependency-lists)).
 
 Design systems that name an npm package load it from `esm.sh` at runtime. Statecraft does not redistribute them.
 
@@ -101,9 +101,10 @@ cargo metadata --format-version 1 --locked \
 ### Summary of the last check (26 November 2026)
 
 - **npm production trees** (root, worker, relay, desktop app, extension): MIT,
-  ISC, Apache-2.0, BSD-2-Clause, BSD-3-Clause, 0BSD, MIT-0, Unlicense. One
-  data package, `caniuse-lite`, is CC-BY-4.0, which needs attribution and is
-  met by its own licence file. No GPL, LGPL, AGPL or MPL packages.
+  ISC, Apache-2.0, BSD-2-Clause, BSD-3-Clause, 0BSD, MIT-0, Unlicense, and
+  BlueOak-1.0.0 (`lru-cache`). One data package, `caniuse-lite`, is CC-BY-4.0,
+  which needs attribution and is met by its own licence file. No GPL, LGPL,
+  AGPL or MPL packages.
 - **Rust crates:** mostly MIT, Apache-2.0 or both, with BSD, ISC, Zlib,
   Unicode-3.0, CC0-1.0 and CDLA-Permissive-2.0 (`webpki-roots`). `r-efi` offers
   LGPL-2.1 as one of three options and is used under MIT or Apache-2.0.

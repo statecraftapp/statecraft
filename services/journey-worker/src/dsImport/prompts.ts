@@ -86,7 +86,7 @@ A complete design-system configuration the bundler can build and publish. By the
 1. **Framework** (\`react\` or \`vue\`)
 2. **Entry file** — the component barrel (e.g. \`src/index.ts\`, \`packages/ui/src/index.tsx\`)
 3. **Install location** — typically the repo root; monorepos sometimes need a subpackage
-4. **Package manager** — npm / yarn / pnpm — taken from the \`packageManager\` field in package.json, never from lockfiles
+4. **Package manager** — npm / yarn / pnpm / bun — taken from the \`packageManager\` field in package.json, never from lockfiles
 5. **Tailwind setup** (legacy bundler mode only) if used — mode (v3 / v4 / none), globals CSS paths, config path (v3 only)
 6. **CSS-in-JS engine** (legacy bundler mode only) if used — one of: ${CSS_ENGINES.join(', ')} (build-time engines)
 7. **Runtime styleCache** if used — one of: ${RUNTIME_STYLE_CACHE_KINDS.join(', ')} (runtime engines — see the decision guide)

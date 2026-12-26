@@ -2,9 +2,7 @@
 # Regenerate the precompiled CSS for the Tailwind-PLUGIN-based built-in design
 # systems (HeroUI, Konsta). These libraries' real styling comes from a Tailwind
 # plugin, which the canvas's Tailwind Play CDN can't run — so we precompile the
-# plugin's output to a static stylesheet and ship it under public/builtin-css/,
-# referenced from each DS YAML's `stylesheets:` (see backend/builtin/gallery/
-# heroUi.ts + konstaUi.ts).
+# plugin's output to a static stylesheet and ship it under public/builtin-css/.
 #
 # The heavy libraries are installed EPHEMERALLY in a tmp dir so they don't bloat
 # the repo's node_modules / devDependencies. Re-run after bumping a pinned
