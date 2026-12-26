@@ -33,23 +33,15 @@ const OLD_SERVER_MESSAGE: &str = "This Statecraft server is an older version. Sy
 
 /// Deserialize a Backend `v.number()` into an integer.
 ///
-/// Backend numbers are float64 and arrive on the wire as `0.0`, so a field
-/// typed `u32`/`i64` fails outright with `invalid type: floating point 0.0,
-/// expected u32`, which is how `design-system preview status` shipped unable
-/// to return anything. Nothing in a `tsc`/`cargo check` pass sees this; only a
-/// real round trip does. Deserializing as `f64` accepts both encodings, since
-/// serde's `f64` visitor takes JSON integers too.
+/// Backend serializes numbers as JSON floats (e.g. `0.0`), which fails direct
+/// integer deserialization. Deserializing via `f64` accepts both floats and integers.
 fn de_backend_int<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     Ok(f64::deserialize(d)? as i64)
 }
 
-/// Render a `BackendError` payload (`backend/lib/appErrors.ts`'s `AppErrorData`,
-/// `{code, message?, resource?, hint?, action?}`) as a line the user can act on.
-///
-/// The web app does this in `src/utils/errorMessages.ts`; the wording here mirrors
-/// it deliberately, so the same failure reads the same whether you hit it in the
-/// editor or the CLI. Returns `None` for anything that isn't one of ours, so an
-/// unrecognised payload falls through to `errorMessage` rather than being swallowed.
+/// Render a `BackendError` payload (`AppErrorData`) for CLI output, matching
+/// `src/utils/errorMessages.ts`. Returns `None` for unrecognized payloads so
+/// callers fall back to `errorMessage`.
 fn app_error_message(data: &Value) -> Option<String> {
     let code = data.get("code").and_then(Value::as_str)?;
     let field = |k: &str| data.get(k).and_then(Value::as_str);
@@ -304,11 +296,9 @@ impl BackendHttpClient {
         self.post_call(endpoint, path, args, bearer).await
     }
 
-    /// Deliberately omits the `Authorization` header (used only by token refresh).
-    ///
-    /// Backend authenticates requests before dispatching to `auth:signIn`, so
-    /// attaching an expired JWT causes a 401 before the refresh action runs.
-    /// Sending no bearer is a first-class unauthenticated call server-side.
+    /// Omit the `Authorization` header (used by token refresh). Backend
+    /// validates bearer JWTs before dispatching to `auth:signIn`, so an
+    /// expired token would 401.
     async fn call_once_unauthenticated(
         &self,
         endpoint: &str,
@@ -318,8 +308,8 @@ impl BackendHttpClient {
         self.post_call(endpoint, path, args, None).await
     }
 
-    /// The shared request path. `bearer` is passed explicitly rather than read
-    /// from `self` so that the one caller that must not send it can't forget.
+    /// Shared request path; `bearer` is explicit so unauthenticated callers
+    /// cannot send a stale token.
     async fn post_call(
         &self,
         endpoint: &str,
@@ -377,14 +367,9 @@ impl BackendHttpClient {
         }
     }
 
-    /// Re-read the shared credential file and, if it holds a refresh token
-    /// that isn't the one we're carrying, adopt it into our in-memory state
-    /// and hand it back.
-    ///
-    /// `None` means disk agrees with us, or has nothing to say. The caller
-    /// should go to the network, or, if it already did and failed, treat that
-    /// failure as real. Used from both sides of the POST in [`Self::refresh_tokens`]:
-    /// before, to skip a redundant refresh; after, to survive a lost race.
+    /// Re-read the credential file and adopt its tokens if the refresh token
+    /// differs from memory. Used before the refresh POST to skip redundant
+    /// refreshes and after a failed POST to recover from a sibling rotation race.
     fn adopt_disk_tokens(&self) -> Option<Tokens> {
         let disk = self.on_tokens_load.as_ref()?()?;
         disk.refresh_token.as_ref()?;
@@ -474,10 +459,8 @@ impl BackendHttpClient {
         Ok(tokens)
     }
 
-    /// True when the current JWT expires within `buffer` (or has already
-    /// expired, or can't be parsed). Returns false when there's no token at
-    /// all: there is nothing to refresh, and the request will fail at the
-    /// `Authorization` header step or be unauthenticated by design.
+    /// True when the current JWT expires within `buffer`, is expired, or cannot
+    /// be parsed. Returns `false` if no token is set.
     fn jwt_needs_refresh(&self, buffer: Duration) -> bool {
         let token = match lock_recover(&self.token).clone() {
             Some(t) => t,
@@ -485,9 +468,7 @@ impl BackendHttpClient {
         };
         let exp = match jwt_exp_seconds(&token) {
             Some(exp) => exp,
-            // An unparseable token counts as needs-refresh so we don't sit on
-            // a malformed JWT forever; the refresh path straightens it out or
-            // surfaces a real error.
+            // Treat unparseable JWTs as needing refresh.
             None => return true,
         };
         let now = SystemTime::now()
@@ -844,8 +825,6 @@ impl BackendHttpClient {
         Ok(out)
     }
 
-    /* ----- typed wrappers for the five calls we need ----- */
-
     pub async fn sign_in_password(
         &self,
         email: &str,
@@ -1134,16 +1113,8 @@ impl BackendHttpClient {
         serde_json::from_value(v).context("parsing seedIfEmpty response")
     }
 
-    /// Server-side seed: the Backend mutation reads `projects.body`, encodes it
-    /// into y.js update bytes using the same encoder the browser runs, and
-    /// writes one snapshot row to `yjsUpdates`, but only when the table is
-    /// empty for this project. Idempotent.
-    ///
-    /// The daemon calls this on first `SyncEngine::start` for projects whose
-    /// `yjsUpdates` table is empty (CLI-created projects, until the
-    /// bidirectional sync fix in `plans/`). Without it, a project would sit
-    /// unmaterialised until a browser opened it, leaving `_order.json` at `[]`
-    /// indefinitely.
+    /// Seed `yjsUpdates` server-side from `projects.body` if empty (idempotent).
+    /// Called on cold start for CLI-created projects whose `yjsUpdates` table is empty.
     pub async fn seed_yjs_from_body_if_empty(&self, project_id: &str) -> Result<SeedResult> {
         let v = self
             .mutation(
@@ -1294,9 +1265,7 @@ impl BackendHttpClient {
         Ok(())
     }
 
-    /// Token-authed sibling of [`record_build_state`]. Not wired into the
-    /// CI publish path yet (see the plan's "Follow-ups"), but plumbed
-    /// here so we don't need a schema migration to enable it.
+    /// Token-authed sibling of [`record_build_state`].
     #[allow(dead_code)]
     pub async fn record_build_state_via_token(
         &self,
@@ -1482,11 +1451,7 @@ impl BackendHttpClient {
         serde_json::from_value(v).context("parsing workspaces:list")
     }
 
-    // -------------------------------------------------------------------------
-    // Journey import — CLI front-end to the cloud journey-worker. These methods
-    // all hit the same user-auth-gated mutations the editor uses. None of them
-    // need the worker's service token.
-    // -------------------------------------------------------------------------
+    // Journey import endpoints.
 
     /// Trigger a journey-import run. `targeted_journey` set → single-shot
     /// (agent skips survey and builds the named journey). Omitted → survey
@@ -2068,9 +2033,7 @@ impl BackendHttpClient {
         Ok(payload.storage_id)
     }
 
-    /// Mint `count` presigned upload URLs for a multi-asset (code-split)
-    /// bundle — one per emitted file. Sibling of `generate_bundle_upload_urls`
-    /// for the code-split path; the server returns an array of URL strings.
+    /// Mint `count` presigned upload URLs for a multi-asset (code-split) bundle.
     pub async fn generate_bundle_asset_upload_urls(
         &self,
         workspace_id: &str,
@@ -2101,13 +2064,7 @@ impl BackendHttpClient {
             .context("parsing generateBundleAssetUploadUrlsViaToken response")
     }
 
-    /// PUT every asset of a multi-asset bundle to its matching presigned URL,
-    /// in order, returning the manifest the publish mutation records. Sequential
-    /// by design for a first cut — a design system that splits into many chunks
-    /// (e.g. Shiki's grammars) would benefit from bounded concurrency later, but
-    /// correctness first. The caller is responsible for cleaning up on a later
-    /// publish rejection (the orphaned blobs are otherwise swept server-side).
-    /// How many bundle files `put_all_assets` sends at once.
+    /// Max concurrent bundle asset uploads in `put_all_assets`.
     const PARALLEL_ASSET_UPLOADS: usize = 8;
 
     async fn put_all_assets(
@@ -2123,9 +2080,7 @@ impl BackendHttpClient {
             );
         }
         use futures_util::{StreamExt, TryStreamExt};
-        // A bundle with lazy chunks can have hundreds of small files, and each
-        // PUT is a round trip. Send several at once. `buffered` keeps the
-        // results in the order of `assets`.
+        // Upload chunks concurrently while preserving input order via `buffered`.
         futures_util::stream::iter(urls.into_iter().zip(assets))
             .map(|(url, asset)| async move {
                 let crate::importer::bundler::BundleAsset {
@@ -2340,13 +2295,8 @@ impl BackendHttpClient {
         Ok(())
     }
 
-    /// Repo-authored manifest publish. v2 of the CI flow: instead of
-    /// `publish_live_bundle_via_token` (bundle only) followed by
-    /// `auto_populate_scope_via_token` (scope only, one-shot, dumps every
-    /// export), this single mutation takes the manifest YAML, the bundle
-    /// blobs, and the bundle's named exports together and writes them
-    /// atomically. Stamps `manifestSource: 'ci'` server-side so the web
-    /// editor flips read-only.
+    /// Atomically publish manifest YAML, bundle blobs, and named exports for CI.
+    /// Stamps `manifestSource: 'ci'` server-side.
     pub async fn publish_live_manifest_via_token(
         &self,
         token: &str,
@@ -2364,8 +2314,7 @@ impl BackendHttpClient {
         js_hash: &str,
         css_hash: Option<&str>,
         has_frame: bool,
-        // Multi-asset (code-split / Web Worker) manifest — see
-        // `publish_live_bundle`. `None` for single-file publishes.
+        // Multi-asset manifest; `None` for single-file publishes.
         bundle_assets: Option<&[BundleAssetUpload]>,
         bundle_entry_path: Option<&str>,
         bundle_content_hash: Option<&str>,
@@ -2435,26 +2384,18 @@ impl BackendHttpClient {
         self.mutation("designSystems:setRepoFromManifestViaToken", args).await?;
         Ok(())
     }
-    /// Manifest-only mutation paired with `publish_live_manifest_via_token`.
-    /// Used by `statecraft publish` when the bundle hash matches the row's
-    /// current `published_js_hash`: the bundle bytes don't need to roll, but
-    /// the engineer's manifest edits (scope, name, components, providers,
-    /// …) still need to land. The full publish mutation requires fresh
-    /// storage IDs; this one rewrites only `yaml` / `bundleExports` /
-    /// `manifestSource: 'ci'` and leaves the bundle pointer + publishedBundle
-    /// metadata alone.
+    /// Manifest-only update paired with `publish_live_manifest_via_token` when
+    /// the bundle hash is unchanged. Updates `yaml`, `bundleExports`, and
+    /// `manifestSource: 'ci'` without rotating bundle storage IDs.
     pub async fn update_manifest_via_token(
         &self,
         token: &str,
         design_system_id: &str,
         yaml: &str,
-        // Full unstripped `statecraft.yaml`; sibling of `yaml` for the
-        // editor's source-of-truth view. Optional for back-compat.
         manifest_yaml: Option<&str>,
         bundle_exports: &[String],
         package_exports: &[crate::importer::bundler::PackageExport],
         has_frame: bool,
-        // Repo-relative manifest path — see `push_live_manifest`.
         manifest_path: Option<&str>,
     ) -> Result<()> {
         let mut args = json!({
@@ -2484,15 +2425,9 @@ impl BackendHttpClient {
         }
     }
 
-    /// Create a new workspace-scoped API token. The returned `token` plaintext
-    /// is only shown once — the server stores `sha256(token)` and discards
-    /// the plaintext. Caller is responsible for surfacing the value to the
-    /// user with the appropriate "save this now" warning.
-    ///
-    /// `scopes`: pass `None` to inherit the server-side default
-    /// (`['bundle:publish']`, preserved for back-compat with pre-PR-review
-    /// callers). Pass `Some(vec![...])` to request a specific scope set —
-    /// validation of allowed values lives on the Backend side.
+    /// Create a workspace-scoped API token. Plaintext `token` is returned once
+    /// (server stores only its SHA-256 hash). `scopes: None` uses the server
+    /// default (`['bundle:publish']`).
     pub async fn create_workspace_api_token(
         &self,
         workspace_id: &str,
@@ -2563,13 +2498,9 @@ impl BackendHttpClient {
             .map(Some)
     }
 
-    /// First-publish bootstrap for `statecraft publish`. Called when
-    /// `resolve_design_system_for_token` returns `None`: inserts an
-    /// empty-but-claimed `designSystems` row in the token's workspace at the
-    /// given slug, with `manifestSource: 'ci'`. The caller then re-resolves
-    /// and runs the existing publish flow against the new row. Bundle fields
-    /// are intentionally absent on the bootstrapped row — they're populated
-    /// by the subsequent `publish_live_manifest_via_token` call.
+    /// Create an initial `designSystems` row with `manifestSource: 'ci'` for
+    /// first-time CI publishes; bundle fields are populated by the subsequent
+    /// `publish_live_manifest_via_token` call.
     pub async fn bootstrap_design_system_for_token(
         &self,
         token: &str,
@@ -2828,8 +2759,7 @@ impl BackendHttpClient {
         serde_json::from_value(v).context("parsing componentImports:createLocalEdit")
     }
 
-    /// Drop one component's pending edit. Destructive and workspace-wide — the
-    /// project, its frames, its history and its comments all go.
+    /// Delete a component's pending edit project, frames, history, and comments (workspace-wide).
     pub async fn revert_component_to_live(
         &self,
         design_system_id: &str,
@@ -2872,9 +2802,7 @@ impl BackendHttpClient {
         Ok(cleared)
     }
 
-    /// Read-only preview state for a design system. Information a local agent
-    /// can't get any other way, because it describes what the *workspace* is
-    /// seeing rather than what's on this machine.
+    /// Fetch workspace-side preview status for a design system.
     pub async fn preview_status_for_design_system(
         &self,
         design_system_id: &str,
@@ -2959,13 +2887,8 @@ fn is_unauthenticated(err: &anyhow::Error) -> bool {
     msg.contains("HTTP 401") || msg.contains("Unauthenticated")
 }
 
-/// Best-effort `exp` claim extraction. JWT = `header.payload.signature`,
-/// payload is base64url JSON. Returns `None` for malformed tokens — the
-/// caller decides whether that means "refresh now" or "skip the check".
-///
-/// Public so `statecraft auth status` can report expiry without a network
-/// round-trip. That is the point of the command: the answer to "is my session
-/// alive?" is on disk and should not require asking the server.
+/// Extract the `exp` claim from a JWT payload without signature verification.
+/// Returns `None` for malformed tokens.
 pub fn jwt_exp_seconds(token: &str) -> Option<u64> {
     let payload_b64 = token.split('.').nth(1)?;
     let payload_bytes = B64_URL.decode(payload_b64).ok()?;
@@ -3070,11 +2993,8 @@ pub struct DesignSystemRow {
     /// been published yet.
     #[serde(rename = "publishedBundle", default)]
     pub published_bundle: Option<PublishedBundle>,
-    /// Bundle export snapshot from the most recent publish — written to
-    /// disk as `_design-systems/<slug>.exports.txt` so coding agents
-    /// authoring `scope:` have a copy-from list. Absent for non-live
-    /// rows and for live rows that haven't been published since this
-    /// column was added.
+    /// Named exports from the most recent publish, written to
+    /// `_design-systems/<slug>.exports.txt`.
     #[serde(rename = "bundleExports", default)]
     pub bundle_exports: Option<Vec<String>>,
     /// Exports the last publish recorded as coming from an npm package. A
@@ -3087,13 +3007,7 @@ pub struct DesignSystemRow {
     /// edited through the workspace's design-systems page.
     #[serde(rename = "manifestSource", default)]
     pub manifest_source: Option<String>,
-    /// Authoring framework — `"react"` or `"vue"`. Defaulted server-side
-    /// to `"react"` for pre-Vue-support rows (see `backend/designSystems.ts`
-    /// list/get queries). Read by the CLI's `project create` so a new
-    /// project inherits the DS's framework rather than defaulting to
-    /// React. The Backend `projects` table enforces "Vue projects can
-    /// only bind to Vue DSes and vice versa" so getting this wrong is
-    /// a contract violation.
+    /// Authoring framework (`"react"` or `"vue"`; defaults to `"react"` server-side).
     #[serde(default)]
     pub framework: Option<String>,
 }
@@ -3185,12 +3099,7 @@ pub struct ResolvedDesignSystemForToken {
     pub framework: String,
     #[serde(rename = "publishedJsHash", default)]
     pub published_js_hash: Option<String>,
-    // Published CSS bundle hash, so the no-change check can detect a
-    // CSS-only rebuild (byte-identical JS, changed CSS). `default` to
-    // None keeps back-compat with deployments whose
-    // `resolveDesignSystemForToken` predates this field — there the
-    // absent value reads as None, which never matches a real CSS hash, so
-    // the publisher errs toward re-uploading rather than wrongly skipping.
+    /// Published CSS bundle hash; `None` on older servers (forces re-upload on CSS-only changes).
     #[serde(rename = "publishedCssHash", default)]
     pub published_css_hash: Option<String>,
 }
@@ -3211,10 +3120,10 @@ pub struct DesignSystemMeta {
     pub updated_at: f64,
     #[serde(rename = "builtinKey", default)]
     pub builtin_key: Option<String>,
-    /// Validation status — see [`DesignSystemRow::status`].
+    /// Validation status; see [`DesignSystemRow::status`].
     #[serde(default)]
     pub status: Option<DesignSystemStatus>,
-    /// Daemon-managed publish metadata — see [`DesignSystemRow::published_bundle`].
+    /// Daemon-managed publish metadata; see [`DesignSystemRow::published_bundle`].
     #[serde(rename = "publishedBundle", default)]
     pub published_bundle: Option<PublishedBundle>,
 }
@@ -3252,11 +3161,9 @@ pub struct PublishedBundle {
 }
 
 /// Validation status published by the frontend resolver, the CLI import
-/// flow, the tray watcher, or the periodic health check. Mirrors the
-/// `designSystems.status` column in Backend and the `ValidationResult`
-/// emitted by the Node validator; see `src/adapters/validateForCli.ts`
-/// and `backend/designSystems.ts:updateStatus` for the authoritative
-/// shapes. Keep these three in lockstep — the JSON round-trips them all.
+/// flow, the tray watcher, or the periodic health check. Mirrors
+/// `designSystems.status` in Backend and `ValidationResult` in
+/// `src/adapters/validateForCli.ts`; keep all three in sync.
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct DesignSystemStatus {
     pub ok: bool,
@@ -3345,12 +3252,9 @@ pub struct SeedResult {
     pub seeded: bool,
 }
 
-/// Wire shape returned by `stateRenderStatus:listForProject`. NOTE:
-/// `has_fresh_presence` is now always `false` on the wire — the query was
-/// made presence-free so its result is cacheable. Real presence freshness
-/// comes from [`BackendHttpClient::project_has_fresh_presence`]. The field is
-/// kept (with `#[serde(default)]`) only for wire-shape stability across
-/// daemon/Backend versions.
+/// Wire shape for `stateRenderStatus:listForProject`. `has_fresh_presence` is
+/// always `false` (kept for wire compatibility); use
+/// [`BackendHttpClient::project_has_fresh_presence`] instead.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateRenderStatusList {
@@ -3559,10 +3463,7 @@ pub struct OutboundRun {
     pub updated_at: f64,
 }
 
-/// Mirrors a journey-import `runs` row (`kind: "journeyImport"`) for the fields the CLI
-/// reads (status / phase / journeys[] etc). Extra fields on the row are
-/// ignored via serde's default behavior — keeps the schema migration story
-/// loose.
+/// CLI subset of a journey-import `runs` row (`kind: "journeyImport"`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct JourneyImportRun {
     #[serde(rename = "_id")]
@@ -3622,10 +3523,7 @@ pub enum AgentImportSource<'a> {
     Folder { label: &'a str },
 }
 
-/// Mirrors a DS-import `runs` row (`kind: "dsImport"`) for the fields the CLI
-/// reads. Same loose-schema discipline as [`JourneyImportRun`] — unknown
-/// columns are ignored, so a worker-side column addition doesn't break an
-/// older binary.
+/// CLI subset of a DS-import `runs` row (`kind: "dsImport"`).
 #[derive(Debug, Clone, Deserialize)]
 pub struct DesignSystemImportRun {
     #[serde(rename = "_id")]
@@ -3641,9 +3539,8 @@ pub struct DesignSystemImportRun {
     pub workspace_id: String,
     #[serde(rename = "repoSource")]
     pub repo_source: JourneyRepoSource,
-    /// Present once the agent has staged a config it stands behind — this is
-    /// the gate `publishToWorkspace` checks, so the CLI reads it to tell
-    /// "parked awaiting your confirmation" from "gave up".
+    /// Present once the agent has staged a config (checked by `publishToWorkspace`
+    /// and used to distinguish review-ready `idle` from failed/stopped `idle`).
     #[serde(rename = "generatedManifest", default)]
     pub generated_manifest: Option<DsImportGeneratedManifest>,
     #[serde(rename = "proposedComponents", default)]
@@ -4673,7 +4570,7 @@ mod tests {
             .with_load_callback(Arc::new(|| {
                 Some(Tokens {
                     token: "stale-jwt".to_string(),
-                    // Same token we just presented — no sibling refreshed.
+                    // Same token we just presented (no sibling refresh).
                     refresh_token: Some("the-dead-one".to_string()),
                 })
             }));
@@ -4689,10 +4586,8 @@ mod tests {
         );
     }
 
-    /// The pre-POST sibling check: if disk already disagrees with us when we
-    /// take the lock, a sibling refreshed while we waited and there is nothing
-    /// to ask the server. Guarded by hit count — the point is the network call
-    /// that DOESN'T happen.
+    /// If disk already holds a different refresh token when the lock is acquired,
+    /// adopt it without hitting the network.
     #[tokio::test]
     async fn a_sibling_refresh_on_disk_skips_the_network_entirely() {
         let (url, hits) = fake_server(500, "boom").await;
@@ -4730,16 +4625,14 @@ mod tests {
         assert!(!msg.contains("Server Error"));
     }
 
-    /// Anything we don't recognise must fall THROUGH to `errorMessage` rather than
-    /// be swallowed — a new code added on the server should degrade, not vanish.
+    /// Unrecognized payloads return `None` so callers fall back to `errorMessage`.
     #[test]
     fn a_payload_that_isnt_ours_falls_through() {
         assert!(app_error_message(&json!({ "detail": "something else" })).is_none());
         assert!(app_error_message(&json!("a bare string")).is_none());
     }
 
-    /// When the backend supplies its own `message`, it wins — it knows more than a
-    /// generic per-code sentence does.
+    /// Backend-supplied `message` takes precedence over generic per-code text.
     #[test]
     fn the_backends_own_message_wins() {
         let msg = app_error_message(&json!({
@@ -4943,9 +4836,8 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
     }
 
-    /// R2-C1: the room client reports its doc's log generation, and when the
-    /// room answers `reset` it marks the engine stale, stops syncing, and
-    /// applies nothing from the new log onto the old doc.
+    /// Room `reset` marks the engine stale, stops syncing, and ignores updates
+    /// from the new log.
     #[tokio::test]
     async fn yjs_room_client_stops_and_marks_stale_on_reset() {
         use std::sync::atomic::AtomicBool;

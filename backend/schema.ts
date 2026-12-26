@@ -35,10 +35,8 @@ export default defineSchema({
     name: v.string(),
     slug: v.string(),
     createdBy: v.id('users'),
-    // Workspace-wide defaults for the canvas Group / Flex Group / Text actions —
-    // DS component tagNames a project inherits when it hasn't set its own override.
-    // Optional; absent → projects fall back to the built-in `<div>` containers /
-    // `<p>` text element.
+    // Workspace defaults for canvas Group / Flex Group / Text actions.
+    // Projects inherit these unless overridden; absent falls back to `<div>` / `<p>`.
     groupComponent: v.optional(v.string()),
     flexGroupComponent: v.optional(v.string()),
     textComponent: v.optional(v.string()),
@@ -95,31 +93,19 @@ export default defineSchema({
     // Denormalized state/transition counts for Home list summaries so list
     // queries never materialize a project just to count. Updated by `create`,
     // editor checkpoints (`update`), `rebaseFramework`, `flushProjectBody`,
-    // and `yjsUpdates.append` (the daemon's content write). Optional for
-    // back-compat; readers default to 0.
+    // and `yjsUpdates.append`. Optional for back-compat; readers default to 0.
     statesCount: v.optional(v.number()),
     transitionsCount: v.optional(v.number()),
     createdBy: v.id('users'),
     updatedAt: v.number(),
-    // Authoring framework for every state in this project. Determines which
-    // live runtime the iframe boots (react-live vs the Vue SFC compiler) and
-    // which AST module the visual editors use. Optional for back-compat with
-    // rows that predate Vue support — readers must treat absent as 'react'.
+    // Authoring framework for all states in this project (determines live runtime
+    // and AST module). Optional for back-compat; readers treat absent as 'react'.
     framework: v.optional(v.union(v.literal('react'), v.literal('vue'))),
-    // High-entropy opaque identifier used exclusively in public play URLs
-    // (`play.{domain}/p/<shareSlug>/s/<stateId>`). Generated server-side at
-    // project creation, indexed for O(1) lookup. The play viewer never
-    // accepts the Backend `_id` — only this slug — so screenshots of the
-    // editor URL bar can no longer be repurposed into a play URL. Optional
-    // for back-compat until `projects:migrateAddShareSlug` has run on every
-    // deployment, after which the field becomes effectively required (new
-    // rows always have one; old rows are backfilled idempotently).
+    // High-entropy opaque slug for public play URLs (`play.{domain}/p/<shareSlug>/s/<stateId>`).
+    // Play viewer only accepts this slug, never `_id`, so editor URLs cannot be turned into play URLs.
+    // Optional for back-compat until `projects:migrateAddShareSlug` backfills existing rows.
     shareSlug: v.optional(v.string()),
-    // Provenance tag — set at create time so the editor can surface that a
-    // project came from a machine-driven flow (journey-import survey, PR-
-    // review render) rather than the Home-page "Create" button. Optional for
-    // back-compat with rows that predate the tag; readers default to a
-    // neutral "no badge" rendering when absent.
+    // Provenance tag set at create time. Optional for back-compat; absent renders no badge.
     source: v.optional(
       v.union(
         v.literal('manual'),
@@ -136,10 +122,8 @@ export default defineSchema({
         v.literal('component-import'),
       ),
     ),
-    // Only set when `source === 'pr-review'`. Carries the GitHub PR
-    // coordinates so the project card can link out to the originating PR
-    // and so subsequent PR-review pushes can find their previous projects
-    // via `runs (kind prReview) previousJourneys`.
+    // Set when `source === 'pr-review'`. Links to the originating PR and lets
+    // subsequent PR-review pushes match prior projects.
     prContext: v.optional(
       v.object({
         repo: v.string(),
@@ -149,22 +133,17 @@ export default defineSchema({
         host: v.optional(v.string()),
       }),
     ),
-    // Only set when `source === 'component-import'`. Binds the project to the
-    // design-system component it is the pending edit for (row existence is the
-    // sole pending-edit state; there is no separate status enum).
+    // Set when `source === 'component-import'`. Row existence is the pending-edit state.
     componentContext: v.optional(
       v.object({
         designSystemId: v.id('designSystems'),
         componentName: v.string(),
-        // Where the component lives in the repo. Used to locate the file for
-        // the outbound write, not as a version marker.
+        // Repo-relative file path for outbound writes (not a version marker).
         componentSourcePath: v.string(),
       }),
     ),
-    // A component edit's content: when a frame last changed. Written by every
-    // append to the project's change log, so it survives log compaction. A
-    // component edits run compares it to keep an edit a designer changed
-    // during the run.
+    // Timestamp of the last frame change, updated on every log append so it
+    // survives compaction. Component-edit runs compare it to preserve concurrent edits.
     contentChangedAt: v.optional(v.number()),
     // Set while the project is in Trash. See lib/trash.ts.
     trashedAt: v.optional(v.number()),
@@ -223,15 +202,12 @@ export default defineSchema({
     .index('by_project', ['projectId'])
     .index('by_workspace', ['workspaceId']),
 
-  // A dev server a desktop app runs for a design system, from the repo on
-  // that person's machine. One row per person per computer. Only that
-  // person's canvas uses it, ahead of the team server's
-  // `designSystems.devServer`, and only on the computer that can reach it.
+  // Per-machine dev server run by the desktop app for a design system.
+  // Preferred over `designSystems.devServer` only for that user on the reachable machine.
   personalDevServers: defineTable({
     designSystemId: v.id('designSystems'),
     userId: v.id('users'),
-    // Random id the daemon keeps in `~/.statecraft/machine-id`. Absent on
-    // rows from daemons older than this field.
+    // Random id in `~/.statecraft/machine-id`. Absent on older daemon rows.
     machineId: v.optional(v.string()),
     devServer: v.object({
       // Absent on rows written before status existed, which were always running.
@@ -256,29 +232,24 @@ export default defineSchema({
     .index('by_design_system_user', ['designSystemId', 'userId', 'machineId'])
     .index('by_user', ['userId']),
 
-  // A member's latest failed build of a design system, from their own
-  // computer. The YAML and design system pages show it only to that member.
-  // One row per design system and member, so another member's build never
-  // replaces or clears it: only the same member's next build that works
-  // does. Written by `recordBuildState`. Kept apart from `lastBuild`, which
-  // `statecraft live status --wait` reads for the latest attempt by anyone.
+  // A member's latest failed design-system build from their own machine.
+  // One row per (designSystemId, userId), cleared only by that member's next
+  // successful build. Written by `recordBuildState`; kept separate from `lastBuild`
+  // (read by `statecraft live status --wait` for the latest attempt by anyone).
   memberBuildFailures: defineTable({
     designSystemId: v.id('designSystems'),
     userId: v.id('users'),
-    // The failure's title, cleaned of home folders and credentials.
+    // Sanitized failure title (home folders and credentials stripped).
     title: v.string(),
-    // `publish` when the build worked and the upload failed.
+    // `publish` when the build succeeded and the upload failed.
     stage: v.union(v.literal('build'), v.literal('publish')),
-    // When the build finished, by the member's computer. Shown, never compared.
+    // Client-reported build completion timestamp (display only).
     failedAtMs: v.number(),
-    // `publishedBundle.publishedAt` when the failure arrived, or 0 when
-    // nothing was published. Set by the server, so the server alone decides
-    // whether a publish came after the failure: the failure is current only
-    // while the row still has this publish.
+    // `publishedBundle.publishedAt` when the failure arrived (or 0 if unpublished).
+    // Server-stamped; the failure is current only while this still matches the row.
     basePublishedAt: v.number(),
-    // Server time when the same member's next build started. Cleared when
-    // that build ends. Ignored once it is older than `REBUILD_STALE_MS`, so
-    // a build that never reports an end does not show as running.
+    // Server time when the member's next build started; cleared on completion
+    // and ignored after `REBUILD_STALE_MS`.
     rebuildStartedAtMs: v.optional(v.number()),
   })
     .index('by_design_system_user', ['designSystemId', 'userId'])
@@ -288,64 +259,40 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     name: v.string(),
     slug: v.string(),
-    // Deprecated; YAML bodies now live in `designSystemBodies` (read/write via
+    // Deprecated; YAML bodies live in `designSystemBodies` (via
     // `readDesignSystemBody` / `writeDesignSystemBody`). Kept optional until
-    // `migrations/clearDesignSystemYamlColumns` reports `remaining: 0` on all
-    // deployments so schema validation accepts unmigrated rows.
+    // `migrations/clearDesignSystemYamlColumns` reports `remaining: 0`.
     yaml: v.optional(v.string()),
     manifestYaml: v.optional(v.string()),
     generatedStatecraftYaml: v.optional(v.string()),
     createdBy: v.id('users'),
     updatedAt: v.number(),
-    // Framework the components in this DS are written in. A project can only
-    // pick a DS whose framework matches its own. Optional for back-compat —
-    // existing rows pre-Vue all default to 'react' on read.
+    // Component framework for this DS (projects must match). Optional for
+    // back-compat; defaults to 'react'.
     framework: v.optional(v.union(v.literal('react'), v.literal('vue'))),
-    // Built-in templates seeded automatically per workspace. Protected from
-    // deletion and renaming so they remain a stable reference implementation
-    // of how to write complex design systems in YAML. Users can still edit
-    // the body to customize tokens/components in their own workspace.
+    // Built-in templates seeded per workspace. Protected from deletion and
+    // renaming; users can still edit the body in their workspace.
     builtinKey: v.optional(v.string()),
     // Template provenance (`'plain-html'` or a gallery template key). Used only
-    // by the DS picker to distinguish installed clones from user imports with
-    // the same name; never used for adapter resolution (installs resolve by `_id`).
+    // by the DS picker; adapter resolution uses `_id`.
     installedFromBuiltinKey: v.optional(v.string()),
-    // Workspace-uploaded component bundle blobs, continuously updated by the
-    // daemon (or CI publish) when `source: { live: true }`. The YAML carries
-    // `source: { live: true }`; the row's `_id` is the bundle reference (the
-    // resolver calls `getBundleUrls(backendId)` directly without consulting any
-    // URL string). Absent for builtins, npm-source designs, and
-    // not-yet-published live designs.
+    // Uploaded bundle blobs for `source: { live: true }` design systems,
+    // updated by the daemon or CI publish. Absent for builtins, npm-source,
+    // and unpublished live designs.
     bundleStorageId: v.optional(v.id('_storage')),
     bundleCssStorageId: v.optional(v.id('_storage')),
-    // Whether the design system's manifest declares a frame wrapper
-    // (`build.frame` path or inline `build.frameSource`), stamped at
-    // publish time by the daemon / CI from the manifest. The frame is build
-    // config (stripped from this row's `yaml`), so consumers that only see
-    // the row can't otherwise tell. The journey-import agent reads this to
-    // know the canvas already wraps every state in the library's
-    // theme/provider/global-CSS context, so it shouldn't reproduce app-wide
-    // base styles (body background, base typography) and duplicate them.
-    // Absent on rows published before this column / by an older binary.
+    // Stamped at publish time when the manifest declares `build.frame` or
+    // `build.frameSource` (stripped from `yaml`). Tells agents the canvas
+    // already wraps states in the library's theme/provider/global CSS.
     hasFrame: v.optional(v.boolean()),
-    // Byte sizes of the two bundle blobs, captured at finalize-time from
-    // `ctx.storage.getMetadata`. Recorded for reporting a
-    // workspace's total without re-reading every blob's metadata. Optional
-    // because older rows do not have them. Missing values count as 0 in a sum.
+    // Bundle blob byte sizes captured from `ctx.storage.getMetadata` at finalize
+    // time. Optional on older rows (missing counts as 0).
     bundleBytes: v.optional(v.number()),
     bundleCssBytes: v.optional(v.number()),
-    // Multi-asset (code-split / Web Worker) bundles. A design system whose
-    // components lazy-import or spawn a Web Worker (e.g. a Shiki/Monaco code
-    // block) can't ship as a single inlined file — Vite emits a worker chunk
-    // plus split chunks that reference each other by relative URL. The daemon
-    // (or CI publish) uploads the whole dist/ tree and records it here; the
-    // `/api/ds-assets/<id>/<hash>/<path>` HTTP route serves every asset under
-    // one path-addressable base so `new Worker(new URL('./assets/x.js',
-    // import.meta.url))` + the worker's lazy `import()`s resolve. Absent on
-    // single-file design systems (the overwhelming majority) — those keep
-    // reading `bundleStorageId`. Even when present, `bundleStorageId` is still
-    // set to the entry (bundle.js) blob so legacy readers keep working
-    // unchanged.
+    // Multi-asset bundles for code-split chunks or Web Workers. Served under
+    // `/api/ds-assets/<id>/<hash>/<path>` so relative URLs and dynamic imports
+    // resolve. Absent on single-file bundles; when present, `bundleStorageId`
+    // still points to the entry blob for legacy readers.
     bundleAssets: v.optional(
       v.array(
         v.object({
@@ -358,75 +305,48 @@ export default defineSchema({
         }),
       ),
     ),
-    // Entry asset path within `bundleAssets` (always "bundle.js") — the module
-    // the canvas imports; the rest resolve relative to it.
+    // Entry asset path within `bundleAssets` (always "bundle.js").
     bundleEntryPath: v.optional(v.string()),
-    // SHA-256 over the whole asset set (sorted path + bytes). Doubles as the
-    // capability + cache key in the asset URL: it changes iff any asset's
-    // path/content changes, so the route can send `immutable` cache headers
-    // and reject hash-mismatched requests.
+    // SHA-256 over all asset paths and bytes. Used as the cache/capability key
+    // in `/api/ds-assets` URLs (`immutable` cache headers; mismatches rejected).
     bundleContentHash: v.optional(v.string()),
-    // Daemon-managed metadata for live design systems. Set by
-    // `publishLocalBundle` on every successful daemon build. Surfaces in
-    // `_design-systems/_status.md` as "last published 2 minutes ago by
-    // sam@…", and lets the daemon detect "no rebuild needed" on resume by
-    // comparing the local entry-graph hash against `jsHash`. Absent for any
-    // DS that isn't live or hasn't been published yet.
+    // Metadata set by `publishLocalBundle` on each live build. Used in
+    // `_design-systems/_status.md` and by the daemon to skip unchanged rebuilds
+    // via `jsHash`.
     publishedBundle: v.optional(
       v.object({
         jsHash: v.string(),
         cssHash: v.optional(v.string()),
-        // Size of the CSS chunk in bytes. Server-derived from
-        // `ctx.storage.getMetadata(bundleCssStorageId).size` at publish
-        // time, never trusted from the client. The `ds_status_md`
-        // renderer fires a "bundle has 0 KB CSS, you probably need
-        // --frame" hint when this is `Some(0)` (or absent + no
-        // `bundleCssStorageId`). Absent on rows published before the
-        // field shipped.
+        // Server-derived from `ctx.storage.getMetadata(bundleCssStorageId).size`.
         cssBytes: v.optional(v.number()),
         publishedAt: v.number(),
         publishedBy: v.id('users'),
-        // Tells the tray daemon (and `_status.md` writer) whether the last
-        // rotation came from an engineer's laptop or from a CI runner. Optional
-        // because rows written before the CI-publisher feature shipped have no
-        // value — readers treat absent as 'desktop' for back-compat. Stamped
-        // server-side by the mutation, never trusted from a client arg.
+        // Whether the last publish came from a laptop or CI. Server-stamped.
+        // Optional for back-compat; absent defaults to 'desktop'.
         publisherKind: v.optional(
           v.union(v.literal('desktop'), v.literal('ci')),
         ),
-        // Set only when `publisherKind === 'ci'`. References the
-        // `workspaceApiTokens` row the publisher authenticated with, so
-        // revocations can be traced back to specific tokens. Optional even
-        // for `ci` rotations so a token deletion doesn't leave a dangling id.
+        // Set when `publisherKind === 'ci'`; references the `workspaceApiTokens` row.
         publisherTokenId: v.optional(v.id('workspaceApiTokens')),
       }),
     ),
-    // Snapshot of the bundle's named exports, captured at publish time by
-    // the CI publisher (`run_ci_publish` → `publishLiveManifestViaToken`).
-    // Pure metadata: the runtime resolver never reads it. Surfaces as
-    // `_design-systems/<slug>.exports.txt` in the sync folder so coding
-    // agents authoring `scope:` have a copy-from list, and feeds the
-    // editor's "available exports" hint next to the read-only `scope:`
-    // field for CI-managed rows. Absent for non-CI rows and for CI rows
-    // published before this column shipped.
+    // Named exports snapshot captured at publish time (metadata only, not read
+    // by the runtime resolver). Written to `_design-systems/<slug>.exports.txt`
+    // and shown as hints in the editor.
     bundleExports: v.optional(v.array(v.string())),
-    // The bundle's exports that come from an installed npm package, such as
-    // `Button` from `@usememos/ui`, as the build driver found them. Their
-    // source is not in the repository, so the editor does not offer to edit
-    // them. Set on each bundle publish. Absent for rows published before the
-    // daemon sent it.
+    // Exports originating from installed npm packages (source is not in the repo,
+    // so the editor does not offer to edit them).
     packageExports: v.optional(v.array(v.object({ name: v.string(), package: v.string() }))),
     // Sticky manifest owner: `'ci'` (from `statecraft publish`) or `'desktop'`
     // (daemon-mirrored `statecraft.yaml`) locks the web editor read-only and
     // rejects `update` YAML writes; `'web'` or absent allows web editing.
     // Stamped server-side and kept separate from `publishedBundle.publisherKind`
-    // so an unrelated publish cannot silently flip editability.
+    // so an unrelated publish cannot flip editability.
     manifestSource: v.optional(
       v.union(v.literal('web'), v.literal('ci'), v.literal('desktop')),
     ),
-    // Validation status published by the frontend resolver, CLI import, tray
-    // watcher, or health checks (surfaced in `_design-systems/_status.md`).
-    // `checkedAt` is the ordering key — `updateStatus` drops older writes.
+    // Validation status from the frontend resolver, CLI, daemon, or health checks.
+    // `checkedAt` is the ordering key; `updateStatus` drops older writes.
     status: v.optional(
       v.object({
         ok: v.boolean(),
@@ -442,9 +362,7 @@ export default defineSchema({
             message: v.string(),
             hintTitle: v.optional(v.string()),
             hintSuggestion: v.optional(v.string()),
-            // A command the user can choose to run before building again,
-            // such as the folder's install command. Written by the daemon
-            // (`daemon/core/src/setup_command.rs`). Never run without a click.
+            // Optional setup command offered to the user (`daemon/core/src/setup_command.rs`).
             command: v.optional(
               v.object({
                 command: v.string(),
@@ -475,9 +393,8 @@ export default defineSchema({
         writerVersion: v.optional(v.string()),
       }),
     ),
-    // Shared Vite dev server run by the team server's worker for this design
-    // system (desktop apps use `personalDevServers`). Paths are relative to
-    // `origin`; absent when no dev server is running.
+    // Shared Vite dev server run by the team server's worker (desktop apps use
+    // `personalDevServers`). Paths are relative to `origin`.
     devServer: v.optional(
       v.object({
         // Absent on rows written before status existed, which were always running.
@@ -487,10 +404,8 @@ export default defineSchema({
         peers: v.optional(v.array(v.object({ specifier: v.string(), path: v.string() }))),
         preambles: v.optional(v.array(v.string())),
         startedAtMs: v.number(),
-        // Set when a team server runs the dev server. Browsers reach it at
-        // this signed path on the canvas address, through the server's proxy,
-        // and `origin` is the loopback address only the proxy can reach. See
-        // `lib/devServerAccess.ts`.
+        // Signed proxy path on the canvas address when run by a team server;
+        // `origin` is loopback-only. See `lib/devServerAccess.ts`.
         basePath: v.optional(v.string()),
         error: v.optional(
           v.object({
@@ -504,9 +419,7 @@ export default defineSchema({
         ),
       }),
     ),
-    // The latest "Update from repo" request. The team server's worker fetches
-    // the repo into a clone it keeps, publishes it, and runs its dev server.
-    // See `backend/repoUpdates.ts`.
+    // Latest "Update from repo" request (see `backend/repoUpdates.ts`).
     repoUpdate: v.optional(
       v.object({
         status: v.union(
@@ -517,23 +430,19 @@ export default defineSchema({
         ),
         requestedAtMs: v.number(),
         requestedBy: v.id('users'),
-        // What the update fetches. A new request for the same target while
-        // this one is queued or running is skipped. See `lib/repoUpdate.ts`.
+        // Deduplicated while queued or running; see `lib/repoUpdate.ts`.
         target: v.optional(
           v.object({
             repo: v.string(),
             branch: v.optional(v.string()),
             path: v.string(),
             commit: v.optional(v.string()),
-            // The git connection whose credential the update uses. A new
-            // connection is a new target, so the update runs again with it.
             connectionId: v.optional(v.string()),
           }),
         ),
         attemptId: v.optional(v.string()),
         claimedAtMs: v.optional(v.number()),
         completedAtMs: v.optional(v.number()),
-        // The commit the clone is at after the update.
         commit: v.optional(v.string()),
         error: v.optional(v.string()),
       }),
@@ -557,45 +466,33 @@ export default defineSchema({
             logPath: v.optional(v.string()),
           }),
         ),
-        // Mirrors `publishedBundle.publisherKind` — stamped on every build so
-        // the CLI can detect "ok came in but our attemptId never went through
-        // building" → foreign publish (exit 4). Absent on Starting transitions
-        // until the build reaches a terminal state.
+        // Mirrors `publishedBundle.publisherKind`. Lets the CLI detect a foreign
+        // publish (exit 4) when `ok` arrives without its `attemptId` building.
         publisherKind: v.optional(
           v.union(v.literal('desktop'), v.literal('ci')),
         ),
-        // The member whose daemon or token wrote this build. The server sets
-        // it from the caller. The pages read failures from
-        // `memberBuildFailures`, not from here. Absent on rows written before
-        // the field existed.
+        // Server-stamped from the caller. UI reads per-member failures from
+        // `memberBuildFailures`, not here.
         userId: v.optional(v.id('users')),
-        // No longer written. Kept so a row written by an earlier build of
-        // this change still validates.
+        // Deprecated; kept optional so older rows still validate.
         basePublishedAt: v.optional(v.number()),
       }),
     ),
-    // Ephemeral marker for PR-review-scoped DS rows. Set only on rows minted
-    // by the PR-review DS-build child (see `prReviewRuns.spawnDsBuildChild`).
-    // When set, the row is hidden from the editor's DS picker, settings, and
-    // gallery — it exists only to back the render of one PR-review run's
-    // preview projects. Cleaned up by `cleanupEphemeralDs` on the parent's
-    // terminal state (or by a safety-net cron if the worker died mid-cleanup).
-    // Direct `get` / `getBySlug` queries are intentionally not filtered so the
-    // journey-import worker's `getDsForRun` resolves the row at render time.
+    // Marks ephemeral PR-review DS rows minted by `prReviewRuns.spawnDsBuildChild`.
+    // Hidden from the DS picker, settings, and gallery; cleaned up by
+    // `cleanupEphemeralDs` or the safety-net cron. Direct `get`/`getBySlug`
+    // queries do not filter it so `getDsForRun` resolves it at render time.
     prReviewRunId: v.optional(v.id('runs')),
     // Component-editing preview row pointing to its parent design system.
-    // Distinct from `prReviewRunId` and excluded from `_cleanupEphemeralDsSweep`;
-    // removed only via `designSystemPreviewRuns.discard`, parent-DS delete cascade,
-    // or `reapPreviewIfNoPendingEdits` (`lib/pendingEdits.ts`). Kept visible to
-    // `listForWorkspace` so the editor can resolve it; pickers filter client-side.
+    // Excluded from `_cleanupEphemeralDsSweep`; removed via
+    // `designSystemPreviewRuns.discard`, parent-DS delete cascade, or
+    // `reapPreviewIfNoPendingEdits` (`lib/pendingEdits.ts`). Visible to
+    // `listForWorkspace`; pickers filter client-side.
     previewOfDesignSystemId: v.optional(v.id('designSystems')),
-    // Component names covered by this preview bundle (stored on the row rather
-    // than joined through the build run so it stays accurate across runs and
-    // survives component-project reverts for historical comments).
+    // Component names covered by this preview bundle.
     previewCoveredComponents: v.optional(v.array(v.string())),
-    // Repo identity for this design system (used by component-editing previews
-    // and PR handoff). Stores repo coordinates rather than a commit/SHA.
-    // `kind: 'folder'` carries no recoverable path.
+    // Repo coordinates for component-editing previews and PR handoff
+    // (`kind: 'folder'` carries no recoverable path).
     repoSource: v.optional(
       v.object({
         kind: v.union(v.literal('github'), v.literal('git'), v.literal('folder')),
@@ -605,29 +502,18 @@ export default defineSchema({
         label: v.optional(v.string()),
       }),
     ),
-    // True when `repoSource` came from the `repo:` block in `statecraft.yaml`.
-    // The editor then shows it read-only: the file is the source of truth.
+    // True when `repoSource` came from `repo:` in `statecraft.yaml` (shown read-only).
     repoSourceFromManifest: v.optional(v.boolean()),
-    // Repo-relative path to the manifest that builds this design system —
-    // `statecraft.yaml` at the root for most, but not all. The preview build
-    // needs it to invoke `statecraft publish` inside a clone; hardcoding the
-    // conventional path silently fails for any repo that doesn't use it.
+    // Repo-relative path to the manifest (e.g. `statecraft.yaml`) used by
+    // preview builds when invoking `statecraft publish` inside a clone.
     manifestPath: v.optional(v.string()),
-    // Pending-claim marker for PR-review v2's runner-build path. Set when
-    // `mintEphemeralPublishToken` mints an ephemeral row before the action
-    // has POSTed `/api/pr-reviews/run` (the action does the build on the
-    // runner, then posts). The matching `prReviewRuns._createFromHttp` call
-    // claims the row by clearing this field and setting `prReviewRunId`.
-    // If `_createFromHttp` never arrives (action killed mid-publish, GH
-    // workflow cancelled), the cleanup cron deletes the row once
-    // `now > expiresAt`. Mutually exclusive with `prReviewRunId` in practice:
-    // claimed rows have `prReviewRunId` set and `pendingPrReview` cleared.
+    // Pending-claim marker for PR-review runner builds. Set by
+    // `mintEphemeralPublishToken` and replaced with `prReviewRunId` when
+    // `prReviewRuns._createFromHttp` claims the row; reaped after `expiresAt`.
     pendingPrReview: v.optional(
       v.object({
         repo: v.string(),
-        // Same namespacing problem as `prReviewRuns` — without it the
-        // idempotent re-mint below could cross-claim a row minted for the same
-        // repo path and number on a different host. Absent ⇒ github.
+        // Scopes idempotent re-mints by host/provider. Absent defaults to 'github'.
         provider: v.optional(v.union(v.literal('github'), v.literal('gitlab'))),
         host: v.optional(v.string()),
         prNumber: v.number(),
@@ -635,14 +521,9 @@ export default defineSchema({
         expiresAt: v.number(),
       }),
     ),
-    // Sweep discriminator: `true` on every PR-review-scoped ephemeral row
-    // (both pending-claim rows and claimed rows), stamped at insert time. Lets
-    // `_cleanupEphemeralDsSweep` read only ephemeral rows via the
-    // `by_is_ephemeral` index instead of scanning the whole table. The old
-    // `.filter(neq prReviewRunId, undefined)` walked every row in the index
-    // (i.e. the entire table) because `.filter()` runs after the read — ~15
-    // GB/month of DB read bandwidth at the old cadence. Stays `true` for the
-    // row's whole life; a reaped row is deleted rather than un-flagged.
+    // `true` on all PR-review ephemeral rows (pending and claimed) so
+    // `_cleanupEphemeralDsSweep` queries `by_is_ephemeral` instead of scanning
+    // the full table. Never cleared; reaped rows are deleted.
     isEphemeral: v.optional(v.boolean()),
   })
     .index('by_repo_update_status', ['repoUpdate.status'])
@@ -661,8 +542,7 @@ export default defineSchema({
   designSystemBodies: defineTable({
     designSystemId: v.id('designSystems'),
     yaml: v.string(),
-    // Mirrors the same-named fields on `designSystems`. See the comments there
-    // for when each is populated — the semantics are unchanged by the move.
+    // Mirrors the deprecated columns on `designSystems`.
     manifestYaml: v.optional(v.string()),
     generatedStatecraftYaml: v.optional(v.string()),
   }).index('by_design_system', ['designSystemId']),
@@ -783,9 +663,7 @@ export default defineSchema({
     userId: v.id('users'),
     workspaceInvites: v.boolean(),
     commentNotifications: v.boolean(),
-    // Agent-run outcomes — "your import needs you" / "your import failed".
-    // Optional because every existing row predates it; readers default it to
-    // `true` (see `users.getNotificationPreferences`) rather than backfilling.
+    // Agent-run outcome emails. Optional for back-compat; readers default to `true`.
     runNotifications: v.optional(v.boolean()),
     unsubscribeToken: v.string(),
   })
@@ -794,10 +672,7 @@ export default defineSchema({
 
   notifications: defineTable({
     userId: v.id('users'),
-    // `run` covers agent-run outcomes (currently design-system imports). The
-    // same union is duplicated in `notifications._insertMany`'s validator,
-    // widening one without the other is accepted by the compiler and rejected
-    // at runtime.
+    // Keep this union in sync with `notifications._insertMany`'s validator.
     kind: v.union(
       v.literal('comment'),
       v.literal('reply'),
@@ -838,29 +713,19 @@ export default defineSchema({
     lastUsedAt: v.optional(v.number()),
     expiresAt: v.optional(v.number()),
     revokedAt: v.optional(v.number()),
-    // Server-enforced binding: when set, this token can only publish to the
-    // named `designSystems` row. Set by `mintEphemeralPublishToken` for
-    // PR-review v2 runner-side publishes so a leaked ephemeral token can't
-    // be used to overwrite any other DS (including the canonical one).
-    // Enforced inside `publishLiveManifestViaToken` — see comments there.
-    // Tokens without this field set retain their existing scope-only
-    // behaviour (e.g. customer's CI `STATECRAFT_TOKEN` publishes to whatever
-    // slug their `statecraft.yaml` names).
+    // When set, restricts this token to publishing only the named `designSystems`
+    // row (enforced in `publishLiveManifestViaToken`). Used by ephemeral PR-review
+    // tokens; unset tokens can publish to any slug in the workspace.
     boundDesignSystemId: v.optional(v.id('designSystems')),
   })
     .index('by_workspace', ['workspaceId'])
     .index('by_token_hash', ['tokenHash']),
 
-  // Short-lived PKCE-style tickets bridging the browser handoff flow to the
-  // desktop tray. Minted when a signed-in browser user authorizes a desktop
-  // app, redeemed once by the tray submitting the matching `codeVerifier`.
-  // TTL ~2 minutes; `consumedAt` is set on successful redeem so replay
-  // attempts are no-ops.
+  // Short-lived PKCE tickets (~2 min TTL) bridging browser auth to the desktop
+  // tray. Redeemed once with the matching `codeVerifier`; `consumedAt` blocks replay.
   desktopAuthTickets: defineTable({
     ticketId: v.string(),
-    // base64url(sha256(codeVerifier)) — the tray keeps the `codeVerifier`
-    // secret and proves possession at redemption time. Challenge is safe to
-    // transit via the deep link and to store at rest.
+    // base64url(sha256(codeVerifier)); tray proves possession of `codeVerifier` on redeem.
     challenge: v.string(),
     userId: v.id('users'),
     expiresAt: v.number(),
@@ -894,16 +759,10 @@ export default defineSchema({
     reportedAt: v.number(),
     reportedBy: v.id('users'),
     clientVersion: v.string(),
-    // Which writer produced this row. Browsers write `runtimeError` from
-    // react-live's catch + occasionally `parseError` from local Babel parse;
-    // the daemon writes `parseError` from its Layer 1 scope check
-    // (`state_status::validate_state`); the journey-worker's render
-    // harness writes either slot when its post-flight render check fails
-    // and auto-refinement can't recover. All paths share the table so the
-    // CLI's `project errors --wait` has one polling target, and this field
-    // tells them apart so writes from one source don't overwrite a fresher
-    // write from another. Optional for rows written before this field
-    // shipped; readers treat absent as `'browser'`.
+    // Writer source (browsers write `runtimeError` / Babel `parseError`, daemon
+    // writes Layer 1 `parseError`, worker writes post-flight render errors).
+    // Prevents one writer from overwriting a fresher write from another.
+    // Optional for back-compat; absent defaults to 'browser'.
     source: v.optional(
       v.union(v.literal('daemon'), v.literal('browser'), v.literal('agent')),
     ),
@@ -1020,16 +879,10 @@ export default defineSchema({
     createdAt: v.number(),
   }).index('by_task_status', ['taskId', 'status']),
 
-  // System-level tokens for the journey-worker (and any future background
-  // service) to authenticate to Backend. Mirrors `workspaceApiTokens` in
-  // shape (hash-stored, scopes array, lifecycle fields) but is global, not
-  // workspace-scoped — the worker processes runs across every workspace, and
-  // user-level authorization is enforced inside each mutation via the run's
-  // stamped `userId`. Plaintext format: `sct_<32 random bytes base64url>`,
-  // shown once at mint, never persisted.
-  //
-  // The local stack mints the worker's token with `serviceTokens:mint` when it
-  // starts (`scripts/local/stack.mjs`). There is no UI for tokens.
+  // Global service tokens for background workers (`sct_<32B base64url>`,
+  // hash-stored, plaintext shown once at mint). Unlike `workspaceApiTokens`,
+  // these span workspaces; user-level auth is enforced per mutation via the
+  // run's `userId`. Minted at local stack startup (`scripts/local/stack.mjs`).
   serviceTokens: defineTable({
     name: v.string(),
     tokenHash: v.string(),
@@ -1047,10 +900,8 @@ export default defineSchema({
     .index('by_run', ['runId']),
 
   // GitHub App installations. One row per (userId, GitHub installation_id).
-  // A user who installs Statecraft on their personal account plus two orgs
-  // has three rows. `repositoriesCache` mirrors the install's repo subset for
-  // snappy UI; invalidated by `installation_repositories` webhooks and force-
-  // refreshed before any user-visible decision depends on the list.
+  // `repositoriesCache` is invalidated by `installation_repositories` webhooks
+  // and refreshed before user-visible decisions depend on it.
   githubInstallations: defineTable({
     userId: v.id('users'),
     installationId: v.number(),
@@ -1104,18 +955,14 @@ export default defineSchema({
     .index('by_expiry', ['expiresAt']),
 
   // Single-use OAuth CSRF nonces (~10 min TTL) for GitHub manage-repos and
-  // GitLab OAuth callbacks (`backend/oauthStates.ts`). Table retains its
-  // original GitHub-prefixed name to avoid a rename migration.
+  // GitLab OAuth callbacks (`backend/oauthStates.ts`).
   githubUserOAuthStates: defineTable({
     state: v.string(),
     userId: v.id('users'),
-    // Where to send the user after the callback. Rides alongside the nonce
-    // rather than being it; see the note in `lib/oauthState.ts` about the two
-    // different things called `state`.
+    // Post-callback redirect target (separate from the CSRF `state` nonce; see `lib/oauthState.ts`).
     redirectTo: v.string(),
-    // Absent ⇒ 'github'. Checked on consume, so a nonce minted for the
-    // (read-only) GitHub manage-repos dance can't be redeemed at the GitLab
-    // callback, which persists a credential.
+    // Absent defaults to 'github'. Checked on consume so a GitHub manage-repos
+    // nonce cannot be redeemed at the GitLab callback.
     provider: v.optional(v.union(v.literal('github'), v.literal('gitlab'))),
     createdAt: v.number(),
   })
@@ -1126,12 +973,9 @@ export default defineSchema({
 
 
 
-  // A chat thread (one conversation) inside a project's Agents tab. Each
-  // project has its own independent list of threads — the ChatGPT/Claude
-  // "multiple chats you can navigate between" pattern. `title` is derived
-  // client-side from the first user message (no LLM call); `updatedAt` is
-  // bumped on every appended message so `listThreads` can sort most-recent
-  // first. See backend/editorAgent.ts + src/components/AgentsPanel.tsx.
+  // Chat thread in a project's Agents tab. `title` is derived client-side from
+  // the first user message; `updatedAt` bumps on every message for sorting.
+  // See backend/editorAgent.ts and src/components/AgentsPanel.tsx.
   editorAgentThreads: defineTable({
     projectId: v.id('projects'),
     userId: v.id('users'),
@@ -1140,18 +984,11 @@ export default defineSchema({
     updatedAt: v.number(),
   }).index('by_project', ['projectId', 'updatedAt']),
 
-  // Persisted transcript for the in-editor Claude chat panel. One row per
-  // message (user / assistant / tool turn), keyed to its `threadId` (and the
-  // `projectId` the chat was started in, kept for `by_project` scans +
-  // legacy adoption). `blocks` is a JSON string of the message's content
-  // blocks (text / tool_use / tool_result / thinking-summary) so the panel
-  // can re-render history after a reload. `checkpoint`, present on the
-  // assistant message that opens a turn with canvas edits, is a JSON map of
-  // `{ [projectId]: serialized-pre-edit-content }` powering the "restore to
-  // before this change" affordance (independent of the yjs UndoManager).
-  // `threadId` is optional so legacy single-chat rows (pre-threads) validate;
-  // `adoptLegacy` lazily wraps them into one thread on first load.
-  // See backend/editorAgent.ts + src/agent/editorCheckpoints.ts.
+  // Persisted transcript for the in-editor chat panel (one row per message).
+  // `blocks` is JSON content blocks for reload rendering; `checkpoint` is a
+  // JSON map `{ [projectId]: pre-edit content }` for restoring before canvas edits.
+  // `threadId` is optional for legacy rows (lazily wrapped by `adoptLegacy`).
+  // See backend/editorAgent.ts and src/agent/editorCheckpoints.ts.
   editorAgentMessages: defineTable({
     projectId: v.id('projects'),
     threadId: v.optional(v.id('editorAgentThreads')),
@@ -1168,8 +1005,8 @@ export default defineSchema({
     .index('by_project', ['projectId', 'createdAt'])
     .index('by_thread', ['threadId', 'createdAt']),
 
-  // BYO Anthropic key at rest, AES-GCM encrypted (see backend/agentKeys.ts). Only `last4` is ever returned to the client; the worker
-  // gets the decrypted key over the service-token channel only.
+  // BYO Anthropic key, AES-GCM encrypted (see backend/agentKeys.ts).
+  // Only `last4` reaches the client; the worker receives plaintext over service-token auth.
   userAnthropicKeys: defineTable({
     userId: v.id('users'),
     ciphertext: v.string(),
@@ -1178,48 +1015,39 @@ export default defineSchema({
     createdAt: v.number(),
   }).index('by_user', ['userId']),
 
-  // Third-party publish-destination credentials (Linear, Notion, etc.), one row
-  // per `(user, provider)`. AES-GCM encrypted via `lib/secretBox`
-  // (`INTEGRATION_ENC_SECRET`); only `label`/`last4` reach the browser, and
-  // plaintext travels to the worker over the service-token channel only.
+  // Third-party publish-destination credentials (Linear, Notion), one row per
+  // `(user, provider)`. AES-GCM encrypted via `lib/secretBox` (`INTEGRATION_ENC_SECRET`);
+  // only `label` and `last4` reach the browser, and plaintext goes to the worker
+  // over service-token auth only.
   integrationCredentials: defineTable({
     userId: v.id('users'),
     provider: v.union(v.literal('linear'), v.literal('notion')),
     ciphertext: v.string(),
     iv: v.string(),
-    // Human label captured when the token was verified (e.g. the Linear org /
-    // Notion workspace name) — shown on the connection card.
+    // Captured at verification (e.g. Linear org or Notion workspace name).
     label: v.string(),
     last4: v.string(),
     createdAt: v.number(),
   }).index('by_user', ['userId']).index('by_user_provider', ['userId', 'provider']),
 
-  // A user's connected Figma account (Import-from-Figma flow). Unlike the
-  // GitHub App (a server-to-server installation token minted from a private
-  // key) this is an authorization-code OAuth grant: we store the access token
-  // and a refresh token, both AES-GCM-encrypted at rest (shared lib/secretBox,
-  // under FIGMA_TOKEN_ENC_SECRET → INTEGRATION_ENC_SECRET → AGENT_KEY_ENC_SECRET).
-  // Figma access tokens expire (~90d) so `getFigmaTokenForRun` refreshes on
-  // demand via the refresh token. Only `handle`/`email` ever reach the browser;
-  // plaintext tokens travel to the worker exclusively over the service-token
-  // channel. One row per user (a re-connect upserts).
+  // Connected Figma account per user (re-connect upserts). Tokens are AES-GCM
+  // encrypted via `lib/secretBox` (`FIGMA_TOKEN_ENC_SECRET` ->
+  // `INTEGRATION_ENC_SECRET` -> `AGENT_KEY_ENC_SECRET`). Only `handle`/`email`
+  // reach the browser; plaintext goes to the worker over service-token auth only.
+  // OAuth access tokens (~90d) are refreshed on demand by `getFigmaTokenForRun`.
   figmaConnections: defineTable({
     userId: v.id('users'),
     accessTokenCipher: v.string(),
     accessTokenIv: v.string(),
-    // How the token is presented to Figma. 'oauth' (or absent, for rows
-    // written before personal tokens existed) is an OAuth access token sent as
-    // `Authorization: Bearer` and refreshed before expiry. 'pat' is a personal
-    // access token the user pasted, sent as `X-Figma-Token`, with no expiry we
-    // know of and nothing to refresh from.
+    // 'oauth' (or absent on older rows) sends `Authorization: Bearer` and
+    // refreshes before expiry. 'pat' sends `X-Figma-Token` with no refresh.
     tokenKind: v.optional(v.union(v.literal('oauth'), v.literal('pat'))),
-    // OAuth only. A 'pat' row leaves these unset.
+    // OAuth only; unset for 'pat'.
     refreshTokenCipher: v.optional(v.string()),
     refreshTokenIv: v.optional(v.string()),
-    // Epoch ms when the access token expires; refreshed lazily before use.
-    // OAuth only.
+    // Epoch ms when the OAuth access token expires; refreshed lazily before use.
     accessTokenExpiresAt: v.optional(v.number()),
-    // Identity captured from GET /v1/me at connect time, for the account card.
+    // Captured from GET /v1/me at connect time.
     figmaUserId: v.string(),
     handle: v.string(),
     email: v.optional(v.string()),
@@ -1228,9 +1056,7 @@ export default defineSchema({
     updatedAt: v.number(),
   }).index('by_user', ['userId']),
 
-  // Short-lived state rows for the Figma authorization-code OAuth dance —
-  // direct analog of githubUserOAuthStates. Consumed on callback or expire
-  // after ~10 minutes.
+  // Single-use OAuth CSRF states for Figma (~10 min TTL), analogous to `githubUserOAuthStates`.
   figmaOAuthStates: defineTable({
     state: v.string(),
     userId: v.id('users'),
@@ -1271,64 +1097,52 @@ export default defineSchema({
     .index('by_created', ['createdAt']),
 
   // Stored credentials for non-GitHub git hosts (gitlab.com, self-hosted GitLab,
-  // Gitea, Bitbucket, any HTTPS remote) plus the fallback GitHub PAT. Separate
-  // from `githubInstallations` (on-demand tokens) and `integrationCredentials`
-  // (one row per provider), using `lib/secretBox` encryption and worker-only
-  // service-token delivery.
+  // Gitea, Bitbucket, any HTTPS remote) plus fallback GitHub PATs. Encrypted
+  // via `lib/secretBox` and delivered to the worker over service-token auth only.
   gitConnections: defineTable({
     userId: v.id('users'),
-    // 'gitlab' unlocks the native API paths (project autocomplete, merge
-    // requests, issues). 'generic' is clone-only: we can read the repo and
-    // nothing else, which is all import and plan-grounding ever need.
-    // 'github' is a GitHub personal access token (host github.com), used for
-    // `repoSource.kind: 'github'` when no GitHub App installation covers the
-    // repo. It is never offered to the `kind: 'git'` arm, and
-    // `listConnections` leaves it out; see `lib/gitCredential.ts`.
+    // 'gitlab' enables native API paths (autocomplete, MRs, issues).
+    // 'generic' is clone-only.
+    // 'github' is a fallback GitHub PAT for `repoSource.kind: 'github'` when no
+    // App installation covers the repo; excluded from `kind: 'git'` and
+    // `listConnections` (see `lib/gitCredential.ts`).
     provider: v.union(v.literal('gitlab'), v.literal('generic'), v.literal('github')),
-    // Canonical host, normalized by `lib/ssrfGuard.normalizeGitHost`:
-    // lowercased, no trailing dot, `host` or `host:port` for https and
-    // `http://host[:port]` for http. Always re-checked
-    // against `checkGitHostForSsrf` at use time, not just at save time.
+    // Canonical host normalized by `lib/ssrfGuard.normalizeGitHost` (lowercased,
+    // no trailing dot, `host[:port]` for https or `http://host[:port]` for http).
+    // Re-checked against `checkGitHostForSsrf` at use time.
     host: v.string(),
-    // Display name for the connection card (the GitLab username/instance name
-    // when we could resolve one, else the host).
+    // Display name (resolved username/instance name, or the host).
     label: v.string(),
-    // How the token is presented to git. Decides the URL userinfo:
-    //   oauth2       → `oauth2:<token>@host`        (gitlab)
-    //   basic        → `<username>:<token>@host`    (bitbucket, gitea)
-    //   bearer       → `x-token-auth:<token>@host`  (token-as-password hosts)
+    // URL userinfo format:
+    //   oauth2 -> `oauth2:<token>@host` (gitlab)
+    //   basic  -> `<username>:<token>@host` (bitbucket, gitea)
+    //   bearer -> `x-token-auth:<token>@host`
     authScheme: v.union(v.literal('oauth2'), v.literal('basic'), v.literal('bearer')),
     tokenUsername: v.optional(v.string()),
-    // lib/secretBox SecretBlob. Same shape + same env secret as
-    // integrationCredentials.
+    // `lib/secretBox` SecretBlob (same env secret as `integrationCredentials`).
     ciphertext: v.string(),
     iv: v.string(),
     last4: v.string(),
-    // --- GitLab OAuth only. PAT connections leave these unset. ---
+    // GitLab OAuth only; unset for PAT connections.
     refreshCiphertext: v.optional(v.string()),
     refreshIv: v.optional(v.string()),
     accessTokenExpiresAt: v.optional(v.number()),
-    // Expiring lease claimed before refreshing a rotating GitLab refresh token,
-    // so concurrent runs wait and re-read instead of invalidating each other's
-    // single-use refresh token.
+    // Expiring lease claimed before refreshing a rotating GitLab refresh token
+    // so concurrent runs wait and re-read instead of invalidating the token.
     refreshLeaseUntil: v.optional(v.number()),
     // Coarse consent tier: `'read'` (`read_api read_repository`) by default;
     // `'write'` (`api`) requires explicit re-authorization. Resolver rejects
     // writes against `'read'` connections at run start.
     grantedScope: v.optional(v.union(v.literal('read'), v.literal('write'))),
     // Exact `resource: action` permissions from `GET /personal_access_tokens/self`
-    // for fine-grained GitLab PATs. Unset means "unknown" (not empty), so the
-    // resolver falls back to `grantedScope`.
+    // for fine-grained GitLab PATs. Unset means unknown (falls back to `grantedScope`).
     grantedPermissions: v.optional(v.array(v.string())),
     externalUserId: v.optional(v.string()),
     externalUsername: v.optional(v.string()),
-    // 'host' → the credential covers every repo on this host.
-    // 'repo' → it covers exactly `repoPath` (a deploy/project token).
+    // 'host' covers every repo on this host; 'repo' covers only `repoPath`.
     scopeKind: v.union(v.literal('host'), v.literal('repo')),
     repoPath: v.optional(v.string()),
-    // Set when a refresh failed or the host rejected the token. The Integrations
-    // card renders a Reconnect CTA instead of every future run failing the same
-    // way with no explanation.
+    // Set when refresh fails or the host rejects the token; triggers Reconnect UI.
     requiresReconnect: v.optional(v.boolean()),
     createdAt: v.number(),
     updatedAt: v.number(),
@@ -1372,9 +1186,8 @@ export default defineSchema({
     .index('by_token_hash', ['tokenHash'])
     .index('by_user', ['userId']),
 
-  // Single-row watermark for `backend/storageSweep.ts`, so each `_storage` blob
-  // is checked once once it passes the grace window rather than re-scanning all
-  // stored files on every cron tick.
+  // Single-row watermark for `backend/storageSweep.ts` so each `_storage` blob
+  // is checked once after the grace window instead of rescanning every tick.
   storageSweepCursor: defineTable({
     afterCreationTime: v.number(),
     seenAtBoundary: v.array(v.id('_storage')),

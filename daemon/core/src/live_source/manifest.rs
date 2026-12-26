@@ -11,327 +11,206 @@ use serde::Deserialize;
 
 use crate::importer::bundler::Framework;
 
-/// Parsed manifest: the original YAML text plus the build block and
-/// scope list extracted from it. Other top-level fields are not parsed
-/// here — the server's TS validator owns full-schema validation.
+/// Parsed manifest: original YAML text plus build/install config and `scope:`.
+/// Full schema validation happens server-side in `src/adapters/yamlSchema.ts`.
 #[derive(Debug)]
 pub struct Manifest {
-    /// Non-fatal load findings (e.g. unrecognised keys that serde would drop
-    /// silently), carried on the manifest so every caller receives them.
+    /// Non-fatal load findings (e.g. unrecognised keys ignored by serde).
     pub warnings: Vec<crate::importer::BuildWarning>,
-    /// Absolute path the manifest was loaded from. Used to resolve
-    /// `build.entry` / `build.frame` against the manifest's own
-    /// directory.
+    /// Absolute path the manifest was loaded from; used to resolve `build.entry` and `build.frame`.
     pub path: PathBuf,
-    /// Original YAML body, byte-identical to what was on disk. This is
-    /// what the publish mutation uploads.
+    /// Original YAML body, byte-identical to disk, uploaded by `publish`.
     pub yaml: String,
-    /// Top-level `name:` — the design system's display name. `None` when
-    /// the manifest omits it (the caller then falls back to a slug-derived
-    /// name for the Backend row's `name` column).
+    /// Top-level `name:` display name (`None` falls back to a slug-derived name).
     pub name: Option<String>,
-    /// Top-level `slug:` — target design-system row; `None` requires `--slug`
-    /// on `publish`. Keeps CI and desktop builds targeting the same row.
+    /// Top-level `slug:` target design-system row (`None` requires `--slug` on `publish`).
     pub slug: Option<String>,
-    /// Top-level `repo:`, the repository this manifest is in. `statecraft
-    /// publish` saves it with the design system, so the team server can fetch
-    /// the repository and run its dev server.
+    /// Top-level `repo:`, saved with the design system so the team server can fetch and run it.
     pub repo: Option<ManifestRepo>,
     pub build: ManifestBuild,
-    /// Top-level `vueVersion:` — optional exact Vue version pinning both
-    /// scratch `@vue/compiler-sfc` and the in-iframe runtime (`None` uses
-    /// `DEFAULT_VUE_VERSION`). Ignored for React. Shared key: preserved by
-    /// `strip_ci_only_blocks` so it reaches the editor row and canvas importmap.
+    /// Top-level `vueVersion:` pinning scratch `@vue/compiler-sfc` and the iframe runtime
+    /// (`None` uses `DEFAULT_VUE_VERSION`). Ignored for React. Preserved by `strip_ci_only_blocks`.
     pub vue_version: Option<String>,
-    /// Top-level `peers:` — per-design-system importmap pins (Mechanism 2).
-    /// Empty when absent. Shared key; see `ManifestPeer`.
+    /// Top-level `peers:` importmap pins; preserved by `strip_ci_only_blocks`. See `ManifestPeer`.
     pub peers: Vec<ManifestPeer>,
-    /// Hand-authored identifiers exposed to state JSX. Empty if absent
-    /// from the manifest. Diffed against the bundle's named exports for
-    /// the publish-time mismatch warning.
+    /// Hand-authored identifiers exposed to state JSX; diffed against bundle exports at publish time.
     pub scope: Vec<String>,
-    /// Top-level `scopeNamespace:` when set — a whole-module alias. Read only
-    /// so the `scope_empty` warning can stay silent for a manifest that binds
-    /// its bundle this way instead of by name.
+    /// Top-level `scopeNamespace:` whole-module alias. Read to suppress `scope_empty` warnings.
     pub scope_namespace: Option<String>,
-    /// Families named by the top-level `fonts:` block. The build does not act
-    /// on `fonts:`; it stays a server-owned key that `strip_ci_only_blocks`
-    /// leaves on the row for the editor to inject into the frame head. But the
-    /// missing-face warning has to know what the frame will supply, or it
-    /// reports a font the author has already declared. Empty when absent.
+    /// Families declared in top-level `fonts:`. Server-owned (preserved by `strip_ci_only_blocks`);
+    /// read here so missing-face warnings account for fonts injected by the frame head.
     pub font_families: Vec<String>,
-    /// Whether the top-level `stylesheets:` block names anything. Read for the
-    /// same reason and no other: the build cannot see inside an external
-    /// stylesheet, so a manifest that has one gets a hedged warning rather than
-    /// a confident one.
+    /// Whether top-level `stylesheets:` is non-empty. Read so missing-face warnings hedge when
+    /// external stylesheets may supply faces.
     pub has_stylesheets: bool,
-    /// Whether `styleCache.kind` names a runtime CSS-in-JS library, such as
-    /// `emotion` or `styled-components`. Such a bundle has no CSS file, so the
-    /// empty-CSS warning does not apply.
+    /// Whether `styleCache.kind` names a runtime CSS-in-JS library (`emotion`, `styled-components`),
+    /// which emits no CSS file and skips the empty-CSS warning.
     pub runtime_style_cache: bool,
-    /// Bundle exports that `providers` uses: each provider's and sibling's
-    /// `import`, and the first name of every `$ref` and `$factory`. These need
-    /// not be in `scope`, so the scope warning leaves them out.
+    /// Bundle exports referenced by `providers` (`import`, and the leading identifier of `$ref` /
+    /// `$factory`). Excluded from scope mismatch warnings.
     pub provider_names: Vec<String>,
-    /// Extra UnoCSS safelist entries: the author's `unocss.build.safelist:`
-    /// plus icon utility classes harvested from `components[].snippet`. Merged
-    /// here rather than in the bundler so there is one answer to "what does
-    /// this manifest add to the safelist", and so the snippet harvest happens
-    /// where the snippets are already parsed.
+    /// Combined UnoCSS safelist: `unocss.build.safelist` plus icon utility classes harvested from
+    /// `components[].snippet`.
     pub unocss_extra_safelist: Vec<String>,
-    /// Top-level `cssEngine:` field — `vanilla-extract` / `linaria` /
-    /// `pigment-css` / `stylex` / `compiled` / `macaron` / `panda`, or
-    /// absent for "no engine". Validated against the registry on
-    /// load; typos hard-error at parse time so a misspelled engine
-    /// doesn't silently publish a broken bundle.
+    /// Top-level `cssEngine:` (`vanilla-extract`, `linaria`, `pigment-css`, `stylex`, `compiled`,
+    /// `macaron`, `panda`). Validated against the registry at load time.
     pub css_engine: Option<String>,
-    /// Top-level `pandaConfig:` field — repo-relative path to
-    /// `panda.config.*`. Required when `css_engine == Some("panda")`;
-    /// the bundler hard-errors at preflight otherwise.
+    /// Top-level `pandaConfig:` repo-relative path to `panda.config.*`. Required for `cssEngine: panda`.
     pub panda_config: Option<String>,
-    /// Top-level `cssEngineImports:` field — extra side-effect imports
-    /// the bundler prepends to the scratch entry alongside the engine's
-    /// registry-default `entry_imports`. Required for
-    /// `css_engine == Some("panda")` (Panda's layer-directive CSS
-    /// lives wherever the user puts it). Optional for every other
-    /// engine. Empty when absent from the manifest.
+    /// Top-level `cssEngineImports:` extra side-effect imports prepended to the scratch entry
+    /// alongside registry defaults. Required for `cssEngine: panda`.
     pub css_engine_imports: Vec<String>,
-    /// Top-level `cssEngineImportsReplaceDefaults:` field — when
-    /// `true`, the engine's registry-default `entry_imports` are
-    /// skipped and only `css_engine_imports` is prepended. Escape
-    /// hatch for non-standard setups; defaults to `false`.
+    /// Top-level `cssEngineImportsReplaceDefaults:`. When `true`, skips registry-default
+    /// `entry_imports` and prepends only `css_engine_imports`.
     pub css_engine_imports_replace_defaults: bool,
-    /// Resolved `tailwind.build:` sub-block (`None` when absent), threaded into
-    /// `LiveBundleSpec`. The sibling `tailwind.render:` sub-block is editor-only
-    /// runtime Play CDN config and is left untouched by `strip_ci_only_blocks`.
+    /// Resolved `tailwind.build:` sub-block. The sibling `tailwind.render:` sub-block is
+    /// editor-only runtime Play CDN config and is preserved by `strip_ci_only_blocks`.
     pub tailwind_build: Option<ManifestTailwindBuild>,
-    /// Resolved contents of the manifest's `unocss.build:` sub-block.
-    /// `None` when the block is absent (the typical case for non-UnoCSS
-    /// repos). When `Some`, the CI publish path threads it into
-    /// `LiveBundleSpec.unocss_build` and the bundler wires UnoCSS's
-    /// `unocss/vite` plugin + presets + virtual-CSS-module import.
-    /// Mirrors the shape of `tailwind_build` deliberately: UnoCSS is
-    /// config-heavy enough (presets, transformers, attributify mode)
-    /// to warrant a dedicated block rather than riding flat
-    /// `cssEngine: unocss`.
+    /// Resolved `unocss.build:` sub-block, threaded into `LiveBundleSpec.unocss_build`.
     pub unocss_build: Option<ManifestUnocssBuild>,
     pub install: ManifestInstall,
-    /// Top-level `aliases:` list — Vite `resolve.alias` entries. Empty
-    /// when absent.
+    /// Top-level `aliases:` Vite `resolve.alias` entries.
     pub aliases: Vec<ManifestAlias>,
-    /// Top-level `resolveConditions:` list — extra Vite
-    /// `resolve.conditions` to honour. Empty when absent.
+    /// Top-level `resolveConditions:` extra Vite `resolve.conditions`.
     pub resolve_conditions: Vec<String>,
-    /// Top-level `scssShared:` — repo-relative path(s) to SCSS files prepended
-    /// to every `<style lang="scss">` block in order. Accepts a scalar or list
-    /// in YAML. Empty when absent.
+    /// Top-level `scssShared:` repo-relative SCSS files prepended in order to every
+    /// `<style lang="scss">` block. Accepts a scalar or list in YAML.
     pub scss_shared: Vec<String>,
-    /// Top-level `scssLoadPaths:` — repo-relative directories added to
-    /// Sass's load path, so a shared file's own bare `@use 'abstracts/x'`
-    /// resolves. Empty when absent. Mirrors what an app's vite config
-    /// does with `css.preprocessorOptions.scss.loadPaths`; without it,
-    /// `scssShared` files that aren't self-contained fail to compile.
+    /// Top-level `scssLoadPaths:` repo-relative directories added to Sass's load path
+    /// (`css.preprocessorOptions.scss.loadPaths`).
     pub scss_load_paths: Vec<String>,
-    /// Top-level `defines:` list — Vite `define:` build-time globals.
-    /// Empty when absent.
+    /// Top-level `defines:` Vite `define:` build-time globals.
     pub defines: Vec<ManifestDefine>,
 }
 
-
-
-
-
-/// UnoCSS build-time configuration parsed from the manifest's
-/// `unocss.build:` sub-block. Paths stay as repo-relative strings here;
-/// the bundler resolves them against `repo_root` at scratch-config
-/// emit time (UnoCSS's Vite plugin needs an absolute path, but we
-/// don't canonicalise here because the path doesn't have to exist on
-/// disk yet: `uno.config.ts` can be in a TypeScript-only repo that
-/// builds via `ts-node` at runtime).
+/// UnoCSS build configuration from `unocss.build:`. Paths stay repo-relative and
+/// are resolved against `repo_root` when emitting the scratch config (they are not
+/// canonicalised here because `uno.config.ts` may not exist on disk yet).
 #[derive(Debug, Clone)]
 pub struct ManifestUnocssBuild {
-    /// Repo-relative path to `uno.config.{ts,js,mjs,cjs}`. `None` when
-    /// the sub-block omits `config:`; UnoCSS's own resolver then
-    /// walks for a conventionally-named config file at the user's
-    /// repo root.
+    /// Repo-relative path to `uno.config.{ts,js,mjs,cjs}`; when `None`, UnoCSS searches `repo_root`.
     pub config: Option<String>,
-    /// Repo-relative paths to CSS files the bundler also imports
-    /// alongside `virtual:uno.css`. Empty when the sub-block omits
-    /// `globalsCss:`.
+    /// Repo-relative CSS files imported alongside `virtual:uno.css`.
     pub globals_css: Vec<String>,
-    /// UnoCSS preset names (`uno`, `attributify`, `icons`, etc.).
-    /// Each maps to an `@unocss/preset-<name>` scratch devDep + a
-    /// `preset<Pascal>()` entry in the plugin call. Empty when the
-    /// sub-block omits `presets:` — the user's `uno.config.*` then
-    /// owns preset selection entirely.
+    /// UnoCSS preset names (`uno`, `attributify`, `icons`, etc.), mapped to `@unocss/preset-<name>`
+    /// and `preset<Pascal>()`. When empty, `uno.config.*` owns preset selection.
     pub presets: Vec<String>,
-    /// Extra class names to emit CSS for regardless of what the repo scan
-    /// finds. UnoCSS is JIT and scans the design system's own repo; a state's
-    /// source lives in Backend, so anything a designer types there is invisible
-    /// to it. The shared utility surface covers the ordinary vocabulary
-    /// automatically — this block is for the classes only the author knows,
-    /// above all `presetIcons` names like `i-mdi:server`, whose set is
-    /// unbounded and depends on which `@iconify-json/<collection>` is
-    /// installed. Empty when the sub-block omits `safelist:`.
+    /// Extra class names to emit CSS for regardless of repo scanning (e.g. `presetIcons` names
+    /// like `i-mdi:server` used in Backend states).
     pub safelist: Vec<String>,
 }
 
-/// Tailwind build-time configuration parsed from the manifest's
-/// `tailwind.build:` sub-block. Paths are absolute (canonicalised
-/// against the manifest's directory at load time) so the bundler
-/// doesn't have to re-resolve them.
+/// Tailwind build configuration from `tailwind.build:`. Paths are canonicalised
+/// against the manifest directory at load time.
 #[derive(Debug, Clone)]
 pub struct ManifestTailwindBuild {
-    /// `"v3"` / `"v4"` / `"none"`. Parsed via
-    /// `TailwindMode::from_sidecar`; unknown strings fall to None.
+    /// `"v3"`, `"v4"`, or `"none"`; parsed via `TailwindMode::from_sidecar`.
     pub mode: String,
-    /// Repo-relative globals CSS paths the bundler `@import`s. Empty
-    /// when the block omits `globalsCss:`. Resolved absolute against
-    /// the manifest's directory.
+    /// Absolute paths to globals CSS files `@import`ed by the bundler.
     pub globals_css: Vec<PathBuf>,
-    /// Absolute path to `tailwind.config.{ts,js,mjs,cjs}` — required
-    /// for v3 mode (the build hard-errors at preflight otherwise),
-    /// optional / ignored for v4 / none.
+    /// Absolute path to `tailwind.config.{ts,js,mjs,cjs}`. Required for `v3`; ignored for `v4`/`none`.
     pub config: Option<PathBuf>,
-    /// Absolute-path glob patterns appended to the user's Tailwind `content:`
-    /// array via a generated wrapper config (e.g., for monorepo shared presets
-    /// whose `content:` paths resolve against the preset directory). Stored as
-    /// raw strings because globs aren't canonicalizable; resolved against
-    /// `manifest_dir` at load time.
+    /// Absolute-path glob patterns appended to Tailwind's `content:` array via a generated
+    /// wrapper config. Kept as strings because globs cannot be canonicalised.
     pub content: Vec<String>,
 }
 
 #[derive(Debug)]
 pub struct ManifestBuild {
-    /// Absolute path to the bundle entry, resolved against the
-    /// manifest's directory.
+    /// Absolute path to the bundle entry, resolved against the manifest directory.
     pub entry_abs: PathBuf,
-    /// Inline entry module source (`build.entrySource`). When set, the
-    /// bundler synthesises the barrel into the scratch and `entry_abs` is a
-    /// placeholder it never reads.
+    /// Inline entry module source (`build.entrySource`). When set, the bundler synthesises
+    /// a scratch barrel and ignores `entry_abs`.
     pub entry_source: Option<String>,
     pub framework: Framework,
-    /// Absolute path to the optional provider wrapper. `None` when the
-    /// manifest doesn't declare `build.frame`.
+    /// Absolute path to the optional provider wrapper (`build.frame`).
     pub frame_abs: Option<PathBuf>,
-    /// Inline frame wrapper source from `build.frameSource`. `None` when
-    /// absent. Mutually exclusive with `frame_abs`: `load_manifest`
-    /// rejects a manifest that declares both.
+    /// Inline frame wrapper source (`build.frameSource`); mutually exclusive with `frame_abs`.
     pub frame_source: Option<String>,
-    /// Language for `frame_source` (`tsx` / `jsx` / `vue`), used by the
-    /// bundler to pick the scratch frame file's extension. `None` when
-    /// `frame_source` is `None` or the manifest omits `frameLanguage`
-    /// (the bundler then defaults from `framework`).
+    /// Extension hint for `frame_source` (`tsx`, `jsx`, `vue`); defaults from `framework` when `None`.
     pub frame_language: Option<String>,
     /// Absolute path to the optional app-install hook (`build.frameInstall`).
-    /// `None` when the manifest doesn't declare one.
     pub frame_install_abs: Option<PathBuf>,
-    /// Inline app-install hook source from `build.frameInstallSource`.
-    /// Mutually exclusive with `frame_install_abs`.
+    /// Inline app-install hook source (`build.frameInstallSource`); mutually exclusive with `frame_install_abs`.
     pub frame_install_source: Option<String>,
-    /// Absolute path to a module whose default export is an array of Vite
-    /// plugins (`build.plugins`), for transforms the repo's own Vite config
-    /// applies (e.g. `unplugin-auto-import`). Same trust model as
-    /// `workspaceBuildCommand`.
+    /// Absolute path to a module default-exporting an array of Vite plugins (`build.plugins`).
+    /// Same trust model as `workspaceBuildCommand`.
     pub plugins_abs: Option<PathBuf>,
-    /// Inline plugin-array source from `build.pluginsSource`. Mutually
-    /// exclusive with `plugins_abs`.
+    /// Inline plugin-array source (`build.pluginsSource`); mutually exclusive with `plugins_abs`.
     pub plugins_source: Option<String>,
-    /// `build.extraPackages` — npm packages (name → semver range) installed
-    /// into the build scratch alongside the ones the bundler picks itself.
-    /// Empty when absent. See `LiveBundleSpec::extra_packages` for why a
-    /// manifest needs this at all.
+    /// `build.extraPackages`: npm packages (`name` -> semver range) installed into the build scratch.
+    /// See `LiveBundleSpec::extra_packages`.
     pub extra_packages: std::collections::BTreeMap<String, String>,
-    /// Build with the repo's own bundler (`build.bundler`). `None` keeps the
-    /// built-in bundler.
+    /// Repo-native bundler options (`build.bundler`). `None` uses the built-in bundler.
     pub native: Option<crate::importer::native_build::NativeBuildOptions>,
 }
 
-/// Install-time configuration from the manifest's top-level `install:` block,
-/// shared by desktop daemon and CI publish. All fields default to absent;
+/// Install configuration from top-level `install:`, shared by desktop daemon and CI publish.
 /// `installCommand` suppresses `packageManager` and `skipInstall` at parse time.
 #[derive(Debug, Clone, Default)]
 pub struct ManifestInstall {
-    /// Path relative to the manifest's directory (may contain `../`)
-    /// where dependency install runs. `None` → the manifest dir.
+    /// Path relative to the manifest directory (may contain `../`) where install runs.
+    /// `None` uses the manifest directory.
     pub install_cwd: Option<String>,
-    /// Verbatim install command — when set, suppresses the other fields.
+    /// Verbatim install command; suppresses `package_manager` and `skip_install` when set.
     pub install_command: Option<String>,
-    /// `npm` / `pnpm` / `yarn` / `bun`. `None` → the `packageManager` field in
-    /// package.json. Lockfiles are never read.
+    /// `npm` / `pnpm` / `yarn` / `bun`. `None` reads `packageManager` from `package.json`;
+    /// lockfiles are never read.
     pub package_manager: Option<String>,
-    /// The version after `@` in `install.packageManager`, such as `12.3.4`
-    /// in `pnpm@12.3.4`. pnpm and Yarn run through Corepack at this version.
+    /// Version suffix from `install.packageManager` (e.g. `12.3.4` in `pnpm@12.3.4`),
+    /// run through Corepack for pnpm and Yarn.
     pub package_manager_version: Option<String>,
-    /// Top-level `env:`. Set on every process the build starts: install,
-    /// workspace build, bundler and dev server.
+    /// Top-level `env:` applied to install, workspace build, bundler, and dev server processes.
     pub env: std::collections::BTreeMap<String, String>,
-    /// Top-level `node:`. The Node version to build with, and optionally the
-    /// version manager that runs it when the running Node is a different
-    /// version. Statecraft only uses a version that is already installed.
-    /// With no manager, the running Node must be this version.
+    /// Top-level `node:` version and optional version manager. Only pre-installed versions are
+    /// used; without a manager, the active Node must match.
     pub node: Option<crate::node_manager::NodeBlock>,
     pub skip_install: bool,
     pub run_install_scripts: bool,
-    /// Shell command run after install, before `vite build` (monorepos).
+    /// Shell command run after install and before `vite build` (monorepos).
     pub workspace_build_command: Option<String>,
-    /// Scope -> registry URL overrides, emitted as CLI install flags (not env
-    /// vars, which pnpm ignores when `.npmrc` disagrees).
-    ///
-    /// Scoped entries are supported for npm and pnpm only; yarn/bun support the
-    /// default registry and emit a `registry_scope_unsupported` warning for
-    /// scoped entries (see `bundler::registry_support_warnings`). Stored in a
-    /// `BTreeMap` for deterministic flag ordering.
+    /// Scope -> registry URL overrides, passed as CLI install flags (pnpm ignores env vars
+    /// when `.npmrc` disagrees). Scoped entries are supported for npm/pnpm only; yarn/bun
+    /// emit `registry_scope_unsupported` (see `bundler::registry_support_warnings`).
+    /// `BTreeMap` keeps flag ordering deterministic.
     pub registry: std::collections::BTreeMap<String, String>,
 }
 
-/// One Vite `resolve.alias` entry parsed from the manifest's top-level
-/// `aliases:` list. `name` is the bare-import key; the target is either a
-/// path relative to the manifest's directory or inline module source we
-/// synthesise into the scratch. Mirrors
-/// [`crate::importer::bundler::BundleAlias`].
+/// One Vite `resolve.alias` entry from top-level `aliases:`.
+/// Mirrors [`crate::importer::bundler::BundleAlias`].
 #[derive(Debug, Clone)]
 pub struct ManifestAlias {
     pub name: String,
     pub target: crate::importer::bundler::AliasTarget,
 }
 
-/// One entry from the manifest's top-level `peers:` list — a design system's
-/// own pin for a bare specifier.
+/// One entry from top-level `peers:` pinning a bare specifier for the design system.
 ///
-/// A SHARED key, like `vueVersion`: not stripped by `strip_ci_only_blocks`,
-/// because both halves are load-bearing and they live on opposite sides of the
-/// split. The build externalises the specifier so the bundle emits a bare
-/// import instead of inlining a private copy, and the row carries the URL that
-/// the frame importmap resolves that bare import against. Either half alone is
-/// a blank frame.
+/// Preserved by `strip_ci_only_blocks`: the build externalises `specifier` as a bare
+/// import, and the stored row carries `url` for the frame importmap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ManifestPeer {
     pub specifier: String,
     pub url: String,
 }
 
-/// One Vite `define:` entry parsed from the manifest's top-level
-/// `defines:` list. `value` is the JSON-encoded form embedded verbatim
-/// into the scratch `vite.config.mjs` (same contract as the sidecar's
-/// old `SidecarDefine`).
+/// One Vite `define:` entry from top-level `defines:`. `value` is JSON-encoded
+/// and embedded verbatim into the scratch `vite.config.mjs`.
 #[derive(Debug, Clone)]
 pub struct ManifestDefine {
     pub key: String,
     pub value: String,
 }
 
-/// The manifest's `repo:` block. Given by the author, never inferred.
+/// Top-level `repo:` block (author-supplied, never inferred).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManifestRepo {
-    /// Full address of the repository: https, http or SSH. See
-    /// [`crate::git_address::parse_repo_address`].
+    /// Full repository URL (https, http, or SSH); see [`crate::git_address::parse_repo_address`].
     pub url: String,
-    /// Branch to fetch. `None` uses the repository's default branch.
+    /// Branch to fetch (`None` uses the default branch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-    /// Folder in the repository that holds this manifest. `None` is the
-    /// repository's root.
+    /// Subdirectory holding this manifest (`None` is the repo root).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
@@ -532,10 +411,9 @@ pub enum ManifestError {
     },
 }
 
-/// Server-owned top-level keys (validated by `src/adapters/yamlSchema.ts`,
-/// unread by this binary). Matching on the first dotted segment covers nested
-/// paths reported by `serde_ignored` (e.g. `components[0].snippet`) so real
-/// editor keys aren't flagged as unknown. Kept in sync by hand.
+/// Server-owned top-level keys validated by `src/adapters/yamlSchema.ts` and
+/// not consumed here. Matched on the first dotted/indexed segment so nested
+/// paths (e.g. `components[0].snippet`) are not flagged as unknown.
 const SERVER_OWNED_KEYS: &[&str] = &[
     "additionalModules",
     "assets",
@@ -556,8 +434,7 @@ const SERVER_OWNED_KEYS: &[&str] = &[
     "typography",
 ];
 
-/// Build-time keys, spelled as `serde_ignored` reports them. Used only to
-/// answer "did you mean…"; the structs stay the authority for what is read.
+/// Known build-time keys as reported by `serde_ignored`, used for "did you mean" hints.
 const KNOWN_BUILD_KEYS: &[&str] = &[
     "aliases",
     "build.classScanner",
@@ -607,21 +484,12 @@ const KNOWN_BUILD_KEYS: &[&str] = &[
     "vueVersion",
 ];
 
-/// Turn `serde_ignored`'s ignored-path list into user-facing warnings, one per
-/// unrecognised key, with a "did you mean" whenever a known key is close
-/// enough to be the intended one.
-///
-/// The near-miss half makes this actionable rather than merely true.
-/// `tailwindMode` and `tailwind.build.mode` share no prefix and differ in
-/// nesting depth, so no ordinary string distance connects them. The match is
-/// on the last segment of a known path (`mode`, `globalsCss`, `config`), which
-/// is the shape a flattened key takes when someone guesses.
+/// Emit one warning per unrecognised non-server-owned key, with a suggestion
+/// when a known build key is close.
 fn unknown_key_warnings(ignored: &[String]) -> Vec<crate::importer::BuildWarning> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for path in ignored {
-        // `serde_ignored` reports every element of an ignored sequence
-        // separately; the root is what identifies the key.
         let root = path.split(['.', '[']).next().unwrap_or(path.as_str());
         if SERVER_OWNED_KEYS.contains(&root) {
             continue;
@@ -647,11 +515,9 @@ fn unknown_key_warnings(ignored: &[String]) -> Vec<crate::importer::BuildWarning
 
 /// Warn when `additionalModules:` is declared on a live manifest.
 ///
-/// `additionalModules` entries are separate esm.sh builds pinned to the
-/// canvas's host externals (`reactAdditionalModuleLoads` in
-/// `src/adapters/resolver.ts`), whereas the live bundle carries the repo's own
-/// styling runtime (`styled-components` / Emotion). Mixing the two produces
-/// duplicate styling runtimes in the same frame. Warn-only rather than error.
+/// `additionalModules` entries load from esm.sh against host externals
+/// (`reactAdditionalModuleLoads` in `src/adapters/resolver.ts`), while the live
+/// bundle carries the repo's own styling runtime, causing duplicate instances.
 fn additional_modules_warning(
     block: Option<&serde_yaml::Value>,
 ) -> Option<crate::importer::BuildWarning> {
@@ -676,14 +542,9 @@ fn additional_modules_warning(
     ))
 }
 
-/// Best known key for an unrecognised one, or `None` when nothing is close.
-///
-/// Two passes, cheapest first. A flattened guess (`tailwindMode` for
-/// `tailwind.build.mode`) is caught by comparing against each known path's
-/// last segment with its parent prefixes glued on (`tailwindbuildmode`,
-/// `tailwindmode`, `buildmode`, `mode`), case-folded and stripped of
-/// separators. A plain misspelling (`entrySrouce`) is caught by edit distance
-/// against the full path.
+/// Find the closest known build key for an unrecognised key: first by matching
+/// flattened suffix/namespace-leaf forms (e.g. `tailwindMode` -> `tailwind.build.mode`),
+/// then by edit distance against the full path.
 fn suggest_known_key(unknown: &str) -> Option<&'static str> {
     let norm = |s: &str| -> String {
         s.chars()
@@ -697,16 +558,12 @@ fn suggest_known_key(unknown: &str) -> Option<&'static str> {
     }
     for known in KNOWN_BUILD_KEYS {
         let segs: Vec<&str> = known.split('.').collect();
-        // Every contiguous suffix of the segment list, glued: for
-        // `tailwind.build.mode` that is `tailwindbuildmode`, `buildmode`,
-        // `mode`. A guess that dropped the middle level matches the first;
-        // one that dropped the namespace matches a later one.
         for start in 0..segs.len() {
             if norm(&segs[start..].join("")) == target {
                 return Some(known);
             }
         }
-        // …and the namespace glued straight onto the leaf (`tailwind` + `mode` = `tailwindmode`).
+        // Namespace glued directly onto leaf (e.g. `tailwind` + `mode` = `tailwindmode`).
         if segs.len() > 2 {
             let glued = format!("{}{}", segs[0], segs[segs.len() - 1]);
             if norm(&glued) == target {
@@ -714,7 +571,6 @@ fn suggest_known_key(unknown: &str) -> Option<&'static str> {
             }
         }
     }
-    // Plain misspelling: closest known key within a third of its length.
     let mut best: Option<(usize, &'static str)> = None;
     for known in KNOWN_BUILD_KEYS {
         let d = edit_distance(&norm(known), &target);
@@ -727,9 +583,9 @@ fn suggest_known_key(unknown: &str) -> Option<&'static str> {
 }
 
 /// Detect a known build key written in the wrong block (e.g. `build.defines`
-/// instead of top-level `defines`), which hard-fails rather than warning.
-/// Matches by exact leaf segment; ties among multiple namespaces (e.g.
-/// `tailwind.build.config` vs `unocss.build.config`) fall through to a warning.
+/// instead of top-level `defines`). Matches by exact leaf segment; ties among
+/// multiple namespaces (e.g. `tailwind.build.config` vs `unocss.build.config`)
+/// return `None` and fall through to a warning.
 fn misplaced_key(unknown: &str) -> Option<&'static str> {
     let target = key_leaf(unknown);
     let mut best: Option<(usize, &'static str)> = None;
@@ -759,10 +615,7 @@ fn misplaced_key(unknown: &str) -> Option<&'static str> {
     }
 }
 
-/// `serde_ignored`'s path for a key inside an `Option<T>` field carries a `?`
-/// segment for the `Some` layer. `build:` is `Option<BuildRaw>`, so a stray
-/// key under it arrives as `build.?.defines`. Nothing downstream wants that,
-/// least of all a warning message quoting it back at the author.
+/// Strip `serde_ignored`'s `?` segments for `Option<T>` wrappers (e.g. `build.?.defines` -> `build.defines`).
 fn normalise_ignored_path(path: &str) -> String {
     path.split('.')
         .filter(|seg| *seg != "?")
@@ -770,14 +623,9 @@ fn normalise_ignored_path(path: &str) -> String {
         .join(".")
 }
 
-/// The prefixes of an ignored path that could be the ignored key.
-///
-/// `serde_ignored` reports a path per leaf, so a misplaced block arrives as
-/// `build.defines[0].key` rather than `build.defines`, and the key that was
-/// actually ignored is a prefix of what we are handed. Indices are stripped
-/// and generation stops at the first indexed segment, since anything below it
-/// is the ignored value's own shape, not a manifest key. Longest first, so the
-/// most specific reading is tested before its parents.
+/// Return candidate key prefixes of an ignored leaf path, longest first.
+/// Stops at the first indexed segment (`[n]`) since children beneath it belong
+/// to the ignored value rather than the manifest schema.
 fn ignored_key_prefixes(path: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut acc: Vec<&str> = Vec::new();
@@ -797,10 +645,6 @@ fn ignored_key_prefixes(path: &str) -> Vec<String> {
     out
 }
 
-/// Is a dotted key present in the manifest document?
-///
-/// Only presence matters, so `[n]` indices are irrelevant: every known key is
-/// addressed by map keys alone.
 fn yaml_path_present(doc: &serde_yaml::Value, dotted: &str) -> bool {
     let mut node = doc;
     for seg in dotted.split('.') {
@@ -812,14 +656,9 @@ fn yaml_path_present(doc: &serde_yaml::Value, dotted: &str) -> bool {
     true
 }
 
-/// First misplaced key in an ignored-path list, as `(as written, correct)`.
-///
-/// Presence of the correctly-placed key separates a lost setting from a
-/// harmless duplicate, and only the first is worth failing over. All 21
-/// manifests in the Vue sweep carry a top-level `framework: vue` alongside the
-/// `build.framework:` the build actually reads: redundant, ignored, already
-/// warned about, and nothing is missing from the bundle because of it. Failing
-/// those would be a false failure on every correct manifest we have.
+/// Return the first misplaced key as `(as_written, expected)`.
+/// Skips keys whose expected location is also present in `doc` (e.g. top-level
+/// `framework: vue` alongside `build.framework: vue`).
 fn first_misplaced_key(
     doc: &serde_yaml::Value,
     ignored: &[String],
@@ -841,12 +680,10 @@ fn first_misplaced_key(
     None
 }
 
-/// Last segment of a dotted key path: the name the author actually wrote.
 fn key_leaf(path: &str) -> &str {
     path.rsplit('.').next().unwrap_or(path)
 }
 
-/// "a top-level key" / "a `build:` key" — where a dotted path lives, in prose.
 fn key_place(path: &str) -> String {
     match path.rsplit_once('.') {
         Some((parent, _)) => format!("a `{parent}:` key"),
@@ -854,8 +691,7 @@ fn key_place(path: &str) -> String {
     }
 }
 
-/// Levenshtein distance, two-row. Small inputs (key names), so the allocation
-/// is irrelevant and the clarity is not.
+/// Two-row Levenshtein distance.
 fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -871,19 +707,12 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-/// Read + parse a manifest from disk. The build-block paths are
-/// resolved + canonicalised against the manifest's directory; missing
-/// files surface as typed errors so the CLI can render actionable
-/// messages.
+/// Read and parse a manifest from disk, resolving build paths against its directory.
 pub fn load_manifest(path: &Path) -> Result<Manifest, ManifestError> {
     load_manifest_with_root(path, None)
 }
 
-/// The top-level `slug:` of the manifest at `path`, trimmed, or `None` when it
-/// is missing or blank. Parses the YAML the same way as [`load_manifest`] but
-/// skips its path checks, so a manifest whose entry file is not built yet
-/// still gives its slug. The editor's connect dialog uses it to fill the
-/// design system's name.
+/// Read the trimmed top-level `slug:` from `path` without running path checks.
 pub fn read_slug(path: &Path) -> Result<Option<String>, ManifestError> {
     let yaml = std::fs::read_to_string(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => ManifestError::NotFound(path.to_path_buf()),
@@ -899,22 +728,18 @@ pub fn read_slug(path: &Path) -> Result<Option<String>, ManifestError> {
     Ok(parsed.slug.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
-/// What a manifest declares for a code handoff's check. Only the YAML is
-/// read, with no path checks.
+/// Handoff verification config extracted from a manifest without running path checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandoffCheckDeclared {
-    /// `install.verifyCommand`, trimmed. `None` when it is missing or blank.
+    /// Trimmed `install.verifyCommand`.
     pub verify_command: Option<String>,
-    /// True when `install.workspaceBuildCommand` is set. It builds the
-    /// repository's packages before a bundle and is never the check.
+    /// True when `install.workspaceBuildCommand` is set (pre-bundle build, not the handoff check).
     pub has_workspace_build_command: bool,
-    /// The folder the packages are installed in: `install.installCwd`
-    /// against the manifest's folder, or the manifest's folder.
+    /// `install.installCwd` resolved against the manifest directory, or the manifest directory.
     pub install_dir: PathBuf,
 }
 
-/// Read what the manifest at `path` declares for a handoff's check. `None`
-/// when the file is missing or does not parse.
+/// Read handoff check config from `path`; returns `None` if missing or invalid YAML.
 pub fn read_handoff_check(path: &Path) -> Option<HandoffCheckDeclared> {
     let yaml = std::fs::read_to_string(path).ok()?;
     let parsed: ManifestRaw = serde_yaml::from_str(&yaml).ok()?;
@@ -931,10 +756,8 @@ pub fn read_handoff_check(path: &Path) -> Option<HandoffCheckDeclared> {
     Some(HandoffCheckDeclared { verify_command, has_workspace_build_command, install_dir })
 }
 
-/// As [`load_manifest`], but relative paths resolve against `root` when it is
-/// given, rather than against the manifest's own directory. This lets the
-/// manifest live outside the repository it describes, so a build can read a
-/// user's folder without writing a file into it.
+/// Like [`load_manifest`], but resolves relative paths against `root` when provided
+/// instead of the manifest's directory (used when the manifest lives outside the repo).
 pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manifest, ManifestError> {
     let root = match root {
         Some(r) => Some(r.canonicalize().map_err(|e| ManifestError::Read {
@@ -956,11 +779,9 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         source: e,
     })?;
 
-    // Deserialize through `serde_ignored` to report unconsumed keys by path.
-    // `deny_unknown_fields` would reject valid server-owned keys (`components:`,
-    // `tokens:`, etc.); instead, `ManifestRaw` defines what the build reads,
-    // [`SERVER_OWNED_KEYS`] lists server-owned keys, and anything else is
-    // flagged as unknown or misplaced.
+    // Collect unconsumed keys via `serde_ignored` instead of `deny_unknown_fields`
+    // so server-owned keys (`SERVER_OWNED_KEYS`) are allowed while misplaced or
+    // unknown build keys are still caught.
     let mut ignored: Vec<String> = Vec::new();
     let de = serde_yaml::Deserializer::from_str(&yaml);
     let parsed: ManifestRaw =
@@ -971,8 +792,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 source: e,
             }
         })?;
-    // A known build key in the wrong block hard-fails (unlike an unrecognised
-    // key, which warns to tolerate version skew).
+    // Misplaced known build keys hard-fail; unknown keys warn to tolerate version skew.
     let doc: serde_yaml::Value =
         serde_yaml::from_str(&yaml).unwrap_or(serde_yaml::Value::Null);
     if let Some((found, expected)) = first_misplaced_key(&doc, &ignored) {
@@ -985,10 +805,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
     let mut warnings = unknown_key_warnings(&ignored);
     warnings.extend(additional_modules_warning(parsed.additional_modules.as_ref()));
 
-    // `source:` belongs to the server rather than to us, but a publish is
-    // the only thing that checks it today, which means a manifest can pass
-    // the cheap shape check and be rejected minutes later after a full
-    // install and build. It costs nothing to decide here.
+    // Validate `source:` shape up front so invalid forms (e.g. `kind: live`) fail before install/build.
     if let Some(source) = parsed.source.as_ref() {
         if !source_block_is_valid(source) {
             return Err(ManifestError::BadSource {
@@ -1013,26 +830,18 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         }
     };
 
-    // The manifest's parent directory is the resolution root for entry +
-    // frame paths, unless the caller named a root. Absolute paths in the
-    // manifest stay absolute.
     let manifest_dir = root
         .as_deref()
         .unwrap_or_else(|| abs.parent().unwrap_or_else(|| Path::new(".")));
 
-    // `build.entry` must exist now unless `install.workspaceBuildCommand` is
-    // set, in which case existence is deferred to `build_live_bundle` after
-    // that command runs (shape is still validated here).
+    // When `workspaceBuildCommand` is set, defer entry/alias existence checks until
+    // `build_live_bundle` runs that command (entry shape is still checked here).
     let defer_entry_existence = parsed
         .install
         .as_ref()
         .and_then(|i| i.workspace_build_command.as_deref())
         .map(|c| !c.trim().is_empty())
         .unwrap_or(false);
-    // Two routes to one entry, same rule as frame/frameSource. `entrySource`
-    // is what lets a repo with no component barrel of its own be described
-    // entirely by its manifest, instead of generating one into the working
-    // tree from `workspaceBuildCommand`.
     let entry_source = build_raw
         .entry_source
         .as_deref()
@@ -1047,8 +856,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
     if raw_entry.is_some() && entry_source.is_some() {
         return Err(ManifestError::EntryConflict { path: abs.clone() });
     }
-    // `entry_abs` is a placeholder for the inline arm; the bundler replaces it
-    // with the scratch module it synthesises and never reads this value.
+    // `entry_abs` is unused when `entry_source` is set; the bundler synthesises a scratch module.
     let entry_abs = match (raw_entry, entry_source.as_deref()) {
         (None, None) => return Err(ManifestError::EntryTargetMissing { path: abs.clone() }),
         (None, Some(_)) => manifest_dir.to_path_buf(),
@@ -1057,10 +865,8 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
             match entry_resolved.canonicalize() {
                 Ok(p) => p,
                 Err(_) if defer_entry_existence && entry_has_file_shape(entry) => {
-                    // Resolve as far as the filesystem actually goes, so
-                    // `entry_abs` stays symlink-consistent with `repo_root` /
-                    // the scratch dir — `pathdiff_from` in the bundler is
-                    // purely lexical and compares the two component-wise.
+                    // Canonicalise the existing prefix so `entry_abs` stays symlink-consistent
+                    // with `repo_root` for the bundler's lexical `pathdiff_from`.
                     canonicalize_existing_prefix(&entry_resolved)
                 }
                 Err(_) => {
@@ -1074,10 +880,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         }
     };
 
-    // `frame:` (a path to an existing wrapper module) and `frameSource:`
-    // (inline wrapper source the bundler writes into scratch) are two
-    // routes to the same `frameComponent` export — accepting both at once
-    // is ambiguous, so reject it before doing any path resolution.
     if build_raw.frame.is_some() && build_raw.frame_source.is_some() {
         return Err(ManifestError::FrameConflict { path: abs.clone() });
     }
@@ -1098,9 +900,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         None => None,
     };
 
-    // Inline frame source carries through untouched — there's no file to
-    // resolve. The bundler writes it into the scratch dir and rewrites
-    // its repo-relative imports at build time.
     let frame_source = build_raw
         .frame_source
         .as_deref()
@@ -1114,8 +913,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // Same two-routes-to-one-export rule as `frame` / `frameSource`, for
-    // the app-install half of the frame contract.
     if build_raw.frame_install.is_some() && build_raw.frame_install_source.is_some() {
         return Err(ManifestError::FrameInstallConflict { path: abs.clone() });
     }
@@ -1147,7 +944,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         return Err(ManifestError::RemovedAutoImport { path: abs.clone() });
     }
 
-    // Extra Vite plugins — same two-routes-to-one-thing rule again.
     if build_raw.plugins.is_some() && build_raw.plugins_source.is_some() {
         return Err(ManifestError::PluginsConflict { path: abs.clone() });
     }
@@ -1174,10 +970,8 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    // These three inline source blocks are re-exported by the generated barrel
-    // via `export { default as … }`, so missing a default export is a hard
-    // error at manifest load time (including `--dry-run`). `entrySource` is
-    // excluded because it uses `export *` and expects named exports instead.
+    // These inline source blocks are re-exported via `export { default as ... }`,
+    // so require a default export at load time (`entrySource` uses `export *` instead).
     let frame_source_language = frame_language
         .as_deref()
         .map(str::trim)
@@ -1195,9 +989,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
             "the app-install hook — `export default (app) => { app.use(…) }`",
         ),
         (
-            // A `.vue` frame is exempt: an SFC's default export is implicit,
-            // and a bare `<template>` block with no `<script>` at all is a
-            // legitimate wrapper (KonomiTV, modoboa).
+            // Vue SFCs have an implicit default export (including `<template>`-only files).
             if frame_source_language == "vue" { None } else { frame_source.as_deref() },
             "frameSource",
             "import-frame.tsx",
@@ -1231,17 +1023,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         });
     }
 
-    // CSS-in-JS engine — normalise against the registry. `none` / empty
-    // / absent collapse to `None` (no engine). Anything else has to be a
-    // recognised id or we hard-error so a typo doesn't silently publish
-    // without the plugin wired.
-    //
-    // UnoCSS gets a special-cased error AHEAD of the generic
-    // unknown-id rejection: it's not a flat `cssEngine` value, it
-    // rides a dedicated `unocss.build:` block (same shape as
-    // Tailwind's `tailwind.build:`). Catching it here gives the
-    // engineer a precise pointer rather than the generic
-    // "supported engines:" list.
+    // Reject `cssEngine: unocss` with a pointer to the `unocss.build:` block.
     if let Some(raw) = parsed.css_engine.as_deref() {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("unocss") {
@@ -1273,16 +1055,8 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         None => None,
     };
 
-    // Tailwind build sub-block — resolve repo-relative paths against
-    // the manifest directory and canonicalise so the bundler reads from
-    // real files. Empty/absent globalsCss + missing config are allowed
-    // here; the bundler's preflight at `build_live_bundle` enforces the
-    // mode-specific requirements (v3 needs a config; v3/v4 both need at
-    // least one globals path) with actionable error text.
-    //
-    // `tailwind.render:` (the editor's runtime block) is deliberately
-    // ignored here — it's the row's concern. The publish path leaves it
-    // intact when stripping CI-only blocks.
+    // Mode-specific Tailwind requirements (v3 config, globalsCss) are checked at
+    // `build_live_bundle` preflight; `tailwind.render:` is preserved for the server row.
     let tailwind_build = match parsed.tailwind.and_then(|t| t.build) {
         Some(t) => {
             let mut resolved_globals: Vec<PathBuf> = Vec::new();
@@ -1313,10 +1087,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 }
                 _ => None,
             };
-            // Resolve content globs against the manifest dir. Can't
-            // canonicalise (globs include `**` etc.) — just turn
-            // relative patterns into absolute strings via path-join.
-            // Absolute patterns pass through unchanged.
+            // Content globs cannot be canonicalised; join relative patterns onto `manifest_dir`.
             let resolved_content: Vec<String> = t
                 .content
                 .iter()
@@ -1342,12 +1113,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         None => None,
     };
 
-    // UnoCSS sub-block. Repo-relative paths pass through as strings —
-    // see the `ManifestUnocssBuild` doc comment for why we don't
-    // canonicalise here. The flat `cssEngine: unocss` rejection is
-    // handled upstream (before the registry normaliser), so by the
-    // time we reach this block we either have an `unocss.build:`
-    // sub-key or we don't.
+    // UnoCSS paths remain repo-relative strings; see `ManifestUnocssBuild`.
     let unocss_build = parsed.unocss.and_then(|u| u.build).map(|u| ManifestUnocssBuild {
         config: u.config.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
         globals_css: u.globals_css,
@@ -1355,9 +1121,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         safelist: u.safelist,
     });
 
-    // Server-owned keys, read for warnings and for the UnoCSS safelist and for
-    // nothing else — `SERVER_OWNED_KEYS` still lists all three, and the build
-    // acts on none of them.
+    // Server-owned keys read only for diagnostics and UnoCSS icon safelisting.
     let font_families: Vec<String> = parsed
         .fonts
         .iter()
@@ -1385,11 +1149,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
     unocss_extra_safelist.sort();
     unocss_extra_safelist.dedup();
 
-
-    // Install block: validate the package-manager enum and that install-cwd
-    // exists, then apply the rule that `installCommand` suppresses
-    // `packageManager` and `skipInstall`, so the effective triple is identical
-    // on the daemon and CI paths.
     let mut install = match parsed.install {
         Some(raw) => parse_install(&abs, manifest_dir, raw)?,
         None => ManifestInstall::default(),
@@ -1408,10 +1167,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         None => None,
     };
 
-    // Aliases — validate each name (shared with the import-flow validator)
-    // and confirm the path resolves to an existing file/dir against the
-    // manifest dir. Stored as the original relative string; the bundler
-    // re-resolves against its repo root (= manifest dir on both paths).
     let mut aliases: Vec<ManifestAlias> = Vec::with_capacity(parsed.aliases.len());
     for a in parsed.aliases {
         let name = a.name.trim().to_string();
@@ -1422,9 +1177,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 reason: e.to_string(),
             }
         })?;
-        // Two routes to one target, same rule as `frame`/`frameSource` and
-        // `plugins`/`pluginsSource` — but checked per entry, so the error
-        // has to name which alias is ambiguous.
         let raw_path = a.path.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let raw_source = a.source.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let target = match (raw_path, raw_source) {
@@ -1440,20 +1192,11 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                     name: name.clone(),
                 })
             }
-            // Inline source has nothing on disk to check — we synthesise it
-            // into the scratch at build time — so it skips the existence
-            // check below AND the bundler's post-workspaceBuildCommand
-            // re-check.
             (None, Some(src)) => crate::importer::bundler::AliasTarget::Source(src.to_string()),
             (Some(p), None) => {
                 let resolved = resolve_relative(manifest_dir, p);
-                // Existence is deferred past `workspaceBuildCommand`, exactly
-                // as `build.entry` is (see `defer_entry_existence` above). An
-                // alias is allowed to point at something that command
-                // generates — the Nuxt shape needs precisely this (`#build` →
-                // a copied `.nuxt/`) — and checking here rejected a config
-                // that would have built. The bundler re-checks immediately
-                // after the command runs, where the answer can be true.
+                // Defer existence past `workspaceBuildCommand` (e.g. Nuxt `#build` -> `.nuxt/`);
+                // the bundler re-checks after that command runs.
                 if !defer_entry_existence {
                     resolved
                         .canonicalize()
@@ -1470,8 +1213,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         aliases.push(ManifestAlias { name, target });
     }
 
-    // resolveConditions — bare identifiers; trim + drop empties. No path
-    // checks (these aren't paths).
     let resolve_conditions: Vec<String> = parsed
         .resolve_conditions
         .into_iter()
@@ -1479,9 +1220,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         .filter(|s| !s.is_empty())
         .collect();
 
-    // scssShared — every file must exist relative to the manifest dir.
-    // Order is preserved: the bundler emits one `@import` per entry and Sass
-    // cares (a mixin file that uses a function file has to come after it).
+    // Preserve `scssShared` order: Sass `@import` order is significant.
     let mut scss_shared: Vec<String> = Vec::new();
     for raw in parsed.scss_shared.into_vec() {
         let trimmed = raw.trim().to_string();
@@ -1499,7 +1238,6 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         scss_shared.push(trimmed);
     }
 
-    // scssLoadPaths — directories, so a shared file's own bare `@use` resolves.
     let mut scss_load_paths: Vec<String> = Vec::new();
     for raw in parsed.scss_load_paths.into_vec() {
         let trimmed = raw.trim().to_string();
@@ -1525,12 +1263,8 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         scss_load_paths.push(trimmed);
     }
 
-    // vueVersion — optional exact Vue pin. Trim, drop-if-empty, and guard the
-    // character set: this string is interpolated raw into the scratch
-    // `package.json` version field, so anything outside the semver charset
-    // (digits, dots, `-`/`+` pre-release/build tags) is rejected here rather
-    // than risking malformed JSON or an injection. Existence on npm is the
-    // bundler's `assert_devdep_ranges_resolvable` preflight's job, not ours.
+    // Restrict `vueVersion` to semver chars because it is interpolated into scratch `package.json`;
+    // npm existence is checked by `assert_devdep_ranges_resolvable` at preflight.
     let vue_version = match parsed.vue_version {
         Some(raw) => {
             let trimmed = raw.trim().to_string();
@@ -1540,12 +1274,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
             {
-                // A pin can be well-formed and still unsupported. `2.7.16`
-                // parses cleanly here and then fails deep in install or at
-                // runtime with an error naming neither Vue nor the pin, so
-                // reject it up front where we can say why. Only a leading
-                // integer major is checked; a range or tag we cannot read falls
-                // through.
+                // Reject explicit Vue < 3 majors up front; ranges/tags pass through.
                 if let Some(major) = leading_major(&trimmed) {
                     if major < 3 {
                         return Err(ManifestError::UnsupportedVueMajor {
@@ -1566,12 +1295,8 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         None => None,
     };
 
-    // peers — per-design-system importmap pins. Refused here, before install,
-    // for the two failures that are otherwise invisible: a locked specifier
-    // (the server's Zod refuses it too, but only after a full build has been
-    // spent) and a non-esm.sh url (the canvas CSP blocks the fetch, so it dies
-    // in a frame console nobody is watching). Later entry wins on a duplicate
-    // specifier, same convention as `defines`.
+    // Validate `peers:` before install (locked specifiers and non-esm.sh URLs blocked by CSP).
+    // Later entry wins on duplicate specifier.
     let mut peers: Vec<ManifestPeer> = Vec::with_capacity(parsed.peers.len());
     for pr in parsed.peers {
         let specifier = pr.specifier.trim().to_string();
@@ -1605,9 +1330,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         peers.push(ManifestPeer { specifier, url });
     }
 
-    // defines — validate each key (shared with the import-flow validator);
-    // value is opaque (JSON-encoded by the author). Later entry wins on a
-    // duplicate key.
+    // Later entry wins on duplicate `defines` key.
     let mut defines: Vec<ManifestDefine> = Vec::with_capacity(parsed.defines.len());
     for d in parsed.defines {
         let key = d.key.trim().to_string();
@@ -1618,12 +1341,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
                 reason: e.to_string(),
             }
         })?;
-        // Validate the VALUE, not just the key. esbuild embeds it verbatim and
-        // accepts a JSON literal or an entity name; anything else dies mid-build
-        // with `Invalid define value`, minutes after install, naming a file in
-        // node_modules rather than the manifest. The classic slip is a bare
-        // version string — `value: 0.0.0` — which the agent docs warn about in
-        // prose and which agents still get wrong. Decidable here in microseconds.
+        // esbuild embeds `define` values verbatim and only accepts JSON literals or entity names.
         let value = d.value.trim().to_string();
         if !define_value_is_valid(&value) {
             return Err(ManifestError::BadDefineValue {
@@ -1636,8 +1354,7 @@ pub fn load_manifest_with_root(path: &Path, root: Option<&Path>) -> Result<Manif
         defines.push(ManifestDefine { key, value });
     }
 
-    // extraPackages — these land verbatim in the scratch's package.json, so a
-    // malformed entry surfaces as an install failure with no line number.
+    // `extraPackages` is written verbatim into scratch `package.json`.
     for (name, range) in &build_raw.extra_packages {
         let reason = if name.trim().is_empty() {
             Some("the package name is empty")
@@ -1798,15 +1515,12 @@ fn native_build_options(
     }))
 }
 
-/// Parse + validate the manifest's `node:` block. `version` is required.
-/// `manager` is optional and must be one of the three supported. With a
-/// manager the version must be exact (`22.12.0`), since the manager runs it.
-/// Without one the version is only checked against the running Node, so
-/// `22` or `22.12` is accepted too.
+/// Parse and validate `node:`. `version` is required; when `manager` is set,
+/// `version` must be a full 3-part semver (`22.12.0`). Without a manager, `22`
+/// or `22.12` is also accepted.
 fn parse_node(abs: &Path, raw: NodeRaw) -> Result<crate::node_manager::NodeBlock, ManifestError> {
     let manager_raw = raw.manager.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    // YAML reads an unquoted `22.10` as the number 22.1, so a number is
-    // refused rather than turned back into text.
+    // Reject YAML numbers (e.g. unquoted `22.10` parsed as `22.1`).
     let version_raw = match raw.version {
         Some(serde_yaml::Value::Number(n)) => {
             return Err(ManifestError::NodeVersionNotQuoted { path: abs.to_path_buf(), got: n.to_string() });
@@ -1833,11 +1547,7 @@ fn parse_node(abs: &Path, raw: NodeRaw) -> Result<crate::node_manager::NodeBlock
     Ok(crate::node_manager::NodeBlock { manager, version })
 }
 
-/// Parse + validate the manifest's `install:` block. Mirrors the
-/// normalisation `statecraft import`'s old `validate_install_config` did
-/// against the sidecar: trim strings, lowercase + enum-check the package
-/// manager, confirm `installCwd` is an existing directory, and apply the
-/// "installCommand suppresses packageManager + skipInstall" rule.
+/// Parse and validate `install:`. `installCommand` suppresses `packageManager` and `skipInstall`.
 fn parse_install(
     abs: &Path,
     manifest_dir: &Path,
@@ -1880,7 +1590,7 @@ fn parse_install(
         }
     });
 
-    // `pnpm` or `pnpm@12.3.4`. The version is used as given.
+    // Accepts `pnpm` or `pnpm@12.3.4`.
     let (package_manager, package_manager_version) = match raw.package_manager.map(|s| s.trim().to_string()) {
         Some(ref s) if s.is_empty() => (None, None),
         Some(s) => {
@@ -1911,11 +1621,7 @@ fn parse_install(
         }
     });
 
-    // installCommand is verbatim shell — it supersedes packageManager +
-    // skipInstall (workspaceBuildCommand composes cleanly and survives).
-    // Trim keys and values, and drop any pair that is empty on either side:
-    // a blank registry URL would otherwise emit `--config.@x:registry=` and
-    // fail the install for a reason the manifest does not show.
+    // Drop blank scope/URL pairs so we never emit `--config.@x:registry=`.
     let registry: std::collections::BTreeMap<String, String> = raw
         .registry
         .into_iter()
@@ -1934,12 +1640,7 @@ fn parse_install(
             skip_install: false,
             run_install_scripts: raw.run_install_scripts,
             workspace_build_command,
-            // `registry` deliberately survives `installCommand`, unlike
-            // `packageManager` and `skipInstall`. Those two are decisions the
-            // custom command has taken over; a registry redirect is not, and
-            // it is still deliverable — as `npm_config_registry` for the
-            // default entry. Suppressing it here would recreate the trap this
-            // key exists to remove.
+            // Kept alongside `installCommand` (default entry is passed via `npm_config_registry`).
             registry,
         });
     }
@@ -1958,10 +1659,9 @@ fn parse_install(
     })
 }
 
-/// Leading comment block `statecraft import` (and the tray wizard) seed
-/// on a freshly-generated `statecraft.yaml`. MUST contain the phrases in
-/// [`IMPORT_SEED_PREAMBLE_MARKERS`] so `eject` recognises + rewrites it
-/// when an engineer switches the DS to the CI-publish flow.
+/// Leading comment seeded on freshly-generated `statecraft.yaml` files.
+/// Must contain a phrase from [`IMPORT_SEED_PREAMBLE_MARKERS`] so
+/// [`rewrite_import_seed_preamble`] recognises it.
 pub const IMPORT_SEED_PREAMBLE: &str = "\
 # Local design system. Statecraft rebuilds it from your repo each time you save.
 #
@@ -1973,24 +1673,18 @@ pub const IMPORT_SEED_PREAMBLE: &str = "\
 # it and save, and Statecraft rebuilds. Add each component you export from
 # the entry to `scope:` so the canvas can use it by name.";
 
-/// Inputs to [`render_manifest_yaml`]. All build-shape config the
-/// generate path collects (from CLI flags / the tray wizard) flows in
-/// here; the emitter renders a full `statecraft.yaml` that round-trips
-/// back through [`load_manifest`].
+/// Inputs to [`render_manifest_yaml`]; rendered YAML round-trips through [`load_manifest`].
 pub struct ManifestRenderArgs<'a> {
     pub name: &'a str,
-    /// Top-level `slug:`, so `design-system add --manifest` and CI publish
-    /// find the same design system. `None` leaves it out.
+    /// Top-level `slug:` (`None` omits it).
     pub slug: Option<&'a str>,
     /// `"react"` or `"vue"`.
     pub framework: &'a str,
     /// Manifest-dir-relative entry path (e.g. `./src/index.ts`).
     pub entry: &'a str,
-    /// `build.bundler`: the repo's own bundler, such as `vite`. `None` uses
-    /// the built-in bundler and leaves the key out.
+    /// `build.bundler` (`None` omits it and uses the built-in bundler).
     pub bundler: Option<&'a str>,
-    /// `build.bundlerConfig`: manifest-dir-relative path to the bundler's
-    /// config file.
+    /// `build.bundlerConfig` (manifest-dir-relative).
     pub bundler_config: Option<&'a str>,
     pub frame: Option<&'a str>,
     pub frame_source: Option<&'a str>,
@@ -1999,18 +1693,13 @@ pub struct ManifestRenderArgs<'a> {
     pub frame_install: Option<&'a str>,
     /// Path to a module exporting an array of extra Vite plugins.
     pub plugins: Option<&'a str>,
-    /// Inline plugin-array source. Mutually exclusive with `plugins`.
+    /// Inline plugin-array source (mutually exclusive with `plugins`).
     pub plugins_source: Option<&'a str>,
-    /// Extra scratch packages, name → semver range. Empty for every caller
-    /// today (`live register` has no flag that produces one) — emitted anyway
-    /// so a manifest written by this function round-trips through
-    /// `load_manifest` unchanged whatever it carries.
+    /// Extra scratch packages (`name` -> semver range), emitted for round-trip parity.
     pub extra_packages: &'a std::collections::BTreeMap<String, String>,
-    /// Optional exact Vue version pin (`--vue-version`). `None` → omit the
-    /// `vueVersion:` key (host default applies). Only meaningful for Vue.
+    /// Optional exact Vue version pin (`--vue-version`); `None` omits `vueVersion:`. Vue only.
     pub vue_version: Option<&'a str>,
-    /// Per-design-system importmap pins. Emitted so rendered manifests
-    /// round-trip through `load_manifest` unchanged.
+    /// Per-design-system importmap pins, emitted for round-trip parity.
     pub peers: &'a [ManifestPeer],
     pub install: &'a ManifestInstall,
     pub aliases: &'a [ManifestAlias],
@@ -2018,7 +1707,7 @@ pub struct ManifestRenderArgs<'a> {
     pub scss_shared: &'a [String],
     pub scss_load_paths: &'a [String],
     pub defines: &'a [ManifestDefine],
-    /// `"v3"` / `"v4"` (None → no `tailwind.build:` block).
+    /// `"v3"` / `"v4"` (`None` omits `tailwind.build:`).
     pub tailwind_mode: Option<&'a str>,
     pub tailwind_globals_css: &'a [String],
     pub tailwind_config: Option<&'a str>,
@@ -2032,10 +1721,7 @@ pub struct ManifestRenderArgs<'a> {
     pub unocss_presets: &'a [String],
 }
 
-/// Render a full `statecraft.yaml` from generate-path inputs — the inverse of
-/// [`load_manifest`]. Used by `statecraft import` and the tray wizard when no
-/// `--manifest` is supplied. Emits only non-default sections; CI/build blocks
-/// are stripped by `strip_ci_only_blocks` before storing row YAML.
+/// Render a `statecraft.yaml` from [`ManifestRenderArgs`], omitting default sections.
 pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
     let mut out = String::new();
     out.push_str(IMPORT_SEED_PREAMBLE);
@@ -2045,20 +1731,13 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
     if let Some(slug) = args.slug {
         out.push_str(&format!("slug: {}\n", yaml_scalar(slug)));
     }
-    // Top-level `framework:` for the editor's create-project picker (Vue
-    // DSes only attach to Vue projects). React is the server default, so
-    // emit only for non-react. `build.framework` below is always present.
+    // Emit top-level `framework:` for non-react (React is the server default).
     if args.framework != "react" {
         out.push_str(&format!("framework: {}\n", args.framework));
     }
-    // Top-level `vueVersion:` — a SHARED key (survives strip_ci_only_blocks)
-    // so it reaches both the build (scratch compiler pin) and the editor row
-    // (canvas importmap). Omitted when unset → host default applies.
     if let Some(v) = args.vue_version {
         out.push_str(&format!("vueVersion: {}\n", yaml_scalar(v)));
     }
-    // Top-level `peers:` — also SHARED, for the same reason: the build needs
-    // the specifier (to externalise) and the row needs the url (to resolve).
     if !args.peers.is_empty() {
         out.push_str("peers:\n");
         for peer in args.peers {
@@ -2069,7 +1748,6 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
     out.push_str("source:\n  live: true\n\n");
     out.push_str("scope: []\n\n");
 
-    // build: — required by load_manifest.
     out.push_str("build:\n");
     out.push_str(&format!("  framework: {}\n", args.framework));
     out.push_str(&format!("  entry: {}\n", yaml_scalar(args.entry)));
@@ -2102,7 +1780,6 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
         }
     }
 
-    // install: — only emit sub-keys that are set.
     let inst = args.install;
     if inst.install_cwd.is_some()
         || inst.install_command.is_some()
@@ -2139,7 +1816,6 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
         }
     }
 
-    // tailwind.build: — nested (matches load_manifest + the TS emitter).
     if let Some(mode) = args.tailwind_mode {
         out.push_str("tailwind:\n  build:\n");
         out.push_str(&format!("    mode: {mode}\n"));
@@ -2160,8 +1836,6 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
         }
     }
 
-
-    // unocss.build:
     if args.unocss_config.is_some()
         || !args.unocss_globals_css.is_empty()
         || !args.unocss_presets.is_empty()
@@ -2208,10 +1882,6 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
                 crate::importer::bundler::AliasTarget::Path(p) => {
                     out.push_str(&format!("    path: {}\n", yaml_scalar(p)));
                 }
-                // Key at indent 4 (a sibling of `name:` under the `- ` item),
-                // body at 6, which is `push_block_scalar`'s key_indent + 2.
-                // Unreachable today, since `live register` has no flag that
-                // produces a Source, but the enum makes handling it mandatory.
                 crate::importer::bundler::AliasTarget::Source(src) => {
                     push_block_scalar(&mut out, "source", src, 4);
                 }
@@ -2224,8 +1894,7 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
             out.push_str(&format!("  - {}\n", yaml_scalar(c)));
         }
     }
-    // One path stays a scalar — that's what most manifests are, and a
-    // single-element sequence would read as churn to anyone diffing.
+    // Emit a single entry as a scalar to keep diffs clean for common manifests.
     match args.scss_shared {
         [] => {}
         [one] => out.push_str(&format!("scssShared: {}\n", yaml_scalar(one))),
@@ -2253,10 +1922,7 @@ pub fn render_manifest_yaml(args: &ManifestRenderArgs) -> String {
     out
 }
 
-/// Emit a YAML scalar, quoting (via JSON, which is valid YAML
-/// double-quoted form) when the value would otherwise be misparsed —
-/// empty, leading/trailing space, or characters/words YAML treats
-/// specially (`:`, `#`, `{`, quotes, `true`/`null`/numbers, etc.).
+/// Format a YAML scalar, double-quoting via JSON when YAML would otherwise misparse it.
 fn yaml_scalar(s: &str) -> String {
     let needs_quote = s.is_empty()
         || s != s.trim()
@@ -2273,8 +1939,7 @@ fn yaml_scalar(s: &str) -> String {
     }
 }
 
-/// Append a YAML literal block scalar (`key: |`) at `key_indent` spaces,
-/// body indented two further. Used for `build.frameSource`.
+/// Append a YAML literal block scalar (`key: |`) at `key_indent`, body indented by +2.
 fn push_block_scalar(out: &mut String, key: &str, value: &str, key_indent: usize) {
     let key_pad = " ".repeat(key_indent);
     let body_pad = " ".repeat(key_indent + 2);
@@ -2288,11 +1953,8 @@ fn push_block_scalar(out: &mut String, key: &str, value: &str, key_indent: usize
     }
 }
 
-/// The shape check that stands in for the existence check when the entry is a
-/// build artifact. Deliberately weak — it only rejects what could never name a
-/// file (empty, or directory-shaped) — because anything stronger would be
-/// guessing at a path we can't see yet. Real verification happens after the
-/// workspace build command runs.
+/// Basic shape check for deferred `build.entry` paths (must look like a file with an extension).
+/// Existence is verified after `workspaceBuildCommand` runs.
 fn entry_has_file_shape(entry: &str) -> bool {
     let trimmed = entry.trim();
     if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.ends_with('\\') {
@@ -2302,21 +1964,12 @@ fn entry_has_file_shape(entry: &str) -> bool {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(trimmed);
-    // A filename with an extension. `dist/index` isn't something Vite would
-    // resolve as an entry either.
     matches!(base.rsplit_once('.'), Some((stem, ext)) if !stem.is_empty() && !ext.is_empty())
 }
 
-
-/// Does the top-level `source:` block match one of the five forms the
-/// server's schema accepts (`src/adapters/yamlSchema.ts`, `SourceInputZ`)?
-///
-/// Mirrored rather than shared, because the schema lives in TypeScript and this
-/// binary cannot reach it. Only the discriminator is checked; the server still
-/// owns the rest (an `npm` source's `version:`, a `css` source's mappings) and
-/// may reject more than this does. This catches the failure a hand-author hits
-/// in practice: writing `kind: live`, which looks legal and is what every doc
-/// and comment here calls these systems, but is not a form the schema has.
+/// Check that `source:` has exactly one valid discriminator from `SourceInputZ`
+/// in `src/adapters/yamlSchema.ts` (`live`, `none`, `css`, `npm`, `host`).
+/// Full per-variant validation stays on the server.
 fn source_block_is_valid(source: &serde_yaml::Value) -> bool {
     let Some(map) = source.as_mapping() else {
         return false;
@@ -2338,8 +1991,6 @@ fn source_block_is_valid(source: &serde_yaml::Value) -> bool {
         == 1
 }
 
-/// The `source:` block's keys, for the error message — so it says what was
-/// written rather than only what should have been.
 fn describe_source_block(source: &serde_yaml::Value) -> String {
     match source.as_mapping() {
         None => "not a block of key/value pairs".to_string(),
@@ -2357,14 +2008,7 @@ fn describe_source_block(source: &serde_yaml::Value) -> String {
     }
 }
 
-/// Would esbuild accept this as a `define` value?
-///
-/// Its contract is "an entity name or a JS literal", so accept anything that
-/// parses as JSON (strings-with-quotes, numbers, booleans, null, objects,
-/// arrays) or that looks like a dotted identifier path (`globalThis`,
-/// `process.env.NODE_ENV`). Everything else — most commonly a bare version
-/// string like `0.0.0` — is rejected at parse time rather than minutes into a
-/// build.
+/// Check whether `value` matches esbuild's `define` contract (JSON literal or dotted JS identifier).
 fn define_value_is_valid(value: &str) -> bool {
     if value.is_empty() {
         return false;
@@ -2384,9 +2028,7 @@ fn define_value_is_valid(value: &str) -> bool {
     })
 }
 
-/// Read the leading integer major out of a version string (`3.5.13` → 3).
-/// `None` when the string doesn't start with digits, which covers ranges and
-/// dist-tags the caller deliberately lets through untouched.
+/// Extract leading integer major version (`3.5.13` -> `Some(3)`), or `None` for ranges/tags.
 fn leading_major(version: &str) -> Option<u32> {
     let digits: String = version.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
@@ -2395,9 +2037,7 @@ fn leading_major(version: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Canonicalize the deepest ancestor of `path` that exists, then re-join the
-/// missing tail. Used for a build-artifact entry: gives an absolute, symlink-
-/// resolved path for a file that isn't there yet, without inventing anything.
+/// Canonicalize the deepest existing ancestor of `path` and re-join the missing tail.
 fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut cursor = path.to_path_buf();
@@ -2414,8 +2054,6 @@ fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
                 tail.push(name);
                 cursor = parent.to_path_buf();
             }
-            // Nothing on this path exists (or we walked off the top) — hand back
-            // what we were given rather than an empty path.
             _ => return path.to_path_buf(),
         }
     }
@@ -2430,10 +2068,7 @@ fn resolve_relative(base: &Path, p: &str) -> PathBuf {
     }
 }
 
-/// Owned bundle inputs derived from a [`Manifest`], shared by the desktop
-/// daemon (`build_loop`) and CI publish (`publish.rs`) so both paths map a
-/// manifest onto a `LiveBundleSpec` identically. The caller resolves
-/// `css_engine_id` against the registry and assembles the borrowing spec.
+/// Owned bundle inputs derived from a [`Manifest`], shared by `build_loop` and `publish.rs`.
 pub struct ManifestBundleInputs {
     pub entry_abs: PathBuf,
     pub entry_source: Option<String>,
@@ -2446,11 +2081,9 @@ pub struct ManifestBundleInputs {
     pub plugins_source: Option<String>,
     pub extra_packages: std::collections::BTreeMap<String, String>,
     pub framework: Framework,
-    /// Optional exact Vue version pin (manifest `vueVersion`). `None` →
-    /// bundler falls back to `DEFAULT_VUE_VERSION`.
+    /// Optional exact Vue version pin (`None` uses `DEFAULT_VUE_VERSION`).
     pub vue_version: Option<String>,
-    /// Specifiers from top-level `peers:`. Appended to rollup externals so the
-    /// bundle emits bare imports for the frame importmap instead of inlining them.
+    /// Specifiers from `peers:`, appended to rollup externals.
     pub user_peers: Vec<String>,
     pub install: crate::importer::bundler::InstallOverrides,
     pub scss_shared: Vec<String>,
@@ -2461,8 +2094,7 @@ pub struct ManifestBundleInputs {
     pub tailwind_globals_css: Vec<String>,
     pub tailwind_config: Option<String>,
     pub tailwind_content: Vec<String>,
-    /// Resolved CSS-engine id (already registry-validated at load time);
-    /// the caller does `css_engines::lookup` to get the `&'static` spec.
+    /// Registry-validated CSS engine id; resolved via `css_engines::lookup`.
     pub css_engine_id: Option<String>,
     /// See [`Manifest::runtime_style_cache`].
     pub runtime_style_cache: bool,
@@ -2475,8 +2107,8 @@ pub struct ManifestBundleInputs {
 }
 
 impl ManifestBundleInputs {
-    /// The build spec for these inputs. Shared by the daemon's build loop,
-    /// `statecraft publish` and `statecraft design-system serve`.
+    /// Build a [`crate::importer::bundler::LiveBundleSpec`] shared by the daemon build loop,
+    /// `statecraft publish`, and `statecraft design-system serve`.
     pub fn live_spec<'a>(
         &'a self,
         repo_root: &'a std::path::Path,
@@ -2524,20 +2156,15 @@ impl ManifestBundleInputs {
 }
 
 impl Manifest {
-    /// The bundle inputs for a live build by the sync daemon, in Local mode
-    /// or joined to a team server. A live build always builds the user's own
-    /// folder, so it installs nothing and runs no workspace build there. A
-    /// folder with no `node_modules` stops with the "Folder needs setting up"
-    /// error, which names the command to run.
+    /// Bundle inputs for the sync daemon's live builds: sets `leave_repo_unchanged`
+    /// so nothing is installed or built inside the user's checkout.
     pub fn live_build_inputs(&self) -> ManifestBundleInputs {
         let mut inputs = self.bundle_inputs();
         inputs.install.leave_repo_unchanged = true;
         inputs
     }
 
-    /// Build the owned bundle inputs for this manifest. Lossy path→string
-    /// conversion is safe on POSIX repos (non-UTF8 paths aren't supported
-    /// elsewhere in the daemon).
+    /// Build owned bundle inputs for this manifest (assumes UTF-8 paths).
     pub fn bundle_inputs(&self) -> ManifestBundleInputs {
         use crate::importer::bundler::{
             BundleAlias, InstallOverrides, PackageManager, TailwindMode, UnocssBuildSpec,
@@ -2632,29 +2259,19 @@ impl Manifest {
     }
 }
 
-/// Marker phrase the now-retired `statecraft eject` verb wrote above the
-/// commented `build:` template it appended to ejected yamls. Detected here
-/// so `strip_ci_only_blocks` still cleans those legacy preambles out of
-/// existing yamls in customer repos when they pass through publish.
-/// The verb itself is gone (publish now bootstraps the row); this back-
-/// compat shim survives until those yamls are rewritten.
+/// Legacy marker written by the retired `statecraft eject` command above `build:`.
+/// Kept so `strip_top_level_block` still strips those headers on publish.
 const EJECT_BUILD_COMMENT_MARKER: &str = "Added by `statecraft eject`";
 
-/// Marker phrases that identify the leading comment block as the one
-/// `statecraft import` seeds on a fresh `kind: live` row. We rewrite that
-/// preamble during `eject` because its "daemon rebuilds on every save"
-/// language describes the tray flow rather than the CI flow the engineer is
-/// switching into. Engineer-authored leading comments, which match no marker,
-/// are left alone.
+/// Phrases identifying an import-seeded leading comment block so
+/// [`rewrite_import_seed_preamble`] only rewrites generated preambles.
 const IMPORT_SEED_PREAMBLE_MARKERS: &[&str] = &[
     "Statecraft rebuilds it from your repo each time you save",
     "Continuously rebuilt from your repo",
     "Statecraft bundles your entry file with Vite on every save",
 ];
 
-/// Replacement preamble for a CI-managed manifest. Describes the post-eject
-/// workflow (commit → publish from CI → editor read-only) so the row's
-/// YAML view in the editor doesn't mislead readers with daemon language.
+/// Replacement preamble for CI-managed manifests.
 pub const CI_MANIFEST_PREAMBLE: &str = "\
 # Statecraft design-system manifest — committed to your repo and
 # consumed by `statecraft design-system publish` from CI. On each publish the bundle
@@ -2665,10 +2282,8 @@ pub const CI_MANIFEST_PREAMBLE: &str = "\
 # Expose component names through `scope:` so they're available to state
 # JSX on the canvas.";
 
-/// Replace the import-generated preamble with the CI-flow preamble.
-/// Only fires when the existing leading comment block matches one of the
-/// known `statecraft import` marker phrases — engineer-authored leading
-/// comments survive untouched.
+/// Replace an import-seeded leading comment block with [`CI_MANIFEST_PREAMBLE`].
+/// Leaves user-authored leading comments unchanged.
 pub fn rewrite_import_seed_preamble(yaml: &str) -> String {
     let lines: Vec<&str> = yaml.lines().collect();
 
@@ -2696,9 +2311,6 @@ pub fn rewrite_import_seed_preamble(yaml: &str) -> String {
     let mut result = String::new();
     result.push_str(CI_MANIFEST_PREAMBLE);
     result.push('\n');
-    // Blank separator between preamble and the YAML body. `header_end`
-    // already consumed any blank lines that originally followed the
-    // import-seed preamble, so we re-emit exactly one.
     if header_end < lines.len() {
         result.push('\n');
     }
@@ -2713,15 +2325,14 @@ pub fn rewrite_import_seed_preamble(yaml: &str) -> String {
 }
 
 impl Manifest {
-    /// Where this manifest sits in its repository, when it names one.
+    /// Path of this manifest inside its repository, if `repo:` is set.
     pub fn path_in_repo(&self) -> Option<String> {
         self.repo.as_ref().map(|r| r.manifest_path_in_repo(&self.path))
     }
 }
 
 impl ManifestRepo {
-    /// Where the manifest file at `manifest` sits in the repository: its file
-    /// name under `path`.
+    /// Manifest filename joined under `self.path`.
     pub fn manifest_path_in_repo(&self, manifest: &Path) -> String {
         let name = manifest
             .file_name()
@@ -2734,10 +2345,8 @@ impl ManifestRepo {
     }
 }
 
-/// Check `repo.url` is a full repository address with a host and a path, and
-/// trim the optional fields. Uses the server's address rules
-/// ([`crate::git_address`]). Private hosts and SSH addresses pass here,
-/// because the server decides whether it allows them.
+/// Validate `repo.url` with [`crate::git_address`] (allowing private hosts and SSH;
+/// the server enforces host policy) and trim optional fields.
 fn validate_repo(path: &Path, repo: ManifestRepo) -> Result<ManifestRepo, ManifestError> {
     let url = repo.url.trim().to_string();
     let opts = crate::git_address::GitHostOptions { allow_private: true, allow_ssh: true };
@@ -2748,21 +2357,14 @@ fn validate_repo(path: &Path, repo: ManifestRepo) -> Result<ManifestRepo, Manife
     Ok(ManifestRepo { url, branch: trimmed(repo.branch), path: trimmed(repo.path) })
 }
 
-/// Strip the top-level `build:` block from a manifest YAML before upload.
-///
-/// Uses a byte-faithful line scan (preserving comments and formatting) rather
-/// than a serde roundtrip, dropping `build:` plus indented/blank continuation
-/// lines and any immediately preceding eject-marker comment block.
+/// Strip the top-level `build:` block (and any preceding legacy eject-marker comment)
+/// via line scan, preserving unrelated comments and formatting.
 pub fn strip_build_block(yaml: &str) -> String {
     strip_top_level_block(yaml, "build")
 }
 
-/// Strip CI/build-only blocks from a manifest before uploading to Backend so
-/// the stored YAML contains only DS-semantic fields.
-///
-/// Drops `tailwind.build:` while preserving `tailwind.render:` (runtime Play
-/// CDN config). Line-scan order is independent across keys; unrelated comments
-/// are preserved.
+/// Strip CI/build-only blocks before uploading YAML to Backend.
+/// Drops `tailwind.build:` while preserving `tailwind.render:` and unrelated comments.
 pub fn strip_ci_only_blocks(yaml: &str) -> String {
     const CI_ONLY: &[&str] = &[
         "build",
@@ -2776,10 +2378,8 @@ pub fn strip_ci_only_blocks(yaml: &str) -> String {
         "scssShared",
         "scssLoadPaths",
         "defines",
-        // Saved with the design system as its repository, not as YAML.
+        // Stored on the design system record separately from the YAML body.
         "repo",
-        // Build-only: the editor's YAML schema has no notion of it, and
-        // nothing on the canvas needs it.
         "node",
     ];
     let mut out = yaml.to_string();
@@ -2787,16 +2387,13 @@ pub fn strip_ci_only_blocks(yaml: &str) -> String {
         out = strip_top_level_block(&out, key);
     }
     out = strip_nested_block(&out, "tailwind", "build");
-    // UnoCSS is fully CI-only (no editor-runtime counterpart yet) —
-    // strip the entire `unocss:` block including any nested `build:`.
-    // If a `render:` sibling lands here later, drop this strip and
-    // switch to `strip_nested_block("unocss", "build")` like Tailwind.
+    // UnoCSS has no `render:` sibling; switch to `strip_nested_block("unocss", "build")` if one is added.
     out = strip_top_level_block(&out, "unocss");
     out
 }
 
-/// Strip a 2-space-indented `<child>:` sub-block from inside a column-0
-/// `<parent>:` YAML block, dropping `<parent>:` as well if no sub-keys remain.
+/// Strip a 2-space-indented `<child>:` sub-block from a column-0 `<parent>:` block,
+/// dropping `<parent>:` too if no non-comment sub-keys remain.
 fn strip_nested_block(yaml: &str, parent: &str, child: &str) -> String {
     let parent_prefix = format!("{parent}:");
     let child_indent = "  ";
@@ -2809,8 +2406,6 @@ fn strip_nested_block(yaml: &str, parent: &str, child: &str) -> String {
         return yaml.to_string();
     };
 
-    // Find the end of the parent block (first column-0 non-blank
-    // non-comment line after the parent header).
     let mut parent_end = parent_idx + 1;
     while parent_end < lines.len() {
         let l = lines[parent_end];
@@ -2821,7 +2416,6 @@ fn strip_nested_block(yaml: &str, parent: &str, child: &str) -> String {
         }
     }
 
-    // Locate the child sub-key inside the parent block.
     let child_idx = (parent_idx + 1..parent_end).find(|i| {
         let l = lines[*i];
         l.starts_with(&child_prefix) && !l.trim_start().starts_with('#')
@@ -2830,8 +2424,6 @@ fn strip_nested_block(yaml: &str, parent: &str, child: &str) -> String {
         return yaml.to_string();
     };
 
-    // End of the child block: first line at indent <= child_indent that
-    // isn't blank/comment within the parent block, or the parent's end.
     let mut child_end = child_idx + 1;
     while child_end < parent_end {
         let l = lines[child_end];
@@ -2839,19 +2431,13 @@ fn strip_nested_block(yaml: &str, parent: &str, child: &str) -> String {
             child_end += 1;
             continue;
         }
-        // A more-indented line is part of the child block.
         if l.starts_with("    ") || l.starts_with("\t\t") {
             child_end += 1;
             continue;
         }
-        // A line at the child's own indent — sibling sub-key or
-        // comment in the parent block — ends the child block.
         break;
     }
 
-    // Decide whether to also drop the parent header. The parent is
-    // "empty" if every remaining line in [parent_idx+1, parent_end)
-    // outside [child_idx, child_end) is blank or a comment.
     let parent_now_empty = (parent_idx + 1..parent_end)
         .filter(|i| !(child_idx..child_end).contains(i))
         .all(|i| {
@@ -2878,16 +2464,9 @@ fn strip_nested_block(yaml: &str, parent: &str, child: &str) -> String {
     result
 }
 
-/// Strip a single top-level YAML block (the `<key>:` line plus all
-/// subsequent indented or blank lines until the next top-level key).
-///
-/// The eject-marker preamble strip applies only to `build:` — that's
-/// the only key the retired `statecraft eject` verb annotated with the
-/// "Added by …" header. For other keys the preceding comment block is
-/// preserved. Back-compat with legacy yamls; the verb itself is gone.
-///
-/// Implementation: byte-faithful line scan rather than a serde roundtrip
-/// so engineer-authored comments / formatting survive.
+/// Strip a column-0 `<key>:` block (and its indented/blank continuation lines)
+/// via line scan to preserve comments and formatting. For `build:`, also strips
+/// an immediately preceding comment block containing [`EJECT_BUILD_COMMENT_MARKER`].
 fn strip_top_level_block(yaml: &str, key: &str) -> String {
     let key_prefix = format!("{key}:");
     let lines: Vec<&str> = yaml.lines().collect();
@@ -2944,8 +2523,7 @@ fn strip_top_level_block(yaml: &str, key: &str) -> String {
     result
 }
 
-/// A YAML field that accepts either a single string or a list of strings
-/// (preserves backward compatibility for single-path manifests).
+/// YAML field accepting either a single string or a list of strings.
 #[derive(Debug, Default, Deserialize)]
 #[serde(untagged)]
 enum StringOrVec {
@@ -2965,10 +2543,8 @@ impl StringOrVec {
     }
 }
 
-/// Internal serde shape — only carries the fields `load_manifest`
-/// actually consumes. Other top-level keys (`source`, `components`,
-/// `tokens`, etc.) deserialize into nothing here; full validation
-/// happens in the TS schema when the YAML lands on the server.
+/// Raw serde representation of the fields `load_manifest` consumes.
+/// Server-owned keys are validated by `src/adapters/yamlSchema.ts`.
 #[derive(Debug, Deserialize)]
 struct ManifestRaw {
     #[serde(default)]
@@ -2978,107 +2554,64 @@ struct ManifestRaw {
     #[serde(default)]
     repo: Option<ManifestRepo>,
     build: Option<BuildRaw>,
-    /// Top-level `vueVersion:` — optional exact Vue version pin (compiler +
-    /// runtime). `None` falls back to the host default.
     #[serde(rename = "vueVersion", default)]
     vue_version: Option<String>,
-    /// Top-level `peers:` — see `ManifestPeer`. Externalised during build so
-    /// the frame importmap resolves them instead of Vite inlining copies.
     #[serde(default)]
     peers: Vec<PeerRaw>,
     #[serde(default)]
     scope: Option<Vec<String>>,
-    /// Top-level `scopeNamespace:` — an alias that binds the WHOLE bundle
-    /// module under one name. Server-owned like `components:`; read here for
-    /// exactly one reason, the `scope_empty` warning. A manifest that declares
-    /// a namespace has a working render scope with an empty `scope:` list, so
-    /// warning about it would be a false positive.
+    /// Server-owned; read here only to suppress `scope_empty` warnings.
     #[serde(rename = "scopeNamespace", default)]
     scope_namespace: Option<String>,
-    /// Top-level CSS-in-JS engine selection. Mirrors the sidecar's
-    /// `cssEngine` field for the desktop daemon's `kind: live` path.
     #[serde(rename = "cssEngine", default)]
     css_engine: Option<String>,
-    /// Top-level Panda config path — required when `cssEngine: panda`.
     #[serde(rename = "pandaConfig", default)]
     panda_config: Option<String>,
-    /// Top-level extra CSS engine imports. Empty when absent.
     #[serde(rename = "cssEngineImports", default)]
     css_engine_imports: Vec<String>,
-    /// Top-level flag — when `true`, registry-default `entry_imports`
-    /// are skipped and only `cssEngineImports` is prepended. Defaults
-    /// to `false`.
     #[serde(rename = "cssEngineImportsReplaceDefaults", default)]
     css_engine_imports_replace_defaults: bool,
-    /// Top-level Tailwind config wrapper. The `build:` sub-key carries
-    /// the CI/build-time spec (paths + mode); the `render:` sub-key (not
-    /// parsed here) is the editor's runtime Tailwind Play CDN block.
-    /// Parsed verbatim from the manifest YAML; paths resolved against
-    /// the manifest's parent dir in `load_manifest`.
     #[serde(default)]
     tailwind: Option<TailwindRaw>,
-    /// Top-level UnoCSS wrapper, parallel in shape to `tailwind:`. The
-    /// `build:` sub-key carries the CI/build-time config; no sibling
-    /// `render:` block exists today (UnoCSS doesn't have an editor-side
-    /// Play CDN counterpart), but the wrapper shape keeps the
-    /// extension path open.
     #[serde(default)]
     unocss: Option<UnocssRaw>,
     install: Option<InstallRaw>,
-    /// Top-level `env:` map, set on every process the build starts.
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
-    /// Top-level `node:` block: version manager and exact Node version.
     #[serde(default)]
     node: Option<NodeRaw>,
-    /// Top-level `aliases:` list — Vite resolve.alias entries.
     #[serde(default)]
     aliases: Vec<AliasRaw>,
-    /// Detector only: `autoImport:` was replaced by `build.pluginsSource` and is
-    /// rejected rather than silently ignored so removed auto-import blocks don't
-    /// leave free identifiers at runtime.
+    /// Rejected at load time; replaced by `build.pluginsSource`.
     #[serde(rename = "autoImport", default)]
     removed_auto_import: Option<serde_yaml::Value>,
     #[serde(rename = "resolveConditions", default)]
     resolve_conditions: Vec<String>,
-    /// Top-level `scssShared:` SCSS additionalData path(s) — one path or
-    /// a list of them.
     #[serde(rename = "scssShared", default)]
     scss_shared: StringOrVec,
-    /// Top-level `scssLoadPaths:` — directories on Sass's load path.
     #[serde(rename = "scssLoadPaths", default)]
     scss_load_paths: StringOrVec,
-    /// Top-level `defines:` list — Vite define entries.
     #[serde(default)]
     defines: Vec<DefineRaw>,
-    /// Top-level `source:` block. The CLI does not USE it — every build
-    /// this binary runs is a live one — but it is the field the server's
-    /// schema is strictest about, and the one most likely to be wrong in
-    /// a hand-written manifest, because every doc and comment in this
-    /// codebase calls these "`kind: live` design systems" while the wire
-    /// form is `live: true`. Parsed here only so `--dry-run` can say so
-    /// before a publish does.
+    /// Parsed only to validate the discriminator shape before install/build.
     #[serde(default)]
     source: Option<serde_yaml::Value>,
-    /// Server-owned, read for the not-shared warning only. Typed as an opaque
-    /// value so `load_manifest` warns rather than failing on varied shapes.
+    /// Server-owned; opaque value read only for the `additional_modules_not_shared` warning.
     #[serde(rename = "additionalModules", default)]
     additional_modules: Option<serde_yaml::Value>,
-    /// Server-owned, read for the missing-face warning only — see
-    /// `Manifest::font_families`.
+    /// Server-owned; read for missing-face warnings (`Manifest::font_families`).
     #[serde(default)]
     fonts: Vec<FontRaw>,
-    /// Server-owned, read for the missing-face warning only.
+    /// Server-owned; read for missing-face warnings.
     #[serde(default)]
     stylesheets: Vec<String>,
-    /// Server-owned, read so the empty-CSS warning skips CSS-in-JS libraries.
+    /// Server-owned; read so the empty-CSS warning skips runtime CSS-in-JS libraries.
     #[serde(rename = "styleCache", default)]
     style_cache: Option<StyleCacheRaw>,
-    /// Server-owned, read so the scope warning skips names only providers use.
+    /// Server-owned; read so the scope warning skips provider-only exports.
     #[serde(default)]
     providers: Vec<serde_yaml::Value>,
-    /// Server-owned, read so `components[].snippet` can contribute icon
-    /// utility classes to the UnoCSS safelist.
+    /// Server-owned; read to harvest icon classes from `components[].snippet`.
     #[serde(default)]
     components: Vec<ComponentRaw>,
 }
@@ -3097,11 +2630,10 @@ struct InstallRaw {
     run_install_scripts: bool,
     #[serde(rename = "workspaceBuildCommand", default)]
     workspace_build_command: Option<String>,
-    /// The command a handoff runs to check the agent's change. The build
-    /// does not run it. See [`read_handoff_check`].
+    /// Handoff check command (not run by builds); see [`read_handoff_check`].
     #[serde(rename = "verifyCommand", default)]
     verify_command: Option<String>,
-    /// Scope → registry URL. `default` (or `*`) sets the base registry.
+    /// Scope -> registry URL (`default` or `*` sets the base registry).
     #[serde(default)]
     registry: std::collections::BTreeMap<String, String>,
 }
@@ -3110,8 +2642,7 @@ struct InstallRaw {
 struct NodeRaw {
     #[serde(default)]
     manager: Option<String>,
-    /// A value rather than a string, so an unquoted `version: 22.10`, which YAML
-    /// reads as a number, gets the "put it in quotes" message.
+    /// Kept as `serde_yaml::Value` to detect unquoted numeric versions like `22.10`.
     #[serde(default)]
     version: Option<serde_yaml::Value>,
 }
@@ -3125,13 +2656,10 @@ struct PeerRaw {
 #[derive(Debug, Deserialize)]
 struct AliasRaw {
     name: String,
-    /// Repo-relative path. Mutually exclusive with `source`.
+    /// Repo-relative path (mutually exclusive with `source`).
     #[serde(default)]
     path: Option<String>,
-    /// Inline module source, written into the scratch. Mutually exclusive
-    /// with `path`. Exists so a shim never has to be generated into the
-    /// user's working tree — a repo plus its `statecraft.yaml` should be a
-    /// complete description of the build.
+    /// Inline module source written into scratch (mutually exclusive with `path`).
     #[serde(default)]
     source: Option<String>,
 }
@@ -3142,18 +2670,12 @@ struct DefineRaw {
     value: String,
 }
 
-
-
-/// One entry of the server-owned top-level `fonts:` block. Only `family` is
-/// read here; the editor's Zod schema owns the rest of the shape.
 #[derive(Debug, Deserialize)]
 struct FontRaw {
     #[serde(default)]
     family: Option<String>,
 }
 
-/// One entry of the server-owned top-level `components:` block. Only `snippet`
-/// is read here, and only to harvest icon classes out of it.
 #[derive(Debug, Deserialize)]
 struct ComponentRaw {
     #[serde(default)]
@@ -3180,101 +2702,63 @@ struct UnocssBuildRaw {
 
 #[derive(Debug, Deserialize)]
 struct BuildRaw {
-    /// Optional only because `entrySource` can supply it inline; exactly one
-    /// of the two must be present.
+    /// Mutually exclusive with `entrySource`; exactly one must be set.
     #[serde(default)]
     entry: Option<String>,
     framework: String,
     frame: Option<String>,
-    /// Inline frame wrapper source — an alternative to `frame` (a path)
-    /// for when no suitable wrapper file exists in the repo to point at.
-    /// The bundler writes this verbatim into the scratch dir and
-    /// re-exports its default as `frameComponent`, identical to the
-    /// path-based `frame`. Mutually exclusive with `frame`. Relative
-    /// imports inside the source are resolved against the repo root.
-    /// Used by the DS-import agent, which authors a small provider /
-    /// global-CSS wrapper when the styling context is scattered across
-    /// the app and there's no single module to reference.
+    /// Inline frame wrapper source (mutually exclusive with `frame`); relative imports
+    /// resolve against the repo root.
     #[serde(rename = "frameSource", default)]
     frame_source: Option<String>,
-    /// Language of `frameSource`, picking the scratch file's extension:
-    /// `tsx` / `jsx` → React, `vue` → a Vue SFC. Defaults from the
-    /// build's `framework` when absent (React → `tsx`, Vue → `vue`).
+    /// Extension for `frameSource` (`tsx`/`jsx`/`vue`); defaults from `framework`.
     #[serde(rename = "frameLanguage", default)]
     frame_language: Option<String>,
-    /// Inline entry module source written into the scratch (mutually exclusive
-    /// with `entry`). Star-re-exported by the barrel, so it needs named exports;
-    /// `default` is ignored and colliding names across multiple `export *` lines
-    /// are dropped per ESM rules (re-export colliding names explicitly).
+    /// Inline entry source (mutually exclusive with `entry`). Star-re-exported by the
+    /// barrel (`export *`), so named exports are required and colliding names are dropped per ESM.
     #[serde(rename = "entrySource", default)]
     entry_source: Option<String>,
-    /// Repo-relative path to a Vue app-install hook — a module whose
-    /// default export is `(app) => void`, re-exported by the bundle as
-    /// `installFrame` and called on the frame's app before it mounts.
-    /// This is the app-level half of the frame contract: `frame` wraps
-    /// the template, `frameInstall` gets the `app`. Libraries that
-    /// install as a plugin rather than a wrapper component — Vuetify's
-    /// `createVuetify()`, PrimeVue, vue-i18n — need this; a wrapper
-    /// component cannot call `app.use()`.
+    /// Repo-relative Vue app-install hook `(app) => void`, re-exported as `installFrame`.
     #[serde(rename = "frameInstall", default)]
     frame_install: Option<String>,
     /// Inline app-install hook source (mutually exclusive with `frameInstall`).
-    /// Must default-export the hook (`export { default as installFrame }`),
-    /// otherwise rejected with `ManifestError::MissingDefaultExport`.
     #[serde(rename = "frameInstallSource", default)]
     frame_install_source: Option<String>,
-    /// Repo-relative path to a module whose default export is an array
-    /// of Vite plugins, spread into our generated config after the
-    /// framework plugin. For a transform the repo's build applies and
-    /// ours doesn't.
+    /// Repo-relative module default-exporting an array of Vite plugins.
     #[serde(default)]
     plugins: Option<String>,
-    /// Inline plugin-array source — an alternative to `plugins` (a
-    /// path), mirroring `frameSource`. Mutually exclusive with
-    /// `plugins`.
+    /// Inline plugin-array source (mutually exclusive with `plugins`).
     #[serde(rename = "pluginsSource", default)]
     plugins_source: Option<String>,
-    /// Extra scratch devDependencies, name → semver range.
+    /// Extra scratch devDependencies (`name` -> semver range).
     #[serde(rename = "extraPackages", default)]
     extra_packages: std::collections::BTreeMap<String, String>,
-    /// Which bundler builds the design system: `legacy` (the built-in
-    /// bundler, the default) or one of the repo's own bundlers. See
-    /// `importer::native_build`.
+    /// `legacy` (built-in default) or a repo-native bundler; see `importer::native_build`.
     #[serde(default)]
     bundler: Option<String>,
-    /// The repo's bundler config file, relative to the manifest.
     #[serde(rename = "bundlerConfig", default)]
     bundler_config: Option<String>,
-    /// Which config to use when the config file exports a list (a number,
-    /// counting from 0) or an object of configurations (a key).
+    /// Config selector when the bundler config exports an array (0-based index) or object (key).
     #[serde(rename = "bundlerConfigIndex", default)]
     bundler_config_index: Option<crate::importer::native_build::ConfigSelect>,
-    /// Extra command-line arguments for the repo's bundler config, added
-    /// after the command Statecraft runs, such as `webpack --mode production`.
     #[serde(rename = "bundlerArgs", default)]
     bundler_args: Vec<String>,
-    /// The tool that finds class names in frames: `tailwind4`, `tailwind3`
-    /// or `none`, or `{ tool, config }`.
+    /// Class scanner: `tailwind4`, `tailwind3`, `unocss`, `panda`, `none`, or `{ tool, config }`.
     #[serde(rename = "classScanner", default)]
     class_scanner: Option<ClassScannerRaw>,
-    /// Directory to search for the bundler config, relative to the manifest.
     #[serde(rename = "bundlerRoot", default)]
     bundler_root: Option<String>,
-    /// Global stylesheets the bundle imports: files relative to the manifest,
-    /// or package specifiers such as `@fontsource/inter`. An app usually
-    /// imports these in its own entry file, which the bundle does not use.
+    /// Global stylesheets (manifest-relative paths or package specifiers like `@fontsource/inter`).
     #[serde(default)]
     styles: Vec<String>,
-    /// Plugins in the repo's bundler config to leave out of the build.
     #[serde(rename = "pluginFilter", default)]
     plugin_filter: Option<PluginFilterRaw>,
-    /// Most memory, in megabytes, the dev server's Node process may use for
-    /// JavaScript. Absent leaves Node's own default.
+    /// Max JS heap (MB) for the dev server's Node process.
     #[serde(rename = "devServerMemoryMb", default)]
     dev_server_memory_mb: Option<u64>,
 }
 
-/// The bundle exports `providers` names. See [`Manifest::provider_names`].
+/// Extract bundle export names referenced in `providers`. See [`Manifest::provider_names`].
 fn provider_names(providers: &[serde_yaml::Value]) -> Vec<String> {
     fn walk(v: &serde_yaml::Value, out: &mut Vec<String>) {
         match v {
@@ -3306,7 +2790,6 @@ struct StyleCacheRaw {
     kind: Option<String>,
 }
 
-/// `build.classScanner`: a tool name, or the name with the tool's config file.
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum ClassScannerRaw {
@@ -3324,17 +2807,11 @@ struct PluginFilterRaw {
     exclude: Vec<String>,
 }
 
-/// Wrapper for the top-level `tailwind:` block. Only `build` is
-/// consumed by the CI publish path; `render` is opaque YAML that the
-/// publish strip leaves intact on its way to the row.
 #[derive(Debug, Deserialize)]
 struct TailwindRaw {
     #[serde(default)]
     build: Option<TailwindBuildRaw>,
-    /// Captured but unused — keeps serde from complaining if the manifest
-    /// also carries a `render:` block (e.g. when an author paste-copies
-    /// the runtime block from the editor for use as a single source of
-    /// truth). Stays opaque so we don't double-define the editor schema.
+    /// Captured as opaque YAML so `serde_ignored` does not flag `tailwind.render:`.
     #[serde(default)]
     #[allow(dead_code)]
     render: Option<serde_yaml::Value>,
@@ -3347,10 +2824,7 @@ struct TailwindBuildRaw {
     globals_css: Vec<String>,
     #[serde(default)]
     config: Option<String>,
-    /// Optional content glob array. Strings — not paths — because the
-    /// patterns include `**` segments that can't be canonicalised.
-    /// Resolved against the manifest's directory at load time so
-    /// downstream code sees absolute globs.
+    /// Content globs (kept as strings because `**` cannot be canonicalised).
     #[serde(default)]
     content: Vec<String>,
 }
@@ -3381,17 +2855,12 @@ mod unknown_key_tests {
         assert_eq!(suggest_known_key("scssShaerd"), Some("scssShared"));
     }
 
-    /// A key that is nothing like a real one gets a warning with no suggestion.
-    /// A wrong "did you mean" costs more than none.
     #[test]
     fn unrelated_keys_get_no_suggestion() {
         assert_eq!(suggest_known_key("bananas"), None);
         assert_eq!(suggest_known_key("myCustomThing"), None);
     }
 
-    /// The keys the server owns are not mistakes. Warning about `components:`
-    /// on every build would train the reader to ignore the whole section,
-    /// which costs us the one warning that matters.
     #[test]
     fn server_owned_keys_are_not_warned_about() {
         let ignored: Vec<String> = [
@@ -3417,34 +2886,25 @@ mod unknown_key_tests {
         );
     }
 
-    /// A real key in the wrong block is named as misplaced with its target block.
     #[test]
     fn misplaced_keys_name_the_place_they_belong() {
         assert_eq!(misplaced_key("build.defines"), Some("defines"));
         assert_eq!(misplaced_key("build.scope"), Some("scope"));
         assert_eq!(misplaced_key("build.installCommand"), Some("install.installCommand"));
         assert_eq!(misplaced_key("install.entrySource"), Some("build.entrySource"));
-        // Correctly placed keys are never reported against themselves, and
-        // nothing outside the known set is a misplacement.
         assert_eq!(misplaced_key("defines"), None);
         assert_eq!(misplaced_key("build.entrySource"), None);
         assert_eq!(misplaced_key("bananas"), None);
         assert_eq!(misplaced_key("build.bananas"), None);
     }
 
-    /// Two engines own a `config:`. Guessing between them would send the author
-    /// after the wrong one-line fix, so warn instead.
     #[test]
     fn a_leaf_two_known_keys_share_is_ambiguous() {
         assert_eq!(misplaced_key("config"), None);
-        // …unless what was written points at one of them.
         assert_eq!(misplaced_key("tailwind.config"), Some("tailwind.build.config"));
         assert_eq!(misplaced_key("unocss.config"), Some("unocss.build.config"));
     }
 
-    /// `serde_ignored` reports leaves, so the ignored key is a PREFIX of the
-    /// path we are handed. Getting this wrong makes the whole check dead for
-    /// every block-shaped key — which is all of the ones worth catching.
     #[test]
     fn ignored_paths_are_read_back_to_the_key_that_was_ignored() {
         assert_eq!(
@@ -3460,9 +2920,6 @@ mod unknown_key_tests {
         );
     }
 
-    /// The server's keys are none of our business here either — a
-    /// `components[0].source` must not read as a misplaced top-level
-    /// `source:`.
     #[test]
     fn server_owned_keys_are_never_misplaced() {
         let none = serde_yaml::Value::Null;
@@ -3470,9 +2927,6 @@ mod unknown_key_tests {
         assert_eq!(first_misplaced_key(&none, &["providers[0].name".to_string()]), None);
     }
 
-    /// The 21 hand-written manifests behind the Vue sweep, as they stand
-    /// today: not one of them may newly fail. A check that fires on a correct
-    /// manifest costs more than the bug it catches.
     #[test]
     fn real_manifests_have_no_misplaced_keys() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3504,8 +2958,6 @@ mod unknown_key_tests {
         assert!(checked >= 20, "expected the sweep corpus, got {checked} manifests");
     }
 
-    /// Corpus check for the `additionalModules` warning: must produce zero hits
-    /// on valid manifests so the presence check cannot regress to false positives.
     #[test]
     fn real_manifests_do_not_trip_the_additional_modules_warning() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3531,8 +2983,7 @@ mod unknown_key_tests {
         assert!(checked >= 20, "expected the sweep corpus, got {checked} manifests");
     }
 
-    /// Corpus check for the default-export check: none of the valid manifests
-    /// may fail. Deserialised directly because their repos aren't checked out here.
+    /// Deserialised directly because corpus repos are not checked out here.
     #[test]
     fn real_manifests_all_default_export_what_the_barrel_reads() {
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -3573,23 +3024,15 @@ mod unknown_key_tests {
             checked += 1;
         }
         assert!(checked >= 20, "expected the sweep corpus, got {checked} manifests");
-        // The check has to actually see something, or it passes vacuously.
         assert!(with_inline_source >= 10, "only {with_inline_source} inline sources exercised");
     }
 
-    /// `build:` is an `Option<BuildRaw>`, so every path under it arrives with
-    /// a `?` segment for the `Some` layer. Left in, the check below never
-    /// matches and the warning quotes a path no author ever wrote.
     #[test]
     fn option_segments_are_stripped_from_ignored_paths() {
         assert_eq!(normalise_ignored_path("build.?.defines"), "build.defines");
         assert_eq!(normalise_ignored_path("tailwindMode"), "tailwindMode");
     }
 
-    /// A duplicate is not a lost setting. Every manifest in the sweep carries
-    /// a top-level `framework:` next to the `build.framework:` the build
-    /// reads; the bundle is correct either way, so this warns like any other
-    /// unread key and must not fail the build.
     #[test]
     fn a_key_that_is_also_correctly_placed_does_not_fail() {
         let dir = tempfile::tempdir().unwrap();
@@ -3606,7 +3049,6 @@ mod unknown_key_tests {
         assert!(m.warnings[0].message.contains("build.framework"), "{}", m.warnings[0].message);
     }
 
-    /// End-to-end: a manifest with a misplaced `build.defines` must fail to load.
     fn write_repo_manifest(repo: &str) -> (tempfile::TempDir, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("entry.ts"), "export const a = 1;\n").unwrap();
@@ -3754,10 +3196,6 @@ mod unknown_key_tests {
         assert!(rendered.contains("`build:` key"), "{rendered}");
     }
 
-    /// End to end through `load_manifest`, because the wiring is the part that
-    /// can silently regress: `serde_ignored` has to actually be in the path.
-    /// A manifest that parses fine and carries a flat `tailwindMode:` must
-    /// come back with the warning attached.
     #[test]
     fn load_manifest_reports_a_flattened_tailwind_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -3769,9 +3207,7 @@ mod unknown_key_tests {
         )
         .unwrap();
         let m = load_manifest(&manifest).expect("manifest parses");
-        // The key is still dropped, as before. That part is expected.
         assert!(m.tailwind_build.is_none());
-        // What changed is that we now say so.
         let codes: Vec<&str> = m.warnings.iter().map(|w| w.code.as_str()).collect();
         assert_eq!(codes, vec!["unknown_manifest_key"]);
         assert!(m.warnings[0].message.contains("tailwind.build.mode"));
@@ -3826,9 +3262,6 @@ mod tests {
         );
         assert!(load_manifest(&bare).unwrap().slug.is_none());
 
-        // A blank `slug:` must not resolve to an empty-string slug —
-        // `publish` would take it as "resolved" and then look up a row
-        // named "" instead of telling the user to pass `--slug`.
         let blank = write_manifest(
             tmp.path(),
             "slug: \"\"\nsource:\n  live: true\n\
@@ -3840,7 +3273,6 @@ mod tests {
     #[test]
     fn read_slug_gives_the_declared_slug_only() {
         let tmp = tempfile::tempdir().unwrap();
-        // The entry file does not exist yet, which `load_manifest` refuses.
         let declared = write_manifest(
             tmp.path(),
             "slug: vben-shadcn-ui \nsource:\n  live: true\nbuild:\n  entry: ./dist/index.js\n  framework: vue\n",
@@ -3891,7 +3323,6 @@ mod tests {
     }
 
     #[test]
-    /// Multiple shared SCSS modules + a load path; preserves order and verifies each exists.
     fn parses_scss_shared_list_and_load_paths() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.tsx"), "").unwrap();
@@ -3919,7 +3350,6 @@ mod tests {
         );
         assert_eq!(m.scss_load_paths, vec!["./src/styles"]);
 
-        // A typo in any entry is still an error, named individually.
         let bad = write_manifest(
             tmp.path(),
             "build:\n  entry: ./entry.tsx\n  framework: react\n\
@@ -3934,9 +3364,6 @@ mod tests {
             "got {err}"
         );
 
-        // A load path has to be a directory — pointing it at a file is the
-        // easiest way to get this wrong and the failure downstream (Sass just
-        // doesn't find anything) is silent.
         std::fs::write(tmp.path().join("src/styles/x.scss"), "").unwrap();
         let bad_dir = write_manifest(
             tmp.path(),
@@ -3948,9 +3375,6 @@ mod tests {
             ManifestError::ScssLoadPathMissing { .. }
         ));
     }
-
-
-
 
     #[test]
     fn parses_install_aliases_scss_defines() {
@@ -3970,13 +3394,11 @@ mod tests {
         let m = load_manifest(&path).unwrap();
         assert_eq!(m.install.package_manager.as_deref(), Some("pnpm"));
         assert!(m.install.run_install_scripts);
-        // `.` collapses to None (= install at manifest dir).
         assert!(m.install.install_cwd.is_none());
         assert_eq!(m.aliases.len(), 1);
         assert_eq!(m.aliases[0].name, "@");
         assert!(matches!(&m.aliases[0].target, crate::importer::bundler::AliasTarget::Path(p) if p == "./src"));
         assert_eq!(m.resolve_conditions, vec!["code", "source"]);
-        // A scalar still parses — every manifest already on disk uses one.
         assert_eq!(m.scss_shared, vec!["./src/_shared.scss"]);
         assert_eq!(m.defines.len(), 1);
         assert_eq!(m.defines[0].key, "BUILD_CONFIG");
@@ -4042,7 +3464,6 @@ mod tests {
         let path = write_manifest(tmp.path(), &format!("{base}node:\n  manager: volta\n"));
         assert!(matches!(load_manifest(&path).unwrap_err(), ManifestError::IncompleteNode { .. }));
 
-        // No manager: build with the Node on PATH and check its version.
         for (written, want) in [("22.12.0", "22.12.0"), ("\"22\"", "22"), ("\"22.12\"", "22.12"), ("'22.10'", "22.10")] {
             let path = write_manifest(tmp.path(), &format!("{base}node:\n  version: {written}\n"));
             let m = load_manifest(&path).unwrap();
@@ -4060,7 +3481,6 @@ mod tests {
             );
         }
 
-        // YAML reads an unquoted version as a number: `22.10` would become 22.1.
         for (manager, written) in [("", "22.10"), ("", "22"), ("  manager: fnm\n", "22.10")] {
             let path = write_manifest(tmp.path(), &format!("{base}node:\n{manager}  version: {written}\n"));
             let err = load_manifest(&path).unwrap_err();
@@ -4079,12 +3499,9 @@ mod tests {
         );
         let m = load_manifest(&path).unwrap();
         assert_eq!(m.vue_version.as_deref(), Some("3.5.13"));
-        // Flows into the bundle inputs the daemon + CI publish both consume.
         assert_eq!(m.bundle_inputs().vue_version.as_deref(), Some("3.5.13"));
     }
 
-    /// `peers:` reaches both the build (specifier → externals) and the row
-    /// (url → frame importmap) so Vite doesn't inline a private copy.
     #[test]
     fn parses_peers() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4099,7 +3516,6 @@ mod tests {
         assert_eq!(m.peers.len(), 1);
         assert_eq!(m.peers[0].specifier, "styled-components");
         assert!(m.peers[0].url.contains("styled-components@6.4.4"));
-        // The half the build consumes.
         assert_eq!(
             m.bundle_inputs().user_peers,
             vec!["styled-components".to_string()]
@@ -4117,8 +3533,6 @@ mod tests {
         assert!(load_manifest(&path).unwrap().peers.is_empty());
     }
 
-    /// The server's Zod refuses this too, but only after a full install and
-    /// build have been spent. Refusing at parse time costs microseconds.
     #[test]
     fn rejects_a_locked_peer_specifier() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4134,10 +3548,6 @@ mod tests {
         assert!(err.contains("locked"), "{err}");
     }
 
-    /// `react/jsx-runtime` is an UNLOCKED peer row — it needs an
-    /// `externalSpec` — but it resolves through the locked `react/` importmap
-    /// prefix, so repointing it lands a second React. An exact-match check
-    /// would let this through.
     #[test]
     fn rejects_a_locked_peer_subpath_prefix() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4152,8 +3562,6 @@ mod tests {
         assert!(err.contains("react/jsx-runtime"), "{err}");
     }
 
-    /// The canvas CSP allows scripts from esm.sh only, so any other host is
-    /// fetched and refused at render time with nothing on this side saying so.
     #[test]
     fn rejects_a_non_esm_sh_peer_url() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4168,10 +3576,6 @@ mod tests {
         assert!(err.contains("esm.sh"), "{err}");
     }
 
-    /// `peers` moved out of `SERVER_OWNED_KEYS` when the build started reading
-    /// it. If the field were ever dropped from `ManifestRaw`, `serde_ignored`
-    /// would report it and — no longer being server-owned — it would warn on
-    /// every build of a correct manifest.
     #[test]
     fn peers_is_not_reported_as_an_unknown_key() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4192,8 +3596,6 @@ mod tests {
 
     #[test]
     fn additional_modules_on_a_live_manifest_warns_and_does_not_refuse() {
-        // Bundle carries the repo's styling runtime while `additionalModules`
-        // resolves the canvas's, so they don't share an instance. Warn, never refuse.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4214,8 +3616,6 @@ mod tests {
 
     #[test]
     fn additional_modules_is_not_reported_as_an_unknown_key() {
-        // It stays in SERVER_OWNED_KEYS, and now also has a field, so it must
-        // not be reported twice or reported as a typo.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4236,8 +3636,6 @@ mod tests {
 
     #[test]
     fn install_verify_command_is_not_reported_as_an_unknown_key() {
-        // A handoff reads `install.verifyCommand`. The build does not run it,
-        // but it must not be reported as a typo either.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4255,8 +3653,6 @@ mod tests {
 
     #[test]
     fn a_manifest_without_additional_modules_does_not_warn() {
-        // The negative. A warning that fires the same before and after the
-        // condition it names is worse than none.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4294,8 +3690,6 @@ mod tests {
 
     #[test]
     fn vue_shared_is_refused_as_a_peer_specifier() {
-        // Locked in `buildVueImportmapJson` (`alsoLocked`); refuse at load time
-        // before an install is spent.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4320,8 +3714,6 @@ mod tests {
 
     #[test]
     fn bad_vue_version_errors() {
-        // Reject non-semver characters at load time before interpolating into
-        // scratch `package.json`.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4346,11 +3738,6 @@ mod tests {
 
     #[test]
     fn define_values_are_validated_at_parse_time() {
-        // esbuild embeds a define value verbatim and rejects anything that
-        // isn't a JSON literal or an entity name — several minutes into the
-        // build, naming a file in node_modules rather than the manifest. The
-        // classic slip is a bare version string, which a real import burned a
-        // build attempt on despite the agent docs warning about it in prose.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let bad = write_manifest(
@@ -4360,13 +3747,8 @@ mod tests {
         );
         let err = load_manifest(&bad).unwrap_err();
         assert!(matches!(err, ManifestError::BadDefineValue { .. }), "{err}");
-        // ...and the message shows the fix, not just the fault.
-        // The message must show the FIX, not just name the fault.
         assert!(err.to_string().contains("'\"0.0.0\"'"), "{err}");
 
-        // Everything esbuild actually accepts still parses.
-        // Quoted in YAML where the bare form would parse as a map/number
-        // rather than a string — that's the fixture's problem, not esbuild's.
         for v in ["'\"0.0.0\"'", "false", "0", "'{}'", "null", "globalThis.foo"] {
             let ok = write_manifest(
                 tmp.path(),
@@ -4381,8 +3763,6 @@ mod tests {
 
     #[test]
     fn alias_source_parses_and_skips_the_existence_check() {
-        // Inline source has nothing on disk to check, because it lives in the
-        // manifest rather than in the user's working tree.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -4396,7 +3776,6 @@ mod tests {
             &m.aliases[0].target,
             crate::importer::bundler::AliasTarget::Source(src) if src.contains("from 'vue'")
         ));
-        // Build-only, so it never reaches the editor's row.
         assert!(!strip_ci_only_blocks(&m.yaml).contains("#imports"));
     }
 
@@ -4425,9 +3804,6 @@ mod tests {
 
     #[test]
     fn entry_source_replaces_a_path_entry() {
-        // A repo with no component barrel of its own (@nuxt/ui ships only
-        // individual .vue files) can still be described entirely by its
-        // manifest, instead of generating a barrel into the working tree.
         let tmp = tempfile::tempdir().unwrap();
         let path = write_manifest(
             tmp.path(),
@@ -4461,9 +3837,6 @@ mod tests {
     fn alias_may_point_at_a_workspace_build_artifact() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.tsx"), "").unwrap();
-        // `#imports` is generated by the build command, so it does not
-        // exist yet. Parse-time rejection here killed the whole Nuxt
-        // shape, whose shims are generated exactly this way.
         let path = write_manifest(
             tmp.path(),
             "build:\n  entry: ./entry.tsx\n  framework: vue\n\
@@ -4561,11 +3934,9 @@ mod tests {
             unocss_presets: &[],
         });
 
-        // Preamble carries the eject-detectable marker phrase.
         assert!(yaml.contains(IMPORT_SEED_PREAMBLE_MARKERS[0]));
         assert!(!yaml.contains("bundler"), "the built-in bundler writes no build.bundler");
 
-        // Re-parse the emitted YAML cleanly.
         let path = write_manifest(tmp.path(), &yaml);
         let m = load_manifest(&path).unwrap();
         assert_eq!(m.slug.as_deref(), Some("acme-ui"));
@@ -4595,13 +3966,9 @@ mod tests {
         assert_eq!(tw.mode, "v3");
         assert_eq!(tw.globals_css.len(), 1);
 
-        // The row YAML (post-strip) keeps editor fields, drops build/CI.
         let row = strip_ci_only_blocks(&yaml);
         assert!(row.contains("name:"));
         assert!(row.contains("scope:"));
-        // `peers:` is a SHARED key: the build reads the specifier, the row
-        // carries the url the frame importmap resolves against. Stripping it
-        // would leave a bare import with nothing to resolve to.
         assert!(
             row.contains("peers:") && row.contains("styled-components@6.4.4"),
             "peers must survive strip_ci_only_blocks onto the row:\n{row}"
@@ -4684,18 +4051,13 @@ mod tests {
         let m = load_manifest(&path).unwrap();
         let tw = m.tailwind_build.expect("tailwind.build parsed");
         assert_eq!(tw.content.len(), 2);
-        // Relative pattern joined with manifest dir → absolute
         assert!(tw.content[0].contains("packages/ui/src/**/*.tsx"));
         assert!(tw.content[0].starts_with('/'));
-        // Absolute pattern passed through unchanged
         assert_eq!(tw.content[1], "/absolute/path/**/*.tsx");
     }
 
     #[test]
     fn tailwind_render_alongside_build_is_tolerated() {
-        // `tailwind.render:` is the editor's concern; the CI parser
-        // must accept its presence (no schema error) and leave it for
-        // the strip pass to keep on its way to the row.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.tsx"), "").unwrap();
         std::fs::write(tmp.path().join("globals.css"), "@tailwind base;").unwrap();
@@ -4771,25 +4133,18 @@ mod tests {
             Some("^11.0.0")
         );
 
-        // An empty range lands verbatim in the scratch package.json, where it
-        // surfaces as an install failure with no line number.
         let (_t2, bad) = mk("  extraPackages:\n    unplugin-icons: \"\"\n");
         assert!(
             matches!(bad, Err(ManifestError::BadExtraPackage { .. })),
             "an empty version range must be rejected at parse time"
         );
 
-        // Absent is the common case and must stay empty, not error.
         let (_t3, none) = mk("");
         assert!(none.unwrap().build.extra_packages.is_empty());
     }
 
     #[test]
     fn rejects_the_kind_live_spelling_of_the_source_block() {
-        // The wire form is the flag `live: true`. `kind: live` is what the
-        // editor normalises TO, is what every doc calls these systems, and
-        // is not a form the server's schema accepts — so it used to pass
-        // `--dry-run` and fail a publish after a full install and build.
         let tmp = tempfile::tempdir().unwrap();
         let path = write_manifest(
             tmp.path(),
@@ -4873,8 +4228,6 @@ mod tests {
         assert!(matches!(err, ManifestError::EntryMissing { .. }));
     }
 
-    /// Monorepo DS whose `workspaceBuildCommand` produces the entry; existence
-    /// is deferred to the bundler after that command runs.
     #[test]
     fn entry_may_be_a_build_artifact_when_a_workspace_build_command_is_set() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4885,7 +4238,6 @@ mod tests {
              install:\n  workspaceBuildCommand: \"npx nx build twenty-ui\"\n",
         );
         let m = load_manifest(&path).unwrap();
-        // Absolute, and rooted at the deepest directory that DOES exist.
         assert!(m.build.entry_abs.is_absolute());
         assert!(m
             .build
@@ -4897,9 +4249,6 @@ mod tests {
             .starts_with(tmp.path().canonicalize().unwrap()));
     }
 
-    /// The deferral is not a licence to skip validation: a directory-shaped or
-    /// empty entry is still wrong at parse time, and without the workspace build
-    /// command a missing entry still hard-errors.
     #[test]
     fn deferred_entry_still_needs_file_shape() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4934,7 +4283,6 @@ mod tests {
             "source:\n  live: true\nbuild:\n  entry: ./entry.tsx\n  framework: react\n  frameSource: |\n    import '../src/styles/globals.css';\n    export default ({ children }) => children;\n  frameLanguage: tsx\n",
         );
         let m = load_manifest(&path).unwrap();
-        // Inline source carries through; no file is resolved.
         assert!(m.build.frame_abs.is_none());
         assert!(m
             .build
@@ -4960,8 +4308,6 @@ mod tests {
 
     #[test]
     fn install_registry_survives_install_command() {
-        // `installCommand` suppresses `packageManager` and `skipInstall`, but
-        // must not suppress `registry` (the default entry is still passed via env).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("statecraft.yaml");
         std::fs::write(
@@ -4983,8 +4329,6 @@ mod tests {
 
     #[test]
     fn install_registry_drops_half_empty_pairs() {
-        // A blank URL would emit `--config.@x:registry=` and fail the install
-        // for a reason the manifest does not show.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("statecraft.yaml");
         std::fs::write(
@@ -5048,12 +4392,9 @@ mod tests {
         let src = m.build.plugins_source.as_deref().expect("pluginsSource parsed");
         assert!(src.contains("unplugin-auto-import/vite"), "{src}");
         assert!(m.build.plugins_abs.is_none());
-        // It sits under `build:`, so it is CI-only and must not reach the
-        // editor row.
         assert!(!strip_ci_only_blocks(&m.yaml).contains("pluginsSource"));
     }
 
-    /// Named `installFrame` export (no default export) must fail at manifest load.
     #[test]
     fn errors_when_frame_install_source_has_no_default_export() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5067,8 +4408,6 @@ mod tests {
             panic!("expected MissingDefaultExport, got {err}");
         };
         assert_eq!(*key, "frameInstallSource");
-        // The message has to name the shape AND the barrel line, or it is the
-        // same "correct, and no help" the issue is about.
         let msg = err.to_string();
         assert!(msg.contains("export default (app)"), "{msg}");
         assert!(msg.contains("export { default as installFrame }"), "{msg}");
@@ -5085,9 +4424,6 @@ mod tests {
         load_manifest(&path).expect("a default export must load");
     }
 
-    /// A Vue `frameSource` is exempt: an SFC's default export is implicit, and
-    /// a bare `<template>` with no `<script>` is a real wrapper in the corpus
-    /// (KonomiTV, modoboa). Checking it would refuse every one of them.
     #[test]
     fn a_vue_frame_source_is_exempt_from_the_default_export_check() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5099,7 +4435,6 @@ mod tests {
         load_manifest(&path).expect("a Vue SFC frame must load");
     }
 
-    /// ...and a React one is not, since `import-frame.tsx` is a plain module.
     #[test]
     fn a_react_frame_source_without_a_default_export_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5124,8 +4459,6 @@ mod tests {
         assert!(matches!(err, ManifestError::MissingDefaultExport { key: "pluginsSource", .. }), "{err}");
     }
 
-    /// `entrySource` is a barrel of NAMED exports and is never checked — a
-    /// default there would be ignored, not missing.
     #[test]
     fn entry_source_is_never_checked_for_a_default_export() {
         let tmp = tempfile::tempdir().unwrap();
@@ -5161,7 +4494,6 @@ mod tests {
         let m = load_manifest(&path).unwrap();
         assert!(m.build.frame_install_abs.as_ref().unwrap().ends_with("i.ts"));
         assert!(m.build.frame_install_source.is_none());
-        // ...and the bundle inputs the daemon + CI publish both consume carry it.
         assert!(m.bundle_inputs().frame_install_abs.is_some());
 
         let missing = write_manifest(
@@ -5176,8 +4508,6 @@ mod tests {
 
     #[test]
     fn vue_2_pin_is_rejected_with_a_named_reason() {
-        // `2.7.16` is charset-valid, so it used to sail past BadVueVersion and
-        // die much later with an error naming neither Vue nor the pin.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join("entry.ts"), "").unwrap();
         let path = write_manifest(
@@ -5264,8 +4594,6 @@ mod tests {
 
     #[test]
     fn strip_ci_only_blocks_removes_tailwind_build_subkey() {
-        // Drop `tailwind.build:` and the parent `tailwind:` block when no
-        // sibling `tailwind.render:` exists.
         let yaml = "source:\n  live: true\nbuild:\n  framework: react\n  entry: ./src/components/index.ts\ntailwind:\n  build:\n    mode: v3\n    globalsCss:\n      - src/styles/globals.css\n    config: tailwind.config.ts\nscope:\n  - Button\n";
         let stripped = strip_ci_only_blocks(yaml);
         assert!(!stripped.contains("build:"));
@@ -5279,10 +4607,6 @@ mod tests {
 
     #[test]
     fn strip_ci_only_blocks_preserves_tailwind_render() {
-        // When both `tailwind.build` (CI) and `tailwind.render` (editor)
-        // are present, the strip drops only `build` and leaves `render`
-        // (plus the parent `tailwind:` header) intact for the editor to
-        // consume from the row YAML.
         let yaml = "source:\n  live: true\ntailwind:\n  build:\n    mode: v3\n    config: tailwind.config.ts\n  render:\n    enabled: true\n    config:\n      theme:\n        extend: {}\nscope:\n  - Button\n";
         let stripped = strip_ci_only_blocks(yaml);
         assert!(stripped.contains("tailwind:"));
@@ -5318,11 +4642,8 @@ mod tests {
 
     #[test]
     fn strip_ci_only_blocks_round_trips_ds_import_manifest_layout() {
-        // Single-document layout (editor surface first, CI build tail last):
-        // stripping drops the build tail and leaves the editor surface intact.
         let yaml = "name: Acme UI\n\nsource:\n  live: true\n\nstyleCache:\n  kind: emotion\n\nstylesheets: []\nglobalCss: \"\"\n\ntokens:\n  colors: {}\n\nfallbackProps:\n  - name: children\n    type: expression\n    label: Content\n\nscope:\n  - Button\n\ncomponents:\n  - label: Button\n    tagName: Button\n    category: Buttons\n    snippet: \"<Button/>\"\n    props: []\n\nbuild:\n  framework: react\n  entry: ./src/index.ts\n\ninstall:\n  packageManager: pnpm\n\ntailwind:\n  build:\n    mode: v4\n    globalsCss:\n      - ./src/g.css\n\ncssEngine: emotion\n\naliases:\n  - name: \"@\"\n    path: ./src\n\nscssShared: ./src/_shared.scss\n\ndefines:\n  - key: FOO\n    value: \"1\"\n";
         let stripped = strip_ci_only_blocks(yaml);
-        // Build tail gone.
         assert!(!stripped.contains("build:"), "got {stripped}");
         assert!(!stripped.contains("install:"), "got {stripped}");
         assert!(!stripped.contains("tailwind:"), "got {stripped}");
@@ -5330,7 +4651,6 @@ mod tests {
         assert!(!stripped.contains("aliases:"), "got {stripped}");
         assert!(!stripped.contains("scssShared:"), "got {stripped}");
         assert!(!stripped.contains("defines:"), "got {stripped}");
-        // Editor surface intact — incl. the runtime styleCache (NOT cssEngine).
         assert!(stripped.contains("name: Acme UI"), "got {stripped}");
         assert!(stripped.contains("styleCache:"), "got {stripped}");
         assert!(stripped.contains("kind: emotion"), "got {stripped}");
@@ -5343,9 +4663,6 @@ mod tests {
 
     #[test]
     fn strip_ci_only_blocks_preserves_components_and_fallback_props() {
-        // The editor's row YAML carries components/fallbackProps that the
-        // daemon doesn't read but the editor needs. Make sure stripping
-        // CI-only blocks doesn't accidentally take editor fields with it.
         let yaml = "source:\n  live: true\nbuild:\n  framework: react\n  entry: ./e.ts\ntailwind:\n  build:\n    mode: v3\n    config: ./tw.ts\nscope:\n  - Button\nfallbackProps:\n  - name: children\n    type: expression\n    label: Content\ncomponents:\n  - label: Button\n    tagName: Button\n    category: Buttons\n    snippet: \"<Button>x</Button>\"\n    props: []\n";
         let stripped = strip_ci_only_blocks(yaml);
         assert!(!stripped.contains("build:"));
@@ -5365,8 +4682,6 @@ mod tests {
 
     #[test]
     fn strip_ci_only_blocks_preserves_vue_version() {
-        // `vueVersion` is a shared key: it must survive stripping so it reaches
-        // the editor row and canvas importmap while the surrounding build tail is dropped.
         let yaml = "framework: vue\nvueVersion: 3.5.13\nsource:\n  live: true\nscope:\n  - Button\nbuild:\n  framework: vue\n  entry: ./e.ts\ninstall:\n  packageManager: pnpm\n";
         let stripped = strip_ci_only_blocks(yaml);
         assert!(stripped.contains("vueVersion: 3.5.13"), "got {stripped}");
@@ -5386,25 +4701,15 @@ mod tests {
 
     #[test]
     fn strip_ci_only_blocks_does_not_strip_eject_preamble_above_other_blocks() {
-        // The eject marker only ever sits above build:, never above
-        // install:/tailwind:/etc. — if it did somehow appear above one of
-        // those, we should NOT strip the comment along with the block
-        // (no false positives on hand-written comments that happen to
-        // mention statecraft eject).
         let yaml = "name: Foo\n# Hand-authored note mentioning `statecraft eject` above install\ninstall:\n  installCommand: pnpm install\nscope: []\n";
         let stripped = strip_ci_only_blocks(yaml);
-        // The install block body is stripped.
         assert!(!stripped.contains("installCommand"));
-        // The comment survives — it wasn't above build:, so the eject
-        // marker logic doesn't fire on it.
         assert!(stripped.contains("Hand-authored note mentioning"));
         assert!(stripped.contains("scope:"));
     }
 
     #[test]
     fn entry_path_is_relative_to_manifest_dir() {
-        // packages/foo/statecraft.yaml + entry: ./src/index.tsx should
-        // resolve to packages/foo/src/index.tsx, not <cwd>/src/index.tsx.
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("packages").join("foo");
         std::fs::create_dir_all(pkg.join("src")).unwrap();
@@ -5419,8 +4724,6 @@ mod tests {
 
     #[test]
     fn entry_path_resolves_against_a_given_root() {
-        // A manifest kept outside the repo resolves its paths against the
-        // repo it names, not its own folder.
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(repo.join("src")).unwrap();

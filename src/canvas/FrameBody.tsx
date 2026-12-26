@@ -1,7 +1,4 @@
-// Renders a single state frame's iframe + inline editing chrome. This is
-// the canvas bundle's sole copy; context imports resolve to canvas-side
-// providers. (The editor's pre-isolation copy was removed when the in-tree
-// `<Canvas />` mount gave way to the isolated canvas iframe.)
+// Renders a single state frame's iframe and inline editing chrome (canvas bundle).
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { LiveProvider } from 'react-live';
@@ -88,79 +85,51 @@ import {
 
 /**
  * Shared frame body (iframe, pointer overlay, drag controller, inline text edit,
- * selection, comment pins) used by both `StateFrame` and `FloatingCanvasElement`.
+ * selection, comment pins) used by `StateFrame` and `FloatingCanvasElement`.
  * Size-agnostic (`100% × 100%`); callers size the wrapper and writes go through `updateStateCode`.
  */
 interface Props {
-    /**
-     * Minimum "frame identity" needed by the body. Accepts a real `State`
-     * OR a synthetic state derived from a `CanvasElement`. Only `id` and
-     * `code` are actually used internally; `name` is read by the empty-state
-     * placeholder for state frames.
-     */
+    /** Accepts a `State` or a synthetic state derived from a `CanvasElement`. */
     state: Pick<State, 'id' | 'code' | 'name'>;
     isActive: boolean;
     isViewerMode: boolean;
     showComments: boolean;
     snapshotComments?: Comment[];
-    /** Scale factor for any host-local-to-canvas math during a drag. */
+    /** Scale factor for host-local-to-canvas math during a drag. */
     canvasScale?: number;
-    /** Host-viewport → canvas-local. Used by drop-to-canvas to place a new floating element. */
+    /** Host-viewport to canvas-local transform, used when dropping onto empty canvas. */
     clientToCanvas?: (clientX: number, clientY: number) => { x: number; y: number };
-    /** Signals when the iframe content is fully ready (for canvas loading overlay). */
+    /** Signals when the iframe content is ready (for the canvas loading overlay). */
     onReadyChange?: (frameId: string, ready: boolean) => void;
-    /**
-     * Fires when the iframe's contentDocument is ready (or resets to null).
-     * Used by FloatingCanvasElement to measure inner content for auto-fit
-     * sizing of the wrapper.
-     */
+    /** Fires when the iframe's contentDocument is ready or resets to null. */
     onIframeReady?: (handle: IframeReadyPayload | null) => void;
     /**
-     * Fires on pointer-down in empty iframe space. Unset for state frames (which
-     * deselect); floating elements wire it to reposition-drag, and its presence
-     * also enables dragging the root element into another frame.
+     * Fires on pointer-down in empty iframe space. Unset for state frames;
+     * floating elements use it for reposition drags and to enable dragging the root
+     * element into another frame.
      */
     onEmptyPointerDown?: (e: React.PointerEvent) => void;
     /**
-     * Object-level (not-entered) pointer-down on the frame body. Wired to the
-     * frame-move controller so dragging anywhere on a frame moves it (Figma-
-     * style); a sub-threshold press falls through to a click that selects the
-     * frame. Element drag is reached only after double-clicking to enter.
+     * Object-level (not-entered) pointer-down on the frame body. Wired to frame move;
+     * a sub-threshold press falls through to select the frame.
      */
     onFrameMoveStart?: (e: React.PointerEvent) => void;
-    /**
-     * Authoring framework for `state.code`. Determines which iframe runtime
-     * IframeStateFrame boots (react-live vs Vue 3 in-iframe). Defaults to
-     * 'react' for back-compat with FloatingCanvasElement and other callers
-     * that haven't been threaded yet.
-     */
+    /** Authoring framework for `state.code`. Defaults to 'react'. */
     framework?: 'react' | 'vue';
-    /**
-     * Project-level artboard background for empty frames; falls back to white
-     * so empty frames read as a design artboard rather than app chrome.
-     */
+    /** Artboard background for empty frames; defaults to white. */
     frameBackground?: string;
-    /**
-     * Whether this frame currently intersects the canvas viewport (with margin).
-     * Drives 2-tier boot-queue priority (`'visible'` vs `'offscreen'`); defaults
-     * to `true` so callers without viewport tracking stay high-priority.
-     */
+    /** Drives boot-queue priority (`'visible'` vs `'offscreen'`); defaults to `true`. */
     isVisible?: boolean;
 }
 
-// All `data-pid` values present in a source string. Used to identify a freshly
-// inserted element by the pid that wasn't in the prior source.
 const collectPids = (code: string): Set<string> => {
     const out = new Set<string>();
     for (const m of code.matchAll(/data-pid="([^"]+)"/g)) out.add(m[1]);
     return out;
 };
 
-// Reset applied to the throwaway inline-edit host span (see `runInlineEdit`).
-// Set with `!important` rather than via a stylesheet rule: the `[data-sc-editing]`
-// CSS lives in three hand-synced <style> blocks across two realms, and design-system
-// CSS like `.btn > span { margin-inline-start: 8px }` would otherwise start matching
-// our wrapper and shift the text mid-edit.
+// Applied with `!important` to the throwaway inline-edit host span in `runInlineEdit`
+// so design-system rules like `.btn > span { margin-inline-start: 8px }` don't shift text mid-edit.
 const EDIT_HOST_STYLE: Record<string, string> = {
     display: 'inline',
     margin: '0',
@@ -228,9 +197,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
     } = useProjectSelector(
         (s) => ({
             isEditingThisFrame: !!s.editingElementId && s.editingElementId.startsWith(elementPrefix),
-            // Figma-strict click model: this frame is in element-editing mode only when
-            // it's the "entered" frame. Otherwise a click selects the whole frame and a
-            // double-click steps inside.
+            // Only enter element-editing mode when this frame is the entered frame.
             isEntered: s.enteredFrameId === state.id,
             activeElementId: s.activeElementId && s.activeElementId.startsWith(elementPrefix) ? s.activeElementId : null,
             enteredContainerId: s.enteredContainerId && s.enteredContainerId.startsWith(elementPrefix) ? s.enteredContainerId : null,
@@ -271,27 +238,18 @@ export const FrameBody: React.FC<Props> = React.memo(({
         elementId: string;
         cancelled: boolean;
         cleanup: () => void;
-        // Drop the wrapper (if any) and put the source text back. Used by the
-        // unmount effect below, which discards rather than commits.
+        // Drops the wrapper (if any) and restores the original text without committing.
         abort: () => void;
     } | null>(null);
-    // Pid of a just-dropped Text-tool element awaiting auto-enter inline edit
-    // (resolved to an element id + edited once the iframe has painted it).
+    // Pid of a just-dropped Text-tool element awaiting auto-enter inline edit once painted.
     const [pendingTextEditPid, setPendingTextEditPid] = useState<string | null>(null);
-    // Pid of a just-dropped Div-tool element awaiting auto-select (resolved to an
-    // element id + selected once the iframe has painted it). Div has no text to
-    // edit, so it selects-into-the-inspector instead of entering inline edit.
+    // Pid of a just-dropped Div-tool element awaiting auto-select once painted.
     const [pendingSelectPid, setPendingSelectPid] = useState<string | null>(null);
     const { activeAdapter, activeAdapterStatus, iframeFrames } = useDesignSystem();
-    // Vue always renders inside an iframe (no createPortal equivalent), even if
-    // the design system would otherwise be happy with the in-DOM React path.
-    // Use this combined flag everywhere we'd previously gate on iframeFrames.
+    // Vue always renders in an iframe (no createPortal equivalent).
     const useIframe = iframeFrames || framework === 'vue';
 
-    // Framework-dispatched AST helpers. The drag pipeline calls into ~15 AST
-    // utilities; rather than `framework === 'vue' ? vueX : reactX` at every
-    // call site, alias them once here. Single framework per FrameBody so these
-    // are stable for the component's lifetime.
+    // Framework-dispatched AST helpers (framework is constant per FrameBody).
     const isVue = framework === 'vue';
     const astAddMarkerToElement = isVue ? vueAddMarkerToElement : addMarkerToElement;
     const astMoveElement = isVue ? vueMoveElement : moveElement;
@@ -309,8 +267,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
     const astInsertChildElement = isVue ? vueInsertChildElement : insertChildElement;
 
     const [iframeHandle, setIframeHandle] = useState<IframeReadyPayload | null>(null);
-    // Canvas boot-slot release: held while this frame boots its iframe and
-    // freed once the iframe doc is live so the next queued frame can start.
     const bootReleaseRef = useRef<null | (() => void)>(null);
     const releaseBootSlot = useCallback(() => {
         if (bootReleaseRef.current) {
@@ -321,22 +277,17 @@ export const FrameBody: React.FC<Props> = React.memo(({
     const handleIframeReady = useCallback((h: IframeReadyPayload | null) => {
         setIframeHandle(h);
         onIframeReady?.(h);
-        // The bundle's heavy in-realm evaluation is done once the doc resolves;
-        // release the slot now rather than waiting on font settling.
+        // Release the boot slot once the doc resolves instead of waiting on fonts.
         if (h) releaseBootSlot();
     }, [onIframeReady, releaseBootSlot]);
 
     /**
-     * Signal canvas-level loading overlay: we're "ready" once the iframe has
-     * resolved, its fonts have loaded, and the portal has painted at least
-     * one frame. Signal unready whenever the handle resets (adapter swap) so
-     * the overlay reappears. Legacy (non-iframe) frames signal ready on mount.
+     * Signal canvas-level readiness once the iframe has resolved, its fonts
+     * have settled (or hit the timeout), and one animation frame has painted.
      */
     const hasCode = !!state.code;
 
-    // Concurrency cap: boot at most N iframes at once. Coded iframe frames
-    // claim a slot before mounting (showing a blank placeholder until granted);
-    // the cheap in-DOM LiveProvider path stays ungated.
+    // Cap concurrent iframe boots; in-DOM LiveProvider frames stay ungated.
     const adapterRenderable = activeAdapterStatus.kind === 'ready' || activeAdapterStatus.kind === 'none';
     const wantsIframe = hasCode && useIframe && adapterRenderable;
     const isVisibleRef = useRef(isVisible);
@@ -354,8 +305,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             if (cancelled) { release(); return; }
             bootReleaseRef.current = release;
             setBootSlotGranted(true);
-            // Watchdog: a frame that never reports ready (broken bundle) must
-            // not wedge the queue and strand later frames behind placeholders.
+            // Release after 8s so a broken bundle cannot stall the boot queue.
             watchdog = setTimeout(() => releaseBootSlot(), 8000);
         });
         return () => {
@@ -367,9 +317,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         };
     }, [wantsIframe, releaseBootSlot]);
 
-    // If this frame pans into or out of view while still waiting in the boot
-    // queue, promote/demote its waiter immediately without touching an
-    // already-granted iframe.
+    // Update boot-queue priority if visibility changes while waiting for a slot.
     useEffect(() => {
         const token = mountSlotTokenRef.current;
         if (!token) return;
@@ -400,11 +348,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
             if (cancelled) return;
             requestAnimationFrame(() => { if (!cancelled) onReadyChange(state.id, true); });
         };
-        // Race `doc.fonts.ready` against a 500ms cap. Common case (cached
-        // fonts) signals ready in a frame or two with the swap already
-        // applied; cold-cache loads no longer wait for three CDN font hits
-        // — the iframe head loads them with `display=swap`, so a late
-        // arrival still renders correctly inside the frame.
+        // Race `doc.fonts.ready` against a 500ms cap so cold CDN font loads
+        // don't block readiness (fonts load with `display=swap`).
         let cap: ReturnType<typeof setTimeout> | null = null;
         if (doc.fonts && typeof doc.fonts.ready?.then === 'function') {
             cap = setTimeout(() => { cap = null; finish(); }, 500);
@@ -502,17 +447,14 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const nodes: Array<[string, HTMLElement]> = [];
             for (const cls of req.probeClasses) {
                 const probe = doc.createElement('div');
-                // `className =` (not `classList.add`) so a malformed candidate
-                // can't throw and abort the whole batch.
+                // Use `className =` instead of `classList.add` so malformed candidates don't throw.
                 probe.className = cls;
                 host.appendChild(probe);
                 nodes.push([cls, probe]);
             }
             doc.body.appendChild(host);
             try {
-                // One read pass after one insertion: the browser flushes style
-                // once on the first getComputedStyle and serves the rest from
-                // the same pass.
+                // Single read pass after insertion flushes styles once for the whole batch.
                 for (const [cls, node] of nodes) {
                     const cs = view.getComputedStyle(node);
                     const values: Record<string, string> = {};
@@ -582,21 +524,12 @@ export const FrameBody: React.FC<Props> = React.memo(({
         sourceId: string;
         sourcePid: string | null;
         sourceParentId: string | null;
-        // Rendered size of the source element at drag start (iframe-local
-        // px, unscaled). Matches the dimensions a new floating canvas
-        // element would be created with, so the drop preview can show
-        // a correctly-sized ghost.
+        // Rendered size of the source element at drag start (unscaled iframe-local px).
         sourceSize: { width: number; height: number };
-        // JSX snippet of the source element. Captured once so the preview
-        // iframe's `code` prop stays `===` stable across pointermoves
-        // (prevents react-live from recompiling on every frame).
+        // Captured once at drag start so the preview iframe's `code` prop stays stable.
         sourceSnippet: string;
-        // Per-selected-element drag-start info used by multi-element flows.
-        // Always at least one entry (the dragged element itself); when the
-        // user has multiple elements selected and grabs one of them, every
-        // topmost selected element gets an entry — `offsetX/Y` is the
-        // iframe-local px offset relative to the dragged element's rect, so
-        // canvas-drop can preserve relative positions.
+        // Topmost selected elements participating in the drag; `offsetX/Y` is relative
+        // to the dragged element's rect so canvas drops preserve relative layout.
         multiSelection: Array<{
             id: string;
             pid: string | null;
@@ -606,11 +539,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         }>;
         startX: number;
         startY: number;
-        // Where inside the source element the pointer grabbed, in canvas
-        // units (iframe-local px == canvas units; legacy host px / scale).
-        // Subtracted from the cursor on a canvas drop so the element keeps
-        // the grab point under the cursor instead of snapping its top-left
-        // corner to the pointer.
+        // Grab point inside the source element (canvas units), subtracted on canvas drop.
         grabOffsetX: number;
         grabOffsetY: number;
         lastTarget:
@@ -638,11 +567,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
     const codeToRender = useMemo(
         () => {
             if (!sourceOfTruth) return '';
-            // Vue takes a parallel path: parse via @vue/compiler-dom and
-            // splice `data-element-id` directly into the source string,
-            // then hand untouched-otherwise to the in-iframe Vue runtime.
-            // Splicing (vs Babel/JSX round-trip) preserves user formatting
-            // and avoids parsing Vue with a React preset.
+            // Vue splices `data-element-id` directly into source via @vue/compiler-dom.
             if (framework === 'vue') return vueInjectElementIds(sourceOfTruth, state.id);
             return injectElementIds(wrapMultiRootJsx(sourceOfTruth), state.id);
         },
@@ -670,7 +595,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
         return chain[0];
     };
 
-    // Clear stale preview when committed code changes (e.g. after a drop, or an undo).
     useEffect(() => {
         setPreviewCode(null);
         setDropIndicator(null);
@@ -691,13 +615,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const frame = getDomFrame();
             const root = frame.queryRoot;
             if (!root) return;
-            // CommentPin: 24x24 box, transform translate(-4, -24). Visible
-            // extent runs from (anchor.x - 4) leftward and (anchor.y - 24)
-            // upward. The canvas-container around FrameBody has
-            // overflow:hidden, so when an element sits flush against the
-            // iframe top-left (typical for Vue templates), the pin's tail
-            // extends into negative wrapper coords and gets clipped.
-            // PIN_INSET keeps the visible pin inside the wrapper.
+            // CommentPin is 24x24 with `translate(-4, -24)`. Clamp inside the
+            // wrapper's `overflow: hidden` bounds so pins on top-left elements aren't clipped.
             const PIN_INSET_LEFT = 4;
             const PIN_INSET_TOP = 24;
             const positions: { elementId: string; x: number; y: number }[] = [];
@@ -823,9 +742,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
     }, [commentingElementId, useIframe, iframeHandle, getDomFrame]);
 
     /**
-     * Resolves the durable `data-pid` for a hit-tested element. Uses the DOM
-     * attribute as a fast path, falling back to the AST (and backfilling missing
-     * pids) when a component didn't forward `data-pid` onto its root DOM node.
+     * Resolves `data-pid` for a hit-tested element, falling back to the AST
+     * (and backfilling missing pids) when a component didn't forward `data-pid`.
      */
     const resolvePid = useCallback((el: Element): string | null => {
         const fromDom = el.getAttribute('data-pid');
@@ -834,9 +752,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         const elementId = el.getAttribute('data-element-id');
         if (!elementId || !state.code) return null;
 
-        // A freshly-typed element may genuinely have no pid yet (React: per-keystroke
-        // debounce; Vue: only refreshes on project load). Mint one and persist it so
-        // whatever we're about to attach has somewhere stable to live.
+        // Freshly-typed elements may not have a pid yet; backfill and persist.
         const backfilled = isVue
             ? vueEnsurePersistentIds(state.code)
             : ensurePersistentIds(state.code);
@@ -918,9 +834,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const before = state.code ?? '';
             let committedCode: string | null = null;
             if (!state.code || !state.code.trim()) {
-                // Empty frame — placement snippet becomes the frame's entire
-                // content. No element to drop onto, but the transparent click
-                // overlay still fired so we can populate from any click.
+                // Empty frame: placement snippet becomes the frame's content.
                 if (!isActive) setActiveStateId(state.id);
                 committedCode = astPrepareFreshFrameCode(placementSnippet, { preservePids: false });
                 updateStateCode(state.id, committedCode);
@@ -934,8 +848,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     }
                 }
             } else if (elementTree.length > 0) {
-                // Empty space inside a non-empty frame: append as a top-level
-                // sibling after the last root (Fragment-wrapped for React below).
+                // Empty space inside a non-empty frame: append as a top-level sibling.
                 if (!isActive) setActiveStateId(state.id);
                 const lastRootId = elementTree[elementTree.length - 1].id;
                 const inserted = astInsertSnippetAtPosition(
@@ -951,11 +864,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     updateStateCode(state.id, committedCode);
                 }
             }
-            // Text tool: select the new element and drop straight into inline
-            // edit, so "drop text → type" works without a manual double-click.
-            // The freshly inserted element is the one carrying a pid that wasn't
-            // in the prior source; the auto-edit fires from an effect once the
-            // iframe has painted it (see pendingTextEditPid below).
+            // Identify the newly inserted element by pid diff so the effect below
+            // can auto-enter inline edit (Text tool) or select it (Div tool) once painted.
             if (wantsTextEdit && committedCode) {
                 const beforePids = collectPids(before);
                 const newPids = [...collectPids(committedCode)].filter(p => !beforePids.has(p));
@@ -965,10 +875,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     setPendingTextEditPid(newPids[0]);
                 }
             }
-            // Div tool: select the freshly placed container (no text to edit) so
-            // the inspector opens and the designer can restyle it or drag
-            // children in. Same new-pid diff as the Text tool, resolved to a
-            // selection rather than an inline edit (see pendingSelectPid below).
             if (wantsDivSelect && committedCode) {
                 const beforePids = collectPids(before);
                 const newPids = [...collectPids(committedCode)].filter(p => !beforePids.has(p));
@@ -982,10 +888,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
             return;
         }
 
-        // --- Figma-strict object vs element selection ---
-        // Object level (not entered): a single click selects the WHOLE frame; a
-        // double-click steps inside and selects the clicked element. Element
-        // level (entered): clicks select elements; double-click edits text.
+        // Object level (not entered): single click selects the frame, double-click steps inside.
+        // Element level (entered): single click selects elements, double-click drills or edits text.
         if (e.detail >= 2 && !e.altKey && state.code) {
             if (!isEntered) {
                 e.stopPropagation();
@@ -1003,17 +907,15 @@ export const FrameBody: React.FC<Props> = React.memo(({
         }
 
         if (!isEntered) {
-            // Object level: a single click selects the whole frame, never an element.
             e.stopPropagation();
             e.preventDefault();
-            setEnteredFrameId(null); // leave any other entered frame
+            setEnteredFrameId(null);
             if (!isActive) setActiveStateId(state.id);
             setActiveElementId(null);
             setEnteredContainerId(null);
             return;
         }
 
-        // --- Entered: element selection ---
         if (!elementWithId) {
             if (!isActive) setActiveStateId(state.id);
             if (!e.shiftKey) {
@@ -1091,9 +993,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
         const deepestId = deepest.getAttribute('data-element-id');
         if (!deepestId) return;
 
-        // Two-stage text edit: first double-click selects the element (via drill
-        // chain below); second double-click on the already-active element's text
-        // enters inline edit (also handles mixed-content non-leaf containers).
+        // Second double-click on an already-active element's text enters inline edit
+        // (including mixed-content non-leaf containers).
         const textHit = textNodeAtPoint(e.clientX, e.clientY, e.currentTarget as HTMLElement);
         if (textHit) {
             const textParentId = textHit.parentElement?.getAttribute('data-element-id');
@@ -1121,8 +1022,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const deeper = chain[targetIdx + 1];
             const newTarget = deeper ?? scopedTarget;
             if (e.shiftKey) {
-                // Keep prior multi-selection; swap scopedTarget (added on first click)
-                // for the deeper target.
                 const next = selectedElementIds.filter(id => id !== scopedTarget);
                 next.push(newTarget);
                 setSelectedElementIds(next);
@@ -1136,9 +1035,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
         startInlineEdit(e, deepestId);
     };
 
-    // Pointer-driven entry: resolve the text node under the cursor, then run the
-    // shared inline-edit core. The core is also reachable programmatically (the
-    // Text tool's auto-edit) via `triggerInlineEditForElement`.
     const startInlineEdit = (e: React.MouseEvent, elementId: string) => {
         if (!state.code) return;
         const shield = (e.currentTarget as HTMLElement);
@@ -1147,8 +1043,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
         runInlineEdit(textNode, elementId, e);
     };
 
-    // First editable text node within an element's rendered subtree — the seed
-    // for programmatic inline edit (no pointer position to hit-test against).
     const firstEditableTextNode = (elementId: string): Text | null => {
         const frame = getDomFrame();
         const host = frame.queryRoot;
@@ -1162,8 +1056,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         return (walker.nextNode() as Text | null) ?? null;
     };
 
-    // Enter inline edit on an element by id, without a pointer event. Returns
-    // false if the element isn't painted yet (caller retries on the next frame).
+    // Programmatic inline edit entry; returns false if the element isn't painted yet.
     const triggerInlineEditForElement = (elementId: string): boolean => {
         const textNode = firstEditableTextNode(elementId);
         if (!textNode) return false;
@@ -1171,25 +1064,20 @@ export const FrameBody: React.FC<Props> = React.memo(({
         return true;
     };
 
-    // Shared inline-edit core. `ev` is present only on the pointer path (so we
-    // can suppress the click); the programmatic path passes none.
     const runInlineEdit = (
         textNode: Text,
         elementId: string,
         ev?: { stopPropagation: () => void; preventDefault: () => void },
     ) => {
         if (!state.code) return;
-        // `handleDrillClick` guards on this too, but `triggerInlineEditForElement`
-        // (the Text tool's auto-edit) doesn't — and re-entering would strand the
-        // first edit's wrapper and listeners.
+        // Guard against re-entry from programmatic triggers so an active edit's
+        // wrapper and listeners are never stranded.
         if (editRef.current) return;
         const frame = getDomFrame();
         const host = frame.queryRoot;
         if (!host) return;
-        // Scope the walker to the clicked element's own DOM subtree. Walking
-        // the whole iframe document pulls in <style> tag bodies (base reset,
-        // tokens CSS) and same-text in sibling elements, both of which throw
-        // `domIndex` out of step with `occurrences` below.
+        // Scope the walker to the clicked element's subtree so <style> text and
+        // sibling text nodes don't shift `domIndex` relative to `occurrences`.
         const elementHost = (host as ParentNode).querySelector(`[data-element-id="${elementId}"]`);
         if (!elementHost) return;
         const walker = frame.doc.createTreeWalker(elementHost, NodeFilter.SHOW_TEXT, {
@@ -1207,10 +1095,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         }
         if (domIndex < 0) return;
 
-        // Compare trimmed both sides — `domTexts` is already `.trim()`'d above,
-        // but JSX-side `o.text` only strips newline-adjacent whitespace (per
-        // React's whitespace rules), so a stray trailing space inside the tag
-        // would break exact equality.
+        // Trim both sides: JSX `o.text` only strips newline-adjacent whitespace.
         const findFn = framework === 'vue' ? vueFindTextOccurrencesInSubtree : findTextOccurrencesInSubtree;
         const occurrences = findFn(state.code, elementId, state.id)
             .filter(o => domTexts.has(o.text.trim()));
@@ -1224,31 +1109,22 @@ export const FrameBody: React.FC<Props> = React.memo(({
         if (!parent) return;
         const editDoc = parent.ownerDocument ?? document;
         const editWin = editDoc.defaultView ?? window;
-        // The edit target may already be a native contenteditable node (e.g. a
-        // Notion-style block). Capture its prior attribute so we can restore it
-        // on blur instead of stripping the user's own editing affordance.
+        // Preserve any pre-existing contenteditable attribute on user components.
         const priorContentEditable = parent.getAttribute('contenteditable');
         const originalText = textNode.nodeValue ?? '';
         const frozenCode = state.code;
         let cancelled = false;
 
-        // The DOM text node may include surrounding whitespace from the
-        // template (e.g., `\n  Content\n  ` in `<div>\n  Content\n  <h2>...</h2></div>`).
-        // We edit only the visible-text portion so the user's typed text
-        // doesn't accidentally consume the leading/trailing whitespace.
+        // Split off template indentation so editing only replaces visible text.
         const trimmedText = originalText.replace(/^\s+/, '').replace(/\s+$/, '');
         const trimmedStart = trimmedText.length > 0 ? originalText.indexOf(trimmedText) : 0;
         const trimmedEnd = trimmedStart + trimmedText.length;
         const leadingWS = originalText.slice(0, trimmedStart);
         const trailingWS = originalText.slice(trimmedEnd);
 
-        // Capture the nearest ELEMENT siblings on either side of textNode.
-        // The browser routinely destroys + recreates text nodes inside a
-        // contenteditable parent (selection-replace by typing detaches the
-        // original textNode in many cases). Element siblings are stable, so
-        // we use them as anchors to re-find "what's now between them" on
-        // blur — that's the user's edited text, regardless of whether the
-        // original textNode survived.
+        // Anchor on surrounding element siblings: contenteditable often detaches
+        // and recreates text nodes when typing over a selection, while element
+        // siblings remain stable for reading the edited range on blur.
         let prevElSibling: Node | null = textNode.previousSibling;
         while (prevElSibling && prevElSibling.nodeType !== Node.ELEMENT_NODE) {
             prevElSibling = prevElSibling.previousSibling;
@@ -1258,11 +1134,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
             nextElSibling = nextElSibling.nextSibling;
         }
 
-        // Mark our edit target so the canvas inline-edit outline CSS keys off
-        // this marker, not the bare `contenteditable` attribute (which user
-        // components legitimately set — Notion-style blocks, editable titles).
-        // The marker always rides `parent`, so the outline frames the whole
-        // element even when the editing host below ends up being a wrapper.
+        // Key the inline-edit outline off `data-sc-editing` on `parent` rather than
+        // bare `contenteditable` (which user components may set).
         parent.setAttribute('data-sc-editing', 'true');
         const restoreParentAttrs = () => {
             parent.removeAttribute('data-sc-editing');
@@ -1273,11 +1146,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
             }
         };
 
-        // WebKit refuses to focus `<button contenteditable>` (spurious blur tears
-        // down the edit immediately). Probe `activeElement === el` rather than
-        // sniffing tag names: strict identity is required because `blur` doesn't
-        // bubble, so attaching `blur` to an unfocused node would never commit.
-        // Do not attach blur listeners or React editing state until focus lands.
+        // WebKit refuses to focus `<button contenteditable>` (fires a spurious blur).
+        // Check `activeElement === el` before attaching blur listeners (blur doesn't bubble).
         const focusLanded = (el: Element): boolean => editDoc.activeElement === el;
 
         parent.setAttribute('contenteditable', 'true');
@@ -1288,18 +1158,14 @@ export const FrameBody: React.FC<Props> = React.memo(({
         let editText: Text = textNode;
 
         if (!focusLanded(parent)) {
-            // `parent` can't host editing. Keep every framework-owned node exactly
-            // where React/Vue put it — empty the original text node and render the
-            // text from a throwaway span beside it. Moving the node instead would
-            // make a mid-edit `insertBefore`/`removeChild` throw inside React's
-            // commit phase (the DS's `{loading && <span/>}{children}` shape).
+            // `parent` cannot host editing. Leave the framework-owned text node in
+            // place (emptied) and render a throwaway span beside it so React/Vue
+            // commit-phase `insertBefore`/`removeChild` won't throw.
             if (priorContentEditable === null) {
                 parent.removeAttribute('contenteditable');
             } else {
                 parent.setAttribute('contenteditable', priorContentEditable);
             }
-            // `editDoc.createElement`, not `document.createElement` — the frame
-            // lives in an iframe realm.
             wrapper = editDoc.createElement('span');
             wrapper.setAttribute('data-sc-edit-host', 'true');
             wrapper.setAttribute('contenteditable', 'true');
@@ -1313,9 +1179,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             textNode.nodeValue = '';
             wrapper.focus();
             if (!focusLanded(wrapper)) {
-                // Nothing here can take focus. Leave no residue, and — crucially —
-                // no `editingElementId`, which would strand the frame without its
-                // click shield.
+                // Bail out cleanly without setting `editingElementId` (which hides the click shield).
                 wrapper.remove();
                 textNode.nodeValue = originalText;
                 parent.removeAttribute('data-sc-editing');
@@ -1324,8 +1188,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
             editHost = wrapper;
         }
 
-        // Hand the live text back to the framework-owned node and drop the wrapper.
-        // No-op when we never wrapped: there the browser already owns the edited text.
         const unwrap = (finalText: string) => {
             if (!wrapper) return;
             wrapper.remove();
@@ -1334,8 +1196,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
         };
 
         const readEditedText = (): string => {
-            // The wrapper IS the editing host, so the browser never removes it and
-            // all typed content (including pasted nodes) lives inside it.
             if (wrapper) return wrapper.textContent ?? '';
             let text = '';
             let cur: Node | null = prevElSibling ? prevElSibling.nextSibling : parent.firstChild;
@@ -1365,11 +1225,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
         };
         const onBlur = () => {
             cleanup();
-            // Read text from the parent between the captured element siblings.
-            // The original textNode reference may be detached (browser created
-            // a new text node when the user typed over the selection), so we
-            // can't rely on textNode.nodeValue. Walking between stable element
-            // siblings gives us "whatever text is in this region now."
             const fullNew = readEditedText();
             let newText = fullNew;
             if (leadingWS.length > 0 && newText.startsWith(leadingWS)) {
@@ -1378,15 +1233,13 @@ export const FrameBody: React.FC<Props> = React.memo(({
             if (trailingWS.length > 0 && newText.endsWith(trailingWS)) {
                 newText = newText.slice(0, newText.length - trailingWS.length);
             }
-            // WebKit's contenteditable inserts U+00A0 for a trailing typed space
-            // (and for `execCommand('insertText', ' ')` at the end of a run). Don't
-            // let an invisible nbsp reach the user's source — unless the source
-            // already had one, in which case leave their character alone.
+            // WebKit contenteditable inserts U+00A0 for trailing typed spaces.
+            // Normalize back to regular spaces unless the source already had nbsp.
             if (!trimmedText.includes('\u00A0')) {
                 newText = newText.replace(/\u00A0/g, ' ');
             }
             const commit = !cancelled && newText !== trimmedText;
-            // Put the framework-owned DOM back before anything can re-render it.
+            // Restore framework-owned DOM before React/Vue can re-render.
             unwrap(commit ? leadingWS + newText + trailingWS : originalText);
             restoreParentAttrs();
             editRef.current = null;
@@ -1405,10 +1258,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             editHost.removeEventListener('blur', onBlur);
         };
 
-        // Focus has landed: safe to place the caret, wire teardown, and tell React.
         const range = editDoc.createRange();
-        // Select only the trimmed visible text — not the whole text node —
-        // so the surrounding whitespace persists across the edit.
         if (trimmedText.length > 0) {
             range.setStart(editText, trimmedStart);
             range.setEnd(editText, trimmedEnd);
@@ -1419,7 +1269,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         sel?.removeAllRanges();
         sel?.addRange(range);
 
-        // `blur` doesn't bubble — it must be bound to the host itself.
+        // `blur` doesn't bubble, so bind directly to `editHost`.
         editHost.addEventListener('keydown', onKeyDown);
         editHost.addEventListener('blur', onBlur);
 
@@ -1431,9 +1281,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
         setEditingElementId(elementId);
     };
 
-    // Discard any in-flight inline edit if the frame unmounts. Without this the
-    // wrapper span leaks and `editingElementId` stays set, so the frame would
-    // re-mount with `isEditingThisFrame === true` and no click shield.
+    // Discard any in-flight inline edit on unmount so `editingElementId` and
+    // any wrapper span aren't left behind.
     useEffect(() => () => {
         const edit = editRef.current;
         if (!edit) return;
@@ -1444,10 +1293,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // Auto-enter inline edit on a just-dropped Text-tool element. The placement
-    // commit + state-code propagation + iframe repaint are all async, so we poll
-    // across animation frames until the element is painted, then resolve its
-    // (possibly renumbered) element id from its stable pid and start editing.
+    // Poll until a just-dropped Text-tool element is painted, then enter inline edit.
     useEffect(() => {
         if (!pendingTextEditPid || !state.code) return;
         let cancelled = false;
@@ -1462,7 +1308,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             if (tries++ < 30) {
                 requestAnimationFrame(attempt);
             } else {
-                setPendingTextEditPid(null); // give up quietly — frame never painted
+                setPendingTextEditPid(null);
             }
         };
         requestAnimationFrame(attempt);
@@ -1470,11 +1316,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingTextEditPid, state.code]);
 
-    // Auto-select a just-dropped Div-tool element. Same async resolve as the
-    // text auto-edit above (poll across frames until the committed source carries
-    // the pid), but selects the element — opening the inspector — instead of
-    // entering inline edit. Resolves off the source AST, so it lands as soon as
-    // the new code has propagated to this frame.
+    // Poll until a just-dropped Div-tool element appears in `state.code`, then select it.
     useEffect(() => {
         if (!pendingSelectPid || !state.code) return;
         let cancelled = false;
@@ -1491,7 +1333,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             if (tries++ < 30) {
                 requestAnimationFrame(attempt);
             } else {
-                setPendingSelectPid(null); // give up quietly — frame never painted
+                setPendingSelectPid(null);
             }
         };
         requestAnimationFrame(attempt);
@@ -1499,7 +1341,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingSelectPid, state.code]);
 
-    // --- Element drag-and-drop with live reflow ---
     const DRAG_MARKER = 'data-dragging';
     const DRAG_THRESHOLD = 5;
     const HOVER_TO_DESCEND_MS = 500;
@@ -1529,14 +1370,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
         setDropIndicator(null);
         setDescentCandidate(null);
         setCanvasDropPreview(null);
-        // Clear the dim-source preview up front. The old code relied on
-        // the `useEffect([state.code])` downstream to clear it once the
-        // committed write propagated back through yjs — but commits that
-        // don't change *this* frame's code (COPY to another frame, COPY
-        // to canvas, etc.) never trigger that effect and would leave the
-        // source element stuck at 0.4 opacity. React batches this with
-        // the subsequent updateStateCode / updateCanvasElement calls
-        // inside the same handler, so no flash.
+        // Clear `previewCode` here because copy-to-other-frame / copy-to-canvas
+        // never mutates this frame's `state.code` and would leave the source dimmed.
         setPreviewCode(null);
         document.body.style.userSelect = '';
         document.body.style.cursor = '';
@@ -1549,18 +1384,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const code = state.code;
 
             if (target.kind === 'canvas') {
-                // Pin the floating to the source element's measured rect —
-                // same initial size the preview ghost used. `#frame-root`
-                // fills to whatever outer size is given, and scrollWidth/
-                // scrollHeight reports at least that, so pinning ensures
-                // the floating's auto-fit measurement converges on the
-                // same value the preview measured (instead of converging
-                // on the smaller DEFAULT_W = 240 fallback).
+                // Pin the new frame to the source's measured rect so auto-fit converges
+                // on the preview size instead of the 240px fallback.
                 if (isMulti) {
-                    // Anchor the dragged element at target.x/y; every other
-                    // selected element gets its drag-start offset added so
-                    // the cluster keeps its visual layout when transplanted
-                    // onto the canvas.
                     const sources = multiSelection.map(m => ({
                         elementId: m.id,
                         x: target.x + m.offsetX,
@@ -1929,9 +1755,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         indicatorRect: { left: number; top: number; width: number; height: number };
         axis: 'vertical' | 'horizontal';
     } | null => {
-        // Empty frame — no iframe is mounted (placeholder div renders instead),
-        // so there's no DOM hierarchy to hit-test. The drop replaces the frame's
-        // entire content; the indicator covers the full frame rect.
+        // Empty frame: no iframe is mounted, so the drop replaces the frame's content.
         if (!state.code || !state.code.trim()) {
             const wrapper = frameRef.current;
             if (!wrapper) return null;
@@ -1981,10 +1805,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
             }
         }
         if (!naturalContainer) {
-            // No tagged container under the cursor. If we hit a top-level root
-            // that's a leaf (no tagged children, e.g. a lone <Button/>), use it
-            // directly so the sibling resolution below runs against the element
-            // actually under the cursor instead of snapping to the first root.
+            // If we hit a top-level leaf root, use it directly instead of falling back to the first root.
             if (hit) {
                 const hitId = hit.getAttribute('data-element-id');
                 if (hitId && elementTree.some(n => n.id === hitId)) {
@@ -2014,13 +1835,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
         }
 
         if (childEls.length === 0) {
-            // A top-level root with no tagged element children. If it actually
-            // renders content (text or untagged elements) it's a leaf such as a
-            // <Button> — dragging a component onto it should add a *sibling*
-            // top-level element (before/after by cursor half), not nest the drop
-            // inside it. This mirrors click-to-place, where clicking empty space
-            // appends a top-level sibling. A genuinely empty element (an empty
-            // container you'd want to fill) keeps 'inside'.
+            // A top-level root with text/untagged content (e.g. a lone `<Button>`) takes
+            // drops as a sibling (before/after); an empty container takes drops `'inside'`.
             const isTopLevelRoot = elementTree.some(n => n.id === containerId);
             const hasContent = !!containerEl.textContent?.trim() || containerEl.children.length > 0;
             if (isTopLevelRoot && hasContent) {
@@ -2107,15 +1923,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
             const canvasPt = clientToCanvas
                 ? clientToCanvas(clientX, clientY)
                 : { x: clientX, y: clientY };
-            // Keep the grabbed point under the cursor rather than snapping the
-            // top-left corner; multi-drag anchors here and shifts others by offset.
             const dropX = canvasPt.x - ctx.grabOffsetX;
             const dropY = canvasPt.y - ctx.grabOffsetY;
             ctx.lastTarget = { kind: 'canvas', x: dropX, y: dropY };
-            // Ghost preview at the drop location, sized to match the source
-            // and rendering the source's JSX so the user sees exactly what
-            // they'll drop. `code` is captured once at drag start so the
-            // preview iframe reconciles instead of recompiling per frame.
             setCanvasDropPreview({
                 x: dropX,
                 y: dropY,
@@ -2127,7 +1937,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
             return;
         }
 
-        // Cursor is over a frame → clear the canvas preview.
         setCanvasDropPreview(null);
 
         if (cursorFrame.stateId !== state.id) {
@@ -2216,16 +2025,11 @@ export const FrameBody: React.FC<Props> = React.memo(({
         if (placementSnippet) return;
         if (isEditingThisFrame) return;
         if (e.button !== 0) return;
-        // Object level: a pointerdown begins a frame move (drag past threshold);
-        // a sub-threshold press falls through to a click that selects the frame.
-        // Comes before the `state.code` guard so empty frames are movable too.
+        // Runs before the `state.code` guard so empty frames can still be moved.
         if (!isEntered) { onFrameMoveStart?.(e); return; }
         if (!state.code) return;
         const elementWithId = findElementAtPoint(e.clientX, e.clientY);
         if (!elementWithId) {
-            // No JSX element under the cursor — let the caller decide what
-            // to do (floating elements interpret this as a reposition drag
-            // on the background; state frames leave it unbound).
             onEmptyPointerDown?.(e);
             return;
         }
@@ -2243,11 +2047,8 @@ export const FrameBody: React.FC<Props> = React.memo(({
         const tree = astGetElementTree(state.code, state.id);
         const rootId = tree[0]?.id;
         if (!rootId) return;
-        // State frames: root drag has no meaningful drop target (the root
-        // IS the frame's content), so silent no-op. Floating elements (we
-        // detect them by onEmptyPointerDown being set) treat the root as a
-        // normal element — drag preview, cross-frame drop, drop-to-canvas
-        // all work exactly like for a child element.
+        // State frames ignore root drags; floating elements (where `onEmptyPointerDown`
+        // is set) allow dragging their root into another frame or onto the canvas.
         if (sourceId === rootId && !onEmptyPointerDown) return;
 
         const captureTarget = e.currentTarget as HTMLElement;
@@ -2316,13 +2117,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
         const sourceChain = getAncestorChain(elementTree, sourceId);
         const sourceParentId = sourceChain.length >= 2 ? sourceChain[sourceChain.length - 2] : null;
         const sourcePid = state.code ? astGetPidForElementId(state.code, sourceId, state.id) : null;
-        // Size of the source element for the canvas-drop preview. Measure
-        // the element that corresponds to `sourceId` (the element actually
-        // being dragged) — not `elementWithId`, which is the deepest hit
-        // under the cursor and is a descendant when the user had an
-        // ancestor selected. getBoundingClientRect in iframe mode returns
-        // iframe-local coords (already unscaled); in legacy mode it's
-        // host-viewport, scaled by canvas zoom.
+        // Measure `sourceId` (not `elementWithId`, which may be a descendant of the selected element).
         const sourceContainer = useIframe && iframeHandle
             ? (iframeHandle.innerDocument.body as HTMLElement)
             : frameRef.current;
@@ -2330,20 +2125,9 @@ export const FrameBody: React.FC<Props> = React.memo(({
             `[data-element-id="${sourceId}"]`,
         ) as HTMLElement | null) ?? elementWithId;
         const sourceRect = sourceEl.getBoundingClientRect();
-        // Starting size for the preview iframe. It's just a first-paint
-        // hint — `CanvasDropPreviewGhost` measures its actual rendered
-        // content after paint and resizes itself to match, which is also
-        // what `FloatingCanvasElement` does via auto-fit on drop. Both
-        // converge to the same visual size without us trying to predict
-        // body/wrapper/border/box-sizing chrome analytically.
         const sourceSize = useIframe
             ? { width: sourceRect.width, height: sourceRect.height }
             : { width: sourceRect.width / canvasScale, height: sourceRect.height / canvasScale };
-        // Grab point within the source element, in canvas units. `toLocal`
-        // maps the host pointer into the same coordinate space `sourceRect`
-        // was measured in (iframe-local in iframe mode, host in legacy), so
-        // the subtraction is consistent; the legacy branch then unscales by
-        // the canvas zoom — same split as `sourceSize` above.
         const grabLocal = getDomFrame().toLocal(e.clientX, e.clientY);
         const grabOffsetX = useIframe
             ? grabLocal.x - sourceRect.left
@@ -2351,16 +2135,11 @@ export const FrameBody: React.FC<Props> = React.memo(({
         const grabOffsetY = useIframe
             ? grabLocal.y - sourceRect.top
             : (grabLocal.y - sourceRect.top) / canvasScale;
-        // Captured once at drag start — stable across the whole drag so
-        // the preview iframe's code prop doesn't change on pointermove.
         const sourceSnippet = state.code
             ? astGetElementSource(state.code, sourceId, state.id) ?? ''
             : '';
 
-        // Multi-element drag set: when the user pointer-downed on an element
-        // that's part of an existing multi-selection, every topmost selected
-        // element participates in the drop. Captured up front so we have
-        // each one's rect before pointermove starts mutating things.
+        // Snapshot topmost selected elements' rects up front for multi-element drops.
         const isMultiDrag = selectedElementIds.length > 1
             && selectedElementIds.includes(sourceId)
             && state.code != null;
@@ -2488,16 +2267,12 @@ export const FrameBody: React.FC<Props> = React.memo(({
         >
             <Stack height="100%">
                 {!state.code ? (
-                    // Empty frames paint the artboard background (white fallback) rather than app chrome.
                     <div style={{ width: '100%', height: '100%', background: frameBackground || '#fff' }} />
                 ) : activeAdapterStatus.kind !== 'ready' && activeAdapterStatus.kind !== 'none' ? (
                     <Stack padding={4} height="100%">
                         <AdapterStatusCard status={activeAdapterStatus} />
                     </Stack>
                 ) : useIframe ? (
-                    // Vue always uses an iframe (no createPortal); React uses it when
-                    // iframeFrames is enabled. Hold a placeholder until a boot slot is
-                    // granted so visible frames stagger evaluation instead of spiking.
                     bootSlotGranted ? (
                         <IframeStateFrame
                             codeToRender={codeToRender}
@@ -2510,18 +2285,14 @@ export const FrameBody: React.FC<Props> = React.memo(({
                         />
                     ) : (
                         // `data-sc-boot-placeholder` tells Canvas.tsx's ResizeObserver to
-                        // ignore this wrapper so an unmounted frame keeps its last height.
-                        // Without it, collapsing to header height reflows visibility and
-                        // triggers a remount loop that hangs WebKit.
+                        // ignore this wrapper so an unmounted frame keeps its last height
+                        // instead of collapsing and triggering a remount loop.
                         <div data-sc-boot-placeholder style={{ width: '100%', height: '100%', background: frameBackground || '#fff' }} />
                     )
                 ) : (() => {
                     const Wrapper = activeAdapter.ThemeWrapper;
                     const liveContent = (
-                        // Key on adapter id so any pending→ready transition
-                        // (or a swap to a different DS) remounts LiveProvider
-                        // and clears any error cached in LiveContext from the
-                        // previous render.
+                        // Key on adapter id so adapter transitions remount LiveProvider and clear cached errors.
                         <LiveProvider key={activeAdapter.id} code={codeToRender} scope={activeAdapter.scope}>
                             <style>{`
                                 ${selectedElementIds.map(id => `[data-element-id="${id}"]`).join(', ') || '[data-element-id="__none__"]'} {
@@ -2559,11 +2330,7 @@ export const FrameBody: React.FC<Props> = React.memo(({
                         onClick={handlePreviewClick}
                         onPointerDown={handleFramePointerDown}
                         onMouseMove={(e) => {
-                            // Element hover only makes sense when we're targeting
-                            // elements: inside an entered frame, or while staging a
-                            // placement / comment / transition pick. At object level
-                            // a click selects the whole frame, so don't tease element
-                            // outlines.
+                            // Only show element hover outlines when targeting elements (entered frame or active pick/placement mode).
                             const targetingElement = isEntered || !!placementSnippet || commentPlacementMode || !!pickElementForTransitionId;
                             if (!targetingElement) {
                                 setHoveredElementId((prev) => (prev === null ? prev : null));
@@ -2585,12 +2352,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
                         onClick={(e) => {
                             e.stopPropagation();
                             e.preventDefault();
-                            // Reuse the editor's hit test: it queries the frame's real
-                            // root and converts host coords to frame-local ones. This
-                            // used to query `frameRef` (the host div) and compare raw
-                            // client coords, which found zero candidates for iframe
-                            // frames — the default — because `querySelectorAll` can't
-                            // see into `iframe.contentDocument`.
                             const hit = findElementAtPoint(e.clientX, e.clientY);
                             const pidEl = hit ? closestDeep(hit, '[data-pid]') : null;
                             setCommentingElementId(pidEl?.getAttribute('data-pid') ?? null);
@@ -2638,8 +2399,6 @@ export const FrameBody: React.FC<Props> = React.memo(({
                     ? getInfoFn(state.code, elementIdForName, state.id)?.name
                     : undefined;
                 return createPortal(
-                    // Comment thread is canvas chrome (not state content), so
-                    // it lives as a fixed-position portal in the canvas body.
                     <FloatingAnchor ref={threadRef}>
                         <CommentThread
                             elementId={commentingElementId}

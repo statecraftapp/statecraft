@@ -1,8 +1,7 @@
-//! `statecraft live register` — registers a `kind: live` design system from a
-//! local checkout. Validates slug/entry/frame paths, upserts the per-machine
-//! registry (`<state-dir>/live-sources.json`) without writing to the repo, and
-//! creates the Backend `designSystems` row. Auth, workspace selection, and
-//! interactive prompts live in `daemon/cli/src/main.rs`.
+//! Registers a `kind: live` design system from a local checkout: validates
+//! slug/entry/frame paths, updates `<state-dir>/live-sources.json` without
+//! writing to the repo, and creates the Backend `designSystems` row. Auth,
+//! workspace selection, and interactive prompts live in `daemon/cli/src/main.rs`.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,67 +24,48 @@ fn now_epoch_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// Output of [`init_live`] — what the CLI prints to the user. Bundles the
-/// new (or pre-existing) design system row id with a flag that signals
-/// whether this was an idempotent re-init or a fresh registration.
+/// Output of [`init_live`].
 #[derive(Debug, Clone, Serialize)]
 pub struct InitLiveOutcome {
     pub design_system_id: String,
     pub slug: String,
-    /// `true` when the slug + repo combination already existed and we just
-    /// re-confirmed the registration. Lets the CLI skip the success banner
-    /// and print "already initialised" instead.
+    /// `true` when the slug + repo combination already existed and was re-confirmed.
     pub already_initialised: bool,
-    /// Repo-relative path to the `statecraft.yaml` the sidecar points at.
-    /// Surfaced so the CLI's success message can echo it and tell the user
-    /// where the single source of truth for the build now lives.
+    /// Repo-relative path to the `statecraft.yaml` referenced by the sidecar.
     pub manifest_path: String,
-    /// `true` when this run generated a new `statecraft.yaml` from
-    /// prompts/flags (vs. pointing at one supplied with `--manifest`). The
-    /// CLI uses this to tailor its success message.
+    /// `true` when this run generated a new `statecraft.yaml` instead of using `--manifest`.
     pub generated_manifest: bool,
 }
 
-/// How `init_live` obtains the DS's `statecraft.yaml` (single source of truth for the build).
+/// How `init_live` obtains the design system's `statecraft.yaml`.
 pub enum ManifestSource {
-    /// Point at an existing committed manifest (`statecraft live register
-    /// --manifest <path>`). Validated by `load_manifest`; the sidecar
-    /// stores a repo-relative pointer to it.
+    /// Existing committed manifest (`--manifest <path>`), validated by `load_manifest`.
     Existing { manifest_path: PathBuf },
-    /// Generate a `statecraft.yaml` from prompts/flags (`statecraft live register`
-    /// with no `--manifest`), write it to the repo, then point at it.
+    /// Generate a new `statecraft.yaml` from CLI flags/prompts and write it to the repo.
     Generate(GenerateArgs),
 }
 
-/// Inputs for the generate path. The build-shape config the CLI / tray
-/// wizard collect; rendered into a full `statecraft.yaml` via
-/// [`render_manifest_yaml`].
+/// Inputs for generating a `statecraft.yaml` via [`render_manifest_yaml`].
 pub struct GenerateArgs {
     pub entry: PathBuf,
     pub frame_component: Option<PathBuf>,
-    /// Optional Vue app-install hook (`--frame-install`): a module whose
-    /// default export takes the frame's `app`. Carries a library that
-    /// installs as a plugin (Vuetify, PrimeVue) rather than as a wrapper
-    /// component, which `frame_component` cannot do.
+    /// Optional Vue app-install hook (`--frame-install`), for plugins like Vuetify
+    /// or PrimeVue that require `app.use()` instead of a wrapper component.
     pub frame_install: Option<PathBuf>,
-    /// Display name. Defaults to a Title-Case rendering of the slug when
-    /// omitted (e.g. `acme-ui` → `Acme Ui`).
+    /// Display name; defaults to Title-Case of the slug (e.g. `acme-ui` -> `Acme Ui`).
     pub name: Option<String>,
-    /// Authoring framework — `"react"` or `"vue"`.
+    /// Authoring framework (`"react"` or `"vue"`).
     pub framework: String,
-    /// `build.bundler`: the repo's own bundler, such as `vite`. `None` uses
-    /// the built-in bundler.
+    /// `build.bundler`: repo's own bundler (e.g. `vite`). `None` uses the built-in bundler.
     pub bundler: Option<String>,
-    /// `build.bundlerConfig`: the bundler's config file, inside the repo.
+    /// `build.bundlerConfig`: bundler config file inside the repo.
     pub bundler_config: Option<PathBuf>,
     pub install: InstallConfig,
     pub bundle: BundleConfig,
-    /// Where to write the generated manifest. Defaults to
-    /// `<repo_root>/statecraft.yaml` when `None` (paths inside the manifest
-    /// are emitted repo-relative, so the manifest's directory must be the
-    /// repo root, and custom out-paths belong there too).
+    /// Output path for the generated manifest. Defaults to `<repo_root>/statecraft.yaml`
+    /// (paths inside the manifest are emitted repo-relative, so it should sit at the repo root).
     pub manifest_out: Option<PathBuf>,
-    /// When `true`, overwrite an existing file at the output path.
+    /// Overwrite an existing file at the output path when `true`.
     pub force_overwrite: bool,
 }
 
@@ -94,134 +74,78 @@ pub struct InitLiveArgs<'a> {
     pub workspace_id: String,
     pub repo_root: PathBuf,
     pub slug: String,
-    /// Where the manifest comes from: an existing file or one to generate.
     pub manifest: ManifestSource,
 }
 
-/// Five-field install configuration captured at `import` time and
-/// persisted in the sidecar. Mirrors [`crate::live_source::sidecar::SidecarEntry`]'s
-/// install fields one-for-one. Kept as its own struct so the CLI / tray
-/// can build it once and pass it through without inflating
-/// [`InitLiveArgs`] further.
+/// Install configuration captured at import time and persisted in the sidecar.
+/// Mirrors [`crate::live_source::sidecar::SidecarEntry`].
 #[derive(Debug, Clone, Default)]
 pub struct InstallConfig {
-    /// Path (string, possibly with `../`) where install runs. Validated
-    /// to point at an existing directory at init time.
+    /// Relative path (may contain `../`) where install runs; validated as an existing dir.
     pub install_cwd: Option<String>,
-    /// Verbatim install command — when set, mutually suppresses the other
-    /// three with a CLI-side warning.
+    /// Verbatim install command; suppresses `package_manager` and `skip_install` when set.
     pub install_command: Option<String>,
     /// `npm` / `pnpm` / `yarn` / `bun`.
     pub package_manager: Option<String>,
-    /// Skip install entirely.
     pub skip_install: bool,
-    /// Run lifecycle scripts (`postinstall` etc.) during install. Defaults
-    /// to false. Opting in lets repos with required prepare-steps
-    /// (Nuxt's `nuxt prepare`, husky, patch-package) build cleanly.
+    /// Run lifecycle scripts (`postinstall`, etc.) during install. Defaults to `false`.
     pub run_install_scripts: bool,
-    /// Optional shell command run after install + before `vite build`,
-    /// shelled from `install_cwd`. For monorepos that need to build
-    /// workspace siblings before the entry can be bundled (sibling
-    /// `dist/` exports, tsconfig `extends` to unbuilt config packages,
-    /// etc.). See [`crate::live_source::sidecar::SidecarEntry::workspace_build_command`]
-    /// for the full rationale.
+    /// Optional shell command run in `install_cwd` after install and before `vite build`,
+    /// for monorepos that must build workspace siblings first.
+    /// See [`crate::live_source::sidecar::SidecarEntry::workspace_build_command`].
     pub workspace_build_command: Option<String>,
 }
 
-/// Bundle-build-time configuration captured at `import` time and persisted
-/// in the sidecar. Maps onto Vite settings the engineer's `vite.config.ts`
-/// would otherwise own (we don't read it; see "ask, don't detect").
-/// Mirrors [`crate::live_source::sidecar::SidecarEntry`]'s `scssShared` +
-/// `aliases` fields.
+/// Bundle-build configuration captured at import time and persisted in the sidecar.
+/// Maps onto Vite settings instead of reading the repo's `vite.config.ts`.
 #[derive(Debug, Clone, Default)]
 pub struct BundleConfig {
-    /// Optional exact Vue version (`--vue-version`) pinning the scratch
-    /// `@vue/compiler-sfc` and the in-iframe runtime in lockstep. `None`
-    /// (the common case) omits `vueVersion:` and lets the host default apply.
-    /// Only meaningful for `framework: vue`.
+    /// Optional exact Vue version (`--vue-version`) pinning scratch `@vue/compiler-sfc`
+    /// and the iframe runtime together. `None` uses the host default. Vue only.
     pub vue_version: Option<String>,
-    /// Repo-relative path(s) to SCSS files whose contents are prepended, in
-    /// order, to every `<style lang="scss">` block (Vite
-    /// `css.preprocessorOptions.scss.additionalData`). Empty when unset.
+    /// Repo-relative SCSS files prepended in order to every `<style lang="scss">` block
+    /// (`css.preprocessorOptions.scss.additionalData`).
     pub scss_shared: Vec<String>,
-    /// Repo-relative directories added to Sass's load path, so a shared file's
-    /// own bare `@use 'abstracts/x'` resolves (Vite
-    /// `css.preprocessorOptions.scss.loadPaths`). Empty when unset.
+    /// Repo-relative directories added to Sass's load path (`css.preprocessorOptions.scss.loadPaths`).
     pub scss_load_paths: Vec<String>,
-    /// Vite `resolve.alias` entries, mapping a bare-import name (`@`,
-    /// `@acme`) to a repo-relative directory or file.
+    /// Vite `resolve.alias` entries mapping bare specifiers to repo-relative paths.
     pub aliases: Vec<AliasEntry>,
-    /// Extra Vite `resolve.conditions` to honor when reading package.json
-    /// `exports` maps. Merged with Vite's defaults at build time. See
-    /// `sidecar::SidecarEntry::resolve_conditions` for the motivation.
+    /// Extra Vite `resolve.conditions` merged with Vite's defaults at build time.
     pub resolve_conditions: Vec<String>,
-    /// Tailwind mode the user explicitly chose at `import` time: `"v3"` /
-    /// `"v4"` / `"none"` (or `None` to leave the sidecar field absent,
-    /// which the build loop treats as "no tailwind"). Replaces the old
-    /// `probe_local_tailwind` heuristic which silently mis-classified
-    /// monorepo layouts. See
-    /// `sidecar::SidecarEntry::tailwind_mode` for the full rationale.
+    /// Tailwind mode (`"v3"`, `"v4"`, `"none"`). `None` omits the field (no Tailwind).
     pub tailwind_mode: Option<String>,
-    /// Repo-relative paths to the user's globals CSS file(s). Required
-    /// at build time when `tailwind_mode` is `v3`/`v4`; ignored
-    /// otherwise. CLI / tray collect these via repeatable
-    /// `--tailwind-css` flags (or the wizard's equivalent).
+    /// Repo-relative globals CSS paths (`--tailwind-css`). Required for `v3`/`v4`.
     pub tailwind_globals_css: Vec<String>,
-    /// Optional repo-relative path to `tailwind.config.*`. Used only
-    /// when `tailwind_mode == "v3"`.
+    /// Optional repo-relative path to `tailwind.config.*` (`v3` only).
     pub tailwind_config: Option<String>,
-    /// Build-time CSS-in-JS engine id (`vanilla-extract`, `linaria`,
-    /// `pigment-css`, `stylex`, `compiled`, `macaron`, `panda`). `None`
-    /// leaves the sidecar field absent, meaning no engine. Validated against
-    /// the [`crate::importer::css_engines`] registry; typos hard-error.
+    /// Build-time CSS-in-JS engine id, validated against [`crate::importer::css_engines`].
     pub css_engine: Option<String>,
-    /// Optional repo-relative path to `panda.config.*`. Required when
-    /// `css_engine == "panda"` (the build hard-errors otherwise);
-    /// ignored for every other engine.
+    /// Optional repo-relative path to `panda.config.*`. Required when `css_engine == "panda"`.
     pub panda_config: Option<String>,
-    /// Extra side-effect imports the bundler prepends to the scratch
-    /// entry alongside the engine's registry-default `entry_imports`.
-    /// Required when `css_engine == "panda"` (no registry default exists
-    /// for Panda, since the layer-directive CSS lives wherever the user
-    /// puts it). Optional for every other engine. The CLI's import flow
-    /// captures these via prompt.
+    /// Extra side-effect imports prepended to the scratch entry alongside engine defaults.
+    /// Required when `css_engine == "panda"`.
     pub css_engine_imports: Vec<String>,
-    /// When `true`, the engine's registry-default `entry_imports` are
-    /// skipped and only `css_engine_imports` is prepended. Defaults to
-    /// `false`. Escape hatch for non-standard setups (custom Panda
-    /// `outdir`, remapped StyleX virtual module, etc.).
+    /// When `true`, skip registry-default `entry_imports` and prepend only `css_engine_imports`.
     pub css_engine_imports_replace_defaults: bool,
-    /// Optional repo-relative path to `uno.config.{ts,js,mjs,cjs}`, the
-    /// UnoCSS build-time config. Sits under `unocss.build.config:`
-    /// in the YAML. Only meaningful when this DS uses UnoCSS (selected
-    /// via its dedicated block, not the flat `cssEngine:` field).
+    /// Optional repo-relative path to `uno.config.{ts,js,mjs,cjs}` (`unocss.build.config`).
     pub unocss_build_config: Option<String>,
-    /// Optional list of CSS files the bundler also imports into the
-    /// scratch entry alongside `virtual:uno.css`. Sits under
-    /// `unocss.build.globalsCss:` in the YAML.
+    /// Optional CSS files imported alongside `virtual:uno.css` (`unocss.build.globalsCss`).
     pub unocss_build_globals_css: Vec<String>,
-    /// Optional list of UnoCSS preset names (`uno`, `attributify`,
-    /// `icons`, `web-fonts`, etc.). Each becomes an `@unocss/preset-
-    /// <name>` scratch devDep + a `preset<Pascal>()` entry in the
-    /// plugin call. Sits under `unocss.build.presets:` in the YAML.
+    /// Optional UnoCSS preset names (`unocss.build.presets`); each maps to `@unocss/preset-<name>`.
     pub unocss_build_presets: Vec<String>,
-    /// Vite `define:` entries: build-time global replacements. Each
-    /// tuple is `(key, json_encoded_value)`; the value is embedded
-    /// verbatim into the synthesised scratch `vite.config.mjs`. See
-    /// `sidecar::SidecarDefine` for the encoding contract.
+    /// Vite `define:` entries embedded verbatim into the scratch `vite.config.mjs`.
+    /// See `sidecar::SidecarDefine` for the JSON encoding contract.
     pub defines: Vec<DefineEntry>,
 }
 
-/// One Vite `define:` entry. Mirrors `sidecar::SidecarDefine` for the
-/// init-side surface.
+/// One Vite `define:` entry; mirrors `sidecar::SidecarDefine`.
 #[derive(Debug, Clone)]
 pub struct DefineEntry {
     pub key: String,
     pub value: String,
 }
 
-/// One Vite alias entry. `name` is the bare-import key; `path` is
-/// repo-relative and resolved absolutely at build time.
+/// One Vite alias entry (`name` -> repo-relative `path`).
 #[derive(Debug, Clone)]
 pub struct AliasEntry {
     pub name: String,
@@ -236,10 +160,6 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
         .canonicalize()
         .with_context(|| format!("resolving repo root {}", args.repo_root.display()))?;
 
-    // Resolve the manifest: either point at an existing one, or generate a
-    // fresh `statecraft.yaml` from the prompts/flags. Both paths end with a
-    // committed manifest inside the repo + the YAML to seed the Backend row
-    // (the build-config blocks stripped out).
     let Resolved {
         manifest_abs,
         manifest_rel,
@@ -249,10 +169,6 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
         generated_manifest,
     } = resolve_manifest(&repo_root, &args.slug, args.manifest)?;
 
-    // Slug-already-exists check. Three outcomes:
-    //   - row exists, kind: live, registry says same repo → idempotent
-    //   - row exists, kind: live, different repo → hard fail (hand-off)
-    //   - row exists, different kind → hard fail (would overwrite data)
     let existing = args
         .client
         .list_design_systems_for_workspace(&args.workspace_id)
@@ -290,8 +206,7 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
                 );
             }
         }
-        // Idempotent re-init: refresh the registry, leave the Backend row
-        // untouched. The daemon picks up the manifest on its next build.
+        // Idempotent re-init: refresh the local registry and leave the Backend row untouched.
         registry::upsert(registry_entry)?;
         bump_mtime_best_effort(&manifest_abs);
         return Ok(InitLiveOutcome {
@@ -303,13 +218,10 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
         });
     }
 
-    // Fresh registration. Registry first (cheap, local). Nothing is written
-    // into the repo for the registration.
     registry::upsert(registry_entry)?;
 
     let framework_for_backend = if framework == "react" { None } else { Some(framework.as_str()) };
-    // Pin the row's slug to the local one so the server does not re-derive a
-    // different slug from `name` and desync the build loop.
+    // Pin the slug so the server does not re-derive one from `name` and desync the build loop.
     let created: DesignSystemCreated = args
         .client
         .create_design_system(
@@ -318,20 +230,14 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
             &row_yaml,
             framework_for_backend,
             Some(args.slug.as_str()),
-            // Record a folder label (not the path) so component editing sees
-            // this `kind: live` design system as backed by a local repo.
+            // Folder label (not full path) marks this row as backed by a local repo.
             Some(folder_label(&repo_root).as_str()),
         )
         .await
         .context("creating the design system on the server")?;
 
-    // Bind the design system to this checkout, durably, on this machine, in
-    // the same registry folder import writes. Recorded at this point because it
-    // is the one moment both halves are known: we have the path (we just
-    // registered it) and the id (the server just returned it).
-    //
-    // Best-effort: a failure costs a later "Locate folder…" prompt, not the
-    // registration.
+    // Best-effort folder binding once both repo_root and server id are known;
+    // failure only causes a later "Locate folder..." prompt.
     if let Err(err) = crate::folder_sources::upsert(crate::folder_sources::FolderSourceEntry {
         workspace_id: args.workspace_id.clone(),
         design_system_id: created.id.clone(),
@@ -346,12 +252,8 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
         tracing::warn!(error = %err, "live init: could not record the folder binding");
     }
 
-    // Belt-and-braces nudge for the daemon's first-build trigger. The
-    // primary path is the watcher's reconcile loop noticing the new
-    // sidecar and calling `schedule_live_build` directly. This mtime bump
-    // on the manifest catches the cases where the reconcile add-callback
-    // won't fire (daemon already watching a parent) or the daemon was down
-    // at registration (resume-on-startup mtime walk picks it up).
+    // Bump manifest mtime so the daemon triggers a build even if the watcher
+    // reconcile callback doesn't fire or the daemon was offline at registration.
     bump_mtime_best_effort(&manifest_abs);
 
     Ok(InitLiveOutcome {
@@ -363,9 +265,7 @@ pub async fn init_live(args: InitLiveArgs<'_>) -> Result<InitLiveOutcome> {
     })
 }
 
-/// Write the `statecraft.yaml` that `gen` describes and check that it loads.
-/// Returns its path. Registers nothing, so the caller can register the file
-/// afterwards as an existing manifest.
+/// Write the `statecraft.yaml` described by `gen` and verify it loads, without registering.
 pub fn write_generated_manifest(repo_root: &Path, slug: &str, gen: GenerateArgs) -> Result<PathBuf> {
     validate_slug(slug)?;
     let repo_root = repo_root
@@ -374,26 +274,17 @@ pub fn write_generated_manifest(repo_root: &Path, slug: &str, gen: GenerateArgs)
     Ok(resolve_manifest(&repo_root, slug, ManifestSource::Generate(gen))?.manifest_abs)
 }
 
-/// Output of [`resolve_manifest`]: a committed manifest + the metadata the
-/// caller needs to register it and seed the Backend row.
 struct Resolved {
-    /// Absolute path to the manifest on disk.
     manifest_abs: PathBuf,
-    /// Repo-relative path (forward-slash, `./`-prefixed) for the sidecar.
+    /// `./`-prefixed forward-slash path relative to `repo_root`.
     manifest_rel: String,
-    /// `"react"` / `"vue"` — for the Backend `framework` column.
     framework: String,
-    /// Display name for the row's `name` column.
     name: String,
-    /// Manifest YAML with CI-only build blocks stripped. This is what lands
-    /// on the row (matches the publish-path row YAML).
+    /// Manifest YAML with CI-only build blocks stripped.
     row_yaml: String,
     generated_manifest: bool,
 }
 
-/// Resolve a [`ManifestSource`] into a committed `statecraft.yaml` plus the
-/// row-seed metadata. In Generate mode this writes the file; in Existing
-/// mode it validates the file by loading it.
 fn resolve_manifest(
     repo_root: &Path,
     slug: &str,
@@ -441,9 +332,7 @@ fn resolve_manifest(
                 .clone()
                 .unwrap_or_else(|| slug_to_display_name(slug));
 
-            // Default output: <repo_root>/statecraft.yaml. Paths are
-            // emitted repo-relative, so the manifest's directory must be the
-            // repo root for them to resolve, and custom out-paths belong there.
+            // Default to <repo_root>/statecraft.yaml so repo-relative paths inside it resolve.
             let manifest_abs = gen
                 .manifest_out
                 .clone()
@@ -473,8 +362,7 @@ fn resolve_manifest(
                 .iter()
                 .map(|a| ManifestAlias {
                     name: a.name.clone(),
-                    // `live register`'s `--alias name=path` has no inline arm;
-                    // inline source is manifest-only.
+                    // CLI `--alias name=path` only supports path targets; inline source is manifest-only.
                     target: crate::importer::bundler::AliasTarget::Path(a.path.clone()),
                 })
                 .collect();
@@ -498,13 +386,10 @@ fn resolve_manifest(
                 frame_source: None,
                 frame_language: None,
                 frame_install: frame_install_rel.as_deref(),
-                // `live register` never seeds extra Vite plugins; the engineer adds
-                // `plugins:` / `pluginsSource:` by hand when their build needs one.
                 plugins: None,
                 plugins_source: None,
                 extra_packages: &Default::default(),
                 vue_version: bundle.vue_version.as_deref(),
-                // No CLI flag produces peers; emitted for round-trip fidelity.
                 peers: &[],
                 install: &m_install,
                 aliases: &m_aliases,
@@ -532,8 +417,7 @@ fn resolve_manifest(
             std::fs::write(&manifest_abs, &yaml)
                 .with_context(|| format!("writing manifest {}", manifest_abs.display()))?;
 
-            // Validate the just-written manifest by loading it, which surfaces
-            // any path/shape error before we register or hit Backend.
+            // Re-load the generated manifest to surface path/shape errors before registering.
             load_manifest(&manifest_abs)
                 .with_context(|| format!("validating generated manifest {}", manifest_abs.display()))?;
 
@@ -551,9 +435,7 @@ fn resolve_manifest(
     }
 }
 
-/// Turn an absolute path inside `repo_root` into a `./`-prefixed
-/// forward-slash repo-relative string for the sidecar. Errors if the path
-/// resolves outside the repo (the manifest must be committed in the repo).
+/// Convert an absolute path inside `repo_root` into a `./`-prefixed forward-slash relative path.
 fn repo_relative_string(repo_root: &Path, abs: &Path, label: &str) -> Result<String> {
     let canonical = abs
         .canonicalize()
@@ -699,12 +581,8 @@ fn validate_install_config(
     if install_command.is_some()
         && (package_manager.is_some() || cfg.skip_install)
     {
-        // CLI is responsible for printing the "ignored" warning before
-        // calling us; we silently honour `installCommand` and drop the
-        // others so the on-disk sidecar reflects what'll actually run.
-        // `workspace_build_command` survives independently: it runs
-        // after whichever install path fired, so it composes cleanly
-        // with the verbatim install override.
+        // `installCommand` supersedes `package_manager` and `skip_install`
+        // (CLI prints the warning); `workspace_build_command` still runs after it.
         return Ok(InstallConfig {
             install_cwd,
             install_command,
@@ -725,11 +603,8 @@ fn validate_install_config(
     })
 }
 
-/// Normalise + validate the bundle-build config: SCSS shared file (must
-/// exist + be readable) and Vite aliases (each name well-formed; each path
-/// resolves to an existing dir or file inside the repo; no duplicate names).
-/// Stored as repo-relative strings for sidecar portability across machines;
-/// canonicalised to verify but the original form is what lands on disk.
+/// Normalise and validate bundle config. Paths are canonicalised to verify
+/// they exist inside `repo_root`, while the original relative strings are kept.
 fn validate_bundle_config(
     repo_root: &Path,
     cfg: BundleConfig,
@@ -794,11 +669,7 @@ fn validate_bundle_config(
         aliases.push(AliasEntry { name: n, path: p });
     }
 
-    // resolve.conditions — bare identifiers, deduped + trimmed. No
-    // filesystem check (these aren't paths). Empty strings rejected;
-    // duplicates collapsed silently rather than erroring (the user
-    // passing `--resolve-condition code --resolve-condition code` is
-    // most likely a script-generated CLI invocation, not a typo).
+    // Deduplicate resolve conditions instead of erroring on repeated CLI flags.
     let mut seen_conditions: std::collections::HashSet<String> = Default::default();
     let mut resolve_conditions = Vec::with_capacity(cfg.resolve_conditions.len());
     for raw in cfg.resolve_conditions.into_iter() {
@@ -817,9 +688,7 @@ fn validate_bundle_config(
         }
     }
 
-    // Tailwind mode — normalise + reject anything outside {v3, v4, none}.
-    // `none` is stored as absent (matches the sidecar's elision rule), so
-    // the on-disk file stays minimal for non-tailwind repos.
+    // Collapse `none` to `None` to match the sidecar elision rule.
     let tailwind_mode = match cfg.tailwind_mode {
         Some(raw) => {
             let norm = sidecar::normalise_tailwind_mode(&raw)?;
@@ -828,10 +697,7 @@ fn validate_bundle_config(
         None => None,
     };
 
-    // Globals CSS paths — repo-relative strings, each canonicalised to
-    // verify existence + repo-rooting. Empty is fine; the build-loop
-    // surfaces a `_status.md` hint when mode != none with no paths set,
-    // and the CLI hard-errors off-TTY before we get here.
+    // Empty is allowed here; the build loop surfaces a hint and off-TTY CLI checks earlier.
     let mut tailwind_globals_css = Vec::with_capacity(cfg.tailwind_globals_css.len());
     let mut seen_globals: std::collections::HashSet<String> = Default::default();
     for raw in cfg.tailwind_globals_css.into_iter() {
@@ -854,11 +720,8 @@ fn validate_bundle_config(
         }
     }
 
-    // Tailwind config — same shape as scss_shared. `None` here means
-    // "no config file at all"; in v3 mode the bundler hard-errors on
-    // it (the silent fallback to `<repo>/tailwind.config.js` was
-    // removed because it bound to the wrong file in monorepo
-    // subpackages). Typo'd paths still error here.
+    // `None` means no config file; in v3 mode the bundler errors rather than
+    // falling back to `<repo>/tailwind.config.js`.
     let tailwind_config = match cfg.tailwind_config {
         Some(raw) => {
             let trimmed = raw.trim().to_string();
@@ -881,11 +744,8 @@ fn validate_bundle_config(
         None => None,
     };
 
-    // CSS-in-JS engine — normalise + validate against the registry. `none`
-    // and empty collapse to None (matches the sidecar's elision rule).
-    // The build loop's preflight enforces panda's config-path requirement
-    // at bundle time; here we only canonicalise the panda_config path
-    // when supplied so a typo lands before the sidecar gets rewritten.
+    // Build-loop preflight enforces `panda_config` when `css_engine == "panda"`;
+    // validate the path here if supplied.
     let css_engine = match cfg.css_engine {
         Some(raw) => sidecar::normalise_css_engine(&raw)?,
         None => None,
@@ -913,13 +773,8 @@ fn validate_bundle_config(
         None => None,
     };
 
-    // Per-engine entry-imports overrides. Trim each entry + drop
-    // empties so accidental blank lines in the CLI prompt don't end
-    // up in the sidecar. Paths are not canonicalised, because virtual
-    // modules (`virtual:stylex.css`, `virtual:uno.css`) don't
-    // correspond to a filesystem path. The bundler resolves them
-    // through Vite at build time, which will surface a clean error
-    // if a literal file path is misspelled.
+    // Not canonicalised because entries may be virtual modules (e.g. `virtual:stylex.css`);
+    // Vite resolves literal paths at build time.
     let css_engine_imports: Vec<String> = cfg
         .css_engine_imports
         .into_iter()
@@ -928,8 +783,6 @@ fn validate_bundle_config(
         .collect();
     let css_engine_imports_replace_defaults = cfg.css_engine_imports_replace_defaults;
 
-    // Fail at init time when Panda is selected without `cssEngineImports`;
-    // otherwise Panda's `@layer` CSS is never imported and the bundle ships 0 KB CSS.
     if matches!(css_engine.as_deref(), Some("panda")) && css_engine_imports.is_empty() {
         bail!(
             "--css-engine panda requires at least one --css-engine-import pointing at \
@@ -939,8 +792,6 @@ fn validate_bundle_config(
         );
     }
 
-    // UnoCSS dedicated-block fields. UnoCSS rides its own block rather
-    // than `cssEngine: unocss`; the validator below enforces that.
     let unocss_build_config = cfg
         .unocss_build_config
         .map(|s| s.trim().to_string())
@@ -958,29 +809,20 @@ fn validate_bundle_config(
         .filter(|s| !s.is_empty())
         .collect();
 
-    // Vite `define:` entries — validate key shape + dedupe by key (later
-    // entries win, matching how `--alias` collapses). Value is opaque to
-    // us; the engineer is responsible for JSON-encoding scalars (`"\"foo\""`)
-    // or object literals (`{"branch":"main"}`) the way they would in
-    // their own `vite.config.ts`'s `define:` block. The build-time
-    // injector embeds it verbatim.
+    // Deduplicate `define:` entries by key (later wins); values are opaque JSON embedded verbatim.
     let mut seen_define_keys: std::collections::HashSet<String> = Default::default();
     let mut defines = Vec::with_capacity(cfg.defines.len());
     for DefineEntry { key, value } in cfg.defines.into_iter() {
         let k = key.trim().to_string();
         validate_define_key(&k)?;
         if !seen_define_keys.insert(k.clone()) {
-            // Later wins: remove the prior entry so the new one slots in
-            // at the original position. Keeps CLI ordering stable for
-            // the engineer.
             defines.retain(|d: &DefineEntry| d.key != k);
         }
         defines.push(DefineEntry { key: k, value });
     }
 
     Ok(BundleConfig {
-        // Trim + drop-if-empty; charset/existence validation happens on
-        // manifest load (`BadVueVersion`) and in the bundler's npm preflight.
+        // Charset and npm existence are checked on manifest load and preflight.
         vue_version: cfg
             .vue_version
             .map(|s| s.trim().to_string())
@@ -1003,16 +845,8 @@ fn validate_bundle_config(
     })
 }
 
-/// Vite alias names accept `@`-prefixed and identifier-style keys
-/// (`@`, `~`, `@acme`, `myalias`) as well as scoped-package patterns
-/// (`@scope/name`) and deeper subpaths (`@scope/name/submodule`). The
-/// only characters we reject are whitespace and `=`, both of which
-/// would break either the `name=path` CLI flag shape or Vite's
-/// bare-import matching. Trust Vite to error at build time if a name
-/// is otherwise unworkable.
-///
-/// Shared by `init.rs` (fresh-init path) and `sidecar.rs::apply_patch`
-/// so CLI-side validation and manifest parsing stay in sync.
+/// Validate a Vite alias key (rejects empty, whitespace, and `=`).
+/// Shared by `init.rs` and `sidecar.rs::apply_patch`.
 pub(crate) fn validate_alias_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("--alias name cannot be empty");
@@ -1025,17 +859,9 @@ pub(crate) fn validate_alias_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Validate a `--define KEY=VALUE` key. Vite accepts both bare
-/// identifiers (`BUILD_CONFIG`, `__APP_VERSION__`) and dotted paths
-/// (`process.env.NODE_ENV`, `import.meta.SOMETHING`) as keys: its
-/// `define:` handler substitutes wherever the key appears as an
-/// expression in source. We accept the same shape: ASCII identifier
-/// chars (`a-zA-Z0-9_$`) plus `.` for dotted forms. Whitespace, `=`,
-/// and other punctuation are rejected so the CLI flag shape can't
-/// produce a malformed sidecar.
-///
-/// Shared by `init.rs` (fresh-init path) and `sidecar.rs::apply_patch`
-/// so CLI-side validation and manifest parsing stay in sync.
+/// Validate a `--define KEY=VALUE` key: ASCII JS identifier chars (`a-zA-Z0-9_$`)
+/// plus `.` for dotted paths, with no leading digit.
+/// Shared by `init.rs` and `sidecar.rs::apply_patch`.
 pub(crate) fn validate_define_key(key: &str) -> Result<()> {
     if key.is_empty() {
         bail!("--define key cannot be empty");
@@ -1049,10 +875,7 @@ pub(crate) fn validate_define_key(key: &str) -> Result<()> {
              (allowed: a-z, A-Z, 0-9, `_`, `$`, `.`)"
         );
     }
-    // Leading digit on the first segment isn't a legal JS identifier;
-    // reject outright. Dotted-path segments past the first follow the
-    // same rule but Vite's substitution wouldn't fire anyway for an
-    // invalid expression, so we leave deeper validation to Vite.
+    // Reject leading digits on the first segment; leave deeper segment checks to Vite.
     if key.chars().next().map_or(false, |c| c.is_ascii_digit()) {
         bail!(
             "--define key `{key}` must start with a letter, `_`, or `$` \
@@ -1100,18 +923,14 @@ mod tests {
 
     #[test]
     fn alias_name_accepts_identifier_and_scoped_forms() {
-        // Identifier-style + tilde + at-prefix all OK.
         assert!(validate_alias_name("@").is_ok());
         assert!(validate_alias_name("~").is_ok());
         assert!(validate_alias_name("@acme").is_ok());
         assert!(validate_alias_name("myalias").is_ok());
-        // Scoped packages — the case we explicitly want to support.
         assert!(validate_alias_name("@scope/name").is_ok());
         assert!(validate_alias_name("@excalidraw/excalidraw").is_ok());
-        // Subpaths and even backslashes — trust Vite to handle.
         assert!(validate_alias_name("@org/name/sub").is_ok());
         assert!(validate_alias_name("foo\\bar").is_ok());
-        // Still rejected: empty, whitespace, and `=`.
         assert!(validate_alias_name("").is_err());
         assert!(validate_alias_name("foo bar").is_err());
         assert!(validate_alias_name("foo\tbar").is_err());
@@ -1120,31 +939,23 @@ mod tests {
 
     #[test]
     fn define_key_accepts_identifier_and_dotted_forms() {
-        // Plain identifiers — the common case (Affine's BUILD_CONFIG).
         assert!(validate_define_key("BUILD_CONFIG").is_ok());
         assert!(validate_define_key("__APP_VERSION__").is_ok());
         assert!(validate_define_key("foo$bar").is_ok());
-        // Dotted paths — Vite accepts them as substitution targets.
         assert!(validate_define_key("process.env.NODE_ENV").is_ok());
         assert!(validate_define_key("import.meta.something").is_ok());
-        // Single character is fine.
         assert!(validate_define_key("_").is_ok());
         assert!(validate_define_key("$").is_ok());
-        // Empty → reject.
         assert!(validate_define_key("").is_err());
-        // Bad chars → reject (whitespace, `=`, `-`, etc.).
         assert!(validate_define_key("foo bar").is_err());
         assert!(validate_define_key("foo=bar").is_err());
         assert!(validate_define_key("foo-bar").is_err());
         assert!(validate_define_key("foo/bar").is_err());
-        // Leading digit on first segment isn't a legal JS identifier.
         assert!(validate_define_key("2foo").is_err());
     }
 
     #[test]
     fn validate_install_config_collapses_dot_to_none() {
-        // `.` and `./` resolve to repo_root and so don't need persisting:
-        // absent in the sidecar means "use repo_root", the same thing.
         let tmp = tempfile::TempDir::new().unwrap();
         for input in ["", ".", "./", "  "] {
             let cfg = InstallConfig {
@@ -1206,7 +1017,6 @@ mod tests {
 
     #[test]
     fn validate_install_config_preserves_workspace_build_command() {
-        // Plain case: workspace_build_command flows through unchanged.
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = InstallConfig {
             workspace_build_command: Some("pnpm -r build".into()),
@@ -1218,9 +1028,6 @@ mod tests {
 
     #[test]
     fn validate_install_config_workspace_build_command_survives_install_command_suppression() {
-        // The "installCommand suppresses package_manager/skip_install"
-        // rule must not touch workspace_build_command: the post-install
-        // build step composes cleanly with the verbatim install override.
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = InstallConfig {
             install_command: Some("pnpm install --filter foo".into()),
@@ -1238,9 +1045,6 @@ mod tests {
 
     #[test]
     fn validate_install_config_trims_empty_workspace_build_command() {
-        // Whitespace-only / empty values normalise to None so an
-        // accidentally-empty `--workspace-build-cmd ""` doesn't write
-        // a no-op string into the sidecar.
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = InstallConfig {
             workspace_build_command: Some("   ".into()),
@@ -1252,8 +1056,7 @@ mod tests {
 }
 
 
-/// Display name for a repo root: its basename, or a safe fallback. Never a
-/// path, because the label crosses to the server and the path does not.
+/// Basename for a repo root (never the full path, since this label is sent to the server).
 fn folder_label(root: &std::path::Path) -> String {
     root.file_name()
         .map(|s| s.to_string_lossy().to_string())

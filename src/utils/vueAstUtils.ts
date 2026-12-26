@@ -31,12 +31,9 @@ import {
     type TextStyleGovernance,
 } from './textRoles';
 
-// Banned globals + member patterns for Vue templates. Mirrors
-// `src/utils/astUtils.ts` and `scripts/stateValidatorCore.ts`. Templates can
-// reference these via mustache interpolations (`{{ window.localStorage }}`)
-// or directive expressions (`:title="document.cookie"`,
-// `@click="eval('alert(1)')"`), so we parse each embedded expression with
-// `parseExpression` and walk the AST.
+// Banned globals and member patterns for Vue templates (mirrors `astUtils.ts`
+// and `scripts/stateValidatorCore.ts`). Embedded expressions in interpolations
+// and directives are parsed via `parseExpression` and walked.
 const BANNED_VUE_GLOBALS: ReadonlySet<string> = new Set([
     'window', 'globalThis', 'self', 'parent', 'top', 'frames', 'opener',
     'localStorage', 'sessionStorage', 'indexedDB', 'caches', 'cookieStore',
@@ -52,11 +49,8 @@ const BANNED_VUE_MEMBER_PATTERNS: ReadonlyArray<{ object: string; property: stri
     { object: 'navigator', property: 'serviceWorker' },
 ];
 
-// Source-position splice approach: parse with @vue/compiler-dom, walk
-// ElementNodes, collect (offset, replacement) edits, apply right-to-left.
-// We never re-emit from the AST, because Vue's compiler does not preserve
-// formatting and the result is written back to the yjs Y.Text where
-// formatting matters.
+// Edits splice source offsets right-to-left instead of re-emitting from the AST
+// so user formatting is preserved in Y.Text.
 
 type Edit = { start: number; end: number; text: string };
 
@@ -90,22 +84,16 @@ function walkElements(
         for (const child of node.children) walkElements(child, visit);
         return;
     }
-    // TEXT, INTERPOLATION, COMMENT, COMPOUND_EXPRESSION and TEXT_CALL have no
-    // children that hold ElementNodes, so skip them.
 }
 
-// Vue <template> blocks never render to DOM — Vue 3 expands them into
-// fragments. Skip every <template> regardless of tagType: a top-level SFC
-// wrapper parses with tagType=ELEMENT (the parser doesn't know it's the SFC
-// shell), while inline `<template v-if>` parses with tagType=TEMPLATE. Tag
-// name is the only universal signal.
+// Vue `<template>` blocks expand into fragments and never render to DOM. Check
+// tag name in addition to `ElementTypes.TEMPLATE` because top-level SFC
+// `<template>` wrappers parse with `tagType === ELEMENT`.
 function isTemplateWrapper(el: ElementNode): boolean {
     if (el.tagType === ElementTypes.TEMPLATE) return true;
     return el.tag === 'template';
 }
 
-// Position of the first character after the tag name. Vue/HTML doesn't allow
-// whitespace between `<` and the tag name in valid markup, so this is safe.
 function tagNameEnd(el: ElementNode): number {
     return el.loc.start.offset + 1 + el.tag.length;
 }
@@ -119,10 +107,8 @@ function findAttr(el: ElementNode, name: string): AttributeNode | null {
 
 /**
  * Mirrors `astUtils.ensurePersistentIds`: ensures every Vue element has a
- * `data-pid` attribute. Existing pids are preserved unless they collide with
- * `taken`, in which case the second occurrence is re-minted. Mutates `taken`
- * with every pid observed/minted so callers can thread one set across all
- * states for project-wide uniqueness.
+ * unique `data-pid`, re-minting collisions with `taken` and mutating `taken`
+ * with all observed/minted pids.
  */
 export const ensurePersistentIds = (code: string, taken?: Set<string>): string => {
     const seen = taken ?? new Set<string>();
@@ -135,9 +121,7 @@ export const ensurePersistentIds = (code: string, taken?: Set<string>): string =
     const edits: Edit[] = [];
     walkElements(root, (el) => {
         if (isTemplateWrapper(el)) {
-            // A `<template>` never renders, so it never gets a pid. Remove
-            // one that a React-path backfill put there, with the space
-            // before it. The first element inside gets its own pid below.
+            // Strip any stray `data-pid` on `<template>` wrappers.
             const stray = findAttr(el, 'data-pid');
             if (stray) {
                 let start = stray.loc.start.offset;
@@ -154,9 +138,7 @@ export const ensurePersistentIds = (code: string, taken?: Set<string>): string =
                 if (seen.has(pid)) {
                     const fresh = generatePid();
                     seen.add(fresh);
-                    // val.loc covers the literal value including quotes when
-                    // present. Replace the whole span with a quoted form so
-                    // unquoted source still ends up valid.
+                    // `val.loc` is quote-inclusive; replace with a quoted literal.
                     edits.push({
                         start: val.loc.start.offset,
                         end: val.loc.end.offset,
@@ -177,20 +159,15 @@ export const ensurePersistentIds = (code: string, taken?: Set<string>): string =
 };
 
 /**
- * Mirrors `astUtils.injectElementIds`: stamps `data-element-id` on every
- * Vue element so click-to-select can map DOM nodes back to AST positions.
- * IDs are deterministic per render: `${stateId}-el-${index}`.
- *
- * Unlike React's version (which round-trips through Babel codegen), this one
- * uses source-position splicing. The output is fed straight to the in-iframe
- * Vue runtime, which compiles it as-is.
+ * Mirrors `astUtils.injectElementIds`: splices deterministic
+ * `data-element-id="${stateId}-el-${index}"` attributes onto every Vue element.
  */
 export const injectElementIds = (code: string, stateId: string): string => {
     let root: RootNode;
     try {
         root = parse(code);
     } catch {
-        // Parse errors are owned by `useStateSourceValidation` (root-level).
+        // Parse errors are owned by `useStateSourceValidation`.
         return code;
     }
     const edits: Edit[] = [];
@@ -206,10 +183,8 @@ export const injectElementIds = (code: string, stateId: string): string => {
 };
 
 /**
- * Pure parse check mirroring the Vue render path (`injectElementIds` calls
- * `parse(code)` directly, with no multi-root wrapping). Returns the caught error
- * on failure, `null` on success. Writes nothing to the parse-error store; the
- * root-level `useStateSourceValidation` hook owns that lifecycle.
+ * Pure parse check matching `injectElementIds`. Returns the caught error on
+ * failure or `null` on success; does not write to `parseErrorStore`.
  */
 export const checkVueParse = (code: string): unknown | null => {
     try {
@@ -221,10 +196,8 @@ export const checkVueParse = (code: string): unknown | null => {
 };
 
 /**
- * Mirrors `astUtils.findElementAtPosition`. Walks the Vue AST in document
- * order (same skip rule as injectElementIds) and returns the elementId of
- * the deepest element whose source span covers `position`. Used by the code
- * editor to sync cursor → canvas selection on click/keyup.
+ * Mirrors `astUtils.findElementAtPosition`. Returns the elementId of the
+ * deepest element whose source span covers `position`.
  */
 export const findElementAtPosition = (
     code: string,
@@ -255,13 +228,6 @@ export const findElementAtPosition = (
     return bestId;
 };
 
-// --- Tree + bidirectional pid lookups ----------------------------------
-//
-// LayersPanel + selection-resolution logic in FrameBody both consume
-// `getElementTree` (hierarchical) and the pid<->elementId pair. The Vue
-// versions walk the AST in the same document order as injectElementIds so
-// the produced ids line up with what's stamped onto the rendered DOM.
-
 export interface ElementTreeItem {
     id: string;
     name: string;
@@ -269,16 +235,14 @@ export interface ElementTreeItem {
 }
 
 /**
- * Mirrors `astUtils.getElementTree`. Walks Vue AST in document order, builds
- * the same `{id, name, children}` shape. Skips `<template>` wrappers (they
- * don't render to DOM and would confuse the layers panel).
+ * Mirrors `astUtils.getElementTree`. Walks the Vue AST in `injectElementIds`
+ * order, skipping `<template>` wrappers (their children are promoted).
  */
 export const getElementTree = (code: string, stateId: string): ElementTreeItem[] => {
     let root: RootNode;
     try {
         root = parse(code);
     } catch {
-        // Parse errors are surfaced by `useStateSourceValidation`, not here.
         return [];
     }
     const tree: ElementTreeItem[] = [];
@@ -290,7 +254,6 @@ export const getElementTree = (code: string, stateId: string): ElementTreeItem[]
         }
         if (node.type === NodeTypes.ELEMENT) {
             if (isTemplateWrapper(node)) {
-                // <template> wrapper itself isn't a layer, but its children are.
                 for (const c of node.children) walk(c, parent);
                 return;
             }
@@ -314,18 +277,13 @@ export const getElementTree = (code: string, stateId: string): ElementTreeItem[]
             for (const c of node.children) walk(c, parent);
             return;
         }
-        // TEXT / INTERPOLATION / COMMENT / COMPOUND_EXPRESSION are not layers.
     };
     walk(root, null);
     return tree;
 };
 
 /**
- * Mirrors `astUtils.getPidForElementId`. Returns the `data-pid` value on the
- * element identified by `${stateId}-el-${N}`, or null if missing / unknown.
- * Pid backfill (`ensurePersistentIds`) runs at project mount, so most
- * elements should have one. Elements newly typed in the editor may not have
- * one until the next reload, in which case this returns null.
+ * Mirrors `astUtils.getPidForElementId`. Returns `data-pid` for `targetId`, or null.
  */
 export const getPidForElementId = (
     code: string,
@@ -341,9 +299,7 @@ export const getPidForElementId = (
 };
 
 /**
- * Mirrors `astUtils.getElementIdForPid`. Reverse lookup: given a pid, find
- * the elementId whose AST position currently carries it. Used by LayersPanel
- * to remap selection across reorders.
+ * Mirrors `astUtils.getElementIdForPid`. Reverse lookup from `data-pid` to elementId.
  */
 export const getElementIdForPid = (
     code: string,
@@ -368,17 +324,6 @@ export const getElementIdForPid = (
     });
     return found;
 };
-
-// --- Reorder ----------------------------------------------------------
-//
-// Mirrors astUtils.moveElement. Element bounds come from `el.loc` directly:
-// Vue's parser gives us the whole-element span (open tag through close tag)
-// in one shot, which is simpler than React's parent-JSXElement lookup.
-//
-// Same indentation handling as the React side: extract source verbatim,
-// splice it out (eating leading same-line whitespace + one trailing newline),
-// reinsert at the target position with reindentJsxBlock to renormalise the
-// continuation lines to the target's indent depth.
 
 interface VueNodeBounds {
     start: number;
@@ -410,8 +355,6 @@ function findBoundsForIds(
         const start = el.loc.start.offset;
         const end = el.loc.end.offset;
         const isSelf = !!el.isSelfClosing;
-        // For non-self-closing elements, the closing `</tag>` starts
-        // `</${tag}>`.length back from the element's end offset.
         const closingStart = isSelf ? undefined : end - (`</${el.tag}>`.length);
         const bounds: VueNodeBounds = { start, end, selfClosing: isSelf, name: el.tag, closingStart };
         if (id === sourceId) source = bounds;
@@ -421,13 +364,9 @@ function findBoundsForIds(
 }
 
 /**
- * Mirrors `astUtils.moveElement`. Repositions the source element relative to
- * the target: `before`, `after`, or `inside`. Returns the new source string,
- * or null if the move can't be performed (source === target, target enclosed
- * in source for an `inside` move, parse failure, or either id missing).
- *
- * Pids in the source subtree are preserved verbatim, since moveElement is just
- * an extract-and-reinsert string operation.
+ * Mirrors `astUtils.moveElement`. Moves `sourceId` relative to `targetId`
+ * (`before`, `after`, or `inside`), preserving pids verbatim. Returns null if
+ * the move is invalid or either id is missing.
  */
 export const moveElement = (
     code: string,
@@ -440,7 +379,6 @@ export const moveElement = (
     const { source, target } = findBoundsForIds(code, stateId, sourceId, targetId);
     if (!source || !target) return null;
 
-    // Reject parent-into-child for "inside", which would orphan the subtree.
     if (source.start <= target.start && source.end >= target.end && position === 'inside') {
         return null;
     }
@@ -448,9 +386,7 @@ export const moveElement = (
     const oldIndent = getLineIndent(code, source.start);
     const sourceStr = code.substring(source.start, source.end);
 
-    // Eat leading same-line whitespace + one trailing newline so the source
-    // line doesn't turn into a blank gap after the move (mirrors React's
-    // moveElement / removeElement behaviour).
+    // Eat leading same-line whitespace and one trailing newline to avoid blank gaps.
     let removeStart = source.start;
     while (removeStart > 0 && (code[removeStart - 1] === ' ' || code[removeStart - 1] === '\t')) {
         removeStart--;
@@ -476,19 +412,13 @@ export const moveElement = (
         const childIndent = targetIndent + '  ';
         const reindented = reindentJsxBlock(sourceStr, oldIndent, childIndent);
         if (target.selfClosing) {
-            // Expand `<Foo ... />` → `<Foo ...>\n  child\n</Foo>` so the
-            // moved element has somewhere to land.
             const originalTarget = code.substring(target.start, target.end);
             const tagWithoutSelfClose = originalTarget.replace(/\s*\/\s*>$/, '>');
             const replacement = `${tagWithoutSelfClose}\n${childIndent}${reindented}\n${targetIndent}</${target.name}>`;
             edits.push({ start: target.start, end: target.end, replacement });
         } else if (target.closingStart !== undefined) {
-            // Detect the "inline-closing-tag" form, `<button>Click me</button>`,
-            // where the closing tag shares a line with content. The "insert
-            // before the closing-tag line" path would corrupt that line by
-            // walking the line indent back into the middle of the content. Fall
-            // back to splitting the line: insert `\n  ${child}\n` before
-            // `</tag>`, moving the closing tag onto its own indented line.
+            // If the closing tag shares a line with content (`<button>Click</button>`),
+            // split the line before `</tag>` instead of inserting before the line start.
             let probe = target.closingStart - 1;
             let inlineClose = false;
             while (probe > target.start && code[probe] !== '\n') {
@@ -502,8 +432,6 @@ export const moveElement = (
                     replacement: `\n${childIndent}${reindented}\n${targetIndent}`,
                 });
             } else {
-                // Closing tag on its own line. Insert just before it so the
-                // existing closing-tag indent is preserved.
                 const closingLineIndent = getLineIndent(code, target.closingStart);
                 const lineStart = target.closingStart - closingLineIndent.length;
                 edits.push({ start: lineStart, end: lineStart, replacement: `${childIndent}${reindented}\n` });
@@ -511,7 +439,6 @@ export const moveElement = (
         }
     }
 
-    // Apply right-to-left so earlier offsets stay valid.
     edits.sort((a, b) => b.start === a.start ? (b.end - b.start) - (a.end - a.start) : b.start - a.start);
     let resultCode = code;
     for (const edit of edits) {
@@ -520,19 +447,9 @@ export const moveElement = (
     return resultCode;
 };
 
-// --- Marker helpers + multi-element reorder ---------------------------
-//
-// Markers are throwaway boolean attributes (`data-mvelsrc-N="true"`,
-// `data-mveltarget="true"`) that travel with an element through structural
-// edits. moveElements iteratively shifts a marker-stamped source onto a
-// marker-stamped target, re-resolving each iteration's element ids from the
-// markers. Element-index numbering shifts after every move, while the marker
-// attribute persists. Strip all markers at the end.
-
 /**
- * Mirrors `astUtils.addMarkerToElement`. Inserts ` ${markerName}="true"`
- * right after the tag name. Returns null if the element id can't be located,
- * or the original code unchanged if the marker is already present.
+ * Mirrors `astUtils.addMarkerToElement`. Inserts ` ${markerName}="true"` right
+ * after the tag name. Returns null if not found, or `code` unchanged if already set.
  */
 export const addMarkerToElement = (
     code: string,
@@ -557,9 +474,8 @@ export const addMarkerToElement = (
 };
 
 /**
- * Mirrors `astUtils.findMarkedElementId`. Walks elements in document order
- * (same skip rule as injectElementIds) and returns the current `${stateId}-el-N`
- * id of the element carrying `markerName`, or null if not found.
+ * Mirrors `astUtils.findMarkedElementId`. Returns the current `${stateId}-el-N`
+ * id of the first element carrying `markerName`, or null.
  */
 export const findMarkedElementId = (
     code: string,
@@ -584,9 +500,8 @@ export const findMarkedElementId = (
 };
 
 /**
- * Mirrors `astUtils.removeMarker`. Strips every occurrence of the named
- * attribute from the source. Consumes one leading whitespace char so adjacent
- * attributes don't end up double-spaced.
+ * Mirrors `astUtils.removeMarker`. Strips every occurrence of `markerName`
+ * along with one leading whitespace character.
  */
 export const removeMarker = (code: string, markerName: string): string => {
     let root: RootNode;
@@ -608,10 +523,9 @@ export const removeMarker = (code: string, markerName: string): string => {
 };
 
 /**
- * Mirrors `astUtils.moveElements`: stamps sources and target with markers, then
- * iteratively calls `moveElement` (forward for `before`/`inside`, reverse for
- * `after` so sources keep relative order). Dedupes, drops descendants of other
- * sources and the target itself, and returns null if target is inside a source.
+ * Mirrors `astUtils.moveElements`: stamps sources and target with temporary
+ * markers, then moves each source iteratively (forward for `before`/`inside`,
+ * reverse for `after` to preserve relative order) and strips markers.
  */
 export const moveElements = (
     code: string,
@@ -628,8 +542,7 @@ export const moveElements = (
     const tree = getElementTree(code, stateId);
     const sourceSet = new Set(uniqueSources);
 
-    // Drop sources that are descendants of other selected sources, since the
-    // ancestor's move carries them along.
+    // Drop sources whose ancestor is also selected.
     const filtered: string[] = [];
     for (const id of uniqueSources) {
         const chain = getAncestorChain(tree, id);
@@ -639,7 +552,6 @@ export const moveElements = (
     }
     if (filtered.length === 0) return null;
 
-    // Reject if target is enclosed in any surviving source.
     const targetChain = getAncestorChain(tree, targetId);
     const targetAncestors = targetChain.slice(0, -1);
     if (filtered.some(src => targetAncestors.includes(src))) return null;
@@ -688,13 +600,9 @@ export const moveElements = (
     return { code: working, selectedIds };
 };
 
-// --- Insert / remove / extract -----------------------------------------
-
 /**
- * Mirrors `astUtils.regeneratePidsInCode`. Walks every `data-pid` attribute
- * in `code` and replaces its value with a fresh pid. Used at clipboard /
- * tray-app boundaries so a pasted subtree doesn't collide with existing
- * pids in the destination.
+ * Mirrors `astUtils.regeneratePidsInCode`. Replaces every `data-pid` value in
+ * `code` with a fresh pid.
  */
 export const regeneratePidsInCode = (code: string): string => {
     let root: RootNode;
@@ -718,7 +626,7 @@ export const regeneratePidsInCode = (code: string): string => {
 
 /**
  * Mirrors `astUtils.getElementSource`. Returns the full source span of the
- * element (open tag through close tag), or null if not found.
+ * element (open tag through close tag), or null.
  */
 export const getElementSource = (
     code: string,
@@ -732,12 +640,8 @@ export const getElementSource = (
 };
 
 /**
- * Mirrors `astUtils.changeElementTag`. Changes a plain-HTML element's tag name
- * in place (e.g. `<p>` → `<h1>`) by splicing the opening (and closing) tag-name
- * tokens. Attributes, children, `data-pid`, and formatting survive untouched.
- *
- * Only operates on lowercase tags (plain HTML); returns null for components
- * (capitalized / dotted tags) and for an invalid `newTagName`.
+ * Mirrors `astUtils.changeElementTag`. Renames a plain-HTML (lowercase) element's
+ * opening and closing tags in place. Returns null for components or invalid tag names.
  */
 export const changeElementTag = (
     code: string,
@@ -748,19 +652,16 @@ export const changeElementTag = (
     if (!/^[a-z][a-z0-9-]*$/.test(newTagName)) return null;
     if (!targetId) return null;
     return withVisitedElement<string>(code, targetId, stateId, (el) => {
-        // Tag-swap is for plain HTML only, so skip components (PascalCase / dotted).
         if (/^[A-Z]/.test(el.tag) || el.tag.includes('.')) return undefined;
 
-        // Opening tag name: no whitespace is allowed between `<` and the name.
         const openStart = el.loc.start.offset + 1;
         const openEnd = openStart + el.tag.length;
 
         let closeStart: number | undefined;
         let closeEnd: number | undefined;
         if (!el.isSelfClosing) {
-            // The closing tag is the last `</…>` run inside the element span.
-            // Resolve it robustly (HTML permits `</tag >` whitespace) by locating
-            // the final `</`, then skipping whitespace to the identifier.
+            // Locate the closing tag via the last `</` inside the element span
+            // (handles optional whitespace like `</tag >`).
             const endOff = el.loc.end.offset;
             const ltSlash = code.lastIndexOf('</', endOff);
             if (ltSlash === -1) return undefined;
@@ -771,7 +672,6 @@ export const changeElementTag = (
             closeEnd = i + el.tag.length;
         }
 
-        // Splice right-to-left so the opening offsets stay valid.
         let out = code;
         if (closeStart !== undefined && closeEnd !== undefined) {
             out = out.slice(0, closeStart) + newTagName + out.slice(closeEnd);
@@ -781,8 +681,7 @@ export const changeElementTag = (
     });
 };
 
-/** Reads a `:style` object body as `key -> value source`, or null when it is not
- *  a literal object. Mirrors the directive arm of `getStyleObjectEntries`. */
+/** Reads a `:style` object body as `key -> value source`, or null when non-literal. */
 const styleBodyEntries = (body: string): StylePropMap | null => {
     let parsed: ReturnType<typeof parseExpression>;
     try {
@@ -805,14 +704,9 @@ const styleBodyEntries = (body: string): StylePropMap | null => {
 };
 
 /**
- * Classifies one Vue prop into the framework-neutral `SnippetAttr` shape.
- *
- * The classification mirrors `getElementInfo` below, prop for prop, because
- * `matchTextStyle` compares a parsed snippet against a parsed element. Note the
- * one deliberate asymmetry with React: `boundLiteralValue` unwraps
- * `:size="'lg'"` to the string `lg`, where React reports `size={'lg'}` as an
- * expression. Each parser mirrors *its own* `getElementInfo`, and that is
- * precisely what keeps the two comparable.
+ * Classifies one Vue prop into `SnippetAttr`, matching `getElementInfo` below so
+ * `matchTextStyle` can compare parsed snippets against parsed elements.
+ * `boundLiteralValue` unwraps `:size="'lg'"` to string `'lg'`.
  */
 const classifyVueProp = (p: AttributeNode | DirectiveNode, src: string): SnippetAttr => {
     const source = src.slice(p.loc.start.offset, p.loc.end.offset);
@@ -836,7 +730,6 @@ const classifyVueProp = (p: AttributeNode | DirectiveNode, src: string): Snippet
     }
     const d = p as DirectiveNode;
     const bound = bindArgName(d) !== null;
-    // `v-bind="attrs"` names no fixed prop, so it can never belong to a scale.
     const kind: SnippetAttr['kind'] = bound
         ? 'prop'
         : d.name === 'bind' && !d.arg
@@ -866,14 +759,11 @@ const classifyVueProp = (p: AttributeNode | DirectiveNode, src: string): Snippet
     };
 };
 
-/** Snippets are stable strings and the panel re-reads them on every render, so
- *  the parse is memoised by content. */
 const vueSnippetOpeningCache = new Map<string, SnippetOpening | null>();
 
 /**
- * Parse a text-style snippet's root opening element (Vue counterpart to
- * `astUtils.parseSnippetOpening`). Keys `name` by normalised prop name so
- * `:size`/`size` both read `size` and `:class` reads `class`.
+ * Parses a text-style snippet's root opening element (Vue counterpart to
+ * `astUtils.parseSnippetOpening`). Keys `name` by normalized prop name.
  */
 export const parseVueSnippetOpening = (snippet: string): SnippetOpening | null => {
     const cached = vueSnippetOpeningCache.get(snippet);
@@ -900,12 +790,9 @@ export const parseVueSnippetOpening = (snippet: string): SnippetOpening | null =
 };
 
 /**
- * Mirrors `astUtils.applyTextStyle` — see that function for why this merges into
- * the element's attributes rather than replacing them, what `governance` decides,
- * and when it declines. The Vue-specific halves: the class list is `class`, and a
- * `:class` binding is an expression, so it declines the same way a React
- * `className={cn(…)}` does; inline style is edited through `:style`, so a static
- * `style="…"` string declines for the same reason a bound class list does.
+ * Mirrors `astUtils.applyTextStyle`. Merges governed class tokens (`class`),
+ * inline styles (`:style`), and style props into the element; declines when
+ * `:class` is dynamic or when inline style is a static `style="..."` string.
  */
 export const applyTextStyle = (
     code: string,
@@ -940,8 +827,7 @@ export const applyTextStyle = (
             if (isClassAttr(name)) {
                 classSeen = true;
                 if (snippetTokens.length === 0) continue;
-                // `:class` / `v-bind:class` is computed at runtime; there is no
-                // token list to edit.
+                // Dynamic `:class` / `v-bind:class` has no static token list to edit.
                 if (p.type !== NodeTypes.ATTRIBUTE) return undefined;
                 const attr = p as AttributeNode;
                 const merged = mergeStyleClassList(
@@ -952,9 +838,6 @@ export const applyTextStyle = (
                 edits.push({ start, end, text: `${attr.name}="${escapeAttrValue(merged)}"` });
                 continue;
             }
-            // Inline style is a bag, so it merges per property rather than being
-            // replaced whole: the padding and border-radius the panel's own CSS
-            // editors wrote live in here too.
             if (isStyleAttr(name)) {
                 styleSeen = true;
                 if (!snippetHasStyle) continue;
@@ -970,8 +853,7 @@ export const applyTextStyle = (
                 edits.push({ start, end, text: `:style="${escapeAttrValue(`{ ${body} }`)}"` });
                 continue;
             }
-            // The outgoing style's own props, and only those. Everything else —
-            // `@click`, `v-if`, `data-pid`, `data-transition` — is left alone.
+            // Strip only governed style props; leave `@click`, `v-if`, `data-pid`, etc. intact.
             if (governance.propNames.has(name)) {
                 let ws = start;
                 while (ws > 0 && /\s/.test(code[ws - 1])) ws--;
@@ -979,11 +861,8 @@ export const applyTextStyle = (
             }
         }
 
-        // The incoming style's attributes go in last, just before the closing
-        // `>`, because Vue's attribute merge is last-wins: inserted after the tag
-        // name they would sit before an existing `v-bind="attrs"`, which would
-        // then override the style the user just picked. `updateElementProp`
-        // anchors here for the same reason.
+        // Insert new attributes just before `>` / `/>` because Vue attribute merging
+        // is last-wins (must sit after any existing `v-bind="attrs"`).
         const inserted = [
             ...(classSeen || snippetTokens.length === 0
                 ? []
@@ -999,8 +878,6 @@ export const applyTextStyle = (
                   ]),
             ...snippetAttrs.map(a => a.source),
         ];
-        // The rename is its own edit now that the insert has moved away from the
-        // tag name.
         if (nextTag !== currentTag) {
             const tagStart = el.loc.start.offset + 1;
             edits.push({
@@ -1014,7 +891,6 @@ export const applyTextStyle = (
             let insertPos = tagEnd - 1;
             if (el.isSelfClosing && code[insertPos - 1] === '/') insertPos--;
             const lead = /\s/.test(code[insertPos - 1]) ? '' : ' ';
-            // Vue convention puts a space before `/>`.
             const trail = el.isSelfClosing ? ' ' : '';
             edits.push({
                 start: insertPos,
@@ -1024,7 +900,6 @@ export const applyTextStyle = (
         }
 
         if (!el.isSelfClosing && nextTag !== currentTag) {
-            // Same robust closing-tag resolution as `changeElementTag`.
             const endOff = el.loc.end.offset;
             const ltSlash = code.lastIndexOf('</', endOff);
             if (ltSlash === -1) return undefined;
@@ -1034,7 +909,6 @@ export const applyTextStyle = (
             edits.push({ start: i, end: i + currentTag.length, text: nextTag });
         }
 
-        // Apply right-to-left so earlier offsets stay valid.
         let out = code;
         for (const e of edits.slice().sort((a, b) => b.start - a.start)) {
             out = out.slice(0, e.start) + e.text + out.slice(e.end);
@@ -1044,9 +918,8 @@ export const applyTextStyle = (
 };
 
 /**
- * Mirrors `astUtils.removeElement`. Splices out the targeted element plus
- * one leading run of same-line whitespace and one trailing newline so the
- * source line doesn't become a blank gap.
+ * Mirrors `astUtils.removeElement`. Splices out the element plus leading
+ * same-line whitespace and one trailing newline.
  */
 export const removeElement = (
     code: string,
@@ -1069,9 +942,8 @@ export const removeElement = (
 };
 
 /**
- * Mirrors `astUtils.removeElements`. Iterates source ids in descending
- * document order so each remaining id stays valid (removing index N only
- * shifts indices > N, which we've already processed).
+ * Mirrors `astUtils.removeElements`. Removes ids in descending document order
+ * so remaining indices stay valid.
  */
 export const removeElements = (
     code: string,
@@ -1098,10 +970,8 @@ const wrapDocOrderIdx = (id: string): number => {
 };
 
 /**
- * Vue mirror of `astUtils.wrapSiblingsInContainer`. Same marker-based move
- * pattern, Vue parser. `wrapperOpen`/`wrapperClose` use Vue template syntax
- * (`<div :style="{ display: 'flex', gap: '8px' }">` / `</div>`). Selected nodes
- * are moved into the wrapper (pids preserved); the wrapper gets a fresh pid.
+ * Mirrors `astUtils.wrapSiblingsInContainer`. Moves selected sibling nodes into
+ * `wrapperOpen`/`wrapperClose` (preserving pids) and assigns the wrapper a fresh pid.
  */
 export const wrapSiblingsInContainer = (
     code: string,
@@ -1168,8 +1038,8 @@ export const wrapSiblingsInContainer = (
 };
 
 /**
- * Vue mirror of `astUtils.unwrapContainer`. Lifts the container's direct
- * children into its parent at its position, then removes the empty container.
+ * Mirrors `astUtils.unwrapContainer`. Lifts direct children into the container's
+ * parent at its position, then removes the empty container.
  */
 export const unwrapContainer = (
     code: string,
@@ -1232,9 +1102,6 @@ export const unwrapContainer = (
     return { code: working, childElementIds };
 };
 
-// Same inline-closing-tag detection used by moveElement. Returns true if the
-// closing tag of `el` shares its line with the element's content (e.g.,
-// `<button>Click me</button>`).
 function hasInlineClose(code: string, el: ElementNode): boolean {
     if (el.isSelfClosing) return false;
     const closingStart = el.loc.end.offset - (`</${el.tag}>`.length);
@@ -1247,13 +1114,8 @@ function hasInlineClose(code: string, el: ElementNode): boolean {
 }
 
 /**
- * Mirrors `astUtils.insertChildElement`. Inserts `snippet` as the last child
- * of the target element. Self-closing targets are expanded to an open/close
- * pair to host the snippet. Returns null if the target isn't found.
- *
- * Pids on the inbound snippet are regenerated (clipboard / cross-frame
- * boundary) and any `data-transition` carrier attribute is stripped — same
- * cleanup the React side does.
+ * Mirrors `astUtils.insertChildElement`. Inserts `snippet` as the last child of
+ * `targetId` (expanding self-closing tags), regenerating pids and stripping `data-transition`.
  */
 export const insertChildElement = (
     code: string,
@@ -1269,7 +1131,6 @@ export const insertChildElement = (
         const targetIndent = getLineIndent(code, el.loc.start.offset);
         const childIndent = targetIndent + '  ';
         if (el.isSelfClosing) {
-            // Expand `<Foo />` → `<Foo>\n  snippet\n</Foo>`.
             const openText = code.substring(el.loc.start.offset, el.loc.end.offset);
             const tag = openText.replace(/\s*\/\s*>$/, '>');
             const replacement = `${tag}\n${childIndent}${snippet}\n${targetIndent}</${el.tag}>`;
@@ -1278,14 +1139,11 @@ export const insertChildElement = (
         }
         const closingStart = el.loc.end.offset - (`</${el.tag}>`.length);
         if (hasInlineClose(code, el)) {
-            // `<button>Text</button>`: insert `\n  snippet\n` before
-            // `</button>` and re-indent the closing tag.
             updated = code.substring(0, closingStart)
                 + `\n${childIndent}${snippet}\n${targetIndent}`
                 + code.substring(closingStart);
             return true;
         }
-        // Closing tag on its own line: insert before that line.
         const closingLineIndent = getLineIndent(code, closingStart);
         const lineStart = closingStart - closingLineIndent.length;
         updated = code.substring(0, lineStart) + `${childIndent}${snippet}\n` + code.substring(lineStart);
@@ -1296,11 +1154,8 @@ export const insertChildElement = (
 };
 
 /**
- * Mirrors `astUtils.insertSnippetAtPosition`. Inserts `snippet` as a sibling
- * (`before` / `after`) or child (`inside`) of the target. Self-closing
- * targets are expanded for `inside` insertions. `preservePids` keeps the
- * snippet's existing pids (used for a cross-frame move so comments + selection
- * remap stay valid); default false re-mints pids at the boundary.
+ * Mirrors `astUtils.insertSnippetAtPosition`. Inserts `snippet` `before`, `after`,
+ * or `inside` `targetId`. Set `preservePids: true` for cross-frame moves.
  */
 export const insertSnippetAtPosition = (
     code: string,
@@ -1330,7 +1185,6 @@ export const insertSnippetAtPosition = (
                 + code.substring(el.loc.end.offset);
             return true;
         }
-        // inside
         if (el.isSelfClosing) {
             const openText = code.substring(el.loc.start.offset, el.loc.end.offset);
             const tag = openText.replace(/\s*\/\s*>$/, '>');
@@ -1355,10 +1209,8 @@ export const insertSnippetAtPosition = (
 };
 
 /**
- * Mirrors `astUtils.prepareFreshFrameCode`. Used when a snippet replaces a
- * frame's entire content (palette tile dropped onto an empty state, paste-
- * into-empty). Re-mints pids (unless `preservePids`), strips data-transition
- * markers, then runs ensurePersistentIds to fill in any missing pids.
+ * Mirrors `astUtils.prepareFreshFrameCode`. Re-mints pids (unless `preservePids`),
+ * strips `data-transition`, and backfills any missing pids.
  */
 export const prepareFreshFrameCode = (
     snippet: string,
@@ -1371,12 +1223,8 @@ export const prepareFreshFrameCode = (
 };
 
 /**
- * Mirrors `astUtils.insertSnippetsAtPosition`. Inserts multiple snippets at a
- * single drop slot, preserving their input order. The target is tracked by
- * pid across iterations because `before` inserts shift element-index counts;
- * pid lookups rebind to the post-shift element each pass. `after` iterates in
- * reverse so each snippet lands directly adjacent to the target while the
- * resulting sequence stays in original order.
+ * Mirrors `astUtils.insertSnippetsAtPosition`. Tracks target by pid across
+ * iterations (iterating in reverse for `after` to preserve input order).
  */
 export const insertSnippetsAtPosition = (
     code: string,
@@ -1402,11 +1250,7 @@ export const insertSnippetsAtPosition = (
 };
 
 /**
- * Mirrors `astUtils.filterToTopmost`. Returns the topmost selection: ids in
- * `sourceIds` that don't have an ancestor also in `sourceIds`. Used by copy
- * (don't copy a child if its ancestor is also selected, because the ancestor's
- * subtree already contains it) and other multi-element flows that need a
- * "minimum covering set."
+ * Mirrors `astUtils.filterToTopmost`. Drops ids whose ancestor is also in `sourceIds`.
  */
 export const filterToTopmost = (
     code: string,
@@ -1423,15 +1267,6 @@ export const filterToTopmost = (
     });
 };
 
-// --- Inline text editing -----------------------------------------------
-//
-// Two surfaces:
-//   1. getElementText / updateElementText — single-text-child shortcut for
-//      the simple double-click flow (`<button>Click me</button>`).
-//   2. findTextOccurrencesInSubtree / updateTextOccurrence — multi-occurrence
-//      walker for elements whose subtree mixes text + nested elements +
-//      directive expressions with embedded string literals.
-
 export interface TextChildInfo {
     text: string;
     start: number;
@@ -1439,10 +1274,8 @@ export interface TextChildInfo {
 }
 
 /**
- * Mirrors `astUtils.getElementText`. Returns the text + range when all
- * children of the targeted element are TextNodes (no interpolation, no
- * nested elements, no `v-if` / `v-for` blocks). Returns null otherwise so
- * the caller can fall back to the multi-occurrence editor.
+ * Mirrors `astUtils.getElementText`. Returns text and source range when all
+ * children are `TextNode`s; returns null otherwise.
  */
 export const getElementText = (
     code: string,
@@ -1464,9 +1297,7 @@ export const getElementText = (
 
 /**
  * Mirrors `astUtils.updateElementText`. Replaces the text-children span with
- * `newText`. Refuses text containing `<` (would parse as a new tag) or `{`
- * (Vue's `{{ }}` interpolation delimiter). Returns null on those cases or
- * when the element doesn't qualify for single-text editing.
+ * `newText`; returns null if `newText` contains `<`, `{`, or `}`.
  */
 export const updateElementText = (
     code: string,
@@ -1490,10 +1321,6 @@ export interface TextOccurrence {
     sourceOrder: number;
 }
 
-// Walk a Babel-parsed expression tree, calling `visit` on every StringLiteral
-// node we find. Recursive descent over the nodes we care about (object/array
-// literals, calls, members, conditionals); skips identifiers + binary ops where
-// no string literal can hide. Good enough for typical `:items="[{ ... }]"` use.
 function walkBabelStringLiterals(
     node: unknown,
     visit: (n: { start: number; end: number; value: string; extra?: { raw?: string } }) => void,
@@ -1513,15 +1340,8 @@ function walkBabelStringLiterals(
 }
 
 /**
- * Mirrors `astUtils.findTextOccurrencesInSubtree`. Walks the AST subtree
- * rooted at `rootElementId` and returns every user-editable string in source
- * order:
- *   - `jsxText` — TextNode children (whitespace-only runs collapsed, leading/
- *     trailing whitespace-around-newlines trimmed to match Vue's render)
- *   - `attrString` — quoted AttributeNode values (`class="foo"`, `placeholder="..."`)
- *   - `objectPropString` — string literals inside DirectiveNode expression
- *     bodies (e.g., `:items="[{ title: 'Placed' }]"`), parsed via
- *     @babel/parser parseExpression
+ * Mirrors `astUtils.findTextOccurrencesInSubtree`. Returns user-editable text
+ * occurrences (`jsxText`, `attrString`, `objectPropString`) in source order.
  */
 export const findTextOccurrencesInSubtree = (
     code: string,
@@ -1535,8 +1355,6 @@ export const findTextOccurrencesInSubtree = (
         return [];
     }
 
-    // Locate the subtree root by walking in the same document order as
-    // injectElementIds so the `${stateId}-el-N` indexing matches.
     let elementIndex = 0;
     let rootEl: ElementNode | null = null;
     walkElements(root, (el) => {
@@ -1551,18 +1369,11 @@ export const findTextOccurrencesInSubtree = (
 
     const occurrences: Array<Omit<TextOccurrence, 'sourceOrder'>> = [];
 
-    // Recursive descent on the subtree's template children. Visit text + every
-    // attribute (static + directive) on every contained element.
     const visitTemplateChild = (node: TemplateChildNode): void => {
         if (node.type === NodeTypes.TEXT) {
-            // `content` is decoded (`&amp;` → `&`) while `loc` spans the raw
-            // source. Mixing them truncates the replacement span mid-entity.
-            // Expose the decoded text (callers match it against rendered DOM
-            // text) but anchor start/end in raw source. Mirrors
-            // astUtils.findTextOccurrencesInSubtree.
+            // Expose decoded text for DOM matching, but anchor start/end in raw
+            // source so HTML entities (`&amp;`) aren't truncated mid-entity.
             const decoded = node.content ?? '';
-            // Same trimming as React: collapse "leading whitespace+newline+more
-            // whitespace" and the trailing equivalent. Skip pure-whitespace.
             const trimmed = decoded.replace(/^[ \t]*\n\s*/, '').replace(/\s*\n[ \t]*$/, '');
             if (trimmed.length === 0) return;
             if (!/\S/.test(trimmed)) return;
@@ -1590,22 +1401,16 @@ export const findTextOccurrencesInSubtree = (
             for (const c of node.children) visitTemplateChild(c);
             return;
         }
-        // INTERPOLATION, COMMENT, COMPOUND_EXPRESSION and TEXT_CALL hold no
-        // editable text we want to surface.
     };
 
     const visitProp = (prop: AttributeNode | DirectiveNode): void => {
         if (prop.type === NodeTypes.ATTRIBUTE) {
-            // Skip our own plumbing attributes, which are not user-editable.
             if (prop.name === 'data-element-id' || prop.name === 'data-pid') return;
             const v = prop.value;
             if (!v) return;
-            // value.loc covers the literal including quotes; strip the quote
-            // chars from the range so the editable span is just the content.
+            // `value.loc` is quote-inclusive; strip quotes so the span covers content only.
             const valStart = v.loc.start.offset;
             const valEnd = v.loc.end.offset;
-            // Quote detection: peek at the source. If quoted, the content range
-            // is [valStart+1, valEnd-1].
             const firstChar = code[valStart];
             const isQuoted = firstChar === '"' || firstChar === "'";
             const start = isQuoted ? valStart + 1 : valStart;
@@ -1614,7 +1419,6 @@ export const findTextOccurrencesInSubtree = (
             occurrences.push({ text: v.content, start, end, kind: 'attrString' });
             return;
         }
-        // DirectiveNode: parse the expression body for embedded string literals.
         if (!prop.exp || prop.exp.type !== NodeTypes.SIMPLE_EXPRESSION) return;
         const body = prop.exp.content;
         const bodyStart = prop.exp.loc.start.offset;
@@ -1625,10 +1429,6 @@ export const findTextOccurrencesInSubtree = (
             return;
         }
         walkBabelStringLiterals(parsed, (sl) => {
-            // sl.start/end are quote-inclusive (Babel convention). Strip the
-            // surrounding quote chars to get the editable content range.
-            // Reject single-quoted literals since updateTextOccurrence emits
-            // double-quoted replacements; mixing would corrupt the body.
             const rawQuote = sl.extra?.raw?.[0];
             if (rawQuote !== '"' && rawQuote !== "'") return;
             const start = bodyStart + sl.start + 1;
@@ -1638,24 +1438,14 @@ export const findTextOccurrencesInSubtree = (
     };
 
     visitTemplateChild(rootEl as ElementNode);
-    // Subtree-bound check: every collected occurrence's range must lie inside
-    // the root element. (visitTemplateChild already only walks the rootEl
-    // subtree, so this is belt-and-braces against any future bug.)
     const inSubtree = occurrences.filter(o => o.start >= rootStart && o.end <= rootEnd);
     inSubtree.sort((a, b) => a.start - b.start);
     return inSubtree.map((o, i) => ({ ...o, sourceOrder: i }));
 };
 
 /**
- * Mirrors `astUtils.updateTextOccurrence`. Replaces a single occurrence by
- * source range. Validates per kind:
- *   - jsxText: refuse `<`, `>`, `{`, `}` (would parse as tag / interpolation)
- *   - attrString / objectPropString: refuse newlines; escape backslash + `"`
- *
- * This implementation is byte-identical to the React side because the
- * validation rules are the same: Vue's text parsing uses the same delimiters
- * (`<`, `{{`). It is kept as a separate export so consumers can dispatch by
- * framework without an extra branch.
+ * Mirrors `astUtils.updateTextOccurrence`. Replaces one occurrence by source
+ * range, rejecting tag/interpolation delimiters in `jsxText` and newlines in strings.
  */
 export const updateTextOccurrence = (
     code: string,
@@ -1685,26 +1475,13 @@ function applyEdits(code: string, edits: Edit[]): string {
     return out;
 }
 
-// --- Element introspection / mutation by `data-element-id` ---------------
-//
-// `injectElementIds` stamps `${stateId}-el-${i}` onto each visited element in
-// document order, skipping <template> wrappers. The functions below walk the
-// AST in the same order and use the same skip rule, so an `id-of-N` indexed
-// here matches the `id-of-N` rendered into the iframe DOM.
-
 export interface ExtractedProps {
     [key: string]: {
         value: unknown;
         type: 'string' | 'number' | 'boolean' | 'expression';
         start: number;
         end: number;
-        /**
-         * True when the author wrote this as a `v-bind` (`:size="'lg'"`) rather
-         * than a static attribute (`size="lg"`). The key is the same either way,
-         * because the Properties panel knows a prop by its plain name and the
-         * design system declares `size` rather than `:size`. This flag tells a
-         * write which syntactic slot to go back into.
-         */
+        /** True when written as `v-bind` (`:size="'lg'"`) rather than a static attribute. */
         bound?: boolean;
     };
 }
@@ -1716,10 +1493,8 @@ export interface ElementInfo {
     end: number;
 }
 
-// Where the opening tag of a Vue element ends in source. Self-closing elements
-// (parser flag) end at el.loc.end.offset; regular elements need a forward scan
-// from after the last prop for the first `>`. (Vue's parser doesn't expose
-// innerLoc reliably from a bare parse(), so we can't use that.)
+// Forward-scan for the opening tag's `>` after the last prop (`@vue/compiler-dom`'s
+// bare `parse()` doesn't expose `innerLoc` reliably).
 function openingTagEnd(code: string, el: ElementNode): number {
     if (el.isSelfClosing) return el.loc.end.offset;
     let scanFrom = el.loc.start.offset + 1 + el.tag.length;
@@ -1733,13 +1508,7 @@ function openingTagEnd(code: string, el: ElementNode): number {
 const kebabToCamel = (s: string): string =>
     s.replace(/-([a-z])/g, (_m, c: string) => c.toUpperCase());
 
-/**
- * The prop name a `v-bind` binds, or null if this prop isn't one.
- *
- * `:size` / `v-bind:size` → `"size"`. A dynamic argument (`:[key]="v"`) and an
- * arg-less spread (`v-bind="attrs"`) both return null: neither names a fixed
- * prop, so neither can be keyed by one.
- */
+/** Returns the static `v-bind` argument name (`:size` -> `"size"`), or null. */
 function bindArgName(p: AttributeNode | DirectiveNode | { type: number; name: string }): string | null {
     if (p.type !== NodeTypes.DIRECTIVE) return null;
     const d = p as DirectiveNode;
@@ -1750,14 +1519,8 @@ function bindArgName(p: AttributeNode | DirectiveNode | { type: number; name: st
 }
 
 /**
- * A `v-bind` body that is a bare JS literal, read as its value. Mirrors how
- * React's `getElementInfo` sub-cases a `JSXExpressionContainer` into
- * number / boolean / raw expression, so a Vue project's Properties panel shows
- * the same thing a React one does for the same authored value.
- *
- * Anything that isn't a literal (an identifier, a call, a ternary, an object)
- * returns null and stays an opaque `expression`, so the panel never offers to
- * overwrite logic it can't read.
+ * Unwraps a `v-bind` body that is a bare JS literal (string, number, boolean),
+ * or returns null for non-literal expressions.
  */
 function boundLiteralValue(
     body: string,
@@ -1773,7 +1536,7 @@ function boundLiteralValue(
     if (parsed.type === 'StringLiteral') return { value: parsed.value, type: 'string' };
     if (parsed.type === 'NumericLiteral') return { value: parsed.value, type: 'number' };
     if (parsed.type === 'BooleanLiteral') return { value: parsed.value, type: 'boolean' };
-    // `-1` parses as a unary expression, not a NumericLiteral.
+    // `-1` parses as a UnaryExpression rather than a NumericLiteral.
     if (
         parsed.type === 'UnaryExpression' &&
         (parsed.operator === '-' || parsed.operator === '+') &&
@@ -1785,11 +1548,7 @@ function boundLiteralValue(
     return null;
 }
 
-// Display name for a prop (the key the Properties panel looks up).
-// Static `v-bind` arguments key by camelCased name (`:size` and `size` → `size`,
-// `:my-prop` → `myProp`); `getElementInfo` still records `bound` so writes
-// target the original syntax. Directives (`@click`, `v-if`, `v-bind="attrs"`)
-// and plain HTML attributes keep their raw names.
+// Keys static `v-bind` arguments by camelCase name; keeps raw names for other directives and attributes.
 function propDisplayName(p: AttributeNode | { type: number; name: string; rawName?: string }): string {
     const arg = bindArgName(p);
     if (arg !== null) return kebabToCamel(arg);
@@ -1807,7 +1566,6 @@ function withVisitedElement<T>(
     try {
         root = parse(code);
     } catch {
-        // Parse errors are surfaced by `useStateSourceValidation`, not here.
         return null;
     }
     let elementIndex = 0;
@@ -1824,10 +1582,7 @@ function withVisitedElement<T>(
 }
 
 /**
- * Mirrors `astUtils.getElementInfo`. Returns the targeted element's name plus
- * a flat `{propName: {value, type, start, end}}` map. Prop names preserve the
- * directive form the user wrote (`:foo`, `@click`, `v-if`) so writing back
- * via `updateElementProp` lands in the same syntactic slot.
+ * Mirrors `astUtils.getElementInfo`. Returns the element's tag name and prop map.
  */
 export const getElementInfo = (
     code: string,
@@ -1839,15 +1594,11 @@ export const getElementInfo = (
         const props: ExtractedProps = {};
         for (const p of el.props) {
             const displayName = propDisplayName(p);
-            // `class="a" :class="b"` collapses two props onto one key now that
-            // bindings are keyed by their argument. Vue merges both at runtime.
-            // We report the bound one, because its value is not predictable
-            // from source and every write path has to refuse to clobber it.
+            // If both static (`class`) and bound (`:class`) exist, keep the bound
+            // entry so write paths refuse to overwrite runtime-merged bindings.
             if (props[displayName]?.bound && bindArgName(p) === null) continue;
             if (p.type === NodeTypes.ATTRIBUTE) {
                 if (p.value) {
-                    // value.loc covers the literal including its surrounding
-                    // quotes, matching React's StringLiteral start/end.
                     props[displayName] = {
                         value: p.value.content,
                         type: 'string',
@@ -1855,7 +1606,6 @@ export const getElementInfo = (
                         end: p.value.loc.end.offset,
                     };
                 } else {
-                    // HTML boolean shorthand like `<input disabled>`.
                     props[displayName] = {
                         value: true,
                         type: 'boolean',
@@ -1866,13 +1616,8 @@ export const getElementInfo = (
             } else if (p.type === NodeTypes.DIRECTIVE) {
                 const bound = bindArgName(p) !== null;
                 if (p.exp && p.exp.type === NodeTypes.SIMPLE_EXPRESSION) {
-                    // Classify a literal binding by what it holds, the way
-                    // React reads inside a JSXExpressionContainer: `:size="'lg'"`
-                    // is the string "lg" rather than an opaque expression.
-                    // Without this the panel renders `'lg'`, quotes included,
-                    // into a text field and writes the quotes back on the next
-                    // edit. Offsets stay the whole expression body either way,
-                    // so a write replaces the literal wholesale.
+                    // Unwrap literal bindings (`:size="'lg'"` -> string `'lg'`); offsets
+                    // still cover the full expression body so writes replace it cleanly.
                     const literal = boundLiteralValue(p.exp.content);
                     props[displayName] = {
                         value: literal ? literal.value : p.exp.content,
@@ -1882,7 +1627,6 @@ export const getElementInfo = (
                         bound,
                     };
                 } else {
-                    // Directive without expression (e.g., `v-else`, `v-pre`).
                     props[displayName] = {
                         value: true,
                         type: 'boolean',
@@ -1906,9 +1650,6 @@ function escapeAttrValue(s: string): string {
     return String(s).replace(/"/g, '&quot;');
 }
 
-// Build a quoted Vue attribute literal: `"foo"` for `class="foo"` /
-// `:foo="bar"` / `@click="go"`. Used for fresh inserts and for replacing the
-// full quoted slot of an AttributeNode.
 function formatQuotedLiteral(
     newValue: unknown,
     valueType: 'string' | 'number' | 'boolean' | 'expression',
@@ -1917,15 +1658,9 @@ function formatQuotedLiteral(
     return `"${escapeAttrValue(String(newValue))}"`;
 }
 
-// Build an unquoted expression body for replacing the inside of an existing
-// directive's quoted slot. The surrounding quotes are still in the source;
-// `exp.loc` covers only the expression text (e.g., `bar` in `:foo="bar"`).
-//
-// A string has to arrive as a quoted JS string literal. The body is JavaScript,
-// so writing `large` into `:size="…"` doesn't set the prop to "large". It reads
-// a binding called `large` that doesn't exist, and the component gets
-// undefined. Single quotes, because the body already sits inside the
-// attribute's double ones.
+// Formats an unquoted JS expression body for a directive (`exp.loc` excludes the
+// surrounding attribute double quotes). Strings are single-quoted JS literals so
+// they aren't evaluated as identifiers.
 function formatExpressionBody(
     newValue: unknown,
     valueType: 'string' | 'number' | 'boolean' | 'expression',
@@ -1940,10 +1675,7 @@ function formatExpressionBody(
 
 type FoundProp = AttributeNode | { type: number; name: string; rawName?: string; loc: { start: { offset: number }; end: { offset: number } }; value?: { loc: { start: { offset: number }; end: { offset: number } } }; exp?: { loc: { start: { offset: number }; end: { offset: number } } } };
 
-// Resolve a plain prop name to whichever slot holds it: `size="lg"` or
-// `:size="'lg'"`. A bound match wins over a static one, matching what
-// `getElementInfo` reported, so a write never edits the attribute the panel
-// wasn't showing.
+// Bound match wins over static match, matching `getElementInfo`.
 function findPropByName(el: ElementNode, propName: string): FoundProp | null {
     let staticMatch: FoundProp | null = null;
     for (const p of el.props) {
@@ -1955,14 +1687,9 @@ function findPropByName(el: ElementNode, propName: string): FoundProp | null {
 }
 
 /**
- * Mirrors `astUtils.updateElementProp`. Returns the updated source, or null if
- * nothing changed (including the null-clear case when the attribute wasn't
- * present). Same offset-splice approach as the React version: the AST is
- * never re-emitted, so user formatting survives.
- *
- * `propName === 'children'` rewrites the text between the opening and closing
- * tags (Vue's analog of JSX's `children` prop). Self-closing elements expand
- * to opening+closing form to host the new children.
+ * Mirrors `astUtils.updateElementProp`. Splices the prop update in place without
+ * re-emitting the AST. `propName === 'children'` rewrites the inner text (expanding
+ * self-closing elements). Returns null if nothing changed.
  */
 export const updateElementProp = (
     code: string,
@@ -1979,7 +1706,6 @@ export const updateElementProp = (
             const elEnd = el.loc.end.offset;
             const newChildren = String(newValue);
             if (el.isSelfClosing) {
-                // Expand `<Foo ... />` → `<Foo ...>${newChildren}</Foo>`.
                 const openingText = code.substring(el.loc.start.offset, elEnd);
                 const rebuiltOpen = openingText.replace(/\s*\/\s*>$/, '>');
                 updated = code.substring(0, el.loc.start.offset)
@@ -1988,7 +1714,6 @@ export const updateElementProp = (
                     + `</${el.tag}>`
                     + code.substring(elEnd);
             } else {
-                // Replace everything between `>` and `</tag>`.
                 const closingTagStart = elEnd - (`</${el.tag}>`.length);
                 updated = code.substring(0, openEnd)
                     + newChildren
@@ -2000,7 +1725,6 @@ export const updateElementProp = (
         const found = findPropByName(el, propName);
         if (found) {
             if (newValue === null) {
-                // Remove. Consume one leading whitespace so the tag stays tidy.
                 let propStart = found.loc.start.offset;
                 const propEnd = found.loc.end.offset;
                 if (propStart > 0 && /\s/.test(code[propStart - 1])) propStart--;
@@ -2009,8 +1733,7 @@ export const updateElementProp = (
             }
 
             if (valueType === 'boolean' && (newValue === false || newValue === 'false')) {
-                // Boolean false → drop the attribute entirely (Vue/HTML have
-                // no expressive way to say "absent").
+                // Drop boolean-false attributes (HTML/Vue absent-means-false).
                 let propStart = found.loc.start.offset;
                 const propEnd = found.loc.end.offset;
                 if (propStart > 0 && /\s/.test(code[propStart - 1])) propStart--;
@@ -2018,22 +1741,9 @@ export const updateElementProp = (
                 return true;
             }
 
-            // Replace the value span.
-            // - AttributeNode value.loc covers the literal with its surrounding
-            //   quotes, so replace the whole quoted slot.
-            // - DirectiveNode exp.loc covers only the expression body inside
-            //   the existing quotes, so replace just the body and keep the
-            //   quotes.
-            // - Boolean shorthand (no value, no exp): append `=${quoted}`
-            //   after the name.
             if (found.type === NodeTypes.ATTRIBUTE && found.value) {
-                // A static attribute can only hold a string. Asked to write a
-                // number, a boolean or an expression, keeping that form would
-                // set the prop to the text "3", and for a component prop
-                // declared Number or Boolean Vue does not coerce it back, so
-                // the value silently ends up the wrong type. Promote the
-                // attribute to a binding, the only form that can hold what we
-                // were asked to write.
+                // Promote static attribute to `:prop` when writing non-string values
+                // so Vue receives the typed JS value instead of a string.
                 if (valueType !== 'string') {
                     const boundName = `:${(found as AttributeNode).name}`;
                     const body = formatExpressionBody(newValue, valueType);
@@ -2055,7 +1765,6 @@ export const updateElementProp = (
                     + code.substring(found.exp.loc.end.offset);
                 return true;
             }
-            // Shorthand: append `=${quoted}` right after the prop name span.
             const newLiteral = formatQuotedLiteral(newValue, valueType);
             updated = code.substring(0, found.loc.end.offset)
                 + `=${newLiteral}`
@@ -2063,30 +1772,16 @@ export const updateElementProp = (
             return true;
         }
 
-        // Prop not present. Null-clear is a no-op.
         if (newValue === null) return true;
-        // A boolean false has no attribute form, since absent means false, so
-        // there is nothing to insert. (The found-branch above removes for the
-        // same reason.)
         if (valueType === 'boolean' && (newValue === false || newValue === 'false')) return true;
         const insertAt = openingTagEnd(code, el);
-        // Step back past the closing `>` (and possibly `/`) so we land just
-        // before it: `<Foo|>` or `<Foo |/>`.
         let insertPos = insertAt - 1;
         if (el.isSelfClosing && code[insertPos - 1] === '/') insertPos--;
-        // Leading separator: skip if the char before our insert point is
-        // already whitespace.
         const before = code[insertPos - 1];
         const leadingWs = before === ' ' || before === '\t' || before === '\n';
         const lead = leadingWs ? '' : ' ';
-        // Self-closing tags always want a space between the last prop and
-        // `/>` (Vue convention `<Foo bar="x" />`). Non-self-closing tags do
-        // not: the `>` sits flush against the prop.
         const trail = el.isSelfClosing ? ' ' : '';
-        // Only a string can be written as a static attribute. Everything else
-        // inserts as a binding, for the same reason the promotion above exists:
-        // `count="3"` hands a component the string "3". React's equivalent
-        // writes `count={3}`; `:count="3"` is the Vue spelling of that.
+        // Non-string values insert as `:prop` bindings so Vue receives typed JS values.
         const [attrName, newLiteral] = valueType === 'string'
             ? [propName, formatQuotedLiteral(newValue, valueType)]
             : [`:${propName}`, `"${formatExpressionBody(newValue, valueType)}"`];
@@ -2097,12 +1792,6 @@ export const updateElementProp = (
     });
     return updated;
 };
-
-// --- Inline-style read / write -----------------------------------------
-// Supports both `:style="{ ... }"` object literals and static `style="..."`
-// CSS strings (via `cssDeclarations.ts`), emitting camelCase keys so the
-// Properties panel consumes both identically. Elements carrying both forms
-// stay unreadable since Vue merges them at runtime.
 
 function findStyleDirective(el: ElementNode): DirectiveNode | null {
     for (const p of el.props) {
@@ -2125,8 +1814,7 @@ function findStaticStyleAttr(el: ElementNode): AttributeNode | null {
 /**
  * Mirrors `astUtils.getStyleObjectEntries`: returns inline styles as
  * `{styleKey: rawValueSource}` from `:style="{ ... }"` or static `style="..."`.
- * Returns `null` when non-literal or when both forms coexist on the element;
- * returns `{}` when neither is present.
+ * Returns `null` when non-literal or when both forms coexist; `{}` when absent.
  */
 export const getStyleObjectEntries = (
     code: string,
@@ -2137,7 +1825,7 @@ export const getStyleObjectEntries = (
     const result = withVisitedElement<Record<string, string> | 'unparseable'>(code, targetId, stateId, (el) => {
         const directive = findStyleDirective(el);
         if (directive) {
-            // Both forms present: Vue merges them, so we can only edit one.
+            // Both forms present: Vue merges them at runtime, so treat as unreadable.
             if (findStaticStyleAttr(el)) return 'unparseable';
             if (!directive.exp || directive.exp.type !== NodeTypes.SIMPLE_EXPRESSION) {
                 return 'unparseable';
@@ -2161,10 +1849,6 @@ export const getStyleObjectEntries = (
                 if (typeof prop.value.start !== 'number' || typeof prop.value.end !== 'number') {
                     return 'unparseable';
                 }
-                // Property value source, read off the full source by
-                // translating the body-relative offsets via the directive
-                // expression's start position. Spike confirmed body-source and
-                // full-source slices match exactly.
                 entries[keyName] = code.substring(
                     bodyStartInFull + prop.value.start,
                     bodyStartInFull + prop.value.end,
@@ -2187,10 +1871,6 @@ export const getStyleObjectEntries = (
     return result;
 };
 
-// Format a value source literal for insertion into a `:style` body. The panel
-// passes raw value strings — sometimes already quoted (`"red"`), sometimes
-// bare (`16px`). Wrap unquoted strings in single quotes so the body stays
-// valid JS.
 function formatStyleBodyValue(rawValue: string): string {
     const trimmed = rawValue.trim();
     if (trimmed === '') return "''";
@@ -2201,28 +1881,20 @@ function formatStyleBodyValue(rawValue: string): string {
         (first === "'" && last === "'") ||
         (first === '`' && last === '`');
     if (isQuoted) return trimmed;
-    // Numeric literal: leave bare so `padding: 0` doesn't become `padding: '0'`.
     if (/^-?\d+(\.\d+)?$/.test(trimmed)) return trimmed;
     return `'${trimmed.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
 }
 
-// Choose how to wrap the key in a Vue style body. Identifiers stay bare;
-// kebab-case (e.g., `background-color`) needs quoting.
 function formatStyleBodyKey(key: string): string {
     if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(key)) return key;
     return `'${key.replace(/'/g, "\\'")}'`;
 }
 
 /**
- * Mirrors `astUtils.updateStyleObjectProperty`. Adds, edits, or removes one key
- * in the element's inline styles, whichever form they're in: a `:style="{ ... }"`
- * object body, or a static `style="..."` CSS string. Creates a fresh `:style`
- * directive when the element has neither. Returns null when the reader refused
- * the element, meaning a non-literal `:style` body or both forms at once.
- *
- * Pass `newValue = null` to remove the key. Removing the last remaining one
- * leaves `:style="{}"` / `style=""` rather than dropping the attribute;
- * collapsing it would diverge from the React equivalent for no gain.
+ * Mirrors `astUtils.updateStyleObjectProperty`. Adds, updates, or removes one
+ * key in `:style="{ ... }"` or static `style="..."` (creating `:style` when
+ * neither exists). Returns null when `:style` is non-literal or both forms exist.
+ * Removing the last key leaves `:style="{}"` / `style=""`.
  */
 export const updateStyleObjectProperty = (
     code: string,
@@ -2236,21 +1908,14 @@ export const updateStyleObjectProperty = (
         const directive = findStyleDirective(el);
         const staticAttr = findStaticStyleAttr(el);
 
-        // Both present. The reader refuses to show these, so the writer refuses
-        // to touch them.
         if (directive && staticAttr) return true;
 
         if (staticAttr) {
-            // Edit the CSS string in place. Only the one span moves, so the
-            // spacing, ordering and comments the author wrote around the
-            // declaration all survive.
             if (!staticAttr.value) return true;
             const current = staticAttr.value.content;
             const next = upsertDeclaration(current, styleKeyToCssName(styleKey), newValue);
             if (next === current) return true;
-            // `value.loc` spans the literal with its quotes, and `style='...'`
-            // is legal, so take the quote character from the source rather than
-            // assuming one.
+            // Preserve the original quote character (`style='...'` or `style="..."`).
             const litStart = staticAttr.value.loc.start.offset;
             const litEnd = staticAttr.value.loc.end.offset;
             const quote = code[litStart] === "'" || code[litStart] === '"' ? code[litStart] : '"';
@@ -2260,7 +1925,6 @@ export const updateStyleObjectProperty = (
         }
 
         if (!directive) {
-            // Neither form yet. Null-clear is a no-op; otherwise insert fresh.
             if (newValue === null) return true;
             const literal = `{ ${formatStyleBodyKey(styleKey)}: ${formatStyleBodyValue(newValue)} }`;
             const result = updateElementProp(code, targetId, stateId, 'style', literal, 'expression');
@@ -2269,7 +1933,7 @@ export const updateStyleObjectProperty = (
         }
 
         if (!directive.exp || directive.exp.type !== NodeTypes.SIMPLE_EXPRESSION) {
-            return true; // unparseable — leave as null
+            return true;
         }
         const body = directive.exp.content;
         const bodyStart = directive.exp.loc.start.offset;
@@ -2278,11 +1942,10 @@ export const updateStyleObjectProperty = (
         try {
             parsed = parseExpression(body);
         } catch {
-            return true; // unparseable
+            return true;
         }
         if (parsed.type !== 'ObjectExpression') return true;
 
-        // Find existing property with matching key.
         let foundIdx = -1;
         for (let i = 0; i < parsed.properties.length; i++) {
             const prop = parsed.properties[i];
@@ -2298,36 +1961,27 @@ export const updateStyleObjectProperty = (
             if (prop.type !== 'ObjectProperty') return true;
             if (typeof prop.start !== 'number' || typeof prop.end !== 'number') return true;
             if (newValue === null) {
-                // Remove. Trim the surrounding comma so the body stays valid
-                // JS. Trailing comma preferred (matches `a, b, c` middle/last
-                // removal); leading comma if this is the only property.
                 let removeStart = bodyStart + prop.start;
                 let removeEnd = bodyStart + prop.end;
-                // Look for a trailing `,` (skip whitespace).
                 let p = removeEnd;
                 while (p < bodyEnd && /\s/.test(code[p])) p++;
                 if (code[p] === ',') {
                     removeEnd = p + 1;
-                    // Eat one trailing space to keep formatting tidy.
                     if (code[removeEnd] === ' ') removeEnd++;
                 } else {
-                    // No trailing comma, so this must be the last property. Eat
-                    // the leading comma + whitespace instead.
                     let q = removeStart - 1;
                     while (q > bodyStart && /\s/.test(code[q])) q--;
                     if (code[q] === ',') {
                         removeStart = q;
                     } else {
-                        // Only property, so leave `{}`. Trim back to body start
-                        // so we collapse `{ color: 'red' }` → `{}`.
-                        removeStart = bodyStart + 1;       // past `{`
-                        removeEnd = bodyEnd - 1;           // before `}`
+                        // Last remaining property: collapse `{ color: 'red' }` to `{}`.
+                        removeStart = bodyStart + 1;
+                        removeEnd = bodyEnd - 1;
                     }
                 }
                 updated = code.substring(0, removeStart) + code.substring(removeEnd);
                 return true;
             }
-            // Replace the value span only.
             if (typeof prop.value.start !== 'number' || typeof prop.value.end !== 'number') return true;
             const valueAbsStart = bodyStart + prop.value.start;
             const valueAbsEnd = bodyStart + prop.value.end;
@@ -2336,25 +1990,16 @@ export const updateStyleObjectProperty = (
             return true;
         }
 
-        // Key not present. Null-clear is a no-op.
         if (newValue === null) return true;
 
-        // Insert before the closing `}` of the body. If the body has any
-        // existing properties, prefix with `, `; if it's empty (`{}` or
-        // `{ }`), drop the comma. Either way leave a space inside the braces
-        // so we emit `{ key: 'val' }` not `{key: 'val'}`.
         const closeBraceIdx = bodyEnd - 1;
-        // Walk back over whitespace inside the body to find what's just
-        // before `}`. If it's `{`, the body is effectively empty.
         let prev = closeBraceIdx - 1;
         while (prev > bodyStart && /\s/.test(code[prev])) prev--;
         const isEmptyBody = code[prev] === '{';
         const insertion = isEmptyBody
             ? ` ${formatStyleBodyKey(styleKey)}: ${formatStyleBodyValue(newValue)} `
             : `, ${formatStyleBodyKey(styleKey)}: ${formatStyleBodyValue(newValue)} `;
-        // Insert just before the `}`.
         const insertPos = closeBraceIdx;
-        // Trim trailing whitespace already sitting before `}` — we'll rebuild it.
         let trimEnd = closeBraceIdx;
         while (trimEnd > bodyStart && /\s/.test(code[trimEnd - 1])) trimEnd--;
         updated = code.substring(0, trimEnd) + insertion + code.substring(insertPos);
@@ -2363,18 +2008,7 @@ export const updateStyleObjectProperty = (
     return updated;
 };
 
-// --- Pid-keyed helpers (transitions + comments) ---------------------------
-//
-// Mirrors of `astUtils.getPidsInCode` / `getOutermostPid` / `parseTransitionProps`
-// / `updateElementPropByPid`. These power transition source-element pinning
-// and element-targeted comments — both keyed by data-pid so they survive
-// element-id renumbering across edits.
-
-/**
- * Walk every element in `code` and collect its `data-pid` value (when set).
- * Used by the comments tab to compute live-vs-orphaned and by the FrameBody
- * comment-pin layer to decide which dots have a corresponding source element.
- */
+/** Collects all `data-pid` values present in `code`. */
 export const getPidsInCode = (code: string): Set<string> => {
     const pids = new Set<string>();
     let root: RootNode;
@@ -2391,11 +2025,7 @@ export const getPidsInCode = (code: string): Set<string> => {
     return pids;
 };
 
-/**
- * Pid of the outermost rendered element. Used as the default
- * transition.fromElementPid when the user hasn't picked a specific element
- * (so the data-transition attribute still has somewhere to live).
- */
+/** Returns the `data-pid` of the outermost rendered element, or null. */
 export const getOutermostPid = (code: string): string | null => {
     let root: RootNode;
     try {
@@ -2413,7 +2043,6 @@ export const getOutermostPid = (code: string): string | null => {
     return found;
 };
 
-// Interactive-trigger detection: mirror of the React `getTriggerPid` heuristic.
 const INTERACTIVE_HTML_TAGS = new Set([
     'button', 'a', 'input', 'select', 'textarea', 'summary', 'label',
 ]);
@@ -2425,8 +2054,6 @@ function isInteractiveEl(el: ElementNode): boolean {
     if (href) return true;
     const role = findAttr(el, 'role');
     if (role?.value && role.value.content === 'button') return true;
-    // Event bindings: `@click` / `v-on:click` / `@submit` parse as `on`
-    // directives; a plain `onClick` would be an attribute.
     for (const p of el.props) {
         if (
             p.type === NodeTypes.DIRECTIVE &&
@@ -2444,8 +2071,6 @@ function isInteractiveEl(el: ElementNode): boolean {
     return false;
 }
 
-// Filler words stripped from a transition label before matching. Mirror of
-// the React `TRIGGER_LABEL_STOPWORDS`.
 const TRIGGER_LABEL_STOPWORDS = new Set([
     'click', 'tap', 'press', 'select', 'choose', 'open', 'close', 'submit',
     'go', 'goes', 'then', 'the', 'and', 'for', 'your', 'our', 'this', 'that',
@@ -2461,7 +2086,6 @@ const labelTokens = (label: string | undefined): string[] => {
         .filter((w) => w.length >= 3 && !TRIGGER_LABEL_STOPWORDS.has(w));
 };
 
-// Concatenated visible text of a Vue element's direct children, lowercased.
 function elementText(el: ElementNode): string {
     return el.children
         .filter((c): c is typeof c & { content: string } =>
@@ -2472,10 +2096,8 @@ function elementText(el: ElementNode): string {
 }
 
 /**
- * Vue mirror of `astUtils.getTriggerPid`: prefers the interactive element whose
- * visible text best matches `label`, else the first interactive element (button
- * / link / form control / `@click` binding), else the outermost element. Keeps
- * `data-transition` off the root wrapper and onto the control the user activates.
+ * Mirrors `astUtils.getTriggerPid`: picks the interactive element whose visible
+ * text best matches `label`, else the first interactive element, else the outermost element.
  */
 export const getTriggerPid = (code: string, label?: string): string | null => {
     let root: RootNode;
@@ -2501,8 +2123,7 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
         let bestScore = 0;
         for (const cand of candidates) {
             const score = tokens.reduce((n, tok) => (cand.text.includes(tok) ? n + 1 : n), 0);
-            // `>=` so that on a tie the last matching control wins; see the
-            // React `getTriggerPid` for the rationale.
+            // `>=` so the last matching control wins on a tie (matches React `getTriggerPid`).
             if (score > 0 && score >= bestScore) {
                 bestScore = score;
                 best = cand;
@@ -2513,11 +2134,7 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
     return candidates[0].pid;
 };
 
-/**
- * For each element carrying both `data-pid` and `data-transition`, return
- * the (pid, transitionId) pair. Used by the transition migration pass and by
- * the on-load consistency check in ProjectContext.
- */
+/** Returns `(pid, transitionId)` pairs for every element carrying both attributes. */
 export const parseTransitionProps = (code: string): Array<{ pid: string; transitionId: string }> => {
     const out: Array<{ pid: string; transitionId: string }> = [];
     let root: RootNode;
@@ -2538,14 +2155,8 @@ export const parseTransitionProps = (code: string): Array<{ pid: string; transit
 };
 
 /**
- * Add, update, or remove a static attribute on the element identified by
- * `pid`. `newValue === null` removes the attribute. Returns the new code or
- * null if nothing changed. Vue analog of `astUtils.updateElementPropByPid`.
- *
- * Only handles plain string-valued static attributes, which is sufficient for
- * the `data-transition` use case that is the only caller. Doesn't write
- * directives (`:foo`, `@click`, `v-if`) since those don't make sense as
- * transition / comment markers.
+ * Mirrors `astUtils.updateElementPropByPid`. Adds, updates, or removes a static
+ * string attribute on the element carrying `pid` (`newValue === null` removes it).
  */
 export const updateElementPropByPid = (
     code: string,
@@ -2569,8 +2180,6 @@ export const updateElementPropByPid = (
         const existing = findAttr(el, propName);
         if (existing) {
             if (newValue === null) {
-                // Remove the attribute. Consume one leading whitespace so we
-                // don't leave a double space behind.
                 let start = existing.loc.start.offset;
                 const end = existing.loc.end.offset;
                 if (start > 0 && /\s/.test(code[start - 1])) start--;
@@ -2578,14 +2187,12 @@ export const updateElementPropByPid = (
             } else {
                 const quoted = `"${String(newValue).replace(/"/g, '&quot;')}"`;
                 if (existing.value) {
-                    // Replace the literal value (loc covers the value including quotes).
                     edit = {
                         start: existing.value.loc.start.offset,
                         end: existing.value.loc.end.offset,
                         text: quoted,
                     };
                 } else {
-                    // Bare attribute (no value): replace the whole attr with name=value.
                     edit = {
                         start: existing.loc.start.offset,
                         end: existing.loc.end.offset,
@@ -2663,13 +2270,8 @@ const collectVueBannedFromExpr = (
 };
 
 /**
- * Editor-side ban check for a Vue template's embedded JS expressions.
- * Walks the @vue/compiler-dom AST for INTERPOLATION (`{{ ... }}`) and
- * DIRECTIVE (`:foo="..."` / `@click="..."`) nodes; parses each
- * `SIMPLE_EXPRESSION.content` with @babel/parser, then walks for banned
- * globals + member patterns. Writes the first hit to `parseErrorStore`
- * with kind `banned-identifier`; the iframe gate substitutes a safe
- * placeholder so untrusted code never reaches the Vue runtime.
+ * Checks a Vue template's interpolation and directive expressions for banned
+ * globals/member patterns and records the first hit in `parseErrorStore`.
  */
 export const validateVueTemplate = (stateId: string, source: string): boolean => {
     let rootNode: RootNode;
@@ -2693,8 +2295,7 @@ export const validateVueTemplate = (stateId: string, source: string): boolean =>
                     const col = start?.column ?? 0;
                     allHits.push(...collectVueBannedFromExpr(ast as any, line, col));
                 } catch {
-                    // Skip unparsable expressions; the browser would
-                    // surface that at render time.
+                    // Unparsable expressions surface at render time.
                 }
             }
         } else if (t === 7 /* DIRECTIVE */) {
@@ -2716,9 +2317,8 @@ export const validateVueTemplate = (stateId: string, source: string): boolean =>
 
 
 /**
- * Replace an element's static `class` attribute (Vue counterpart to
- * `astUtils.updateElementClassName`). Returns null when `bound` is set
- * (`:class` / `v-bind:class`) so runtime-computed class logic isn't overwritten.
+ * Replaces an element's static `class` attribute (Vue counterpart to
+ * `astUtils.updateElementClassName`). Returns null when `:class` is bound.
  */
 export const updateElementClassName = (
     code: string,

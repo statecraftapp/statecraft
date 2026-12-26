@@ -7,19 +7,14 @@ use super::*;
 use crate::cli::*;
 use crate::ENV_TOKEN;
 
-/// Resolve the repo root for `import`. The flag (`--repo-root`) is the
-/// canonical input. If absent on a TTY, we prompt with the cwd as the
-/// suggested default; off-TTY we error out so scripts can't accidentally
-/// register the wrong directory. Past detection has rabbit-holed (per the
-/// "ask, don't detect" memo), so we never silently fall back to cwd.
-/// `--repo-root` and `--scratch-dir` with every symlink resolved, so every
-/// path the build computes from them uses the same real folders.
+/// Resolve symlinks on `--repo-root` and `--scratch-dir` so derived build paths match.
 pub(crate) fn resolve_publish_paths(args: &mut PublishCliArgs) {
     use statecraft_sync_core::importer::bundler::real_path;
     args.repo_root = args.repo_root.as_deref().map(real_path);
     args.scratch_dir = args.scratch_dir.as_deref().map(real_path);
 }
 
+/// Resolve `--repo-root`. Prompts with `cwd` as default on a TTY; errors off-TTY.
 pub(crate) fn resolve_repo_root(flag: Option<PathBuf>, cwd: &Path) -> Result<PathBuf> {
     let path = match flag {
         Some(p) => p,
@@ -54,9 +49,8 @@ pub(crate) fn resolve_repo_root(flag: Option<PathBuf>, cwd: &Path) -> Result<Pat
     Ok(canonical)
 }
 
-/// Cheap sanity check for `--repo-root`. A failure only prints a warning and
-/// never refuses, because there are valid cases: just-cloned bare directories,
-/// monorepos where the package.json lives in a sibling, and so on.
+/// Heuristic check for `--repo-root`; callers warn rather than fail because
+/// valid repos can lack these markers.
 pub(crate) fn looks_like_repo(p: &Path) -> bool {
     p.join(".git").exists()
         || p.join("package.json").is_file()
@@ -64,10 +58,7 @@ pub(crate) fn looks_like_repo(p: &Path) -> bool {
         || p.join("pnpm-workspace.yaml").is_file()
 }
 
-/// Resolve a user-supplied path (e.g. `--entry`, `--frame`) against the
-/// repo root. Absolute paths flow through unchanged; relative paths are
-/// joined to the root so `import` can be invoked from anywhere on disk
-/// and still accept `./src/index.ts`-style flags.
+/// Join relative paths against `repo_root`; leave absolute paths unchanged.
 pub(crate) fn absolutise_against_root(repo_root: &Path, p: &Path) -> PathBuf {
     if p.is_absolute() {
         p.to_path_buf()
@@ -76,8 +67,7 @@ pub(crate) fn absolutise_against_root(repo_root: &Path, p: &Path) -> PathBuf {
     }
 }
 
-/// Resolve the authoring framework for `import`. Required input
-/// (no default) — when omitted on a TTY we prompt; off-TTY we error.
+/// Resolve `--framework` (`react` or `vue`). Prompts on a TTY; errors off-TTY.
 pub(crate) fn resolve_framework(flag: Option<String>) -> Result<String> {
     if let Some(f) = flag {
         validate_framework(&f)?;
@@ -107,25 +97,16 @@ pub(crate) fn validate_framework(s: &str) -> Result<()> {
     }
 }
 
-/// Resolved Tailwind configuration captured at `import` time and threaded
-/// into the sidecar via `BundleConfig`. `mode` is `None` when the user
-/// chose "no Tailwind" (the most common case); `globals_css` lists
-/// repo-relative paths the build will `@import` / read; `config` is the
-/// repo-relative tailwind.config.* path (v3 only). All three end up on
-/// the sidecar verbatim so the build loop never has to guess.
+/// Tailwind settings captured at `import` time and written to the sidecar via `BundleConfig`.
 pub(crate) struct ResolvedTailwind {
     pub(crate) mode: Option<String>,
     pub(crate) globals_css: Vec<String>,
     pub(crate) config: Option<String>,
 }
 
-/// Resolve the Tailwind setup for `import` — flag-then-prompt for the
-/// mode, then conditional flag-then-prompt for the globals path(s) and
-/// (v3 only) the config path. Off-TTY without `--tailwind` silently
-/// defaults to `none` (most DSes don't use Tailwind; this is the
-/// happy-path default). Off-TTY with `--tailwind v3|v4` but no
-/// `--tailwind-css`, we hard-error pointing at the flag — that's the
-/// silent-miss case the rewrite exists to prevent.
+/// Resolve Tailwind mode, globals CSS paths, and (for v3) config path.
+/// Off-TTY defaults to `none` when `--tailwind` is omitted, and errors if
+/// v3/v4 is requested without required paths.
 pub(crate) fn resolve_tailwind(
     repo_root: &Path,
     mode_flag: Option<String>,
@@ -142,7 +123,6 @@ pub(crate) fn resolve_tailwind(
 
     let interactive = !non_interactive && can_prompt();
 
-    // 1. Mode.
     let mode_raw: Option<String> = match mode_flag {
         Some(m) => Some(normalise_tailwind_mode(&m)?),
         None => {
@@ -161,7 +141,6 @@ pub(crate) fn resolve_tailwind(
         }
     };
 
-    // `None` and `Some("none")` collapse to "no Tailwind".
     let mode = match mode_raw.as_deref() {
         Some("v3") => Some("v3".to_string()),
         Some("v4") => Some("v4".to_string()),
@@ -169,8 +148,7 @@ pub(crate) fn resolve_tailwind(
     };
 
     if mode.is_none() {
-        // No Tailwind path — ignore any CSS / config flags so a stray
-        // flag in a script doesn't end up in the sidecar.
+        // Ignore stray CSS/config flags when Tailwind is disabled.
         return Ok(ResolvedTailwind {
             mode: None,
             globals_css: Vec::new(),
@@ -178,14 +156,8 @@ pub(crate) fn resolve_tailwind(
         });
     }
 
-    // 2. Globals CSS path(s). CLI may supply zero or more; for any
-    // explicit flag we keep all of them. If none were supplied we prompt
-    // (TTY) or hard-error (off-TTY). The on-TTY prompt deliberately
-    // ships with NO pre-filled default — we used to seed it with the
-    // first conventional match (`src/index.css` etc.) and users were
-    // Entering through and shipping the auto-picked path even when it
-    // belonged to a different package in a monorepo. The conventional
-    // list now surfaces only as hint text above the prompt.
+    // The interactive prompt has no pre-filled default so monorepo users do
+    // not accidentally accept a conventional match from another package.
     let mode_label = mode.as_deref().unwrap();
     let globals_css: Vec<String> = if !css_flag.is_empty() {
         css_flag
@@ -223,11 +195,7 @@ pub(crate) fn resolve_tailwind(
         );
     }
 
-    // 3. tailwind.config.* path — v3 only. v4 doesn't use a config file.
-    // Hard-required for v3 on both TTY and off-TTY: the daemon's
-    // previous silent fallback to `<repo>/tailwind.config.js` was
-    // removed in lockstep with the bundler — `tailwindConfig: None` now
-    // means "no config file at all," not "fall back to convention."
+    // tailwind.config.* path (required for v3; v4 has no config file).
     let config: Option<String> = if matches!(mode.as_deref(), Some("v3")) {
         if let Some(p) = config_flag {
             Some(p.to_string_lossy().into_owned())
@@ -262,7 +230,7 @@ pub(crate) fn resolve_tailwind(
             );
         }
     } else {
-        // v4 mode — `--tailwind-config` is silently ignored.
+        // v4 ignores --tailwind-config.
         None
     };
 
@@ -273,12 +241,7 @@ pub(crate) fn resolve_tailwind(
     })
 }
 
-/// Outcome of `resolve_css_engine`: an engine id stored verbatim in the
-/// sidecar (`None` = no engine), the optional `panda.config.*` path
-/// Panda needs, and the resolved list of side-effect imports the
-/// bundler prepends to the scratch entry. All four end up on the
-/// sidecar so the build loop looks them up from the registry on every
-/// build.
+/// CSS-in-JS engine settings captured at `import` time and written to the sidecar.
 pub(crate) struct ResolvedCssEngine {
     pub(crate) id: Option<String>,
     pub(crate) panda_config: Option<String>,
@@ -286,18 +249,12 @@ pub(crate) struct ResolvedCssEngine {
     pub(crate) imports_replace_defaults: bool,
 }
 
-/// Resolve the CSS-in-JS engine for `import` — flag-then-prompt for the
-/// engine, then conditional flag-then-prompt for the Panda config
-/// path. Off-TTY without `--css-engine` silently defaults to `none`
-/// (most DSes don't use a build-time CSS engine; this is the
-/// happy-path default). Off-TTY with `--css-engine panda` but no
-/// `--panda-config` we hard-error pointing at the flag — same
-/// silent-miss-prevention shape as the Tailwind v3 config gate.
+/// Resolve CSS-in-JS engine, Panda config path, and entry CSS imports.
 ///
-/// The on-TTY select filters out engines whose `FrameworkScope`
-/// doesn't permit the project's framework. Vue projects don't see
-/// Compiled / Pigment CSS / StyleX as options; picking one off-TTY
-/// errors at preflight inside `build_live_bundle`.
+/// Off-TTY defaults to `none` when `--css-engine` is omitted and errors if
+/// Panda is selected without `--panda-config` or `--css-engine-import`.
+/// Engines incompatible with `framework` are filtered out of the TTY prompt
+/// and rejected off-TTY.
 pub(crate) fn resolve_css_engine(
     repo_root: &Path,
     engine_flag: Option<String>,
@@ -317,17 +274,10 @@ pub(crate) fn resolve_css_engine(
     let interactive = !non_interactive && can_prompt();
     let project_framework = Framework::from_str_or_default(Some(framework));
 
-    // 1. Engine id.
     let id: Option<String> = match engine_flag {
         Some(raw) => normalise_css_engine(&raw)?,
         None => {
             if interactive {
-                // Build the option list dynamically: `none` first, then
-                // every engine whose framework scope permits this
-                // project's framework, grouped to set expectations.
-                // Vue users don't see Compiled / Pigment / StyleX —
-                // picking those would only hit a preflight error at
-                // first build anyway.
                 let mut labels: Vec<String> = vec!["none".to_string()];
                 let mut ids: Vec<Option<&'static str>> = vec![None];
                 let mut compile_section_added = false;
@@ -336,11 +286,7 @@ pub(crate) fn resolve_css_engine(
                     if !spec.framework.permits(project_framework) {
                         continue;
                     }
-                    // Visual separator between compile-time and runtime
-                    // engines so users know which family they're picking
-                    // from. The separator entry resolves to `None` and
-                    // is rejected at the post-select normalisation
-                    // step if someone happens to hit Enter on it.
+                    // Section header entries map to None if selected.
                     if spec.runtime && !runtime_section_added {
                         labels.push("──── Runtime CSS-in-JS (no extraction) ────".to_string());
                         ids.push(None);
@@ -367,9 +313,7 @@ pub(crate) fn resolve_css_engine(
     };
 
     let Some(engine_id) = id else {
-        // No engine path — ignore any panda-config / css-engine-import
-        // flag so a stray flag in a script doesn't end up in the
-        // sidecar.
+        // Ignore stray engine flags when no engine is selected.
         return Ok(ResolvedCssEngine {
             id: None,
             panda_config: None,
@@ -378,8 +322,6 @@ pub(crate) fn resolve_css_engine(
         });
     };
 
-    // Framework-scope check fires here so off-TTY users get the same
-    // clean error the on-TTY prompt avoids by filtering the list.
     let engine_spec = lookup(&engine_id);
     if let Some(spec) = engine_spec {
         if !spec.framework.permits(project_framework) {
@@ -394,8 +336,6 @@ pub(crate) fn resolve_css_engine(
         }
     }
 
-    // 2. Panda config path — required when engine = panda. Mirrors the
-    // tailwind-config gate exactly.
     let panda_config: Option<String> = if engine_id == "panda" {
         if let Some(p) = panda_config_flag {
             Some(p.to_string_lossy().into_owned())
@@ -425,25 +365,16 @@ pub(crate) fn resolve_css_engine(
             );
         }
     } else {
-        // Other engines silently ignore --panda-config.
         None
     };
 
-    // 3. cssEngineImports — declared user imports the bundler prepends
-    // to the scratch entry alongside the engine's registry-default
-    // `entry_imports`. The defaults handle the common case (`virtual:
-    // stylex.css` for StyleX, etc.); this prompt covers the engines
-    // where the path is genuinely user-defined (Panda) plus optional
-    // augmentation (extra resets, custom Panda outdir).
+    // Entry CSS imports prepended alongside the engine's default `entry_imports`.
     let mut imports: Vec<String> = css_engine_imports_flag
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
     if interactive && imports.is_empty() {
-        // Surface the engine's registry defaults so the user knows
-        // what's already being auto-imported and can decide whether
-        // to add more.
         if let Some(spec) = engine_spec {
             if !spec.entry_imports.is_empty() {
                 eprintln!(
@@ -459,10 +390,7 @@ pub(crate) fn resolve_css_engine(
                 );
             }
         }
-        // Panda is the only engine where this prompt is required
-        // (no registry default exists — the user MUST point at a
-        // CSS file with `@layer` directives). For every other
-        // engine it's optional; the user can press Enter to skip.
+        // Panda has no default entry import; it requires a CSS file with `@layer` directives.
         let panda = engine_id == "panda";
         let prompt_label = if panda {
             "CSS file path with Panda `@layer` directives (e.g. src/styles/index.css)"
@@ -484,9 +412,7 @@ pub(crate) fn resolve_css_engine(
             );
         }
     }
-    // Off-TTY Panda gate: same shape as the panda_config gate. We
-    // can't proceed without an import path because the bundle would
-    // ship 0 KB CSS.
+    // Panda requires at least one entry CSS import off-TTY.
     if !interactive && engine_id == "panda" && imports.is_empty() {
         bail!(
             "--css-engine panda requires at least one --css-engine-import pointing at \
@@ -495,9 +421,7 @@ pub(crate) fn resolve_css_engine(
         );
     }
 
-    // 4. replaceDefaults — only ask when the user supplied imports AND
-    // the engine has non-empty defaults (otherwise the flag has no
-    // effect). Defaults to false; explicit flag wins over the prompt.
+    // Only prompt for replaceDefaults when the engine has defaults to replace.
     let imports_replace_defaults: bool = if css_engine_imports_replace_defaults_flag {
         true
     } else if interactive
@@ -526,12 +450,8 @@ pub(crate) fn resolve_css_engine(
     })
 }
 
-/// Print a one-line orientation hint above a Tailwind path prompt — the
-/// scanned conventional list reframed from "default that auto-fills the
-/// input" (previous behaviour, easy to Enter through with wrong path)
-/// to "candidates to inform the user typing their own path." When some
-/// conventional candidates exist on disk, show those; otherwise show
-/// the full conventional set as "checked but none present" orientation.
+/// Print existing conventional path candidates above a path prompt, or the
+/// checked paths if none exist.
 pub(crate) fn print_tailwind_path_hint(label: &str, found: &[&'static str], conventions: &[&str]) {
     if !found.is_empty() {
         eprintln!(
@@ -715,13 +635,11 @@ pub(crate) struct PublishCliArgs {
     pub(crate) slug: Option<String>,
     pub(crate) manifest: PathBuf,
     pub(crate) token: Option<String>,
-    /// `--dry-run` — schema-validate the manifest, exit.
+    /// Validate the manifest without building or uploading.
     pub(crate) dry_run: bool,
-    /// `--build-only` — full install + build, no upload. Mutually
-    /// exclusive with `dry_run` (enforced by clap).
+    /// Run install and build without uploading. Mutually exclusive with `dry_run`.
     pub(crate) build_only: bool,
-    /// `--yaml-for-row` — alternative yaml uploaded as the row's
-    /// `yaml` field. See the Publish command's flag docstring.
+    /// Alternative YAML file uploaded as the row's `yaml` field.
     pub(crate) yaml_for_row: Option<PathBuf>,
     /// `--server`: the editor address, looked up through `/config.json`.
     pub(crate) server: Option<String>,
@@ -730,13 +648,12 @@ pub(crate) struct PublishCliArgs {
     pub(crate) strict_scope: bool,
     pub(crate) skip_install: bool,
     pub(crate) status_file: Option<PathBuf>,
-    /// `--emit-bundle` — write the built JS bundle to this path (BuildOnly).
+    /// Write the built JS bundle to this path in `BuildOnly` mode.
     pub(crate) emit_bundle: Option<PathBuf>,
-    /// `--emit-css` — write the built CSS bundle to this path (BuildOnly).
+    /// Write the built CSS bundle to this path in `BuildOnly` mode.
     pub(crate) emit_css: Option<PathBuf>,
-    /// `--clear-pending-edits` — resolve this design system's pending component
-    /// edits after a successful publish (issue #164, decision 11). Never set by
-    /// the daemon's continuous publish.
+    /// Clear this design system's pending component edits after a successful
+    /// publish. Never set by the daemon.
     pub(crate) clear_pending_edits: bool,
     /// `--repo-root`: the repository the manifest describes.
     pub(crate) repo_root: Option<PathBuf>,
@@ -748,11 +665,8 @@ pub(crate) struct PublishCliArgs {
     pub(crate) statecraft_clone: bool,
 }
 
-/// CI-mode publish. Non-interactive by design — every config field comes
-/// from a flag or env var; no sidecar, no registry, no prompts. Emits a
-/// single-line JSON object to stdout describing the outcome (always, even
-/// on failure) plus optionally a copy to `--status-file`. Exit code is
-/// 0 for `published` / `nochange` and 1 for `failed`.
+/// Non-interactive publish. Emits a single-line JSON outcome to stdout (and
+/// optionally `--status-file`). Exits 0 on success and 1 on failure.
 pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
     use serde_json::json;
     use statecraft_sync_core::backend_client::BackendHttpClient;
@@ -760,13 +674,9 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
         run_ci_publish, CiPublishError, CiPublishSpec, PublishMode, PublishOutcome,
     };
 
-    // A symlinked `--repo-root` or `--scratch-dir`, such as `/tmp` on macOS,
-    // made the scratch import the entry through a path Vite could not follow.
+    // Resolve symlinks (e.g. /tmp on macOS) so Vite can follow scratch-to-entry imports.
     resolve_publish_paths(&mut args);
 
-    // Derive the mode once so every downstream branch reads the same
-    // value. clap's `conflicts_with` guarantees at most one of dry_run /
-    // build_only is set.
     let mode = if args.dry_run {
         PublishMode::Validate
     } else if args.build_only {
@@ -775,18 +685,10 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
         PublishMode::Real
     };
 
-    // The slug can come from `--slug` or from the manifest's own top-level
-    // `slug:` — the manifest is the source of truth for the build (issue
-    // #49), and the row it publishes to is part of that. Repeating it in a
-    // workflow file is how CI and a laptop end up publishing to two
-    // different rows. Resolved here, before the token gate, because the Real
-    // path needs it earlier than `run_ci_publish` touches the manifest; the
-    // extra parse costs a few ms and keeps `CiPublishSpec.slug` a plain
-    // String for every downstream use.
+    // Fall back to the manifest's top-level `slug:` before the token gate so
+    // `PublishMode::Real` has it early.
     let mut resolved_slug = args.slug.clone();
-    // A manifest that won't parse is reported in full by `run_ci_publish`
-    // below. Track the failure so the slug gate stays quiet and lets the
-    // real error through, rather than blaming a missing `--slug`.
+    // Defer manifest parse errors to `run_ci_publish` so the slug gate does not mask them.
     let mut manifest_unreadable = false;
     if resolved_slug.is_none() {
         let root = args.repo_root.as_deref();
@@ -826,10 +728,7 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
             "status": "failed",
             "designSystem": resolved_slug,
             "mode": mode_label,
-            // Back-compat field — consumers that key off `dryRun: true`
-            // still read correctly for the Validate path. BuildOnly +
-            // Real both report `false` here; new consumers should switch
-            // to the `mode` field.
+            // Legacy field: true only for Validate; newer consumers read `mode`.
             "dryRun": matches!(mode, PublishMode::Validate),
             "buildOnly": matches!(mode, PublishMode::BuildOnly),
             "startedAtMs": started_ms,
@@ -846,10 +745,8 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
         emit_failure_with_command(title, detail, suggestion, None)
     };
 
-    // Validate + BuildOnly skip the token entirely (no Backend roundtrip).
-    // Real publishes require the workspace bearer. Every failure from here on
-    // writes the same failure record as a failed build, so CI and the worker
-    // read why it failed rather than an empty status file.
+    // Only Real publishes need a slug and token. Emit structured failures so CI
+    // and workers do not see an empty status file.
     let token = if matches!(mode, PublishMode::Real) {
         if resolved_slug.is_none() && !manifest_unreadable {
             emit_failure(
@@ -909,20 +806,12 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
     let client = BackendHttpClient::for_ci(deployment_url);
 
     let spec = CiPublishSpec {
-        // Validate + BuildOnly never resolve the slug — pass an empty
-        // placeholder so the spec struct stays uniform.
         slug: resolved_slug.clone().unwrap_or_default(),
         manifest_path: args.manifest.clone(),
         mode,
         yaml_for_row: args.yaml_for_row.clone(),
-        // Build config (install / aliases / tailwind / cssEngine / …) all
-        // comes from the manifest now (issue #49). The only publish-time
-        // override is `--skip-install` for CI that installs in a prior step.
         skip_install_override: args.skip_install,
         strict_scope: args.strict_scope,
-        // BuildOnly-only artifact emission for the DS-import render harness.
-        // clap's `requires = "build_only"` guarantees these are None outside
-        // BuildOnly; run_ci_publish ignores them on other modes regardless.
         emit_bundle_js: args.emit_bundle.clone(),
         emit_bundle_css: args.emit_css.clone(),
         repo_root: args.repo_root.clone(),
@@ -933,13 +822,8 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
 
     let outcome = run_ci_publish(&client, &token, spec).await;
 
-    // Decision 11: publish is where an edit that has landed in the repo stops
-    // being "pending". Only after a real publish — a dry-run or build-only
-    // proved nothing, and a failure means the change ISN'T in the repo, which
-    // is exactly when the pending edits still matter.
-    //
-    // Reported on stderr and never fatal. The bundle is already live; failing
-    // the command here would tell CI the publish didn't happen when it did.
+    // Clear pending edits only after a real publish succeeds. Failures are
+    // logged to stderr and non-fatal since the bundle is already live.
     if args.clear_pending_edits {
         let published_ds_id = match &outcome {
             Ok(PublishOutcome::Published {
@@ -956,9 +840,7 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
                     eprintln!("--clear-pending-edits: no pending component edits to clear.");
                 }
                 Ok(cleared) => {
-                    // Name them. This deletes other people's work by design
-                    // (edits are workspace-wide), so the log is the only record
-                    // anyone gets that it happened.
+                    // Log cleared names because pending edits are workspace-wide.
                     eprintln!(
                         "--clear-pending-edits: cleared {} pending component edit{} — {}.",
                         cleared.len(),
@@ -977,11 +859,7 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
         }
     }
 
-    // Stderr-visible signal when this publish also bootstrapped the
-    // `designSystems` row (no row existed at the slug in the token's
-    // workspace before this run). Catches slug typos that would
-    // otherwise silently create an orphan row. Stderr — not stdout —
-    // keeps the JSON stdout contract clean for CI parsers.
+    // Announce bootstrapped rows on stderr to keep stdout strictly JSON.
     let announce_bootstrap = |slug: &str| {
         eprintln!(
             "First publish — bootstrapped design system '{slug}' in token's workspace."
@@ -1057,11 +935,7 @@ pub(crate) async fn cmd_publish(mut args: PublishCliArgs) -> Result<()> {
             bundle_exports,
             warnings,
         }) => emit(json!({
-            // Keep the existing `buildonly_ok` status string so worker /
-            // CI consumers can key off a single value. The matching
-            // `dryrun_ok` from the Validate path above is a deliberately
-            // distinct value — Validate produces no bundle metadata, so
-            // a single status would conflate two very different shapes.
+            // Distinct from `dryrun_ok` because Validate omits bundle metadata.
             "status": "buildonly_ok",
             "designSystem": resolved_slug,
             "mode": "buildonly",

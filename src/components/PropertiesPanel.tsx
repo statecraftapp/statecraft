@@ -120,21 +120,12 @@ import {
   ToggleIconButton,
 } from "../ui/Inspector/Inspector";
 
-// Per-adapter tagName -> component index for O(1) prop-schema lookup. Keyed via
-// WeakMap so it rebuilds only when the adapter changes and is GC'd on swap.
-// Only components with props are indexed; first occurrence of a tagName wins.
+// Per-adapter tagName -> component index (only components with props; first match wins).
 const componentTagIndexCache = new WeakMap<
   DesignSystemAdapter,
   Map<string, ComponentDefinition>
 >();
-/**
- * A Vue template addresses the same component either way: `<VBtn>` and
- * `<v-btn>` both resolve to a component registered as `VBtn`. An index keyed
- * only on the declared spelling therefore misses whichever spelling the author
- * didn't use, and the element falls through to the generic fallback with no
- * schema at all. Normalising to lowercase-no-hyphens collapses both spellings
- * onto one key without needing to know which direction to convert.
- */
+// Normalize to lowercase without hyphens so `<VBtn>` and `<v-btn>` resolve to the same entry.
 const normalizeTagKey = (tagName: string): string =>
   tagName.replace(/-/g, "").toLowerCase();
 
@@ -146,8 +137,7 @@ function getComponentsByTagIndex(
     index = new Map<string, ComponentDefinition>();
     for (const c of adapter.components) {
       if (c.props.length === 0) continue;
-      // Exact spelling first, so a design system that declares both `VBtn` and
-      // `v-btn` as distinct components still resolves each to itself.
+      // Index exact spelling first so distinct `VBtn` and `v-btn` entries don't collide.
       if (!index.has(c.tagName)) index.set(c.tagName, c);
       const key = normalizeTagKey(c.tagName);
       if (!index.has(key)) index.set(key, c);
@@ -157,9 +147,7 @@ function getComponentsByTagIndex(
   return index;
 }
 
-// Maps a CssTokenKind to its matching list on `DesignSystemTokens`. Omits
-// `color` (handled separately via colorTokens prop) and categories that have
-// no length-like editor today (every listed kind returns a LengthToken[]).
+// Maps each non-color CssTokenKind to its LengthToken[] field on DesignSystemTokens.
 const TOKEN_KIND_TO_CATEGORY: Partial<
   Record<CssTokenKind, keyof DesignSystemTokens>
 > = {
@@ -187,8 +175,6 @@ function lengthTokensForKind(
   const category = TOKEN_KIND_TO_CATEGORY[kind];
   if (!category) return [];
   const list = tokens[category];
-  // `colors` / `colorsDark` are ColorToken[] — excluded from the map above,
-  // so by construction the result here is LengthToken[].
   return (list as LengthToken[] | undefined) ?? [];
 }
 
@@ -228,7 +214,6 @@ import {
   Crosshair2Icon,
   } from "@radix-ui/react-icons";
 
-// Built-in icon registry — adapters reference these by key string
 const iconRegistry: Record<string, React.ReactNode> = {
   "arrow-right": <ArrowRightIcon />,
   "arrow-down": <ArrowDownIcon />,
@@ -265,11 +250,9 @@ interface IconToggleOption {
 }
 
 export const PropertiesPanel: React.FC<{
-  /** Optional action rendered inside the element header, beneath the element
-      name — used by the inspector for its "Ask for changes" button. */
+  /** Optional action rendered beneath the element name (e.g. "Ask for changes"). */
   headerAction?: React.ReactNode;
-  /** Pan + zoom the canvas onto an element inside a frame. Posted over the
-      command port — the element itself is unreachable from this document. */
+  /** Pan and zoom the canvas onto an element inside a frame over the command port. */
   centerOnElement?: (stateId: string, pid: string, targetScale?: number) => void;
 }> = ({ headerAction, centerOnElement }) => {
   const {
@@ -300,9 +283,6 @@ export const PropertiesPanel: React.FC<{
   const { activeAdapter } = useDesignSystem();
   const parseError = useParseError(activeStateId);
 
-  // Workspace-wide Group / Flex Group component defaults (a project inherits
-  // these when it hasn't set its own override). Read/written here so the
-  // FrameAppearancePanel pickers can offer "Set as workspace default".
   const { workspaceId } = useParams({ strict: false }) as {
     workspaceId?: string;
   };
@@ -315,16 +295,10 @@ export const PropertiesPanel: React.FC<{
   );
 
   const project = projects.find((b) => b.id === activeProjectId);
-  // Resolves against states OR canvasElements — floating draft elements
-  // get the same Properties UI as state frames.
   const activeFrame = findFrameSource(project, activeStateId);
 
-  // Framework-dispatched AST utilities. Single framework per project, so a
-  // transition's fromState shares this same dispatch. Vue's
-  // getStyleObjectEntries/updateStyleObjectProperty target the
-  // `:style="{ ... }"` v-bind directive (Vue's analog of React's
-  // `style={{...}}`). Both have the same object-literal shape, so the panel's
-  // CSS editors work unchanged.
+  // Framework-dispatched AST utilities. Vue style helpers target `:style="{ ... }"`,
+  // which has the same object-literal shape as React's `style={{ ... }}`.
   const framework = project?.framework ?? "react";
   const getElementInfo =
     framework === "vue" ? vueGetElementInfo : reactGetElementInfo;
@@ -343,48 +317,31 @@ export const PropertiesPanel: React.FC<{
   const parseSnippetOpening =
     framework === "vue" ? vueParseSnippetOpening : reactParseSnippetOpening;
 
-  // Effective text styles for the inspector's Text-style switcher: the design
-  // system's declared `typography:` list, or plain-HTML roles when it declares
-  // none. Both the dropdown options and its current-selection highlight read
-  // from this single source.
-  //
-  // Memoised, and placed above the early returns so the hook order stays stable:
-  // each snippet is parsed with Babel / @vue/compiler-dom, and this block used to
-  // run in the render body, which re-runs on every drag, resize and selection.
+  // Kept above early returns for stable hook order; memoized because snippet parsing runs Babel / @vue/compiler-dom.
   const textStyles = useMemo(
     () => parseTextStyles(resolveTextStyles(activeAdapter), parseSnippetOpening),
     [activeAdapter, parseSnippetOpening],
   );
-  // What the declared styles own between them: the class tokens, the inline-style
-  // properties and the prop names a switch may clear, and the tags that count as
-  // already wearing the scale.
   const textStyleGov = useMemo(
     () => textStyleGovernance(textStyles),
     [textStyles],
   );
   const textStyleTags = useMemo(() => textStyleRootTags(textStyles), [textStyles]);
 
-  // A style the panel accepted but `applyTextStyle` then refused — the element
-  // vanished, or its source stopped parsing. Everything predictable is caught
-  // before the click by `textStyleProblem`; this is the residue.
+  // Holds runtime refusals from `applyTextStyle` (e.g. element vanished or parse failure).
   const [textStyleError, setTextStyleError] = useState<string | null>(null);
   useEffect(() => {
     setTextStyleError(null);
   }, [activeElementId, activeStateId]);
 
-  // Parse the current AST to find the selected element's info
   const elementInfo = useMemo(() => {
     if (!activeFrame || !activeFrame.code || !activeElementId) return null;
     return getElementInfo(activeFrame.code, activeElementId, activeFrame.id);
   }, [activeFrame, activeElementId, getElementInfo]);
 
-  // Computed CSS for the selected element must be requested over the bridge
-  // because the rendered node lives inside the state frame's cross-origin iframe.
   const canvasPorts = useCanvasPorts();
 
-  // Static class list only (`type: "string"` and not Vue `:class` bound), since
-  // dynamic expressions like `className={cn(...)}` have no static tokens to read.
-  // Reads `class` on Vue and `className` on React.
+  // Static class list only; dynamic expressions (`className={cn(...)}`, `:class`) have no static tokens.
   const classNameProp: {
     value: unknown;
     type: "string" | "number" | "boolean" | "expression";
@@ -408,27 +365,21 @@ export const PropertiesPanel: React.FC<{
 
   const frameStyle = useFrameStyle({
     ports: canvasPorts,
-    // Use `activeStateId` rather than `activeFrame.id`. The canvas registers
-    // each frame under its state id, and that's the key `getStateFrame` uses.
+    // Canvas registers frames under `activeStateId`.
     stateId: activeStateId,
     elementId: activeElementId,
     properties: PANEL_CSS_NAMES,
     probeClasses,
-    // Re-read after an edit: the code change is what moved the computed value.
     revision: activeFrame?.code,
   });
   const computedValues = frameStyle.computed;
 
-  // Only treat class names as Tailwind when the frame's own stylesheet says so
-  // (see `looksLikeTailwind`). Everything downstream is gated on this, so a
-  // project whose `className`s are hand-written CSS classes (`btn`, `eyebrow`,
-  // `text-muted`) behaves exactly as it did before.
+  // Gate Tailwind utility handling on the frame's stylesheet so hand-written CSS classes are left untouched.
   const isTailwindFrame = useMemo(
     () => looksLikeTailwind(frameStyle.probed),
     [frameStyle.probed],
   );
 
-  // What each class on this element declares, measured in the frame.
   const classEntries = useMemo(
     () =>
       isTailwindFrame
@@ -441,8 +392,6 @@ export const PropertiesPanel: React.FC<{
     [isTailwindFrame, parsedClasses, frameStyle.probed],
   );
 
-  // Per-class view of the same measurements. The write path needs to know not
-  // just which class holds a property but whether that class also sets others.
   const currentClassSets = useMemo(
     () =>
       isTailwindFrame
@@ -455,14 +404,9 @@ export const PropertiesPanel: React.FC<{
     [isTailwindFrame, parsedClasses, frameStyle.probed],
   );
 
-  // One-shot probe, for measuring candidate classes at the moment of an edit
-  // rather than keeping a catalog of every utility warm for every frame.
   const probeFrame = useFrameStyleProbe(canvasPorts);
 
-  // Parse the element's inline-style object so we can distinguish declared
-  // overrides from inherited/computed values. null = style is a non-literal
-  // expression we can't edit safely (e.g., `:style="myRef"` on Vue, or
-  // `style={dynamicExpr}` on React).
+  // `null` means `style` is a non-literal expression (`:style="myRef"`, `style={expr}`).
   const styleEntries = useMemo(() => {
     if (!activeFrame?.code || !activeElementId)
       return {} as Record<string, string>;
@@ -473,15 +417,8 @@ export const PropertiesPanel: React.FC<{
     );
   }, [activeFrame, activeElementId, getStyleObjectEntries]);
 
-  // What the panel treats as "declared" for this element: class-declared values
-  // underneath, inline-style values on top. That ordering comes from CSS: an
-  // inline style overrides a class, so showing the class value would show
-  // something the user isn't seeing on screen.
-  //
-  // Class values are raw computed strings (`1.875rem`); inline values are JS
-  // source (`"1.875rem"`, quotes included). Both flow through
-  // `unquoteStyleValueSource`, which returns unquoted input untouched, so the
-  // existing rows consume the merged map with no change.
+  // Merge class-declared values underneath inline styles (matching CSS precedence).
+  // Both raw computed class strings and quoted JS inline values flow through `unquoteStyleValueSource`.
   const declaredEntries = useMemo(() => {
     if (styleEntries === null) return null;
     const merged: Record<string, string> = {};
@@ -491,9 +428,7 @@ export const PropertiesPanel: React.FC<{
     return { ...merged, ...styleEntries };
   }, [classEntries, styleEntries]);
 
-  // Transition-mode takes precedence over element-mode. Kept below the hooks
-  // above so the hook order stays stable when selection toggles between a
-  // transition and an element.
+  // Transition-mode takes precedence over element-mode (kept below hooks for stable hook order).
   if (selectedTransitionId && project) {
     const t = project.transitions.find((x) => x.id === selectedTransitionId);
     if (t) {
@@ -521,8 +456,6 @@ export const PropertiesPanel: React.FC<{
         setActiveStateId(t.fromStateId);
         const elId = getIdForPidFn(fromCode, effectivePid, t.fromStateId);
         if (elId) setActiveElementId(elId);
-        // The element lives inside the canvas and frame iframes, so the canvas
-        // resolves the pid and centers itself over the bridge.
         centerOnElement?.(t.fromStateId, effectivePid, 1);
       };
       return (
@@ -577,9 +510,7 @@ export const PropertiesPanel: React.FC<{
   }
 
   if (!activeElementId) {
-    // Components a designer might wrap a selection in. Prefer layout/container
-    // categories; if the DS doesn't tag any, offer the full catalog so the
-    // picker is never empty.
+    // Prefer layout/container categories; fall back to full catalog if none match.
     const containerRe =
       /container|layout|stack|flex|grid|box|row|column|group|wrapper/i;
     const layoutComponents = activeAdapter.components.filter((c) =>
@@ -588,8 +519,6 @@ export const PropertiesPanel: React.FC<{
     const componentOptions = (
       layoutComponents.length > 0 ? layoutComponents : activeAdapter.components
     ).map((c) => ({ label: c.label, tagName: c.tagName }));
-    // Text/typography components for the Text tool. Prefer text-ish categories;
-    // fall back to the full catalog so the picker is never empty.
     const textRe = /text|type|typography|heading|title|label|paragraph|prose/i;
     const textComponents = activeAdapter.components.filter((c) =>
       textRe.test(c.category) || textRe.test(c.label),
@@ -673,15 +602,12 @@ export const PropertiesPanel: React.FC<{
   }
 
   if (!activeFrame || !activeFrame.code) {
-    // Clear selection if state goes away
     setTimeout(() => setActiveElementId(null), 0);
     return <InspectorPanel />;
   }
 
   if (!elementInfo) {
-    // Parse failures also make getElementInfo return null. Show the syntax
-    // error instead of "Element Not Found" so the user knows the element
-    // didn't vanish, the code just doesn't parse right now.
+    // Parse failures also make `getElementInfo` return null; surface the syntax error first.
     if (parseError) {
       return (
         <InspectorPanel>
@@ -694,7 +620,6 @@ export const PropertiesPanel: React.FC<{
         </InspectorPanel>
       );
     }
-    // Element no longer exists in AST
     return (
       <InspectorPanel>
         <InspectorHeader
@@ -713,21 +638,13 @@ export const PropertiesPanel: React.FC<{
   const { name, props } = elementInfo;
 
   const elementClassTokens = classTokensOf(elementClassName);
-  // Which style the element is currently wearing, or "" for the neutral
-  // "Custom…" option. Class tokens and inline-style properties are both matched
-  // as subsets, so a Tailwind element carrying its colour in the same attribute
-  // as its type, or an element carrying its own padding beside the scale's
-  // font-size, still reports its style; see `matchTextStyle`.
   const currentStyleId = matchTextStyle(textStyles, {
     tagName: name,
     classTokens: elementClassTokens,
     styleProps: styleEntries,
     props,
   });
-  // A `className={cn(…)}` / `:class` list has no token list to edit, and a
-  // non-literal `style` has no object to merge into. Both are per-element facts;
-  // whether they actually block a given style is per-style, because a DS can
-  // declare a class-based scale and a prop-based one side by side.
+  // Per-element expression flags; `textStyleProblem` checks per style whether they block it.
   const classListIsExpression =
     !!classNameProp && (classNameProp.bound || classNameProp.type === "expression");
   const styleIsExpression = styleEntries === null;
@@ -739,10 +656,7 @@ export const PropertiesPanel: React.FC<{
     });
     if (problem) blockedStyles.set(s.id, problem);
   }
-  // What to say under the switcher. Only when *every* style is blocked, because
-  // a note under a dropdown that still offers working options reads as a claim
-  // about the dropdown. When only some are blocked, the dimmed rows and their
-  // tooltips carry it instead.
+  // Only show a note under the switcher when every style is blocked; otherwise row tooltips explain it.
   const blockedNote = (() => {
     if (textStyleError) return textStyleError;
     if (blockedStyles.size === 0) return null;
@@ -757,18 +671,17 @@ export const PropertiesPanel: React.FC<{
     value: string,
     type: "string" | "expression" | "boolean" | "number",
   ) => {
-    // Cast boolean types properly if typed into text input simply
     let finalValue: any = value;
     const finalType = type;
 
     if (type === "boolean") {
       finalValue =
         value === "true" ||
-        value === "true" /* actually handled by equality above */ ||
+        value === "true" ||
         value.toLowerCase() === "true";
     } else if (type === "number") {
       finalValue = Number(value);
-      if (isNaN(finalValue)) return; // Ignore invalid numbers
+      if (isNaN(finalValue)) return;
     }
 
     const newCode = updateElementProp(
@@ -797,10 +710,6 @@ export const PropertiesPanel: React.FC<{
     if (newCode) updateStateCode(activeStateId, newCode);
   };
 
-  // Re-style a text element to a declared text style. For plain-HTML roles this
-  // swaps just the tag (<p> → <h1>); for a design-system typography style it
-  // swaps the tag + props (<Text size="3"> → <Heading size="7">). The element's
-  // text and identity (data-pid) are preserved by `applyTextStyle`.
   const handleTextStyleChange = (styleId: string) => {
     if (!activeFrame?.code || !activeElementId) return;
     const style = textStyles.find((s) => s.id === styleId);
@@ -818,8 +727,7 @@ export const PropertiesPanel: React.FC<{
       style.opening,
       textStyleGov,
     );
-    // null is a refusal; an unchanged string is a no-op (the element already
-    // wears the style). Only the first is worth reporting.
+    // `null` is a refusal; an unchanged string is a no-op.
     if (newCode === null) {
       setTextStyleError(
         "This text style could not be applied to this element.",
@@ -844,8 +752,8 @@ export const PropertiesPanel: React.FC<{
 
   /**
    * Writes a CSS edit back to source. On Tailwind frames, edits to class-owned
-   * properties probe candidate utility classes in the live frame and write a
-   * verified class; everything else falls back to an inline style.
+   * properties probe candidate utility classes in the live frame first and fall
+   * back to an inline style if no candidate matches.
    */
   const handleCssChange = (styleKey: string, value: string) => {
     if (!activeFrame?.code || !activeElementId) return;
@@ -866,9 +774,6 @@ export const PropertiesPanel: React.FC<{
 
     void (async () => {
       const written = await writeUtilityClass(styleKey, value);
-      // Declined: no measured class produces this value, or the token holding
-      // the property also sets others. Fall back to inline, which is visible in
-      // the panel (the class chip disappears) and always works.
       if (!written) writeInlineStyle(styleKey, value);
     })();
   };
@@ -882,9 +787,6 @@ export const PropertiesPanel: React.FC<{
     const candidates = candidatesForStyleKey(styleKey);
     if (candidates.length === 0) return false;
 
-    // Measure the candidates in this frame, plus a baseline to diff against.
-    // This is the same technique the read path uses, so a class only counts as
-    // setting a property when the browser agrees it does.
     const reading = await probeFrame({
       stateId: activeStateId,
       properties: PANEL_CSS_NAMES,
@@ -916,18 +818,13 @@ export const PropertiesPanel: React.FC<{
       activeFrame.id,
       nextClassName,
     );
-    // null means the class list is an expression (`className={cn(...)}`).
-    // There's nothing static to rewrite, so let the caller fall back.
     if (!newCode) return false;
     updateStateCode(activeStateId, newCode);
     return true;
   };
 
-  // Atomic multi-key style writer. Chains sequential updateStyleObjectProperty
-  // calls on the working code string, then commits a single state update at
-  // the end. Needed for cases like expanding a spacing shorthand (`margin:
-  // "2rem auto"`) into 4 side keys + clearing the shorthand, where a
-  // sequence of individual handleCssChange calls would race on state.
+  // Chains style updates onto one working string so multi-key writes (e.g. expanding
+  // a spacing shorthand) commit atomically in a single state update.
   const handleCssChangeMany = (
     updates: Array<{ styleKey: string; value: string | null }>,
   ) => {
@@ -950,11 +847,7 @@ export const PropertiesPanel: React.FC<{
     if (changed) updateStateCode(activeStateId, code);
   };
 
-  // Atomic multi-prop writer. Chains updateElementProp over the working code
-  // string then commits once — the prop-side analogue of handleCssChangeMany.
-  // Needed when a single compact axis edit writes two side props (`pt` + `pb`)
-  // in one tick; sequential handlePropChange calls would race on state. A
-  // `null` value clears the prop (same as handlePropClear).
+  // Chains prop updates onto one working string so axis edits (`pt` + `pb`) commit atomically.
   const handlePropChangeMany = (
     updates: Array<{
       name: string;
@@ -993,9 +886,7 @@ export const PropertiesPanel: React.FC<{
     if (changed) updateStateCode(activeStateId, code);
   };
 
-  // O(1) prop-schema lookup via per-adapter WeakMap index. If exact lookup misses
-  // on a dot-qualified name (e.g. `<RadixUI.Flex>` from `scopeNamespace`), retry
-  // with the first segment stripped (`Flex`, `TextField.Root`).
+  // If a dot-qualified name (`<RadixUI.Flex>`) misses, retry with the namespace prefix stripped.
   const componentsByTag = getComponentsByTagIndex(activeAdapter);
   const findDef = (tagName: string) =>
     componentsByTag.get(tagName) ?? componentsByTag.get(normalizeTagKey(tagName));
@@ -1004,10 +895,6 @@ export const PropertiesPanel: React.FC<{
     (name.includes(".")
       ? findDef(name.substring(name.indexOf(".") + 1))
       : undefined);
-  // Default fallback list shown when the design system doesn't declare
-  // component-specific props. React: JSX-flavoured (`className`, `style`
-  // object). Vue: template-flavoured (`class` string, no children — Vue
-  // uses slot syntax via inner template; no JSX style object).
   const reactFallback: PropSchema[] = [
     { name: "children", type: "expression", label: "Content" },
     { name: "className", type: "string", label: "Class Name" },
@@ -1016,13 +903,7 @@ export const PropertiesPanel: React.FC<{
   const vueFallback: PropSchema[] = [
     { name: "class", type: "string", label: "Class" },
   ];
-  // Vue projects always get the Vue-shaped fallback regardless of what the
-  // design system YAML declares. The current YAML starter template (frontend
-  // src/adapters/yamlSchema.ts and daemon design_system_templates.rs) writes
-  // React-shaped fallbackProps into every newly-created DS, so trusting it
-  // would surface JSX prop names (`children`, `className`, `style`) on Vue
-  // states. Until those starters branch on framework, the panel forces the
-  // Vue fallback for Vue projects.
+  // Force Vue fallback for Vue projects because starter YAML templates emit React fallbackProps.
   const fallback: PropSchema[] =
     framework === "vue"
       ? vueFallback
@@ -1031,11 +912,10 @@ export const PropertiesPanel: React.FC<{
         : reactFallback;
   const baseFields = componentDef?.props.length ? componentDef.props : fallback;
 
-  // Merge existing props from AST with the configurable list so we show values that actually exist
-  // Even if they aren't in the default config list
+  // Include any props already present in the AST even if absent from the schema.
   const allProps = [...baseFields];
   Object.keys(props).forEach((existingPropName) => {
-    if (existingPropName === "data-pid") return; // internal plumbing, don't expose
+    if (existingPropName === "data-pid") return;
     if (!allProps.find((p) => p.name === existingPropName)) {
       allProps.push({
         name: existingPropName,
@@ -1045,35 +925,17 @@ export const PropertiesPanel: React.FC<{
     }
   });
 
-  // Spacing props absorbed into the box-model widget (p/pt/pr/pb/pl and m
-  // siblings). They're edited through the Layout section's SpacingBox, so
-  // hide them from the component-props list to avoid showing the same
-  // value twice. `style` is also hidden — every key inside it is edited
-  // through the CSS panels below (Layout / Spacing / etc.), and exposing
-  // the raw Style Object input at the top makes the two fight each other.
+  // Hide spacing props (edited in SpacingBox) and `style` (edited in CSS sections below).
   const absorbedSpacingSchemas = allProps.filter(isAbsorbedSpacingSchema);
   const visibleProps = allProps.filter(
     (p) => !isAbsorbedSpacingSchema(p) && p.name !== "style",
   );
 
-  // Native HTML tags (lowercase, e.g. <h2>, <div>) don't take design-system
-  // props. They'd only ever show the generic className/style fallback, which
-  // is edited through the Layout/CSS panels below. Show the Props section only
-  // for actual components: anything the DS declares (componentDef) or a
-  // capitalised JSX tag. Same uppercase = component convention as
-  // src/adapters/runtimeErrorHints.ts.
-  //
-  // Vue has a second convention the uppercase test can't see: a hyphenated tag
-  // is always a component, since HTML has no hyphenated native element, which
-  // is why custom elements are required to have one.
+  // Show the Props section only for components (declared in DS, PascalCase JSX, or hyphenated Vue tag).
   const showProps =
     !!componentDef ||
     /^[A-Z]/.test(name) ||
     (framework === "vue" && name.includes("-"));
-  // Show the Text-style switcher for plain-HTML text tags, declared typography
-  // root tags, or elements carrying a static class from a declared style (which
-  // covers styled `<div>` text). Dynamic class expressions are skipped to avoid
-  // false positives on layout containers.
   const showRoleSwitcher =
     isTextTag(name) ||
     textStyleTags.has(name) ||
@@ -1131,8 +993,6 @@ export const PropertiesPanel: React.FC<{
             </Row>
           </Text>
         )}
-        {/* Inspector "Ask for changes" — sits beneath the element name. The
-            caller sizes it to its content rather than full-bleed. */}
         {headerAction}
       </InspectorHeader>
 
@@ -1149,7 +1009,6 @@ export const PropertiesPanel: React.FC<{
             const propData = props[propConfig.name];
             const currentValue = propData ? String(propData.value) : "";
 
-            // Resolve icon options from schema (iconOptions field on PropSchema)
             const resolvedIconOptions: IconToggleOption[] | null =
               propConfig.iconOptions
                 ? propConfig.iconOptions.map(
@@ -1165,9 +1024,7 @@ export const PropertiesPanel: React.FC<{
                   )
                 : null;
 
-            // Resolve segmented control options from schema (options field on PropSchema).
-            // The schema accepts string|number|boolean for `value` so authors can write
-            // bare YAML scalars; the picker is string-only, so coerce here.
+            // Schema option values may be bare YAML scalars; coerce to strings for the picker.
             const resolvedOptions: { label: string; value: string }[] | null =
               propConfig.options
                 ? propConfig.options.map((opt) => ({
@@ -1176,7 +1033,6 @@ export const PropertiesPanel: React.FC<{
                   }))
                 : null;
 
-            // Determine input icon prefix based on prop name
             const prefixIconKey = [
               "p",
               "px",
@@ -1208,11 +1064,6 @@ export const PropertiesPanel: React.FC<{
               ? iconRegistry[prefixIconKey]
               : null;
 
-            // Responsive wrapping targets only the string-valued pickers
-            // (token / color / options / plain text). Boolean stays a
-            // simple select and icon writes a JSX expression — neither
-            // is semantically responsive, so they bypass the tab strip
-            // even when the flag is set.
             const isResponsiveCandidate =
               propConfig.responsive === true &&
               propConfig.type !== "boolean" &&
@@ -1220,9 +1071,6 @@ export const PropertiesPanel: React.FC<{
               propConfig.type !== "expression";
             const breakpointTokens = activeAdapter.tokens?.breakpoints ?? [];
 
-            // Renders the core picker UI for a given value + setter.
-            // Used directly in the non-responsive path, and invoked
-            // per-breakpoint by `ResponsivePropEditor`.
             const renderStringPicker = (
               value: string,
               onChange: (v: string) => void,
@@ -1295,10 +1143,8 @@ export const PropertiesPanel: React.FC<{
                 ) : isResponsiveCandidate &&
                   breakpointTokens.length > 0 &&
                   framework !== "vue" ? (
-                  // ResponsivePropEditor serialises to a JS object literal
-                  // `{initial: "4", md: "8"}` — fine as a JSX expression but
-                  // doesn't translate cleanly into Vue's `:prop="..."`
-                  // binding syntax without extra wrapping. Vue falls through.
+                  // ResponsivePropEditor emits JSX object literals (`{initial: "4", md: "8"}`),
+                  // so Vue falls through to the scalar picker.
                   <ResponsivePropEditor
                     currentValue={currentValue}
                     currentType={propData?.type ?? "string"}
@@ -1317,10 +1163,6 @@ export const PropertiesPanel: React.FC<{
             );
           })}
 
-        {/* Transitions section is state-frame only. Canvas-element
-                    drafts are off-graph by design — the transition picker
-                    filters them out too, so there's no valid from/to
-                    pairing involving one. */}
         {showTransitions && (
           <>
             <SectionHeader
@@ -1369,21 +1211,12 @@ export const PropertiesPanel: React.FC<{
           </Stack>
         ) : (
           (() => {
-            // Effective `display` drives conditional visibility of
-            // flex-container substyles (flex-direction, justify-content,
-            // align-items, etc.). Declared override wins over the
-            // computed value; falls back to "block" for elements that
-            // haven't laid out yet.
             const declaredDisplay = declaredEntries.display
               ? unquoteStyleValueSource(declaredEntries.display).trim()
               : "";
             const effectiveDisplay =
               declaredDisplay || (computedValues["display"] || "block").trim();
             return CSS_PROPERTY_GROUPS.map((group) => {
-              // Pull spacing + sizing defs out of this group so
-              // they can render through their compact widgets at
-              // the top of the group. The remaining properties
-              // keep their stacked-row rendering.
               const spacingDefs = group.properties.filter(isCssSpacingDef);
               const sizingDefs = group.properties.filter(isSizingDef);
               const otherDefs = group.properties.filter(
@@ -1455,9 +1288,7 @@ export const PropertiesPanel: React.FC<{
                             (n) => props[n] !== undefined,
                           ) || null
                         }
-                        // Only when the class is what's showing — an inline
-                        // style on the same property wins, and labelling it
-                        // with the class it beat would be misleading.
+                        // Only show the class chip when no inline style overrides the property.
                         sourceClassName={
                           styleEntries?.[def.styleKey] === undefined
                             ? classEntries[def.styleKey]?.className
@@ -1477,10 +1308,7 @@ export const PropertiesPanel: React.FC<{
             });
           })()
         )}
-        {/* Classes the panel deliberately doesn't interpret. Shown rather than
-            hidden so an element styled by responsive or interaction variants
-            doesn't look unstyled. The rows above describe the base state only,
-            and without this the difference is invisible. */}
+        {/* Surface unparsed variant classes (e.g. hover:, md:) so elements styled only by variants don't look unstyled. */}
         {isTailwindFrame && parsedClasses.passthrough.length > 0 && (
           <Stack paddingY={3} gap={1}>
             <SectionHeader
@@ -1510,13 +1338,7 @@ interface CssPropertyRowProps {
   declaredSrc: string | undefined;
   computedValue: string;
   aliasName: string | null;
-  /**
-   * The utility class this row's value came from, when it wasn't declared
-   * inline. Shown as a chip so the value's origin is legible. Otherwise a
-   * field populated from `text-3xl` looks identical to one the user typed, and
-   * editing it (which writes an inline style) would appear to come from
-   * nowhere.
-   */
+  /** Utility class this row's value was read from, when not declared inline. */
   sourceClassName?: string | null;
   iconRegistry: Record<string, React.ReactNode>;
   colorTokens: ColorToken[];
@@ -1539,7 +1361,6 @@ const CssPropertyRow: React.FC<CssPropertyRowProps> = ({
     declaredSrc !== undefined ? unquoteStyleValueSource(declaredSrc) : "";
   const [draft, setDraft] = useState(declared);
 
-  // Sync local draft when the declared value changes externally (e.g. code edit).
   useEffect(() => {
     setDraft(declared);
   }, [declared]);
@@ -1549,8 +1370,6 @@ const CssPropertyRow: React.FC<CssPropertyRowProps> = ({
     onChange(def.styleKey, value);
   };
 
-  // Where the value came from, beside the label: the component prop this
-  // style overrides, or the utility class it was read from.
   const labelAccessory =
     aliasName || sourceClassName ? (
       <>
@@ -1651,10 +1470,6 @@ const CssPropertyRow: React.FC<CssPropertyRowProps> = ({
         </ChipRow>
       )}
       {def.editor === "text" ? (
-        // Free-form values like `flex: 1 1 auto`, `border: 1px solid #ccc`,
-        // `font-family: Inter, sans-serif`, or unitless numbers (opacity,
-        // z-index, font-weight). LengthInput's split-input + unit dropdown
-        // would be wrong here.
         <InspectorInput
           icon={prefixIcon}
           muted={!declared}
@@ -1677,10 +1492,6 @@ const CssPropertyRow: React.FC<CssPropertyRowProps> = ({
     </PropertyRow>
   );
 };
-
-// ---------------------------------------------------------------------------
-// Transition-related subcomponents
-// ---------------------------------------------------------------------------
 
 interface ElementTransitionSectionProps {
   elementPid: string | undefined;
@@ -1933,12 +1744,8 @@ const TransitionEditorPanel: React.FC<TransitionEditorPanelProps> = ({
   );
 };
 
-// No-selection panel: project-wide frame appearance settings. It lives here
-// rather than in Sidebar because the panel's "no element selected" slot was
-// otherwise just a hint message. Reusing it gives users a place to tint every
-// frame at once when they want them to read distinctly from the canvas
-// backdrop. Empty value = no override (transparent / no border), which is
-// distinct from a deliberate white pick.
+// Project-wide frame defaults shown when no element is selected.
+// Empty color string means no override (distinct from explicit `#ffffff`).
 interface FrameAppearancePanelProps {
   frameBorderColor: string;
   onChangeBorderColor: (value: string) => void;
@@ -1947,8 +1754,6 @@ interface FrameAppearancePanelProps {
   colorTokens: ColorToken[];
   disabled: boolean;
   componentOptions: { label: string; tagName: string }[];
-  /** Catalog for the Text-component picker: text/typography components rather
-   *  than containers, so it's a separate list from `componentOptions`. */
   textComponentOptions: { label: string; tagName: string }[];
   groupComponent: string;
   flexGroupComponent: string;
@@ -1962,9 +1767,7 @@ interface FrameAppearancePanelProps {
   onSetWorkspaceGroupDefault?: (value: string) => void;
   onSetWorkspaceFlexGroupDefault?: (value: string) => void;
   onSetWorkspaceTextDefault?: (value: string) => void;
-  /** Sidebar (Details card) presentation: lightweight `.label` headers and no
-   *  outer panel chrome, so it matches the Goal/Description/Dimensions sections
-   *  instead of the heavier right-panel SectionHeader styling. */
+  /** Compact inline layout for the sidebar Details card (omits outer panel chrome). */
   compact?: boolean;
 }
 
@@ -2039,10 +1842,6 @@ export const FrameAppearancePanel: React.FC<FrameAppearancePanelProps> = ({
     </>
   );
 
-  // Sidebar (Details card) variant, matching the Goal/Description/Dimensions
-  // sections: a `.label` sub-header for Grouping, no big title, SectionHeader
-  // chrome or outer scroll wrapper (the surrounding sidebar-section owns
-  // those).
   if (compact) {
     return (
       <InspectorPanel inline disabled={disabled}>
@@ -2085,17 +1884,9 @@ export const FrameAppearancePanel: React.FC<FrameAppearancePanelProps> = ({
   );
 };
 
-// Picker for the component that backs Group / Flex Group. A native <select>
-// (the catalog can be long) whose first option stores ''. Empty means "no
-// project override", so grouping falls back to the workspace default and then
-// the built-in container. A "Default" tag flags when the row is on its built-in
-// default; the button lifts the current pick to every project in the workspace.
-// The "Default" badge reused in the dropdown trigger + the default option row.
 const DefaultChip: React.FC = () => <Badge>Default</Badge>;
 
-// Custom dropdown for the Group / Flex Group component picker. A native <select>
-// can't render the "Default" chip inside its options, so this is a styled
-// trigger + popover with the click-outside pattern used elsewhere (AppShell).
+// Custom popover select so the "Default" badge can render inside option rows.
 const StyledComponentSelect: React.FC<{
   value: string;
   builtinLabel: string;
@@ -2184,18 +1975,11 @@ const StyledComponentSelect: React.FC<{
   );
 };
 
-// Custom dropdown for the inspector's Text-style switcher. Mirrors
-// StyledComponentSelect's trigger + popover rather than a native <select>, so
-// it reads as part of the inspector instead of an OS control.
-// `value` is the current style id; '' means no declared style matched the
-// element (hand-edited props), and the trigger then shows a muted "Custom…".
+// `value === ''` means no declared style matched; trigger shows "Custom…".
 const TextStyleSelect: React.FC<{
   value: string;
   options: { id: string; label: string }[];
-  /** Styles that cannot be applied to the current element, and why. Shown
-   *  dimmed with the reason as a tooltip rather than hidden: which styles the
-   *  design system declares does not change with the selection, and a row that
-   *  disappears reads as a missing style rather than an unavailable one. */
+  /** Styles blocked for the current element; rendered dimmed with reason tooltips. */
   blocked: ReadonlyMap<string, TextStyleProblem>;
   onChange: (id: string) => void;
 }> = ({ value, options, blocked, onChange }) => {
@@ -2272,12 +2056,8 @@ const GroupComponentRow: React.FC<{
   workspaceDefault,
   onSetWorkspaceDefault,
 }) => {
-  // Setting the workspace default is a no-op when the current pick already
-  // matches it (treating '' and "unset" as equal).
   const matchesWorkspaceDefault = (workspaceDefault ?? "") === value;
   const isSavedWorkspaceDefault = !!value && matchesWorkspaceDefault;
-  // Disable when there's nothing to set: the Default option is selected (you
-  // can't make "use default" the default), or the pick already is the default.
   const disableSet = value === "" || matchesWorkspaceDefault;
   return (
     <PropertyRow label={label} gap={1.5}>
@@ -2305,9 +2085,8 @@ const GroupComponentRow: React.FC<{
   );
 };
 
-// Native <input type="color"> can't render an empty state, so the visible
-// swatch is a button (a checkerboard when there is no value, distinct from a
-// deliberate white) that proxies clicks to a hidden native input.
+// Proxies clicks from a swatch button to a hidden `<input type="color">` so empty
+// state renders as a checkerboard instead of `#ffffff`.
 const FrameColorRow: React.FC<{
   label: string;
   value: string;
@@ -2317,9 +2096,6 @@ const FrameColorRow: React.FC<{
   const colorInputRef = React.useRef<HTMLInputElement>(null);
   const hasValue = value.trim().length > 0;
   const hex = cssColorToHex(value) || "#ffffff";
-  // Highlight whichever token swatch matches the current value so the user
-  // can see "yes, this frame is on Brand/primary". Match on hex form so
-  // `#fff` vs `#FFFFFF` vs `rgb(255,255,255)` all resolve to the same key.
   const activeHex = (cssColorToHex(value) || "").toLowerCase();
   return (
     <PropertyRow
@@ -2423,7 +2199,6 @@ const StickyNoteEditorPanel: React.FC<StickyNoteEditorPanelProps> = ({
             ))}
           </Row>
         </PropertyRow>
-        {/* Local mode has one user, so a signature would always name them. */}
         {!runtimeConfig().localMode && (
         <Stack gap={2}>
           <Checkbox
@@ -2447,11 +2222,7 @@ const StickyNoteEditorPanel: React.FC<StickyNoteEditorPanelProps> = ({
   );
 };
 
-// Compact colour picker for component props of `type: 'color'`. Clicking a chip
-// writes the token's name (for example "blue"), which is what most component
-// libraries accept as a colour prop: Radix accent colours, MUI theme colours,
-// Chakra colorSchemes. The chip's fill comes from the token's value. For raw hex,
-// users fall through to the native colour picker or text input.
+// Writes the token's name (e.g. "blue") on swatch click; raw hex uses the native picker or input.
 const PropColorPicker: React.FC<{
   value: string;
   tokens: ColorToken[];
@@ -2498,14 +2269,8 @@ const PropColorPicker: React.FC<{
 
 /**
  * Wraps a string-valued prop editor in a breakpoint tab strip.
- *
- * The outer prop's current value is interpreted as either a scalar (display
- * in the base tab) or an object literal like `{ initial: "4", md: "8" }`
- * (one value per tab). Every edit recomputes the full per-breakpoint map and
- * either writes a scalar (when only the base is set) or serialises an object
- * literal back to the JSX — the caller's `onChange` receives the final
- * source along with the right JSX value type so the AST write knows whether
- * to emit `attr="x"` or `attr={expr}`.
+ * Collapses to a scalar when only the base breakpoint is set; otherwise
+ * serializes a JSX object literal (`{ initial: "4", md: "8" }`).
  */
 const ResponsivePropEditor: React.FC<{
   currentValue: string;
@@ -2522,17 +2287,11 @@ const ResponsivePropEditor: React.FC<{
     baseName ?? "",
   );
 
-  // Seed the per-breakpoint map from whatever's currently in the JSX: an
-  // object literal gets spread across tabs; a scalar slots into the base
-  // tab. Picked deterministically from props so the editor reflects any
-  // external code edits.
   const breakpointValues = useMemo<Record<string, BreakpointEntry>>(() => {
     if (currentType === "expression") {
       const parsed = parseBreakpointObject(currentValue);
       if (parsed) return parsed;
-      // An expression that isn't a breakpoint object literal — treat as
-      // base-breakpoint expression (the editor will still show/edit it
-      // but any chip-click serialises as scalar string).
+      // Non-breakpoint expression: place in the base tab.
       return baseName
         ? { [baseName]: { raw: currentValue, type: "expression" } }
         : {};
@@ -2542,7 +2301,6 @@ const ResponsivePropEditor: React.FC<{
   }, [currentValue, currentType, baseName]);
 
   const commit = (next: Record<string, BreakpointEntry>) => {
-    // Strip empty slots so they don't serialise into the object literal.
     const cleaned: Record<string, BreakpointEntry> = {};
     for (const [k, v] of Object.entries(next)) {
       if (v.raw !== "") cleaned[k] = v;
@@ -2553,7 +2311,6 @@ const ResponsivePropEditor: React.FC<{
       return;
     }
     if (setKeys.length === 1 && baseName && setKeys[0] === baseName) {
-      // Collapse to scalar when only the base breakpoint has a value.
       const only = cleaned[baseName];
       if (only.type === "string") onChange(only.raw, "string");
       else onChange(only.raw, "expression");
@@ -2563,8 +2320,6 @@ const ResponsivePropEditor: React.FC<{
   };
 
   if (!baseName) {
-    // Design system didn't declare any breakpoints — fall back to the
-    // plain picker rather than rendering a useless empty tab strip.
     return <>{renderPicker(currentValue, (v) => onChange(v, "string"))}</>;
   }
 
@@ -2586,10 +2341,6 @@ const ResponsivePropEditor: React.FC<{
       />
 
       {renderPicker(activeEntry?.raw ?? "", (v) => {
-        // String-only write path — the picker's onChange always
-        // produces a new scalar value for the currently active
-        // breakpoint. Preserve the existing type (expression stays
-        // expression; everything else becomes string on write).
         const nextType: BreakpointValueType =
           activeEntry?.type === "expression" ? "expression" : "string";
         commit({
@@ -2619,9 +2370,6 @@ const ResponsivePropEditor: React.FC<{
   );
 };
 
-// Token chip row + free-text input for component props of `type: 'token'`.
-// `tokenKind` in the YAML picks which token list feeds the chips; resolution
-// to a LengthToken[] happens at the call site via `lengthTokensForKind`.
 const PropTokenPicker: React.FC<{
   value: string;
   tokens: LengthToken[];

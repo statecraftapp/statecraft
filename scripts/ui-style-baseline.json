@@ -103,9 +103,9 @@
   },
   "src/components/PropertiesPanel.tsx": {
     "cssImports": 0,
-    "className": 3,
+    "className": 1,
     "style": 2,
-    "colour": 5
+    "colour": 3
   },
   "src/components/StatesPanel.tsx": {
     "cssImports": 0,
@@ -225,12 +225,6 @@
     "cssImports": 0,
     "className": 2,
     "style": 4,
-    "colour": 0
-  },
-  "src/utils/vueAstUtils.ts": {
-    "cssImports": 0,
-    "className": 1,
-    "style": 0,
     "colour": 0
   }
 }

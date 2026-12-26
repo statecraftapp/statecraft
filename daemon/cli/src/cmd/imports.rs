@@ -33,9 +33,8 @@ pub(crate) async fn cmd_journey_import(
     if summary_trimmed.is_empty() {
         anyhow::bail!("--summary cannot be empty");
     }
-    // Resolve the folder BEFORE the run row exists, the same ordering
-    // `cmd_ds_import_start` uses: a typo'd path should fail here rather than
-    // leave a queued run nobody will ever serve.
+    // Resolve the folder before creating the run row so a bad path does not
+    // leave a queued run.
     let folder_root = match folder {
         Some(f) => Some(resolve_import_folder(f)?),
         None => None,
@@ -84,8 +83,7 @@ pub(crate) async fn cmd_journey_import(
         None => None,
     };
     if json {
-        // `repo` stays on the repo arm rather than being renamed: it is a
-        // documented `--json` key and a script reading it predates --folder.
+        // Keep the `repo` key on the repo arm for backward compatibility with `--json` consumers.
         let mut rec = serde_json::json!({ "runId": run_id, "mode": "import" });
         match &source {
             AgentImportSource::Repo { repo_path, .. } => {
@@ -742,7 +740,7 @@ pub(crate) async fn journey_wait(
     }
 }
 
-// `statecraft design-system import ...` — CLI front-end for brownfield design-system imports.
+// `statecraft design-system import` subcommands.
 
 /// Target state for a design-system import wait loop (`idle` stops for `Staged`,
 /// continues for `Published`).
@@ -783,17 +781,13 @@ pub(crate) async fn start_folder_serve(
             statecraft_sync_core::folder_serve::serve_folder_run(&client, &run_id, run_kind, &root)
                 .await
         {
-            // Not fatal on its own: the run row carries the real verdict, and
-            // the wait loop is watching it. A serve that never paired shows up
-            // there as a clone/read failure with a message the user can act on.
+            // Non-fatal: the wait loop reports the run row's status if the serve never paired.
             eprintln!("→ folder serve ended: {err:#}");
         }
     })))
 }
 
-/// Canonicalize a `--folder` argument the same way the serve loop will, and
-/// derive the display label. Rejecting here (rather than after the run row
-/// exists) keeps a typo'd path from costing a queued run.
+/// Canonicalize a `--folder` path and derive its display label before creating a run.
 pub(crate) fn resolve_import_folder(folder: &Path) -> Result<(PathBuf, String)> {
     let root = std::fs::canonicalize(folder)
         .with_context(|| format!("Not a folder: {}", folder.display()))?;
@@ -820,8 +814,7 @@ pub(crate) async fn cmd_ds_import_start(
     json: bool,
     timeout: Option<u64>,
 ) -> Result<()> {
-    // clap enforces that --folder excludes the rest; this catches the other
-    // half — neither source given.
+    // clap enforces mutual exclusion; check that at least one source was given.
     if repo.is_none() && folder.is_none() {
         anyhow::bail!(
             "Give a repository (`acme/bazaar-ui`) or a local checkout (`--folder .`)."
@@ -835,8 +828,7 @@ pub(crate) async fn cmd_ds_import_start(
     let client = signed_in_client()?;
     let ws = resolve_workspace_for_create(&client, workspace).await?;
 
-    // Resolve the folder BEFORE creating the run, so a bad path fails without
-    // leaving a queued row nobody will ever serve.
+    // Resolve the folder before creating the run row.
     let folder_root = match folder {
         Some(f) => Some(resolve_import_folder(f)?),
         None => None,
@@ -863,17 +855,14 @@ pub(crate) async fn cmd_ds_import_start(
         .ds_import_create(&ws.id, &source, framework)
         .await?;
 
-    // Start serving immediately. The relay holds a serve socket for ~120s
-    // waiting for the worker to join, and the worker can be dispatched the
-    // moment the row lands — so this races the worker and needs to be
-    // first. (Same ordering the editor uses.)
+    // Start serving immediately so the relay socket is open before the worker
+    // connects (~120s hold window).
     let serve = match &folder_root {
         Some((root, _)) => start_folder_serve(&client, &run_id, "designSystem", root).await?,
         None => None,
     };
 
     if json {
-        // Seed record, mirroring `journey import` / `propose` / `export`.
         println!(
             "{}",
             serde_json::json!({
@@ -902,9 +891,7 @@ pub(crate) async fn cmd_ds_import_start(
         return Ok(());
     }
 
-    // --publish is "don't stop for review", not "don't wait" — it implies the
-    // wait, otherwise the process would exit before there was anything to
-    // publish.
+    // `--publish` implies waiting for the staged config before publishing.
     ds_import_wait_for_terminal(&client, &run_id, DsImportGoal::Staged, json, timeout).await?;
 
     if !publish {
@@ -913,9 +900,7 @@ pub(crate) async fn cmd_ds_import_start(
 
     let run = ds_import_require_run(&client, &run_id).await?;
     if run.generated_manifest.is_none() {
-        // Staged-goal wait returns Ok on `idle`, but idle without a manifest
-        // means the agent gave up rather than paused for review, and there is
-        // nothing to publish.
+        // `idle` without a manifest means the agent stopped without staging a config.
         if !json {
             eprintln!("→ nothing staged to publish");
         }
@@ -966,10 +951,7 @@ pub(crate) async fn cmd_ds_import_accept(
     let client = signed_in_client()?;
     let run = ds_import_require_run(&client, run_id).await?;
 
-    // A folder run's publish is a SECOND worker invocation that re-materializes
-    // the tree, so somebody has to be serving again. If this process didn't
-    // start the run it has no idea where the checkout is — say so rather than
-    // flipping the run to `publishing` and letting it time out at the relay.
+    // Publishing a folder run spawns a new worker that needs the folder served again.
     let root = match (run.repo_source.kind.as_str(), folder) {
         ("folder", Some(f)) => Some(resolve_import_folder(f)?.0),
         ("folder", None) => anyhow::bail!(
@@ -1077,7 +1059,7 @@ pub(crate) async fn cmd_ds_import_refine(
     let client = signed_in_client()?;
     let run = ds_import_require_run(&client, run_id).await?;
 
-    // Same story as publish: re-running the agent means re-reading the code.
+    // Refining a folder run spawns a new worker that needs the folder served again.
     let root = match (run.repo_source.kind.as_str(), folder) {
         ("folder", Some(f)) => Some(resolve_import_folder(f)?.0),
         ("folder", None) => anyhow::bail!(
@@ -1131,11 +1113,10 @@ pub(crate) async fn ds_import_require_run(
     }
 }
 
-/// Re-serve (folder runs), flip the run to `publishing`, optionally wait.
+/// Start folder serving (if applicable), trigger `ds_import_publish`, and optionally wait.
 ///
-/// Serving comes first and deliberately so: `publishToWorkspace` schedules the
-/// worker immediately, so the daemon has to be parked at the relay before the
-/// flip, not after. This mirrors `DesignSystemImportRoute.tsx`'s `onPublish`.
+/// Serving must start before `ds_import_publish` because the backend schedules
+/// the worker immediately.
 pub(crate) async fn ds_import_publish_and_wait(
     client: &BackendHttpClient,
     run_id: &str,
@@ -1176,11 +1157,7 @@ pub(crate) async fn ds_import_publish_and_wait(
 /// Adaptive poll loop, same cadence + timeout semantics as
 /// [`poll_journey_runs`]: 500ms < 30s elapsed; 1s < 5min; 2s after.
 ///
-/// Exit codes (process::exit):
-///   0 — reached the goal
-///   1 — landed in `failed`
-///   3 — run not found
-/// 124 — timeout reached
+/// Exit codes: 0 = reached goal, 1 = failed, 3 = not found, 124 = timeout.
 pub(crate) async fn ds_import_wait_for_terminal(
     client: &BackendHttpClient,
     run_id: &str,
@@ -1234,7 +1211,7 @@ pub(crate) async fn ds_import_wait_for_terminal(
                 emit_ds_import_status(&run, json);
                 return Ok(());
             }
-            // The review pause. Terminal for `start`, a waypoint for --publish.
+            // Review pause: terminal for `start`, intermediate for `--publish`.
             "idle" if goal == DsImportGoal::Staged => {
                 emit_ds_import_status(&run, json);
                 return Ok(());
@@ -1320,8 +1297,6 @@ pub(crate) fn emit_ds_import_status(run: &DesignSystemImportRun, json: bool) {
         if let Some(h) = &run.classified_hint {
             eprintln!("  hint:   {h}");
         }
-        // The one thing the status line can't convey on its own: `idle` means
-        // two different things depending on whether a manifest got staged.
         if run.status == "idle" {
             if run.generated_manifest.is_some() {
                 eprintln!(

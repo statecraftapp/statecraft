@@ -1,4 +1,4 @@
-//! Folder-import file server — trust boundary between the worker and the local tree.
+//! Folder-import file server: trust boundary between the worker and the local tree.
 //!
 //! Enforces path normalization (no `..` or absolute paths), `fs::canonicalize`
 //! confinement under root, secret deny-list, `.gitignore` + [`is_pruned_rel`],
@@ -23,46 +23,26 @@ use crate::folder_apply::{
 };
 use crate::relay_client::RelayConnection;
 
-// Keep these in lockstep with the worker's caps (fileSource.ts) so folder runs
-// behave like github/local runs.
+// Match worker caps in `fileSource.ts`.
 const MAX_FILE_CHARS: usize = 12_000;
 const MAX_GREP_RESULTS: usize = 80;
 const MAX_GREP_LINE: usize = 240;
-// A hard byte ceiling for a single text read. The manifest advertises sizes so
-// the agent normally avoids big files; this refuses the pathological case (a
-// generated bundle / lockfile the agent stumbles into) rather than streaming
-// megabytes just to truncate at 12k chars.
+// Hard byte ceiling for text reads (avoids streaming large bundles before 12k char truncation).
 const MAX_FILE_BYTES: u64 = 2_000_000;
-// Ceiling for binary (base64) reads used by the DS-import materializer: higher
-// than text because bytes go to disk to be compiled (e.g. Yarn Berry releases,
-// large fonts/sprites). Reads above this are refused (`too_large`).
+// Ceiling for binary (base64) reads used by the DS-import materializer.
 const MAX_BINARY_FILE_BYTES: u64 = 16_000_000;
-// Raw bytes returned per base64 read frame. The relay caps a frame at 8 MB
-// (`services/relay/src/index.ts`) and base64 inflates ~1.33×, so a whole-file
-// response above ~6 MB would be dropped by the socket rather than the guard.
-// The worker reads a large file in successive `offset` requests instead
-// (`truncated` tells it to come back for more).
+// Raw bytes per base64 read frame; stays under the relay's 8 MB frame cap after ~1.33x inflation.
 const MAX_BASE64_CHUNK_BYTES: usize = 3_000_000;
-// Cap the manifest so a giant monorepo can't blow the frame. The agent gets a
-// `truncated` flag (plus per-directory drop counts) when this bites. The
-// agent's own view is capped far lower and separately, by `MAX_LIST_RESULTS` in
-// the worker's `remoteSource.ts`, so this number covers the wire frame and the
-// materializer's download volume rather than context.
+// Wire-frame and materializer manifest caps (agent context is capped separately by `MAX_LIST_RESULTS`).
 const MAX_MANIFEST_FILES: usize = 40_000;
-// Companion byte budget, so the count cap can't outrun the relay's 8 MB frame
-// on a repo with very long paths. Roughly `{"path":"…","size":N},` per entry.
 const MAX_MANIFEST_BYTES: usize = 6_000_000;
 const MANIFEST_ENTRY_OVERHEAD_BYTES: usize = 32;
-// The worker's default grep glob (code files only). Kept identical.
+// Matches the worker's default grep glob.
 const DEFAULT_GREP_GLOB: &str = "**/*.{ts,tsx,js,jsx,vue,mjs,cjs,html,json}";
 
-/// True for a root too broad to ever be a legitimate "import this project"
-/// pick: the filesystem root, the user's home dir, or a shallow/system path.
-/// Every front door that lets a page choose the folder (the desktop app's
-/// picker, the local stack's `local serve-folder`) refuses these, so a folder
-/// import can never expose `$HOME` or `/`. Expects a canonical path.
+/// Returns true for paths too broad to serve as a project root (filesystem root,
+/// `$HOME`, or shallow/system paths). Expects a canonical path.
 pub fn is_dangerous_import_root(path: &Path) -> bool {
-    // Depth 0/1 ("/", "/Users", "/Volumes") is never a project folder.
     let depth = path
         .components()
         .filter(|c| matches!(c, std::path::Component::Normal(_)))
@@ -111,13 +91,9 @@ pub async fn serve_folder_run_with_mode(
     serve_inner(client, run_id, run_kind, folder, mode, None).await
 }
 
-/// As [`serve_folder_run`], read-only, with a grant the caller has already
-/// obtained from [`BackendHttpClient::authorize_folder_serve`].
-///
-/// This lets a tray command authorize while the editor waits, so a refused
-/// grant reaches the user as an error, and spawn only the serve loop. When the
-/// command spawned the whole of [`serve_folder_run`] instead, it returned `Ok`
-/// before authorizing, and a refusal was a log line nobody saw.
+/// As [`serve_folder_run`], read-only, using a pre-authorized grant from
+/// [`BackendHttpClient::authorize_folder_serve`] so grant refusals surface
+/// synchronously to the caller before spawning the loop.
 pub async fn serve_folder_run_with_grant(
     client: &BackendHttpClient,
     run_id: &str,
@@ -128,10 +104,8 @@ pub async fn serve_folder_run_with_grant(
     serve_inner(client, run_id, run_kind, folder, ServeMode::ReadOnly, Some(grant)).await
 }
 
-/// As [`serve_folder_run_with_mode`], with a grant the caller has already
-/// obtained from [`BackendHttpClient::authorize_folder_serve`]. Used by
-/// `statecraft local apply-folder` so `localApi.mjs` learns whether the
-/// initial grant succeeded before returning to the browser.
+/// As [`serve_folder_run_with_mode`], with a pre-authorized grant. Used by
+/// `statecraft local apply-folder` so `localApi.mjs` gets grant errors synchronously.
 pub async fn serve_folder_run_with_grant_and_mode(
     client: &BackendHttpClient,
     run_id: &str,
@@ -151,16 +125,13 @@ async fn serve_inner(
     mut mode: ServeMode,
     grant: Option<FolderServeGrant>,
 ) -> Result<()> {
-    // Canonicalize the root once. All confinement checks compare against this
-    // realpath, so a symlinked project dir is handled correctly and every
-    // per-file `canonicalize` result can be `starts_with`-checked against it.
+    // Canonicalize root once so all per-file `starts_with` confinement checks compare realpaths.
     let root = std::fs::canonicalize(folder)
         .with_context(|| format!("resolving folder {}", folder.display()))?;
     if !root.is_dir() {
         return Err(anyhow!("{} is not a directory", root.display()));
     }
 
-    // Get the rendezvous secret + relay endpoint (user-JWT gated server-side).
     let grant = match grant {
         Some(g) => g,
         None => client
@@ -184,18 +155,15 @@ async fn serve_inner(
         "folder-serve: manifest built"
     );
 
-    // In apply mode the worker connects twice: once to materialize the tree
-    // (closing the socket when done), then again minutes later to apply edits.
-    // Re-dial and wait rather than returning; read-only sessions do one connection.
+    // Apply mode reconnects because the worker connects once to materialize
+    // and again later to apply edits; read-only sessions use one connection.
     let mut attempts_left = if matches!(mode, ServeMode::Apply(_)) { 3 } else { 1 };
     let mut applied = false;
     loop {
     let grant = if attempts_left == 3 || matches!(mode, ServeMode::ReadOnly) {
         grant.clone()
     } else {
-        // A fresh grant per reconnect: the first secret may have expired, and
-        // re-minting is refused server-side once the run is terminal, which is
-        // the signal to stop waiting.
+        // Re-authorize per reconnect; refusal signals the run is terminal.
         match client.authorize_folder_serve(run_id, run_kind).await {
             Ok(g) => g,
             Err(e) => {
@@ -217,15 +185,10 @@ async fn serve_inner(
         }
     };
 
-    // Stream the manifest once, up front, so the worker can navigate/glob
-    // without round-trips.
     let manifest_frame = json!({
         "type": "manifest",
         "files": files.iter().map(|f| json!({ "path": f.0, "size": f.1 })).collect::<Vec<_>>(),
         "truncated": truncated,
-        // Which directories lost files to the cap, loudest first. The worker
-        // shows this to the agent, since "this list is short" is only useful
-        // alongside where it is short.
         "truncatedDirs": dropped_by_dir
             .iter()
             .map(|(dir, n)| json!({ "dir": dir, "dropped": n }))
@@ -234,9 +197,6 @@ async fn serve_inner(
     conn.send_json(&manifest_frame).await?;
     tracing::info!(run_id, "folder-serve: paired, manifest sent; serving");
 
-    // Serve loop: answer read/grep until the worker closes the socket (run
-    // done) or it drops. Requests are handled sequentially: a folder import is
-    // one agent, and ordering keeps the code simple.
     loop {
         let frame = match conn.recv_json().await {
             Ok(Some(v)) => v,
@@ -258,9 +218,6 @@ async fn serve_inner(
                     .get("offset")
                     .and_then(|x| x.as_u64())
                     .unwrap_or(0) as usize;
-                // Binary-safe mode: the worker's folder materializer (DS import)
-                // asks for raw bytes base64-encoded; everything else gets the
-                // utf8-lossy text path. Same gate either way.
                 let as_base64 =
                     frame.get("encoding").and_then(|x| x.as_str()) == Some("base64");
                 let resp = handle_read(&root, &allowed, rel, offset, as_base64, id);
@@ -280,9 +237,7 @@ async fn serve_inner(
                     break;
                 }
             }
-            // ---- apply -------------------------------------------------
-            // Guarded by `if let ServeMode::Apply` so read-only sockets fall
-            // through to the ignore arm below.
+            // Apply frames are ignored on read-only sockets.
             "apply_plan" => {
                 let id = frame.get("id").cloned().unwrap_or(Value::Null);
                 if let ServeMode::Apply(session) = &mut mode {
@@ -313,16 +268,11 @@ async fn serve_inner(
                     }
                 }
             }
-            // `list_files`/glob are answered by the worker from the manifest;
-            // it never asks us. Anything else is noise; ignore it.
             _ => {}
         }
     }
 
     conn.close().await;
-    // Read-only: one connection and we're done. Apply: the first disconnect is
-    // the materialize finishing, so come back for the write, unless the apply
-    // already landed or attempts have run out.
     attempts_left -= 1;
     if applied || attempts_left == 0 || matches!(mode, ServeMode::ReadOnly) {
         break;
@@ -711,14 +661,10 @@ fn build_manifest_with(root: &Path, require_git: bool, climb_parents: bool) -> F
             Err(_) => continue,
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        // Secret deny-list — never advertise or serve a sensitive path.
         if is_sensitive_rel(&rel_str) {
             continue;
         }
-        // Defense-in-depth: a symlinked file whose real target escapes the
-        // root, or lands in an ignored/sensitive path, must not be listed.
-        // Drop the entry if we can't even canonicalize it (the read path would
-        // deny it anyway, so advertising it is pointless).
+        // Reject symlinks escaping `root` or targeting pruned/sensitive paths.
         match std::fs::canonicalize(path) {
             Ok(real) => {
                 if !real.starts_with(root) {
@@ -732,8 +678,6 @@ fn build_manifest_with(root: &Path, require_git: bool, climb_parents: bool) -> F
             }
             Err(_) => continue,
         }
-        // Passed every filter → readable. Record it in the allow-set (uncapped)
-        // and as a candidate for the advertised list.
         allowed.insert(rel_str.clone());
         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
         out.push((rel_str, size));
@@ -748,15 +692,11 @@ fn build_manifest_with(root: &Path, require_git: bool, climb_parents: bool) -> F
     }
 }
 
-/// Rank, then cap, then sort.
-///
-/// Keeps all repo metadata, orders remaining files by depth then path, and
-/// reports dropped counts per directory. Ranking before capping ensures
-/// deterministic truncation rather than dropping arbitrary files by walk order.
+/// Rank, cap, and sort manifest entries. Keeps all repo metadata, orders
+/// remaining files by depth then path for deterministic truncation, and
+/// returns per-directory dropped counts.
 fn cap_manifest(all: Vec<(String, u64)>) -> (Vec<(String, u64)>, bool, Vec<(String, usize)>) {
     let total = all.len();
-    // Decorate-sort-undecorate: (tier, depth, path) as one comparable tuple, so
-    // the ranking is computed once per entry rather than per comparison.
     let mut ranked: Vec<(u8, usize, String, u64)> = all
         .into_iter()
         .map(|(rel, size)| {
@@ -782,8 +722,6 @@ fn cap_manifest(all: Vec<(String, u64)>) -> (Vec<(String, u64)>, bool, Vec<(Stri
     files.sort();
     let truncated = files.len() < total;
 
-    // Loudest buckets first, then capped. The count comes from `files` above
-    // rather than this list, so trimming the report cannot flip `truncated`.
     let mut dropped_by_dir: Vec<(String, usize)> = dropped.into_iter().collect();
     dropped_by_dir.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     dropped_by_dir.truncate(10);
@@ -791,13 +729,9 @@ fn cap_manifest(all: Vec<(String, u64)>) -> (Vec<(String, u64)>, bool, Vec<(Stri
     (files, truncated, dropped_by_dir)
 }
 
-/// Files that carry how the repo builds rather than what it renders. Never
-/// dropped by the cap: they are few, they are small, and losing one turns a
-/// diagnosable failure into a mystery (a missing `package.json` reads as "this
-/// package doesn't exist", a missing `.yarnrc.yml` as "this repo doesn't pin a
-/// package manager").
+/// Build/config metadata files preserved ahead of regular source files when
+/// capping the manifest.
 fn is_repo_metadata(rel: &str) -> bool {
-    // Everything we newly serve under `.yarn/` is here by definition.
     if rel.starts_with(".yarn/") || rel.contains("/.yarn/") {
         return true;
     }
@@ -824,7 +758,6 @@ fn is_repo_metadata(rel: &str) -> bool {
     if base.starts_with("readme") {
         return true;
     }
-    // `vite.config.ts`, `nx.json`-adjacent `*.config.mjs`, etc.
     if let Some((stem, ext)) = base.rsplit_once('.') {
         if matches!(ext, "ts" | "js" | "mjs" | "cjs" | "mts" | "cts") && stem.ends_with(".config") {
             return true;
@@ -833,14 +766,11 @@ fn is_repo_metadata(rel: &str) -> bool {
     false
 }
 
-/// The reporting bucket for a dropped path: its first two segments, which in a
-/// monorepo is the package (`packages/twenty-front`).
+/// Reporting bucket for a dropped path: first two path segments (package level in monorepos).
 fn dir_bucket(rel: &str) -> String {
     let mut segs = rel.split('/');
     match (segs.next(), segs.next(), segs.next()) {
-        // Three-or-more segments: the file is inside `a/b/…`.
         (Some(a), Some(b), Some(_)) => format!("{a}/{b}"),
-        // Exactly two: the file is `a/b`, so its directory is `a`.
         (Some(a), Some(_), None) => a.to_string(),
         _ => "(repo root)".to_string(),
     }
@@ -869,10 +799,6 @@ fn handle_read(
             if !meta.is_file() {
                 return json!({ "type": "read_result", "id": id, "status": "not_file" });
             }
-            // Two ceilings, because the two read modes spend the bytes
-            // differently: a text read ends up in the agent's context (and is
-            // truncated to 12k chars anyway), while a base64 read ends up on
-            // disk as a build input.
             let ceiling = if as_base64 {
                 MAX_BINARY_FILE_BYTES
             } else {
@@ -893,14 +819,8 @@ fn handle_read(
                 }
             };
             if as_base64 {
-                // Binary-safe path (folder materializer): return raw bytes so
-                // fonts/images/package-manager binaries reconstruct exactly. No
-                // utf8 lossy pass, no char slicing.
-                //
-                // Chunked on `offset`: base64 inflates ~1.33×, so a whole-file
-                // response for anything past ~6 MB would exceed the relay's
-                // 8 MB frame and be dropped by the socket rather than refused
-                // by a guard. The worker loops until `truncated` is false.
+                // Chunk raw bytes on `offset` so base64 responses stay under the
+                // relay's 8 MB frame cap; caller loops until `truncated` is false.
                 let start = offset.min(bytes.len());
                 let end = (start + MAX_BASE64_CHUNK_BYTES).min(bytes.len());
                 let encoded =
@@ -914,9 +834,7 @@ fn handle_read(
                     "truncated": end < bytes.len(),
                 });
             }
-            // Lossy UTF-8 (source files are text; a stray invalid byte
-            // shouldn't fail the whole read). Char-slice to mirror the worker's
-            // `buf.slice(offset, offset + MAX_FILE_CHARS)`.
+            // Lossy UTF-8 char-sliced to mirror the worker's `buf.slice(offset, offset + MAX_FILE_CHARS)`.
             let content = String::from_utf8_lossy(&bytes);
             let chars: Vec<char> = content.chars().collect();
             let total = chars.len();
@@ -939,17 +857,12 @@ enum ReadDeny {
     NotFound,
 }
 
-/// Canonicalize + confine + deny-list a single requested path. Returns the
-/// realpath on success. `NotFound` for a path that doesn't exist; `Denied` for
-/// traversal, symlink escape, or a sensitive/ignored/gitignored path.
+/// Canonicalize, confine, and check a requested path against `allowed` and the
+/// sensitive/pruned deny-lists.
 ///
-/// The authoritative gate is `allowed` — the set of relative paths the manifest
-/// walk accepted (respecting `.gitignore`, the secret deny-list, and symlink
-/// confinement). A path absent from it is denied before we touch the disk, so
-/// a gitignored secret with a non-obvious name (e.g. `terraform.tfstate`) can't
-/// be read by a guessed path even though the name-based deny-list wouldn't catch
-/// it. The per-request `normalize_rel` / `is_sensitive_rel` / realpath checks
-/// below remain as defense-in-depth.
+/// `allowed` is the uncapped set of paths accepted by the manifest walk; paths
+/// absent from it are denied before touching disk so gitignored files cannot be
+/// read by guessed names. Realpath and deny-list checks remain as defense-in-depth.
 fn resolve_confined(root: &Path, allowed: &HashSet<String>, rel: &str) -> Result<PathBuf, ReadDeny> {
     let norm = normalize_rel(rel).ok_or(ReadDeny::Denied)?;
     if !allowed.contains(&norm) {
@@ -963,13 +876,10 @@ fn resolve_confined(root: &Path, allowed: &HashSet<String>, rel: &str) -> Result
         Ok(p) => p,
         Err(_) => return Err(ReadDeny::NotFound),
     };
-    // Confinement — realpath (symlinks resolved) must stay under root.
     if !real.starts_with(root) {
         return Err(ReadDeny::Denied);
     }
-    // Re-check the resolved path against the deny-list / ignore-list, so a
-    // benign-looking symlink can't point at a secret or an ignored dir inside
-    // the root.
+    // Re-check resolved symlink target against pruned/sensitive rules.
     if let Ok(real_rel) = real.strip_prefix(root) {
         if is_pruned_rel(real_rel) || is_sensitive_rel(&real_rel.to_string_lossy()) {
             return Err(ReadDeny::Denied);
@@ -978,10 +888,9 @@ fn resolve_confined(root: &Path, allowed: &HashSet<String>, rel: &str) -> Result
     Ok(real)
 }
 
-/// Mirror of `export/writeGuard.ts:canonicalizeRel` + the traversal rejection:
-/// backslashes → `/`, strip leading `./`, drop `.`/empty segments, reject any
-/// `..` segment or a leading `/` (absolute). Returns `None` when the path is
-/// absolute, escapes, or is empty.
+/// Normalize a relative path (mirrors `export/writeGuard.ts:canonicalizeRel`):
+/// converts backslashes, strips `./` and empty segments, and returns `None`
+/// for absolute paths, `..` segments, or empty paths.
 fn normalize_rel(rel: &str) -> Option<String> {
     let slashed = rel.replace('\\', "/");
     let mut s = slashed.trim();
@@ -989,7 +898,7 @@ fn normalize_rel(rel: &str) -> Option<String> {
         s = rest;
     }
     if s.starts_with('/') {
-        return None; // absolute
+        return None;
     }
     let mut segs: Vec<&str> = Vec::new();
     for seg in s.split('/') {
@@ -997,7 +906,7 @@ fn normalize_rel(rel: &str) -> Option<String> {
             continue;
         }
         if seg == ".." {
-            return None; // traversal
+            return None;
         }
         segs.push(seg);
     }
@@ -1007,11 +916,9 @@ fn normalize_rel(rel: &str) -> Option<String> {
     Some(segs.join("/"))
 }
 
-/// Code-file extensions, where a `password`/`secret`/`credential` in the name
-/// is almost always a UI component or a helper rather than a stored
-/// credential. Mirrors `untrusted.ts:CODE_EXTENSIONS` and deliberately excludes
-/// data/config extensions (`json`, `yaml`, `txt`, …), which is where a real
-/// secret carrying one of those words lives.
+/// Code-file extensions exempt from fuzzy secret-name checks (`password`,
+/// `secret`, `credential`). Mirrors `untrusted.ts:CODE_EXTENSIONS`; excludes
+/// data/config extensions (`json`, `yaml`, `txt`).
 fn has_code_extension(lower_rel: &str) -> bool {
     let base = lower_rel.rsplit('/').next().unwrap_or(lower_rel);
     let Some((_, ext)) = base.rsplit_once('.') else {
@@ -1029,19 +936,14 @@ pub fn normalize_rel_pub(rel: &str) -> Option<String> {
     normalize_rel(rel)
 }
 
-/// Port of `services/journey-worker/src/untrusted.ts:isSensitivePath`
-/// (keep the two in lockstep). Operates on a forward-slashed relative path.
-/// Case-insensitive.
+/// Port of `services/journey-worker/src/untrusted.ts:isSensitivePath` (keep in sync).
 pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
     let lower = rel.replace('\\', "/").to_lowercase();
-    // Precise: Terraform state routinely carries live credentials and is
-    // commonly gitignored in a working tree. Always applied.
     if lower.contains(".tfstate") {
         return true;
     }
-    // Fuzzy name hints apply only to non-code files (data/config like
-    // `credentials.json`), avoiding false positives on UI components such as
-    // `PasswordField.tsx`. `.env` and `.gitignore` are enforced separately.
+    // Fuzzy name hints apply only to non-code files to avoid false positives on
+    // UI components like `PasswordField.tsx`.
     if !has_code_extension(&lower)
         && (lower.contains("secret")
             || lower.contains("credential")
@@ -1051,7 +953,6 @@ pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
     {
         return true;
     }
-    // Suffixes: private-key / cert / keystore containers.
     for suf in [
         ".pem", ".key", ".p12", ".pfx", ".p8", ".ppk", ".jks", ".keystore",
     ] {
@@ -1059,8 +960,6 @@ pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
             return true;
         }
     }
-    // Per-segment: .env(.…), SSH private keys of every common algorithm, and
-    // the well-known credential dotfiles.
     for seg in lower.split('/') {
         if seg == ".env" || seg.starts_with(".env.") {
             return true;
@@ -1083,23 +982,16 @@ pub(crate) fn is_sensitive_rel(rel: &str) -> bool {
 }
 
 /// Committed `.yarn/` subdirectories required for Yarn Berry installs
-/// (`releases/` for `yarnPath`, `patches/` for `patch:` resolutions,
-/// `plugins/`, `versions/`). Other `.yarn/` entries (`cache/`, `unplugged/`,
-/// `install-state.gz`, `build-state.yml`) are regenerable and stay pruned.
+/// (`releases/`, `patches/`, `plugins/`, `versions/`). Other `.yarn/` entries
+/// remain pruned.
 const YARN_SERVED_SUBDIRS: &[&str] = &["releases", "patches", "plugins", "versions"];
 
-/// Derived `.nx/` subdirectories to prune (inverse of [`YARN_SERVED_SUBDIRS`]).
-/// `.nx` is ignored wholesale by [`crate::workspace_watcher::IGNORED_DIR_NAMES`],
-/// but nx wrapper repos commit `.nx/nxw.js` which installs require, so only
-/// these derived/on-demand subdirs are pruned.
+/// Derived `.nx/` subdirectories to prune; committed files like `.nx/nxw.js` are served.
 const NX_PRUNED_SUBDIRS: &[&str] = &["cache", "workspace-data", "installation"];
 
-/// Whether this repo-relative path should be pruned from the served tree.
-///
-/// Uses [`crate::workspace_watcher::IGNORED_DIR_NAMES`] with path-level
-/// exceptions for `.yarn` ([`YARN_SERVED_SUBDIRS`]) and `.nx`
-/// ([`NX_PRUNED_SUBDIRS`]), which the watcher ignores wholesale to avoid
-/// churn during installs but the folder server must partially serve.
+/// Whether `rel` should be pruned from the served tree. Uses
+/// [`crate::workspace_watcher::IGNORED_DIR_NAMES`] with exceptions for `.yarn`
+/// ([`YARN_SERVED_SUBDIRS`]) and `.nx` ([`NX_PRUNED_SUBDIRS`]).
 pub(crate) fn is_pruned_rel(rel: &Path) -> bool {
     let segs: Vec<&str> = rel
         .components()
@@ -1109,18 +1001,13 @@ pub(crate) fn is_pruned_rel(rel: &Path) -> bool {
         })
         .collect();
     for (i, seg) in segs.iter().enumerate() {
-        // `.yarn` is in IGNORED_DIR_NAMES, so this arm has to come first.
+        // Must precede `IGNORED_DIR_NAMES` check because `.yarn` and `.nx` are in that list.
         if *seg == ".yarn" {
             return match segs.get(i + 1) {
-                // The child decides, not the parent.
                 Some(next) => !YARN_SERVED_SUBDIRS.contains(next),
-                // `.yarn` itself: descend and judge each child.
                 None => false,
             };
         }
-        // `.nx` is in IGNORED_DIR_NAMES too, and for the same reason has to be
-        // judged a child at a time. Inverse of the `.yarn` arm: here the named
-        // children are the regenerable ones.
         if *seg == ".nx" {
             return match segs.get(i + 1) {
                 Some(next) => NX_PRUNED_SUBDIRS.contains(next),
@@ -1137,11 +1024,8 @@ pub(crate) fn is_pruned_rel(rel: &Path) -> bool {
     false
 }
 
-/// `filter_entry` predicate shared by the manifest walk and the grep walk.
-/// Directories only. A file whose name happens to collide with an ignored
-/// directory name is caught by the per-entry recheck in [`build_manifest`],
-/// which is also what prunes `.yarn/install-state.gz` (a file sitting directly
-/// under a directory we now descend into).
+/// Directory filter shared by manifest and grep walks. File-level rechecks in
+/// [`build_manifest`] catch files directly under partially served dirs (e.g. `.yarn/install-state.gz`).
 fn keep_walk_entry(root: &Path, entry: &ignore::DirEntry) -> bool {
     let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
     if !is_dir {
@@ -1156,9 +1040,7 @@ fn keep_walk_entry(root: &Path, entry: &ignore::DirEntry) -> bool {
 // ---- grep -----------------------------------------------------------------
 
 fn handle_grep(root: &Path, pattern: &str, glob: Option<&str>, flags: &str, id: Value) -> Value {
-    // Build the regex with the worker's flag semantics (i/m/s only). Rust's
-    // regex dialect differs slightly from JS but covers the common cases the
-    // agent uses (classes, alternation, anchors).
+    // Supports i/m/s flags to match worker semantics.
     let case_insensitive = flags.contains('i');
     let multi_line = flags.contains('m');
     let dot_all = flags.contains('s');
@@ -1180,8 +1062,6 @@ fn handle_grep(root: &Path, pattern: &str, glob: Option<&str>, flags: &str, id: 
     let globset = match build_globset(glob.unwrap_or(DEFAULT_GREP_GLOB)) {
         Ok(g) => g,
         Err(_) => {
-            // Fall back to the default glob rather than erroring, matching the
-            // worker's forgiving behaviour.
             build_globset(DEFAULT_GREP_GLOB).expect("default grep glob is valid")
         }
     };
@@ -1214,14 +1094,8 @@ fn handle_grep(root: &Path, pattern: &str, glob: Option<&str>, flags: &str, id: 
         if is_sensitive_rel(&rel) || is_pruned_rel(Path::new(&rel)) || !globset.is_match(&rel) {
             continue;
         }
-        // Per-file size cap (mirrors handle_read's MAX_FILE_BYTES): never slurp
-        // a huge committed bundle/lockfile wholesale into memory just to grep
-        // it. Without this a broad glob (`**/*` / `**/*.json`) over a repo with
-        // a few large committed files could spike the daemon's RSS on the
-        // user's own machine. Symlink escape is not a concern here: the walk
-        // keeps `follow_links(false)` (the default), so a symlink is reported
-        // as a non-`is_file` entry and skipped above, so grep only ever reads
-        // real files rooted under `root`.
+        // Cap per-file size to bound daemon RSS; `follow_links` is false by
+        // default so symlinks are skipped by the `is_file` check above.
         if entry.metadata().map(|m| m.len()).unwrap_or(0) > MAX_FILE_BYTES {
             continue;
         }
@@ -1258,12 +1132,8 @@ fn build_globset(glob: &str) -> Result<GlobSet> {
 
 // ---- apply handlers -------------------------------------------------------
 
-/// Vet a proposed set of writes, then ask the user.
-///
-/// Order matters: every gate runs before the dialog, so the user is shown a
-/// decision that has already been validated, rather than a list containing
-/// something we were going to refuse anyway. No byte has moved at this point;
-/// the plan frame is metadata only.
+/// Vet a proposed write plan and check preconditions before showing the user
+/// confirmation dialog. The plan frame is metadata only; no files are written here.
 async fn handle_apply_plan(
     root: &Path,
     allowed: &HashSet<String>,
@@ -1289,10 +1159,7 @@ async fn handle_apply_plan(
     let rejected =
         vet_plan_with_limits(&files, allowed, session.allowed_prefixes.as_deref(), limits);
     if !rejected.is_empty() {
-        // Log the per-path reasons here, on the machine that made the decision.
-        // The wire summary is deliberately coarse, and this is the only place
-        // that knows which of the six rules fired; without it an apply refusal
-        // is undiagnosable from the log alone.
+        // Log per-path refusal reasons locally since the wire summary is coarse.
         tracing::warn!(
             "folder-apply: refused {} of {} path(s); scope={:?}; {}",
             rejected.len(),
@@ -1308,8 +1175,7 @@ async fn handle_apply_plan(
             "reason": "some paths are not writable", "rejectedPaths": rejected });
     }
 
-    // Staleness interlock: refuse the whole plan if anything drifted, so a
-    // change is never half-applied over a file someone edited underneath us.
+    // Refuse the whole plan if any target file drifted on disk.
     match check_preconditions(root, &files) {
         Ok(drifted) if !drifted.is_empty() => {
             return json!({ "type": "apply_plan_result", "id": id, "status": "rejected",
@@ -1338,15 +1204,12 @@ async fn handle_apply_plan(
     json!({ "type": "apply_plan_result", "id": id, "status": "accepted" })
 }
 
-/// Stage one file's body outside the repo. Never writes into the working tree;
-/// that only happens in `apply_commit`, after every body has arrived.
+/// Stage one file body outside the repo. Working-tree writes happen only in `apply_commit`.
 fn handle_apply_chunk(session: &mut ApplySession, frame: &Value) -> Result<()> {
     if !session.confirmed {
         return Err(anyhow!("chunk before an accepted plan"));
     }
     let rel = frame.get("rel").and_then(|x| x.as_str()).unwrap_or("");
-    // Only paths from the accepted plan. A chunk naming anything else is
-    // either a bug or an attempt to smuggle a path past the vetting.
     if !session.plan.iter().any(|f| f.rel == rel) {
         return Err(anyhow!("chunk for an unplanned path: {rel}"));
     }
@@ -1355,8 +1218,7 @@ fn handle_apply_chunk(session: &mut ApplySession, frame: &Value) -> Result<()> {
         .decode(b64)
         .context("decoding chunk")?;
     let dest = session.staging_dir.join(rel);
-    // Confinement inside staging too: it is cheap, and staging paths come from
-    // the same untrusted side as everything else.
+    // Confine staged paths under `staging_dir`.
     let staging = std::fs::canonicalize(&session.staging_dir).unwrap_or(session.staging_dir.clone());
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).context("creating staging dir")?;
@@ -1378,11 +1240,7 @@ fn handle_apply_chunk(session: &mut ApplySession, frame: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Re-vet the staged set, then rename each file into place.
-///
-/// This is gate two, mirroring `open_pr`'s re-validation on the GitHub path:
-/// the bodies that actually arrived are hashed and checked against what was
-/// approved, so an accepted plan can't be followed by different content.
+/// Verify staged file hashes against the approved plan, then commit into `root`.
 fn handle_apply_commit(
     root: &Path,
     run_id: &str,
@@ -1486,10 +1344,6 @@ mod tests {
         }
     }
 
-    /// The name hints must not fire on code files. Before this, a design system
-    /// with a `PasswordField` component could be inlined but never written
-    /// back: the read path hid it and the write guard refused it, so the
-    /// component the designer edited could never ship.
     #[test]
     fn sensitive_allows_code_files_named_after_credentials() {
         for p in [
@@ -1499,21 +1353,17 @@ mod tests {
             "src/components/CredentialForm.jsx",
             "styles/password-meter.css",
             "src/lib/ServiceAccountBadge.tsx",
-            // Deliberate: a code file whose stem is the word. See the residual
-            // risk note on `is_sensitive_rel`.
             "src/secrets.ts",
         ] {
             assert!(!is_sensitive_rel(p), "expected allowed: {p}");
         }
     }
 
-    /// A code extension must not launder the precise rules; those apply to
-    /// every file regardless of extension.
     #[test]
     fn code_extension_does_not_launder_precise_rules() {
         for p in [
-            "src/.env.ts",       // .env(.) segment rule
-            "infra/x.tfstate.ts", // .tfstate substring
+            "src/.env.ts",
+            "infra/x.tfstate.ts",
             ".git/hooks/pre-commit.js",
             "keys/id_rsa.js",
         ] {
@@ -1528,7 +1378,7 @@ mod tests {
             "package.json",
             "app/layout.tsx",
             "styles/globals.css",
-            ".envrc", // not .env(.|$), must not match, mirrors the JS regex
+            ".envrc",
             "environment.ts",
         ] {
             assert!(!is_sensitive_rel(p), "expected allowed: {p}");
@@ -1544,25 +1394,17 @@ mod tests {
         fs::write(root.join(".env"), "SECRET=1\n").unwrap();
         fs::write(root.join("terraform.tfstate"), "creds\n").unwrap();
 
-        // The allow-set is what the manifest walk produced. `.env` /
-        // `terraform.tfstate` are excluded from it (deny-list / would be
-        // gitignored) even though they exist on disk; `ghost.tsx` is in the set
-        // but not on disk (simulates a race: listed, then deleted).
+        // `ghost.tsx` is listed but missing on disk (simulates post-walk deletion).
         let allowed: HashSet<String> =
             ["src/App.tsx", "ghost.tsx"].iter().map(|s| s.to_string()).collect();
 
-        // Normal file present in the allow-set resolves.
         assert!(resolve_confined(&root, &allowed, "src/App.tsx").is_ok());
 
-        // Traversal is denied (normalize rejects `..`).
         assert!(matches!(
             resolve_confined(&root, &allowed, "../outside.txt"),
             Err(ReadDeny::Denied)
         ));
 
-        // A secret that exists on disk but is absent from the allow-set is
-        // denied. The read path enforces the manifest's filter as well as the
-        // name-based deny-list.
         assert!(matches!(
             resolve_confined(&root, &allowed, ".env"),
             Err(ReadDeny::Denied)
@@ -1572,14 +1414,12 @@ mod tests {
             Err(ReadDeny::Denied)
         ));
 
-        // A path not in the allow-set is denied even if it doesn't exist (no
-        // filesystem probe / oracle).
+        // Paths outside `allowed` return Denied even if absent (no existence oracle).
         assert!(matches!(
             resolve_confined(&root, &allowed, "src/Missing.tsx"),
             Err(ReadDeny::Denied)
         ));
 
-        // A path in the allow-set that vanished from disk is NotFound.
         assert!(matches!(
             resolve_confined(&root, &allowed, "ghost.tsx"),
             Err(ReadDeny::NotFound)
@@ -1595,12 +1435,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
-        // A benign-looking name inside the root that points at a secret outside.
         symlink(outside.path().join("id_rsa"), root.join("innocent.txt")).unwrap();
 
-        // Even if the allow-set somehow contained the symlink name (it will not
-        // in practice, since symlinks are skipped by the manifest walk), realpath
-        // confinement resolves it and sees it escapes root. Defense-in-depth.
+        // Even if the symlink were in `allowed`, realpath confinement rejects it.
         let allowed: HashSet<String> = ["innocent.txt".to_string()].into_iter().collect();
         assert!(matches!(
             resolve_confined(&root, &allowed, "innocent.txt"),
@@ -1608,8 +1445,6 @@ mod tests {
         ));
     }
 
-    /// Yarn Berry pins its binary at `.yarn/releases/yarn-4.x.cjs`; serve
-    /// releases/patches/plugins while still pruning `.yarn/cache` and state files.
     #[test]
     fn yarn_releases_are_served_but_the_cache_is_not() {
         for served in [
@@ -1632,7 +1467,6 @@ mod tests {
         ] {
             assert!(is_pruned_rel(Path::new(pruned)), "expected pruned: {pruned}");
         }
-        // The rest of the watcher's list still applies unchanged.
         for pruned in [
             "node_modules/react/index.js",
             ".git/config",
@@ -1651,8 +1485,6 @@ mod tests {
 
     #[test]
     fn nx_caches_are_pruned_but_the_wrapper_is_served() {
-        // Serve committed `.nx/nxw.js` wrapper while pruning `.nx/cache` and
-        // workspace-data so Nx repos with an `"installation"` block can install.
         for served in [".nx/nxw.js", "nx.json", "nx", "packages/ui/.nx/nxw.js"] {
             assert!(
                 !is_pruned_rel(Path::new(served)),
@@ -1671,8 +1503,6 @@ mod tests {
         }
     }
 
-    /// The manifest walk and the read gate have to agree: a path we advertise
-    /// must be readable, and one we prune must be denied even by exact name.
     #[test]
     fn manifest_and_read_gate_agree_about_yarn() {
         let dir = tempfile::tempdir().unwrap();
@@ -1700,8 +1530,6 @@ mod tests {
 
     #[test]
     fn manifest_and_read_gate_agree_about_nx() {
-        // The twin of the yarn pair above, which exists to catch the
-        // "advertised in the manifest, then denied on read" drift.
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         fs::create_dir_all(root.join(".nx/workspace-data")).unwrap();
@@ -1728,15 +1556,10 @@ mod tests {
         ));
     }
 
-    /// A file past the base64 chunk ceiling comes back in successive `offset`
-    /// requests and reassembles byte-for-byte. Without this, Yarn's ~5.8 MB
-    /// release binary would base64-inflate past the relay's 8 MB frame cap and
-    /// be dropped by the socket rather than refused by a guard.
     #[test]
     fn base64_read_chunks_and_reassembles() {
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
-        // Two-and-a-bit chunks of non-utf8 bytes.
         let raw: Vec<u8> = (0..(MAX_BASE64_CHUNK_BYTES * 2 + 1234))
             .map(|i| (i % 256) as u8)
             .collect();
@@ -1765,12 +1588,9 @@ mod tests {
         assert_eq!(assembled, raw);
     }
 
-    /// Truncation must be deterministic and metadata-preserving (ranking runs
-    /// before capping rather than taking arbitrary walk order).
     #[test]
     fn cap_keeps_metadata_and_reports_what_it_dropped() {
         let mut all: Vec<(String, u64)> = Vec::new();
-        // One package.json buried deep, plus enough noise to blow any cap.
         all.push(("packages/deep/nested/pkg/package.json".to_string(), 10));
         for i in 0..(MAX_MANIFEST_FILES + 500) {
             all.push((format!("packages/twenty-front/src/f{i}.tsx"), 1));
@@ -1786,7 +1606,6 @@ mod tests {
         );
         assert_eq!(dropped.first().map(|d| d.0.as_str()), Some("packages/twenty-front"));
         assert_eq!(dropped.iter().map(|d| d.1).sum::<usize>(), 501);
-        // Sorted for the wire after the cap, not before it.
         let mut sorted = files.clone();
         sorted.sort();
         assert_eq!(files, sorted);
@@ -1801,8 +1620,6 @@ mod tests {
 
     #[test]
     fn read_base64_roundtrips_raw_bytes() {
-        // Binary-safety regression: base64 reads must return non-UTF8 bytes
-        // (fonts/images) intact without lossy UTF-8 decoding.
         let dir = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(dir.path()).unwrap();
         let raw: Vec<u8> = vec![0x00, 0xFF, 0xFE, 0x01, 0x80, b'h', b'i', 0x7F];
@@ -1817,15 +1634,11 @@ mod tests {
         let decoded = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
         assert_eq!(decoded, raw);
 
-        // The text path on the same bytes is lossy and would not round-trip,
-        // confirming the base64 branch ran rather than the text one.
         let text_resp = handle_read(&root, &allowed, "logo.woff2", 0, false, json!(2));
         assert!(text_resp.get("totalChars").is_some());
     }
 
-    /// The worker keeps its own copy of these rules
-    /// (`services/journey-worker/src/folderFilter.ts`) and tests it against the
-    /// same file, so a rule changed on one side fails a test on the other.
+    /// Shared fixture with `services/journey-worker/src/folderFilter.ts`.
     #[test]
     fn filter_rules_match_the_shared_cases() {
         let cases: Value = serde_json::from_str(include_str!("folder_filter_cases.json")).unwrap();

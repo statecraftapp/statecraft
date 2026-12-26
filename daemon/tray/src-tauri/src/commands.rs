@@ -287,12 +287,9 @@ async fn outcome_from_sign_in(
     }
 }
 
-/// Kick off a browser-handoff sign-in over a loopback `127.0.0.1:<port>/callback`
-/// receiver. Binds an ephemeral loopback listener, opens the editor's
-/// `/auth/desktop` page in the default browser, redeems the returned one-shot
-/// PKCE ticket in the background, and responds with `303 See Other` directly to
-/// the team server's editor (`<site_url>/`) — avoiding custom-scheme OS dialogs
-/// and dead-end confirmation tabs.
+/// Start browser-handoff sign-in over a loopback `127.0.0.1:<port>/callback`
+/// listener. Opens `<site_url>/auth/desktop` in the default browser, redeems
+/// the one-shot PKCE ticket, and redirects (`303 See Other`) into `<site_url>/`.
 pub async fn begin_browser_auth_inner(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -383,9 +380,8 @@ pub async fn begin_browser_auth(
     begin_browser_auth_inner(&app, &state).await
 }
 
-/// Redeem a `desktop-ticket` for a fresh daemon session and start engines.
-/// Shared by `handle_deep_link_url` (native browser handoff) and
-/// `complete_daemon_provision` (webview-driven daemon provisioning).
+/// Redeem a `desktop-ticket` for a daemon session and start sync engines.
+/// Shared by `handle_deep_link_url` and `complete_daemon_provision`.
 pub async fn redeem_ticket_and_finish(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -400,26 +396,20 @@ pub async fn redeem_ticket_and_finish(
     let tokens = result.tokens.ok_or_else(|| {
         "Server did not return tokens for the redeemed ticket.".to_string()
     })?;
-    // No deterministic email is known here: the session's userId lives only
-    // inside the JWT. `StoredAuth.user_id` is a display hint, so leaving it
-    // None is harmless; a real email will re-populate on next logout/login.
+    // Email is not returned by ticket redemption; `StoredAuth.user_id` is display-only.
     finish_sign_in(app, state, &client, tokens, "").await
 }
 
 // --- Desktop-editor auth glue -------------------------------------------
-// Desktop shell maintains two sessions: the editor webview's `server/auth`
-// session (WKWebView localStorage) and the daemon's `auth.json`. OAuth runs in
-// the system browser (Google blocks embedded WKWebViews), returning a ticket
-// relayed to the webview; daemon provisioning is a separate browser-free ticket
-// exchange driven by the authed webview.
+// Desktop shell maintains two independent sessions: the editor webview's
+// `server/auth` session (WKWebView localStorage) and the daemon's `auth.json`.
+// OAuth runs in the system browser (Google blocks embedded WKWebViews), returning
+// a ticket relayed to the webview; daemon provisioning is a separate ticket
+// exchange driven by the authenticated webview.
 
-/// Open the system browser to the editor's `/auth/desktop` handoff for a
-/// webview-initiated OAuth sign-in. Unlike `begin_browser_auth` (which mints
-/// the PKCE pair in Rust for the native tray flow), here the webview owns
-/// `state` + `codeVerifier`, so Rust only builds the URL from the
-/// compile-time site + deep-link scheme and opens the browser. The return
-/// leg lands in `handle_deep_link_url`, which relays the ticket to the
-/// webview via the `oauth-ticket` event.
+/// Open the system browser to `/auth/desktop` for a webview-initiated OAuth
+/// sign-in. The webview owns `state` and `codeVerifier`; `handle_deep_link_url`
+/// relays the returned ticket via the `oauth-ticket` event.
 #[tauri::command]
 pub async fn open_oauth_handoff(
     app: AppHandle,
@@ -434,19 +424,15 @@ pub async fn open_oauth_handoff(
         .map_err(|e| format!("{e:#}"))
 }
 
-/// PKCE challenge the webview mints a `desktop-ticket` against when
-/// provisioning the daemon session.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonProvisionChallenge {
     pub challenge: String,
 }
 
-/// Begin provisioning the daemon's own Backend session (session B) once the
-/// webview is authenticated. Generates a fresh PKCE pair, stashes the
-/// verifier in the single pending-handoff slot, and returns the challenge so
-/// the webview can `mintTicket({ challenge })` against its authed client. The
-/// two sessions stay independent (anti-replay: never share a refresh token).
+/// Begin provisioning the daemon's independent Backend session (never shares
+/// refresh tokens with the webview). Stashes the PKCE verifier and returns the
+/// challenge for the webview's `mintTicket({ challenge })`.
 #[tauri::command]
 pub async fn begin_daemon_provision(
     state: State<'_, Arc<AppState>>,
@@ -458,10 +444,8 @@ pub async fn begin_daemon_provision(
     Ok(DaemonProvisionChallenge { challenge })
 }
 
-/// Complete daemon provisioning: redeem the ticket the webview minted against
-/// the stashed verifier, mint the daemon session, persist it, and start the
-/// sync engines. Sourced from an in-process handoff (no browser round-trip),
-/// so there's no `state` to match; see `take_pending_handoff_any`.
+/// Redeem the webview-minted ticket against the stashed verifier, persist the
+/// daemon session, and start sync engines.
 #[tauri::command]
 pub async fn complete_daemon_provision(
     app: AppHandle,
@@ -492,8 +476,7 @@ async fn finish_sign_in(
     };
     auth::save(&stored).map_err(|e| format!("{e:#}"))?;
     state.set_auth(Some(stored)).await;
-    // On a team server the app runs folder sync itself. A no-op on this Mac,
-    // where the local stack's sync child signs itself in.
+    // Starts team-server folder sync (no-op in local mode).
     state.start_team_sync().await;
     let _ = crate::tray::rebuild_menu(app, state).await;
     Ok(state.snapshot().await)
@@ -505,14 +488,9 @@ pub async fn logout(
     state: State<'_, Arc<AppState>>,
 ) -> Result<StatusSnapshot, String> {
     state.set_auth(None).await;
-    // Folder sync on a team server keeps its session in memory, so it has to
-    // stop as well. A no-op on this Mac.
     state.stop_team_sync().await;
-    // Signs the machine out: `auth::clear()` clears the CLI's credential
-    // alongside the tray's. Clearing only ours would leave a CLI on the same
-    // machine still syncing the projects the user just signed out of, and
-    // wouldn't even stick: `state::bootstrap` would silently re-provision from
-    // the CLI's session on the next launch.
+    // Clears the shared CLI/tray credential so `state::bootstrap` does not
+    // re-provision from the CLI session on next launch.
     let _ = auth::clear();
     let _ = crate::tray::rebuild_menu(&app, &state).await;
     Ok(state.snapshot().await)
@@ -520,11 +498,9 @@ pub async fn logout(
 
 // --- Where Statecraft runs: this Mac or a team server ---------------------
 //
-// These are granted to the bundled splash only (`capabilities/default.json`),
-// never to remote content (`remote.json`). The team server's editor is not
-// loaded in this window at all: it opens in the browser, because its origin is
-// not known at build time and granting IPC to it would let whoever controls
-// that server drive native commands on this Mac.
+// Granted only to the bundled splash (`capabilities/default.json`), never to
+// remote content (`remote.json`). A team server's editor opens in the browser
+// because its origin is not known at build time and must not get native IPC.
 
 /// What the splash shows: where Statecraft runs, and on a team server, the
 /// sign-in and sync state.
@@ -676,17 +652,9 @@ pub fn show_splash(app: &AppHandle, screen: &str) {
     }
 }
 
-/// Hint-text suggestions the LiveSourceWizard surfaces next to its
-/// Tailwind path inputs. Mirrors the CLI's on-TTY prompt orientation: it
-/// lists every conventional path that exists on disk (or none, when
-/// nothing matches) so the user has anchor candidates without the UI
-/// silently pre-filling and getting accepted-through. The inputs start
-/// blank and the user types explicitly, because an earlier
-/// "first-found → pre-fill the input" shape sent engineers down the wrong
-/// path in monorepo subpackages whose globals/config lived outside the
-/// conventional set. Wraps the Rust helpers (`existing_tailwind_globals` /
-/// `existing_tailwind_config`) so the wizard, CLI prompt, and Rust
-/// validators all agree on what "conventional" means.
+/// Conventional Tailwind path hints for the LiveSourceWizard inputs.
+/// Inputs start blank; suggestions are display-only hints wrapping the Rust
+/// helpers so wizard, CLI, and validators share one list of conventions.
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TailwindPathSuggestions {
@@ -720,13 +688,8 @@ pub fn suggest_tailwind_paths(repo_root: String) -> TailwindPathSuggestions {
     }
 }
 
-/// Hint-text candidates for the wizard's `panda.config.*` input. Same
-/// shape as [`TailwindPathSuggestions`]: `found` lists conventional
-/// paths that exist on disk; `conventions` lists everything the
-/// daemon would check so the wizard can render a "none found
-/// (checked: …)" line as orientation. The input itself stays blank
-/// so the user types or pastes the path explicitly (same anti-pattern
-/// avoidance as the Tailwind globals prompt).
+/// Conventional `panda.config.*` path hints for the wizard input (same shape as
+/// [`TailwindPathSuggestions`]).
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PandaConfigPathSuggestions {
@@ -749,12 +712,8 @@ pub fn suggest_panda_config_paths(repo_root: String) -> PandaConfigPathSuggestio
     }
 }
 
-/// User-triggered full sync. Reconciles the project/workspace list and
-/// forces a `pull_and_apply` on every running workspace engine so DS
-/// changes made via the CLI or web editor land in the tray immediately,
-/// without waiting on each engine's back-off poll (up to 90s when idle).
-/// Stamps `last_sync_at_ms` on completion; the Synced badge reads that
-/// for its "Last synced X ago" tooltip.
+/// Trigger an immediate full sync across all running workspace engines without
+/// waiting for the idle backoff poll.
 #[tauri::command]
 pub async fn sync_now(
     state: State<'_, Arc<AppState>>,
@@ -769,21 +728,14 @@ pub async fn choose_folder(
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> Result<StatusSnapshot, String> {
-    // Canonicalise before persisting so this writer and the CLI's
-    // (`config set sync-folder`, which already canonicalises) agree on the
-    // spelling of a path. The tray now adopts folder changes from
-    // `settings.json` on every discovery tick, and two spellings of the same
-    // directory would otherwise read as a change every 8s forever. Creating the
-    // directory first mirrors the CLI: canonicalize fails on a path that
-    // doesn't exist yet.
+    // Create and canonicalize before persisting so this matches `config set sync-folder`
+    // and the discovery tick does not treat two spellings of the same path as a change.
     let raw = PathBuf::from(path);
     let folder = std::fs::create_dir_all(&raw)
         .and_then(|()| raw.canonicalize())
         .unwrap_or(raw);
     crate::state::save_folder(&folder).map_err(|e| format!("{e:#}"))?;
 
-    // The sync process adopts the folder from settings.json when told to sync
-    // now. It may not be up yet; it reads the setting when it starts.
     if let Err(err) = state.sync_now() {
         tracing::info!("choose_folder: {err}");
     }
@@ -820,7 +772,7 @@ pub async fn pick_import_folder(
         .await
         .map_err(|_| "folder picker closed unexpectedly".to_string())?;
     let Some(file_path) = picked else {
-        return Ok(None); // user cancelled
+        return Ok(None);
     };
     let path = file_path
         .into_path()
@@ -879,9 +831,8 @@ pub async fn project_folder_imported(path: String) -> Result<(), String> {
 /// `run_kind` is `"journey"` (default) or `"designSystem"` and selects the
 /// `authorizeFolderServe` mutation. `path` must be in the session's authorized
 /// set from `pick_import_folder` (canonicalized) so a hostile editor origin
-/// cannot request arbitrary paths like `/` or `$HOME`. Records `runId → path`
-/// so `resume_folder_import_serve` can re-serve without re-picking. Returns as
-/// soon as the serve loop is spawned.
+/// cannot request arbitrary paths like `/` or `$HOME`. Records `runId -> path`
+/// so `resume_folder_import_serve` can re-serve without re-picking.
 #[tauri::command]
 pub async fn start_folder_import_serve(
     state: State<'_, Arc<AppState>>,
@@ -897,19 +848,16 @@ pub async fn start_folder_import_serve(
     if !folder.is_dir() {
         return Err(format!("Not a folder: {path}"));
     }
-    // The folder must be one the user picked through the daemon-owned picker.
     if !state.is_authorized_import_root(&folder).await {
         return Err(
             "That folder wasn't chosen via the import picker; pick it again.".to_string(),
         );
     }
     let kind = run_kind.unwrap_or_else(|| "journey".to_string());
-    // Remember the path for this run so the DS publish step can re-serve it.
     state
         .record_folder_import_path(run_id.clone(), folder.clone())
         .await;
-    // Local mode: the worker on this machine reads the folder directly, so
-    // the path goes on the run and the app does not need to stay open.
+    // Local mode: worker reads the folder directly from the path recorded on the run.
     if statecraft_sync_core::folder_serve::record_local_folder_if_local(
         &client, &run_id, &kind, &folder,
     )
@@ -921,13 +869,8 @@ pub async fn start_folder_import_serve(
     spawn_folder_serve_authorized(client, run_id, kind, folder).await
 }
 
-/// Authorize the serve grant while the editor waits, then spawn the serve loop.
-///
-/// The serve loop runs for the whole import, so the caller must not block on it.
-/// Authorizing is quick, and doing it here means a refused grant reaches the
-/// user as an error. When the whole serve was spawned, this command returned
-/// `Ok` before asking, the editor reported "served", and a refusal was a
-/// `tracing::warn!` in a log nobody reads.
+/// Authorize the serve grant synchronously so refusals surface as command
+/// errors, then spawn the long-running serve loop in the background.
 async fn spawn_folder_serve_authorized(
     client: statecraft_sync_core::backend_client::BackendHttpClient,
     run_id: String,
@@ -965,10 +908,7 @@ pub async fn resume_folder_import_serve(
         .await
         .ok_or_else(|| "Not signed in".to_string())?;
     let kind = run_kind.unwrap_or_else(|| "designSystem".to_string());
-    // Local mode: the run already carries the folder's path, so there is
-    // nothing to re-serve and no reason to ask for the folder again. A path
-    // this session still knows is recorded again; otherwise the worker reads
-    // the recorded one and names it if it has gone.
+    // Local mode: re-record the path if still known; otherwise the worker uses the recorded path.
     let local = client
         .local_single_user()
         .await
@@ -987,16 +927,14 @@ pub async fn resume_folder_import_serve(
     let Some(folder) = state.folder_import_path(&run_id).await else {
         return Err("NEEDS_REPICK".to_string());
     };
-    // Re-check that the remembered path still exists and remains an authorized root.
     if !folder.is_dir() || !state.is_authorized_import_root(&folder).await {
         return Err("NEEDS_REPICK".to_string());
     }
     spawn_folder_serve_authorized(client, run_id, kind, folder).await
 }
 
-/// Canonicalize an explicitly-supplied folder and require that the user chose
-/// it through the daemon-owned picker this session. Shared by the two bind
-/// paths so the authorization check can't be forgotten on one of them.
+/// Canonicalize `path` and require that it was chosen through `pick_import_folder`
+/// in this session.
 async fn resolve_picked_root(
     state: &State<'_, Arc<AppState>>,
     path: Option<&str>,
@@ -1011,7 +949,6 @@ async fn resolve_picked_root(
     Ok(folder)
 }
 
-/// What `resolve_design_system_folder` hands back to the editor.
 #[derive(serde::Serialize)]
 pub struct FolderBinding {
     pub root: String,
@@ -1036,8 +973,6 @@ pub async fn bind_design_system_folder(
     let folder = if let Some(run_id) = run_id.as_deref() {
         match state.folder_import_path(run_id).await {
             Some(p) => p,
-            // Fall through to the explicit path when this session has forgotten
-            // the run (app restarted between import and publish).
             None => resolve_picked_root(&state, path.as_deref()).await?,
         }
     } else {
@@ -1075,10 +1010,8 @@ pub async fn bind_design_system_folder(
     Ok(())
 }
 
-/// The local folder bound to `design_system_id` on this machine, or `None` when
-/// there is none: never bound here, bound on another machine, or the repo has
-/// since moved. `None` is the editor's cue to offer "Locate folder…" instead
-/// of "Edit", rather than starting a run that could only fail to connect.
+/// Return the local folder bound to `design_system_id` on this machine, or
+/// `None` if unbound or moved.
 #[tauri::command]
 pub async fn resolve_design_system_folder(
     design_system_id: String,
@@ -1111,14 +1044,9 @@ pub async fn serve_folder_for_design_system(
     else {
         return Err("NEEDS_REPICK".to_string());
     };
-    // A binding recorded in an earlier session was never in this session's
-    // authorized set. Re-admit it here: the durable registry is itself the
-    // record that the user chose this folder through the native picker, and
-    // every serve still runs the full read filter regardless.
+    // Re-admit the durably bound folder into this session's authorized set.
     state.record_import_root(entry.root.clone()).await;
     let folder = entry.root;
-    // Local mode: the worker reads the bound folder directly from its path on
-    // the run, so nothing is served.
     if statecraft_sync_core::folder_serve::record_local_folder_if_local(
         &client, &run_id, &run_kind, &folder,
     )
@@ -1146,23 +1074,16 @@ pub async fn serve_folder_for_design_system(
 /// Serve the bound folder in apply mode so verified changes can be written
 /// back to the user's working tree.
 ///
-/// This is the sole constructor of `ServeMode::Apply`; all import paths pass
-/// `ServeMode::ReadOnly`, making apply frames unreachable on import sockets.
-/// Before writing, the daemon displays a non-suppressible native confirmation
-/// listing the files to change (owned in Rust so a hostile editor origin
-/// cannot drive it).
+/// Sole constructor of `ServeMode::Apply`; all import paths pass
+/// `ServeMode::ReadOnly`. Displays a non-suppressible native confirmation
+/// dialog owned in Rust before writing. Write scope is derived locally from the
+/// repo's manifest, never accepted from the caller.
 #[tauri::command]
 pub async fn start_component_apply(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     design_system_id: String,
     run_id: String,
-    // Deliberately not taken from the caller. A scope supplied by the agent's
-    // side would be self-authorising, so it is derived below from the repo's own
-    // manifest. An earlier parameter here was documented as "advisory" and then
-    // passed straight through as the real scope. It was removed rather than
-    // ignored, because an ignored parameter invites the next reader to start
-    // trusting it.
 ) -> Result<(), String> {
     let client = state
         .build_client()
@@ -1186,9 +1107,6 @@ pub async fn start_component_apply(
             let app = app_for_confirm.clone();
             let label = folder_label.clone();
             Box::pin(async move {
-                // Show the first handful by name plus a count. A designer
-                // approving 17 paths needs to recognise the change without
-                // reading a wall of text.
                 const SHOWN: usize = 15;
                 let mut lines: Vec<String> = files
                     .iter()
@@ -1222,18 +1140,14 @@ pub async fn start_component_apply(
                     .show(move |approved| {
                         let _ = tx.send(approved);
                     });
-                // A dialog we can't show must read as "no". Defaulting to yes
-                // on a broken channel would turn a UI failure into a silent
-                // write.
+                // Fail closed if the dialog channel closes without a response.
                 rx.await.unwrap_or(false)
             })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
         },
     );
 
-    // Repo content, on this machine, read fresh. Never anything the run said.
-    // `None` denies every path in `reject_reason`, so a repo we can't scope
-    // gives a refused apply rather than an unscoped one.
+    // Derive write scope from the local repo manifest. `None` denies all paths in `reject_reason`.
     let allowed_prefixes = statecraft_sync_core::folder_apply::derive_ds_source_tree(&entry.root);
     tracing::info!(
         "folder-apply: write scope for {} resolved to {:?}",
@@ -1249,9 +1163,7 @@ pub async fn start_component_apply(
         confirm,
     };
 
-    // Local mode: the worker on this machine reads the folder itself and hands
-    // its change over through a mailbox. The same vetting and the same native
-    // confirmation run here before anything is written.
+    // Local mode: worker writes through the apply mailbox under the same vetting and confirmation.
     if client.local_single_user().await.map_err(|e| format!("{e:#}"))? {
         let mailbox =
             statecraft_sync_core::folder_apply::apply_state_dir("apply-mailbox", &run_id)
@@ -1374,12 +1286,8 @@ pub struct WireAliasEntry {
     pub path: String,
 }
 
-/// Register a `kind: live` design system from the tray UI. Wraps the same
-/// core `init_live` the CLI calls — writes `statecraft.yaml` when the
-/// wizard generates one, the per-machine registry
-/// (`<state-dir>/live-sources.json`), and creates the Backend row with
-/// starter YAML. The daemon's reconcile loop picks the new entry up within
-/// ~5s and starts watching/building.
+/// Register a `kind: live` design system by generating `statecraft.yaml`,
+/// updating `<state-dir>/live-sources.json`, and creating the Backend row.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn init_live(
@@ -1397,8 +1305,6 @@ pub async fn init_live(
     skip_install: Option<bool>,
     run_install_scripts: Option<bool>,
     workspace_build_command: Option<String>,
-    // Optional on the wire so the webview can omit them entirely; the tray's
-    // Add wizard doesn't surface either field today.
     scss_shared: Option<Vec<String>>,
     scss_load_paths: Option<Vec<String>>,
     aliases: Option<Vec<WireAliasEntry>>,
@@ -1412,8 +1318,6 @@ pub async fn init_live(
         .build_client()
         .await
         .ok_or_else(|| "Not signed in".to_string())?;
-    // Generate `statecraft.yaml` from the wizard's build shape and record it
-    // in the registry; both the daemon rebuild loop and CI publish read it.
     let outcome = core_init_live(CoreInitLiveArgs {
         client: &client,
         workspace_id,
@@ -1422,12 +1326,9 @@ pub async fn init_live(
         manifest: CoreManifestSource::Generate(CoreGenerateArgs {
             entry: PathBuf::from(entry),
             frame_component: frame_component.map(PathBuf::from),
-            // The tray wizard has no app-install-hook field yet; a Vue DS
-            // that needs one authors `build.frameInstall:` in the manifest.
             frame_install: None,
             name,
             framework,
-            // The tray wizard uses the built-in bundler.
             bundler: None,
             bundler_config: None,
             install: CoreInstallConfig {
@@ -1439,9 +1340,6 @@ pub async fn init_live(
                 workspace_build_command,
             },
             bundle: CoreBundleConfig {
-                // Tray wizard doesn't surface a Vue-version override yet.
-                // Engineers needing it use the CLI's `--vue-version` or edit
-                // the generated `statecraft.yaml`. None → host default.
                 vue_version: None,
                 scss_shared: scss_shared.unwrap_or_default(),
                 scss_load_paths: scss_load_paths.unwrap_or_default(),
@@ -1450,9 +1348,6 @@ pub async fn init_live(
                     .into_iter()
                     .map(|a| CoreAliasEntry { name: a.name, path: a.path })
                     .collect(),
-                // Tray wizard doesn't surface these yet. Engineers needing
-                // them edit the generated `statecraft.yaml` directly (or use
-                // the CLI). Empty defaults keep BundleConfig consistent.
                 resolve_conditions: Vec::new(),
                 tailwind_mode,
                 tailwind_globals_css: tailwind_globals_css.unwrap_or_default(),
@@ -1466,9 +1361,6 @@ pub async fn init_live(
                 unocss_build_presets: Vec::new(),
                 defines: Vec::new(),
             },
-            // Default output: <repo_root>/statecraft.yaml. The wizard
-            // doesn't offer a custom location, and overwriting is fine for
-            // a re-register from the same repo (idempotent).
             manifest_out: None,
             force_overwrite: true,
         }),
@@ -1479,9 +1371,8 @@ pub async fn init_live(
 }
 
 /// Register an existing `statecraft.yaml` as a `kind: live` design system.
-/// Unlike [`init_live`], collects no build shape — core validates that
-/// `manifest_path` resolves inside `repo_root` and reads build config from it
-/// without writing to the repo (`generated_manifest: false`).
+/// Validates that `manifest_path` resolves inside `repo_root` without writing
+/// to the repo (`generated_manifest: false`).
 #[tauri::command]
 pub async fn register_live_manifest(
     state: State<'_, Arc<AppState>>,
@@ -1532,41 +1423,27 @@ pub fn read_manifest_slug(manifest_path: String) -> Result<Option<String>, Strin
 
 // --- CLI install --------------------------------------------------------
 
-/// Target path for the macOS CLI symlink (`/usr/local/bin` is on default PATH
-/// and typically requires admin elevation via osascript).
-///
-/// Dev builds use a `-dev` suffix so prod and dev CLIs can coexist without
-/// clobbering each other's deployment URL (`build_info::DEFAULT_BACKEND_URL`)
-/// and state dir (`.statecraft` vs `.statecraft-dev`).
+/// Target path for the macOS CLI symlink. Dev builds use `-dev` so prod and
+/// dev CLIs can coexist without sharing deployment URLs or state dirs.
 #[cfg(not(feature = "dev"))]
 const CLI_INSTALL_PATH: &str = "/usr/local/bin/statecraft";
 #[cfg(feature = "dev")]
 const CLI_INSTALL_PATH: &str = "/usr/local/bin/statecraft-dev";
 
-/// Status of the `statecraft` symlink shown in the settings view.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CliInstallStatus {
-    /// Where we'd install the symlink (`/usr/local/bin/statecraft`).
     pub target_path: String,
-    /// The CLI binary we'd install from, inside the .app bundle.
-    /// None when the binary can't be located (e.g. dev `cargo tauri
-    /// dev` where Contents/Resources isn't populated).
+    /// Bundled CLI binary inside `.app/Contents/Resources/statecraft`.
+    /// `None` in `cargo tauri dev` when resources are not populated.
     pub source_path: Option<String>,
-    /// True when the symlink exists and points at our bundled binary.
-    /// A symlink pointing somewhere else (stale install, user-curated)
-    /// is reported as `installed: false` with `other_target` populated
-    /// so the UI can warn before we overwrite.
+    /// True when the symlink exists and points at `source_path`.
     pub installed: bool,
-    /// When the install target is a symlink pointing at a different path
-    /// than ours, surface it so the UI can ask before replacing.
+    /// Populated when `target_path` is a symlink pointing elsewhere.
     pub other_target: Option<String>,
 }
 
 fn resolve_cli_source(app: &AppHandle) -> Option<PathBuf> {
-    // Shipped inside the .app at Contents/Resources/statecraft. In dev
-    // (`cargo tauri dev`) this dir only exists after a full `cargo
-    // tauri build`, so the button stays disabled on dev launches.
     let resource_dir = app.path().resource_dir().ok()?;
     let candidate = resource_dir.join("statecraft");
     candidate.is_file().then_some(candidate)
@@ -1592,11 +1469,7 @@ pub fn cli_install_status(app: AppHandle) -> Result<CliInstallStatus, String> {
     })
 }
 
-/// Install (or repair) the `statecraft` symlink at `/usr/local/bin/statecraft`.
-/// Uses osascript's admin-prompt flow so the user sees a native password
-/// dialog instead of having to open a terminal. `-f` on `ln` forces the
-/// overwrite so a stale symlink (e.g. from a previous install pointing at
-/// an older .app path) gets refreshed.
+/// Install or update the CLI symlink at `CLI_INSTALL_PATH` via osascript admin elevation.
 #[tauri::command]
 pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
     let source = resolve_cli_source(&app).ok_or_else(|| {
@@ -1604,10 +1477,7 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
             .to_string()
     })?;
 
-    // Escape both paths for embedding inside a single-quoted AppleScript
-    // string. AppleScript treats backslash as a literal character so
-    // only single quotes need escaping. Refuse paths containing single
-    // quotes outright rather than playing escape roulette.
+    // Reject single quotes before embedding paths into a single-quoted shell command.
     if source.to_string_lossy().contains('\'')
         || CLI_INSTALL_PATH.contains('\'')
     {
@@ -1619,9 +1489,6 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
         src = source.display(),
         target = CLI_INSTALL_PATH,
     );
-    // `do shell script "…" with administrator privileges` pops a native
-    // auth dialog the first time it's called in a session. Subsequent
-    // calls within the same session are remembered for ~5 minutes.
     let osa = format!(
         "do shell script \"{}\" with administrator privileges",
         shell.replace('\\', "\\\\").replace('"', "\\\"")
@@ -1636,8 +1503,7 @@ pub async fn install_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // User hitting Cancel on the auth dialog produces a specific
-        // AppleScript error code we translate to a friendlier message.
+        // AppleScript error -128 indicates user cancellation.
         if stderr.contains("-128") {
             return Err("Install cancelled.".to_string());
         }
@@ -1824,14 +1690,9 @@ pub async fn cancel_local_agent_import(
 
 // --- Local design-system management ------------------------------------
 //
-// These commands surface the per-workspace engine's in-memory state plus
-// the per-machine registry so the tray's "Design systems on this
-// machine" panel can render live build status and offer in-app
-// remediations for failed builds. Engine state-change emits land via the
-// `live-sources-changed` Tauri event (see `sync_daemon::coalesced_emitter`);
-// `update_live_source` and `unregister_live_source` also emit
-// synchronously after their registry writes so the UI doesn't
-// wait on a daemon poll to refresh.
+// Engine state changes emit `live-sources-changed` (see `sync_daemon::coalesced_emitter`);
+// `update_live_source` and `unregister_live_source` also emit synchronously
+// after writing the registry so the UI refreshes immediately.
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1842,58 +1703,31 @@ pub struct LiveDsRow {
     pub workspace_name: String,
     pub slug: String,
     pub display_name: String,
-    /// Categorises the row from this machine's point of view, so the UI
-    /// can decide which controls to mount:
-    ///   - `"liveOnThisMachine"` — `kind: live` and this machine has a
-    ///     registry entry. Full build controls + install editor + the
-    ///     "Unregister on this machine" affordance apply.
-    ///   - `"liveBuiltElsewhere"` — `kind: live` and this machine has no
-    ///     registry entry. The bundle is published by CI or another
-    ///     machine; render read-only metadata + an "Add to this machine…"
-    ///     affordance.
-    ///   - `"external"` — `kind: npm | css | host | none`. Render read-only
-    ///     metadata only.
+    /// `"liveOnThisMachine"`, `"liveBuiltElsewhere"`, or `"external"`.
     pub category: String,
-    /// Parsed `source.kind` from the YAML (`"live" | "npm" | "css" | "none"
-    /// | "host" | "unknown"`). Drives the external badge's sub-label.
+    /// Parsed `source.kind` from YAML (`"live" | "npm" | "css" | "none" | "host" | "unknown"`).
     pub source_kind: String,
-    /// `"react"` or `"vue"`, read from the manifest. Defaults to
-    /// `"react"` when the manifest cannot be read. `None`
-    /// for rows in `liveBuiltElsewhere` or `external` (not registered on this
-    /// machine).
+    /// `"react"` or `"vue"` from the manifest (defaults to `"react"` if unreadable).
+    /// `None` when not registered on this machine.
     pub framework: Option<String>,
-    /// Absolute repo root recorded in the per-machine registry. `None`
-    /// for rows not registered on this machine.
     pub repo_root: Option<String>,
-    /// Whether `repo_root` currently exists. False when the engineer has
-    /// moved or deleted the working tree; the UI flags this with a
-    /// "Locate…" affordance. `None` when there is no `repo_root`.
+    /// False if `repo_root` was moved or deleted; `None` when `repo_root` is absent.
     pub repo_root_exists: Option<bool>,
     pub entry: Option<String>,
     pub frame_component: Option<String>,
-    /// Install config from the manifest. `None` for non-local rows.
     pub install: Option<LiveInstallSnapshot>,
     pub status: Option<DesignSystemStatus>,
     pub published_bundle: Option<PublishedBundle>,
     pub foreign_publish_observed_at: Option<f64>,
     pub build_phase: Option<BuildPhaseInfo>,
-    /// This computer's own last build, with a failure's title, detail and
-    /// suggestion. `None` until the daemon has built it in this session.
+    /// This machine's last build in this session, if any.
     pub last_build: Option<LastBuild>,
-    /// `<workspace>/_design-systems/<slug>.yaml` — what the editor reads
-    /// to render the canvas.
+    /// `<workspace>/_design-systems/<slug>.yaml`.
     pub yaml_path: String,
-    /// `<workspace>/_design-systems/_status.md` — workspace-wide,
-    /// canonical agent feedback file.
+    /// `<workspace>/_design-systems/_status.md`.
     pub status_md_path: String,
-    /// Absolute path to the design system's `statecraft.yaml`, from the
-    /// per-machine registry. `None` for rows with no local registration.
     pub manifest_path: Option<String>,
-    /// Registration time in epoch ms, from the registry. `None` when the row
-    /// isn't local or the registry has no time for it.
     pub created_at: Option<f64>,
-    /// Engine's last-observed Backend `updatedAt`. Useful for ordering and
-    /// debug.
     pub updated_at: f64,
 }
 
@@ -1915,14 +1749,9 @@ pub struct LiveInstallSnapshot {
 }
 
 /// Return one row per non-template design system across running workspaces,
-/// sorted by `(workspace_slug, slug)` and categorized as:
-/// - `liveOnThisMachine` — `kind: live` with a local registry entry.
-/// - `liveBuiltElsewhere` — `kind: live` published via CI or another machine.
-/// - `external` — `kind: npm | css | host | none`.
+/// sorted by `(workspace_slug, slug)`.
 #[tauri::command]
 pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
-    // Folder sync runs in another process, which publishes each workspace's
-    // design-system rows to live-status.json.
     let live = crate::sync_process::live_status().map(|l| l.workspaces).unwrap_or_default();
 
     let mut rows: Vec<LiveDsRow> = Vec::new();
@@ -1939,9 +1768,6 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
         let status_md_path = ds_folder.join("_status.md").display().to_string();
 
         for ds in snapshot {
-            // Built-in templates (the editor's seeded examples) belong to
-            // the editor's seedBuiltins flow, not the per-workspace
-            // listing. Hide them from the tray.
             if ds.builtin_key.is_some() {
                 continue;
             }
@@ -1955,11 +1781,7 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
             let (category, framework, repo_root, repo_root_exists, entry_path, frame_component, install, manifest_path, created_at) =
                 match registry_entry {
                     Some(entry) => {
-                        // liveOnThisMachine: the registry names the manifest;
-                        // load it for the framework, entry, frame, and
-                        // install/build config shown in the panel. A
-                        // missing/invalid manifest degrades to defaults rather
-                        // than failing the list.
+                        // Missing/invalid manifest degrades to defaults so the list still loads.
                         let manifest_abs = entry.manifest_abs();
                         let manifest =
                             manifest_abs.as_ref().and_then(|p| core_load_manifest(p).ok());
@@ -1984,10 +1806,6 @@ pub async fn list_live_design_systems() -> Result<Vec<LiveDsRow>, String> {
                                     .iter()
                                     .map(|a| WireAliasEntry {
                                         name: a.name.clone(),
-                                        // The wire type carries a path because
-                                        // that is what the tray shows. An
-                                        // inline `source:` alias has none, so
-                                        // say so rather than inventing one.
                                         path: match &a.target {
                                             statecraft_sync_core::importer::bundler::AliasTarget::Path(p) => p.clone(),
                                             statecraft_sync_core::importer::bundler::AliasTarget::Source(_) => {
@@ -2105,10 +1923,8 @@ pub struct LocalUnregisterResult {
     pub repo_root: String,
 }
 
-/// Remove the `(workspace_id, slug)` registration on this machine.
-/// Doesn't touch the Backend row — collaborators keep rendering the last
-/// good bundle. Mirrors the CLI's `live rm` verb. Emits
-/// `live-sources-changed` so the panel refreshes immediately.
+/// Remove the local registration for `(workspace_id, slug)` without modifying
+/// the Backend row (mirrors `statecraft live rm`).
 #[tauri::command]
 pub async fn unregister_live_source(
     app: AppHandle,
@@ -2117,8 +1933,6 @@ pub async fn unregister_live_source(
 ) -> Result<LocalUnregisterResult, String> {
     let outcome =
         core_manage::unregister_live(&workspace_id, &slug).map_err(|e| format!("{e:#}"))?;
-    // Stop its dev server. A server that does not stop is logged and does not
-    // fail the removal.
     if let Err(e) =
         statecraft_sync_core::importer::dev_server::stop_for_removed_source(&workspace_id, &slug).await
     {
@@ -2131,10 +1945,8 @@ pub async fn unregister_live_source(
     })
 }
 
-/// Manually nudge a rebuild for a registered `kind: live` slug. Bumps
-/// the mtime of the registered statecraft.yaml so the daemon's watcher fires a
-/// build within ~150ms. Returns the touched entry path so the UI can
-/// echo it in a toast. Errors surface to the UI as plain strings.
+/// Touch the registered `statecraft.yaml` mtime so the watcher triggers a
+/// rebuild. Returns the touched path.
 #[tauri::command]
 pub fn trigger_live_build(
     workspace_id: String,
@@ -2413,8 +2225,6 @@ mod setup_run_tests {
     use super::{overwrite_conflicts_prompt, read_manifest_slug, setup_target, SetupRuns, SetupTarget, MAX_FINISHED_SETUP_RUNS};
     use std::path::Path;
 
-    /// A page loaded while a command runs asks for it by folder, so it shows
-    /// Running and Cancel in place of Run.
     #[test]
     fn the_running_command_is_found_by_its_folder() {
         let mut runs = SetupRuns::default();
@@ -2432,9 +2242,7 @@ mod setup_run_tests {
         runs.begin("a", Path::new("/repo"), "pnpm install").unwrap();
         let refused = runs.begin("b", Path::new("/repo"), "pnpm install").unwrap_err();
         assert!(refused.starts_with("A command is already running in /repo."), "{refused}");
-        // Another folder is not held up.
         runs.begin("c", Path::new("/other"), "npm install").unwrap();
-        // Once the first finishes, the folder is free again.
         runs.finish("a", "succeeded", None);
         runs.begin("d", Path::new("/repo"), "pnpm install").unwrap();
         assert_eq!(runs.get("a").map(|r| r.state), Some("succeeded"));
@@ -2455,7 +2263,6 @@ mod setup_run_tests {
         let last = runs.get(&format!("run-{}", MAX_FINISHED_SETUP_RUNS + 4)).unwrap();
         assert_eq!((last.state, last.output.len(), last.error.as_deref()), ("failed", 1, Some("exit 1")));
         assert!(runs.get("run-5").is_some());
-        // A running command is never removed.
         assert_eq!(runs.get("still-running").map(|r| r.state), Some("running"));
     }
 
@@ -2467,14 +2274,11 @@ mod setup_run_tests {
         runs.set_cancel("a", tx);
         assert!(runs.request_cancel("a"));
         assert_eq!(rx.try_recv(), Ok(()), "the command was told to stop");
-        // The run reads as running until its process group has gone.
         assert_eq!(runs.get("a").map(|r| r.state), Some("running"));
         runs.finish("a", "cancelled", None);
         assert_eq!(runs.get("a").map(|r| r.state), Some("cancelled"));
-        // A finished or unknown run has nothing to stop.
         assert!(!runs.request_cancel("a"));
         assert!(!runs.request_cancel("missing"));
-        // The folder is free for the command again.
         runs.begin("b", Path::new("/repo"), "npm install").unwrap();
     }
 
@@ -2542,9 +2346,6 @@ mod setup_run_tests {
     }
 }
 
-/// Reveal a path in Finder. Wraps `open_folder` so the panel's "Reveal
-/// status.md" / "Reveal yaml" / "Reveal manifest" buttons can stay typed
-/// without each duplicating the opener boilerplate.
 #[tauri::command]
 pub fn reveal_in_finder(app: AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -2553,11 +2354,9 @@ pub fn reveal_in_finder(app: AppHandle, path: String) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Open an external URL in the user's default browser (remediation doc links
-/// and `target="_blank"` links from the editor). Checks the scheme against an
-/// allow-list because hrefs may come from untrusted YAML (`docsUrl`), blocking
-/// `file://` or app-launching schemes; local paths use `reveal_in_finder` /
-/// `open_folder`.
+/// Open an external URL in the default browser. Allow-lists schemes because
+/// hrefs can come from untrusted YAML (`docsUrl`); local paths use
+/// `reveal_in_finder` or `open_folder`.
 #[tauri::command]
 pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -2573,9 +2372,8 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))
 }
 
-/// Restart the tray app. Used by the failure-loop UX after the user has
-/// installed Node / enabled Corepack externally: a fresh process re-runs
-/// `macos_env::ensure_path_for_tooling` and picks up the new toolchain.
+/// Restart the tray app so `macos_env::ensure_path_for_tooling` picks up newly
+/// installed Node / Corepack binaries.
 #[tauri::command]
 pub fn restart_tray(app: AppHandle) {
     app.restart();
@@ -2584,8 +2382,7 @@ pub fn restart_tray(app: AppHandle) {
 #[tauri::command]
 pub async fn uninstall_cli(app: AppHandle) -> Result<CliInstallStatus, String> {
     let target = CLI_INSTALL_PATH;
-    // Only remove if it's our symlink. Never delete a regular file or
-    // someone else's link.
+    // Only remove our own symlink, never a regular file or another link.
     let Ok(link) = std::fs::read_link(target) else {
         return cli_install_status(app);
     };

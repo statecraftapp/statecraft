@@ -45,19 +45,11 @@ const RESCAN_INTERVAL_MS: u64 = 20_000;
 // longer than disk so a burst of state edits coalesces into one validator
 // pass; tens of milliseconds per state, so the whole pass is sub-second.
 const VALIDATE_DEBOUNCE_MS: u64 = 500;
-// Runtime status poll cadence — the SyncEngine fetches `stateRenderStatus`
-// rows from Backend on this interval so canvas errors flow into _status.md.
-// Same backoff curve as the yjs poll loop: tighten when a row changes and
-// slow down when nothing is moving.
+// Runtime status poll cadence for `stateRenderStatus` rows (same backoff curve as yjs poll).
 const RUNTIME_POLL_MIN_MS: u64 = 3_000;
-// Idle cap, matching POLL_MAX_MS. The poll resets to MIN whenever a row
-// changes.
 const RUNTIME_POLL_MAX_MS: u64 = 10_000;
 const RUNTIME_POLL_BACKOFF_AFTER_QUIET: u32 = 3;
-// attendance rows go stale at 60s on the server. We ping at 45s, comfortably
-// under that window so the workspace "Synced" indicator (daemonsForProject /
-// daemonsForWorkspace) stays lit. The park tier stops this loop for idle
-// projects.
+// Server expires attendance rows at 60s; ping at 45s while unparked.
 const PRESENCE_PING_MS: u64 = 45_000;
 // Most bytes and edits to send in 1 call. The server accepts 1,000 edits.
 const MAX_SEND_BYTES: usize = 4 * 1024 * 1024;
@@ -65,16 +57,10 @@ const MAX_SEND_EDITS: usize = 500;
 // How long to wait before sending again after a failure. Doubles each time.
 const RETRY_MIN_MS: u64 = 2_000;
 const RETRY_MAX_MS: u64 = 30_000;
-// Park idle projects. The daemon runs a sync engine for every accessible
-// project. After a project sees no doc activity (no local edit ingested, no
-// remote update pulled) for `PARK_AFTER_MS`, its loops go dormant. Presence
-// and runtime-status polls pause, and the yjs poll drops to a wake-poll. Any
-// doc change (local or remote) bumps `last_activity` through the update
-// observer and un-parks the engine. Files stay mirrored on disk for every
-// project.
+// Park idle projects after PARK_AFTER_MS with no doc activity: pause presence
+// and runtime polls, disconnect the Yjs room, and slow yjs polling to PARK_POLL_MS.
 const PARK_AFTER_MS: u64 = 5 * 60_000;
-// Wake-poll cadence for a parked project's yjs loop. This loop keeps running
-// so a remote edit is noticed and un-parks the engine.
+// Yjs poll cadence while parked.
 const PARK_POLL_MS: u64 = 20_000;
 
 pub struct SyncEngine {
@@ -94,29 +80,17 @@ pub struct SyncEngine {
     /// info. Default-empty until the first poll completes.
     runtime_status: Arc<Mutex<RuntimeStatusSnapshot>>,
     stop_tx: mpsc::Sender<()>,
-    /// Fan-out stop signal for loops that the single-consumer `stop_tx` mpsc
-    /// can't reach (the poll loop already owns that receiver). The disk-rescan
-    /// loop waits on this so it terminates on `stop()`, before reconcile
-    /// archives a removed project's folder, rather than racing the move.
+    /// Broadcast stop signal for background loops other than the poll loop
+    /// (which owns `stop_rx`).
     stop_notify: Arc<Notify>,
     /// How many times in a row sending edits has failed. Shown in `_status.md`.
     send_failures: AtomicU64,
     /// Asks for another pass over the files.
     disk_tx: mpsc::Sender<()>,
-    /// Last parse status pushed to Backend per `stateId`, so
-    /// `push_parse_results_to_backend` can skip re-reporting an unchanged
-    /// result. The validate loop re-parses every state on each cycle (fired
-    /// by disk writes, the presence loop, and the runtime poll), but a
-    /// state's parse result only changes when its code is edited — without
-    /// this dedup, every cycle re-wrote the identical `stateRenderStatus`
-    /// row for every clean state, which was the single largest source of
-    /// `stateRenderStatus:reportParse` function calls.
+    /// Last parse status pushed per `stateId` to skip redundant `reportParse`
+    /// mutations on unchanged states.
     last_pushed_parse: Arc<Mutex<HashMap<String, Option<StateRenderParseErrorPayload>>>>,
-    /// Epoch-ms of the last doc activity (any update, local edit ingested or
-    /// remote row applied, seen by the update observer). Drives F5 parking:
-    /// once this is older than `PARK_AFTER_MS`, the polling loops go dormant.
-    /// Seeded to "now" at construction so a freshly-started engine has its
-    /// full startup window before it can park.
+    /// Epoch-ms of the last doc update; drives idle parking after `PARK_AFTER_MS`.
     last_activity: Arc<AtomicU64>,
     hydrated: Arc<AtomicBool>,
     /// Flipped to true once initial startup hydration + first `sync_files` pass
@@ -207,7 +181,6 @@ impl SyncEngine {
         // project, and so stop_all can leave them all with a single mutation.
         let client_id = session_id;
         let applied_ids: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        // F5 activity clock, bumped by the update observer on every doc change.
         let last_activity: Arc<AtomicU64> = Arc::new(AtomicU64::new(epoch_ms()));
         let (disk_tx, mut disk_rx) = mpsc::channel::<()>(32);
         let (validate_tx, mut validate_rx) = mpsc::channel::<()>(32);
@@ -223,7 +196,6 @@ impl SyncEngine {
         let observer_project_id = project_id.clone();
         let update_sub = doc
             .observe_update_v1(move |_, _| {
-                // A parked project wakes on the first change.
                 last_activity_observer.store(epoch_ms(), Ordering::Relaxed);
                 // `Full` is harmless (a pass is already queued); `Closed` means the
                 // disk loop exited and folder writes have stopped.
@@ -235,11 +207,7 @@ impl SyncEngine {
                 }
             })
             .context("observe_update_v1")?;
-        // yrs `Subscription` is a Drop guard that removes the observer when
-        // dropped, but it isn't Send/Sync so we can't hold it on a struct
-        // that will be cloned into tokio tasks. Leaking it is safe: the
-        // daemon is a long-lived process and the observer needs to live for
-        // the entire lifetime of the engine anyway.
+        // yrs Subscription is !Send/!Sync and unregisters on drop; leak it for the engine's lifetime.
         std::mem::forget(update_sub);
 
         let engine = Arc::new(Self {
@@ -287,13 +255,9 @@ impl SyncEngine {
                         "[sync:{}] seeded yjsUpdates from project body",
                         engine.project_id,
                     );
-                    // Re-pull so the engine's local doc picks up the
-                    // newly-inserted snapshot.
                     let _ = engine.pull_and_apply(true).await?;
                 }
                 Ok(_) => {
-                    // Concurrent seed by a browser client is fine,
-                    // their seed is the same bytes.
                 }
                 Err(err) => {
                     warn!(
@@ -305,26 +269,16 @@ impl SyncEngine {
         }
         engine.sync_files().await.context("first pass over the files")?;
         engine.started.store(true, Ordering::Relaxed);
-        // The initial `_status.md` write is scheduled rather than awaited: it runs
-        // per-state `node` spawns + Backend mutations, which would block startup
-        // reconcile across large sync roots before the daemon listens for builds.
-        // Nothing depends on it before return (`project status --wait` waits for a
-        // fresh report).
+        // Schedule the initial `_status.md` write on the validate loop instead of blocking startup reconcile.
 
-        // Presence ping so the "Synced" indicator shows this daemon.
-        // Immediate first ping, then every PRESENCE_PING_MS.
         if let Err(err) = client
             .attendance_ping(&project_id, &client_id)
             .await
         {
             warn!("[presence:{}] initial ping failed: {err:#}", project_id);
         }
-        // Seed the cached "is a browser watching" flag once up front so the
-        // first runtime-driven `_status.md` write reflects an open canvas
-        // without waiting a full PRESENCE_PING_MS. Best-effort. This flag
-        // used to ride along on every render-status poll, but reading the
-        // churny `presence` table there made that hot query uncacheable, so
-        // it's sourced here, on the slow attendance cadence, instead.
+        // Seed browser-presence freshness up front (kept off the hot
+        // render-status query so that query stays cacheable).
         match client.project_has_fresh_presence(&project_id).await {
             Ok(fresh) => {
                 let flipped = {
@@ -358,11 +312,7 @@ impl SyncEngine {
                 if *lock_recover(&presence_engine.stopped) {
                     break;
                 }
-                // F5: a parked project stops pinging presence entirely. The
-                // workspace "Synced" indicator goes stale after 60s, but no
-                // one is meaningfully watching a project untouched for minutes;
-                // the first edit (local or remote) bumps `last_activity` and
-                // this resumes on the next tick.
+                // Skip presence pings while parked.
                 if presence_engine.is_parked() {
                     presence_engine.disconnect_yjs_room();
                     continue;
@@ -377,10 +327,7 @@ impl SyncEngine {
                         presence_engine.project_id
                     );
                 }
-                // Refresh the presence-freshness flag that drives the
-                // `_status.md` runtime footer. Only ping the validate loop
-                // when it actually flips, so we don't rewrite the file every
-                // PRESENCE_PING_MS for nothing.
+                // Refresh presence freshness; only trigger validate when it changes.
                 match presence_engine
                     .client
                     .project_has_fresh_presence(&presence_engine.project_id)
@@ -406,15 +353,11 @@ impl SyncEngine {
             }
         });
 
-        // Native binary Yjs room stream (`WS /api/yjs/<project_id>`) starts
-        // disconnected and is spawned lazily via `ensure_yjs_room_connected()`
-        // on the first post-hydration local edit or remote watermark wakeup,
-        // then disconnected when the project parks (`PARK_AFTER_MS`) so the
-        // server's `YDocRoomManager` evicts idle `Y.Doc` rooms cleanly.
+        // The `/api/yjs/<project_id>` room WS connects lazily on first
+        // post-hydration activity and disconnects on park.
 
         // Reactive WebSocket wakeup listener (`WS /api/sync`) using the constant-size
-        // (~48-byte) `yjsUpdates:latestWatermarkForProject` query (zero `O(N²)`
-        // traffic amplification) + `stateRenderStatus:listForProject`.
+        // (~48-byte) `yjsUpdates:latestWatermarkForProject` query + `stateRenderStatus:listForProject`.
         let yjs_wake = Arc::new(Notify::new());
         let runtime_wake = Arc::new(Notify::new());
         if let Some(mux) = ws_mux {
@@ -548,15 +491,9 @@ impl SyncEngine {
             }
         });
 
-        // Validate loop: debounce, then re-run static validation across
-        // every state and rewrite `_status.md`, merging in whatever runtime
-        // status the poll loop has cached. Cheap enough to redo in full
-        // each time (single Node spawn per state, ms-scale parse).
+        // Validate loop: debounce, re-validate states, rewrite `_status.md`, and push parse status.
         let validate_engine = Arc::clone(&engine);
-        // The cold-start pass, deferred off `start`'s critical path. Same call
-        // with the same arguments the loop would make (`runtime_status` is
-        // still empty here, so its `runtime_ref` is `None` either way), just
-        // 500ms later and not blocking the caller.
+        // Trigger deferred cold-start validation.
         let _ = validate_tx.try_send(());
         tokio::spawn(async move {
             loop {
@@ -610,12 +547,7 @@ impl SyncEngine {
             }
         });
 
-        // Runtime status poll loop: fetch `stateRenderStatus` rows from
-        // Backend on a backoff schedule, update the cache, and ping the
-        // validate loop so the file gets rewritten with the merged data.
-        // Same backoff curve as the yjs poll: tighten when a row changes,
-        // slow down otherwise. Idle polls then hit Backend's result cache
-        // (presence freshness is driven separately by the attendance loop).
+        // Runtime status poll loop with reactive WS wakeup and exponential backoff.
         let runtime_engine = Arc::clone(&engine);
         let validate_tx_for_runtime = validate_tx.clone();
         let runtime_wake_for_poll = Arc::clone(&runtime_wake);
@@ -630,8 +562,7 @@ impl SyncEngine {
                     _ = sleep(Duration::from_millis(interval_ms)) => false,
                     _ = runtime_wake_for_poll.notified() => true,
                 };
-                // F5: pause timer-based runtime-status polling while parked,
-                // unless an explicit reactive WS invalidation just arrived.
+                // Skip timer polls while parked unless woken by WS.
                 if runtime_engine.is_parked() && !woke_by_ws {
                     continue;
                 }
@@ -724,8 +655,6 @@ impl SyncEngine {
             }
         });
 
-        // The validate_tx clones above keep the channel alive. Drop our
-        // top-level handle so it doesn't outlive the loops unnecessarily.
         drop(validate_tx);
 
         Ok(engine)
@@ -950,17 +879,10 @@ impl SyncEngine {
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
 
-        // Update rows + fetch time under a single lock, leaving
-        // `has_fresh_presence` untouched — that field is owned by the
-        // presence loop now (`resp.has_fresh_presence` is always false since
-        // listForProject was made presence-free). Holding the lock across the
-        // compare+write avoids clobbering a concurrent presence update.
+        // Update rows and fetch time without clobbering `has_fresh_presence`
+        // (owned by the presence loop).
         let mut snap = lock_recover(&self.runtime_status);
-        // Compare on (row count, per-row reportedAt): cheap and good enough
-        // to detect "anything visibly changed". A pure-time change with
-        // identical rows won't trigger a rewrite, which is what we want for
-        // backoff: those idle polls then hit Backend's result cache. The
-        // renderer's write_if_changed gives us a second-line check anyway.
+        // Detect changes by row count and per-row `reportedAt` so idle polls back off.
         let changed = snap.rows.len() != resp.rows.len()
             || !snap.rows.iter().zip(resp.rows.iter()).all(|(a, b)| {
                 a.state_id == b.state_id
@@ -1025,11 +947,7 @@ impl SyncEngine {
         }
     }
 
-    /// F5: true when the project has seen no doc activity for `PARK_AFTER_MS`.
-    /// A parked project's presence + runtime-status loops pause, its live Yjs
-    /// room disconnects, and its yjs poll drops to `PARK_POLL_MS`; the update
-    /// observer bumps `last_activity` on any change, so the loops un-park on
-    /// their next tick.
+    /// True when the project has had no doc activity for `PARK_AFTER_MS`.
     fn is_parked(&self) -> bool {
         let last = self.last_activity.load(Ordering::Relaxed);
         epoch_ms().saturating_sub(last) > PARK_AFTER_MS
@@ -1125,13 +1043,8 @@ impl SyncEngine {
                 applied_any = true;
                 continue;
             }
-            // Mark applied only once the bytes are actually in the doc. Marking
-            // first meant a decode or apply failure was recorded as applied
-            // forever: the row was never retried, and `advance_since` — which
-            // walks the longest contiguous *applied* prefix — stepped straight
-            // over the hole it left. The doc then silently lacked history it
-            // believed it had, which is the state the disk→doc rebuild turns
-            // into duplicate states.
+            // Record row as applied only after decode and apply succeed so
+            // failed rows stay before the `advance_since` watermark and get retried.
             match Update::decode_v1(&row.bytes) {
                 Ok(update) => {
                     let applied_ok = {
@@ -1273,12 +1186,7 @@ impl SyncEngine {
         }
     }
 
-    /// Pull once, now, outside the poll loop's cadence.
-    ///
-    /// The poll backs off to `POLL_MAX_MS` and a parked project stretches to
-    /// `PARK_POLL_MS`, so anything that wants to act on a project's *current*
-    /// cloud state — the tray's "Sync now" before it considers a full-state
-    /// push — has to ask rather than assume. Mirrors `WorkspaceSyncEngine::pull_now`.
+    /// Force an immediate `pull_and_apply`, bypassing poll backoff and parking.
     pub async fn pull_now(&self) -> Result<()> {
         self.pull_and_apply(true).await.map(|_| ())
     }
@@ -1327,14 +1235,7 @@ async fn push_parse_results_to_backend(
             );
             continue;
         }
-        // Dedup: skip the mutation when this state's parse result is byte-for-
-        // byte the same as the last one we pushed. The validate loop runs the
-        // full parse pass on every cycle, but a state's result only changes
-        // when its code is edited — so unchanged states (the overwhelming
-        // majority every cycle) would otherwise re-write an identical row.
-        // The first sight of a state is never in the map, so we still push
-        // once to establish the baseline (clearing any stale row). On failure
-        // we deliberately do NOT record the value, so the next cycle retries.
+        // Skip unchanged parse results; leave unrecorded on failure so the next cycle retries.
         {
             let map = lock_recover(&last_pushed);
             if map.get(&result.state_id) == Some(&result.parse_error) {
@@ -1472,9 +1373,7 @@ mod tests {
 
     #[test]
     fn watermark_stops_at_the_first_gap() {
-        // The bug: `getBytes` truncated and returned only `a` and `c`. Advancing
-        // to `c` would put `b` permanently behind `since` — never listed again,
-        // its content lost with no error. Stop at `a`.
+        // `getBytes` returned `a` and `c` (missing `b`); watermark must stop at `a`.
         let metas = vec![meta("a", 1.0), meta("b", 2.0), meta("c", 3.0)];
         assert_eq!(
             contiguous_applied_ts(&metas, &applied(&["a", "c"])),
@@ -1493,8 +1392,6 @@ mod tests {
         assert_eq!(contiguous_applied_ts(&[], &applied(&["a"])), None);
     }
 
-    // --- hydration completeness (the `hydrated` latch) ---
-
     #[test]
     fn nothing_missing_when_every_listed_row_is_applied() {
         let metas = [meta("a", 1.0), meta("b", 2.0)];
@@ -1503,30 +1400,20 @@ mod tests {
 
     #[test]
     fn a_truncated_getbytes_reply_leaves_rows_missing() {
-        // Backend listed three; `getBytes` returned two. This is the case that
-        // is otherwise indistinguishable from a complete reply.
         let metas = [meta("a", 1.0), meta("b", 2.0), meta("c", 3.0)];
         assert_eq!(missing_count(&metas, &applied(&["a", "b"])), 1);
     }
 
     #[test]
     fn empty_listing_is_complete() {
-        // A project whose whole log is already applied lists nothing new. That
-        // is hydrated, not unknown — the early-return path in `pull_and_apply`
-        // depends on this.
+        // Empty listing is hydrated (used by the early return in `pull_and_apply`).
         assert_eq!(missing_count(&[], &applied(&["a"])), 0);
     }
 
     #[test]
     fn a_gap_stays_visible_in_every_later_window() {
-        // The property the two helpers hold up together, and the reason
-        // `hydrated` can be decided on a `since`-windowed listing.
-        //
-        // Row "b" failed to apply. The watermark stops *before* it, so the next
-        // poll's `since` re-lists b and c rather than skipping to d — and
-        // `missing_count` still sees the hole. A maximal watermark would have
-        // advanced to c's timestamp, dropped b from every later window, and
-        // this would then report a complete doc that is missing an update.
+        // Row "b" failed to apply, so the watermark stops at "a" and "b" stays
+        // visible in the next window.
         let metas = [meta("a", 1.0), meta("b", 2.0), meta("c", 3.0)];
         let have = applied(&["a", "c"]);
         assert_eq!(
