@@ -27,16 +27,20 @@ export function buildFigmaSystemPrompt(args: {
 
 **Write repeated elements out explicitly — do not use \`.map()\`/loops.** Every element from a single \`.map()\` callback shares one source node in Statecraft's visual editor, so the designer can't select, edit, or restyle them individually. Write each repeated card/row/item as its own JSX element.`;
 
+  const inlineStyleLabel = args.framework === 'vue' ? 'inline `style` / `:style` bindings' : 'inline `style` objects';
+  const classAttr = args.framework === 'vue' ? 'class' : 'className';
+  const markupLabel = args.framework === 'vue' ? 'Vue template' : 'JSX';
+
   const dsBlock = args.parsedDs
     ? renderDsReferenceBlock({ parsedDs: args.parsedDs, framework: args.framework })
     : `## Available components
-The project's design system doesn't expose a structured component catalog. Use plain HTML elements styled with inline \`style\` objects only.`;
+The project's design system doesn't expose a structured component catalog. Use plain HTML elements styled with ${inlineStyleLabel} only.`;
 
   const stylingMode = args.parsedDs?.stylingMode ?? 'inline';
   const stylingNote =
     stylingMode === 'tailwind'
-      ? 'This design system loads Tailwind into the canvas, so you may style chrome/plain-HTML with Tailwind utility classes (className).'
-      : 'This design system does NOT load Tailwind into the canvas — utility classes render nothing. Style all plain-HTML chrome with inline `style` objects, deriving colors/spacing from the frame data (prefer a matching design token from the catalog above where one exists).';
+      ? `This design system loads Tailwind into the canvas, so you may style chrome/plain-HTML with Tailwind utility classes (\`${classAttr}\`).`
+      : `This design system does NOT load Tailwind into the canvas — utility classes render nothing. Style all plain-HTML chrome with ${inlineStyleLabel}, deriving colors/spacing from the frame data (prefer a matching design token from the catalog above where one exists).`;
 
   return `${UNTRUSTED_PREAMBLE}You are recreating a designer's Figma frames as editable Statecraft states, using the project's design system where possible. A designer will review your output.
 
@@ -55,7 +59,7 @@ For each frame, produce ONE \`commit_state\` call whose markup reproduces what t
 - Reproduce layout (rows/columns/spacing) from the frame's auto-layout hints and the PNG. Don't invent content the frame doesn't show.
 - This is best-effort recreation, not pixel-perfect reproduction. Favor clean, idiomatic use of the design system over exact geometry.
 
-**commit_state validates your JSX before recording.** If it returns an error (parse, banned identifier, unknown component), fix it in the same turn and call commit_state again — don't move on with the frame unrecorded.
+**commit_state validates your ${markupLabel} before recording.** If it returns an error (parse, banned identifier, unknown component), fix it in the same turn and call commit_state again — don't move on with the frame unrecorded.
 
 You have a \`read_figma_node\` tool to pull a deeper subtree for any node id if the frame data you were given was truncated or you need more detail. Use it sparingly.
 

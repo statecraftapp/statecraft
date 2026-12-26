@@ -1365,7 +1365,8 @@ pub(crate) async fn cmd_local_rm(
     println!();
     println!(
         "The design system `{}` stays on the server, and others can still use it. \
-         To delete it for everyone, run `statecraft design-system rm`.",
+         To delete it for everyone, run `statecraft design-system rm <workspace>/{}`.",
+        entry.slug,
         entry.slug,
     );
     Ok(())

@@ -255,7 +255,7 @@ pub enum ManifestError {
     MissingBuild { path: PathBuf },
     #[error("manifest at {path}: build.framework must be `react` or `vue`, got `{got}`")]
     UnknownFramework { path: PathBuf, got: String },
-    #[error("manifest at {path}: build.bundler must be `legacy`, `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, got `{got}`")]
+    #[error("manifest at {path}: build.bundler must be `builtin`, `legacy`, `vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `rollup`, `tsup`, `tsdown`, `nuxt` or `astro`, got `{got}`")]
     UnknownBundler { path: PathBuf, got: String },
     #[error("manifest at {path}: `build.bundler: {bundler}` needs `build.bundlerConfig`, the config file the repo's production build uses, for example `{bundler}.config.js`.")]
     BundlerConfigRequired { path: PathBuf, bundler: String },
@@ -423,7 +423,6 @@ const SERVER_OWNED_KEYS: &[&str] = &[
     "fonts",
     "globalCss",
     "handoff",
-    "previewBackground",
     "providers",
     "shadcnTheme",
     "scopeNamespace",
@@ -437,7 +436,13 @@ const SERVER_OWNED_KEYS: &[&str] = &[
 /// Known build-time keys as reported by `serde_ignored`, used for "did you mean" hints.
 const KNOWN_BUILD_KEYS: &[&str] = &[
     "aliases",
+    "build.bundler",
+    "build.bundlerArgs",
+    "build.bundlerConfig",
+    "build.bundlerConfigIndex",
+    "build.bundlerRoot",
     "build.classScanner",
+    "build.devServerMemoryMb",
     "build.entry",
     "build.entrySource",
     "build.extraPackages",
@@ -447,8 +452,10 @@ const KNOWN_BUILD_KEYS: &[&str] = &[
     "build.frameLanguage",
     "build.frameSource",
     "build.framework",
+    "build.pluginFilter",
     "build.plugins",
     "build.pluginsSource",
+    "build.styles",
     "cssEngine",
     "cssEngineImports",
     "cssEngineImportsReplaceDefaults",
@@ -467,6 +474,9 @@ const KNOWN_BUILD_KEYS: &[&str] = &[
     "node.version",
     "pandaConfig",
     "peers",
+    "repo.branch",
+    "repo.path",
+    "repo.url",
     "resolveConditions",
     "scope",
     "scssLoadPaths",

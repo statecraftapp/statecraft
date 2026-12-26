@@ -199,7 +199,7 @@ export function makeExportTools(ctx: ExportToolContext): OutboundToolDef[] {
   const verify = betaZodTool({
     name: 'verify',
     description:
-      "Install packages, then run the verify command the repo or the handoff declares, and return the first failure with its errors. Fix the reported files, then verify again. If no verify command is declared, verify passes without checking anything and says so. You MUST reach a passing verify before open_pr will accept.",
+      "Install packages, then run the verify command the repo or the handoff declares, and return the first failure with its errors. Fix the reported files, then verify again. If no verify command is declared, verify passes without checking anything and says so. You MUST reach a passing verify before finishing (and before open_pr will accept, when opening a PR).",
     inputSchema: z.object({}),
     run: async () => {
       if (ctx.verifyAttempts.count >= MAX_VERIFY_ATTEMPTS) {

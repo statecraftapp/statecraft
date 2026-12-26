@@ -575,7 +575,7 @@ Restoring it brings them back. Other files in the folder stay.
 - `statecraft propose <ws>/<project> --repo <owner/name> [--destination github-issue|markdown|linear|notion] [--out <path>] [--wait]`
   — generate a structured specification from a project and publish or
   write it out (defaults to `github-issue`).
-- `statecraft pr-review --base <branch-or-sha> [--pr <number>] [--wait]`
+- `statecraft pr-review --base <branch-or-sha> [--pr <number>] [--timeout <seconds>]`
   — generate visual flow previews for the current branch diff from this
   machine.
 

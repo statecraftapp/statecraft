@@ -365,7 +365,7 @@ function GithubTokenRow({ divider }: { divider?: boolean }) {
       title="Connect GitHub with a token"
       subtitle="Use a GitHub personal access token."
       placeholder="github_pat_…"
-      help="Create a fine-grained token with read access to contents. To send work back as pull requests and plans as issues, also give it write access to pull requests and issues."
+      help="Create a fine-grained token with read access to contents. To send work back as pull requests and plans as issues, give it write access to contents, pull requests, and issues."
       onConnect={async (token) => {
         await addToken({ token });
       }}

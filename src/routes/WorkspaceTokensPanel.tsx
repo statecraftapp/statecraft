@@ -87,7 +87,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
     <Stack gap={4}>
       <Row gap={3} align="start" justify="between" wrap>
         <Text as="p" size="sm" tone="secondary" lineHeight="normal" maxWidth={460}>
-          CI uses a token to publish a <code>kind: live</code> design system. Save the token as a secret
+          CI uses a token to publish a <code>source.live: true</code> design system. Save the token as a secret
           named <code>STATECRAFT_TOKEN</code> in your CI, then run{' '}
           <code>{ciPublishCommand(serverAddress)}</code>.
         </Text>
@@ -138,7 +138,7 @@ export function WorkspaceTokensPanel({ workspaceId, workspaceSlug: _workspaceSlu
                 onChange={(e) => setScopePublish(e.target.checked)}
                 label={
                   <span>
-                    <code>bundle:publish</code> — publish a <code>kind: live</code>{' '}
+                    <code>bundle:publish</code> — publish a <code>source.live: true</code>{' '}
                     design system from CI via <code>statecraft design-system publish</code>.
                   </span>
                 }

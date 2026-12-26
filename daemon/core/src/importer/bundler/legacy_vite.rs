@@ -497,9 +497,9 @@ pub(super) async fn run_vite_build(
                 ),
                 suggestion: Some(
                     "Try raising Node's heap with `NODE_OPTIONS=--max-old-space-size=8192` \
-                     (set it in your shell before launching the tray). If the \
+                     (set it in your shell before launching the desktop app or CLI). If the \
                      bundle is genuinely huge (e.g. Excalidraw), externalising \
-                     heavy deps via the YAML's `additionalModules:` reduces what \
+                     heavy deps via `peers:` in `statecraft.yaml` reduces what \
                      vite has to inline. Inspect `<scratch>/dist/bundle.js` after \
                      a successful build to see where the bytes go."
                         .to_string(),
@@ -668,7 +668,7 @@ pub(super) async fn build_legacy_bundle(
                         spec.framework.as_str(),
                     ),
                     detail: format!(
-                        "The sidecar's `cssEngine` is `{}` but the design system's \
+                        "The manifest's `cssEngine` is `{}` but the design system's \
                          framework is `{}`. `{}` only supports {}.",
                         engine_spec.id,
                         spec.framework.as_str(),

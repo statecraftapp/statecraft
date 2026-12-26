@@ -156,7 +156,7 @@ pub(crate) fn parse_journey_pick(values: &[String]) -> Result<JourneyPick> {
 pub(crate) const SURVEY_FOLDER_NEEDS_LOCAL_MODE: &str = "`journey survey --folder` only works in Local mode. \
 On a team server, each journey you pick builds as a separate run, and each run needs this command \
 to send it the folder. Survey a repository instead, or build 1 journey with \
-`statecraft journey import --folder <path> --wait`.";
+`statecraft journey import --folder <path> --design-system <ds> --journey \"<name>\" --summary \"<summary>\" --wait`.";
 
 /// Refuse `journey survey --folder` unless the server runs in Local mode.
 pub(crate) async fn check_survey_folder_allowed(client: &BackendHttpClient) -> Result<()> {

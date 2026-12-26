@@ -87,7 +87,11 @@ export function makeProposalTools(ctx: ProposalToolContext): OutboundToolDef[] {
   const publishDescription =
     ctx.target.kind === 'github-issue'
       ? 'Publish the finished implementation plan as a GitHub issue. Call once when the plan is complete. On a refinement turn this updates the SAME issue rather than opening a new one. The owner/repo are fixed by the run — you only supply title + body (Markdown).'
-      : 'Publish the finished implementation plan. Call once when it is complete — it is saved as Markdown the designer can copy or download into whatever tool their team plans in (Notion, Jira, Linear, Confluence, …). On a refinement turn, call it again with the revised plan. You only supply title + body (Markdown).';
+      : ctx.target.kind === 'linear'
+        ? 'Publish the finished implementation plan as a Linear issue. Call once when the plan is complete. On a refinement turn this updates the SAME issue rather than creating a new one. You only supply title + body (Markdown).'
+        : ctx.target.kind === 'notion'
+          ? 'Publish the finished implementation plan as a Notion page. Call once when the plan is complete. On a refinement turn this updates the SAME page rather than creating a new one. You only supply title + body (Markdown).'
+          : 'Publish the finished implementation plan. Call once when it is complete — it is saved as Markdown the designer can copy or download into whatever tool their team plans in (Notion, Jira, Linear, Confluence, …). On a refinement turn, call it again with the revised plan. You only supply title + body (Markdown).';
 
   const publishProposal = betaZodTool({
     name: 'publish_proposal',

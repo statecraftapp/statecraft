@@ -337,7 +337,12 @@ export function AccountDesktopRoute() {
                       {status === null
                         ? 'Checking…'
                         : syncProcessStopped
-                          ? 'Folder sync process is not running. Start with `statecraft local start` (or pass `--sync` to the local stack) to mirror files continuously.'
+                          ? (
+                            <>
+                              Folder sync process is not running. Start with <code>statecraft local start</code> to
+                              mirror files continuously.
+                            </>
+                          )
                           : !status.signed_in
                             ? 'The sync daemon is signed out.'
                             : settingUp
@@ -461,9 +466,8 @@ function BrowserTeamServerGuide() {
                   <code>statecraft mcp</code>.
                 </ListItem>
                 <ListItem>
-                  Build and watch a local design system with <code>statecraft design-system add</code>,
-                  connect component sources with <code>statecraft design-system connect --folder</code>,
-                  or preview branch changes with <code>statecraft pr-review</code>.
+                  Build and watch a local design system with <code>statecraft design-system add</code>{' '}
+                  or connect component sources with <code>statecraft design-system connect --folder</code>.
                 </ListItem>
               </List>
             </Stack>

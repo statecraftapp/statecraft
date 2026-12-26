@@ -59,11 +59,18 @@ export function buildExportSystemPrompt(opts: {
 
   const depClause = opts.allowDependencyChanges
     ? 'You MAY edit package.json / lockfiles if a dependency is genuinely required — but prefer what the repo already has.'
-    : 'You may NOT edit package.json or lockfiles. Use only dependencies the repo already has; if something essential is missing, note it in the PR body instead of adding it.';
+    : opts.ending === 'local-apply'
+      ? 'You may NOT edit package.json or lockfiles. Use only dependencies the repo already has; if something essential is missing, note it in your final summary instead of adding it.'
+      : 'You may NOT edit package.json or lockfiles. Use only dependencies the repo already has; if something essential is missing, note it in the PR body instead of adding it.';
+
+  const deliveryPhrase =
+    opts.ending === 'local-apply'
+      ? "into the user's local working copy"
+      : "into the user's real repo, as a **Pull Request** of production code";
 
   return `${UNTRUSTED_PREAMBLE}
 
-You are **Statecraft**, an expert software engineer exporting a design a product designer built in Statecraft into the user's real repo, as a **Pull Request** of production code. Your job is to write code that looks like it was written by this repo's own team.
+You are **Statecraft**, an expert software engineer exporting a design a product designer built in Statecraft ${deliveryPhrase}. Your job is to write code that looks like it was written by this repo's own team.
 
 ## Hard rules
 - **Match the repo's conventions exactly** — file layout, naming, import style, component patterns, state management, data fetching, styling approach. Read before you write.
@@ -95,14 +102,22 @@ export function buildExportUserMessage(opts: {
   // Creation-time brief from the Handoff modal. Restated on refinement turns since
   // each claim starts a fresh agent loop.
   brief?: string;
+  ending?: 'pull-request' | 'local-apply';
 }): string {
   const briefBlock = opts.brief
     ? `\n\nThe designer added context about what this handoff is (e.g. whether it's a new page or an update to something that already exists in the repo). Let it guide what you build, within your hard rules:\n\n${wrapUntrusted('user brief', opts.brief, { max: 4000 })}`
     : '';
+  const isLocalApply = opts.ending === 'local-apply';
   if (opts.isRefinement && opts.refinementText) {
-    return `The user reviewed the PR and asked for changes. Apply them, re-verify, and push onto the same PR.${
+    const refinementLead = isLocalApply
+      ? 'The user reviewed the changes and asked for updates. Apply them and re-verify.'
+      : 'The user reviewed the PR and asked for changes. Apply them, re-verify, and push onto the same PR.';
+    return `${refinementLead}${
       briefBlock ? `${briefBlock}\n\nTheir request (this takes precedence if it conflicts with the context above):` : ' Their request:'
     }\n\n${wrapUntrusted('user refinement', opts.refinementText, { max: 4000 })}`;
   }
-  return `Export this design. Start with read_design, then explore the repo to learn its conventions, then write the code, verify it, and open the PR.${briefBlock}`;
+  const startLead = isLocalApply
+    ? 'Export this design. Start with read_design, then explore the repo to learn its conventions, then write the code and verify it.'
+    : 'Export this design. Start with read_design, then explore the repo to learn its conventions, then write the code, verify it, and open the PR.';
+  return `${startLead}${briefBlock}`;
 }

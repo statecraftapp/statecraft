@@ -49,7 +49,7 @@ ${opts.componentCount === 1 ? 'One component has' : `${opts.componentCount} comp
 Your job is to change the component's source so it produces what the frames show. Read the frames as a **change to the original**, not as a fresh design: what differs between the base source and the frames is the request. Everything else about the file, its API, its prop names, its exports, its conventions, stays as it is.
 
 ## How to read the frames
-The frames are flattened. When the component was inlined for editing, its variant branching was resolved away, hooks and \`forwardRef\` collapsed, and private internals became plain elements, because a frame is a single JSX expression with no module scope. Do not mirror that flattening back into the file. The source keeps its variants, its branching, and its structure; you are moving the design changes across, not the shape.
+The frames are flattened. When the component was inlined for editing, its variant branching was resolved away, ${opts.framework === 'vue' ? 'composables and reactive state collapsed, and private internals became plain elements, because a frame is a single Vue `<template>` body with no module scope' : 'hooks and `forwardRef` collapsed, and private internals became plain elements, because a frame is a single JSX expression with no module scope'}. Do not mirror that flattening back into the file. The source keeps its variants, its branching, and its structure; you are moving the design changes across, not the shape.
 
 Concretely: if three frames all changed the same padding, that's one change to the shared style, not three literals. If only the \`danger\` frame changed colour, that's a change to the danger branch.
 

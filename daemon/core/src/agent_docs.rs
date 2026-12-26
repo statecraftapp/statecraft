@@ -233,9 +233,8 @@ rebuilds and publishes the bundle on every save; **check \
 out the build configuration by reading the repo, `statecraft design-system \
 import start --folder . --workspace ");
     out.push_str(ws.slug);
-    out.push_str("` hands it to an agent instead — that one spends the \
-user's Anthropic tokens and takes minutes, so reach for it only when the direct route \
-won't do.\n\
+    out.push_str(" --wait` hands it to an agent instead — that one takes minutes, \
+so reach for it only when the direct route won't do.\n\
 - **Scaffold from the terminal:** `statecraft workspace`, \
 `statecraft project` and `statecraft design-system` each have `create`, \
 `list` and `rm` commands, so there is no need to open the web editor for \
@@ -248,8 +247,9 @@ check (parse + unresolved names) and is rewritten after every save. For \
 \"does it actually mount?\", run `statecraft project check ");
     out.push_str(ws.slug);
     out.push_str("/<project>` — it renders every state \
-headlessly against the locally built bundle. `statecraft project errors \
-<project>` shows the errors already stored from saves, browsers and agent \
+headlessly against the locally built bundle. `statecraft project errors ");
+    out.push_str(ws.slug);
+    out.push_str("/<project>` shows the errors already stored from saves, browsers and agent \
 runs, without running a check.\n\
 \n\
 See [`../AGENTS.md`](../AGENTS.md) for the full file-layout, state source \
@@ -514,16 +514,21 @@ fn render_ds(
     // section. Mirrors the `_status.md` warning so engineers reading
     // the catalog file see the actionable hint without bouncing.
     if let Some(orphan_count) = catalog_orphan_count {
+        let edit_target = if doc.is_live_source() {
+            "your repo's `statecraft.yaml`".to_string()
+        } else {
+            format!("`_design-systems/{slug}.yaml`")
+        };
         let _ = writeln!(
             out,
             "\n⚠ **The editor's component palette is empty for this design system.** \
              The bundle exports {} component{} but `components:` in the YAML is empty. \
-             Open `_design-systems/{}.yaml` and add a `components:` entry for each \
-             bundled name to make them insertable in the canvas. See `_status.md` for \
-             the full list of orphaned entries and the schema.",
+             Open {} and add a `components:` entry (`label`, `tagName`, `category`, `snippet`, \
+             and optional `props`) for each bundled name to make them insertable in the canvas. \
+             See `_status.md` for the full list of orphaned entries.",
             orphan_count,
             if orphan_count == 1 { "" } else { "s" },
-            slug,
+            edit_target,
         );
         return;
     }
@@ -803,8 +808,8 @@ error.\n",
                         "Status: _unchecked_ — no bundle has been published yet. \
 The daemon should kick a build automatically; if this status hasn't \
 flipped to **OK** or **FAIL** within ~30 seconds the build never \
-started. Save any file in the repo to nudge the watcher, or restart \
-the tray.\n",
+started. Run `statecraft design-system rebuild <workspace>/<slug>`, save \
+any file in the repo to nudge the watcher, or restart the desktop app.\n",
                     );
                 } else {
                     out.push_str(
@@ -1003,11 +1008,12 @@ expect the canvas to render unstyled.",
                         "\n**Heads up: bundle has 0 KB CSS.** If your components rely on \
 Tailwind or global stylesheets, edit your `statecraft.yaml` and save (the \
 daemon rebuilds — it reads the manifest as the build source of truth):\n\n  \
-• For a global stylesheet / provider context: add a `build.frame:` path \
-(a module whose default export imports the CSS / wraps `{{children}}`), or \
-inline it with `build.frameSource:` when no such module exists.\n  \
-• For Tailwind: set the `tailwind.build:` block (`mode` + `globalsCss` + \
-`config` for v3).\n\n\
+• With `build.bundler` (Vite, webpack, Next.js, etc.): list your global \
+stylesheets in `build.styles:` and set `build.classScanner:` if using \
+Tailwind, UnoCSS, or Panda.\n  \
+• With the built-in bundler: add a `build.frame:` / `build.frameSource:` \
+wrapper that imports the CSS, or set `tailwind.build:` (`mode` + `globalsCss` \
++ `config` for v3).\n\n\
 Skip this hint if your design system uses a CSS-in-JS runtime (Emotion, \
 styled-components, Stitches, JSS, etc.) — those inject \
 `<style>` tags at render time, so a 0 KB CSS bundle is expected and the \
@@ -1054,12 +1060,17 @@ canvas renders correctly without a frame wrapper.",
                 preview_str,
                 truncation_note,
             );
+            let edit_target = if doc.is_live_source() {
+                "your repo's `statecraft.yaml`".to_string()
+            } else {
+                format!("`_design-systems/{slug}.yaml`")
+            };
             let _ = writeln!(
                 out,
-                "\n**Fix:** open `_design-systems/{}.yaml` and add a `components:` block. \
+                "\n**Fix:** open {} and add a `components:` block. \
                  Each entry needs `label`, `tagName`, `category`, `snippet`, and an \
-                 optional `props` schema. See `_reference.md` for the schema.",
-                slug,
+                 optional `props` schema (see `design_system_guide` via MCP for the full schema).",
+                edit_target,
             );
         }
 
@@ -1080,7 +1091,7 @@ canvas renders correctly without a frame wrapper.",
                         out,
                         "\nℹ **Bundle rotated by CI at {}.** A CI runner published a new bundle \
 for this slug (via `statecraft design-system publish`). Your local daemon will publish again on \
-the next save (last-write-wins). If both your tray and CI are wired to the same \
+the next save (last-write-wins). If both your desktop app and CI are wired to the same \
 slug, coordinate with your team — one should usually be the canonical publisher.",
                         format_iso8601_utc(*observed_at),
                     );
@@ -1182,7 +1193,7 @@ it — fix per the hint, re-save, wait for the section to flip back to OK.\n",
             "\nThis is a **Vue** project, so each state is a single `<template>` \
 block rather than JSX. The file must START with `<template>`, and only that \
 block is read — a `<script setup>` or `<style>` block never runs, and the \
-static check reports it below as a **FAIL** on that state. `../AGENTS.md` \
+static check reports it below as a **FAIL** on that state. `../../AGENTS.md` \
 describes both formats.\n",
         );
     }
@@ -1424,9 +1435,20 @@ fn summarize_source(source: &serde_yaml::Value) -> Option<String> {
         return Some("live bundle (daemon-published)".to_string());
     }
     if map
-        .get(&serde_yaml::Value::String("kind".into()))
-        .and_then(|v| v.as_str())
-        == Some("none")
+        .get(&serde_yaml::Value::String("css".into()))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Some("CSS-only (no JS module)".to_string());
+    }
+    if map
+        .get(&serde_yaml::Value::String("none".into()))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || map
+            .get(&serde_yaml::Value::String("kind".into()))
+            .and_then(|v| v.as_str())
+            == Some("none")
     {
         return Some("native HTML (no module)".to_string());
     }

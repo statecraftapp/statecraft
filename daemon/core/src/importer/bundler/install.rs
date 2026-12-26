@@ -971,15 +971,15 @@ pub(super) fn verify_host_peer_deps(
         detail: format!(
             "These packages must live in `{}/node_modules/` for the `{}` \
              build pipeline to work (the engine's plugin resolves them \
-             relative to your demo, not Statecraft's scratch toolchain), \
+             relative to your repo, not Statecraft's scratch toolchain), \
              but they aren't there:\n\n{missing_list}\n\nThis usually \
-             means your demo's `npm install` failed partway, or your \
+             means your repo's `npm install` failed partway, or your \
              `package.json` doesn't declare every peer the engine needs.",
             install_cwd.display(),
             engine.id,
         ),
         suggestion: Some(format!(
-            "Add the missing package{} to your demo's `package.json` (if \
+            "Add the missing package{} to your repo's `package.json` (if \
              they aren't already there) and run `npm install` in `{}` \
              until it exits cleanly. Then re-trigger the Statecraft build. \
              If install keeps failing, check the install log for the real \
@@ -1205,7 +1205,7 @@ pub(super) fn toolchain_install_error(
             "The bundler couldn't install its OWN Vite toolchain into the build scratch \
              dir — this is Statecraft's own toolchain (the scratch `package.json` is \
              all plain semver pins, install hardcoded to npm), NOT your repo's \
-             dependencies. No `statecraft.yaml` / `proposed_config` change can fix it \
+             dependencies. No `statecraft.yaml` change can fix it \
              (`install.packageManager` governs only the repo install), and re-running \
              with the same config will fail identically — genuine network blips here \
              are rare, so retrying just burns attempts. The stderr above usually \

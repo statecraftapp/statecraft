@@ -288,8 +288,7 @@ export function makeTools(ctx: ToolContext) {
                 message: `A state named "${input.name}" already exists (id: ${existing.map((s) => s.id).join(', ')}).`,
               },
             ],
-            hint:
-              'State names must be unique within a journey. Pick a more specific name (e.g. "${' + input.name + '}_after_validation") OR omit this commit if you already covered the same state earlier.',
+            hint: `State names must be unique within a journey. Pick a more specific name (e.g. "${input.name}_after_validation"), call delete_state first to replace an existing state, OR omit this commit if you already covered the same state earlier.`,
           });
         }
       }

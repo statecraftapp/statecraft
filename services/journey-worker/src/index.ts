@@ -1215,12 +1215,21 @@ async function processRun(client: BackendClientWrapper, serviceToken: string, ru
   // attribute Vue passes straight through and no stylesheet matches, so the
   // frame is unstyled with no error. Say `class` when the project is Vue.
   const classAttr = run.framework === 'vue' ? 'class' : 'className';
+  const inlineStyleLabel = run.framework === 'vue' ? 'inline `style` / `:style` bindings' : 'inline `style` objects';
+  const chromeInstructions =
+    parsedDs.stylingMode === 'inline'
+      ? [
+          `For each state, the **interactive contents** (buttons, cards, inputs, dialogs) must come from the design-system components listed in the system prompt above. The **chrome / layout / page wrapping** (background colors, headers, sidebars, spacing, flex containers) should be plain HTML elements styled with ${inlineStyleLabel} (this design system does not load Tailwind or external utility classes).`,
+        ]
+      : [
+          `For each state, the **interactive contents** (buttons, cards, inputs, dialogs) must come from the design-system components listed in the system prompt above. The **chrome / layout / page wrapping** (background colors, headers, sidebars, spacing, flex containers) should be plain HTML elements with \`${classAttr}\` values copied verbatim from the source — those are not in the DS catalog because they're plain HTML, not components.`,
+          '',
+          `**Read the source before you write a ${classAttr}.** Every ${classAttr} value you emit must come from a file you have actually read in this run. Do not reconstruct one from the framework's or the template's conventions, and do not shorten or "tidy" one you did read — a class name that is one token off matches no rule and the frame renders unstyled, with no error anywhere. If the pre-read below is thin or missing the layout, \`grep\` for it (e.g. the layout component, the route component, the stylesheet that defines the layout classes) and read what you find. Committing states from an empty repo context produces a plausible-looking screen that is wrong in every specific, which is worse than a slow start.`,
+        ];
   const userMessage = [
     `Extract the "${targeted.name}" journey from the repo at ${repoRoot}. Commit states and transitions via the tools provided.`,
     '',
-    `For each state, the **interactive contents** (buttons, cards, inputs, dialogs) must come from the design-system components listed in the system prompt above. The **chrome / layout / page wrapping** (background colors, headers, sidebars, spacing, flex containers) should be plain HTML elements with \`${classAttr}\` values copied verbatim from the source — those are not in the DS catalog because they're plain HTML, not components.`,
-    '',
-    `**Read the source before you write a ${classAttr}.** Every ${classAttr} value you emit must come from a file you have actually read in this run. Do not reconstruct one from the framework's or the template's conventions, and do not shorten or "tidy" one you did read — a class name that is one token off matches no rule and the frame renders unstyled, with no error anywhere. If the pre-read below is thin or missing the layout, \`grep\` for it (e.g. the layout component, the route component, the stylesheet that defines the layout classes) and read what you find. Committing states from an empty repo context produces a plausible-looking screen that is wrong in every specific, which is worse than a slow start.`,
+    ...chromeInstructions,
     preread.userMessageBlock,
   ]
     .filter((s) => s.length > 0)
@@ -1548,7 +1557,7 @@ function buildAutoRefinementText(
   const failed = results.filter((r) => !r.ok);
   const sourceLabel = framework === 'vue' ? 'template' : 'JSX';
   const lines: string[] = [
-    `The post-flight render check failed on ${failed.length} state${failed.length === 1 ? '' : 's'}. Fix each by editing the offending ${sourceLabel} with commit_state (overwrite by name) — do not introduce new states unless asked.`,
+    `The post-flight render check failed on ${failed.length} state${failed.length === 1 ? '' : 's'}. Fix each by calling delete_state on its stateId and then commit_state with the fixed ${sourceLabel} (commit_state rejects duplicate names) — do not introduce unrelated states.`,
     '',
   ];
   for (const f of failed) {

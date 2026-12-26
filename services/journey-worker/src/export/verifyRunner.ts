@@ -293,7 +293,7 @@ export async function readNodeBlock(
   const version = typeof raw.version === 'string' ? raw.version.trim() : '';
   const managerRaw = typeof raw.manager === 'string' ? raw.manager.trim().toLowerCase() : '';
   if (!version) {
-    return { ok: false, message: 'The `node:` block in statecraft.yaml needs `version`, for example `node: { version: 22.12.0 }`.' };
+    return { ok: false, message: 'The `node:` block in statecraft.yaml needs `version`, for example `node: { version: "22.12.0" }`.' };
   }
   if (managerRaw && !['nvm', 'fnm', 'volta'].includes(managerRaw)) {
     return { ok: false, message: `\`node.manager\` in statecraft.yaml must be nvm, fnm or volta. It is "${managerRaw}".` };

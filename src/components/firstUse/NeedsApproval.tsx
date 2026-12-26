@@ -45,7 +45,7 @@ export function NeedsApproval({
     : [
         'I would like to use a fine-grained GitHub token with Statecraft so I can design against our real components.',
         '',
-        'It needs read access to contents on the repositories I choose. If we send work back from Statecraft later, it also needs write access to pull requests and issues. It opens a pull request on a new branch. It does not merge anything.',
+        'It needs read access to contents on the repositories I choose. If we send work back from Statecraft later, it also needs write access to contents, pull requests, and issues. It opens a pull request on a new branch. It does not merge anything.',
         '',
         'You can approve the request under our organisation settings → Personal access tokens → Pending requests.',
       ].join('\n');

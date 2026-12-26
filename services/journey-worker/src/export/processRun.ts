@@ -214,7 +214,12 @@ export async function processExportRun(
           : undefined,
       }),
     buildUserMessage: ({ isRefinement, refinementText, run: r }) =>
-      buildExportUserMessage({ isRefinement, refinementText, brief: r.brief }),
+      buildExportUserMessage({
+        isRefinement,
+        refinementText,
+        brief: r.brief,
+        ending: hasNoPr(r) ? 'local-apply' : 'pull-request',
+      }),
     buildTools: ({ runId: rid, repoRoot, writeApi, design, parsedDs, run: r, updateRun, getStatus }) => {
       const staged = new Map<string, StagedEntry>();
       const outcome: ExportToolContext['outcome'] = {};

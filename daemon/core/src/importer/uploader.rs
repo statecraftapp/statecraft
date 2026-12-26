@@ -81,8 +81,8 @@ pub fn check_bundle_size(
             detail,
             suggestion: Some(
                 "Mark heavy deps external so the canvas resolver fetches them at render time \
-                 instead of bundling them. Edit the design system's YAML and add the heavy \
-                 packages to `additionalModules:` (or pass `--external <pkg>` at import time). \
+                 instead of bundling them. Edit `statecraft.yaml` and add the heavy \
+                 packages to `peers:`. \
                  The biggest contributors are usually charting libs (recharts, d3), icon kits \
                  (lucide-react when imported as a barrel), date pickers, and rich-text editors. \
                  Inspect `<scratch>/dist/bundle.js` to see what landed in this build."
@@ -130,7 +130,7 @@ pub const BUNDLE_MAX_ASSET_COUNT: usize = 2_000;
 /// code graph, and advice about files the build emitted.
 const TOTAL_SIZE_SUGGESTION: &str = "Look at `<scratch>/dist/` and see which half is big. \
      If it's code, mark heavy deps external so the canvas resolver fetches them at render time \
-     instead of bundling them (add them to `additionalModules:` / pass `--external <pkg>`); for \
+     instead of bundling them (add them to `peers:` in `statecraft.yaml`); for \
      a syntax-highlighter code block, narrowing the set of bundled languages/grammars is usually \
      the biggest win. If it's `dist/assets/`, the weight is files the build emitted — fonts, \
      images and media imported from a component — and the fix is to import fewer of them, or to \

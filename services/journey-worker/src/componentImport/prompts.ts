@@ -108,8 +108,8 @@ So do not copy the file. **Restructure it.** A frame is a rendition of the compo
 - **Private internals flatten as locals.** Helpers the component defines or imports that are not in the scope list above (an unexported \`<Spinner/>\`, a local \`<Row/>\`) don't exist in a frame's environment, so inline them to plain elements.
 - **Resolve the variant.** The component branches over props (a \`variants\` map, \`cva()\`, a \`switch\`, a ternary); each frame is one variant, so inline the branch that variant takes and drop the rest. A frame shows a result, not a mechanism.
 - **Keep design tokens as tokens.** Never resolve a token to a literal hex or pixel value. The designer edits tokens, and the round trip back to source depends on them still being recognisable.
-- **Styles that inline styles can't express**, such as \`:hover\`, \`:disabled\`, \`::before\`, keyframes, and media queries, go in a \`<style>\` element inside the frame, scoped by a class name. This is expected and fine.
-- **Hooks, \`forwardRef\`, and render props** collapse to the static result for that frame. A frame is not interactive machinery.
+${opts.framework === 'vue' ? '- **Keep styles on elements** (`class`, `style`, `:style`); do not emit `<style>` blocks inside a Vue `<template>`.' : '- **Styles that inline styles can\'t express**, such as `:hover`, `:disabled`, `::before`, keyframes, and media queries, go in a `<style>` element inside the frame, scoped by a class name. This is expected and fine.'}
+- **${opts.framework === 'vue' ? 'Composables, `defineProps`, and reactive refs' : 'Hooks, `forwardRef`, and render props'}** collapse to the static result for that frame. A frame is not interactive machinery.
 ${tokenSection}
 
 ## Repetition

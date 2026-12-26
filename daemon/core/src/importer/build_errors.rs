@@ -503,7 +503,7 @@ pub fn classify(
             ),
             suggestion: Some(
                 "Either import from a path the package actually exports (check its `exports` block), \
-                 or list the deep import in the YAML's `additionalModules` so the resolver fetches it via esm.sh \
+                 or list the deep import in `peers:` in `statecraft.yaml` so the resolver fetches it via esm.sh \
                  instead of bundling it."
                     .to_string(),
             ),
@@ -626,11 +626,11 @@ pub fn classify(
                  barrel inherits those bare specifiers and can't resolve them."
             ),
             suggestion: Some(format!(
-                "Point the build at a real entry instead of the synthetic barrel: re-import with \
-                 `--entry <repo-relative source barrel>` (check `package.json` \
+                "Point the build at a real entry instead of the synthetic barrel: set \
+                 `build.entry` in `statecraft.yaml` (check `package.json` \
                  `main`/`module`/`exports` and `src/index.*`). If `{pkg}` must be compiled first, \
-                 add `--workspace-build-cmd '<your build>'`, or map the package name to its source \
-                 with `--alias {pkg}=<repo-relative-path>`."
+                 set `install.workspaceBuildCommand`, or map the package name to its source \
+                 under `aliases:` (`{{ name: \"{pkg}\", path: \"<repo-relative-path>\" }}`)."
             )),
             log_path: None,
         });
@@ -857,8 +857,7 @@ fn unresolved_import_error(
              `build.extraPackages` (`{}: \"<semver range>\"`), which installs it into \
              the build scratch and serves it to any importer the repo can't satisfy. \
              Otherwise {install_hint} and run `statecraft design-system rebuild \
-             <workspace>/<slug>`, or add `{spec}` to the \
-             `additionalModules` section of the generated YAML.",
+             <workspace>/<slug>`, or add `{spec}` to `peers:` in `statecraft.yaml`.",
             package_name_of(spec),
             package_name_of(spec),
         )),
@@ -1317,7 +1316,7 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("./styles"), "got {}", err.title);
         let suggestion = err.suggestion.unwrap();
-        assert!(suggestion.contains("additionalModules"), "got {suggestion}");
+        assert!(suggestion.contains("peers:"), "got {suggestion}");
     }
 
     #[test]

@@ -268,7 +268,7 @@ pub(crate) async fn cmd_design_system_list(workspace_ref: Option<&str>, json: bo
     if entries.is_empty() {
         println!(
             "No design systems found. Add one with `statecraft design-system add <folder>`, \
-             `statecraft design-system import` or `statecraft design-system create`."
+             `statecraft design-system import start` or `statecraft design-system create`."
         );
         return Ok(());
     }

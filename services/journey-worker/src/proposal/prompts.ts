@@ -97,7 +97,7 @@ export function buildProposalUserMessage(opts: {
     ? `\n\nThe designer added context about what this handoff is (e.g. whether it's a new page or an update to something that already exists in the repo). Let it guide the plan, within your hard rules:\n\n${wrapUntrusted('user brief', opts.brief, { max: 4000 })}`
     : '';
   if (opts.isRefinement && opts.refinementText) {
-    return `The user reviewed the plan you published and asked for changes. Revise the plan accordingly and re-publish (this updates the same issue).${
+    return `The user reviewed the plan you published and asked for changes. Revise the plan accordingly and re-publish (this updates the existing published plan).${
       briefBlock ? `${briefBlock}\n\nTheir request (this takes precedence if it conflicts with the context above):` : ' Their request:'
     }\n\n${wrapUntrusted('user refinement', opts.refinementText, { max: 4000 })}`;
   }

@@ -1385,7 +1385,7 @@ Neither needs code on this computer. Both load code from esm.sh, so the
 editor needs internet access to esm.sh to show them.
 
 For your own component library, use `statecraft design-system add <folder>`
-if you know how to build it, or `statecraft design-system import` to have an
+if you know how to build it, or `statecraft design-system import start` to have an
 agent work it out.
 
 STARTER TEMPLATES (--from):

@@ -590,7 +590,7 @@ impl From<PublishArgs> for PublishCliArgs {
 
 /// The text shown when a real publish has no workspace token.
 pub(crate) const PUBLISH_NEEDS_TOKEN: &str = "A workspace token is needed to publish. Pass `--token <value>` or set \
-     STATECRAFT_TOKEN. Create one with `statecraft tokens create`. To publish from your own computer \
+     STATECRAFT_TOKEN. Create one with `statecraft tokens create --workspace <ws> --name <name>`. To publish from your own computer \
      without a token, run `statecraft design-system add <folder>`, or ask your coding agent to use the \
      `publish_local_design_system` tool.";
 
