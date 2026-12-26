@@ -311,7 +311,18 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
-        run: npx --no-install tauri build --ci --target aarch64-apple-darwin -- --locked
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if npx --no-install tauri build --ci --target aarch64-apple-darwin -- --locked; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            echo "::warning::tauri build / notarisation failed (attempt $attempt/3); retrying in 30s..."
+            sleep 30
+          done
 
       - name: Stage macOS DMG under stable asset name
         run: |
