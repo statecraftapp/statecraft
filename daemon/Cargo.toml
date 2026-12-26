@@ -33,7 +33,7 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["c
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # OS RNG for the PKCE browser-handoff nonces (`core::pkce`), shared by the tray
 # and the CLI. Direct rather than via `rand`, which is otherwise unused.
-getrandom = "0.2"
+getrandom = "0.4"
 ignore = "0.4"
 # Compares file names that are the same text in two Unicode forms.
 icu_normalizer = "2"
