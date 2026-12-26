@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, NoCache};
+use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, RecommendedCache};
 use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
@@ -28,7 +28,7 @@ use crate::live_source::registry;
 use crate::locks::lock_recover;
 use crate::workspace_sync_engine::{BuildTrigger, WorkspaceSyncEngine};
 
-type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, NoCache>>>;
+type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, RecommendedCache>>>;
 type LocalRoots = Arc<Mutex<HashMap<PathBuf, String>>>;
 /// Repo roots already logged as missing, so the 5s reconcile doesn't repeat
 /// the same warning indefinitely. Cleared when a root reappears.
