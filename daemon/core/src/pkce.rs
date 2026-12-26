@@ -25,7 +25,7 @@ pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
     // `getrandom` via the OS RNG, the same source `rand::thread_rng` pulls
     // from. Called directly so we don't carry a `rand` dep just for this.
-    getrandom::getrandom(&mut bytes).expect("OS RNG unavailable");
+    getrandom::fill(&mut bytes).expect("OS RNG unavailable");
     URL_SAFE_NO_PAD.encode(bytes)
 }
 

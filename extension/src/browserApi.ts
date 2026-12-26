@@ -19,12 +19,14 @@ export const ext: typeof chrome = g.browser ?? g.chrome
 // return a promise when called with details alone, so that form is the only one
 // that works on both. The cast is only to get past Chrome's callback-shaped
 // types.
+type WebAuthFlowDetails = Parameters<typeof chrome.identity.launchWebAuthFlow>[0]
+
 export async function launchWebAuthFlow(
-  details: chrome.identity.WebAuthFlowOptions,
+  details: WebAuthFlowDetails,
 ): Promise<string> {
   const redirectUrl = (await (
     ext.identity.launchWebAuthFlow as unknown as (
-      d: chrome.identity.WebAuthFlowOptions,
+      d: WebAuthFlowDetails,
     ) => Promise<string | undefined>
   )(details)) as string | undefined
   if (!redirectUrl) throw new Error('Authorization was cancelled.')

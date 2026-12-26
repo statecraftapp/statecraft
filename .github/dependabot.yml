@@ -43,6 +43,25 @@ updates:
       - dependency-name: '@types/node'
         update-types:
           - version-update:semver-major
+      # Version-locked to src/adapters/host-peers.json (enforced by check-peer-parity).
+      - dependency-name: 'react'
+      - dependency-name: 'react-dom'
+      - dependency-name: 'vue'
+      - dependency-name: '@vue/*'
+      - dependency-name: '@emotion/*'
+      - dependency-name: '@ant-design/*'
+      - dependency-name: '@rc-component/qrcode'
+      - dependency-name: '@griffel/react'
+      - dependency-name: 'class-variance-authority'
+      - dependency-name: 'clsx'
+      - dependency-name: 'tailwind-merge'
+      - dependency-name: '@radix-ui/react-slot'
+      - dependency-name: 'styled-components'
+      - dependency-name: 'styletron-react'
+      - dependency-name: 'styletron-engine-atomic'
+      - dependency-name: 'react-router-dom'
+      - dependency-name: 'wouter'
+      - dependency-name: '@tanstack/react-router'
 
   - package-ecosystem: docker
     directories:

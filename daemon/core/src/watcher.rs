@@ -15,15 +15,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
-use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, FileIdMap};
+use notify::{RecommendedWatcher, RecursiveMode};
+use notify_debouncer_full::{new_debouncer, DebouncedEvent, Debouncer, NoCache};
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
 use crate::locks::lock_recover;
 use crate::sync_engine::SyncEngine;
 
-type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, FileIdMap>>>;
+type SharedDebouncer = Arc<Mutex<Debouncer<RecommendedWatcher, NoCache>>>;
 
 /// Live map from a project's sync folder to its engine, shared between the
 /// supervisor and the synchronous [`RootWatcher`] callback.
@@ -208,7 +208,7 @@ fn build_debouncer(
     routes: EngineRoutes,
     last_event_at: Arc<AtomicU64>,
     panics: Arc<AtomicU64>,
-) -> Result<Debouncer<RecommendedWatcher, FileIdMap>> {
+) -> Result<Debouncer<RecommendedWatcher, NoCache>> {
     new_debouncer(
         Duration::from_millis(150),
         None,
@@ -290,11 +290,10 @@ where
 }
 
 fn watch_folder(
-    debouncer: &mut Debouncer<RecommendedWatcher, FileIdMap>,
+    debouncer: &mut Debouncer<RecommendedWatcher, NoCache>,
     folder: &Path,
 ) -> Result<()> {
     debouncer
-        .watcher()
         .watch(folder, RecursiveMode::Recursive)
         .with_context(|| format!("watching {}", folder.display()))
 }

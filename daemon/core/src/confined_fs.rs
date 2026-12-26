@@ -19,7 +19,8 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -63,11 +64,10 @@ fn open_dir_at(dir: &File, name: &OsStr, create: bool, rel: &str) -> Result<File
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     let mut made = false;
     loop {
-        match openat(Some(dir.as_raw_fd()), name, flags, Mode::empty()) {
-            // SAFETY: `openat` returned a new descriptor that nothing else owns.
-            Ok(fd) => return Ok(unsafe { File::from_raw_fd(fd) }),
+        match openat(dir, name, flags, Mode::empty()) {
+            Ok(fd) => return Ok(File::from(fd)),
             Err(Errno::ENOENT) if create && !made => {
-                match mkdirat(Some(dir.as_raw_fd()), name, Mode::from_bits_truncate(0o755)) {
+                match mkdirat(dir, name, Mode::from_bits_truncate(0o755)) {
                     Ok(()) | Err(Errno::EEXIST) => made = true,
                     Err(e) => return Err(anyhow!("`{rel}`: could not create a folder: {e}")),
                 }
@@ -86,7 +86,7 @@ fn real_path_of(dir: &File, fallback: &Path) -> Result<PathBuf> {
     {
         let _ = fallback;
         let mut path = PathBuf::new();
-        nix::fcntl::fcntl(dir.as_raw_fd(), nix::fcntl::FcntlArg::F_GETPATH(&mut path))
+        nix::fcntl::fcntl(dir, nix::fcntl::FcntlArg::F_GETPATH(&mut path))
             .context("reading the folder's real path")?;
         Ok(path)
     }
@@ -129,7 +129,7 @@ fn kind(stat: &FileStat) -> SFlag {
 
 /// What has the name `name` in `dir`, without following a link.
 fn stat_at(dir: &File, name: &OsStr) -> Result<Option<FileStat>> {
-    match fstatat(Some(dir.as_raw_fd()), name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+    match fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
         Ok(st) => Ok(Some(st)),
         Err(Errno::ENOENT) => Ok(None),
         Err(e) => Err(anyhow!("{e}")),
@@ -143,13 +143,12 @@ pub fn read_regular_file(root: &Path, rel: &str, max_bytes: usize) -> Result<Vec
     let (dirs, name) = split(rel)?;
     let dir = open_parent(root, &dirs, false, rel)?;
     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
-    let fd = match openat(Some(dir.as_raw_fd()), name, flags, Mode::empty()) {
+    let fd = match openat(&dir, name, flags, Mode::empty()) {
         Ok(fd) => fd,
         Err(Errno::ELOOP) | Err(Errno::EMLINK) => bail!("`{rel}` is a link"),
         Err(e) => bail!("`{rel}`: could not open: {e}"),
     };
-    // SAFETY: `openat` returned a new descriptor that nothing else owns.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut file = File::from(fd);
     let meta = file.metadata().with_context(|| format!("`{rel}`: could not read its details"))?;
     if !meta.is_file() {
         bail!("`{rel}` is not a regular file");
@@ -202,17 +201,16 @@ fn write_file_via(
 
     let tmp = OsStr::from_bytes(tmp_name.as_bytes());
     let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
-    let fd = openat(Some(dir.as_raw_fd()), tmp, flags, mode)
+    let fd = openat(&dir, tmp, flags, mode)
         .map_err(|e| anyhow!("`{rel}`: could not create a temporary file: {e}"))?;
-    // SAFETY: `openat` returned a new descriptor that nothing else owns.
-    let mut file = unsafe { File::from_raw_fd(fd) };
+    let mut file = File::from(fd);
     let remove_tmp = || {
-        let _ = unlinkat(Some(dir.as_raw_fd()), tmp, UnlinkatFlags::NoRemoveDir);
+        let _ = unlinkat(&dir, tmp, UnlinkatFlags::NoRemoveDir);
     };
     let written = (|| -> std::io::Result<()> {
         file.write_all(bytes)?;
         // The umask may have cleared bits the old file had.
-        nix::sys::stat::fchmod(file.as_raw_fd(), mode).map_err(std::io::Error::from)?;
+        nix::sys::stat::fchmod(&file, mode).map_err(std::io::Error::from)?;
         file.sync_all()
     })();
     drop(file);
@@ -224,7 +222,7 @@ fn write_file_via(
     let placed = match target {
         // A hard link fails if anything has taken the name, so nothing is
         // replaced.
-        Target::New => linkat(Some(dir.as_raw_fd()), tmp, Some(dir.as_raw_fd()), name, AtFlags::empty()),
+        Target::New => linkat(&dir, tmp, &dir, name, AtFlags::empty()),
         Target::Replace | Target::Either => {
             // Check again just before the rename. A link that appears after
             // this is replaced by the rename, never written through.
@@ -243,7 +241,7 @@ fn write_file_via(
                 }
                 _ => {}
             }
-            renameat(Some(dir.as_raw_fd()), tmp, Some(dir.as_raw_fd()), name)
+            renameat(&dir, tmp, &dir, name)
         }
     };
     match placed {
