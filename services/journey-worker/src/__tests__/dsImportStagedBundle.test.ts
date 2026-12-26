@@ -206,7 +206,6 @@ test('uploadStagedBundleForRun uploads multi-asset chunks cleanly without .map f
     ],
   };
 
-  let seq = 0;
   const result = await uploadStagedBundleForRun({
     client: {
       async generateStagedBundleUploadUrls(_token, _runId, count) {
@@ -223,14 +222,14 @@ test('uploadStagedBundleForRun uploads multi-asset chunks cleanly without .map f
     proposedComponents: [{ name: 'Code', description: 'Code block', included: true }],
     dsYaml: 'name: Acme\nsource:\n  live: true\nscope:\n  - "Code"\ncomponents: []\n',
     staged,
-    fetchImpl: (async () => {
-      seq += 1;
-      return new Response(JSON.stringify({ storageId: `st_${seq}` }), { status: 200 });
+    fetchImpl: (async (url) => {
+      const slot = String(url).split('/').pop();
+      return new Response(JSON.stringify({ storageId: `st_${slot}` }), { status: 200 });
     }) as typeof fetch,
   });
 
   assert.ok(result);
-  assert.equal(result.jsStorageId, 'st_2');
+  assert.equal(result.jsStorageId, 'st_1');
   assert.equal(result.entryPath, 'bundle.js');
   assert.equal(result.contentHash, '9'.repeat(64));
   assert.equal(result.assets?.length, 2);
