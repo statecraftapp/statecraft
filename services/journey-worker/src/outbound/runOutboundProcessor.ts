@@ -278,8 +278,8 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
       content: JSON.stringify({ phase: 'worker_claimed', worker: workerName }),
     });
 
-    // The run owner's own Anthropic key, or else the server's shared key.
-    const { apiKey } = await backend.getKey();
+    // The run owner's own LLM config, or else the server's shared config.
+    const runLlm = await backend.getKey();
 
     // -- Resolve the tree: folder materialize or GitHub clone ----------------
     // Folder runs skip git/credential resolution and produce the same
@@ -518,9 +518,9 @@ export async function runOutboundProcessor<Run extends { _id: string; attemptId?
       const localAgent = (await backend.localAgent?.()) ?? null;
       const model = localAgent
         ? ANTHROPIC_MODEL
-        : await resolveWorkerAnthropicModel(apiKey);
+        : await resolveWorkerAnthropicModel(runLlm);
       result = await runOutboundAgent({
-        anthropicApiKey: apiKey,
+        anthropicApiKey: runLlm,
         model,
         localAgent,
         taskTitle: prefix === 'export' ? 'Write the code' : 'Write the plan',

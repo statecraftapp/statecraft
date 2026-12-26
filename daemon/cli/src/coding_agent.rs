@@ -64,8 +64,8 @@ fn choose_agent(clients: Vec<McpClientStatus>, wanted: Option<&str>) -> Result<(
     }
     match runnable.as_slice() {
         [] => bail!(
-            "Statecraft has no Anthropic key, and this computer has no coding agent that Statecraft \
-             can run. Add a key under Account, or install Claude Code or Codex."
+            "Statecraft has no LLM provider configured, and this computer has no coding agent that \
+             Statecraft can run. Add a provider under Account → Integrations, or install Claude Code or Codex."
         ),
         [only] => Ok((only.id.clone(), only.label.clone())),
         many => {

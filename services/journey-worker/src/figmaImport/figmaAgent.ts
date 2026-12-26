@@ -58,6 +58,7 @@ function formatErr(e: ValidateError): { class: string; line: number; column: num
 export async function runFigmaFrameAgent(opts: {
   // Null when the user's coding agent builds the frame (`localAgent`).
   anthropic: Anthropic | null;
+  llm?: import('../runKey.js').RunLlmConfig;
   /**
    * Set when the user's coding agent carries out this part in place of an
    * Anthropic key. It gets the same prompt and tools. See localAgentBridge.ts.
@@ -190,7 +191,7 @@ export async function runFigmaFrameAgent(opts: {
     return { committed, cancelled: done.cancelled, usage: emptyUsage() };
   }
   const anthropic = opts.anthropic;
-  const model = await resolveWorkerAnthropicModel(anthropic.apiKey);
+  const model = await resolveWorkerAnthropicModel(opts.llm ?? anthropic.apiKey);
   const toolsByName = new Map(tools.map((t) => [t.name, t]));
   // Cache markers on the last tool + the system prompt, plus rolling markers on
   // the conversation itself (see cacheBreakpoints.ts). 5m is enough: both tools
@@ -205,12 +206,93 @@ export async function runFigmaFrameAgent(opts: {
   }));
 
   // First user message: the frame text + (optional) rendered PNG image block.
-  const firstContent: unknown[] = [
-    { type: 'text', text: buildFigmaFrameMessage(opts.frame, !!opts.imageUrl) },
-  ];
+  let imageBlock: unknown = null;
   if (opts.imageUrl) {
-    firstContent.push({ type: 'image', source: { type: 'url', url: opts.imageUrl } });
+    // For non-Anthropic providers (Gemini, OpenAI, OpenRouter, Ollama, Custom),
+    // inline the Figma PNG as base64 (capped at 5 MB) so Gemini's OpenAI-compat
+    // endpoint and local servers work without remote URL fetching, and
+    // pre-signed Figma S3 URLs are not exposed to third-party downstream models.
+    const needsInline = Boolean(opts.llm && opts.llm.provider !== 'anthropic');
+    if (needsInline) {
+      try {
+        const parsedUrl = new URL(opts.imageUrl);
+        if (parsedUrl.protocol !== 'https:') {
+          log.warn('figma image URL is not https; skipping inline fetch', {
+            runId: opts.runId,
+            protocol: parsedUrl.protocol,
+          });
+        } else {
+          const MAX_INLINE_BYTES = 5 * 1024 * 1024;
+          const imgRes = await fetch(opts.imageUrl, { signal: AbortSignal.timeout(15_000) });
+          const contentLen = Number(imgRes.headers.get('content-length'));
+          const rawMime = imgRes.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() || '';
+          const mediaType = /^image\/(png|jpeg|webp|gif)$/.test(rawMime)
+            ? rawMime
+            : !rawMime
+              ? 'image/png'
+              : null;
+          if (
+            !imgRes.ok ||
+            !imgRes.body ||
+            !mediaType ||
+            (Number.isFinite(contentLen) && contentLen > MAX_INLINE_BYTES)
+          ) {
+            await imgRes.body?.cancel().catch(() => {});
+            log.warn('figma image inline skipped; continuing with node tree only', {
+              runId: opts.runId,
+              status: imgRes.status,
+              contentType: rawMime || null,
+              contentLength: Number.isFinite(contentLen) ? contentLen : null,
+            });
+          } else {
+            const reader = imgRes.body.getReader();
+            const chunks: Uint8Array[] = [];
+            let totalBytes = 0;
+            let exceeded = false;
+            try {
+              while (true) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                if (!value) continue;
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_INLINE_BYTES) {
+                  exceeded = true;
+                  await reader.cancel().catch(() => {});
+                  break;
+                }
+                chunks.push(value);
+              }
+            } finally {
+              reader.releaseLock();
+            }
+            if (exceeded) {
+              log.warn('figma image exceeded 5 MB inline cap; continuing with node tree only', {
+                runId: opts.runId,
+                totalBytes,
+              });
+            } else if (totalBytes > 0) {
+              const buf = Buffer.concat(chunks, totalBytes);
+              imageBlock = {
+                type: 'image',
+                source: { type: 'base64', media_type: mediaType, data: buf.toString('base64') },
+              };
+            }
+          }
+        }
+      } catch (err) {
+        log.warn('figma image inline fetch failed; continuing with node tree only', {
+          runId: opts.runId,
+          error: String(err),
+        });
+      }
+    } else {
+      imageBlock = { type: 'image', source: { type: 'url', url: opts.imageUrl } };
+    }
   }
+  const firstContent: unknown[] = [
+    { type: 'text', text: buildFigmaFrameMessage(opts.frame, imageBlock !== null) },
+    ...(imageBlock ? [imageBlock] : []),
+  ];
   const messages: Array<{ role: 'user' | 'assistant'; content: unknown }> = [
     { role: 'user', content: firstContent },
   ];
@@ -243,11 +325,18 @@ export async function runFigmaFrameAgent(opts: {
     let toolName: string | null = null;
     let toolId: string | null = null;
     let toolJson = '';
+    let toolExtraContent: Record<string, unknown> | undefined;
     let blockType: 'text' | 'thinking' | 'tool_use' | null = null;
     const finished: Array<
       | { type: 'text'; text: string }
       | { type: 'thinking'; thinking: string; signature: string }
-      | { type: 'tool_use'; id: string; name: string; input: unknown }
+      | {
+          type: 'tool_use';
+          id: string;
+          name: string;
+          input: unknown;
+          extra_content?: Record<string, unknown>;
+        }
     > = [];
 
     const flushText = async () => {
@@ -299,6 +388,10 @@ export async function runFigmaFrameAgent(opts: {
           toolName = block.name;
           toolId = block.id;
           toolJson = '';
+          toolExtraContent =
+            block.extra_content && typeof block.extra_content === 'object'
+              ? block.extra_content
+              : undefined;
         }
       } else if (ev.type === 'content_block_delta') {
         const d = ev.delta;
@@ -314,10 +407,17 @@ export async function runFigmaFrameAgent(opts: {
           } catch (err) {
             log.error('figma tool input parse failed', { runId: opts.runId, toolName, error: String(err) });
           }
-          finished.push({ type: 'tool_use', id: toolId, name: toolName, input: parsedInput });
+          finished.push({
+            type: 'tool_use',
+            id: toolId,
+            name: toolName,
+            input: parsedInput,
+            ...(toolExtraContent ? { extra_content: toolExtraContent } : {}),
+          });
           toolName = null;
           toolId = null;
           toolJson = '';
+          toolExtraContent = undefined;
         } else {
           await flushText();
         }

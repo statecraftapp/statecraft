@@ -49,14 +49,20 @@ const OPERATOR_ENV = [
   'LLM_MODEL',
   'LLM_BASE_URL',
   'LLM_API_KEY',
+  'LLM_MAX_TOKENS',
   'OPENAI_API_KEY',
   'OPENAI_BASE_URL',
   'OPENAI_MODEL',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'GEMINI_BASE_URL',
+  'GEMINI_MODEL',
   'OPENROUTER_API_KEY',
   'OPENROUTER_BASE_URL',
   'OPENROUTER_MODEL',
   'OLLAMA_BASE_URL',
   'OLLAMA_MODEL',
+  'OLLAMA_API_KEY',
   'SIGN_UP_EMAILS',
   'ADMIN_EMAILS',
   'AUTH_GITHUB_ID',
@@ -100,20 +106,6 @@ const WORKER_OPERATOR_ENV = [
   'GITLAB_URL',
   'GITHUB_URL',
   'GITHUB_API_URL',
-  'STATECRAFT_BLOCK_PRIVATE_HOSTS',
-  'LLM_PROVIDER',
-  'LLM_MODEL',
-  'LLM_BASE_URL',
-  'LLM_API_KEY',
-  'OPENAI_API_KEY',
-  'OPENAI_BASE_URL',
-  'OPENAI_MODEL',
-  'OPENROUTER_API_KEY',
-  'OPENROUTER_BASE_URL',
-  'OPENROUTER_MODEL',
-  'OLLAMA_BASE_URL',
-  'OLLAMA_MODEL',
-  'OLLAMA_API_KEY',
 ];
 
 function generatedSecrets() {
@@ -676,9 +668,12 @@ async function main() {
   const operatorEnv = server
     ? Object.fromEntries(OPERATOR_ENV.map((k) => [k, process.env[k]?.trim() || null]))
     : {};
-  const allowPrivateHosts = server
-    ? process.env.STATECRAFT_ALLOW_PRIVATE_HOSTS?.trim() === 'true'
-    : true;
+  const blockPrivateHosts = process.env.STATECRAFT_BLOCK_PRIVATE_HOSTS?.trim() === 'true';
+  const allowPrivateHosts = blockPrivateHosts
+    ? false
+    : server
+      ? process.env.STATECRAFT_ALLOW_PRIVATE_HOSTS?.trim() === 'true'
+      : true;
 
   applyBackendEnv({
     LOCAL_SINGLE_USER: server ? null : '1',
@@ -822,6 +817,10 @@ async function main() {
         NODE_ENV: 'production',
         ...(server ? { STATECRAFT_DEV_SERVER_PROXY: '1' } : {}),
         ...(allowPrivateHosts ? { STATECRAFT_ALLOW_PRIVATE_HOSTS: 'true' } : {}),
+        ...(blockPrivateHosts ? { STATECRAFT_BLOCK_PRIVATE_HOSTS: 'true' } : {}),
+        ...(process.env.LLM_MAX_TOKENS?.trim()
+          ? { LLM_MAX_TOKENS: process.env.LLM_MAX_TOKENS.trim() }
+          : {}),
         ...(server
           ? Object.fromEntries(
               WORKER_OPERATOR_ENV.filter((k) => process.env[k]?.trim()).map((k) => [k, process.env[k].trim()]),
@@ -833,7 +832,6 @@ async function main() {
               LOCAL_SINGLE_USER: '1',
               ...localUserEnv({ server }),
             }),
-        ...(process.env.ANTHROPIC_MODEL ? { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL } : {}),
       },
       logsDir: p.logs,
       restart: true,

@@ -23,7 +23,13 @@ export class ProxyError extends Error {
 export type AssistantBlock =
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string; signature: string }
-  | { type: 'tool_use'; id: string; name: string; input: unknown };
+  | {
+      type: 'tool_use';
+      id: string;
+      name: string;
+      input: unknown;
+      extra_content?: Record<string, unknown>;
+    };
 
 export type ToolResultBlock = { type: 'tool_result'; tool_use_id: string; content: string };
 
@@ -102,10 +108,10 @@ async function runTurn(
 
   if (!res.ok || !res.body) {
     let detail = '';
-    let parsed: { error?: string; action?: string } | null = null;
+    let parsed: { error?: string; detail?: string; action?: string } | null = null;
     try {
       parsed = await res.json();
-      detail = parsed?.error ?? '';
+      detail = [parsed?.error, parsed?.detail].filter(Boolean).join(': ');
     } catch {
       /* non-JSON */
     }
@@ -124,6 +130,7 @@ async function runTurn(
   let toolName: string | null = null;
   let toolId: string | null = null;
   let toolJson = '';
+  let toolExtraContent: Record<string, unknown> | undefined;
   let stopReason: string | null = null;
 
   const flushTextOrThinking = () => {
@@ -150,6 +157,10 @@ async function runTurn(
           toolName = ev.content_block.name;
           toolId = ev.content_block.id;
           toolJson = '';
+          toolExtraContent =
+            ev.content_block.extra_content && typeof ev.content_block.extra_content === 'object'
+              ? ev.content_block.extra_content
+              : undefined;
         }
         break;
       case 'content_block_delta': {
@@ -175,10 +186,17 @@ async function runTurn(
           } catch {
             input = {};
           }
-          finished.push({ type: 'tool_use', id: toolId, name: toolName, input });
+          finished.push({
+            type: 'tool_use',
+            id: toolId,
+            name: toolName,
+            input,
+            ...(toolExtraContent ? { extra_content: toolExtraContent } : {}),
+          });
           toolName = null;
           toolId = null;
           toolJson = '';
+          toolExtraContent = undefined;
         } else {
           flushTextOrThinking();
         }
@@ -188,33 +206,52 @@ async function runTurn(
         if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
         break;
       case 'error':
-        throw new ProxyError(ev.error?.message ?? 'Anthropic stream error', 502);
+        throw new ProxyError(ev.error?.message ?? 'LLM stream error', 502);
       default:
         break;
     }
   };
 
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    let nl: number;
-    while ((nl = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, nl).trim();
-      buffer = buffer.slice(nl + 1);
-      if (!line.startsWith('data:')) continue;
-      const payload = line.slice(5).trim();
-      if (!payload || payload === '[DONE]') continue;
-      try {
-        handleEvent(JSON.parse(payload));
-      } catch (err) {
-        if (err instanceof ProxyError) throw err;
-        // Ignore non-JSON keepalive lines.
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') return;
+    try {
+      handleEvent(JSON.parse(payload));
+    } catch (err) {
+      if (err instanceof ProxyError) throw err;
+      // Ignore non-JSON keepalive lines.
+    }
+  };
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        processLine(buffer.slice(0, nl));
+        buffer = buffer.slice(nl + 1);
       }
     }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      processLine(buffer);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
   }
   flushTextOrThinking();
-  const resolvedModel = res.headers.get('x-statecraft-model')?.trim() || undefined;
+  const resolvedProvider = res.headers.get('x-statecraft-provider')?.trim() || undefined;
+  const resolvedModel =
+    !resolvedProvider || resolvedProvider === 'anthropic'
+      ? res.headers.get('x-statecraft-model')?.trim() || undefined
+      : undefined;
   return { blocks: finished, stopReason, resolvedModel };
 }
 

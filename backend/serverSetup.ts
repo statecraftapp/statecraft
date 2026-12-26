@@ -15,6 +15,7 @@ import { adminEmails, isServerAdmin, serverOwnerId } from './lib/serverAdmin';
 import { serverSetupReport } from './schema';
 import { githubApiUrl, githubWebUrl, gitlabUrl } from './lib/providerUrls';
 import { bundleByteLimits, commentNotifyLimits, imageUploadLimits } from './lib/operatorLimits';
+import { serverLlmSummaryFromEnv, type ServerLlmSummary } from './lib/llmProvider';
 
 // Every setting the page reports on. Keep in step with OPERATOR_ENV in
 // scripts/local/stack.mjs.
@@ -25,9 +26,14 @@ const SETTINGS = [
   'LLM_PROVIDER',
   'LLM_MODEL',
   'LLM_BASE_URL',
+  'LLM_API_KEY',
+  'LLM_MAX_TOKENS',
   'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
   'OPENROUTER_API_KEY',
   'OLLAMA_BASE_URL',
+  'OLLAMA_API_KEY',
   'EMAIL_FROM',
   'SMTP_URL',
   'MAILERSEND_API_KEY',
@@ -74,56 +80,8 @@ function positiveIntEnv(name: string): number | null {
   return Number.isInteger(n) && n > 0 ? n : null;
 }
 
-export function serverLlmSummary(): {
-  provider: 'anthropic' | 'openai' | 'openrouter' | 'ollama';
-  model: string;
-  baseUrl: string;
-  configured: boolean;
-} {
-  const explicit = env('LLM_PROVIDER')?.toLowerCase();
-  const provider: 'anthropic' | 'openai' | 'openrouter' | 'ollama' =
-    explicit === 'openai' || explicit === 'openrouter' || explicit === 'ollama' || explicit === 'anthropic'
-      ? explicit
-      : env('ANTHROPIC_API_KEY')
-        ? 'anthropic'
-        : env('OPENROUTER_API_KEY')
-          ? 'openrouter'
-          : env('OPENAI_API_KEY') || env('OPENAI_BASE_URL')
-            ? 'openai'
-            : env('OLLAMA_BASE_URL') || env('OLLAMA_MODEL')
-              ? 'ollama'
-              : 'anthropic';
-
-  if (provider === 'openai') {
-    return {
-      provider,
-      model: env('LLM_MODEL') ?? env('OPENAI_MODEL') ?? 'gpt-4.1',
-      baseUrl: env('OPENAI_BASE_URL') ?? env('LLM_BASE_URL') ?? 'https://api.openai.com/v1',
-      configured: Boolean(env('OPENAI_API_KEY') || env('LLM_API_KEY')),
-    };
-  }
-  if (provider === 'openrouter') {
-    return {
-      provider,
-      model: env('LLM_MODEL') ?? env('OPENROUTER_MODEL') ?? 'anthropic/claude-sonnet-4',
-      baseUrl: env('OPENROUTER_BASE_URL') ?? env('LLM_BASE_URL') ?? 'https://openrouter.ai/api/v1',
-      configured: Boolean(env('OPENROUTER_API_KEY') || env('LLM_API_KEY')),
-    };
-  }
-  if (provider === 'ollama') {
-    return {
-      provider,
-      model: env('LLM_MODEL') ?? env('OLLAMA_MODEL') ?? 'qwen2.5-coder:32b',
-      baseUrl: env('OLLAMA_BASE_URL') ?? env('LLM_BASE_URL') ?? 'http://127.0.0.1:11434/v1',
-      configured: true,
-    };
-  }
-  return {
-    provider: 'anthropic',
-    model: env('LLM_MODEL') ?? env('ANTHROPIC_MODEL') ?? 'claude-opus-5-5',
-    baseUrl: env('LLM_BASE_URL') ?? 'https://api.anthropic.com',
-    configured: Boolean(env('ANTHROPIC_API_KEY') || env('LLM_API_KEY')),
-  };
+export function serverLlmSummary(): ServerLlmSummary {
+  return serverLlmSummaryFromEnv(process.env);
 }
 
 // The host of SMTP_URL, without the user name or password in it.

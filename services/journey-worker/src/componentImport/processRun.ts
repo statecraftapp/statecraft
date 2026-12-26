@@ -91,7 +91,7 @@ export async function processComponentImportRun(
     return;
   }
 
-  const { apiKey: runApiKey } = await fetchRunKey(base, serviceToken, run._id);
+  const runApiKey = await fetchRunKey(base, serviceToken, run._id);
 
   // -- Load DS scope ----------------------------------------------------------
   let parsedDs: ParsedDs | null = null;

@@ -76,7 +76,8 @@ export async function processTraceRun(
   }
 
   // The run owner's own Anthropic key, or else the server's shared key.
-  const { apiKey: runApiKey, byoKey: runByoKey } = await fetchRunKey(base, serviceToken, run._id);
+  const runApiKey = await fetchRunKey(base, serviceToken, run._id);
+  const runByoKey = runApiKey.byoKey;
 
   // -- Load DS scope ----------------------------------------------------------
   let parsedDs: ParsedDs | null = null;
@@ -330,7 +331,7 @@ async function processRefinement(
   runId: Id<'runs'>,
   turnIndex: { next: number },
   parsedDs: ParsedDs | null,
-  runApiKey: string,
+  runApiKey: import('../runKey.js').RunLlmConfig | string,
 ): Promise<void> {
   const projectId = run.projectId!;
   let refinementText: string;
@@ -427,7 +428,7 @@ async function renderCheckAndMaybeRefine(args: {
   turnIndex: { next: number };
   parsedDs: ParsedDs;
   mutator: ProjectMutator;
-  anthropicApiKey: string;
+  anthropicApiKey: import('../runKey.js').RunLlmConfig | string;
   byoKey: boolean;
   framework: 'react' | 'vue';
 }): Promise<void> {

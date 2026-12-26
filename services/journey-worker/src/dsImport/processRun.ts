@@ -103,7 +103,7 @@ export async function processDsRun(
   }
 
   // The run owner's own Anthropic key, or else the server's shared key.
-  const { apiKey: runApiKey } = await fetchRunKey(client, serviceToken, run._id);
+  const runApiKey = await fetchRunKey(client, serviceToken, run._id);
 
   // -- Refinement detection ---------------------------------------------------
   // A re-claimed run with prior proposedConfig is a refinement (even if it

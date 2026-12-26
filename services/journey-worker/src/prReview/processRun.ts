@@ -151,7 +151,7 @@ export async function processPrReviewRun(args: {
   }
 
   // The run owner's own Anthropic key, or else the server's shared key.
-  const { apiKey: runApiKey } = await fetchRunKey(client, serviceToken, run._id);
+  const runApiKey = await fetchRunKey(client, serviceToken, run._id);
 
   let prMetadata: PrMetadata;
   let diffText: string;

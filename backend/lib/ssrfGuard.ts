@@ -97,6 +97,68 @@ export function checkUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck 
   return { ok: true };
 }
 
+/**
+ * Guard for user-supplied LLM base URLs (`ollama` / `custom`).
+ * Rejects credentials, query strings, fragments, blocked ports, and
+ * metadata/link-local hosts unconditionally. Requires HTTPS for all public
+ * hosts; plain HTTP is permitted only for private/loopback hosts when
+ * `opts.allowPrivate` is true.
+ */
+export function checkLlmBaseUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck {
+  const trimmed = raw.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'not_a_url', message: 'Enter a valid http(s) base URL.' };
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return {
+      ok: false,
+      reason: 'bad_scheme',
+      message: `LLM base URL must use https:// or http:// (got ${url.protocol}).`,
+    };
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    return {
+      ok: false,
+      reason: 'not_a_url',
+      message: 'LLM base URL must not include credentials, query parameters, or fragments.',
+    };
+  }
+  const host = url.hostname.toLowerCase();
+  if (!host) {
+    return { ok: false, reason: 'no_host', message: 'LLM base URL has no host.' };
+  }
+  if (url.port) {
+    const p = Number(url.port);
+    if (!Number.isInteger(p) || p <= 0 || BLOCKED_PORTS.has(p)) {
+      return {
+        ok: false,
+        reason: 'blocked_port',
+        message: `Port ${url.port} is blocked.`,
+      };
+    }
+  }
+  if (isBlockedHost(host, opts)) {
+    return {
+      ok: false,
+      reason: 'private_host',
+      message: opts.allowPrivate
+        ? `Statecraft cannot connect to ${host}. Cloud metadata and link-local addresses are always blocked.`
+        : `Statecraft cannot connect to ${host}, because this server does not allow private or local LLM endpoints.`,
+    };
+  }
+  if (url.protocol === 'http:' && !isPrivateHost(host)) {
+    return {
+      ok: false,
+      reason: 'insecure_http',
+      message: 'Public LLM endpoints must use https://.',
+    };
+  }
+  return { ok: true };
+}
+
 // Guard for user-supplied git hosts (any port and http allowed for self-hosted
 // servers; SSH only with `allowSsh`). String-only check; resolved IPs are
 // re-checked worker-side in `services/journey-worker/src/repoIngest/git.ts`.
@@ -355,7 +417,7 @@ function repoPathOf(pathname: string): string | null {
 // already-resolved IP too, so the worker can re-run this on the address it got
 // back from DNS.
 export function isPrivateHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, ''); // strip IPv6 brackets
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''); // strip IPv6 brackets and trailing FQDN dots
 
   // Obvious internal hostnames (no DNS needed).
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
@@ -395,11 +457,22 @@ export function isPrivateHost(host: string): boolean {
     if (allZeroExceptLast && (g[7] === 0 || g[7] === 1)) return true; // :: and ::1
     if ((g[0] & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
     if ((g[0] & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
+    if ((g[0] & 0xffc0) === 0xfec0) return true; // deprecated site-local fec0::/10
+    if ((g[0] & 0xff00) === 0xff00) return true; // multicast ff00::/8
 
     const embeddedV4 = () => `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     // IPv4-mapped ::ffff:a.b.c.d (::ffff:0:0/96) and IPv4-compatible ::a.b.c.d.
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0) {
       if (g[5] === 0xffff || g[5] === 0) return isPrivateHost(embeddedV4());
+    }
+    // RFC 2765 IPv4-translated ::ffff:0:a.b.c.d (::ffff:0:0:0/96).
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isPrivateHost(embeddedV4());
+    }
+    // 6to4 2002::/16 (embeds IPv4 in groups 1 and 2).
+    if (g[0] === 0x2002) {
+      const v4From6to4 = `${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`;
+      return isPrivateHost(v4From6to4);
     }
     // NAT64 well-known prefix 64:ff9b::/96 (and 64:ff9b:1::/48 local-use).
     if (g[0] === 0x0064 && g[1] === 0xff9b) return isPrivateHost(embeddedV4());
@@ -415,7 +488,7 @@ export function isPrivateHost(host: string): boolean {
 // Alibaba Cloud's 100.100.100.200, Oracle Cloud's 192.0.0.192, AWS's
 // fd00:ec2::254 and Google Cloud's fd20:ce::254.
 export function isMetadataHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (h === 'metadata.google.internal' || h === 'metadata' || h.endsWith('.metadata.google.internal')) {
     return true;
   }
@@ -430,6 +503,13 @@ export function isMetadataHost(host: string): boolean {
     const embeddedV4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
     if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0)) {
       return isMetadataHost(embeddedV4);
+    }
+    if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0) {
+      return isMetadataHost(embeddedV4);
+    }
+    if (g[0] === 0x2002) {
+      const v4From6to4 = `${g[1] >> 8}.${g[1] & 0xff}.${g[2] >> 8}.${g[2] & 0xff}`;
+      return isMetadataHost(v4From6to4);
     }
     if (g[0] === 0x0064 && g[1] === 0xff9b) return isMetadataHost(embeddedV4);
   }

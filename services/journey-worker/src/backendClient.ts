@@ -342,11 +342,21 @@ export interface BackendClientWrapper {
     },
   ): Promise<void>;
 
-  // Fetch the Anthropic key for a run (owner BYO key or shared server key); use fetchRunKey.
+  // Fetch the resolved LLM config for a run (owner BYO config or shared server config); use fetchRunKey.
   getAnthropicKeyForRun(
     token: string,
     runId: string,
-  ): Promise<{ apiKey: string | null; byoKey: boolean }>;
+  ): Promise<{
+    apiKey: string | null;
+    byoKey: boolean;
+    provider?: 'anthropic' | 'openai' | 'gemini' | 'openrouter' | 'ollama' | 'custom';
+    model?: string;
+    explicitModel?: boolean;
+    baseUrl?: string;
+    requiresApiKey?: boolean;
+    configured?: boolean;
+    userSuppliedBaseUrl?: boolean;
+  }>;
 }
 
 // Anthropic snake_case usage shape plus model and BYO flag.

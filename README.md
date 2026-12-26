@@ -212,26 +212,28 @@ handoffs, component edits, Trace, Figma import, and `statecraft pr-review`) can
 also invoke **Claude Code** or **Codex** directly on your machine with no API
 key.
 
-### Server-side LLM providers (Anthropic, OpenAI, OpenRouter, Ollama)
+### LLM providers (Anthropic, OpenAI, Google Gemini, OpenRouter, Ollama, Custom)
 
-Features that run headlessly in the server-side worker — CI pull request
-previews, server-side repository imports (**Import on this server instead**),
-and headless agent runs — use the server's multi-provider LLM registry
-([`.env.example`](./.env.example)). In-browser editor chat uses Anthropic
-(`ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL`).
+In-browser editor chat and server-side worker runs (CI pull request previews,
+server-side repository imports, handoffs, Trace, Figma import, and component
+edits) all share Statecraft's multi-provider LLM registry
+([`.env.example`](./.env.example)).
 
 | Provider | Env var | Default model | API key required |
 | --- | --- | --- | --- |
 | **Anthropic** (default) | `ANTHROPIC_API_KEY` | Latest active Claude Opus (`claude-opus-5-5` fallback) | Yes |
 | **OpenAI** | `OPENAI_API_KEY` | `gpt-4.1` | Yes |
+| **Google Gemini** | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) | `gemini-2.5-pro` | Yes |
 | **OpenRouter** | `OPENROUTER_API_KEY` | `anthropic/claude-sonnet-4` | Yes |
 | **Ollama** (local / self-hosted) | `OLLAMA_BASE_URL` | `qwen2.5-coder:32b` | No |
+| **Custom** (OpenAI-compatible) | `LLM_BASE_URL` + `LLM_MODEL` | *(required)* | Optional |
 
-Set `LLM_PROVIDER` (`anthropic`, `openai`, `openrouter`, or `ollama`),
-`LLM_MODEL`, and `LLM_BASE_URL` (for custom OpenAI-compatible endpoints) in
-`.env`, or let Statecraft auto-select from the provider key you supply. Users
-can also add a personal Anthropic key in **Account → Integrations**, which takes
-precedence over the server's Anthropic key.
+Set `LLM_PROVIDER` (`anthropic`, `openai`, `gemini`, `openrouter`, `ollama`, or
+`custom`), `LLM_MODEL`, and `LLM_BASE_URL` in `.env`, or let Statecraft
+auto-select from the provider key you supply. Users can also configure their own
+personal provider and API key in **Account → Integrations**, which takes
+precedence over the server's shared provider for both editor chat and background
+runs.
 
 > **Security note:** Agents execute the build and verification commands of the
 > repositories they import on the machine running the worker. Read

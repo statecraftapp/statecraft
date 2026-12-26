@@ -8,6 +8,7 @@ import { AppShell } from '../components/AppShell';
 import { ErrorBanner } from '../components/ErrorBanner';
 import { useErrorState } from '../hooks/useErrorState';
 import { IntegrationRow } from '../components/account/integrationRows';
+import { LLM_PROVIDER_LABELS } from '../components/account/llmProviderLabels';
 import { formatRelativeTime } from '../lib/relativeTime';
 import {
   Button,
@@ -692,21 +693,19 @@ function GithubAppSection({ status, editor }: { status: Status; editor: string }
   );
 }
 
-const LLM_PROVIDER_LABELS: Record<Status['shown']['llm']['provider'], string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  openrouter: 'OpenRouter',
-  ollama: 'Ollama',
-};
-
 const LLM_SETTINGS: SettingName[] = [
   'LLM_PROVIDER',
   'LLM_MODEL',
   'LLM_BASE_URL',
+  'LLM_API_KEY',
+  'LLM_MAX_TOKENS',
   'ANTHROPIC_API_KEY',
   'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
   'OPENROUTER_API_KEY',
   'OLLAMA_BASE_URL',
+  'OLLAMA_API_KEY',
 ];
 
 const BUILD_LIMIT_SETTINGS: SettingName[] = [
@@ -759,14 +758,14 @@ function OtherIntegrationsSection({ status, editor }: { status: Status; editor: 
         badge={llm.configured ? <Ok>{providerLabel}</Ok> : <Off>Not set</Off>}
         subtitle={
           llm.configured
-            ? `Active server provider: ${providerLabel} (model: ${llm.model}, endpoint: ${llm.baseUrl}). Used for server-side agent runs when a person has not saved their own key.`
-            : 'No shared AI provider configured. People can import with their own coding agent, save a personal key in Account > Integrations, or set LLM_PROVIDER (anthropic, openai, openrouter, ollama) with credentials on this server.'
+            ? `Active server provider: ${providerLabel} (model: ${llm.model}, endpoint: ${llm.baseUrl}). Used for in-editor chat and server-side agent runs when a person has not saved their own provider.`
+            : 'No shared AI provider configured. People can import with their own coding agent, save a personal provider in Account > Integrations, or set LLM_PROVIDER (anthropic, openai, gemini, openrouter, ollama, custom) with credentials on this server.'
         }
       >
         <HowTo summary="Configure AI provider">
           <Step>
-            Set LLM_PROVIDER to anthropic, openai, openrouter, or ollama (along with the matching API key or
-            OLLAMA_BASE_URL) and restart the server.
+            Set LLM_PROVIDER to anthropic, openai, gemini, openrouter, ollama, or custom (along with the matching API
+            key or base URL) and restart the server.
           </Step>
           <SettingList status={status} names={LLM_SETTINGS} />
         </HowTo>

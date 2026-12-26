@@ -383,13 +383,13 @@ const ChatKeyBar: React.FC<{
         {localMachine ? (
           <>
             Install Claude Code or Codex CLI, or{' '}
-            <TextLink href="/account/integrations">add an Anthropic API key</TextLink>{' '}
+            <TextLink href="/account/integrations">add an LLM API key</TextLink>{' '}
             to use chat.
           </>
         ) : (
           <>
             Chat in a browser needs an{' '}
-            <TextLink href="/account/integrations">Anthropic API key</TextLink> — or{' '}
+            <TextLink href="/account/integrations">LLM API key</TextLink> — or{' '}
             <TextLink href="/account/desktop">use a coding agent on your computer</TextLink>.
           </>
         )}

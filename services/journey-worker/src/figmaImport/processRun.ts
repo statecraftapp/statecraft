@@ -120,9 +120,9 @@ export async function processFigmaRun(
   }
 
   if (isBuild) {
-    // The run owner's own Anthropic key, or else the server's shared key.
-    const { apiKey } = await fetchRunKey(client, serviceToken, run._id);
-    await buildPhase(client, serviceToken, apiKey, token, run, turns);
+    // The run owner's own LLM config, or else the server's shared config.
+    const runLlm = await fetchRunKey(client, serviceToken, run._id);
+    await buildPhase(client, serviceToken, runLlm, token, run, turns);
   } else {
     await surveyPhase(client, serviceToken, token, run, turns);
   }
@@ -242,7 +242,7 @@ async function surveyPhase(
 async function buildPhase(
   client: BackendClientWrapper,
   serviceToken: string,
-  anthropicKey: string,
+  runLlm: import('../runKey.js').RunLlmConfig,
   token: FigmaAuth,
   run: ClaimedFigmaRun,
   turns: FigmaTurnWriter,
@@ -289,7 +289,7 @@ async function buildPhase(
   const localAgent = (await findLocalAgentHandoff(client, serviceToken, run._id))
     ? backendBridgeChannel(client, serviceToken, run._id)
     : null;
-  const anthropic = localAgent ? null : createAnthropic(anthropicKey);
+  const anthropic = localAgent ? null : createAnthropic(runLlm);
   const systemPrompt = buildFigmaSystemPrompt({
     // File, plus the page/section when the URL was scoped to one: the model
     // should be told what it's actually looking at.
@@ -363,6 +363,7 @@ async function buildPhase(
       const normalized = normalizeNode(raw);
       const result = await runFigmaFrameAgent({
         anthropic,
+        llm: runLlm,
         localAgent,
         systemPrompt,
         frame: normalized,

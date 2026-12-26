@@ -1,46 +1,32 @@
 import { useState } from 'react';
-import { useAction, useMutation, useQuery } from '../../../server/runtime/react';
+import { useMutation, useQuery } from '../../../server/runtime/react';
 import { api } from '../../../backend/_generated/api';
 import { ErrorBanner } from '../ErrorBanner';
 import { useErrorState } from '../../hooks/useErrorState';
-import { Button, Input, Row, Stack, StatusDot, Text } from '../../ui';
+import { Button, Row, Stack, StatusDot, Text } from '../../ui';
 import { runtimeConfig } from '../../lib/runtimeConfig';
 import { platformKeyNote } from '../imports/modeCopy';
-
-const PROVIDER_LABELS = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  openrouter: 'OpenRouter',
-  ollama: 'Ollama',
-} as const;
+import { LlmKeyForm } from './LlmKeyForm';
+import { LLM_PROVIDER_LABELS, type UiLlmProvider } from './llmProviderLabels';
 
 // Displays the active server LLM provider registry status (Anthropic, OpenAI,
-// OpenRouter, or Ollama) alongside the user's personal BYO Anthropic key.
+// Google Gemini, OpenRouter, Ollama, or Custom) alongside the user's personal
+// BYO provider configuration.
 export function AnthropicKeyPanel() {
   const keyInfo = useQuery(api.agentKeys.getAnthropicKeyInfo, {});
-  const setKey = useAction(api.agentKeys.setKey);
   const clearKey = useMutation(api.agentKeys.clearKey);
 
-  const [value, setValue] = useState('');
   const [busy, setBusy] = useState(false);
   const { error, handleError, clearError } = useErrorState();
 
-  const last4 = keyInfo?.last4 ?? null;
   const serverLlm = keyInfo?.serverLlm;
-  const providerLabel = serverLlm ? PROVIDER_LABELS[serverLlm.provider] : 'Anthropic';
-
-  const handleSave = async () => {
-    setBusy(true);
-    clearError();
-    try {
-      await setKey({ apiKey: value.trim() });
-      setValue('');
-    } catch (e) {
-      handleError(e, 'Could not save key');
-    } finally {
-      setBusy(false);
-    }
-  };
+  const userLlm = keyInfo?.userLlm ?? null;
+  const serverProviderLabel = serverLlm
+    ? LLM_PROVIDER_LABELS[serverLlm.provider as UiLlmProvider] ?? serverLlm.provider
+    : 'Anthropic';
+  const userProviderLabel = userLlm
+    ? LLM_PROVIDER_LABELS[userLlm.provider as UiLlmProvider] ?? userLlm.provider
+    : null;
 
   const handleClear = async () => {
     setBusy(true);
@@ -48,32 +34,56 @@ export function AnthropicKeyPanel() {
     try {
       await clearKey({});
     } catch (e) {
-      handleError(e, 'Could not remove key');
+      handleError(e, 'Could not remove provider configuration');
     } finally {
       setBusy(false);
     }
   };
+
+  if (keyInfo === undefined) {
+    return (
+      <Text as="p" size="sm" tone="secondary">
+        Loading provider configuration…
+      </Text>
+    );
+  }
 
   return (
     <Stack gap={3}>
       {serverLlm ? (
         <Row gap={2} align="center" wrap>
           <StatusDot tone={serverLlm.configured ? 'success' : 'muted'} emphasis>
-            {serverLlm.configured ? `${providerLabel} active` : 'No server provider configured'}
+            {serverLlm.configured ? `${serverProviderLabel} active on server` : 'No server provider configured'}
           </StatusDot>
-          <Text as="span" size="sm" tone="secondary">
-            Model: <code>{serverLlm.model}</code>
-          </Text>
+          {serverLlm.configured ? (
+            <Text as="span" size="sm" tone="secondary">
+              Model: <code>{serverLlm.model}</code>
+            </Text>
+          ) : null}
         </Row>
       ) : null}
-      {keyInfo?.hasKey && last4 ? (
+      {userLlm ? (
         <Stack gap={3}>
           <Text as="p" size="base" tone="secondary">
-            Using personal Anthropic key (ending <code>…{last4}</code>).
+            Using personal <strong>{userProviderLabel}</strong>
+            {userLlm.hasApiKey && userLlm.last4 ? (
+              <>
+                {' '}key (ending <code>…{userLlm.last4}</code>)
+              </>
+            ) : (
+              <> (no API key)</>
+            )}
+            , model <code>{userLlm.model}</code>
+            {userLlm.provider === 'ollama' || userLlm.provider === 'custom' ? (
+              <>
+                {' '}at <code>{userLlm.baseUrl}</code>
+              </>
+            ) : null}
+            .
           </Text>
           <Row>
-            <Button variant="secondary" onClick={handleClear} disabled={busy}>
-              {busy ? 'Removing…' : 'Remove key'}
+            <Button variant="secondary" onClick={() => void handleClear()} disabled={busy}>
+              {busy ? 'Removing…' : 'Remove personal provider'}
             </Button>
           </Row>
         </Stack>
@@ -82,33 +92,16 @@ export function AnthropicKeyPanel() {
           {keyInfo?.platformKeyConfigured ? (
             <Text as="p" size="base" tone="secondary">
               {serverLlm && serverLlm.provider !== 'anthropic'
-                ? `Server-side runs use ${providerLabel} (${serverLlm.model}). Save a personal Anthropic key below to override with Anthropic.`
+                ? `In-app chat and server-side runs use ${serverProviderLabel} (${serverLlm.model}). Save a personal provider below to override it.`
                 : platformKeyNote(runtimeConfig().localMode)}
             </Text>
           ) : null}
-        <Row gap={2} wrap>
-          <Stack grow minWidth={240}>
-            <Input
-              type="password"
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              placeholder="sk-ant-…"
-              autoComplete="off"
-            />
-          </Stack>
-          <Button
-            variant="primary"
-            onClick={handleSave}
-            disabled={busy || !value.trim().startsWith('sk-ant-')}
-          >
-            {busy ? 'Saving…' : 'Save key'}
-          </Button>
-        </Row>
+          <LlmKeyForm allowPrivateBaseUrl={keyInfo?.allowPrivateBaseUrl ?? false} />
         </Stack>
       )}
       <Text as="p" size="sm" tone="secondary" lineHeight="normal">
-        Personal keys are stored encrypted; only the last 4 characters are shown back. Server operators can configure
-        Anthropic, OpenAI, OpenRouter, or Ollama via <code>LLM_PROVIDER</code>.
+        Personal API keys are stored encrypted; only the last 4 characters are shown back. Your personal provider
+        overrides the server default for both in-editor chat and background agent runs.
       </Text>
       {error && <ErrorBanner error={error} onDismiss={clearError} />}
     </Stack>

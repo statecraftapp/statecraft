@@ -2,25 +2,25 @@
 // one person on one computer) and a team server. Kept free of React so the
 // unit tests can check both versions.
 
-/** First sentence of the Anthropic API key card. */
+/** First sentence of the LLM API key card. */
 export function anthropicKeyGateLede(localMode: boolean): string {
   return localMode
-    ? 'To import without a coding agent, Statecraft needs an Anthropic API key.'
-    : 'An import that runs on this server uses Claude, so it needs an Anthropic API key.';
+    ? 'To import without a coding agent, Statecraft needs an LLM API key.'
+    : 'An import that runs on this server needs an LLM API key or configured AI provider.';
 }
 
-/** Help text under the Anthropic heading on the Integrations page. */
+/** Help text under the AI provider heading on the Integrations page. */
 export function anthropicKeySectionHelp(localMode: boolean): string {
   return localMode
-    ? 'Statecraft uses your key for agent features, such as the AI chat, handoffs and imports.'
-    : 'Agent features that run on this server use your key, such as browser AI chat, handoffs, Trace and Figma imports. In the desktop app or over statecraft mcp, your local coding agent can run without one.';
+    ? 'Statecraft uses your provider for agent features, such as the AI chat, handoffs and imports.'
+    : 'Agent features that run on this server use your provider, such as browser AI chat, handoffs, Trace and Figma imports. In the desktop app or over statecraft mcp, your local coding agent can run without one.';
 }
 
-/** Note on the Anthropic key panel when Statecraft already has a key of its own. */
+/** Note on the AI provider panel when Statecraft already has a provider of its own. */
 export function platformKeyNote(localMode: boolean): string {
   return localMode
-    ? 'Statecraft already has an Anthropic API key, so agent runs work without one. Add your own key if you want runs to use it instead.'
-    : 'This server already has an Anthropic API key, so agent runs work without one. Add your own key if you want runs to use it instead.';
+    ? 'Statecraft already has an LLM provider configured, so agent runs work without one. Add your own provider below if you want runs to use it instead.'
+    : 'This server already has an LLM provider configured, so agent runs work without one. Add your own provider below if you want runs to use it instead.';
 }
 
 /** Hint under the repository address field. */
@@ -96,5 +96,5 @@ export function folderFirst(localMode: boolean, source: string | undefined): boo
 
 /** Label beside the offer to import from GitHub or GitLab without a coding agent. */
 export function serverImportMeta(localMode: boolean): string {
-  return localMode ? 'Needs an Anthropic API key' : 'Runs on the server';
+  return localMode ? 'Needs an LLM API key' : 'Runs on the server';
 }
