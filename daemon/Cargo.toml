@@ -46,7 +46,7 @@ tracing-appender = "0.2"
 # trait impls in `format_description`) under the pinned toolchain, which breaks
 # `cookie` → `tauri-utils` → the tray build. Pulled in via `tracing-appender`
 # and `tauri`/`cookie`.
-time = "=0.3.47"
+time = "=0.3.55"
 uuid = { version = "1", features = ["v4"] }
 # WHATWG URL parsing, the same standard as JavaScript `new URL`, so the git
 # address rules read input the same way in Rust and TypeScript.
