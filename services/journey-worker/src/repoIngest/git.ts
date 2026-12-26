@@ -42,48 +42,30 @@ import {
   type SsrfOptions,
 } from '../../../../backend/lib/ssrfGuard.js';
 
-// Private hosts are allowed unless the operator blocks them, and SSH hosts in
-// Local mode only (see ssrfGuard.ts). The launcher passes
-// STATECRAFT_BLOCK_PRIVATE_HOSTS and LOCAL_SINGLE_USER to the worker.
+// Private hosts are allowed unless blocked via STATECRAFT_BLOCK_PRIVATE_HOSTS;
+// SSH hosts are allowed in Local mode only (see ssrfGuard.ts).
 const SSRF_OPTS: SsrfOptions = gitHostOptions(process.env);
 
 export interface ClonedRepo {
   repoRoot: string;
-  /**
-   * What happened to the repo's git submodules. `null` when the repo has none;
-   * absent when no clone happened at all (a materialized folder). Callers
-   * surface `skipped` in their transcript, because a thin repo is otherwise
-   * indistinguishable from a repo that genuinely has no layout in it, and the
-   * agent will approximate one rather than say so.
-   */
+  /** Submodule init results (`null` when the repo has no `.gitmodules`, undefined for non-clone sources). */
   submodules?: SubmoduleResult | null;
-  /**
-   * True when `repoRoot` is the repository's kept checkout. Then `cleanup()`
-   * releases it for the next run, and the caller must not delete or move it.
-   */
+  /** True when `repoRoot` is a cached checkout; `cleanup()` releases the lock instead of deleting it. */
   kept?: boolean;
-  /**
-   * Things the run log should say about how the clone went, such as a full
-   * clone because the server could not serve a shallow one. Empty when there
-   * is nothing to say.
-   */
+  /** Non-fatal clone notes to surface in the run log (e.g. dumb-http full-clone fallback). */
   notes?: string[];
   cleanup: () => Promise<void>;
 }
 
-/** What the run log says when a dumb-http server made the clone a full one. */
 export const FULL_CLONE_NOTE =
   'The git server cannot send a shallow copy, so Statecraft downloaded the whole repository. This can take longer.';
 
 const DUMB_HTTP_SHALLOW = /dumb http transport does not support shallow/i;
 
 /**
- * Run a git command that has `--depth`. If a dumb-http server refuses a
- * shallow transfer, run it once more without `--depth` and add
- * `FULL_CLONE_NOTE` to `notes`. The retry also drops `--filter`, which a
- * dumb-http server cannot serve either. Kept, it would mark the clone as
- * partial, and git would then try to fetch missing files from a server that
- * cannot send them. Exported for tests.
+ * Run a shallow git command (`--depth`). On dumb-http servers that reject
+ * shallow fetches, retry without `--depth` or `--filter=` and append
+ * `FULL_CLONE_NOTE` to `notes`. Exported for tests.
  */
 export async function runGitShallow(
   args: string[],
@@ -99,9 +81,8 @@ export async function runGitShallow(
     if (!notes.includes(FULL_CLONE_NOTE)) notes.push(FULL_CLONE_NOTE);
     log.warn('git server cannot serve a shallow clone; retrying without --depth', {});
     const full = [...args.slice(0, at), ...args.slice(at + 2)].filter((a) => !a.startsWith('--filter='));
-    // A fetch with `--filter` marks `origin` as partial before the server
-    // refuses it. Left in place, the retry asks the server for each missing
-    // file in turn, which took 30 seconds for a 3-file repository.
+    // Clear partial-clone config left by the failed --filter fetch so the retry
+    // does not lazily request objects one by one.
     const dir = args[0] === '-C' ? args[1] : null;
     if (dir && args.some((a) => a.startsWith('--filter='))) {
       for (const key of ['remote.origin.promisor', 'remote.origin.partialclonefilter']) {
@@ -115,7 +96,7 @@ export async function runGitShallow(
 export interface SubmoduleResult {
   /** Repo-relative paths successfully checked out. */
   initialized: string[];
-  /** Repo-relative paths deliberately or unavoidably left empty, with why. */
+  /** Repo-relative paths left empty, with reason. */
   skipped: Array<{ path: string; reason: string }>;
 }
 
@@ -135,7 +116,6 @@ export type CloneErrorKind =
   | 'cancelled'
   | 'unknown';
 
-/** What a clone stopped by a cancel throws. */
 export const CLONE_CANCELLED_MESSAGE = 'The clone stopped because the run was cancelled.';
 
 function cloneCancelled(): RepoCloneError {
@@ -146,30 +126,19 @@ function isCloneCancelled(err: unknown): boolean {
   return err instanceof RepoCloneError && err.kind === 'cancelled';
 }
 
-/**
- * The signal that stops every git process started inside `withGitAbortSignal`.
- * Carried this way so each helper that runs git does not need a parameter.
- */
+/** AbortSignal propagated to git subprocesses started inside `withGitAbortSignal`. */
 const gitAbortSignal = new AsyncLocalStorage<AbortSignal>();
 
-/**
- * Run `fn` so that a git process it starts is stopped when `signal` aborts.
- * The git call then rejects with a `RepoCloneError` of kind `cancelled`.
- * Exported for tests.
- */
+/** Run `fn` with `signal` wired to abort spawned git processes (rejecting with kind `'cancelled'`). Exported for tests. */
 export function withGitAbortSignal<T>(signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
   return signal ? gitAbortSignal.run(signal, fn) : fn();
 }
 
-/** The sign-in for git processes started inside `withGitCredential`. */
 const gitCredential = new AsyncLocalStorage<Record<string, string>>();
 
 /**
- * Run `fn` so that git can sign in with the credential in `authedUrl`. `fn`
- * gets the options to add to each git command that needs it.
- *
- * The username and token go in git's environment. A command line is readable
- * by every account on the machine, including the one that runs builds.
+ * Supply HTTP credentials via git's environment and a one-shot credential
+ * helper so tokens never appear in process argv.
  */
 export function withGitCredential<T>(authedUrl: string, fn: (opts: string[]) => Promise<T>): Promise<T> {
   const url = /^https?:/i.test(authedUrl) ? new URL(authedUrl) : null;
@@ -183,8 +152,7 @@ export function withGitCredential<T>(authedUrl: string, fn: (opts: string[]) => 
     },
     () =>
       fn([
-        // Keep the user's own helpers out of it (Local mode), so none of them
-        // stores the token.
+        // Reset credential.helper so user helpers in Local mode do not store the token.
         '-c', 'credential.helper=',
         '-c', `credential.${url.protocol}//${url.host}.helper=${helper}`,
       ]),
@@ -203,25 +171,21 @@ export class RepoCloneError extends Error {
 }
 
 /**
- * Resolve a bare hostname or git host URL (`http://localhost:3000`) to all
- * A/AAAA records and return true if any address is private (or if DNS fails).
- *
- * Defends against DNS rebinding before spawning `git` (mirrors `trace/capture.ts`).
- * Fails closed; exported for `scripts/check-ssrf-dns.ts`.
+ * Resolve a hostname or git host URL and return true if any A/AAAA record is
+ * blocked (or DNS fails). Fails closed; exported for `scripts/check-ssrf-dns.ts`.
  */
 export async function hostResolvesPrivate(
   host: string,
   opts: SsrfOptions = SSRF_OPTS,
 ): Promise<boolean> {
   const h = gitHostName(host).toLowerCase().replace(/^\[|\]$/g, '');
-  if (isBlockedHost(h, opts)) return true; // literal private IP / known-internal name
-  // A public literal IP needs no DNS lookup.
+  if (isBlockedHost(h, opts)) return true;
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')) return false;
   try {
     const addrs = await lookup(h, { all: true });
     return addrs.length === 0 || addrs.some((a) => isBlockedHost(a.address, opts));
   } catch {
-    return true; // can't resolve → refuse
+    return true;
   }
 }
 
@@ -229,10 +193,8 @@ type Resolve = (hostname: string) => Promise<string[]>;
 const systemResolve: Resolve = async (h) => (await lookup(h, { all: true })).map((a) => a.address);
 
 /**
- * Why an access token must not go to this host, or null when it may. Over
- * http a token can be read on the way, so it goes only to a host whose every
- * address, resolved now, is loopback or private (`isPrivateHost`). https and
- * SSH hosts return null. A host that does not resolve is refused.
+ * Return a refusal reason if an access token must not be sent to `host`, or
+ * null if allowed. Plain HTTP tokens are only allowed for loopback/private IPs.
  */
 export async function httpTokenRefusal(host: string, resolve: Resolve = systemResolve): Promise<string | null> {
   return (await checkHttpTokenHost(host, resolve)).refusal;
@@ -245,12 +207,9 @@ function blockedCloneMessage(host: string, opts: SsrfOptions): string {
 }
 
 /**
- * `httpTokenRefusal`, plus the git options that make git connect to the
- * address that was checked (`http.curloptResolve`) and not follow a redirect
- * elsewhere (`http.followRedirects`). Without them, git would look the name up
- * again, and a name that changed in between could take the token to a public
- * or metadata address. The options are empty for https and SSH hosts. Exported
- * for tests.
+ * Check plain-HTTP token safety and return git options (`http.curloptResolve`,
+ * `http.followRedirects=false`) pinning git to the verified IPs. Empty for
+ * HTTPS and SSH hosts. Exported for tests.
  */
 export async function checkHttpTokenHost(
   host: string,
@@ -276,8 +235,7 @@ export async function checkHttpTokenHost(
   }
   const gitOpts = ['-c', 'http.followRedirects=false'];
   if (!literal) {
-    // Every checked address, so curl can try the next one when the first
-    // does not connect, as a name with an IPv6 and an IPv4 address needs.
+    // Pass all checked addresses so curl can fall back between IPv6 and IPv4.
     const list = addresses.map((a) => (a.includes(':') ? `[${a}]` : a)).join(',');
     gitOpts.push('-c', `http.curloptResolve=${h}:${parts.port || '80'}:${list}`);
   }
@@ -286,10 +244,8 @@ export async function checkHttpTokenHost(
 
 /**
  * Single-lookup DNS verification and IP pinning before spawning `git`.
- * Resolves the hostname once, blocks metadata/link-local (and private ranges
- * when `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`), enforces private-only plain HTTP
- * for tokens on those same resolved addresses, and pins `http.curloptResolve`
- * so `git` cannot be redirected via DNS rebinding between check and connect.
+ * Checks SSRF and plain-HTTP token rules on the same resolved addresses, then
+ * pins `http.curloptResolve` to prevent DNS rebinding.
  */
 async function verifyAndPinCloneHost(
   host: string,
@@ -338,22 +294,15 @@ async function verifyAndPinCloneHost(
 export async function shallowCloneRepo(args: {
   /** Stored host, e.g. `github.com`, `git.acme.com:8443`, `http://localhost:3000`. */
   host: string;
-  /** Repo path. May contain slashes: a GitLab nested group is `a/b/c`. */
+  /** Repo path (may include nested GitLab groups, e.g. `a/b/c`). */
   repoPath: string;
   ref?: string;
-  /** Omit / null for an anonymous clone of a public repo. */
+  /** Omit or pass null for an anonymous clone of a public repo. */
   credential?: CloneCredential | null;
   runId: string;
-  /**
-   * False for a caller that takes the directory over (moves or keeps it), so
-   * it gets a clone of its own rather than the kept checkout.
-   */
+  /** Pass false if the caller will move or keep the directory. */
   useCache?: boolean;
-  /**
-   * Stops the clone. Git is stopped at once, the clone's folder is removed
-   * unless it is a kept checkout that was already there, and the call
-   * rejects with a `RepoCloneError` of kind `cancelled`.
-   */
+  /** Aborts git immediately and rejects with `RepoCloneError('cancelled')`. */
   signal?: AbortSignal;
 }): Promise<ClonedRepo> {
   return withGitAbortSignal(args.signal, () => cloneRepo(args));
@@ -363,9 +312,6 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
   const { host, repoPath, ref, credential, runId, useCache = true, signal } = args;
   const hadToken = !!credential?.accessToken;
 
-  // Shape checks first. Git would error opaquely otherwise, and a path that
-  // fails here could smuggle traversal or shell-hostile characters into the
-  // argv.
   const guard = checkGitHostForSsrf(host, SSRF_OPTS);
   if (!guard.ok) {
     throw new RepoCloneError(guard.message ?? `Refusing to clone from ${host}.`, 'blocked_host');
@@ -376,15 +322,12 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
       'unknown',
     );
   }
-  // Single DNS lookup + SSRF check + curloptResolve pinning immediately before
-  // spawning git, so no second unguarded lookup can rebind to cloud metadata.
-  // SSH hosts skip it (Local mode only, where names may come from ~/.ssh/config).
+  // Pin resolved IPs before spawning git; SSH hosts skip this (Local mode only).
   const pinOpts = await verifyAndPinCloneHost(host, hadToken);
 
   const canonicalUrl = canonicalCloneUrl(host, repoPath);
   const authedUrl = buildCloneUrl({ host, repoPath, credential });
 
-  // The kept clone for this repository, when no other run holds it.
   const cached = useCache ? await acquireRepoCheckout(host, repoPath).catch(() => null) : null;
   const notes: string[] = [];
   if (cached) {
@@ -422,7 +365,6 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
     };
   }
 
-  // Per-run dir. Using runId guarantees no collision with a concurrent run.
   const dir = join(tmpdir(), 'journey-cache', runId);
   await fs.rm(dir, { recursive: true, force: true });
   await fs.mkdir(dir, { recursive: true });
@@ -445,17 +387,8 @@ async function cloneRepo(args: Parameters<typeof shallowCloneRepo>[0]): Promise<
     throw classifyCloneError(out, { host, ref, hadToken });
   }
 
-  // A shallow clone leaves submodules empty, and for some repos that is where
-  // the layout lives: `primefaces/sakai-vue` keeps its entire layout SCSS in
-  // one, so a plain clone hands the agent a repo with no chrome. The agent then
-  // approximates the layout from world knowledge, which is the failure the
-  // pre-read exists to stop.
-  //
-  // Deliberately after the origin rewrite, so a relative submodule URL resolves
-  // against the canonical URL and no credential lands in
-  // `.git/modules/*/config`. Best-effort: a submodule that cannot be fetched
-  // (private, ssh-only, dead URL) leaves the clone intact and the run
-  // continues.
+  // Init submodules after rewriting origin so relative URLs resolve against the
+  // canonical URL and no credentials land in .git/modules/*/config. Best-effort.
   const submodules = await initSubmodules(dir);
   if (signal?.aborted) {
     await fs.rm(dir, { recursive: true, force: true });
@@ -480,18 +413,13 @@ interface CloneUrls {
   canonicalUrl: string;
   ref?: string;
   tokenOpts: string[];
-  /** Where `runGitShallow` records a full clone. */
   notes?: string[];
 }
 
-/** Clone into an empty `dir`, then point `origin` at the canonical URL. */
+/** Clone into an empty `dir`, then reset `origin` to the canonical URL. */
 async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts, notes = [] }: CloneUrls): Promise<void> {
-  // `git clone --branch X` accepts only a branch or tag name, not a commit SHA.
-  // PR-review passes the PR's headSha here so the clone reflects what the PR
-  // will look like post-merge, and that is a hex SHA. Detect it and use
-  // `init + fetch <sha> + checkout` instead, which works for any commit the host
-  // will serve (it honours `uploadpack.allowReachableSHA1InWant`, on by default
-  // for github.com and gitlab.com alike).
+  // `git clone --branch` only accepts branches/tags, not commit SHAs (used by
+  // PR-review headSha). Fetch the SHA directly via init + fetch + checkout.
   const refIsSha = !!ref && /^[0-9a-f]{7,40}$/i.test(ref);
   if (refIsSha) {
     await runGit(['init', '--quiet', dir], undefined);
@@ -520,13 +448,11 @@ async function freshClone(dir: string, { cloneUrl, canonicalUrl, ref, tokenOpts,
   try {
     await runGit(['-C', dir, 'remote', 'set-url', 'origin', canonicalUrl], undefined);
   } catch {
-    // Non-fatal. Worst case the next operation against origin needs credentials
-    // we do not supply, which is fine, because we only read the local working
-    // tree.
+    // Non-fatal: we only read the local working tree after clone.
   }
 }
 
-// Lockfiles whose change means the kept `node_modules` may be wrong.
+// Lockfiles whose change invalidates cached `node_modules`.
 const LOCKFILE_PATHSPECS = [
   'package-lock.json',
   'npm-shrinkwrap.json',
@@ -536,20 +462,14 @@ const LOCKFILE_PATHSPECS = [
   'bun.lockb',
 ].map((name) => `:(glob)**/${name}`);
 
-/** Every tracked lockfile with its blob id, as one comparable string. */
 async function lockfileIds(dir: string): Promise<string> {
   return runGit(['-C', dir, 'ls-files', '-s', '--', ...LOCKFILE_PATHSPECS], undefined);
 }
 
 /**
- * Bring a kept checkout to `ref`: fetch it, check it out, and remove anything
- * a previous run left behind. `node_modules` directories stay unless a
- * lockfile changed. Anything else that goes wrong in an existing checkout (a
- * stale lock file from a crash, a corrupt object) starts again with a fresh
- * clone.
- *
- * `tokenOpts` go on the fetch and checkout only. The checkout needs them too: in
- * a partial clone, git fetches the new tree's files from `origin` as it checks out.
+ * Update a cached checkout to `ref`, keeping `node_modules` unless a lockfile
+ * changed. Falls back to a fresh clone on local repo corruption. `tokenOpts`
+ * are passed to checkout as well because partial clones fetch blobs on checkout.
  * Exported for tests.
  */
 export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promise<void> {
@@ -559,7 +479,7 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
     await fs.access(join(dir, '.git'));
     existing = true;
   } catch {
-    // No clone yet.
+    // no clone yet
   }
   if (existing) {
     try {
@@ -569,22 +489,18 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
         [...withToken, 'fetch', '--depth', '1', '--filter=blob:none', '--no-tags', 'origin', ref ?? 'HEAD'],
         notes,
       );
-      // A cancel stops only the fetch. Stopping `checkout` or `clean` part way
-      // would leave a mixed tree and a stale `.git/index.lock`, so they run to
-      // the end and the caller sees the cancel at its next check.
+      // Let checkout/clean finish on cancel to avoid leaving a corrupt index lock.
       await gitAbortSignal.exit(async () => {
         await runGit([...withToken, 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD'], undefined);
-        // With a separate build account, packages are installed in its copy.
+        // Separate build account installs dependencies in its own copy.
         const keepDeps = !buildsAreSeparate() && (await lockfileIds(dir)) === before;
         await runGit(['-C', dir, 'clean', '-ffdxq', ...(keepDeps ? ['-e', 'node_modules'] : [])], undefined);
       });
       return;
     } catch (err) {
-      // A cancelled fetch leaves the kept checkout as it was.
       if (isCloneCancelled(err)) throw err;
       const stderr = (err as { stderr?: string }).stderr ?? '';
-      // The host refused or the ref is missing: a fresh clone would fail the
-      // same way, so report it as it is.
+      // Auth/host/ref errors would fail identically on a fresh clone; rethrow.
       if (/not found|couldn't find remote ref|authentication|40[13]|forbidden|could not resolve host/i.test(stderr)) {
         throw err;
       }
@@ -595,40 +511,28 @@ export async function updateCachedCheckout(dir: string, urls: CloneUrls): Promis
   try {
     await freshClone(dir, urls);
   } catch (err) {
-    // Half a clone is no use to the next run.
     if (isCloneCancelled(err)) await fs.rm(dir, { recursive: true, force: true });
     throw err;
   }
 }
 
-// A repo with hundreds of submodules would spend the run's whole clock in git.
-// Twenty is well past what any app repo needs for its own chrome.
+// Cap submodule initialization to bound clone time.
 const MAX_SUBMODULES = 20;
 
 /**
- * Check out the repo's submodules, best-effort.
- *
- * Every submodule URL is a fresh outbound target chosen by untrusted repo
- * content, so it goes through the same guard the superproject did before git
- * ever sees it. A `.gitmodules` pointing at `169.254.169.254` or a `10.x`
- * service would otherwise be an SSRF we hand-fed. Non-HTTPS URLs (ssh, git://,
- * file://) are skipped rather than guarded: we hold no key material for them,
- * so the fetch would fail anyway and the guard has nothing to check.
- *
- * Relative URLs (`../sibling.git`) are allowed unchecked, because git resolves
- * them against `origin`, which is the canonical URL this module already vetted.
+ * Best-effort submodule initialization. Absolute HTTP(S) URLs go through the
+ * same SSRF/DNS checks as the superproject; relative URLs resolve against the
+ * vetted origin; non-HTTP(S) URLs are skipped.
  */
 async function initSubmodules(dir: string): Promise<SubmoduleResult | null> {
   const out: SubmoduleResult = { initialized: [], skipped: [] };
   try {
     await fs.access(join(dir, '.gitmodules'));
   } catch {
-    return null; // no submodules — say so distinctly from "all of them failed"
+    return null;
   }
 
-  // Let git parse `.gitmodules` rather than hand-rolling INI: it applies the
-  // same escaping rules the rest of git will, so we cannot disagree with it
-  // about which path a name maps to.
+  // Parse .gitmodules via git config to match git's own escaping rules.
   let config: string;
   try {
     config = await runGit(
@@ -636,7 +540,7 @@ async function initSubmodules(dir: string): Promise<SubmoduleResult | null> {
       undefined,
     );
   } catch {
-    return out; // malformed .gitmodules — nothing to init, not a clone failure
+    return out;
   }
 
   const entries = new Map<string, { path?: string; url?: string }>();
@@ -660,8 +564,7 @@ async function initSubmodules(dir: string): Promise<SubmoduleResult | null> {
     else allowed.push(rel);
   }
 
-  // One `git submodule update` per path, so one unfetchable submodule does not
-  // take the others down with it.
+  // Update one submodule at a time so one failure does not block others.
   for (const rel of allowed) {
     try {
       await runGit(['-C', dir, 'submodule', 'update', '--init', '--depth', '1', '--', rel], undefined);
@@ -679,13 +582,13 @@ async function initSubmodules(dir: string): Promise<SubmoduleResult | null> {
   return out;
 }
 
-/** Null ⇒ safe to init. A string ⇒ the reason it was left empty. */
+/** Returns null if safe to init, or the skip reason. */
 async function submoduleSkipReason(relPath: string, url: string): Promise<string | null> {
   if (relPath.startsWith('/') || relPath.split('/').includes('..')) {
     return 'submodule path escapes the repo';
   }
   if (!url) return 'no url in .gitmodules';
-  if (url.startsWith('./') || url.startsWith('../')) return null; // resolves against vetted origin
+  if (url.startsWith('./') || url.startsWith('../')) return null;
 
   let host: string;
   try {
@@ -695,7 +598,7 @@ async function submoduleSkipReason(relPath: string, url: string): Promise<string
     }
     host = parsed.hostname;
   } catch {
-    // `git@host:path` and other scp-style URLs land here. We hold no keys.
+    // scp-style URLs (e.g. git@host:path)
     return 'non-HTTPS submodule url';
   }
 
@@ -705,17 +608,7 @@ async function submoduleSkipReason(relPath: string, url: string): Promise<string
   return null;
 }
 
-/**
- * The two adapters every call site needs, so none of them re-derives host or
- * path by hand.
- *
- * `cloneTargetFor` turns a stored `repoSource` into `{ host, repoPath }`,
- * returning null for the arms that are not cloned at all (folder / local, which
- * come over the #223 relay). `credentialFrom` narrows what
- * `getRepoCredentialForRun` returned down to what a clone needs, dropping a
- * blocked credential to `null`. That is deliberate: a public repo then clones
- * anonymously, and a private one fails with the classified message.
- */
+/** Extract `{ host, repoPath }` from a `RepoRef`, or null for non-git sources. */
 export function cloneTargetFor(
   source: RepoRef | null | undefined,
 ): { host: string; repoPath: string } | null {
@@ -726,6 +619,7 @@ export function cloneTargetFor(
   return { host, repoPath };
 }
 
+/** Narrow a `RepoCredential` to clone credentials, dropping unusable tokens to null. */
 export function credentialFrom(result: RepoCredential | null | undefined): CloneCredential | null {
   if (!result || result.requiresReconnect || !result.accessToken) return null;
   return {
@@ -735,10 +629,6 @@ export function credentialFrom(result: RepoCredential | null | undefined): Clone
   };
 }
 
-// Where a user goes to fix a credential problem, per host. Telling someone
-// cloning from their company GitLab to connect GitHub only misleads them. For
-// GitHub it names the page rather than the App, because a server with no App
-// configured offers only a personal access token there.
 function remedyFor(host: string): string {
   return host === githubHost()
     ? 'connect GitHub under Account → Integrations → GitHub access'
@@ -752,9 +642,7 @@ export function classifyCloneError(
   const { host, ref, hadToken = true } = opts;
   const s = stderr.toLowerCase();
   if (s.includes('repository not found') || s.includes('not found') || s.includes('404')) {
-    // An anonymous clone 404s for both nonexistent and private repos (hosts
-    // hide private repos from anonymous reads), so steer toward credentials
-    // rather than implying the name is wrong.
+    // Hosts return 404 for private repos on anonymous reads, so mention credentials.
     return new RepoCloneError(
       hadToken
         ? `Repository not found on ${host}. Check the path and that your credential has access to it.`
@@ -786,10 +674,8 @@ export function classifyCloneError(
   return new RepoCloneError(`git clone failed: ${stderr.slice(0, 500)}`, 'unknown', stderr);
 }
 
-// Local mode only: what git needs to use the user's own credentials, their
-// SSH agent, git config and credential helpers. A team server never passes
-// these, because repository install scripts run there and must not see the
-// server's secrets (see `childEnv.ts`).
+// Local mode only: git env vars for the user's SSH agent and config (never
+// passed on team servers; see childEnv.ts).
 const LOCAL_GIT_ENV = [
   'SSH_AUTH_SOCK',
   'GIT_SSH_COMMAND',
@@ -797,14 +683,12 @@ const LOCAL_GIT_ENV = [
   'XDG_CONFIG_HOME',
 ] as const;
 
-/** The environment git runs with. Exported for tests. */
+/** Build the sanitized environment for git subprocesses. Exported for tests. */
 export function gitEnv(env: NodeJS.ProcessEnv = process.env, local = isLocalSingleUser()): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {
     PATH: env.PATH,
     HOME: env.HOME,
-    // Disable any interactive credential prompts; if our embedded token
-    // does not work, fail fast with an error instead of hanging on a
-    // helper.
+    // Fail fast instead of hanging on interactive credential prompts.
     GIT_TERMINAL_PROMPT: '0',
   };
   if (local) {
@@ -812,8 +696,7 @@ export function gitEnv(env: NodeJS.ProcessEnv = process.env, local = isLocalSing
       if (env[k] !== undefined) out[k] = env[k];
     }
   } else {
-    // Git runs programs its config names. Nothing on a team server should
-    // write one to the worker's home folder, and git does not read it there.
+    // Prevent git on team servers from reading a global config in HOME.
     out.GIT_CONFIG_GLOBAL = '/dev/null';
   }
   return out;
@@ -825,11 +708,7 @@ function runGit(args: string[], cwd: string | undefined): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, {
       cwd,
-      // Stops git when the run is cancelled. Node sends SIGTERM, and git
-      // stops the helpers it started for the transfer.
       signal,
-      // Do not leak the worker's outer env to git: PATH and HOME, plus the
-      // user's own git credentials in Local mode.
       env: { ...gitEnv(), ...gitCredential.getStore() },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

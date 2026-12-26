@@ -13,17 +13,8 @@ const http = httpRouter();
 
 auth.addHttpRoutes(http);
 
-// Headers applied to every response out of our own routes. `auth.addHttpRoutes`
-// is third-party and sets its own; we only touch responses we construct.
-//   - `X-Content-Type-Options: nosniff` stops the browser from MIME-sniffing
-//     a JSON/HTML response into JavaScript.
-//   - `Referrer-Policy: strict-origin-when-cross-origin` stops tokens in the
-//     URL (the `/api/unsubscribe?token=…` path) from leaking via `Referer`
-//     when the unsubscribe confirmation page links out.
-//   - `X-Frame-Options: DENY` blocks clickjacking of the unsubscribe page, so
-//     an attacker can't wrap our response in an invisible iframe to trick a
-//     user into unsubscribing via UI redress. Harmless on JSON/status
-//     responses where no UI can be redressed.
+// Applied to responses constructed by our routes (not `auth.addHttpRoutes`).
+// Referrer-Policy prevents `/api/unsubscribe?token=...` from leaking in Referer.
 const BASE_SECURITY_HEADERS: Record<string, string> = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'strict-origin-when-cross-origin',
@@ -44,10 +35,6 @@ function unsubscribePage(message: string): Response {
       status: 200,
       headers: {
         'content-type': 'text/html; charset=utf-8',
-        // A lock-down CSP for this static page. No scripts, no images and no
-        // frames, just the inline styles we emit. If the message string
-        // ever ends up containing user data (it doesn't today; all strings
-        // are hard-coded), this ensures an injected `<script>` can't run.
         'content-security-policy':
           "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
       },
@@ -82,10 +69,7 @@ http.route({
   }),
 });
 
-// Public, unauthenticated. The daemon fetches this on startup so prompt
-// iterations reach running tray apps without a binary release. Short CDN
-// cache (60s) cuts round-trips without noticeably delaying the propagation
-// of prompt edits during normal iteration.
+// Public endpoint fetched by the daemon on startup to update prompt docs without a binary release.
 http.route({
   path: '/api/agent-docs/sync-root',
   method: 'GET',
@@ -108,11 +92,7 @@ http.route({
   }),
 });
 
-// PR-review HTTP surface for CI Actions (bearer-authed with a `pr-review:run`
-// workspace API token `sck_...`):
-//   POST /api/pr-reviews/run       — enqueue a PR review run (202 { runId, reused })
-//   GET  /api/pr-reviews/run?runId — poll status + previewLinks (wraps `pollStatusByToken`)
-//   DELETE /api/pr-reviews/run     — cancel an in-flight run (202 / 200 if already terminal)
+// PR-review HTTP routes for CI Actions (bearer-authed with a `pr-review:run` `sck_...` token).
 
 function jsonResponse(status: number, body: unknown): Response {
   return secured(
@@ -123,12 +103,7 @@ function jsonResponse(status: number, body: unknown): Response {
   );
 }
 
-// Maps a `prReviewRuns` error code to its HTTP status. The throws in
-// `backend/prReviewRuns.ts` embed the code as a `[code]` prefix on the Error
-// message (see the `ERROR_CODES` block there); this switch derives the
-// status from the code rather than regex-matching the message text. Editing
-// a code here without editing the throw site (or vice versa) is a build-
-// time TypeScript error, which keeps the two surfaces aligned.
+// Maps `[code]` error prefixes from `backend/prReviewRuns.ts` to HTTP status codes.
 const PR_REVIEW_CODES_400 = new Set<ErrorCode>([
   ERROR_CODES.INVALID_REPO,
   ERROR_CODES.INVALID_PR_NUMBER,
@@ -150,14 +125,11 @@ function statusForPrReviewError(msg: string): { status: number; error: string } 
   if (PR_REVIEW_CODES_400.has(code)) {
     return { status: 400, error: cleanMessage };
   }
-  // STALE_ATTEMPT, TOKEN_NOT_FOUND, RUN_NOT_FOUND fall through. The HTTP
-  // route only invokes paths where those don't occur in practice, but if
-  // one ever leaks here we want a clear 500 rather than a swallowed 400.
+  // STALE_ATTEMPT, TOKEN_NOT_FOUND, and RUN_NOT_FOUND fall through to 500.
   return { status: 500, error: cleanMessage };
 }
 
-// Max body size for the GET-poll `scope` query parameter. Defense in depth,
-// using the same cap the `_createFromHttp` mutation enforces.
+// Matches the cap enforced by `_createFromHttp`.
 const MAX_SCOPE_LEN = 4000;
 
 http.route({
@@ -177,7 +149,7 @@ http.route({
       headSha?: unknown;
       scope?: unknown;
       designSystem?: unknown;
-      // PR-review v2 runner-side build mode.
+      // Runner-side build mode fields.
       buildMode?: unknown;
       ephemeralDesignSystemId?: unknown;
       ephemeralDesignSystemSlug?: unknown;
@@ -213,15 +185,13 @@ http.route({
     if (body.designSystem !== undefined && typeof body.designSystem !== 'string') {
       return jsonResponse(400, { error: 'designSystem, if provided, must be a string' });
     }
-    // Absent defaults to `github` for backwards compatibility with existing Action payloads.
+    // Defaults to 'github' when omitted.
     if (body.provider !== undefined && body.provider !== 'github' && body.provider !== 'gitlab') {
       return jsonResponse(400, { error: "provider, if provided, must be 'github' or 'gitlab'" });
     }
     if (body.host !== undefined && typeof body.host !== 'string') {
       return jsonResponse(400, { error: 'host, if provided, must be a string' });
     }
-    // v2 validation. `buildMode` is the protocol-version marker the action
-    // sets; everything else is gated on it being 'runner'.
     if (
       body.buildMode !== undefined &&
       body.buildMode !== 'worker' &&
@@ -253,9 +223,7 @@ http.route({
       });
     }
 
-    // Resolve the token via the internal helper that runs in a mutation
-    // context (the function patches `lastUsedAt` on success, the same
-    // pattern as `statecraft publish`).
+    // Uses a mutation so token resolution can patch `lastUsedAt`.
     let tokenInfo: { tokenId: Id<'workspaceApiTokens'> } | null = null;
     try {
       tokenInfo = await ctx.runMutation(internal.prReviewRuns._resolveTokenForHttp, {
@@ -307,11 +275,8 @@ http.route({
   }),
 });
 
-// POST /api/pr-reviews/mint-ephemeral-publish-token (Authorization: Bearer sck_...)
-// PR-review v2 runner-build step: mints a 45-min `bundle:publish` token bound via
-// `boundDesignSystemId` to a fresh ephemeral `designSystems` row so `statecraft publish`
-// can populate only that row (never the canonical DS), then the runner POSTs
-// `/api/pr-reviews/run` with `ephemeralDesignSystemId`.
+// Mints a 45-min `bundle:publish` token bound to a fresh ephemeral `designSystems`
+// row so the runner can publish a PR bundle without touching the canonical DS.
 http.route({
   path: '/api/pr-reviews/mint-ephemeral-publish-token',
   method: 'POST',
@@ -385,22 +350,15 @@ http.route({
   }),
 });
 
-// POST /api/folder-relay/verify
-// Called by the folder-import relay to verify one side of a rendezvous before
-// bridging sockets: `{ runId, role: 'serve', secret }` (daemon) or
-// `{ runId, role: 'worker', serviceToken, attemptId }` (worker).
-// Returns 200 `{ ok: true, workspaceId }` or 200 `{ ok: false, reason }`; 4xx/5xx
-// is reserved for malformed requests.
+// Called by the folder-import relay to verify a daemon (`role: 'serve'`) or
+// worker (`role: 'worker'`) before bridging sockets. Returns 200 `{ ok, ... }`;
+// 4xx/5xx indicates malformed requests or auth failure.
 http.route({
   path: '/api/folder-relay/verify',
   method: 'POST',
   handler: httpAction(async (ctx, req) => {
-    // Gate the route to our own relay. The relay presents a shared bearer; when
-    // FOLDER_RELAY_VERIFY_SECRET is configured we require it, so an anonymous
-    // internet caller can't hit this route directly to enumerate run state
-    // (which runIds are live folder runs, whether a token/attempt is valid) or
-    // amplify traffic into Backend. When unset we allow (dev / not-yet-wired),
-    // but the relay logs a warning in that mode.
+    // Require the shared relay secret when configured to prevent unauthenticated
+    // run-state enumeration; left optional in dev when unset.
     const expectedRelaySecret = process.env.FOLDER_RELAY_VERIFY_SECRET;
     if (expectedRelaySecret) {
       const presented = (req.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
@@ -443,10 +401,7 @@ http.route({
   }),
 });
 
-// DELETE /api/pr-reviews/run?runId=<id> (Authorization: Bearer sck_...)
-// Cancels an in-flight PR-review run (called by the Action's SIGTERM/SIGINT
-// trap on workflow cancel so the worker stops and skips posting a comment).
-// Returns 202 when honoured, 200 `{ skipped: true }` if already terminal.
+// Cancels an in-flight PR-review run. Returns 202 if cancelled, 200 if already terminal.
 http.route({
   path: '/api/pr-reviews/run',
   method: 'DELETE',
@@ -488,9 +443,7 @@ http.route({
   }),
 });
 
-// GET /api/pr-reviews/run?runId=<id> (Authorization: Bearer sck_...)
-// Thin wrapper over `prReviewRuns.pollStatusByToken` returning run status and
-// previewLinks so the Action uses a single base URL.
+// Polls run status and previewLinks via `prReviewRuns.pollStatusByToken`.
 http.route({
   path: '/api/pr-reviews/run',
   method: 'GET',
@@ -535,11 +488,8 @@ http.route({
   }),
 });
 
-// GitHub App webhook (`/api/github/webhook`, HMAC-SHA256 verified via
-// `GITHUB_APP_WEBHOOK_SECRET`; handles `installation` and
-// `installation_repositories`, returns 202 for others) and manage-repos
-// user-to-server OAuth callback (`/api/github/oauth-callback`, returns the
-// short-lived token to the SPA in the URL fragment so it is never server-logged).
+// GitHub App webhook (HMAC-SHA256 verified) and OAuth callback (returns the
+// short-lived token in the URL fragment so it is not logged server-side).
 
 import { verifyWebhookSignature as verifyGithubWebhookSignature } from './lib/githubApp';
 import { githubWebUrl } from './lib/providerUrls';
@@ -575,9 +525,7 @@ http.route({
   }),
 });
 
-// Tight allowlist for the post-OAuth redirect target. Anything not on this
-// list is rejected before we kick off the OAuth dance, so the GitHub App's
-// callback URL can never be used as an open-redirect into an attacker's site.
+// Allowlist for post-OAuth redirects and editor CORS origins (prevents open redirects).
 function isAllowedEditorOrigin(url: string): boolean {
   let parsed: URL;
   try {
@@ -585,21 +533,17 @@ function isAllowedEditorOrigin(url: string): boolean {
   } catch {
     return false;
   }
-  // This deployment's own editor (APP_URL, which the launcher sets).
   const appUrl = process.env.APP_URL;
   if (appUrl) {
     try {
       if (new URL(appUrl).origin === parsed.origin) return true;
     } catch {
-      // A malformed APP_URL allows nothing extra.
+      // ignore malformed APP_URL
     }
   }
   if (parsed.protocol === 'http:' && parsed.hostname === '127.0.0.1') return true;
   if (parsed.protocol === 'http:' && parsed.hostname === 'localhost') return true;
-  // Dev editor runs on the `editor.localhost` subdomain (see vite.config.ts
-  // `allowedHosts`). `*.localhost` is RFC 6761 loopback-only, so it cannot be
-  // an open-redirect or exfil target, and is safe to allow alongside bare
-  // localhost.
+  // Dev editor uses `editor.localhost`; `*.localhost` is loopback-only (RFC 6761).
   if (parsed.protocol === 'http:' && parsed.hostname.endsWith('.localhost')) return true;
   return false;
 }
@@ -613,8 +557,6 @@ http.route({
     const state = url.searchParams.get('state');
     const errorParam = url.searchParams.get('error');
     if (errorParam) {
-      // User denied or GitHub returned an error. We don't have a redirectTo
-      // until we look up state, so render a minimal page.
       return secured(
         new Response(`GitHub authorization failed: ${errorParam}`, {
           status: 400,
@@ -674,9 +616,7 @@ http.route({
         ),
       );
     }
-    // GitHub App user tokens expire in 8h by default when "Expire user
-    // authorization tokens" is enabled (recommended). We don't refresh them,
-    // because re-prompting is fine for the manage-repos use case.
+    // Default to GitHub's 8h user-token TTL; manage-repos re-prompts instead of refreshing.
     const expiresIn = data.expires_in ?? 8 * 60 * 60;
     const expiresAt = Date.now() + expiresIn * 1000;
     const fragment =
@@ -692,12 +632,8 @@ http.route({
   }),
 });
 
-// Figma OAuth callback (Import-from-Figma). Mirrors the GitHub oauth-callback
-// above but exchanges at Figma's token endpoint and persists the tokens
-// server-side encrypted (via figma.completeFigmaConnect), so nothing is handed
-// to the SPA in a fragment. On success we redirect back to the in-app path the
-// connect flow came from; the redirect target is re-validated against the same
-// editor-origin allowlist as GitHub's.
+// Figma OAuth callback. Exchanges the code and stores encrypted tokens
+// server-side (nothing is passed to the SPA in the redirect URL).
 http.route({
   path: '/api/figma/oauth-callback',
   method: 'GET',
@@ -722,9 +658,6 @@ http.route({
     }
     let redirectTo: string | null;
     try {
-      // completeFigmaConnect consumes the state, exchanges the code, and
-      // persists the encrypted connection. Returns the redirect target, or
-      // null if the state was invalid/expired.
       redirectTo = await ctx.runAction(internal.figma.completeFigmaConnect, { state, code });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'exchange failed';
@@ -740,10 +673,7 @@ http.route({
   }),
 });
 
-// GET /api/gitlab/oauth-callback?code=...&state=...
-// Exchanges the GitLab OAuth code and stores the encrypted tokens server-side
-// in `gitConnections` (never returned in the redirect URL).
-
+// GitLab OAuth callback. Exchanges the code and stores encrypted tokens server-side.
 http.route({
   path: '/api/gitlab/oauth-callback',
   method: 'GET',
@@ -763,9 +693,7 @@ http.route({
     if (!code || !state) {
       return secured(new Response('missing code or state', { status: 400 }));
     }
-    // Single-use, and provider-matched: a nonce minted for the GitHub
-    // manage-repos dance must not be redeemable here, because this route
-    // persists a credential and that one doesn't.
+    // Provider-matched so a GitHub OAuth state nonce cannot be redeemed here.
     const consumed = await ctx.runMutation(internal.oauthStates._consume, {
       state,
       expectedProvider: 'gitlab',
@@ -791,30 +719,20 @@ http.route({
         ),
       );
     }
-    // No token in the URL. Unlike the GitHub route, the credential never
-    // touches the browser.
     return secured(
       new Response(null, { status: 302, headers: { Location: consumed.redirectTo } }),
     );
   }),
 });
 
-// POST /api/editor-agent/stream (Authorization: Bearer <backend-auth-jwt>)
-// Streaming Anthropic proxy for the in-browser chat loop (`backend/editorAgent.ts`,
-// `src/agent/*`). Verifies workspace editor membership, resolves the BYO or
-// deployment Anthropic key server-side, and forwards the Anthropic SSE stream.
-// Statuses: 200 SSE, 400 bad body, 401 unauth, 402 no key, 403 forbidden, 502 upstream.
+// Streaming Anthropic proxy for the in-browser editor chat. Verifies workspace
+// editor membership, resolves the BYO or platform API key server-side, and
+// forwards the Anthropic SSE stream.
 
-// Accepted client model-echo pattern so multi-turn tool loops stay locked to
-// the exact model ID turn 1 resolved (signed `thinking` blocks are model-bound).
+// Model-echo allowlist so multi-turn tool loops stay on turn 1's model (thinking signatures are model-bound).
 const CLIENT_CLAUDE_MODEL_RE = /^claude-[a-z0-9.-]{1,64}$/;
-// Thinking shares this budget with the response text (see the `thinking` param
-// below), so it is no longer a pure output-length cap. Raised from 16k when
-// the default model moved to Opus 5. The request streams, so the larger
-// ceiling costs nothing in HTTP-timeout risk.
+// Shared budget for adaptive thinking + response text.
 const EDITOR_CHAT_MAX_TOKENS = 32_000;
-// Generous ceiling, because a multi-turn extract can accumulate a large
-// history.
 const MAX_EDITOR_CHAT_BODY_BYTES = 2_000_000;
 
 function statusForAppError(err: unknown): { status: number; body: unknown } | null {
@@ -833,9 +751,6 @@ function statusForAppError(err: unknown): { status: number; body: unknown } | nu
   }
 }
 
-// When the editor calls this route cross-origin, reflect the request Origin if
-// it is on the allowed editor origin list and allow bearer + JSON headers.
-// Disallowed origins receive no CORS headers and are blocked by the browser.
 function editorChatCorsHeaders(req: Request): Record<string, string> {
   const origin = req.headers.get('origin');
   if (origin && isAllowedEditorOrigin(origin)) {
@@ -865,8 +780,6 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     const cors = editorChatCorsHeaders(req);
     const respond = async (): Promise<Response> => {
-    // Auth comes from the bearer JWT the Backend client attaches; surface a
-    // clean 401 before parsing anything.
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return jsonResponse(401, { error: 'unauthenticated' });
 
@@ -906,7 +819,6 @@ http.route({
         : null;
     const workspaceId = body.workspaceId as Id<'workspaces'>;
 
-    // Gate: auth + membership. Throws AppErrors we map.
     let userId: Id<'users'>;
     try {
       const gate = await ctx.runQuery(internal.editorAgent._gateEditorChat, {
@@ -921,7 +833,6 @@ http.route({
       });
     }
 
-    // Resolve the key (BYO decrypt or platform). Never leaves this scope.
     const { apiKey } = await ctx.runAction(
       internal.editorAgent._resolveEditorKey,
       { userId },
@@ -951,17 +862,11 @@ http.route({
         body: JSON.stringify({
           model,
           max_tokens: EDITOR_CHAT_MAX_TOKENS,
-          // Set explicitly rather than inherited. On Opus 4.8 omitting
-          // `thinking` meant "no thinking"; on Opus 5 the default flipped to
-          // adaptive-on with a display default of `omitted`, so leaving this
-          // unset would silently spend part of `max_tokens` on thinking and
-          // stream empty thinking blocks to the chat UI. `summarized` matches
-          // every worker loop, and
-          // `editorAgentClient.ts` already reconstructs thinking blocks
-          // (signature included) for the multi-turn echo.
+          // Explicit `summarized` so Opus 5 doesn't default to `omitted` (empty
+          // thinking blocks in the UI). Matches worker loops; `editorAgentClient.ts`
+          // echoes signed thinking blocks back across turns.
           thinking: { type: 'adaptive', display: 'summarized' },
-          // `medium` across every agent (workers set it too). Unset would mean
-          // `high`, the API default, so this has to be explicit here.
+          // Explicit `medium` (API default is `high`), matching worker loops.
           output_config: { effort: 'medium' },
           system: [
             {
@@ -1018,8 +923,7 @@ function dsAssetCorsHeaders(): Record<string, string> {
     'access-control-allow-origin': '*',
     'access-control-allow-methods': 'GET, OPTIONS',
     'access-control-allow-headers': '*',
-    // Module worker scripts + their imports are cross-origin subresources; CORP
-    // must allow cross-origin reads or the browser blocks them.
+    // Required for cross-origin module worker scripts and chunk imports.
     'cross-origin-resource-policy': 'cross-origin',
   };
 }
@@ -1038,8 +942,7 @@ http.route({
   method: 'GET',
   handler: httpAction(async (ctx, req) => {
     const cors = dsAssetCorsHeaders();
-    // tail = "<designSystemId>/<contentHash>/<relativePath>"; the relative path
-    // keeps its own internal slashes (e.g. "assets/shiki.worker-<hash>.js").
+    // Parse "<designSystemId>/<contentHash>/<relativePath>" (relativePath may contain slashes).
     const tail = new URL(req.url).pathname.slice(DS_ASSET_PREFIX.length);
     const slash1 = tail.indexOf('/');
     const slash2 = slash1 < 0 ? -1 : tail.indexOf('/', slash1 + 1);
@@ -1052,9 +955,7 @@ http.route({
     if (!designSystemId || !contentHash || !path) {
       return secured(new Response('bad request', { status: 400, headers: cors }));
     }
-    // The asset must be listed in this row's manifest with a matching hash.
-    // There's no filesystem here, so a forged path (incl. "..") matches no
-    // entry and 404s. A malformed id throws inside the query → 404.
+    // Manifest lookup matches exact paths only; malformed ids throw and map to 404.
     let asset: { storageId: Id<'_storage'>; contentType: string } | null;
     try {
       asset = await ctx.runQuery(internal.designSystems.lookupBundleAsset, {

@@ -77,11 +77,6 @@ pub(crate) async fn cmd_stop_building(design_system: LiveDesignSystemRef) -> Res
 }
 
 /// Flags for `statecraft live register` (and its hidden `import` alias).
-///
-/// One struct rather than two: it is the clap definition and the argument
-/// bag `cmd_import` takes, so the 40-field destructure-and-rebuild that used
-/// to sit in the dispatch is gone, and a flag can no longer be added to the
-/// parser but forgotten on the way through.
 #[derive(Args)]
 pub(crate) struct LiveRegisterArgs {
     /// Path to the repo that holds your component library. If you leave it
@@ -334,12 +329,8 @@ pub(crate) fn parse_alias_flag(raw: &str) -> std::result::Result<(String, String
 }
 
 /// Custom value parser for `--define KEY=VALUE`. Splits on the first `=`
-/// only — VALUE may itself contain `=` (e.g. a base64-encoded payload
-/// or a JSON object). Trims the key but **preserves the value verbatim**
-/// (no trim) so quote-sensitive JSON like `"foo bar"` survives. Key
-/// shape validation runs later in `validate_bundle_config` /
-/// `update_entry` against the same `validate_define_key` helper, so
-/// CLI-side errors and manifest-parse errors stay in sync.
+/// (values may contain `=`), trims the key, and preserves the value verbatim.
+/// Key validation runs later via `validate_define_key`.
 pub(crate) fn parse_define_flag(raw: &str) -> std::result::Result<(String, String), String> {
     let (key, value) = raw
         .split_once('=')
@@ -348,8 +339,7 @@ pub(crate) fn parse_define_flag(raw: &str) -> std::result::Result<(String, Strin
     if k.is_empty() {
         return Err(format!("define key is empty in `{raw}`"));
     }
-    // Value is allowed to be empty (`--define FLAG=`) — that's how Vite
-    // expresses an empty string substitution. Don't reject it here.
+    // Empty values (`--define FLAG=`) are valid Vite substitutions.
     Ok((k.to_string(), value.to_string()))
 }
 
@@ -394,11 +384,7 @@ pub(crate) async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
 
     let cwd = std::env::current_dir().context("resolving current directory")?;
     let repo_root = resolve_repo_root(args.repo_root, &cwd)?;
-    // Two modes (issue #49): point at an existing `statecraft.yaml`
-    // (`--manifest`), or generate one from the build flags. The manifest is
-    // the single source of truth for the build either way; the sidecar just
-    // points at it. `--manifest` and the build flags are mutually exclusive
-    // — having both would mean two competing sources of truth in one call.
+    // `--manifest` and build flags are mutually exclusive.
     let frame_was_passed = args.frame_component.is_some();
     let manifest_source = if let Some(manifest_rel) = args.manifest.clone() {
         let any_build_flag = args.entry.is_some()
@@ -444,15 +430,11 @@ pub(crate) async fn cmd_import(args: LiveRegisterArgs) -> Result<()> {
             )
         })?;
         let framework = resolve_framework(args.framework)?;
-        // --vue-version only makes sense for Vue. Reject (don't silently
-        // ignore) when paired with a React framework so a typo'd flag surfaces.
         if args.vue_version.is_some() && framework != "vue" {
             bail!(
                 "--vue-version only applies to --framework vue (resolved framework: {framework})"
             );
         }
-        // `--entry` / `--frame` are documented as repo-relative; resolve
-        // them against `--repo-root` so the user can run from anywhere.
         let entry = absolutise_against_root(&repo_root, &entry_path);
         let frame_component = args
             .frame_component
@@ -716,9 +698,7 @@ pub(crate) async fn cmd_local_list(json: bool) -> Result<()> {
         Err(_) => Default::default(),
     };
 
-    // The manifest path comes from the registry and the framework from the
-    // manifest itself, so the list tells the user *what* is registered, not
-    // just where. A missing manifest shows as `?` rather than aborting.
+    // Missing or invalid manifests display as `?` rather than aborting the list.
     fn read_facts(entry: &registry::RegistryEntry) -> (String, String) {
         let Some(manifest_path) = entry.manifest_path.clone() else {
             return ("?".into(), "(manifest not recorded)".into());
@@ -853,9 +833,7 @@ pub(crate) async fn cmd_local_build(
         return Ok(());
     }
 
-    // With `--wait`: poll until the daemon's next build reaches a
-    // terminal state. The signed-in client is required for the
-    // `getMetaBySlug` query — bail with a clear error if absent.
+    // `--wait` requires a signed-in client for `getMetaBySlug`.
     let client = signed_in_client().context(
         "`--wait` needs a signed-in session — run `statecraft login` first",
     )?;
@@ -875,13 +853,10 @@ pub(crate) async fn cmd_local_status(
     timeout_secs: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    // Workspace resolution: prefer the explicit hint, then fall back to
-    // the per-machine registry, then to the user's accessible workspaces.
     let workspace_id = resolve_workspace_for_status(client, &slug, workspace_hint.as_deref())
         .await?;
 
     if !wait {
-        // One-shot snapshot.
         let meta = client
             .get_design_system_meta_by_slug(&workspace_id, &slug)
             .await?;
@@ -927,7 +902,7 @@ pub(crate) fn sync_starting_line(phase: &str) -> String {
 pub(crate) fn parse_timeout_flag(secs: Option<u64>) -> Option<std::time::Duration> {
     match secs {
         None => None,
-        Some(0) => Some(std::time::Duration::from_secs(60 * 60 * 24 * 365)), // ~1 year — effectively "forever"
+        Some(0) => Some(std::time::Duration::from_secs(60 * 60 * 24 * 365)), // effectively no timeout
         Some(n) => Some(std::time::Duration::from_secs(n)),
     }
 }
@@ -937,19 +912,15 @@ pub(crate) async fn resolve_workspace_for_status(
     slug: &str,
     workspace_hint: Option<&str>,
 ) -> Result<String> {
-    // First: try the per-machine registry. If we registered the slug
-    // locally (via `statecraft import`), this is fast + offline.
+    // Check the local registry first for fast offline resolution.
     let registry_entries = registry::read().unwrap_or_default();
     if let Some(hint) = workspace_hint {
         if registry_entries.iter().any(|e| e.workspace_id == hint) {
             return Ok(hint.to_string());
         }
-        // Not a workspace ID on this computer: resolve it as a slug, and fail
-        // when it is not one of the user's workspaces.
         let workspaces = client.list_my_workspaces().await?;
         return status_workspace_id(&workspaces, hint);
     }
-    // No hint: try registry first.
     let matches: Vec<_> = registry_entries.iter().filter(|e| e.slug == slug).collect();
     if matches.len() == 1 {
         return Ok(matches[0].workspace_id.clone());
@@ -961,7 +932,7 @@ pub(crate) async fn resolve_workspace_for_status(
         ))
         .into());
     }
-    // Not in registry — walk accessible workspaces and try to find a row.
+    // Not in registry; scan accessible workspaces.
     let workspaces = client.list_my_workspaces().await?;
     let mut hits = Vec::new();
     for ws in workspaces {
@@ -1149,16 +1120,12 @@ pub(crate) async fn run_live_status_wait(
     )
     .await?;
 
-    // Emit JSON / human output + exit code.
     match &outcome {
         wait::LiveBuildOutcome::Ok(lb) => {
             if json {
                 emit_terminal_json(&workspace_id_owned, &slug_owned, Some(lb), "ok");
             } else if !stream_to_stderr {
-                // Off-TTY non-JSON: stream-to-stderr was suppressed
-                // above, so the TerminalOk callback never printed.
-                // Stamp one summary line so scripts have something to
-                // show users besides the exit code.
+                // Off-TTY non-JSON: stderr streaming was skipped above, so print a summary line.
                 let dur = lb
                     .completed_at_ms
                     .map(|c| (c - lb.started_at_ms) / 1000.0)
@@ -1171,8 +1138,7 @@ pub(crate) async fn run_live_status_wait(
             if json {
                 emit_terminal_json(&workspace_id_owned, &slug_owned, Some(lb), "failed");
             } else if !stream_to_stderr {
-                // Off-TTY non-JSON: stream-to-stderr was suppressed
-                // above. Print a final human-readable line to stdout.
+                // Off-TTY non-JSON: stderr streaming was skipped above, so print a summary line.
                 println!("`{}`: failed.", slug_owned);
                 if let Some(err) = &lb.error {
                     println!("  {}", err.title);

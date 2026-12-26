@@ -1,26 +1,10 @@
-// Entry point for component editing (issue #164), including the folder-served
-// design systems of issue #244.
+// Entry point for component editing, including folder-served design systems.
 //
-// The whole Edit-vs-Open decision is server-side (`componentImports.create`
-// returns `alreadyEditing` and the existing project), because a double-click
-// races two creates past any client-side check. This hook is the thin client
-// half: it calls create, and — for a folder-imported design system — makes sure
-// the user's own daemon is serving the folder BEFORE the worker goes looking
-// for it.
-//
-// ## Why folder systems need a pre-flight the GitHub ones don't
-//
-// A GitHub run clones; the worker needs nothing from this machine. A folder run
-// reads the design system's source over the #223 relay from the very machine
-// the user is sitting at, so three things must be true before the run is
-// dispatched: the desktop app is running, this machine has a durable binding
-// for the design system (`folder-sources.json`), and the daemon has dialled the
-// relay. None of that is knowable server-side, which is why
-// `assertComponentInlineable` deliberately doesn't try.
-//
-// Order matters: serve first, then create. The daemon is then already parked at
-// the relay when the worker dials in, rather than the worker arriving first and
-// failing to pair.
+// Edit-vs-open deduplication happens server-side (`componentImports.create`
+// returns `alreadyEditing` and the existing project) to avoid double-click
+// races. For folder-served design systems, this hook ensures the desktop app
+// has a folder binding and starts serving the folder to the relay before the
+// worker connects.
 
 import { useCallback, useEffect, useState } from 'react'
 import { useMutation } from '../../../server/runtime/react'
@@ -39,13 +23,9 @@ import { useCodingAgentRoute } from '../runs/useCodingAgentRoute'
 import type { RepoSourceKind } from '../../types'
 
 export type FolderReadiness =
-  /** Not a folder-served design system — nothing to arrange. */
   | { kind: 'not-applicable' }
-  /** Folder-served, on a team server with no local stack or desktop app. */
   | { kind: 'needs-desktop' }
-  /** Folder-served and this machine doesn't know where the folder is. */
   | { kind: 'needs-folder'; label?: string }
-  /** Folder-served and ready to go. */
   | { kind: 'ready'; label: string }
 
 export function useComponentEditing(args: {
@@ -64,10 +44,7 @@ export function useComponentEditing(args: {
   const isFolder = repoSourceKind === 'folder'
   const usesCatalogEdit = (!keyReady && agentRoute.route !== 'codingAgent') || !repoSourceKind
 
-  /**
-   * Resolve this machine's binding for a folder-served design system, offering
-   * a folder picker when there isn't one. Returns false if the user backed out.
-   */
+  /** Resolve the local folder binding for a folder-served design system, prompting if unset. */
   const ensureFolderBound = useCallback(async (): Promise<boolean> => {
     if (!isFolder) return true
     if (!canImportFolder()) return false
@@ -84,10 +61,8 @@ export function useComponentEditing(args: {
   }, [designSystemId, isFolder, workspaceId])
 
   /**
-   * Start (or open) an edit for one component.
-   *
-   * Returns the destination it navigated to, or null when nothing happened —
-   * the user cancelled a folder pick, or no local folder bridge is available.
+   * Start or open an edit for one component. Returns null if the user cancels
+   * folder selection or no local folder bridge is available.
    */
   const startEditing = useCallback(
     async (componentName: string): Promise<'opened' | 'started' | null> => {
@@ -108,9 +83,8 @@ export function useComponentEditing(args: {
 
         if (isFolder && !(await ensureFolderBound())) return null
 
-        // A coding agent reads the folder this machine has connected for the
-        // design system, when there is one. The design system keeps its
-        // stored repository for pull requests.
+        // Coding agents read a locally connected folder when available, while
+        // the design system keeps its stored repository for pull requests.
         const connected =
           agentRoute.codingAgentName && !isFolder && canImportFolder()
             ? await resolveDesignSystemFolder(designSystemId).catch(() => null)
@@ -124,9 +98,7 @@ export function useComponentEditing(args: {
           connectedFolderLabel: connected?.label,
         })
 
-        // Someone is already editing this component — open their project rather
-        // than minting a second one. Costs nothing, which is why the cost
-        // confirmation never appears on this path.
+        // Reuse the existing edit project when someone is already editing this component.
         if (result.alreadyEditing && result.projectId) {
           await navigate({
             to: '/w/$workspaceId/p/$projectId',
@@ -138,14 +110,9 @@ export function useComponentEditing(args: {
         if (!result.runId) return null
         if (agentRoute.codingAgentName) await agentRoute.startAgent(result.runId, 'component_import')
 
-        // Fired here rather than on every press: the `alreadyEditing` branch
-        // above spends nothing and mints nothing, so counting it would make the
-        // event mean "someone clicked Edit" instead of "an inline run started".
-
-        // Folder-served: get the local process dialling the relay before the
-        // worker arrives. Best-effort — if it fails the run lands on
-        // `folder_connect_failed`, which the run page explains and offers a
-        // retry for, and that is a better place to recover than a modal here.
+        // Best-effort: start serving the folder to the relay before the worker
+        // connects. Failures surface on the run page (`folder_connect_failed`)
+        // with a retry action.
         if ((isFolder || result.readsFolder) && canImportFolder()) {
           try {
             const outcome = await serveFolderForDesignSystem({
@@ -194,12 +161,7 @@ export function useComponentEditing(args: {
   return { startEditing, busyComponent, isFolder, usesCatalogEdit }
 }
 
-/**
- * Whether a folder-served design system can be edited from this machine right
- * now. Drives the Components list's **Locate folder…** state, so the user is
- * told what's missing instead of being handed a run that could only fail to
- * connect.
- */
+/** Checks whether a folder-served design system has a local folder binding ready. */
 export function useFolderReadiness(args: {
   designSystemId: Id<'designSystems'>
   repoSourceKind: RepoSourceKind | undefined

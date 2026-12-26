@@ -51,16 +51,16 @@ function diffSets(label: string, expected: string[], actual: string[]): void {
 }
 
 // ---------------------------------------------------------------------------
-// Check 1: shared `host-peers.json` contract — Rust inclusion, disjoint
+// Check 1: shared `host-peers.json` contract (Rust inclusion, disjoint
 // liveBaselineExternals/droppedLiveExternals partition, full npm externals,
-// and locked-key coverage for all daemon externals.
+// and locked-key coverage for daemon externals).
 
 const bundlerRs = fs.readFileSync(
   path.join(repoRoot, 'daemon/core/src/importer/bundler.rs'),
   'utf8',
 );
 
-// 1a — bundler.rs compiles in the shared host-peers.json manifest directly.
+// 1a: bundler.rs compiles in the shared host-peers.json manifest.
 const expectedInclude = 'include_str!("../../../../src/adapters/host-peers.json")';
 if (!bundlerRs.includes(expectedInclude)) {
   failures.push('bundler.rs does not include_str! src/adapters/host-peers.json');
@@ -82,7 +82,7 @@ for (const framework of ['react', 'vue'] as const) {
   );
 }
 
-// 1b — the npm path keeps the full set.
+// 1b: npm path keeps the full set.
 diffSets(
   'computeBaseExternals() ↔ HOST_PEERS.react.externalSpec',
   computeBaseExternals([]),
@@ -91,7 +91,7 @@ diffSets(
     .map((e) => e.externalSpec as string),
 );
 
-// 1c — everything the daemon externalises resolves to a locked key.
+// 1c: all daemon externals resolve to a locked key.
 for (const framework of ['react', 'vue'] as const) {
   const unlocked = liveBaselineExternals(framework).filter(
     (spec) => !isLockedPeerSpecifier(spec),
@@ -134,8 +134,7 @@ function requiredWorkerDeps(entries: PeerEntry[]): string[] {
   for (const entry of entries) {
     if (entry.workerResolver !== 'worker-node') continue;
     if (REACT_FAMILY_SUBPATHS.has(entry.specifier)) continue;
-    // The schema entry `scheduler` is locked but never directly imported
-    // by a DS bundle; it rides along with react. Skip.
+    // `scheduler` is pulled in transitively by react, not imported directly.
     if (entry.specifier === 'scheduler') continue;
     out.push(entry.specifier);
   }
@@ -193,23 +192,14 @@ if (missingWorkerDeps.length === 0) {
 // but the browser canvas fails at load with an unresolvable bare specifier.
 
 /**
- * Resolve a bare specifier against an importmap the way a browser does:
- * an exact key wins, otherwise the longest trailing-slash prefix. The second
- * rule matters here: `react/jsx-runtime` carries no entry of its own and is
- * covered by the `react/` prefix, so a check that looked only at each peer's own
- * `importmapUrl` would report a false failure on it.
+ * Resolves a bare specifier against an importmap (exact key, then longest
+ * trailing-slash prefix, e.g. `react/jsx-runtime` via `react/`).
  */
 function resolvesInImportmap(spec: string, imports: Record<string, string>): boolean {
   return resolveInImportmap(spec, imports) !== null;
 }
 
-/**
- * Every name a pinned module exports, following `export *` re-exports.
- *
- * Same walk as `scripts/generate-peer-exports.ts`, kept here rather than
- * imported so this script stays a single self-contained checker, the way its
- * regex extraction of the Rust lists already is.
- */
+/** Collects all exported names from a pinned module, following `export *` re-exports. */
 async function liveExportNames(url: string, depth = 0): Promise<Set<string>> {
   const out = new Set<string>();
   if (depth > 4) throw new Error(`${url}: star re-exports deeper than 4 hops`);
@@ -244,11 +234,7 @@ async function liveExportNames(url: string, depth = 0): Promise<Set<string>> {
   return out;
 }
 
-/**
- * The source of a pin. A `/vendor/` file is built here from node_modules, the
- * same way the editor build makes it, so checking it needs no network. Any
- * other URL is fetched.
- */
+/** Reads a pin's source: `/vendor/` files are built locally from node_modules; other URLs are fetched. */
 async function pinBody(url: string): Promise<string> {
   if (url.startsWith('/vendor/')) {
     const body = (await buildVendorModules()).get(url);
@@ -269,12 +255,11 @@ function starTarget(source: string, base: string): string {
   return new URL(source, base.startsWith('/') ? `http://vendor.invalid${base}` : base).toString().replace('http://vendor.invalid', '');
 }
 
-/** A pin that can be checked without the network. */
 function isLocalPin(url: string): boolean {
   return url.startsWith('/vendor/');
 }
 
-/** The same resolution, returning the URL — Check 6c needs to fetch it. */
+/** Resolves a specifier to its importmap URL, or null if unmatched. */
 function resolveInImportmap(spec: string, imports: Record<string, string>): string | null {
   if (spec in imports) return imports[spec];
   const prefix = Object.keys(imports)
@@ -355,8 +340,7 @@ for (const framework of ['react', 'vue'] as const) {
 const wantNetwork =
   process.argv.includes('--network') || process.env.STATECRAFT_PEER_PARITY_NETWORK === '1';
 {
-  // Iterate the externalised specifiers and resolve each through the importmap
-  // the way a browser does, rather than iterating the importmap's own keys.
+  // Resolve each externalised specifier through the importmap (handles prefix keys).
   const checked = new Set<string>();
   const skipped: string[] = [];
   for (const framework of ['react', 'vue'] as const) {
@@ -491,8 +475,6 @@ const wantNetwork =
 
 const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
 
-// The merge rule itself. `src/` has no test framework, and this is the one
-// place that already imports both modules and runs under `npm run check`.
 {
   const cases: Array<{
     framework: 'react' | 'vue';
@@ -504,20 +486,15 @@ const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
     { framework: 'react', specifier: 'styled-components', wins: true, why: 'issue #276' },
     { framework: 'react', specifier: '@emotion/react', wins: true, why: 'non-locked' },
     { framework: 'react', specifier: '@tanstack/react-query', wins: true, why: 'not a host pin' },
-    // Locked, exact.
     { framework: 'react', specifier: 'react', wins: false, why: 'locked' },
     { framework: 'react', specifier: 'react-dom/client', wins: false, why: 'locked subpath key' },
     { framework: 'react', specifier: 'react-router-dom', wins: false, why: 'locked' },
-    // Locked by prefix (`react/` and `react-dom/`).
     { framework: 'react', specifier: 'react/jsx-runtime', wins: false, why: 'locked prefix' },
     { framework: 'react', specifier: 'react-dom/server', wins: false, why: 'locked prefix' },
-    // Frame-only transpiler pin passed as an extra lock by the React builder.
     { framework: 'react', specifier: 'react-live', wins: false, why: 'frame-only pin' },
-    // Vue: runtime and aliases move together.
     { framework: 'vue', specifier: 'vue', wins: false, why: 'locked' },
     { framework: 'vue', specifier: '@vue/runtime-core', wins: false, why: 'locked alias' },
     { framework: 'vue', specifier: '@vue/runtime-dom', wins: false, why: 'locked alias' },
-    // Locked alongside vue so it moves in lockstep with vueVersion.
     { framework: 'vue', specifier: '@vue/shared', wins: false, why: 'moves in lockstep with vueVersion' },
   ];
 
@@ -541,9 +518,7 @@ const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
       );
     }
   }
-  // Every key the baseline produces that belongs to a locked entry must be
-  // recognised as locked, so adding a locked peer with subpaths cannot quietly
-  // leave one of them overridable.
+  // Verify every locked entry and its subpath keys are covered by lockedPeerKeys().
   for (const framework of ['react', 'vue'] as const) {
     for (const entry of HOST_PEERS[framework]) {
       if (!entry.locked) continue;
@@ -564,9 +539,8 @@ const { exact: tsLockedExact, prefixes: tsLockedPrefixes } = lockedPeerKeys();
 }
 
 // ---------------------------------------------------------------------------
-// A bundle that provides its own React replaces the host's pins, locked ones
-// included, and removes the prefix keys so no subpath can still load React
-// from the host copy. See `applyOwnPeers` in `src/adapters/hostPeers.ts`.
+// Check 9: a bundle's own React replaces locked host pins and drops prefix keys
+// (`applyOwnPeers` in `src/adapters/hostPeers.ts`).
 {
   const OWN = 'https://canvas.example/api/ds-assets/ds/hash/peers/';
   const merged = buildFrameImportmapEntries(

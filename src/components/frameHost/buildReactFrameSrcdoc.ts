@@ -16,19 +16,15 @@ import { buildFrameSrcdoc, type BuildFrameSrcdocOptions } from './buildFrameSrcd
 // system's React or the host's copy under /vendor/.
 const REACT_LIVE_PATH = '/canvas-runtime/react-live.mjs';
 
-/** Which routers the frame wraps each state in. See `frameRouters`. */
 export interface FrameRouters {
     reactRouter: boolean;
     wouter: boolean;
 }
 
 /**
- * The routers a frame imports for router isolation: only those the bundle can
- * use. A bundle built with the repo's own bundler lists the packages it
- * provides (`ownPeers`), so a router missing from that list is one the
- * components cannot import, and the frame skips it. Any other bundle leaves
- * the routers external, so it may import the host's copies, and the frame
- * imports both.
+ * Returns which routers the frame should import for router isolation. Bundles
+ * with `ownPeers` only load routers they declare; other bundles may import
+ * host routers so both are loaded.
  */
 export function frameRouters(ownPeers: Record<string, string>): FrameRouters {
     if (Object.keys(ownPeers).length === 0) return { reactRouter: true, wouter: true };
@@ -45,10 +41,7 @@ function frameOnlyPins(origin: string): Record<string, string> {
     return { 'react-live': `${origin}${REACT_LIVE_PATH}` };
 }
 
-/**
- * Make a bundle-served URL absolute on this origin, for the same WebKit reason.
- * `/api/ds-assets/` is proxied by this origin; see the bundle import below.
- */
+/** Make `/api/ds-assets/` URLs absolute on this origin (WebKit resolves relative srcdoc URLs against `about:srcdoc`). */
 function sameOriginAssetUrl(url: string, origin: string): string {
     try {
         const parsed = new URL(url, origin);
@@ -73,7 +66,6 @@ export function buildReactFrameSrcdoc(
     adapter: DesignSystemAdapter,
     options: BuildFrameSrcdocOptions = {},
 ): string {
-    // Reuse the shared head shell + empty #frame-root body.
     const base = buildFrameSrcdoc(adapter, options);
 
     // Inject host origin so the in-srcdoc runtime builds absolute same-origin
@@ -95,9 +87,7 @@ export function buildReactFrameSrcdoc(
         JSON.stringify(config),
     )}</script>`;
 
-    // Host baseline + this frame's own pins, with the design system's declared
-    // `peers:` applied over any host pin that is not locked. See
-    // `buildFrameImportmapEntries` for the rule; `buildVueFrameSrcdoc` shares it.
+    // Host baseline + frame pins, with DS `peers:` overriding non-locked host pins.
     const imports = absoluteImportmapUrls(
         buildFrameImportmapEntries('react', adapter.reactIframeLoad?.peers, frameOnlyPins(origin), ownPeers),
         origin,
@@ -109,8 +99,8 @@ export function buildReactFrameSrcdoc(
 
     const bootstrapScript = `<script type="module">\n${REACT_BOOTSTRAP_MODULE}\n        </script>`;
 
-    // Dev-server frames run Vite's client and React Fast Refresh's setup
-    // before anything else. Module scripts run in document order.
+    // Dev-server frames run Vite's client and React Fast Refresh setup before
+    // other module scripts.
     const preambleScripts = (adapter.reactIframeLoad?.preambles ?? [])
         .map((src) => `<script type="module" src="${escapeAttr(src)}"></script>`)
         .join('\n        ');
@@ -118,14 +108,12 @@ export function buildReactFrameSrcdoc(
     return base.replace('    </body>', injected);
 }
 
-// Bootstrap module. Runs once on iframe load. Imports React + react-dom/client
-// + react-live from the iframe's own importmap, loads the DS bundle, rebuilds
-// scope + providers, and publishes `window.__sc.mount(code, { themeMode })`.
+// Bootstrap module run once on iframe load. Imports React, react-dom/client,
+// and react-live from the iframe importmap, loads the DS bundle, builds scope
+// and providers, and exposes `window.__sc.mount(code, { themeMode })`.
 //
-// Kept as a string (not transpiled by Vite) so the shipped runtime is exactly
-// what executes inside the iframe. NOTE: this whole module lives inside a
-// backtick template literal — no backticks anywhere below (including comments),
-// or esbuild closes the literal early.
+// Kept as a raw string so Vite does not transpile it. Do not use backticks
+// anywhere inside this template literal (including comments).
 const REACT_BOOTSTRAP_MODULE = `
 let React, createRoot, LiveProvider, LivePreview, LiveContext;
 try {
@@ -141,20 +129,12 @@ try {
     throw importErr;
 }
 
-// Boot-time diagnostics that are FATAL to rendering (the bundle didn't load at
-// all) are held here and folded into every render report, so a frame whose DS
-// never arrived stays flagged even if the JSX itself happens to transpile.
+// Fatal boot-time error (e.g. bundle failed to load), included in every render report.
 let bootError = null;
-// The browser's own message when the bundle failed to load, such as a refused
-// import of a Node built-in. While it is set, every name the bundle exports is
-// missing, so the frame shows this rather than blaming the design system's
-// scope.
+// Browser error message when bundle import fails; shown instead of missing-scope errors.
 let bundleLoadError = null;
 
-// severity 'error'  -> the frame can't render; the parent flags the state.
-// severity 'warning' -> worth a console line, but the frame may still be fine
-//                       (a stray unresolved scope name, no router package, …).
-// Defaulting to 'error' keeps every existing call site's meaning intact.
+// severity: 'error' flags the state in the parent; 'warning' logs without blocking.
 function report(message, severity) {
     const level = severity || 'error';
     try {
@@ -312,9 +292,7 @@ function editDistance(a, b) {
     return prev[n];
 }
 
-// "Foo is not defined" is the dominant realm failure — an identifier the JSX
-// uses that the YAML scope never declared. We have the REAL scope object right
-// here, so the near-match and the sample are exact rather than guessed.
+// Diagnose bundle load failures, about:srcdoc base URL errors, and undefined components.
 function diagnose(message) {
     if (bundleLoadError) {
         return {
@@ -339,8 +317,7 @@ function diagnose(message) {
                 + 'document.baseURI as the base.',
         };
     }
-    // react-live stores error.toString(), so the message arrives prefixed:
-    // "ReferenceError: IconFoo is not defined". Tolerate the prefix.
+    // react-live stores error.toString(), so tolerate an Error: prefix.
     const undef = /^\\s*(?:[A-Za-z]*Error:\\s*)?([\\w$]+) is not defined\\s*$/.exec(String(message));
     if (!undef || !/^[A-Z]/.test(undef[1])) return null;
     const name = undef[1];
@@ -361,9 +338,7 @@ function diagnose(message) {
     };
 }
 
-// In-iframe stand-in for RuntimeErrorCard. Colours are hardcoded rather than
-// var(--error) because this srcdoc ships the base reset only, never the host's
-// index.css, so design tokens would resolve to nothing here.
+// In-iframe error card. Uses hardcoded colors because the host index.css is not loaded in srcdoc.
 function ErrorCard(props) {
     const d = diagnose(props.message);
     return React.createElement(
@@ -397,20 +372,13 @@ function ErrorCard(props) {
     );
 }
 
-// Renders EITHER the preview OR the error card, never both, and reports the
-// current render status outward on every change. react-live's own LivePreview
-// renders null when LiveProvider holds an error — that null over a white
-// artboard is exactly the silent blank frame this replaces.
-//
-// No debounce (unlike the legacy path's PreviewOrError): the bundle is fully
-// loaded before window.__sc is published, so scope is complete at first mount
-// and there is no resolving window for an error to flash through.
+// Renders either LivePreview or ErrorCard and posts sc:react-render status.
+// No debounce is needed because the bundle is loaded before window.__sc is exposed.
 let lastRenderError = null;
 function PreviewOrError() {
     const ctx = React.useContext(LiveContext);
     const err = (ctx && ctx.error) || null;
-    // A failed bundle comes first. The render error that follows it, such as
-    // "Label is not defined", is only a result of the bundle being missing.
+    // Prioritize bundle boot errors over downstream missing-identifier render errors.
     const reported = bootError ? (err ? bootError + '\\n\\n' + err : bootError) : (err || null);
     React.useEffect(function () {
         lastRenderError = reported;
@@ -420,33 +388,25 @@ function PreviewOrError() {
     return React.createElement(LivePreview, { style: { width: '100%', height: '100%' } });
 }
 
-// Reconstruct scope once on boot (the bundle + config are fixed for the life
-// of the frame; only code + theme mode change per mount()).
+// Reconstruct scope once on boot (bundle and config are fixed for the frame's lifetime).
 const scope = {};
 let bundleMod = null;
 if (cfg.bundleJsUrl) {
     try {
-        // Multi-asset (code-split / Web Worker) bundles must load SAME-ORIGIN as
-        // this iframe — a cross-origin entry makes import.meta.url cross-origin
-        // and the browser refuses a cross-origin Worker. Rewrite the
-        // /api/ds-assets/ URL to an origin-relative path so it (and the worker +
-        // chunks) load through this origin, which proxies to Backend.
+        // Rewrite /api/ds-assets/ URLs to this origin so code-split chunks and
+        // Web Workers stay same-origin (proxied to Backend).
         let bundleUrl = cfg.bundleJsUrl;
         try {
             const parsed = new URL(cfg.bundleJsUrl, location.href);
             if (parsed.pathname.indexOf('/api/ds-assets/') === 0) {
-                // Absolute same-origin URL so WebKit srcdoc frames resolve it
-                // instead of failing against about:srcdoc, keeping worker + chunks
-                // same-origin through this origin's /api/ds-assets proxy.
+                // Absolute same-origin URL so WebKit srcdoc frames resolve it instead of failing against about:srcdoc.
                 bundleUrl = (cfg.hostOrigin || parsed.origin) + parsed.pathname + parsed.search;
             }
         } catch (rewriteErr) {}
         bundleMod = await import(bundleUrl);
         const missing = resolveByNames(bundleMod, cfg.scopeNames, cfg.scopeNamespace, scope);
         if (missing.length > 0) {
-            // A declared-but-absent export leaves a hole in scope, but only
-            // matters if the state's JSX actually reaches for it — in which
-            // case react-live throws and the render report carries it. Warn.
+            // Warn on declared exports missing from the bundle (only fatal if referenced by JSX).
             warn('Named export' + (missing.length === 1 ? '' : 's') + ' declared in YAML scope but not found in bundle: ' + missing.join(', '));
         }
         if (bundleMod.frameComponent) scope.frameComponent = bundleMod.frameComponent;
@@ -469,16 +429,9 @@ for (const w of (cfg.cssWrappers || [])) {
 }
 if (cfg.assets) scope.assets = cfg.assets;
 
-// Routing isolation. DS components frequently call react-router / wouter hooks
-// at render (Link, useNavigate, useLocation) and crash with no provider above
-// them. Mount inert in-memory providers so they resolve a context instead.
-// Mirrors the parent-realm CanvasRouterIsolation; both sides resolve the
-// routing package via the iframe importmap to the same instance, so the
-// provider context reaches the bundle's consumers. Best-effort — a DS that
-// doesn't use routing still renders if these imports fail.
-//
-// cfg.routers names the routers the bundle can use (see frameRouters). A
-// router the bundle cannot import is not loaded at all.
+// Mount inert in-memory router providers so components calling react-router
+// or wouter hooks do not crash. Best-effort; only routers listed in cfg.routers
+// are imported.
 const routers = cfg.routers || { reactRouter: true, wouter: true };
 let MemoryRouter = null, WouterRouter = null, wouterHook = null;
 if (routers.reactRouter) {
@@ -574,10 +527,7 @@ window.__sc = {
     ready: true,
     mount(code, opts) {
         const mode = (opts && opts.themeMode) || 'light';
-        // The same code, theme and scope as the last mount, such as when the
-        // canvas swaps in a frame it has already mounted: rendering again
-        // would rebuild the tree, and react-live would show nothing while it
-        // compiles. Report the last render instead.
+        // Skip re-rendering if code, theme, and scope are unchanged to avoid a blank flash.
         if (root && lastMount && lastMount.code === code && lastMount.mode === mode && lastMount.scope === liveScope) {
             window.parent.postMessage({ type: 'sc:react-mounted' }, '*');
             try { window.parent.postMessage({ type: 'sc:react-render', error: lastRenderError }, '*'); } catch (e) {}

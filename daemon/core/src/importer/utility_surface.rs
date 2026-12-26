@@ -57,9 +57,7 @@ fn load() -> Option<Surface> {
     match serde_json::from_str::<Surface>(SURFACE_JSON) {
         Ok(s) => Some(s),
         Err(e) => {
-            // Never fail a build over this. A missing safelist degrades to
-            // repo-scanned utilities only, which is what shipped before this
-            // module existed.
+            // Degrade to repo-scanned utilities rather than failing the build.
             tracing::warn!("[tailwind-surface] couldn't parse utilitySurface.json: {e}");
             None
         }
@@ -76,9 +74,7 @@ pub fn expanded_classes(theme_colors: &[String]) -> Vec<String> {
     let Some(surface) = load() else {
         return Vec::new();
     };
-    // BTreeSet: dedupe (prefix lists deliberately overlap, e.g. `w` appears in
-    // both `sizeNumeric` and `sizeKeyword`) and keep output stable so the
-    // generated CSS entry is byte-identical between builds.
+    // BTreeSet deduplicates overlapping prefix lists and keeps output deterministic.
     let mut out: BTreeSet<String> = BTreeSet::new();
 
     for exp in &surface.expansions {
@@ -91,8 +87,7 @@ pub fn expanded_classes(theme_colors: &[String]) -> Vec<String> {
         for prefix in &exp.prefixes {
             for value in &values {
                 out.insert(format!("{prefix}-{value}"));
-                // `auto` has no meaningful negative form; skip it rather than
-                // emitting `-mx-auto`, which Tailwind would reject.
+                // Skip `-<prefix>-auto` (invalid in Tailwind).
                 if exp.negatable && value != "auto" {
                     out.insert(format!("-{prefix}-{value}"));
                 }
@@ -126,13 +121,8 @@ pub fn expanded_classes(theme_colors: &[String]) -> Vec<String> {
 
 /// `@source inline(...)` directives covering the whole surface (Tailwind v4).
 ///
-/// Emitted as one class per directive rather than using Tailwind's brace
-/// expansion. Brace syntax would be far more compact in the generated file,
-/// but a single malformed group silently changes what a whole batch expands
-/// to, and the failure looks identical to "the utility just isn't used",
-/// which is the bug this module exists to prevent. Verbatim names are also
-/// greppable: if `px-8` is missing from the bundle you can confirm in one
-/// search whether it was ever asked for.
+/// Emits one verbatim class per directive so individual classes are greppable
+/// and a syntax mistake cannot break a whole brace-expansion group.
 pub fn source_inline_directives(theme_colors: &[String]) -> String {
     let classes = expanded_classes(theme_colors);
     if classes.is_empty() {
@@ -175,22 +165,17 @@ pub fn unocss_safelist_entries(theme_colors: &[String], extra: &[String]) -> Str
         .join("\n")
 }
 
-/// Icon-utility class tokens harvested from a manifest's `components[].snippet`
-/// strings, so a palette entry like `<JIcon class="i-mdi:server" />` emits CSS
-/// with no manifest key at all.
+/// Harvest UnoCSS `presetIcons` tokens (`i-<collection>-<name>` or
+/// `i-<collection>:<name>`) from `components[].snippet` strings.
 ///
-/// Deliberately a scan of the raw snippet text rather than an HTML parse: the
-/// snippets are Vue templates or JSX, we don't control their shape, and
-/// over-collecting a token that turns out not to be an icon costs one unused
-/// safelist line. The shape matched is UnoCSS's `presetIcons` default prefix,
-/// `i-<collection>-<name>` or `i-<collection>:<name>`.
+/// Uses a raw text scan because snippets may be JSX or Vue templates and an
+/// occasional false positive only adds an unused safelist entry.
 pub fn icon_tokens_in(snippets: &[String]) -> Vec<String> {
     let mut out: BTreeSet<String> = BTreeSet::new();
     for snippet in snippets {
         for raw in snippet.split(|c: char| !(c.is_ascii_alphanumeric() || "-_:?/".contains(c))) {
             let token = raw.trim_end_matches(['-', ':', '/']);
-            // `i-` alone, or `i-foo` with no collection separator, is not an
-            // icon: `presetIcons` needs both a collection and a name.
+            // `presetIcons` requires both a collection and a name.
             if !token.starts_with("i-") || token.len() < 5 {
                 continue;
             }
@@ -204,17 +189,8 @@ pub fn icon_tokens_in(snippets: &[String]) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Harvest `--color-<name>` custom-property names from a design system's CSS.
-///
-/// Harvesting lets the colour half of the surface adapt to the user's design
-/// system instead of hard-coding a token vocabulary. In Tailwind v4 the theme is
-/// custom properties: a `@theme` block declaring `--color-muted-foreground`
-/// makes `text-muted-foreground` and `bg-muted-foreground` valid utilities.
-///
-/// Deliberately a scan rather than a CSS parse. It runs over the raw text of
-/// files we do not control, and over-collecting a name that turns out not to be a
-/// colour costs one unused safelist entry, while a parser that chokes on
-/// unfamiliar syntax would cost the whole colour surface.
+/// Harvest `--color-<name>` custom-property names from a design system's CSS
+/// (e.g. Tailwind v4 `@theme` declarations) via raw text scan.
 pub fn theme_color_names(css: &str) -> Vec<String> {
     const NEEDLE: &str = "--color-";
     let mut out: BTreeSet<String> = BTreeSet::new();
@@ -250,8 +226,7 @@ mod tests {
 
     #[test]
     fn covers_the_utilities_that_were_missing_in_the_wild() {
-        // Regression guard: every one of these was measured missing from a
-        // real built bundle, and each maps to something visible on screen.
+        // Regression guard for utilities observed missing from real builds.
         let theme = vec!["foreground".to_string(), "background".to_string()];
         let classes = expanded_classes(&theme);
         for needed in [

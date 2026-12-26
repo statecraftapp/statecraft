@@ -1,10 +1,5 @@
-// Thin wrapper around Backend's HTTP client, parameterized with the typed `api`
-// object from the main app's _generated/ directory. Lets us call mutations and
-// queries with proper typing instead of stringly-typed function names.
-//
-// The relative import path reaches into the sibling Backend codebase. Both
-// packages must have compatible `backend` versions in their package.json (we
-// pin to ^1.35.1 to match the main app).
+// Typed wrapper around BackendHttpClient using the main app's generated api.
+// Both packages must pin compatible `backend` versions in package.json.
 
 import { BackendHttpClient } from '../../../server/runtime/browserClient.js';
 import type { RepoCredential } from '../../../backend/lib/repoCredential.js';
@@ -13,10 +8,8 @@ import type { Id } from '../../../backend/_generated/dataModel.js';
 import type { OfferedSetupCommand } from './dsImport/setupCommand.js';
 import type { RepoBundler } from './dsImport/detectBundler.js';
 
-// The subset of a run module's Backend functions `ProjectMutator` writes
-// through. `api.journeyImports` and `api.traceRuns` both satisfy this
-// structurally (identical arg shapes), so the Trace worker reuses the mutator
-// unchanged by passing its own surface. See projectMutator.ts.
+// Subset of Backend functions used by ProjectMutator (satisfied by
+// journeyImports, traceRuns, and componentImports).
 export type RunMutatorApi = Pick<
   typeof api.journeyImports,
   | 'mintProjectForRun'
@@ -31,18 +24,14 @@ export interface BackendClientWrapper {
   raw: BackendHttpClient;
   api: typeof api;
 
-  // Sanity check the service token works against this deployment. Returns
-  // the resolved scopes; throws on any failure.
+  // Verify the service token against this deployment and return its scopes.
   validateServiceToken(token: string): Promise<{ ok: true; scopes: Array<'journey:run' | 'prreview:run'> }>;
 
-  // Called once at boot, before the claim loop. Fails every run the previous
-  // worker process left in a worker-held status. Bounded per call; the
-  // wrapper loops until the server reports nothing left.
+  // Called once at boot to fail any runs left in a worker-held status by a
+  // prior process (loops until drained).
   startSession(token: string): Promise<{ failed: number; cancelled: number }>;
 
-  // End a run this worker can no longer finish (its processor threw outside
-  // its own error handling, or ran past its time limit). Fenced on
-  // `expectedAttemptId` when given.
+  // Fail a run on unhandled error or timeout; fenced on expectedAttemptId when given.
   failRun(
     token: string,
     runId: string,
@@ -50,15 +39,11 @@ export interface BackendClientWrapper {
     opts?: { phase?: string; expectedAttemptId?: string },
   ): Promise<{ failed: boolean }>;
 
-  // One claim across every queue, in the priority order set in
-  // `backend/workerClaims.ts`. Returns a tagged union, or null when every queue
-  // is empty.
+  // Claim the next queued run in the priority order defined in backend/workerClaims.ts.
   claimAny(token: string): Promise<ClaimedAny | null>;
 
-  // Delete a run token once its run's processor has finished.
   releaseRunToken(runToken: string): Promise<void>;
 
-  // A run's status, or null when it does not exist. Takes the worker token.
   getAnyRunStatus(token: string, runId: string): Promise<string | null>;
 
   updateRun(
@@ -86,10 +71,8 @@ export interface BackendClientWrapper {
     manifestPath?: string | null;
   }>;
 
-  // Resolve the run's repo credential (GitHub App installation token or
-  // decrypted user credential). `null` means no credential (public repos clone
-  // anonymously); `{ accessToken: null, requiresReconnect: true }` means a
-  // credential exists but cannot be used (`reason` says why).
+  // Resolve the run's repo credential (null = anonymous public clone;
+  // requiresReconnect = credential exists but cannot be used).
   getRepoCredentialForRun(
     token: string,
     runId: Id<'runs'>,
@@ -110,8 +93,7 @@ export interface BackendClientWrapper {
     Array<{ _id: Id<'yjsUpdates'>; kind: 'update' | 'snapshot'; bytes: ArrayBuffer }>
   >;
 
-  // List a run's transcript turns; used to pluck the latest user message at the
-  // start of a refinement run.
+  // List transcript turns (used to read the latest user message on refinement runs).
   listTurnsForRun(
     token: string,
     runId: Id<'runs'>,
@@ -123,14 +105,13 @@ export interface BackendClientWrapper {
     kind: 'message' | 'tool_use' | 'tool_result' | 'phase';
   }>>;
 
-  // Drain queued user prompts at a turn boundary and mark them consumedAt
-  // (idempotent: next call returns []).
+  // Drain queued user prompts at a turn boundary and mark them consumed.
   drainQueuedPrompts(
     token: string,
     runId: Id<'runs'>,
   ): Promise<{ drained: Array<{ id: string; text: string; ts: number }> }>;
 
-  // Lightweight status check at turn boundaries (looking for `cancel_requested`).
+  // Status check at turn boundaries (for cancel_requested).
   getRunStatus(
     token: string,
     runId: Id<'runs'>,
@@ -169,9 +150,8 @@ export interface BackendClientWrapper {
     setLastSuccessfulConfig?: boolean,
   ): Promise<void>;
 
-  // Per-component render-validation status from the last successful build's
-  // headless render check. Full replacement: one entry per included
-  // component. Surfaced as badges in the idle-review UI.
+  // Full replacement of per-component render-validation statuses from the last
+  // successful build.
   recordComponentRenderStatus(
     token: string,
     runId: Id<'runs'>,
@@ -182,10 +162,6 @@ export interface BackendClientWrapper {
     }>,
   ): Promise<void>;
 
-  // Stages the validated manifest (and optional publish-ready bundle) on the
-  // run row and lands in `idle` until the user confirms publish.
-  // `alreadyPublished: true` is returned only if a duplicate finalize arrives
-  // after a terminal `done` (no-op).
   generateStagedBundleUploadUrls(
     token: string,
     runId: Id<'runs'>,
@@ -200,6 +176,8 @@ export interface BackendClientWrapper {
     };
   }>;
 
+  // Stage the validated manifest (and optional bundle) on the run row and move
+  // to idle. Returns alreadyPublished: true on duplicate finalize after done.
   markDsReadyForPublish(
     token: string,
     runId: Id<'runs'>,
@@ -226,25 +204,15 @@ export interface BackendClientWrapper {
   ): Promise<RepoCredential | null>;
 
   // -- Publish flow (post-idle, user-confirmed) -----------------------------
-  // Worker picks up `publishing` runs after the user clicks "Publish to
-  // workspace" in the editor. It spawns a full `statecraft publish` (install
-  // + build + upload + attach) using a per-run minted workspace API token.
 
-  // Pre-creates the designSystems row that `statecraft publish` will
-  // rotate the bundle onto. Idempotent: it returns the existing row's id
-  // on retry, so a re-publish-after-failure does not mint a second `-2`
-  // slug.
+  // Idempotently pre-create the designSystems row before statecraft publish.
   prepareImportDesignSystemRow(
     token: string,
     runId: Id<'runs'>,
   ): Promise<{ designSystemId: Id<'designSystems'>; slug: string }>;
 
-  // Mints a short-lived (`expiresAt: now + 45min`) workspace API token
-  // scoped `bundle:publish` for the run's workspace. Returns the plaintext
-  // bearer, which the worker passes to `statecraft publish --token`. Caller
-  // should pair every mint with a `completePublishRun` / `failPublishRun`
-  // carrying the `tokenId` so the row is revoked on completion; the TTL is
-  // only a backstop.
+  // Mint a short-lived (45min) bundle:publish workspace API token; revoke via
+  // completePublishRun or failPublishRun.
   mintPublishTokenForRun(
     token: string,
     runId: Id<'runs'>,
@@ -269,10 +237,8 @@ export interface BackendClientWrapper {
 
   // -- PR-Review runs --------------------------------------------------------
 
-  // Every write-side PR-review mutation requires `expectedAttemptId`,
-  // the attemptId captured at claim time. If a newer push to the same PR
-  // has bumped the row's attemptId, the mutation throws with the
-  // `STALE_ATTEMPT` code and the worker is expected to exit cleanly.
+  // Write-side PR-review mutations require expectedAttemptId and throw
+  // STALE_ATTEMPT if superseded by a newer push.
   updatePrReviewRun(
     token: string,
     runId: Id<'runs'>,
@@ -287,24 +253,15 @@ export interface BackendClientWrapper {
     turn: TurnInput,
   ): Promise<void>;
 
-  // Cascades cancellation to every non-terminal journey-import child of
-  // the given PR-review run. Called by the worker in its cancel/fail
-  // cleanup so spawned children do not keep rendering after their parent
-  // ends. Not attempt-fenced; see `prReviewRuns.cancelChildren`.
+  // Cancel all non-terminal journey-import children of this PR-review run
+  // (not attempt-fenced).
   cancelPrReviewChildren(
     token: string,
     runId: Id<'runs'>,
   ): Promise<{ cancelled: number; total: number }>;
 
-  // Returns status + attemptId in one round trip so the worker can fold
-  // the supersession check into its existing cancel-check at turn
-  // boundaries. `attemptId` will be null on rows old enough to predate the
-  // field (none in practice, since every row goes through `_createFromHttp`
-  // which stamps it on insert).
-  //
-  // Also carries the DS-build child rollup so the worker can poll
-  // `building_ds` → terminal in the same round-trip it uses for the
-  // supersession check.
+  // Returns status, attemptId (for supersession checks), and DS-build child
+  // status in one query.
   getPrReviewRunStatus(
     token: string,
     runId: Id<'runs'>,
@@ -322,17 +279,9 @@ export interface BackendClientWrapper {
     runId: Id<'runs'>,
   ): Promise<RepoCredential | null>;
 
-  // Spawns one journey-import run per surveyed-affected journey. The
-  // child carries `targetedJourney.name = <projectName>` so the journey-
-  // import worker (which the existing claim loop will pick up) mints the
-  // project with that name. If `preexistingProjectId` is passed, the
-  // journey-import worker attaches to that project and clears its content
-  // instead of minting; used on PR-push re-runs to keep URLs stable.
-  //
-  // `designSystemIdOverride`: when present, the child renders against this
-  // DS row instead of the parent's canonical `designSystemId`. Set when the
-  // DS-build phase minted an ephemeral PR-scoped DS row that's about to be
-  // wired up by the journey-import worker.
+  // Spawn a journey-import child run. Reuses preexistingProjectId when set to
+  // keep URLs stable across PR pushes; designSystemIdOverride points the child
+  // at an ephemeral PR-scoped DS row.
   spawnPrReviewJourneyChild(
     token: string,
     runId: Id<'runs'>,
@@ -345,30 +294,21 @@ export interface BackendClientWrapper {
     designSystemIdOverride: Id<'designSystems'> | undefined,
   ): Promise<{ childRunId: Id<'runs'> }>;
 
-  // Spawns the DS-build child for this PR-review run. Triggered when the
-  // survey detected DS source changes (see `dsDiffCheck.ts`). The child is
-  // a DS-import run inserted directly at `status: 'publishing'`:
-  // the existing publish-claim worker picks it up, clones the PR at
-  // headSha, runs `statecraft publish`, and on completion patches this
-  // parent's `dsRowOverrideId` so the worker's poll loop can hand off to
-  // the render phase.
+  // Spawn a DS-import publish child when the PR modifies DS sources (see dsDiffCheck.ts).
   spawnPrReviewDsBuildChild(
     token: string,
     runId: Id<'runs'>,
     expectedAttemptId: string,
   ): Promise<{ childRunId: Id<'runs'> }>;
 
-  // Deletes the ephemeral PR-scoped DS row (if any), after re-pointing any
-  // preview projects that referenced it back at the parent's canonical DS.
-  // Called by the worker in its `finally` clause on terminal. Not attempt-
-  // fenced, because cleanup must succeed on supersession.
+  // Delete the ephemeral PR-scoped DS row after repointing preview projects
+  // back to the canonical DS (not attempt-fenced).
   cleanupPrReviewEphemeralDs(
     token: string,
     runId: Id<'runs'>,
   ): Promise<{ cleaned: boolean; reassignedProjects?: number; reason?: string }>;
 
-  // Polls the status + projectId of every spawned child so the PR-review
-  // worker can assemble `previewLinks` when they all complete.
+  // Poll status and project info for spawned journey-import children.
   getPrReviewChildJourneyImportProjects(
     token: string,
     runId: Id<'runs'>,
@@ -384,13 +324,8 @@ export interface BackendClientWrapper {
     }>
   >;
 
-  // Writes the worker's post-flight render-harness errors to
-  // `stateRenderStatus`. Called after `runRenderCheckAndMaybeRefine`
-  // exhausts its refinement budget so any leftover failures show up in
-  // the project's `_status.md` (and any newly-opened canvas's render
-  // overlay), even before a browser has rendered the broken state.
-  // `parseError` and `runtimeError` mirror the existing browser/daemon
-  // shapes so a later browser report can overlay the same row.
+  // Persist post-flight render-harness errors to stateRenderStatus (mirrors
+  // browser/daemon error shapes).
   reportStateRenderErrorFromAgent(
     token: string,
     runId: Id<'runs'>,
@@ -407,16 +342,14 @@ export interface BackendClientWrapper {
     },
   ): Promise<void>;
 
-  // The Anthropic key for one run, fetched with the run's own token: the run
-  // owner's own key, or else the server's shared key. Use `fetchRunKey`.
+  // Fetch the Anthropic key for a run (owner BYO key or shared server key); use fetchRunKey.
   getAnthropicKeyForRun(
     token: string,
     runId: string,
   ): Promise<{ apiKey: string | null; byoKey: boolean }>;
 }
 
-// Worker-side usage shape (Anthropic's snake_case) plus the model and BYO
-// flag. The client wrapper maps it to the Backend mutation's camelCase args.
+// Anthropic snake_case usage shape plus model and BYO flag.
 export interface AgentUsageInput {
   model: string;
   byoKey: boolean;
@@ -428,11 +361,7 @@ export interface AgentUsageInput {
   };
 }
 
-// PR-review attempt-fencing: the backend mutations throw a message prefixed
-// with `[stale_attempt]` when the row has been re-claimed by a newer push
-// (see `backend/prReviewRuns.ts` `ERROR_CODES.STALE_ATTEMPT`). The worker
-// uses this to detect supersession and exit cleanly without trying to mark
-// the row failed, since the new attempt owns it.
+// Error prefix thrown by backend/prReviewRuns.ts when a run has been superseded.
 export const STALE_ATTEMPT_PREFIX = '[stale_attempt]';
 
 const CALL_TIMEOUT_MS = 5 * 60_000;
@@ -448,15 +377,9 @@ export function isStaleAttemptError(err: unknown): boolean {
   return msg.includes(STALE_ATTEMPT_PREFIX);
 }
 
-// A cancel that lands mid-run flips the row to `cancel_requested`; the next
-// bare phase update (clone/read/generate, outside the agent loop) then trips
-// the terminal-state guard, which throws a CONFLICT with
-// `hint: 'cancel-state-transition'` (see backend/{export,proposal}Runs.ts
-// `update`). The processors classify it to finalize a clean cancelled state
-// rather than a raw worker_error. It matches this one hint and nothing else,
-// so genuine `terminal-state` and other CONFLICTs still surface as real
-// failures. The message-substring fallback covers stringified-only transport,
-// same as `isStaleAttemptError`.
+// True when a mid-run cancel caused a phase update to fail with CONFLICT
+// (hint: 'cancel-state-transition'). Matches only this hint so other CONFLICT
+// errors still surface as failures.
 export function isCancelStateError(err: unknown): boolean {
   const data = (err as { data?: { hint?: string } })?.data;
   if (data?.hint === 'cancel-state-transition') return true;
@@ -464,10 +387,7 @@ export function isCancelStateError(err: unknown): boolean {
   return msg.includes('cancel-state-transition');
 }
 
-// The row is already `done` or `failed`, so the terminal-state guard rejected
-// our write (CONFLICT, hint `terminal-state`). Not an error when finishing up:
-// another path (boot sweep, envelope, operator, or newer attempt) terminalized
-// the row first. Distinct from `isCancelStateError`, which matches one hint only.
+// True when the row is already terminal (CONFLICT, hint: 'terminal-state').
 export function isTerminalStateError(err: unknown): boolean {
   const data = (err as { data?: { hint?: string } })?.data;
   if (data?.hint === 'terminal-state') return true;
@@ -482,7 +402,7 @@ export interface ClaimedPrReviewRun {
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   repo: string;
-  // Absent ⇒ github.com.
+  // Defaults to github.com when absent.
   provider?: 'github' | 'gitlab';
   host?: string;
   prNumber: number;
@@ -492,9 +412,7 @@ export interface ClaimedPrReviewRun {
   designSystemId: Id<'designSystems'>;
   framework: 'react' | 'vue';
   status: string;
-  // Bumped on every `_createFromHttp` upsert and freshly minted on
-  // the claim. Captured here so every subsequent worker write threads it
-  // as `expectedAttemptId`; see the docstring on `updatePrReviewRun`.
+  // Captured at claim time and passed as expectedAttemptId on subsequent writes.
   attemptId: string;
   previousJourneys: Array<{ slug: string; projectId: Id<'projects'> }>;
   surveyedJourneys: Array<{
@@ -509,14 +427,11 @@ export interface ClaimedPrReviewRun {
     slug: string;
     journeyName: string;
   }>;
-  // PR-review v2 fields. When `buildMode === 'runner'`, the GitHub Action
-  // runner already built an ephemeral DS and `_createFromHttp` populated
-  // `dsRowOverrideId`, so the worker skips its own build branch (see
-  // `processRun.ts`). Absent or `'worker'` = legacy v1 path: worker decides
-  // via `dsDiffCheck` after claim and spawns `spawnDsBuildChild` if needed.
+  // When buildMode === 'runner', the CI runner already built an ephemeral DS
+  // and populated dsRowOverrideId.
   buildMode?: 'worker' | 'runner';
   dsRowOverrideId?: Id<'designSystems'>;
-  // Set on a review of a checkout on this machine (`statecraft pr-review`).
+  // Set for local checkouts (`statecraft pr-review`).
   localCheckout?: { path: string; baseRef: string };
 }
 
@@ -552,9 +467,7 @@ export interface ClaimedDsRun {
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   status: string;
-  // 'github' → shallow clone; 'folder' → the user's daemon serves files over
-  // the relay and the worker materializes them to a temp tree. `repo` is only
-  // set for github; `label` is the folder's display name.
+  // 'github' clones a remote repo; 'folder' reads via local path or relay.
   repoSource: {
     kind: 'github' | 'folder';
     repo?: string;
@@ -562,28 +475,20 @@ export interface ClaimedDsRun {
     label?: string;
   };
   frameworkHint?: 'react' | 'vue';
-  // Set on re-claimed (refinement) rows so the agent loop can hydrate from
-  // last-good config without re-walking the repo from scratch.
+  // Populated on refinement re-claims.
   proposedConfig?: Record<string, unknown>;
   proposedComponents?: ProposedComponent[];
   lastSuccessfulConfig?: Record<string, unknown>;
   finalDesignSystemId?: Id<'designSystems'>;
   attemptId?: string;
-  // Local mode only: the folder's path on this machine, recorded by the
-  // daemon. Set means the worker reads the folder directly.
+  // Local mode only: folder path on this machine.
   folderLocalPath?: string;
-  // Set when the row was spawned by a PR-review parent's `spawnDsBuildChild`.
-  // `processPublishRun.ts` branches on this to read the manifest from the
-  // PR's checkout (instead of the placeholder `generatedManifest`) and to
-  // skip `--yaml-for-row` (let the daemon derive editor-format yaml from
-  // the PR's manifest, same as a human CI publish).
+  // Set when spawned by a PR-review parent; processPublishRun reads the
+  // manifest from the PR checkout.
   prReviewParentId?: Id<'runs'>;
-  // Set with `prReviewParentId` when the manifest is not at the checkout
-  // root: its path relative to the checkout.
+  // Manifest path relative to checkout root (set with prReviewParentId when not at root).
   prReviewManifestPath?: string;
-  // Surfaced by the `publish` claim so `processPublishRun` can write the
-  // statecraft.yaml to disk for the spawned CLI to read. Absent on
-  // the analyze claim returns (the analyze loop doesn't need it).
+  // Populated on publish claims for processPublishRun.
   generatedManifest?: {
     statecraftYaml: string;
     dsYaml: string;
@@ -606,21 +511,14 @@ export interface DsRunPatch {
 
 export interface ProposedConfigPatch {
   framework?: 'react' | 'vue';
-  /**
-   * Repo bundler (`build.bundler`), or `'legacy'` / omitted for Statecraft's
-   * built-in Vite bundler.
-   */
+  /** Repo bundler (`build.bundler`), or `'legacy'`/omitted for built-in Vite. */
   bundler?: RepoBundler | 'legacy';
   /** Repo-relative path to the bundler config (`build.bundlerConfig`). */
   bundlerConfig?: string;
   /** Repo-relative directory containing the bundler config (`build.bundlerRoot`). */
   bundlerRoot?: string;
   name?: string;
-  /**
-   * System-level design documentation (Markdown) distilled from the repo's
-   * README / DESIGN.md / Storybook docs. Rendered into the manifest's
-   * top-level `docs:` block; handed to every design agent.
-   */
+  /** System-level Markdown docs rendered into the manifest's top-level `docs:` block. */
   docs?: string;
   slug?: string;
   entry?: string;
@@ -634,17 +532,12 @@ export interface ProposedConfigPatch {
   verifyCommand?: string;
   nodeVersion?: string;
   nodeManager?: 'nvm' | 'fnm' | 'volta';
-  /** Scope → registry URL. `default`/`*` sets the base. */
+  /** Scope -> registry URL (`default`/`*` sets the base). */
   registry?: Record<string, string>;
   tailwindMode?: 'v3' | 'v4' | 'none';
   tailwindGlobalsCss?: string[];
   tailwindConfig?: string;
-  /**
-   * Glob patterns appended to the user's tailwind `content:` array.
-   * Agent sets these when the user's config purges utilities (typical
-   * shared-preset monorepo case); daemon writes a wrapper config that
-   * adds them as preset-supplement.
-   */
+  /** Extra globs appended to the repo's Tailwind `content:` array when a shared preset purges utilities. */
   tailwindContent?: string[];
   cssEngine?:
     | 'vanilla-extract'
@@ -657,31 +550,23 @@ export interface ProposedConfigPatch {
   pandaConfig?: string;
   resolveConditions?: string[];
   aliases?: Array<{ name: string; path?: string; source?: string }>;
-  // One path or an ordered list, plus the load path their own bare `@use`s
-  // resolve against.
+  // Single path or ordered list of SCSS files, plus load paths for bare `@use`.
   scssShared?: string | string[];
   scssLoadPaths?: string[];
   defines?: Array<{ key: string; value: string }>;
-  /** Manifest `peers:` — per-design-system importmap pins. A SHARED key:
-   * the build externalises the specifier, the row carries the url. */
+  /** Per-design-system importmap pins (build externalizes specifier, row stores url). */
   peers?: Array<{ specifier: string; url: string }>;
   frame?: string;
-  // Inline frame wrapper source: an alternative to `frame` (a path) when
-  // no single wrapper module exists. The bundler writes it into scratch
-  // and re-exports its default as `frameComponent`. Mutually exclusive
-  // with `frame`; relative imports resolve against the repo root.
+  // Inline frame wrapper source (mutually exclusive with `frame`; relative imports resolve from repo root).
   frameSource?: string;
   frameLanguage?: 'tsx' | 'jsx' | 'vue';
-  // Vue app-install hook: the app-level half of the frame contract, for
-  // libraries that install as a plugin rather than a wrapper component
-  // (Vuetify, PrimeVue, vue-i18n). Path or inline, mutually exclusive.
+  // Vue app-install hook (path or inline, mutually exclusive) for plugin-based libraries.
   frameInstall?: string;
   frameInstallSource?: string;
   plugins?: string;
   pluginsSource?: string;
   extraPackages?: Record<string, string>;
-  // Runtime CSS-in-JS: see backend/schema.ts and StyleCacheZ in
-  // src/adapters/yamlSchema.ts for the source of truth.
+  // Runtime CSS-in-JS cache kind (see backend/schema.ts and StyleCacheZ).
   styleCache?:
     | 'none'
     | 'emotion'
@@ -689,20 +574,9 @@ export interface ProposedConfigPatch {
     | 'griffel'
     | 'styled-components'
     | 'styletron';
-  /**
-   * Design tokens extracted from the repo's theme/tokens module. Shape:
-   * category → (key → value), e.g. { colors: { bg: '#0b0c10' }, spacing:
-   * { sm: '8px' } }. Rendered into the editor surface's `tokens:` block;
-   * categories map to CSS variables (--color-*, --space-*, …) in the canvas.
-   */
+  /** Extracted design tokens (category -> key -> value), mapped to CSS variables in the canvas. */
   tokens?: Record<string, Record<string, string>>;
-  /**
-   * Text-style presets extracted from the repo's typography components /
-   * type-ramp helpers. Each entry pairs a designer-facing label with a JSX
-   * snippet the canvas Text tool drops. Rendered into the editor surface's
-   * `typography:` block. Keep snippets to one root element whose text is
-   * "Text" (e.g. `<Heading size="7">Text</Heading>`).
-   */
+  /** Text-style presets for the canvas Text tool (one root element with text "Text"). */
   typography?: Array<{ label: string; snippet: string }>;
 }
 
@@ -757,9 +631,6 @@ export interface BuildAttemptInput {
   configHash?: string;
 }
 
-// Loosely-typed claim return: the full row shape isn't fully reflected in
-// the api's return type when read this way. We narrow as we go in the
-// caller via known fields.
 export interface ClaimedRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -771,89 +642,66 @@ export interface ClaimedRun {
     kind: 'github' | 'folder';
     repo?: string;
     ref?: string;
-    // Display name for kind: 'folder'. The real path stays on the user's
-    // machine and is never sent to us.
     label?: string;
   };
   parentRunId?: Id<'runs'>;
   targetedJourney?: { name: string; summary: string; keyFiles?: string[] };
-  // PR-review children only: the repo-relative paths the PR changed. The extract
-  // agent + commit_state use this to flag the frames the PR touched. Absent on
-  // plain journey-import runs. Flows through untyped by the `journey` claim
-  // (whole-row spread); only this type needs it.
+  // PR-review children only: repo-relative paths changed in the PR.
   prChangedFiles?: string[];
-  // Set on refinement runs (the prior build minted the project; the re-claim
-  // sees it via the claim's row patch return). First-build claims have this
-  // undefined.
+  // Set on refinement runs (undefined on first build).
   projectId?: Id<'projects'>;
-  // Set by the PR-review spawn path on a re-run for a slug that was already
-  // rendered. The worker hydrates this project and clears its content rather
-  // than minting a fresh one (see `index.ts`'s targeted-extract branch).
+  // Set on PR-review re-runs to reuse and clear an existing project.
   preexistingProjectId?: Id<'projects'>;
   attemptId?: string;
-  // Local mode only: the folder's path on this machine, recorded by the
-  // daemon. Set means the worker reads the folder directly.
+  // Local mode only: folder path on this machine.
   folderLocalPath?: string;
 }
 
 // -- Outbound agent types -----------------------------------------------------
-// The mirror of journey-import: read a project out of Statecraft and hand it
-// off to GitHub. The processRun functions use `client.raw` + `client.api`
-// directly rather than typed wrapper methods, so only the claimed-row shapes
-// live here.
 
 export interface ClaimedProposalRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   status: string;
-  // Absent for a collective component handoff, which covers N projects; see
-  // `coveredComponents`. Exactly one of the two is set.
+  // Absent for collective component handoffs (which set coveredComponents instead).
   sourceProjectId?: Id<'projects'>;
   coveredComponents?: Array<{ projectId: Id<'projects'>; componentName: string }>;
   exportUnit: { kind: 'project' } | { kind: 'state'; stateId: string } | { kind: 'components' };
   designSystemId?: Id<'designSystems'>;
   framework: 'react' | 'vue';
   repoSource: { kind: 'github'; repo: string; ref?: string };
-  // Where the plan publishes. Absent on legacy rows ⇒ 'github-issue'. Native
-  // connectors carry the coords their API needs (linear: teamId).
+  // Defaults to 'github-issue' when absent.
   destination?:
     | { kind: 'github-issue' }
     | { kind: 'markdown' }
     | { kind: 'linear'; teamId: string }
     | { kind: 'notion'; parentId: string };
-  // Creation-time user context from the Handoff modal / CLI --message. This is
-  // user text, so wrap it untrusted before it enters a prompt.
+  // User-supplied handoff context (treat as untrusted in prompts).
   brief?: string;
   issueNumber?: number;
   issueUrl?: string;
-  // Generic published-record coords for native connectors (externalId is
-  // re-used to update the same record on refinement).
+  // Published external record ID/URL for native connectors (reused on refinement).
   publishResult?: { externalId?: string; url?: string };
-  // The produced plan, stored on every run (all destinations). `planMarkdown`
-  // being set is the "a plan exists" signal that makes a run refinable.
+  // Generated plan stored on the run row; planMarkdown marks the run refinable.
   planTitle?: string;
   planMarkdown?: string;
   attemptId?: string;
 }
 
 export interface ClaimedExportRun {
-  // Absent ⇒ github, resolved from `targetRepo`. `folder` means the tree is
-  // materialized over the relay and changes apply to the user's working tree
-  // instead of opening a pull request.
+  // Absent defaults to github (via targetRepo); 'folder' applies changes to a local working tree.
   repoSource?: { kind: 'github' | 'folder'; repo?: string; ref?: string; label?: string };
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
   userId: Id<'users'>;
   status: string;
-  // Absent for a collective component handoff, which covers N projects; see
-  // `coveredComponents`. Exactly one of the two is set.
+  // Absent for collective component handoffs (which set coveredComponents instead).
   projectId?: Id<'projects'>;
   coveredComponents?: Array<{ projectId: Id<'projects'>; componentName: string }>;
   exportUnit: 'single' | 'feature' | 'component';
   selectedStateIds?: string[];
-  // Component editing's write scope: the design system's own source tree,
-  // resolved server-side before the run. See the schema.
+  // Server-resolved write scope for component editing.
   allowedPathPrefixes?: string[];
   designSystemId?: Id<'designSystems'>;
   framework: 'react' | 'vue';
@@ -862,28 +710,20 @@ export interface ClaimedExportRun {
   workBranch?: string;
   verifyCommands?: string[];
   allowDependencyChanges?: boolean;
-  // The repository folder the design's images are copied into, as chosen in
-  // the handoff step. See `export/handoffImages.ts`.
+  // Target repo folder for exported design images (see export/handoffImages.ts).
   assetsFolder?: string;
-  // Creation-time user context from the Handoff modal / CLI --message. This is
-  // user text, so wrap it untrusted before it enters a prompt.
+  // User-supplied handoff context (treat as untrusted in prompts).
   brief?: string;
   prNumber?: number;
   prUrl?: string;
   attemptId?: string;
-  // Local mode only: the folder's path on this machine, recorded by the
-  // daemon. Set means the worker reads the folder directly.
+  // Local mode only: folder path on this machine.
   folderLocalPath?: string;
-  // Local mode folder handoffs only: where the proposed change is left for
-  // the daemon to check, confirm with the user and write.
+  // Local mode folder handoffs: directory holding proposed changes for daemon confirmation.
   folderApplyDir?: string;
 }
 
-// Import-from-Figma claimed row. Like the outbound agents, its processor uses
-// `client.raw` + `client.api.figmaImports.*` directly rather than typed wrapper
-// methods, so only the claimed-row shape lives here. The claim status decides
-// the phase: 'surveying' (no projectId) enumerates frames; 'building'
-// (projectId set) builds the picked frames.
+// Claimed Figma import row. status 'surveying' enumerates frames; 'building' builds picked frames.
 export interface ClaimedFigmaRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -907,9 +747,7 @@ export interface ClaimedFigmaRun {
   attemptId?: string;
 }
 
-// Trace is the inbound sibling: capture a live web page and rebuild it as a
-// frame in the user's DS. Only the claimed-row shape lives here;
-// `trace/processRun.ts` drives materialization via `makeRunSurfaceClient`.
+// Claimed Trace run row (capture a live web page as a DS frame).
 export interface ClaimedTraceRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -919,8 +757,7 @@ export interface ClaimedTraceRun {
     kind: 'url' | 'html' | 'client';
     url?: string;
     html?: string;
-    // `client` (extension) kind: a computed-DOM digest built in the user's
-    // browser, plus the page URL (informational, never fetched server-side).
+    // Browser extension capture: computed DOM digest + informational sourceUrl.
     digest?: string;
     sourceUrl?: string;
     note?: string;
@@ -930,17 +767,15 @@ export interface ClaimedTraceRun {
     | { kind: 'existing-project'; projectId: Id<'projects'> };
   designSystemId?: Id<'designSystems'>;
   framework: 'react' | 'vue';
-  // Set on refinement re-claims (a prior build minted/attached the project).
+  // Set on refinement re-claims.
   projectId?: Id<'projects'>;
   captureTitle?: string;
-  // Present on the `client` kind: the extension uploads a screenshot before
-  // dispatch, so it's already stored when the worker claims the row.
+  // Pre-uploaded screenshot for extension captures.
   screenshotStorageId?: Id<'_storage'>;
   attemptId?: string;
 }
 
-// Component editing: the preview build's claimed row. Carries N projects
-// because the deliverable is a single bundle covering every pending edit.
+// Claimed preview-build row covering one or more pending component edits.
 export interface ClaimedPreviewRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -950,12 +785,11 @@ export interface ClaimedPreviewRun {
   repoSource: { kind: 'github' | 'folder'; repo?: string; ref?: string; label?: string };
   coveredComponents: Array<{ projectId: Id<'projects'>; componentName: string }>;
   attemptId?: string;
-  // Local mode only: the folder's path on this machine, recorded by the
-  // daemon. Set means the worker reads the folder directly.
+  // Local mode only: folder path on this machine.
   folderLocalPath?: string;
 }
 
-// Component editing: the inline half's claimed row.
+// Claimed component-import row.
 export interface ClaimedComponentImportRun {
   _id: Id<'runs'>;
   workspaceId: Id<'workspaces'>;
@@ -964,31 +798,24 @@ export interface ClaimedComponentImportRun {
   designSystemId: Id<'designSystems'>;
   componentName: string;
   framework: 'react' | 'vue';
-  // Snapshotted from the DS row at create time. `folder` means the source is
-  // served from the user's machine over the relay rather than cloned.
+  // Snapshotted from the DS row at create time.
   repoSource: {
     kind: 'github' | 'folder';
     repo?: string;
     ref?: string;
     label?: string;
   };
-  // Where a pull request from this edit goes, when the run reads the folder
-  // connected on this computer in place of the stored repository.
+  // PR target when reading a local folder in place of the stored repo.
   prBase?: { repo?: string; ref?: string };
-  // Set on refinement re-claims (a prior build already minted the project).
+  // Set on refinement re-claims.
   projectId?: Id<'projects'>;
   componentSourcePath?: string;
   attemptId?: string;
-  // Local mode only: the folder's path on this machine, recorded by the
-  // daemon. Set means the worker reads the folder directly.
+  // Local mode only: folder path on this machine.
   folderLocalPath?: string;
 }
 
-// Tagged union returned by `claimAny`. `kind` tells the poll loop which
-// processor to route the row to. `ds` and `publish` both carry a
-// `ClaimedDsRun` but flow to different processors (analyze loop vs publish
-// step). `runToken` is the service token for this run. Every call a processor
-// makes uses it, because the worker's own token is refused there.
+// Tagged union returned by claimAny; runToken scopes all subsequent processor calls to this run.
 export type ClaimedAny = { runToken: string } & (
   | { kind: 'journey'; run: ClaimedRun }
   | { kind: 'ds'; run: ClaimedDsRun }
@@ -1032,12 +859,7 @@ export interface TurnInput {
 }
 
 export function makeBackendClient(url: string): BackendClientWrapper {
-  // One plain client. The worker runs on the same host as the backend, and a
-  // worker that dies is restarted by the stack; the boot sweep ends whatever
-  // it was holding.
-  // A bound on every backend call. The backend is on the same host, so a call
-  // that has not answered in five minutes is hung, and an unbounded one would
-  // stall the claim loop with nothing to restart it.
+  // 5-minute timeout on backend calls prevents a hung request from stalling the claim loop.
   const raw = new BackendHttpClient(url, { fetch: fetchWithTimeout });
 
   return {
@@ -1051,9 +873,7 @@ export function makeBackendClient(url: string): BackendClientWrapper {
     async startSession(token) {
       let failed = 0;
       let cancelled = 0;
-      // The server fails up to 100 rows per call and every row it touches
-      // leaves the swept statuses, so this always makes progress. The cap is a
-      // guard against a server bug, not an expected limit.
+      // Server fails up to 100 rows per call; cap iterations as a safety bound.
       for (let i = 0; i < 100; i++) {
         const res = await raw.mutation(api.workerSession.startSession, { serviceToken: token });
         failed += res.failed;
@@ -1172,10 +992,7 @@ export function makeBackendClient(url: string): BackendClientWrapper {
     },
 
     async setProposedConfig(token, runId, patch) {
-      // `bundler` / `bundlerConfig` / `bundlerRoot` are kept in worker memory
-      // (`ctx.proposedConfig`) and rendered into `generatedManifest.statecraftYaml`,
-      // but are not in `backend/dsImportConfig.ts` yet. Strip them so the
-      // strict `v.object(proposedConfigFields)` validator accepts the patch.
+      // Strip worker-only bundler fields until backend/dsImportConfig.ts accepts them.
       const { bundler: _b, bundlerConfig: _bc, bundlerRoot: _br, ...backendPatch } = patch;
       if (Object.keys(backendPatch).length === 0) return;
       await raw.mutation(api.designSystemImports.setProposedConfig, {
@@ -1414,18 +1231,14 @@ export function makeBackendClient(url: string): BackendClientWrapper {
   };
 }
 
-// Run-surface adapter for run kinds that reuse journey import's agent loop and
-// ProjectMutator (trace and component import). Routes run-lifecycle calls to
-// the target module (which validates run kind) and inherits everything else.
+// Adapts traceRuns / componentImports modules to the BackendClientWrapper interface.
 export type RunSurfaceModule = typeof api.traceRuns | typeof api.componentImports;
 
 export function makeRunSurfaceClient(
   base: BackendClientWrapper,
   mod: RunSurfaceModule,
 ): BackendClientWrapper {
-  // The two modules' functions differ only in their `update` patch and their
-  // `getDsForRun` result, neither of which this adapter reads, so it calls
-  // through one of them.
+  // Both modules share the same signatures for the methods wrapped below.
   const m = mod as typeof api.traceRuns;
   return {
     ...base,
@@ -1435,9 +1248,7 @@ export function makeRunSurfaceClient(
     },
 
     async updateRun(token, runId, patch) {
-      // journeyImports' RunPatch carries statuses and fields these kinds do not
-      // have ('surveying', 'awaiting_pick', `journeys`). The worker never sends
-      // them for these kinds, so the intersecting fields pass through.
+      // RunPatch includes journey-only fields that trace/component runs never pass.
       await base.raw.mutation(m.update, {
         serviceToken: token,
         runId: runId,
@@ -1459,7 +1270,6 @@ export function makeRunSurfaceClient(
     },
 
     async listTurnsForRun(token, runId) {
-      // The loop reads only role/kind/content/turnIndex.
       const rows = await base.raw.query(m.getTurnsForRun, {
         serviceToken: token,
         runId: runId,
@@ -1469,8 +1279,6 @@ export function makeRunSurfaceClient(
   };
 }
 
-// The module's mint/seed/append/flush/list/get functions, cast to
-// `RunMutatorApi` for `new ProjectMutator(client, token, runId, ...)`.
 export function runSurfaceMutatorApi(mod: RunSurfaceModule): RunMutatorApi {
   return mod as unknown as RunMutatorApi;
 }

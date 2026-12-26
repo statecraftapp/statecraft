@@ -51,7 +51,7 @@ pub const IGNORED_DIR_NAMES: &[&str] = &[
     // nx rewrites `.nx/workspace-data/*~<8-hex>` on every invocation with fresh
     // hashes, so neither dotfile filtering nor path-based `build_echo` catches it.
     ".nx",
-    // Nuxt 3 build output (deliberately not `output`, which can be user source).
+    // Nuxt 3 build output (plain `output` can be user source).
     ".output",
     ".cache",
     "dist",
@@ -81,33 +81,22 @@ pub struct WorkspaceFolderWatcher {
 }
 
 impl WorkspaceFolderWatcher {
-    /// `sync_root` is the daemon's top-level synced folder (the settings
-    /// `folder`, of which `engine.ds_folder` is `<sync_root>/<ws>/_design-systems`).
-    /// Passed so [`classify_event`] can drop live-build events for paths inside
-    /// it, the daemon's own output subtree (`_status.md`, project JSON,
-    /// `states/*.jsx`, …). Without it, a sync folder nested inside a registered
-    /// `kind: live` repo root makes the recursive repo watch see every status
-    /// write and reschedule a build → the build writes `_status.md` again → an
-    /// unbreakable rebuild loop.
+    /// Start watching `engine.ds_folder` and all locally registered `kind: live`
+    /// repo roots. `sync_root` is passed to [`classify_event`] so a sync folder
+    /// nested inside a live repo root does not trigger rebuild loops on daemon
+    /// writes (`_status.md`, project JSON, `states/*.jsx`).
     pub fn start(engine: Arc<WorkspaceSyncEngine>, sync_root: PathBuf) -> Result<Self> {
         let folder = engine.ds_folder.clone();
         let workspace_id = engine.workspace_id.clone();
         let engine_for_cb = Arc::clone(&engine);
 
-        // path → slug map, shared between the watch callback and the
-        // reconcile task. The callback uses it to route a sub-repo file
-        // event back to a slug; the reconcile task uses it to decide
-        // which registry entries are new.
+        // path -> slug map shared between the watch callback and reconcile task.
         let local_roots: LocalRoots = Arc::new(Mutex::new(HashMap::new()));
         let local_roots_for_cb = Arc::clone(&local_roots);
 
-        // Shared into the debouncer callback so every dispatched event can be
-        // tested against the sync-root subtree. `Arc` so the per-event spawn
-        // clones a pointer rather than the path bytes.
         let sync_root = Arc::new(sync_root);
         let sync_root_for_cb = Arc::clone(&sync_root);
 
-        // Dedupe set for "registered repo no longer exists" warnings across ticks.
         let warned_missing: WarnedMissing = Arc::new(Mutex::new(HashSet::new()));
 
         let rt = tokio::runtime::Handle::current();
@@ -131,12 +120,7 @@ impl WorkspaceFolderWatcher {
                 rt.spawn(async move {
                     for ev in events {
                         for path in &ev.paths {
-                            // `AssertUnwindSafe` around an await needs the
-                            // future wrapped rather than the closure. Done per
-                            // path so one failing file does not abandon the rest
-                            // of the batch, and so a panic gets logged with
-                            // context instead of vanishing into a dropped
-                            // `JoinHandle`.
+                            // Catch panics per path so one failure logs and does not abort the batch.
                             let fut = std::panic::AssertUnwindSafe(handle_path(
                                 Arc::clone(&engine),
                                 &local_roots,
@@ -164,15 +148,12 @@ impl WorkspaceFolderWatcher {
 
         let debouncer: SharedDebouncer = Arc::new(Mutex::new(debouncer_inner));
 
-        // Watch the design-systems folder.
         lock_recover(&debouncer)
             .watcher()
             .watch(&folder, RecursiveMode::NonRecursive)
             .with_context(|| format!("watching {}", folder.display()))?;
 
-        // Initial seed of local-source watches. Failures here log and
-        // continue: a single missing repo (registry stale after a `mv`)
-        // shouldn't block the rest of the workspace.
+        // Initial seed of local-source watches; missing repos log and continue.
         reconcile_local_roots(
             &debouncer,
             &local_roots,
@@ -182,8 +163,7 @@ impl WorkspaceFolderWatcher {
             ReconcilePhase::Seed,
         );
 
-        // Periodic reconcile picks up new `init-live` registrations from
-        // another terminal without requiring a daemon restart.
+        // Periodic reconcile picks up new registrations without a daemon restart.
         let reconcile_debouncer = Arc::clone(&debouncer);
         let reconcile_local_roots_handle = Arc::clone(&local_roots);
         let reconcile_workspace = workspace_id.clone();
@@ -192,10 +172,7 @@ impl WorkspaceFolderWatcher {
         let reconcile_handle = tokio::spawn(async move {
             loop {
                 sleep(RECONCILE_INTERVAL).await;
-                // Contained. This loop picks up `live register` additions
-                // without a daemon restart, and its `JoinHandle` is never
-                // awaited, so a panic used to end it permanently and
-                // silently, leaving DS builds dead until the app was relaunched.
+                // Catch panics so the unawaited reconcile task does not silently die.
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     reconcile_local_roots(
                         &reconcile_debouncer,
@@ -222,14 +199,7 @@ impl WorkspaceFolderWatcher {
         })
     }
 
-    /// Whether the live-source reconcile loop is still running. It loops
-    /// forever, so a finished task means it panicked and this workspace's DS
-    /// YAML pushes and `kind: live` rebuilds have stopped.
-    ///
-    /// Reported in daemon health rather than acted on. Unlike the project
-    /// watcher there is no supervisor for these yet (`ws_watchers` is an unkeyed
-    /// `Vec`, so there is nothing to restart one of), and the effect is
-    /// narrower. Reporting it at least makes the gap visible.
+    /// Whether the live-source reconcile task is still running (reported in daemon health).
     pub fn is_alive(&self) -> bool {
         !self.reconcile_handle.is_finished()
     }
@@ -897,7 +867,7 @@ async fn handle_path(
                 BuildTrigger::Watch
             };
             if manual {
-                // A person asked, so this is never a turn of a rebuild loop.
+                // Manual requests bypass rebuild-loop tracking.
                 engine.schedule_live_build_with(slug, trigger);
             } else {
                 engine.schedule_live_build_for_change(slug, trigger, path.to_path_buf());
@@ -907,8 +877,6 @@ async fn handle_path(
     }
 }
 
-/// Existing YAML-edit dispatch (unchanged from the single-root version).
-/// Hoisted out so the multi-root entry point stays readable.
 async fn handle_yaml_path(engine: Arc<WorkspaceSyncEngine>, path: &Path) -> Result<()> {
     if engine.is_suppressed(path) {
         debug!("[ws-watcher] suppressed (self-echo): {}", path.display());

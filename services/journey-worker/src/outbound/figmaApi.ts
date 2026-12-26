@@ -1,11 +1,6 @@
-// Figma REST client for the worker. Mirrors the shape of `outbound/githubApi.ts`
-// (a small bearer-auth fetch wrapper + typed error + status classifier). The
-// worker can't import from `backend/`, so the URL-parsing here duplicates
-// `backend/figmaImports.ts:parseFigmaUrl` — keep them in sync.
-//
-// Auth is fetched per-run from `figma.getFigmaTokenForRun`: an OAuth access
-// token goes in `Authorization: Bearer`, a personal access token in
-// `X-Figma-Token`. Mirrors `backend/lib/figma.ts:figmaAuthHeaders`.
+// Figma REST client for the worker. URL parsing duplicates
+// `backend/figmaImports.ts:parseFigmaUrl` (keep in sync), and auth headers
+// mirror `backend/lib/figma.ts:figmaAuthHeaders`.
 
 const BASE = 'https://api.figma.com/v1';
 
@@ -62,9 +57,8 @@ async function figmaFetch(url: string, token: FigmaAuth): Promise<unknown> {
   return res.json().catch(() => null);
 }
 
-// Parse a pasted Figma URL (or bare key) → file key + optional node id. Accepts
-// `/file/:key` and `/design/:key`, normalizes `node-id` hyphen→colon. Mirrors
-// backend/figmaImports.ts:parseFigmaUrl.
+// Parse a Figma URL or bare key into fileKey and optional nodeId (hyphens
+// normalized to colons). Keep in sync with backend/figmaImports.ts:parseFigmaUrl.
 export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string } | null {
   const s = raw.trim();
   if (!s) return null;
@@ -82,30 +76,23 @@ export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string }
   return { fileKey: m[1], nodeId: rawNode ? rawNode.replace(/-/, ':') : undefined };
 }
 
-// Raw Figma node — loosely typed; `normalizeNode.ts` projects it down.
 export interface RawFigmaNode {
   id: string;
   name: string;
   type: string;
   absoluteBoundingBox?: { x: number; y: number; width: number; height: number };
   children?: RawFigmaNode[];
-  // Everything else (fills, strokes, style, characters, …) is read structurally
-  // by the normalizer via index access, so we keep this open.
   [key: string]: unknown;
 }
 
 export interface FigmaFileMeta {
-  // The file's name as it appears in the Figma editor. Empty string when Figma
-  // omits it — deliberately NOT a friendly placeholder: `figmaFileName` feeds
-  // the project name, and a placeholder that looks like a real name sails past
-  // every downstream `|| 'Figma import'` fallback (which is exactly how imports
-  // ended up called "Figma file").
+  // Empty string when omitted so downstream fallbacks trigger instead of
+  // treating a placeholder as a real name.
   name: string;
   document: RawFigmaNode;
 }
 
-// GET /v1/files/:key — optionally depth-limited. `depth=1` returns pages + their
-// immediate frame children only (cheap enumeration); omit for a full tree.
+// GET /v1/files/:key. Pass depth=1 for page/frame enumeration; omit for the full tree.
 export async function fetchFile(
   fileKey: string,
   token: FigmaAuth,
@@ -120,13 +107,8 @@ export async function fetchFile(
   };
 }
 
-// GET /v1/files/:key/nodes?ids=… — a specific node subtree (full depth by
-// default, or depth-limited). Returns the requested nodes keyed by id.
-//
-// The response envelope also carries the **file's** name (a required property of
-// `GetFileNodesResponse` in Figma's OpenAPI spec), which is why a node-scoped
-// import doesn't need a second `GET /v1/files/:key` just to learn what the file
-// is called. Hand it back rather than throwing it away.
+// GET /v1/files/:key/nodes?ids=... Returns requested node subtrees keyed by ID
+// along with the file name from the response envelope.
 export async function fetchNodes(
   fileKey: string,
   ids: string[],
@@ -147,9 +129,7 @@ export async function fetchNodes(
   return { fileName: (json?.name ?? '').trim(), nodes: out };
 }
 
-// GET /v1/images/:key?ids=…&format=png — batched render of many frames in one
-// call. Returns a map of node id → short-lived PNG URL (may be null if a node
-// failed to render).
+// GET /v1/images/:key?ids=...&format=png. Returns node ID -> PNG URL (or null if render failed).
 export async function fetchImages(
   fileKey: string,
   ids: string[],

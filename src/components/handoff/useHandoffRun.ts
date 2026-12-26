@@ -19,14 +19,9 @@ import {
 import { useCodingAgentRoute } from '../runs/useCodingAgentRoute';
 
 /**
- * Turn a filled-in handoff modal into a running agent.
- *
- * This is the one seam where the unified Handoff UI meets the two run tables.
- * `exportRuns` and `proposalRuns` keep their separate schemas deliberately:
- * they have divergent status unions and output fields, and Backend's typed DB
- * ops don't survive being made generic over the run-table literal (see
- * `ARCHITECTURE.md`). Unifying the UI therefore costs this one switch
- * rather than a migration.
+ * Submits a handoff modal to either `exportRuns` or `proposalRuns`. The two
+ * tables have separate schemas and typed DB ops (see `ARCHITECTURE.md`), so
+ * the unified UI dispatches between them here.
  */
 export function useHandoffRun({
   workspaceId,
@@ -37,10 +32,8 @@ export function useHandoffRun({
   /** Absent for a collective component handoff, which has no source project. */
   projectId?: string;
   /**
-   * Set when this project's design system is folder-served (issue #244), which
-   * is when the `local-folder` destination is available at all. Whether this
-   * run actually writes locally is the destination's answer rather than this
-   * one's: a folder-served system can equally open a pull request.
+   * Set when this project's design system is folder-served, enabling the
+   * `local-folder` destination. A folder-served system can still open a PR.
    */
   folderDesignSystemId?: string;
 }) {
@@ -55,10 +48,9 @@ export function useHandoffRun({
 
   const run = async (kind: HandoffKind, coords: HandoffCoords, scope: HandoffScope) => {
     if (submitting) return;
-    // A project that's never been flushed to Backend has no row for the worker to
-    // read the Y.Doc from. Same guard the old modals carried. (A collective
-    // handoff has no project to check: its component projects were all created
-    // server-side by the import, so they're on Backend by construction.)
+    // Unsaved projects have no backend row for the worker to read the Y.Doc
+    // from. Collective component handoffs have no projectId (their component
+    // projects are created server-side).
     if (projectId?.startsWith('p-pending-')) {
       handleError(
         new Error('Save the project before handing it off.'),
@@ -68,16 +60,13 @@ export function useHandoffRun({
     }
     setSubmitting(true);
     clearError();
-    // Where a code run ends, stated rather than inferred. The mutations still
-    // derive it from the design system when this is absent, but the UI always
-    // knows, and the CLI always sends `repo`. A folder-served design system can open
-    // a pull request, so the design system alone no longer determines this.
+    // Pass the target explicitly since a folder-served design system can still
+    // open a pull request instead of writing locally.
     const writesLocally = kind === 'local-folder';
     const target = writesLocally ? ('folder' as const) : ('repo' as const);
     try {
-      // Issue #164: every pending edit against one design system, in one run.
-      // The scope is the design system, so the set is resolved server-side: the
-      // client names the design system rather than the components.
+      // Collective component handoff: server resolves all pending edits for the
+      // design system.
       if (scope.kind === 'components') {
         if (isCodeKind(kind)) {
           const { runId } = await createExportForDs({
@@ -94,11 +83,8 @@ export function useHandoffRun({
             brief: coords.brief?.trim() || undefined,
             codingAgent: agentRoute.codingAgentName,
           });
-          // Same serve-then-go ordering as the single-component path: a handoff
-          // to this Mac ends by writing into the user's own working tree, so the
-          // daemon must be at the relay before the worker dials in. Gated on the
-          // destination, since a pull request from the same folder-served design
-          // system has no reason to put the daemon into apply mode.
+          // Start local apply mode before the worker dials the relay. Only
+          // needed when writing locally, not when opening a PR.
           if (writesLocally && folderDesignSystemId && canImportFolder()) {
             try {
               const outcome = await startComponentApply({
@@ -117,14 +103,9 @@ export function useHandoffRun({
                 }
               }
             } catch {
-              /* Non-fatal: the run page reports and offers a retry. */
+              /* Non-fatal: the run page reports errors and offers a retry. */
             }
           }
-          // A second, destination-agnostic name, deliberately. "A component
-          // edit was handed off" is one user action that lands in two different
-          // run tables depending on the destination, so counting it needs a
-          // name that spans both. Otherwise every question about the loop's
-          // conversion is a union of two goals.
           if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'export');
           navigate({ to: '/w/$workspaceId/export/$runId', params: { workspaceId, runId } });
           return;
@@ -147,8 +128,7 @@ export function useHandoffRun({
         return;
       }
 
-      // Past the `components` branch, every path needs a source project. The
-      // casts below would otherwise let `undefined` through as an id.
+      // Remaining paths require a source project.
       if (!projectId) {
         handleError(
           new Error('No project to hand off.'),
@@ -158,9 +138,9 @@ export function useHandoffRun({
       }
 
       if (isCodeKind(kind)) {
-        // `single` is validated server-side as exactly one state id; a
-        // multi-frame scope rides `feature` + selectedStateIds, which the worker
-        // filters the design down to (export/processRun.ts `applyDesignFilter`).
+        // `single` requires one state ID server-side; multi-frame scopes use
+        // `feature` + `selectedStateIds` (filtered by `applyDesignFilter` in
+        // `export/processRun.ts`).
         const single = scope.kind === 'states' && scope.ids.length === 1;
         const { runId } = await createExport({
           workspaceId,
@@ -177,14 +157,9 @@ export function useHandoffRun({
           brief: coords.brief?.trim() || undefined,
           codingAgent: agentRoute.codingAgentName,
         });
-        // Issue #244: a handoff to this Mac ends by writing into the user's own
-        // working tree, so the daemon has to be at the relay before the worker
-        // dials in, the same serve-then-go ordering the inline half uses.
-        //
-        // Started here, at creation, rather than when the run reaches its apply
-        // phase: the run connects twice (materialize, then apply), one
-        // apply-mode session serves both, and reacting to the phase later would
-        // be a race against the worker's pairing window.
+        // Start local apply mode at run creation so the daemon is already
+        // connected to the relay before the worker connects (materialize and
+        // apply share one session; waiting for apply would race pairing).
         if (writesLocally && folderDesignSystemId && canImportFolder()) {
           try {
             const outcome = await startComponentApply({
@@ -203,8 +178,7 @@ export function useHandoffRun({
               }
             }
           } catch {
-            // Non-fatal: the run page reports a connection failure and offers a
-            // retry, which is a better place to recover than here.
+            // Non-fatal: the run page reports connection failures and offers a retry.
           }
         }
         if (agentRoute.codingAgentName) await agentRoute.startAgent(runId, 'export');
@@ -212,8 +186,7 @@ export function useHandoffRun({
         return;
       }
 
-      // Plans. `scopeConflict` bars a multi-frame scope in the modal, so a
-      // `states` scope here is exactly one frame.
+      // Multi-frame scopes are blocked in the modal for plans, so `states` here has length 1.
       const { runId } = await createProposal({
         workspaceId,
         sourceProjectId: projectId as Id<'projects'>,
@@ -240,13 +213,10 @@ export function useHandoffRun({
   return { run, submitting, error, clearError, agentRoute };
 }
 
-// -- Coordinate shaping (issue #207) -----------------------------------------
-// Two create-mutation shapes to feed from one set of modal coords: `exportRuns`
-// takes a flat `targetRepo` plus an optional `gitSource`, while `proposalRuns`
-// takes a `repoSource` union. Kept here, together, so the mapping is one thing
-// to read rather than four inline ternaries that could disagree.
+// Map modal coordinates to the two mutation shapes: `exportRuns` takes
+// `targetRepo` + optional `gitSource`, while `proposalRuns` takes `repoSource`.
 
-/** What goes in `targetRepo`: a real spec on GitHub, a display string otherwise. */
+/** GitHub repo spec, or host/path display string for other git hosts. */
 function repoDisplay(coords: HandoffCoords): string {
   return coords.gitSource
     ? `${coords.gitSource.host}/${coords.gitSource.repoPath}`

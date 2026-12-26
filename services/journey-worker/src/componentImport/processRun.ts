@@ -1,11 +1,9 @@
-// Component-import run processor (inline half): re-expresses one design-system
-// component's source as editable canvas frames in a pending-edit project, using
-// the shared `runAgent` + `ProjectMutator` + render-check loop.
+// Component-import run processor: converts a design-system component's source
+// into editable canvas frames using `runAgent`, `ProjectMutator`, and render check.
 //
-// Source resolution (`FileSource` seam) is the only place repo kinds diverge:
-// - `github` → shallow clone → `LocalFsSource`
-// - `folder` → relay socket  → `RemoteSocketSource` (reads only; render check
-//   mounts against the already-published bundle without compiling the repo).
+// Repo kinds diverge only at `FileSource`:
+// - `github`: shallow clone -> `LocalFsSource`
+// - `folder`: local folder or relay socket (`RemoteSocketSource`)
 
 import type { Id } from '../../../../backend/_generated/dataModel.js';
 import {
@@ -46,10 +44,8 @@ import {
 } from './prompts.js';
 import { fetchRunKey } from '../runKey.js';
 
-// Supporting files worth handing the agent alongside the component itself: a
-// co-located stylesheet, the theme it reads tokens from, its stories. Bounded
-// hard: every one is a round-trip on the folder arm, and the prompt already
-// caps what reaches the model.
+// Co-located stylesheets/stories handed to the agent alongside the component.
+// Capped because each read is a round-trip over the folder relay.
 const MAX_SUPPORTING_FILES = 3;
 const SUPPORTING_SUFFIXES = ['.css', '.scss', '.module.css', '.stories.tsx', '.stories.jsx'];
 
@@ -58,10 +54,8 @@ export async function processComponentImportRun(
   serviceToken: string,
   workerName: string,
   run: ClaimedComponentImportRun,
-  // Passed in rather than read from a module-level config, matching the DS
-  // processors: `loadConfig()` throws on missing env, so importing it at module
-  // scope would make this file unloadable in any context without a full worker
-  // environment. Null means folder-served runs are unsupported on this worker.
+  // Passed in instead of importing loadConfig() at module scope so this file
+  // can be imported without full worker env. Null disables folder-served runs.
   folderRelayUrl: string | null,
 ): Promise<void> {
   const client = makeRunSurfaceClient(base, base.api.componentImports);
@@ -75,7 +69,7 @@ export async function processComponentImportRun(
     refinement: !!run.projectId,
   });
 
-  // Seed past prior turns so a refinement re-claim doesn't collide.
+  // Seed past prior turns on refinement re-claims.
   try {
     const prior = await client.listTurnsForRun(serviceToken, runId);
     if (prior.length > 0) {
@@ -97,7 +91,6 @@ export async function processComponentImportRun(
     return;
   }
 
-  // The run owner's own Anthropic key, or else the server's shared key.
   const { apiKey: runApiKey } = await fetchRunKey(base, serviceToken, run._id);
 
   // -- Load DS scope ----------------------------------------------------------
@@ -122,16 +115,14 @@ export async function processComponentImportRun(
     return;
   }
 
-  // -- Resolve the file source (github clone | folder relay) -------------------
+  // -- Resolve file source ----------------------------------------------------
   let source: FileSource;
   let cleanupSource: () => Promise<void> = async () => undefined;
-  // The folder the source is rooted at, relative to the repository root.
-  // Empty unless the source is a clone of a repository whose manifest sits
-  // in a sub-folder (`repo.path`).
+  // Repo-relative folder root when the manifest lives in a monorepo subdirectory.
   let sourceFolder = '';
   try {
     const resolved = await resolveSource(base, client, serviceToken, run, runId, turnIndex, folderRelayUrl, manifestPath);
-    if (!resolved) return; // resolveSource already failed the run
+    if (!resolved) return;
     source = resolved.source;
     cleanupSource = resolved.cleanup;
     sourceFolder = resolved.folder;
@@ -143,19 +134,16 @@ export async function processComponentImportRun(
 
   const mutator = new ProjectMutator(client, serviceToken, runId, runSurfaceMutatorApi(base.api.componentImports));
   try {
-    // A cancel that came during a step that does not watch for one, such as
-    // a folder connection, ends the run here.
     if (await cancelRequested(client, serviceToken, runId)) {
       await endCancelled(client, serviceToken, runId, turnIndex);
       return;
     }
 
-    // -- Locate + read the component's real source ----------------------------
+    // -- Locate component source ----------------------------------------------
     await client.updateRun(serviceToken, runId, {
       status: 'building',
       currentPhase: 'locating_component',
     });
-    // Recorded so a run cancelled from here on shows which step it reached.
     await client.appendTurn(serviceToken, runId, {
       turnIndex: turnIndex.next++,
       role: 'system',
@@ -172,22 +160,15 @@ export async function processComponentImportRun(
         }. It may come from an npm package. No files in your repository were changed.`);
       return;
     }
-    // `located.path` is relative to the source. The run and the project
-    // record the path from the repository root, which the export agent and
-    // the pull request use.
+    // Record path relative to the repo root for the export agent and PR.
     const repoSourcePath = sourceFolder ? `${sourceFolder}/${located.path}` : located.path;
     log.info('component source located', {
       runId: run._id, path: repoSourcePath, via: located.via, chars: located.source.length,
     });
 
-    // Persist before the agent runs. `baseSource` is the "before" the export
-    // agent reads to see the frames as a change rather than a fresh design, so
-    // it must be recorded as a fact about the repo, not reconstructed later
-    // from whatever the model happened to say it read.
-    // `componentSourcePath`/`baseSource` are accepted by
-    // `componentImports.update` but absent from the shared `RunPatch` type,
-    // which is journeyImports' shape, the same boundary cast trace makes for
-    // `captureTitle`.
+    // Persist baseSource before the agent runs so export can diff against the
+    // original repo file. componentImports.update accepts componentSourcePath
+    // and baseSource, which are not on the shared journeyImports RunPatch type.
     await client.updateRun(serviceToken, runId, {
       componentSourcePath: repoSourcePath,
       baseSource: located.source,
@@ -204,13 +185,12 @@ export async function processComponentImportRun(
 
     const supporting = await readSupportingFiles(source, located.path);
 
-    // On the folder arm every read is a round-trip, so the search can be slow.
     if (await cancelRequested(client, serviceToken, runId)) {
       await endCancelled(client, serviceToken, runId, turnIndex);
       return;
     }
 
-    // -- Mint the project ------------------------------------------------------
+    // -- Mint project ---------------------------------------------------------
     let projectId: string;
     try {
       if (run.projectId) {
@@ -218,8 +198,7 @@ export async function processComponentImportRun(
         await mutator.attachExistingProject(run.projectId as any);
         projectId = run.projectId;
       } else {
-        // Shared with `statecraft component edit` so locally-minted and
-        // worker-minted component projects have the same metadata shape.
+        // Matches metadata shape minted by `statecraft component edit`.
         projectId = await mutator.init(
           componentProjectMeta({
             componentName: run.componentName,
@@ -251,7 +230,7 @@ export async function processComponentImportRun(
       return;
     }
 
-    // -- Run the inline agent --------------------------------------------------
+    // -- Run inline agent -----------------------------------------------------
     const tokenTable = formatTokenTable(dsTokens);
     const systemPrompt = buildComponentInlineSystemPrompt({
       componentName: run.componentName,
@@ -268,7 +247,6 @@ export async function processComponentImportRun(
     });
 
     await client.updateRun(serviceToken, runId, { currentPhase: 'inlining' });
-    // The frames before the agent runs, to tell whether it built anything.
     const statesBefore = JSON.stringify(parseMutatorBody(mutator).states);
     const result = await runAgent({
       anthropicApiKey: runApiKey,
@@ -297,18 +275,14 @@ export async function processComponentImportRun(
     });
 
     // -- Render check ----------------------------------------------------------
-    // Mounts each frame against the published bundle to catch runtime errors
-    // (e.g. unresolvable `styled`/`cva`/`clsx` refs) that pass static checks.
+    // Mount each frame against the published bundle to catch runtime errors.
     const render =
       !result.cancelled && parsedDs?.bundleJsUrl
         ? await renderCheck(client, serviceToken, runId, turnIndex, parsedDs, mutator)
         : null;
-    // A cancel that landed after the agent loop, during the render check, ends
-    // the run as cancelled rather than ready.
     const writeFrameCount = () => mutator.flushBody();
     if (!result.cancelled && (await endIfCancelled(client, serviceToken, runId, turnIndex, writeFrameCount))) return;
-    // The run page counts frames from the project row. Written before the
-    // run ends, so "Cancelled" and "Partly built" give the real count.
+    // Flush project row before ending so the run page shows the final frame count.
     await writeFrameCount();
 
     const outcome = componentImportOutcome({
@@ -330,34 +304,25 @@ export async function processComponentImportRun(
     }
     await client.updateRun(serviceToken, runId, { status: 'idle', currentPhase: outcome.phase });
   } catch (err) {
-    // A cancel that landed between the checks above makes the next status
-    // write fail with a `cancel-state-transition` CONFLICT. End the run as
-    // cancelled rather than show that error.
+    // A cancel landing between checks triggers a cancel-state-transition CONFLICT.
     if (isCancelStateError(err)) {
       await endCancelled(client, serviceToken, runId, turnIndex, () => mutator.flushBody());
       return;
     }
-    // `agent_stopped` tells the run page the coding agent stopped, so the
-    // next step is a new run rather than a fix.
-    // The coding agent's message already says what stopped, such as
-    // "Claude Code stopped: …", so it is shown as it is.
+    // LocalAgentStoppedError already carries a user-facing message.
     const stopped = err instanceof LocalAgentStoppedError;
     const message = err instanceof Error ? err.message : String(err);
     await fail(client, serviceToken, runId, turnIndex, stopped ? 'agent_stopped' : 'inline_failed',
       stopped ? message : `Statecraft could not build the frames: ${message}`);
   } finally {
-    // The run page counts frames from the project row, which only this
-    // write updates. Without it, a run cancelled after the agent built
-    // frames says it built none.
+    // Ensure the project row reflects any frames built before cancellation or error.
     await mutator.flushBody();
     mutator.destroy();
     await cleanupSource().catch(() => undefined);
   }
 }
 
-// -----------------------------------------------------------------------------
-// Source resolution: the one place the two repo kinds differ
-// -----------------------------------------------------------------------------
+// -- Source resolution --------------------------------------------------------
 
 async function resolveSource(
   base: BackendClientWrapper,
@@ -369,7 +334,7 @@ async function resolveSource(
   folderRelayUrl: string | null,
   manifestPath: string | null,
 ): Promise<{ source: FileSource; cleanup: () => Promise<void>; folder: string } | null> {
-  // Local mode: read the recorded folder directly. See `localFolder.ts`.
+  // Local mode: read the recorded folder directly (see localFolder.ts).
   const localFolder = run.repoSource.kind === 'folder' ? localFolderPathFor(run) : null;
   if (localFolder) {
     try {
@@ -390,8 +355,7 @@ async function resolveSource(
     }
   }
   if (run.repoSource.kind === 'folder') {
-    // Files live on the user's machine; read them over the run-scoped relay
-    // socket with the daemon enforcing path confinement.
+    // Folder served from the user's machine over the run-scoped relay socket.
     if (folderPathNotRecorded(run)) {
       await fail(client, serviceToken, runId, turnIndex, 'folder_path_not_recorded', FOLDER_PATH_NOT_RECORDED_MESSAGE);
       return null;
@@ -425,7 +389,7 @@ async function resolveSource(
     }
   }
 
-  // Clonable remote (GitHub or any HTTPS git host).
+  // Remote git repository.
   const target = cloneTargetFor(toRepoRef(run.repoSource));
   if (!target) {
     await fail(client, serviceToken, runId, turnIndex, 'invalid_repo',
@@ -444,8 +408,7 @@ async function resolveSource(
       `Couldn't get access to ${target.host}/${target.repoPath}: ${String(err)}`);
     return null;
   }
-  // A large repository takes a minute or more to clone. A cancel stops git
-  // straight away rather than after the clone.
+  // Poll for cancel so git aborts immediately on long clones.
   const cancelWatch = watchForCancel(client, serviceToken, runId);
   try {
     const cloned = await shallowCloneRepo({
@@ -463,9 +426,7 @@ async function resolveSource(
         content: note,
       });
     }
-    // A monorepo's design system lives in a sub-folder: the manifest's
-    // `repo.path`. Read from there, so the component search and the agent's
-    // listings start in the design system rather than the repository root.
+    // Root the FileSource at the manifest's repo.path subdirectory for monorepos.
     let folder: { rel: string; abs: string };
     try {
       folder = await manifestFolderIn(cloned.repoRoot, manifestPath);
@@ -489,11 +450,7 @@ async function resolveSource(
   }
 }
 
-/**
- * Co-located files worth showing the agent: a stylesheet next to the component,
- * or its stories (a hand-written list of the variants worth a frame).
- * Best-effort, since a miss costs fidelity rather than the run.
- */
+/** Best-effort read of co-located stylesheets and stories. */
 async function readSupportingFiles(
   source: FileSource,
   componentPath: string,
@@ -507,15 +464,13 @@ async function readSupportingFiles(
       const text = await source.readRaw(cand);
       if (text) out.push({ path: cand, contents: text });
     } catch {
-      // ignore — supporting files are optional
+      // optional
     }
   }
   return out;
 }
 
-// -----------------------------------------------------------------------------
-// Shared helpers (same shape as trace/processRun.ts)
-// -----------------------------------------------------------------------------
+// -- Helpers ------------------------------------------------------------------
 
 function parseMutatorBody(mutator: ProjectMutator): {
   states: Array<{ id: string; name: string; code: string }>;
@@ -574,8 +529,7 @@ async function fail(
   phase: string,
   message: string,
 ): Promise<void> {
-  // A step that fails after the user cancelled ends the run as cancelled. The
-  // user asked for the run to stop, so the error is not news to them.
+  // Prefer cancelled over failed if the user already requested cancellation.
   if (await cancelRequested(client, serviceToken, runId)) {
     await endCancelled(client, serviceToken, runId, turnIndex);
     return;

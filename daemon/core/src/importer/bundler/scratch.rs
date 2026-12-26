@@ -3,20 +3,15 @@
 
 use super::*;
 
-/// Snapshot of the working tree before an install or build so any files
-/// written into the repo can be reported afterwards.
-///
-/// Uses `git status --porcelain` rather than a fixed filename list because
-/// package managers and plugins can touch arbitrary files. Reports rather than
-/// restores: legitimate `postinstall` scripts (`install.runInstallScripts`)
-/// may intentionally generate into the tree.
+/// Snapshot of the working tree before an install or build to detect files
+/// written into the repo. Reports paths without reverting them, since
+/// `postinstall` scripts (`install.runInstallScripts`) may legitimately write
+/// into the tree.
 pub(crate) struct RepoWriteProbe {
     repo_root: PathBuf,
-    /// `None` when this is not a git checkout, or `git` is not on PATH. Both
-    /// are ordinary and both mean the probe stays quiet.
+    /// `None` when outside a git checkout or `git` is unavailable.
     before: Option<std::collections::BTreeSet<String>>,
-    /// When the probe started. A file changed after this was written while
-    /// the probe ran.
+    /// Probe start time; files modified at or after this are reported.
     started: std::time::SystemTime,
 }
 
@@ -54,11 +49,9 @@ impl RepoWriteProbe {
     }
 }
 
-/// At most this many files are looked at when listing what a build wrote,
-/// so a very large checkout cannot slow every build down.
+/// Cap on files scanned when listing build writes, to bound runtime on large repos.
 pub(super) const REPO_WALK_MAX_FILES: usize = 200_000;
 
-/// The top folder of the git checkout that holds `dir`.
 pub(super) fn git_top_level(dir: &Path) -> Option<PathBuf> {
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -110,18 +103,14 @@ pub(super) fn files_changed_since(root: &Path, since: std::time::SystemTime) -> 
     out
 }
 
-/// At most this many paths in one warning message. Enough to name the fault
-/// without pasting a monorepo's whole `.yarn/cache`.
+/// Maximum paths included in a repo-write warning.
 pub(super) const REPO_WRITE_REPORT_MAX: usize = 10;
 
-/// Every path `git status --porcelain` calls dirty, tracked or not.
+/// Every path `git status --porcelain` reports as dirty, excluding `node_modules/`.
 ///
-/// `-z` because a path with a space or a quote in it is otherwise re-encoded by
-/// git and would not compare equal between the two calls.
-///
-/// `node_modules` is excluded: it is the one thing an install is *supposed* to
-/// write, and a repo that does not gitignore it would otherwise be told off on
-/// its first build for the install working.
+/// Uses `-z` so paths with spaces or quotes are not C-escaped and compare equal
+/// across snapshots. `node_modules` is excluded because installs are expected
+/// to populate it even when unignored.
 pub(super) fn git_dirty_paths(repo_root: &Path) -> Option<std::collections::BTreeSet<String>> {
     let out = std::process::Command::new("git")
         .arg("-C")
@@ -150,7 +139,7 @@ pub(super) fn parse_git_status_z(stdout: &str) -> std::collections::BTreeSet<Str
             continue;
         };
         if status.bytes().any(|b| b == b'R' || b == b'C') {
-            entries.next(); // the source path, in its own record
+            entries.next(); // skip rename/copy source path
         }
         if path == "node_modules/" || path.starts_with("node_modules/") {
             continue;
@@ -160,9 +149,8 @@ pub(super) fn parse_git_status_z(stdout: &str) -> std::collections::BTreeSet<Str
     out
 }
 
-/// The `XY` status and the path out of one `-z` status entry, or `None` if this
-/// record is not an entry. Uses `get` rather than a slice so a path whose
-/// fourth byte is mid-codepoint cannot panic.
+/// Split one `-z` status entry (`XY <path>`) into `(status, path)`.
+/// Uses `.get()` to avoid panicking on multi-byte UTF-8 boundaries.
 pub(super) fn git_status_entry(entry: &str) -> Option<(&str, &str)> {
     let bytes = entry.as_bytes();
     if bytes.len() <= 3 || bytes[2] != b' ' {
@@ -171,9 +159,7 @@ pub(super) fn git_status_entry(entry: &str) -> Option<(&str, &str)> {
     Some((entry.get(..2)?, entry.get(3..)?))
 }
 
-/// Report the files the install wrote into the repo, if any.
-/// The paths in a repo-write warning: at most `REPO_WRITE_REPORT_MAX`, then a
-/// count of the rest.
+/// Format up to `REPO_WRITE_REPORT_MAX` paths, followed by a `+<n> more` suffix.
 pub(super) fn repo_write_list(paths: &[String]) -> String {
     let named: Vec<String> = paths.iter().take(REPO_WRITE_REPORT_MAX).cloned().collect();
     let more = paths.len().saturating_sub(named.len());
@@ -266,29 +252,18 @@ pub(super) fn repo_write_warning(probe: &RepoWriteProbe) -> Option<BuildWarning>
     ))
 }
 
-/// Extract the actionable lines from a captured Vite build log so they
-/// can be inlined into `ImportError::detail`. Strategy:
-///   1. Strip ANSI escape codes (Vite emits coloured output, which makes
-///      `_status.md` ugly and harder to grep).
-///   2. Walk lines until we hit the first error marker
-///      (`error`, `Error`, `failed`, `✗`, `x Build`).
-///   3. Collect that line + the next ~25 lines as context, dropping
-///      stack-frame lines (`    at fn (file:///…)`) which are very long
-///      and rarely useful.
-///   4. Cap total length at 2 KiB so a runaway log can't blow up the
-///      Backend `DesignSystemStatus` row or the on-disk `_status.md`.
+/// Extract actionable error lines from a Vite build log for `ImportError::detail`.
 ///
-/// Returns an empty string when nothing matches — the caller then prints
-/// only the exit code, which is the previous behaviour.
+/// Strips ANSI SGR codes, starts at the first error marker, collects up to 25
+/// lines (dropping V8 stack frames), and caps output at 2 KiB. Returns an empty
+/// string when no error marker is found.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn extract_error_excerpt(log: &str) -> String {
     extract_error_excerpt_capped(log, 25, 2048)
 }
 
-/// Last `n` lines of `s`, for the unclassified fallback, where any text at
-/// all is more useful than a bare exit code.
-/// The useful part of a failed build's log: the error lines if any, else the
-/// last 40 lines.
+/// Return the error excerpt from a failed build log, or the last 40 lines if
+/// no error marker matched.
 pub(in crate::importer) fn error_excerpt(log: &str) -> String {
     let e = extract_error_excerpt_capped(log, 60, 8192);
     if e.is_empty() {
@@ -304,15 +279,8 @@ pub(super) fn tail_lines(s: &str, n: usize) -> String {
     lines[start..].join("\n").trim().to_string()
 }
 
-/// As [`extract_error_excerpt`], with the caps supplied. A classified error
-/// wants the tight default; the unclassified fallback wants more, because
-/// there the excerpt is the entire message rather than a supplement to a
-/// hand-written diagnosis.
+/// Extract an error excerpt capped by `max_lines` and `max_bytes`.
 pub(super) fn extract_error_excerpt_capped(log: &str, max_lines: usize, max_bytes: usize) -> String {
-
-    // Cheap ANSI-strip: drop `\x1b[…m` runs. Vite/Rollup only use the
-    // colour SGR family so this catches everything we care about
-    // without pulling in a regex crate.
     let stripped: String = strip_ansi(log);
 
     fn is_error_line(line: &str) -> bool {
@@ -339,8 +307,7 @@ pub(super) fn extract_error_excerpt_capped(log: &str, max_lines: usize, max_byte
             out.push_str("(log truncated — see full log file referenced below)\n");
             break;
         }
-        // Drop V8 stack frames — they balloon the message without
-        // explaining what broke.
+        // Drop V8 stack frames.
         let trimmed = line.trim_start();
         if trimmed.starts_with("at ")
             && (trimmed.contains("(file://") || trimmed.contains("(node:"))
@@ -358,17 +325,14 @@ pub(super) fn extract_error_excerpt_capped(log: &str, max_lines: usize, max_byte
     out.trim_end().to_string()
 }
 
-/// Drop ANSI Select Graphic Rendition (SGR) escape sequences — `\x1b[…m`.
-/// Cheap state machine, no regex. Keeps every other byte verbatim.
+/// Strip ANSI SGR escape sequences (`\x1b[...m`).
 pub(super) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
-            // Skip until the SGR terminator `m` (or any other final byte
-            // 0x40..=0x7e — be liberal so a malformed sequence doesn't
-            // eat the rest of the log).
+            // Skip until the SGR final byte (0x40..=0x7e) so malformed sequences do not consume the rest of the log.
             i += 2;
             while i < bytes.len() {
                 let b = bytes[i];
@@ -379,8 +343,6 @@ pub(super) fn strip_ansi(input: &str) -> String {
             }
             continue;
         }
-        // UTF-8 safe byte-by-byte append: out is built char-by-char via
-        // chars() instead of pushing raw bytes to avoid splitting code points.
         out.push(input[i..].chars().next().unwrap_or('\0'));
         i += input[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
     }
@@ -538,7 +500,6 @@ pub fn move_live_build_out_of_repo(scratch: &Path) -> PathBuf {
 }
 
 pub(in crate::importer) fn move_build_files(scratch: &Path, kept: &Path) {
-    // A build that stopped before it made its folder has nothing to keep.
     if !scratch.is_dir() {
         remove_empty_scratch(scratch);
         return;
@@ -559,13 +520,13 @@ pub(in crate::importer) fn move_build_files(scratch: &Path, kept: &Path) {
     for name in KEPT_BUILD_FILES.iter().copied().chain(logs.iter().map(String::as_str)) {
         let from = scratch.join(name);
         let to = kept.join(name);
-        // An old copy goes, so a build that wrote no record leaves none.
+        // Remove any stale copy from a previous build.
         remove_path(&to);
         if from.symlink_metadata().is_err() {
             continue;
         }
         if fs::rename(&from, &to).is_err() {
-            // A repo on another disk cannot be renamed into the home folder.
+            // Fall back to copy across filesystems (EXDEV).
             if let Err(e) = copy_path(&from, &to) {
                 tracing::warn!("[bundler] could not keep {}: {e}", from.display());
             }

@@ -8,34 +8,15 @@ import { useGitlabConnect } from '../git/useGitlabConnect';
 import { IntegrationRow, GitLabGlyph, GitServerGlyph } from './integrationRows';
 import { Button, Callout, Card, Checkbox, Field, Input, Row, SettingsSection, Stack, Text } from '../../ui';
 
-// Account → Integrations → git hosts other than GitHub (issue #207). Credentials
-// for gitlab.com, self-hosted GitLab, Gitea, Bitbucket.
-//
-// Split into two sections that both sit below "GitHub access":
-//   • `GitlabSection` — GitLab, promoted to its own first-class section that
-//     reads parallel to GitHub (heading, connected rows, a primary "Connect
-//     GitLab" OAuth action) plus a token form for self-hosted GitLab.
-//   • `GitHostsSection` — the catch-all "Other git hosts": Gitea, Bitbucket, or
-//     any other git server, connected with a pasted token.
-//
-// Kept separate from "GitHub access" because they are not the same kind of
-// thing. A GitHub App install grants Statecraft short-lived, per-repo access
-// that you manage on GitHub and can revoke there. A token pasted here is a
-// long-lived credential you are handing over, and the UI says so.
-//
-// Presentation follows the Profile page's "Connected accounts" list via the
-// shared `IntegrationRow`: hairline-divided rows with right-aligned actions
-// rather than filled cards. See `./integrationRows`.
+// Account -> Integrations sections for non-GitHub git hosts (GitLab, Gitea,
+// Bitbucket, etc.):
+// - `GitlabSection`: GitLab OAuth (for `GITLAB_URL`) and PAT form.
+// - `GitHostsSection`: generic HTTPS git servers via PAT.
 
-// GitLab, promoted to its own section (parallel to "GitHub access"): sign in
-// with GitLab for the server's GitLab (`GITLAB_URL`, gitlab.com by default), or
-// paste a token for any other instance.
-// Connected GitLab credentials are listed here however they were added.
 export function GitlabSection() {
   const connections = useQuery(api.gitConnections.listConnections, {});
   const gitlabConnections = connections?.filter((c) => c.provider === 'gitlab') ?? [];
-  // Sign in with GitLab needs an OAuth app on this server. Without one, the
-  // token form is the only way to connect.
+  // OAuth sign-in is only shown when this server has a GitLab OAuth app configured.
   const options = useQuery(api.gitConnections.getGitlabConnectOptions, {});
 
   return (
@@ -51,8 +32,6 @@ export function GitlabSection() {
   );
 }
 
-// The catch-all, sitting below GitLab: Gitea, Bitbucket, or any other git
-// server reachable over HTTPS, connected with a pasted token.
 export function GitHostsSection() {
   const connections = useQuery(api.gitConnections.listConnections, {});
   const genericConnections = connections?.filter((c) => c.provider === 'generic') ?? [];
@@ -72,12 +51,8 @@ export function GitHostsSection() {
   );
 }
 
-// These hosts are read-only, which is easy to get wrong and expensive to
-// discover mid-run. Statecraft can clone from Bitbucket, Gitea or a self-hosted
-// server, either to import from it or to ground a plan in its code, but it
-// cannot write back. Opening a pull or merge request, or reviewing one, needs
-// that host's REST API, and only GitHub and GitLab have one we build against.
-// Stated up front, above where you connect the host.
+// Generic hosts are read-only (cloning, imports, plans); PR/MR creation
+// requires a host REST API (currently GitHub or GitLab).
 function ReadOnlyNote() {
   return (
     <Callout
@@ -96,10 +71,7 @@ function ReadOnlyNote() {
   );
 }
 
-// The server's GitLab only (`GITLAB_URL`). Other GitLab servers, Gitea and
-// Bitbucket have no OAuth app registered with us, so they go through the token
-// form below. That is why this row names the host it covers rather than
-// presenting itself as the way in.
+// OAuth sign-in only covers the server's configured `GITLAB_URL`.
 function GitlabConnectRow({ host, divider }: { host: string; divider?: boolean }) {
   const { connect, busy, error, clearError } = useGitlabConnect();
 
@@ -146,9 +118,7 @@ function ConnectedHostCard({
     error: connectError,
     clearError: clearConnectError,
   } = useGitlabConnect();
-  // Sign in with GitLab only covers the server's GitLab, and only when this
-  // server has a GitLab OAuth app. Any other GitLab connection is a token,
-  // which the user replaces by hand.
+  // OAuth actions only apply when this connection targets the server's configured GitLab host.
   const gitlabOptions = useQuery(api.gitConnections.getGitlabConnectOptions, {});
   const canUseOAuth =
     connection.provider === 'gitlab' &&
@@ -175,18 +145,12 @@ function ConnectedHostCard({
     }
   };
 
-  // What this credential actually covers. A repo-scoped token that says only
-  // "gitlab.com" would be a quietly misleading row the first time someone
-  // wonders why a second project on the same host can't be imported.
   const scopeLabel =
     connection.scopeKind === 'repo' && connection.repoPath
       ? `Only ${connection.repoPath}`
       : 'All repositories you can reach';
 
-  // Said only when we read the token's permissions back off GitLab. A
-  // fine-grained token can be read-only, and claiming otherwise would move the
-  // discovery to the middle of a merge-request run. When introspection failed
-  // we say nothing rather than repeat an assumption.
+  // Only shown when token permissions were introspected from GitLab.
   const capabilityLabel = connection.grantedPermissions?.length
     ? connection.grantedPermissions.some((p) => p.startsWith('create_'))
       ? 'Read and write'
@@ -215,9 +179,7 @@ function ConnectedHostCard({
       }
       actions={
         <>
-          {/* A revoked or rotated-out grant is the only case where the tier the
-              user already chose is the one to ask for again — re-consenting to
-              `read` a write connection would silently withdraw merge requests. */}
+          {/* Reconnect preserves the existing scope so a write grant isn't downgraded to read. */}
           {canUseOAuth && connection.requiresReconnect ? (
             <Button
               variant="primary"
@@ -254,9 +216,6 @@ function ConnectedHostCard({
   );
 }
 
-// The provider is fixed by which section renders the form: `GitlabSection`
-// passes 'gitlab' (self-hosted GitLab) and `GitHostsSection` passes 'generic'
-// (Gitea, Bitbucket, …), so the form never has to guess the host type.
 function AddHostForm({ provider, divider }: { provider: 'gitlab' | 'generic'; divider?: boolean }) {
   const addPatConnection = useAction(api.gitConnections.addPatConnection);
   const [host, setHost] = useState('');
@@ -265,9 +224,6 @@ function AddHostForm({ provider, divider }: { provider: 'gitlab' | 'generic'; di
   const [tokenUsername, setTokenUsername] = useState('');
   const [repoScoped, setRepoScoped] = useState(false);
   const [busy, setBusy] = useState(false);
-  // The form is a lot of fields for what is usually a secondary path (GitLab has
-  // OAuth; most hosts are GitHub), so it stays folded behind a disclosure until
-  // asked for. Opens on click, folds again on a successful connect or Cancel.
   const [open, setOpen] = useState(false);
   const { error, handleError, clearError } = useErrorState();
 
@@ -315,8 +271,6 @@ function AddHostForm({ provider, divider }: { provider: 'gitlab' | 'generic'; di
 
   const title = provider === 'gitlab' ? 'GitLab access token' : 'Connect a host';
 
-  // Folded: just a row with a button that opens the form, rather than a page
-  // full of inputs no one asked to see yet.
   if (!open) {
     const desc =
       provider === 'gitlab'
@@ -439,14 +393,8 @@ function AddHostForm({ provider, divider }: { provider: 'gitlab' | 'generic'; di
   );
 }
 
-// The permission list, spelled out, because it cannot be worked out by clicking
-// around. GitLab's token screen shows a searchable list of a few hundred
-// permissions with no indication which ones any given tool wants, and getting
-// this wrong presents as a run that fails several minutes in.
-//
-// Labelled the way GitLab's own screen labels them ("Resource: Action") rather
-// than as the wire names, so they can be found by typing them into its filter
-// box.
+// Labelled with GitLab's UI names ("Resource: Action") rather than wire names
+// so users can search for them in GitLab's token permission filter.
 const GITLAB_PERMISSION_GROUPS: Array<{ what: string; perms: string }> = [
   {
     what: 'Import journeys and design systems, and ground plans in the code',

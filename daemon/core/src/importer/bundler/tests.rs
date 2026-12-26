@@ -1121,8 +1121,7 @@ mod tests {
 
     #[test]
     fn a_safelist_only_unocss_block_does_not_wire_a_second_plugin() {
-        // A `safelist:`-only block feeds an author's `UnoCSS(...)` in
-        // `pluginsSource:` rather than adding a second plugin.
+        // A `safelist:`-only block feeds `pluginsSource:` without wiring a second plugin.
         let safelist_only = UnocssBuildSpec {
             config: None,
             globals_css: vec![],
@@ -2228,9 +2227,7 @@ mod tests {
         write(r#"{"sideEffects": false}"#);
         assert!(package_permits_dropping(dir.path()));
 
-        // `mondaycom/vibe`: the list is accurate about its stylesheets and
-        // still wrong, because the module that was dropped is a `.ts` file
-        // whose only statement is a CSS import.
+        // CSS-only globs leave `.ts` files droppable even if they import CSS.
         write(r#"{"sideEffects": ["*.scss", "*.css"]}"#);
         assert!(package_permits_dropping(dir.path()));
 
@@ -3044,8 +3041,7 @@ mod tests {
             config.contains("/tmp/repo/src/styles/common-imports.scss"),
             "got {config}"
         );
-        // Emit `@use … as *` rather than raw concatenation so relative imports
-        // work and consuming files can still write their own `@use` lines.
+        // Emit `@use ... as *` so relative imports work and consuming files can have their own `@use`.
         assert!(config.contains("@use"), "got {config}");
         assert!(!config.contains("@import"), "got {config}");
     }
@@ -3074,16 +3070,13 @@ mod tests {
             None,
             None, &Default::default(),
         );
-        // All three, in the order the manifest declared. That order decides
-        // the emitted CSS order and which `as *` member wins a name collision.
+        // Preserve manifest order (controls CSS order and `as *` collision precedence).
         let functions = config.find("_functions.scss").expect("functions imported");
         let mixins = config.find("_mixins.scss").expect("mixins imported");
         let breakpoints = config.find("_breakpoints.scss").expect("breakpoints imported");
         assert!(functions < mixins && mixins < breakpoints, "got {config}");
         assert_eq!(config.matches("@use").count(), 3, "got {config}");
-        // Both spellings: the scratch's Vite 5.4 + sass-embedded defaults to
-        // the legacy API (`includePaths`) while `modern-compiler` uses
-        // `loadPaths`. Emitting both is correct under either.
+        // Emit both `loadPaths` (modern API) and `includePaths` (legacy API).
         assert!(config.contains("loadPaths: [\"/tmp/repo/src/styles\"]"), "got {config}");
         assert!(config.contains("includePaths: [\"/tmp/repo/src/styles\"]"), "got {config}");
     }
@@ -3113,9 +3106,7 @@ mod tests {
             config.contains("@use \\\"/tmp/repo/src/styles/_shared.scss\\\" as *;"),
             "got {config}"
         );
-        // `as *` is not optional: without it the shared file's members become
-        // namespaced and every existing `$var` / `@include mixin` in the
-        // design system stops resolving.
+        // `as *` keeps shared `$var` and `@include` members unnamespaced.
         assert!(config.contains("as *"), "got {config}");
         assert!(!config.contains("@import"), "got {config}");
     }

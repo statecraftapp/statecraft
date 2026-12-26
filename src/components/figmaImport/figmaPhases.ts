@@ -1,34 +1,17 @@
-// The Figma import's vocabulary: how a run in flight is described, and how a
-// failed one is described.
+// Maps worker `currentPhase` slugs (written by
+// `services/journey-worker/src/figmaImport/processRun.ts`) to user-facing
+// status and failure copy.
 //
-// The run row carries a single `currentPhase` string, written by
-// `services/journey-worker/src/figmaImport/processRun.ts`. Those strings are
-// worker-internal slugs — before this module existed the run route passed
-// `run.currentPhase` straight into the status ribbon, so the page read
-// `agent_running` and `fetching_file` at the user.
+// Phases may carry a `slug:detail` suffix (e.g. `building_frame:3 of 12`).
+// Split on the first colon only so frame names containing colons survive.
 //
-// PHASES CARRY DETAIL, via a documented `slug:detail` convention:
-//
-//     building_frame:3 of 12   →   "Rebuilding frame 3 of 12…"
-//
-// Split on the FIRST colon only, so a detail may itself contain one (a Figma
-// frame is named by its designer and "Checkout: payment" is a normal name).
-// The worker owns the phrasing of the detail; this module owns the sentence
-// frame around it. That split is why the template interpolates `{detail}`
-// rather than the worker sending a whole sentence — the copy stays here, with
-// the rest of the app's copy.
-//
-// NOTE: `backend/activity.ts` keeps its own short status labels for the feed
-// row. Backend functions can't import from `src/`, so that duplication is
-// structural rather than an oversight — the same shape as `RUNNING_LABEL`
-// there. Keep the two in step by hand.
+// `backend/activity.ts` keeps its own short status labels because backend
+// functions cannot import from `src/`; keep both lists in sync.
 
 /**
- * Phase slug → one plain sentence. `{detail}` is replaced by the part after the
- * first colon, when the phase carries one.
- *
- * A slug with no entry here degrades to "Working…" rather than leaking — silent,
- * but never wrong. If you add a phase in the worker, add it here too.
+ * Phase slug to display template. `{detail}` is replaced with the text after
+ * the first colon when present. Unknown slugs return null so callers can fall
+ * back to a generic status.
  */
 export const PHASE_LABEL: Record<string, string> = {
   // Survey (first worker invocation)
@@ -44,16 +27,11 @@ export const PHASE_LABEL: Record<string, string> = {
   done: 'Imported.',
   no_frames_picked: 'No frames were selected, so nothing was built.',
   cancelled: 'Cancelled — {detail}.',
-  // Retired: the build phase used to set this once and never update it, so a
-  // 60-frame run showed one frozen string for its whole duration. Kept so rows
-  // already in flight across a deploy still render a sentence.
+  // Legacy slug kept so in-flight runs across deploys still render a label.
   agent_running: 'Rebuilding frames in your design system…',
 };
 
-/**
- * Turn a raw `currentPhase` into a sentence. Returns null when there's nothing
- * useful to say, so the caller can pick its own fallback for the status it's in.
- */
+/** Format a raw `currentPhase` string, or return null if unrecognised. */
 export function describeFigmaPhase(phase: string | null | undefined): string | null {
   if (!phase) return null;
   const sep = phase.indexOf(':');
@@ -65,22 +43,13 @@ export function describeFigmaPhase(phase: string | null | undefined): string | n
 }
 
 export type FigmaFailure = {
-  /** Verdict. Short enough to be a heading, specific enough to act on. */
   headline: string;
-  /** One sentence of what that means, and where possible what to do. */
   detail: string;
 };
 
-/**
- * Which stage broke, from the run's terminal `currentPhase`. The failing phases
- * come from `figmaImport/processRun.ts`'s `fail()` call sites. Anything
- * unrecognised falls to the generic verdict rather than being guessed at — a
- * wrong stage is worse than an unnamed one.
- */
+/** Map a terminal failure `currentPhase` (from `figmaImport/processRun.ts`) to heading/detail copy. */
 export function describeFigmaFailure(phase: string | null | undefined): FigmaFailure {
   switch (phase) {
-    // The one failure the user can fix from inside the app, so it's the one
-    // that names where to go.
     case 'figma_not_connected':
       return {
         headline: 'Your Figma account isn’t connected',
@@ -118,7 +87,7 @@ export function describeFigmaFailure(phase: string | null | undefined): FigmaFai
   }
 }
 
-/** Failure phases that happened during the survey, before any frame was picked. */
+/** Failure phases that occur during survey, before frame selection. */
 const SURVEY_FAILURES = new Set([
   'figma_not_connected',
   'node_not_found',
@@ -127,7 +96,7 @@ const SURVEY_FAILURES = new Set([
   'fetching_file',
 ]);
 
-/** Which ribbon step a failure belongs on, so the run reads as stopping where it stopped. */
+/** Returns which stepper phase a failure belongs to. */
 export function whichFigmaPhaseFailed(
   currentPhase: string | null | undefined,
 ): 'survey' | 'build' {

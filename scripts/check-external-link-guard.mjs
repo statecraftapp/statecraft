@@ -1,17 +1,9 @@
-// Assert the desktop external-link guard intercepts exactly the clicks it
-// should — and nothing else.
+// Verifies `src/lib/externalLinkGuard.ts` in Chromium: intercepts `_blank`
+// links and `window.open` inside the Tauri desktop shell, leaves other clicks
+// alone, and is inert in a normal browser.
 //
-// Why this exists: `src/lib/externalLinkGuard.ts` fixes a bug whose entire
-// failure mode was "sixteen links nobody had clicked in the desktop shell".
-// A guard that silently stops matching (a target check that drifts, a
-// `stopPropagation` added in haste) fails exactly as invisibly as the bug did.
-// So this bundles the REAL source, loads it in a REAL browser, dispatches REAL
-// click events, and checks both directions: it acts in the desktop shell, and
-// it is completely inert everywhere else.
-//
-// NOT in `npm run check`: it needs Chromium via the worker's Playwright
-// (`npm --prefix services/journey-worker install`). Run it when touching the
-// guard. Mirrors the `check-ssrf-dns` arrangement.
+// Excluded from `npm run check` because it requires Playwright/Chromium from
+// `services/journey-worker` (`npm --prefix services/journey-worker install`).
 
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
@@ -35,9 +27,7 @@ try {
   process.exit(1)
 }
 
-// Bundle the guard. `desktopBridge` is stubbed: it dynamically imports
-// `@tauri-apps/api` (absent outside the shell) and the guard's DOM-side job
-// must not depend on that import resolving.
+// Stub `desktopBridge` because `@tauri-apps/api` is absent outside Tauri.
 const bundled = await build({
   entryPoints: [path.join(ROOT, 'src/lib/externalLinkGuard.ts')],
   bundle: true,
@@ -76,13 +66,9 @@ const IDS = ['blank', 'plain', 'self', 'rel', 'mailto', 'badge']
 const browser = await chromium.launch()
 
 async function run(desktop) {
-  // A fresh context per pass: the guard marks `window` and swaps `window.open`,
-  // and both legitimately survive a document replacement — so reusing one page
-  // would leak the desktop pass's shim into the browser pass.
-  //
-  // Served from a real https origin rather than `about:blank`, because the
-  // relative-href case (`/terms`) needs a base to resolve against — and because
-  // that is what the editor actually is.
+  // Use a fresh context per pass so the desktop `window.open` shim does not
+  // leak into the browser pass, and serve over https so relative hrefs (`/terms`)
+  // resolve against a base origin.
   const context = await browser.newContext()
   const page = await context.newPage()
   await page.route('**/*', (route) =>
@@ -102,18 +88,14 @@ async function run(desktop) {
       )
       mod.installExternalLinkGuard()
 
-      // The guard must never stopPropagation — Home's PR badge relies on its
-      // own onClick to stop the bubble to the surrounding project card.
+      // Guard must not call stopPropagation (Home's PR badge handles bubbling itself).
       let cardSaw = false
       document.getElementById('card').addEventListener('click', () => {
         cardSaw = true
       })
 
-      // These are real anchors in a real browser, so the ones the guard
-      // (correctly) leaves alone would actually navigate and destroy the page
-      // mid-run. Record the guard's verdict in a LAST-to-run bubble listener —
-      // the capture-phase guard has already had its say by then — and only
-      // afterwards cancel the navigation.
+      // Record whether the capture-phase guard called preventDefault, then
+      // prevent actual navigation so unintercepted links don't leave the page.
       const prevented = {}
       let current = null
       document.addEventListener('click', (e) => {

@@ -14,10 +14,8 @@ pub struct StateOrderEntry {
     pub slug: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub width: Option<Value>,
-    // Artboard height in px. Unlike `width` (which can be the string `'auto'`),
-    // height is always numeric, so `Option<f64>`.
-    // Carried so an editor-set frame height survives the daemon round-trip
-    // instead of being clobbered back to the 600 default on reconcile (#190).
+    // Artboard height in px (always numeric, unlike `width` which can be `"auto"`).
+    // Preserved across daemon round-trips so editor-set heights are not reset to 600.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub height: Option<f64>,
 }
@@ -193,11 +191,9 @@ pub(crate) fn write_in_folder(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// `YYYYMMDD-HHMMSS` in UTC. The daemon deliberately avoids a `chrono`
-/// dependency (the rest of the crate gets by on `std::time`), so this does the
-/// civil-date conversion by hand via Howard Hinnant's `civil_from_days`
-/// algorithm. Used to suffix archived-folder names so repeated deletes of the
-/// same slug never collide.
+/// UTC timestamp formatted as `YYYYMMDD-HHMMSS` using Howard Hinnant's
+/// `civil_from_days` algorithm (avoids pulling in `chrono`). Used to suffix
+/// archived folder names so repeated deletes do not collide.
 pub(crate) fn utc_stamp() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -222,21 +218,11 @@ pub(crate) fn utc_stamp() -> String {
     format!("{year:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
 }
 
-/// Seed a freshly-created project's `project.json` directly on disk
-/// without waiting for the daemon's reconcile loop to pick it up from
-/// Backend. Called by the CLI's `project create` after the
-/// `projects:create` mutation returns so the sync folder isn't a
-/// half-empty stub until the next reconcile pass. In the round-3 trial run
-/// CLI-created projects took 3-15 min to fully materialise, which made it
-/// look like the create had silently failed. The daemon's later reconcile
-/// sees the same content and is a no-op.
+/// Write `project.json` on disk immediately after `projects:create` instead of
+/// waiting for the daemon's next reconcile pass.
 ///
-/// A `project.json` that names a project is left alone. Either the daemon has
-/// already written it, or the folder belongs to another project.
-///
-/// Mirrors the `project.json` shape from [`write_ydoc_to_folder`], so keep
-/// the two in sync if you add fields. Empty `goal` / `description` are
-/// stamped as empty strings to match the daemon's write.
+/// Leaves any existing `project.json` with a non-empty `id` untouched. Keep
+/// fields in sync with [`write_ydoc_to_folder`].
 pub fn seed_project_json(
     project_folder: &Path,
     id: &str,
@@ -271,19 +257,10 @@ pub fn seed_project_json(
     Ok(())
 }
 
-/// Write `_component.json` into a component project's folder (issue #164,
-/// decision 5).
+/// Write `_component.json` into a component project folder so local agents can
+/// find the repo-relative source file to update on handoff.
 ///
-/// A component project is an ordinary project folder: flat at
-/// `<workspace>/component-<name>/`, through the same writer, with no daemon path
-/// changes at all. The only thing that distinguishes it on disk is this file.
-/// It exists because one fact a local coding agent needs is not derivable from
-/// anything else in the folder: which file in the repo these frames came from,
-/// and therefore which file a handoff will rewrite.
-///
-/// Safe to leave alongside `project.json`: the prune pass reads and trashes only
-/// inside `states/` (see `write_ydoc_to_folder`), so an unknown file at a
-/// project root is never touched.
+/// The prune pass only touches files under `states/`, so this file is preserved.
 pub fn seed_component_json(
     project_folder: &Path,
     design_system_id: &str,
@@ -293,17 +270,12 @@ pub fn seed_component_json(
 ) -> Result<()> {
     let meta_obj = serde_json::json!({
         "componentName": component_name,
-        // Repo-relative, so it means the same thing on every machine.
+        // Repo-relative path.
         "componentSourcePath": component_source_path,
         "designSystemId": design_system_id,
-        // Absent when the daemon writes this during an ordinary sync: it
-        // enumerates projects, not design systems, and fetching the DS row per
-        // project to fill in a display slug would be a query per component for
-        // a field nothing reads programmatically.
+        // Omitted during daemon sync (no per-project DS lookup).
         "designSystemSlug": design_system_slug,
-        // Stated rather than computed: a component project's contents are
-        // not yet in the repo, and an agent reading this folder has no other
-        // way to learn that.
+        // True until handoff writes changes back to the repo.
         "pending": true,
     });
     let path = project_folder.join("_component.json");
@@ -491,9 +463,7 @@ mod slug_tests {
 
     #[test]
     fn title_case_from_slug_preserves_inner_chars() {
-        // Only the first char of each segment is upper-cased; we deliberately
-        // don't lower-case the rest so an agent that writes `myAPI-config` as
-        // a filename gets `MyAPI Config` rather than `Myapi Config`.
+        // Preserve inner casing so `myAPI-config` becomes `MyAPI Config`.
         assert_eq!(title_case_from_slug("myAPI-config"), "MyAPI Config");
     }
 }
@@ -505,14 +475,11 @@ mod stamp_tests {
     #[test]
     fn utc_stamp_is_well_formed() {
         let s = utc_stamp();
-        // YYYYMMDD-HHMMSS = 8 + 1 + 6 chars.
         assert_eq!(s.len(), 15, "stamp `{s}` should be 15 chars");
         let (date, time) = s.split_once('-').unwrap();
         assert_eq!(date.len(), 8);
         assert_eq!(time.len(), 6);
         assert!(s.chars().all(|c| c.is_ascii_digit() || c == '-'));
-        // Epoch 1970-01-01 is the algorithm's reference point, so sanity-check
-        // that the conversion lands at least past the year 2000.
         let year: i32 = date[..4].parse().unwrap();
         assert!(year >= 2000, "year {year} should be sane");
     }

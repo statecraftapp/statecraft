@@ -17,17 +17,13 @@ use serde::{Deserialize, Serialize};
 use crate::build_info::STATE_DIR_NAME;
 use crate::backend_client::{BackendHttpClient, LoadTokensFn, PersistTokensFn, Tokens};
 
-/// Which client's credential file to read and write.
-///
-/// A process is one or the other for its whole life, never both, so this is
-/// set once at startup via [`use_store`] rather than threaded through the ~24
-/// call sites, which would only create opportunities to pass the wrong one.
+/// Which client's credential file to read and write, set once at process
+/// startup via [`use_store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Store {
-    /// The desktop tray: `auth.json`. The default, so any code path that
-    /// forgets to declare itself keeps the historical behaviour.
+    /// Desktop tray (`auth.json`). Default when [`use_store`] is not called.
     Tray,
-    /// The `statecraft` CLI: `cli-auth.json`.
+    /// The `statecraft` CLI (`cli-auth.json`).
     Cli,
 }
 
@@ -39,10 +35,8 @@ impl Store {
         }
     }
 
-    /// The refresh lease for this store. Separate files mean separate leases,
-    /// so the tray and the CLI have nothing left to serialize between them,
-    /// while two concurrent CLI invocations (a running `statecraft sync` plus
-    /// a one-shot command) still do.
+    /// Per-store refresh lock file. Separate lock files keep tray and CLI
+    /// refreshes independent while serializing concurrent CLI processes.
     fn lock_file(self) -> &'static str {
         match self {
             Store::Tray => "auth.lock",
@@ -50,7 +44,7 @@ impl Store {
         }
     }
 
-    /// The other one. Bootstrap reads across the seam exactly once.
+    /// The other store, used by [`provision_from`].
     pub fn peer(self) -> Store {
         match self {
             Store::Tray => Store::Cli,
@@ -61,9 +55,8 @@ impl Store {
 
 static STORE: OnceLock<Store> = OnceLock::new();
 
-/// Declare which credential file this process owns. Call once, early in
-/// `main()`, before anything touches auth. Later calls are ignored, so a test
-/// or a second call can't silently repoint a running process at another file.
+/// Set the credential store for this process. Call once at startup; later calls
+/// are ignored.
 pub fn use_store(store: Store) {
     let _ = STORE.set(store);
 }
@@ -82,18 +75,11 @@ pub struct StoredAuth {
     pub refresh_token: Option<String>,
     #[serde(rename = "userId", skip_serializing_if = "Option::is_none", default)]
     pub user_id: Option<String>,
-    /// Set by [`mark_expired`] when a refresh failure or 401 surfaces.
-    /// Preserved across launches so the CLI / tray can tell "session
-    /// expired, run `statecraft login` to re-auth" apart from "never
-    /// signed in" (the prior `auth::clear()` path made the two
-    /// indistinguishable, a round-3 trial-run UX bug). Default `false`;
-    /// skip-serialized when false so freshly-logged-in auth files
-    /// stay byte-identical to the pre-feature shape.
+    /// Set by [`mark_expired`] on refresh failure or 401 so callers can distinguish
+    /// an expired session from never-signed-in. Omitted when false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub expired: bool,
-    /// Epoch-ms stamp of when we noticed the session expired. Used in
-    /// the user-facing error message ("Session expired Xh ago, run
-    /// `statecraft login`"). Absent when `expired` is false.
+    /// Epoch-ms timestamp when expiration was recorded. Absent when `expired` is false.
     #[serde(
         rename = "expiredAtMs",
         default,
@@ -106,9 +92,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Absolute path to this build's state directory. Callers typically want
-/// `auth_path()` / `session_path()` / the tray's settings path, which are
-/// just joins on top of this.
+/// Absolute path to this build's state directory.
 pub fn state_dir() -> Result<PathBuf> {
     let home = directories::BaseDirs::new()
         .context("no home directory")?
@@ -117,9 +101,7 @@ pub fn state_dir() -> Result<PathBuf> {
     Ok(home.join(STATE_DIR_NAME))
 }
 
-/// A random id for this computer, kept in `~/.statecraft/machine-id` and
-/// made on first use. It tells one person's computers apart, for example in
-/// their dev-server records. It says nothing about the computer itself.
+/// Random per-machine ID stored in `<state_dir>/machine-id`, created on first use.
 pub fn machine_id() -> Result<String> {
     let path = state_dir()?.join("machine-id");
     if let Ok(existing) = std::fs::read_to_string(&path) {
@@ -154,8 +136,7 @@ pub fn load() -> Result<Option<StoredAuth>> {
     load_from(current_store())
 }
 
-/// Read a specific store, regardless of which one this process owns. The only
-/// legitimate cross-store read is [`provision_from`]'s bootstrap.
+/// Read a specific store regardless of [`current_store`] (used by [`provision_from`]).
 pub fn load_from(store: Store) -> Result<Option<StoredAuth>> {
     let p = auth_path_for(store)?;
     if !p.exists() {
@@ -168,19 +149,14 @@ pub fn load_from(store: Store) -> Result<Option<StoredAuth>> {
     Ok(Some(auth))
 }
 
-/// Write the credential file atomically (tmp + rename), so a reader in
-/// another process can never observe a half-written or truncated `auth.json`.
-/// Plain `fs::write` truncates first, and this file is read concurrently by
-/// every `BackendHttpClient` in every Statecraft process on the machine.
-///
-/// The rename swaps the inode, which is why the refresh lease locks a
-/// separate `auth.lock` (see [`crate::auth_lock`]) rather than this file.
+/// Atomically write the credential file (temp file + rename) so concurrent
+/// readers never see a partial file. Because rename replaces the inode, the
+/// refresh lease locks a separate lock file ([`crate::auth_lock`]).
 pub fn save(auth: &StoredAuth) -> Result<()> {
     save_to(current_store(), auth)
 }
 
-/// Write a specific store. Used by [`provision_from`], which writes the store
-/// it is provisioning for while running inside the peer's process.
+/// Write a specific store (used by [`provision_from`]).
 pub fn save_to(store: Store, auth: &StoredAuth) -> Result<()> {
     let p = auth_path_for(store)?;
     if let Some(parent) = p.parent() {
@@ -191,19 +167,15 @@ pub fn save_to(store: Store, auth: &StoredAuth) -> Result<()> {
     write_atomic(&p, json.as_bytes())
 }
 
-/// Write `contents` to `path` through a temporary file with a unique name in
-/// the same folder, then rename it over `path`. Two processes can save at the
-/// same moment: each writes its own temporary file, and the last rename wins.
-/// A reader sees the old file or a whole new one, never part of one. The
-/// temporary file is readable only by the user, since it holds tokens.
+/// Write `contents` to a unique mode-0600 temp file in the same directory and
+/// rename it over `path`.
 pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     use std::io::Write;
     let dir = path
         .parent()
         .with_context(|| format!("{} has no parent folder", path.display()))?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("auth");
-    // Unique across processes (the process id) and across threads and calls
-    // in one process (the counter). `create_new` refuses a name that exists.
+    // PID + per-process counter ensures a unique temp filename.
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
@@ -228,28 +200,18 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     written
 }
 
-/// Sign this machine out of both stores, from whichever process asks.
+/// Remove credentials for both stores.
 ///
-/// The split into two credential files is an implementation detail that keeps
-/// the CLI and the desktop app from invalidating each other's tokens. It is not
-/// two accounts. A user signing out has decided this machine should no longer
-/// be signed in, and leaving the other half authenticated would be surprising
-/// and a small security hole: a CLI that kept syncing the projects you just
-/// signed out of.
-///
-/// It is also the only thing that makes signing out stick. Either store can
-/// silently mint the other a session ([`provision_from`]), so clearing one
-/// alone is undone by the next command or the next app launch.
+/// Both stores must be cleared together because [`provision_from`] allows
+/// either store to mint a new session for the other.
 pub fn clear() -> Result<()> {
-    // Clear both even if the first fails, then report the first error. A
-    // half-completed sign-out cannot be described honestly to the user.
+    // Attempt both removals before propagating the first error.
     let first = clear_store(Store::Cli);
     let second = clear_store(Store::Tray);
     first.and(second)
 }
 
-/// Remove one store's credential. Prefer [`clear`], since signing out is a
-/// whole-machine action. This exists for the internals of that.
+/// Remove a single store's credential file.
 fn clear_store(store: Store) -> Result<()> {
     let p = auth_path_for(store)?;
     if p.exists() {
@@ -283,20 +245,15 @@ pub fn mark_expired() -> Result<()> {
     Ok(())
 }
 
-/// Persist-tokens callback suitable for `BackendHttpClient::with_persist_callback`.
-/// Merges freshly refreshed tokens into the on-disk `StoredAuth` so the next
-/// process launch picks up the new pair instead of the expired one.
-///
-/// Backend rotates the refresh token on each exchange; `.or(current.refresh_token)`
-/// keeps the previous one if the server happens to omit it. That is defensive;
-/// current server behavior always returns one.
+/// Persist-tokens callback for `BackendHttpClient::with_persist_callback`.
+/// Merges refreshed tokens into the on-disk `StoredAuth`, keeping the existing
+/// refresh token if the server omits one.
 pub fn persist_refresh_callback() -> PersistTokensFn {
     persist_refresh_callback_for(current_store())
 }
 
-/// [`persist_refresh_callback`] bound to a specific store. Only bootstrap needs
-/// this: while provisioning, the CLI briefly drives a client over the tray's
-/// credential, and any refresh that happens there must land in the tray's file.
+/// [`persist_refresh_callback`] bound to a specific store, used while
+/// [`provision_from`] drives a client on the peer's credentials.
 pub fn persist_refresh_callback_for(store: Store) -> PersistTokensFn {
     Arc::new(move |tokens: &Tokens| {
         let current = match load_from(store) {
@@ -308,9 +265,7 @@ pub fn persist_refresh_callback_for(store: Store) -> PersistTokensFn {
             token: tokens.token.clone(),
             refresh_token: tokens.refresh_token.clone().or(current.refresh_token),
             user_id: current.user_id,
-            // A successful refresh clears the expired marker, because the
-            // session is alive again. mark_expired() flips it back if we
-            // hit another 401 later.
+            // Clear any prior expiry marker after a successful refresh.
             expired: false,
             expired_at_ms: None,
         };
@@ -320,17 +275,13 @@ pub fn persist_refresh_callback_for(store: Store) -> PersistTokensFn {
     })
 }
 
-/// Load callback paired with [`persist_refresh_callback`]. The Backend client
-/// invokes this inside its refresh path so it can pick up tokens written by
-/// a sibling client and skip a redundant (and potentially racing) network
-/// refresh. Returns `None` when there is no auth file yet; the client then
-/// falls through to the normal POST.
+/// Load callback paired with [`persist_refresh_callback`], allowing the HTTP
+/// client to pick up tokens refreshed by another process before POSTing.
 pub fn load_callback() -> LoadTokensFn {
     load_callback_for(current_store())
 }
 
-/// [`load_callback`] bound to a specific store. See
-/// [`persist_refresh_callback_for`] for why bootstrap needs it.
+/// [`load_callback`] bound to a specific store (used by [`provision_from`]).
 pub fn load_callback_for(store: Store) -> LoadTokensFn {
     Arc::new(move || {
         load_from(store).ok().flatten().map(|stored| Tokens {
@@ -354,14 +305,11 @@ pub async fn provision_from(peer: Store, target: Store) -> Result<Option<StoredA
         return Ok(None);
     };
     if source.refresh_token.is_none() && source.expired {
-        // Nothing to borrow: the peer is expired with no way back either.
         return Ok(None);
     }
 
-    // Writes land in the peer's file: this client is the peer's session, and
-    // if the borrowed JWT needs refreshing to mint the ticket, that rotation
-    // belongs to them. (It works at all only because the refresh no longer
-    // sends its own dead bearer; see `backend_client::call_once_unauthenticated`.)
+    // Bind refresh callbacks to `peer` so any token rotation during ticket
+    // minting persists to the peer's credential file.
     let borrowed = BackendHttpClient::new(source.deployment_url.clone())
         .with_token(&source.token)
         .with_refresh_token(source.refresh_token.clone())
@@ -405,28 +353,18 @@ pub async fn provision_from(peer: Store, target: Store) -> Result<Option<StoredA
 mod tests {
     use super::*;
 
-    /// The separation rests on these four names being four distinct names. A
-    /// refactor that collapsed any pair (most plausibly the two lock files,
-    /// which look incidental) would silently restore the shared-credential
-    /// race this module exists to remove, and every other test would still
-    /// pass. Asserted on the strings, since that is the invariant.
+    /// Auth and lock filenames for both stores must all be distinct.
     #[test]
     fn the_two_stores_never_share_a_file() {
         assert_ne!(Store::Cli.auth_file(), Store::Tray.auth_file());
         assert_ne!(Store::Cli.lock_file(), Store::Tray.lock_file());
-        // A lock must never collide with a credential file either. `save`
-        // renames over the credential path, which would blow away a lock held
-        // on it (the same reason the lease was split out in the first place).
+        // Lock files must not collide with auth files because `save` renames over the auth path.
         for store in [Store::Cli, Store::Tray] {
             assert_ne!(store.auth_file(), store.lock_file());
             assert_ne!(store.auth_file(), store.peer().lock_file());
         }
     }
 
-    /// Bootstrap crosses the seam with `peer()`. If it ever returned the same
-    /// store, `provision_from` would try to mint a session for itself out of a
-    /// file that doesn't exist yet, and the silent bootstrap would never
-    /// happen.
     #[test]
     fn peer_is_the_other_store() {
         assert_eq!(Store::Cli.peer(), Store::Tray);
@@ -434,10 +372,6 @@ mod tests {
         assert_eq!(Store::Cli.peer().peer(), Store::Cli);
     }
 
-    /// Two processes can save the same store at once: `statecraft local
-    /// start` and the folder sync it starts both sign in to a new stack. Each
-    /// write must succeed and leave a whole file, with no temporary files
-    /// left behind.
     #[test]
     fn concurrent_saves_all_succeed_and_leave_a_whole_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -467,10 +401,6 @@ mod tests {
         assert_eq!(names, vec!["cli-auth.json".to_string()], "no temporary files left");
     }
 
-    /// An unset store must resolve to the tray's file. Both binaries declare
-    /// themselves in `main()`, but anything else linking this crate (a test, a
-    /// future helper binary) inherits the pre-split behaviour rather than
-    /// landing on a file nothing else reads.
     #[test]
     fn the_default_store_is_the_historical_one() {
         assert_eq!(Store::Tray.auth_file(), "auth.json");

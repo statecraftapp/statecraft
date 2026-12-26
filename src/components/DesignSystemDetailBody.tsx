@@ -6,12 +6,9 @@ import { LazyPaletteTilePreview } from './palette/PaletteTilePreview';
 import { Card, Divider, Row, SectionHeader, Select, Stack, Tag, Text } from '../ui';
 import { resolveTextStyles, type TextStyle } from '../utils/textRoles';
 
-// The shared body of a design-system detail page — a live component preview, a
-// token fingerprint (colour / type / spacing / radius), and the component
-// catalog. Rendered by DesignSystemDetailRoute, which supplies the header and actions. Takes
-// an already-resolved adapter — resolution lives with the caller.
+// Shared design-system detail body (live preview, tokens, component catalog).
 
-// Parse the leading length off a CSS value like "16px" / "1rem" / "0.5em".
+// Parse a leading CSS length like "16px", "1rem", or "0.5em" into px.
 function pxOf(value: string): number {
   const m = /^\s*(-?[\d.]+)\s*(px|rem|em)?/.exec(value);
   if (!m) return NaN;
@@ -36,12 +33,7 @@ export function DesignSystemDetailBody({
   resolveError: boolean;
   resolvePending: boolean;
   resolveErrorMessage?: string;
-  /**
-   * Per-component trailing control. Supplied by the workspace detail page to
-   * add component editing (issue #164); omitted by the gallery template
-   * preview, whose components have no reachable source to edit. Gets the
-   * component's name in the code and its catalog label.
-   */
+  /** Optional per-component trailing action (e.g. edit button on workspace detail pages). */
   renderComponentAction?: (component: ComponentTarget) => React.ReactNode;
 }) {
   const tokens = adapter?.tokens;
@@ -51,9 +43,8 @@ export function DesignSystemDetailBody({
   const radii = tokens?.radii ?? [];
   const fontFamily = tokens?.fontFamilies?.[0]?.value;
   const components = adapter?.components ?? [];
-  // Declared `typography:` styles only. resolveTextStyles falls back to the
-  // plain-HTML roles when none are declared, which would say nothing about this
-  // design system, so the fallback here is the `fontSizes` token list instead.
+  // Only use declared `typography:` styles here; otherwise fall back to `fontSizes`
+  // tokens instead of `resolveTextStyles`'s plain-HTML defaults.
   const textStyles = adapter?.typography?.length ? resolveTextStyles(adapter) : [];
 
   return (
@@ -65,14 +56,12 @@ export function DesignSystemDetailBody({
       )}
 
       <Stack gap={10}>
-        {/* Live preview — the customer's own components rendered literally */}
         <PreviewSection
           adapter={adapter}
           resolveError={resolveError}
           resolvePending={resolvePending}
         />
 
-        {/* Token fingerprint */}
         {(colors.length > 0 || textStyles.length > 0 || fontSizes.length > 0 || spacing.length > 0 || radii.length > 0) && (
           <Stack as="section" gap={8}>
             {colors.length > 0 && (
@@ -80,7 +69,6 @@ export function DesignSystemDetailBody({
                 <SectionHeader title="Color" meta={<>{colors.length} tokens</>} />
                 <Stack direction="row" gap={2} wrap>
                   {colors.map((c, i) => (
-                    // The swatch is the design system's own colour: runtime data.
                     <Stack
                       key={i}
                       title={`${c.name} · ${c.value}`}
@@ -117,11 +105,8 @@ export function DesignSystemDetailBody({
                 />
                 <Stack gap={2.5}>
                   {fontSizes.map((s, i) => {
-                    // Only a literal length can be drawn here, in the editor's
-                    // own document. Anything else (`var(--bs-font-size-lg)`,
-                    // `clamp(…)`) resolves against the design system's CSS, which
-                    // is not loaded on this page. Rendering it at the inherited
-                    // size would show every step the same, so say so instead.
+                    // Only literal lengths can be previewed in the editor document;
+                    // CSS vars / `clamp(...)` require the design system's stylesheet.
                     const px = pxOf(s.value);
                     return (
                       <Stack key={i} gap={2}>
@@ -136,7 +121,6 @@ export function DesignSystemDetailBody({
                               No preview. The size is set by the design system's CSS.
                             </Text>
                           ) : (
-                            // Drawn at the design system's own size and family.
                             <span
                               style={{
                                 fontSize: Math.min(px, 40),
@@ -175,7 +159,6 @@ export function DesignSystemDetailBody({
                                 {s.name}
                               </Text>
                             </Stack>
-                            {/* The step's own length: runtime data. */}
                             <Stack
                               height={12}
                               width={Number.isNaN(px) ? 4 : Math.min(px, 320)}
@@ -197,9 +180,8 @@ export function DesignSystemDetailBody({
                     <Stack direction="row" gap={4} align="end" wrap>
                       {radii.slice(0, 6).map((r, i) => {
                         const px = pxOf(r.value);
-                        // A radius larger than the swatch (9999px "full" pills)
-                        // can't render as a corner — any clamp collapses it onto
-                        // the largest finite step. Draw an actual pill instead.
+                        // Radii larger than the swatch (e.g. 9999px) render as a pill
+                        // instead of clamping to the largest corner step.
                         const isPill = !Number.isNaN(px) && px > 44;
                         return (
                           <Stack key={i} gap={1} title={`${r.name} · ${r.value}`}>
@@ -216,7 +198,6 @@ export function DesignSystemDetailBody({
                                 />
                               </Stack>
                             ) : (
-                              // The step's own radius: runtime data.
                               <Stack
                                 width={44}
                                 height={44}
@@ -248,7 +229,6 @@ export function DesignSystemDetailBody({
           </Stack>
         )}
 
-        {/* Component catalog */}
         <section>
           <SectionHeader title="Components" meta={<>{components.length} in scope</>} />
           {components.length === 0 ? (
@@ -285,16 +265,8 @@ export function DesignSystemDetailBody({
   );
 }
 
-// Tracks the live pixel width of an element (the preview stage) so the preview
-// iframe can be sized to fill it responsively.
-//
-// Uses a *callback ref* (not useRef + useEffect) on purpose: the stage div is
-// rendered only once the adapter has resolved, so on a page that resolves the
-// adapter asynchronously (the gallery template preview) the stage isn't mounted
-// on first render. A `useEffect([], …)` would run while `ref.current` is still
-// null and never re-attach when the stage later mounts, leaving width stuck at
-// 0 and the preview silently blank. A callback ref fires whenever the node
-// mounts/unmounts, so the observer attaches at the right moment either way.
+// Measures an element's width via ResizeObserver using a callback ref so the
+// observer attaches even when the element mounts after an async adapter load.
 function useMeasuredWidth<T extends HTMLElement>(): [(node: T | null) => void, number] {
   const [width, setWidth] = useState(0);
   const roRef = useRef<ResizeObserver | null>(null);
@@ -313,11 +285,7 @@ function useMeasuredWidth<T extends HTMLElement>(): [(node: T | null) => void, n
 
 const PREVIEW_STAGE_HEIGHT = 420;
 
-// The "Preview" hero: one component from the catalog rendered live in the
-// design system itself, with a picker to switch. Reuses the same iframe preview
-// pipeline as the components palette (issue #231). Mirrors ComponentsPanel's
-// adapter-status guards (error / missing / pending / catalog-empty) so a broken
-// or still-resolving DS reads as a state, not an empty box.
+// Live single-component viewer using the palette iframe preview pipeline.
 function PreviewSection({
   adapter,
   resolveError,
@@ -347,24 +315,16 @@ function PreviewSection({
       <Card ref={stageRef} tone="quiet" padding={6}>
         <Stack align="center" minHeight={PREVIEW_STAGE_HEIGHT}>
           {stageWidth > 0 && (
-            // Deliberately NO `key` on the preview: keeping the same element
-            // identity across a picker change lets the new snippet hot-swap into
-            // the already-booted iframe (react-live / the in-iframe runtime
-            // recompile the source in place — the srcdoc doesn't depend on the
-            // snippet), instead of tearing down the realm and re-evaluating the
-            // whole DS bundle. A `key={selected.tagName}` here forced a full
-            // iframe reboot on every switch, which is what made this page crawl
-            // on component-heavy design systems.
+            // Omit `key` so switching components hot-swaps the snippet inside the
+            // existing iframe instead of tearing down and re-evaluating the DS bundle.
             <LazyPaletteTilePreview
               snippet={selected.snippet}
               adapter={adapter}
               framework={framework}
               scrollRoot={null}
-              // `stageWidth` is the ResizeObserver content-box width, which already
-              // excludes the stage padding — so it's the exact space to fill.
+              // ResizeObserver content-box width already excludes Card padding.
               width={Math.max(280, stageWidth)}
               height={PREVIEW_STAGE_HEIGHT}
-              // Scale a tall component down to fit rather than clipping it.
               fit="scale"
             />
           )}
@@ -375,12 +335,7 @@ function PreviewSection({
 
   return (
     <section>
-      {/* "Viewer", not "Preview": the pending-edits card above owns the word
-          "Preview" for its build (which feeds the canvas Live⇄Preview switcher).
-          This section is just the design system's own components rendered live —
-          a viewer, nothing built. The component picker rides SectionHeader's
-          meta slot, where every other section on this page seats its right-hand
-          control. */}
+      {/* Labelled "Viewer" to distinguish from the pending-edits "Preview" build above. */}
       <SectionHeader
         title={
           <>
@@ -412,19 +367,14 @@ function PreviewSection({
   );
 }
 
-// A label as a JS string literal that is safe inside a JSX `{…}` container
-// and a Vue `{{ … }}` interpolation alike: JSON quoting, plus braces and angle
-// brackets escaped so no label can close the container or open a tag.
+// Escapes braces and angle brackets so a label is safe inside JSX `{...}` and Vue `{{ ... }}`.
 function labelLiteral(label: string): string {
   return JSON.stringify(label).replace(/[{}<>]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
-// One snippet that stacks every declared text style, each row its label then
-// the style's own snippet verbatim. Written per framework because the two
-// spell an inline style differently. The label is styled inline so the design
-// system's type does not restyle it; its colour is inherited, so it reads on a
-// dark frame as well as a light one. `min-width: 100vw` holds the rows at the
-// frame's width, since the preview stylesheet sizes the root to its content.
+// Stacks all declared text styles in one snippet for React or Vue. Labels use
+// inline styles with inherited color so they stay legible in light and dark
+// frames; `min-width: 100vw` keeps rows at frame width.
 function buildTypeScaleSnippet(styles: TextStyle[], framework: 'react' | 'vue'): string {
   const isVue = framework === 'vue';
   const css = (decl: Record<string, string>) =>
@@ -446,17 +396,12 @@ function buildTypeScaleSnippet(styles: TextStyle[], framework: 'react' | 'vue'):
   return `<div ${css({ minWidth: '100vw' })}>\n${rows}\n</div>`;
 }
 
-// First guess at the frame's height, before the content has been measured:
-// roughly one row per style. The real height replaces it on first paint.
+// Initial height estimate per row before `onContentSize` reports actual height.
 const TYPE_SCALE_ROW_ESTIMATE = 64;
 
-// The Typography section for a design system that declares text styles. Every
-// style renders in ONE frame, through the same iframe pipeline as the Viewer
-// hero, so the design system's own CSS decides each size: a size set by a
-// custom property or a media query is exactly what the canvas shows at this
-// width. One frame rather than one per style, because each frame boots the
-// whole bundle. The frame is unscaled (`fit="clip"`) and grows to fit its
-// content via `onContentSize`, since scaling it down would misstate every size.
+// Renders all declared text styles in a single unscaled (`fit="clip"`) iframe
+// so the design system's CSS/custom properties determine actual sizes, then
+// resizes to fit via `onContentSize`.
 function TypeScaleSection({
   adapter,
   styles,
@@ -488,7 +433,6 @@ function TypeScaleSection({
         }
       />
       <Card ref={stageRef} tone="outline" padding={0}>
-        {/* Clips the design system's frame to the card's rounded inner edge. */}
         <Stack style={{ overflow: 'hidden', borderRadius: 'calc(var(--r-card) - 1px)' }}>
           {adapter && stageWidth > 0 && (
             <LazyPaletteTilePreview
@@ -525,10 +469,9 @@ export function StatusPill({
 }: {
   ok: boolean | undefined;
   label: string;
-  /** Shows a failure in the warning tone, for one that leaves frames working. */
+  /** Render failure state with warning tone instead of error tone. */
   warning?: boolean;
 }) {
-  // ok === true → success, false → error (or warning), undefined → neutral (resolving).
   return (
     <Tag tone={ok === true ? 'success' : ok === false ? (warning ? 'warning' : 'error') : 'neutral'}>
       {ok === true ? '✓ ' : ''}

@@ -1,10 +1,8 @@
-// `length` — single CSS length (number + unit). Renders LengthInput.
-// `text`   — free-form CSS value (`1 1 auto`, `Inter, sans-serif`,
-//             `1px solid #ccc`, `0.5`, unitless integers, etc.). Plain input.
-// `color`  — color picker.
-// `select` — fixed enum (segmented control).
-// `number` — declared but currently unused; reserved for future numeric-only
-//            editors (e.g. opacity 0–1 slider).
+// `length`: single CSS length (number + unit), rendered with LengthInput.
+// `text`: free-form CSS value (`1 1 auto`, `Inter, sans-serif`, `1px solid #ccc`, unitless numbers).
+// `color`: color picker.
+// `select`: fixed enum (segmented control).
+// `number`: reserved for future numeric-only editors.
 export type CssEditor = 'length' | 'text' | 'color' | 'select' | 'number';
 
 export type CssTokenKind =
@@ -32,14 +30,11 @@ export interface CssPropertyDef {
     options?: { label: string; value: string }[];
     iconKey?: string;
     aliasPropNames?: string[];
-    /** Which adapter token list (if any) should feed this row's quick-picker. */
+    /** Adapter token list feeding this row's quick-picker, if any. */
     tokenKind?: CssTokenKind;
     /**
-     * Optional predicate gating whether this property is shown for the
-     * selected element. `display` is the effective `display` value
-     * (declared > computed > 'block'). Used so flex-container substyles
-     * (flex-direction, justify-content, etc.) only appear when the
-     * element actually is a flex container.
+     * Optional predicate gating visibility based on effective `display`
+     * (declared > computed > 'block').
      */
     showWhen?: (ctx: { display: string }) => boolean;
 }
@@ -77,15 +72,10 @@ export const CSS_PROPERTY_GROUPS: CssPropertyGroup[] = [
             { cssName: 'height', styleKey: 'height', label: 'Height', editor: 'length', iconKey: 'height' },
             { cssName: 'min-height', styleKey: 'minHeight', label: 'Min Height', editor: 'length', iconKey: 'height' },
             { cssName: 'max-height', styleKey: 'maxHeight', label: 'Max Height', editor: 'length', iconKey: 'height' },
-            // Flex item shorthand. Always available, because an element can be
-            // a flex child even when the element itself isn't `display: flex`.
+            // Flex-item properties are always shown because any element can be a flex child.
             { cssName: 'flex', styleKey: 'flex', label: 'Flex', editor: 'text' },
-            // Also flex-item properties, and available for the same reason.
-            // `shrink-0` is common enough in real states that without this row
-            // an element carrying it looked entirely undeclared.
             { cssName: 'flex-shrink', styleKey: 'flexShrink', label: 'Shrink', editor: 'text' },
             { cssName: 'flex-grow', styleKey: 'flexGrow', label: 'Grow', editor: 'text' },
-            // Grid track definition, only meaningful on a grid container.
             {
                 cssName: 'grid-template-columns',
                 styleKey: 'gridTemplateColumns',
@@ -93,10 +83,8 @@ export const CSS_PROPERTY_GROUPS: CssPropertyGroup[] = [
                 editor: 'text',
                 showWhen: ({ display }) => display === 'grid' || display === 'inline-grid',
             },
-            // Grid child placement, so always shown, for the same reason as `flex`.
+            // Grid-item property; always shown.
             { cssName: 'grid-column', styleKey: 'gridColumn', label: 'Column span', editor: 'text' },
-            // Flex container properties. They only render when the element is a
-            // flex container, since otherwise they have no effect and add noise.
             {
                 cssName: 'flex-direction',
                 styleKey: 'flexDirection',
@@ -259,21 +247,16 @@ export const CSS_PROPERTY_GROUPS: CssPropertyGroup[] = [
     },
 ];
 
-/** Clamp to 0–255 and hex-pad. Out-of-gamut OKLCH legitimately lands outside
- *  that range, and clipping is the standard (if lossy) way to show it. */
+/** Clamp to 0-255 and hex-pad (clips out-of-gamut OKLCH values). */
 const channelToHex = (n: number): string => {
     const byte = Math.max(0, Math.min(255, Math.round(n * 255)));
     return byte.toString(16).padStart(2, '0');
 };
 
 /**
- * OKLab → sRGB hex. The matrices are the reference conversion from the OKLab
- * spec (OKLab → LMS → linear sRGB), followed by the sRGB transfer function.
- *
- * Implemented rather than delegated to the browser. The only native route is a
- * round-trip through a canvas 2D context's `fillStyle`, which needs a DOM,
- * differs across engines for out-of-gamut values, and cannot run in a test.
- * The conversion here is deterministic and about 20 lines of published math.
+ * OKLab to sRGB hex (OKLab -> LMS -> linear sRGB + sRGB transfer function).
+ * Implemented directly instead of via canvas `fillStyle` so it works without a
+ * DOM and produces deterministic out-of-gamut clipping.
  */
 const oklabToHex = (L: number, a: number, b: number): string => {
     const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
@@ -290,7 +273,7 @@ const oklabToHex = (L: number, a: number, b: number): string => {
     return `#${channelToHex(gamma(lr))}${channelToHex(gamma(lg))}${channelToHex(gamma(lb))}`;
 };
 
-/** `62.8%` → 0.628, `0.628` → 0.628, `none` → 0. */
+/** `62.8%` -> 0.628, `0.628` -> 0.628, `none` -> 0. */
 const parseColorComponent = (raw: string, percentBasis = 1): number => {
     const t = raw.trim();
     if (!t || t === 'none') return 0;
@@ -299,13 +282,9 @@ const parseColorComponent = (raw: string, percentBasis = 1): number => {
 };
 
 /**
- * Convert CSS color formats returned by getComputedStyle to a "#rrggbb" string
- * for the native color picker. Returns null for anything we can't convert
- * (including fully transparent colors).
- *
- * `oklch()` / `oklab()` are handled because Tailwind v4 emits its entire
- * palette in OKLCH. Without them, every colour read back from a v4 design
- * system falls through to null and the swatch renders black.
+ * Convert CSS color formats returned by getComputedStyle to "#rrggbb" for the
+ * native color picker, or null if unsupported or fully transparent.
+ * Handles `oklch()` / `oklab()` for Tailwind v4 palettes.
  */
 export const cssColorToHex = (value: string | undefined | null): string | null => {
     if (!value) return null;
@@ -349,10 +328,8 @@ export const cssColorToHex = (value: string | undefined | null): string | null =
 };
 
 /**
- * Extract the string value from a JS source snippet that we stored as the
- * value expression inside a style object (e.g. `'20px'`, `"#ff0000"`, `42`).
- * Returns the raw source if we can't safely unquote it so the UI still shows
- * something meaningful.
+ * Unquotes a JS string literal from a style object value (e.g. `'20px'`, `"#ff0000"`).
+ * Returns the raw source if it cannot be unquoted.
  */
 export const unquoteStyleValueSource = (src: string | undefined): string => {
     if (src === undefined) return '';
@@ -367,14 +344,9 @@ export const unquoteStyleValueSource = (src: string | undefined): string => {
 };
 
 /**
- * cssName ↔ styleKey, derived from the panel's own property definitions so
- * there is one table rather than two that can drift. `classStyles.ts` reads
- * the forward map to key measured class declarations; the Vue static-`style`
- * reader/writer reads both, because a CSS string spells its properties in
- * kebab-case while every panel row is keyed camelCase.
- *
- * Properties the panel doesn't enumerate fall through to a generic conversion,
- * so a hand-written `style="grid-auto-flow: column"` still round-trips.
+ * Bidirectional `cssName` <-> `styleKey` maps derived from `CSS_PROPERTY_GROUPS`
+ * (used by `classStyles.ts` and the Vue static `style` reader/writer).
+ * Unlisted properties fall back to camelCase/kebab-case conversion.
  */
 export const DECLARED_CSS_NAME_TO_STYLE_KEY: Record<string, string> = (() => {
     const out: Record<string, string> = {};
@@ -393,9 +365,8 @@ const DECLARED_STYLE_KEY_TO_CSS_NAME: Record<string, string> = (() => {
 })();
 
 /**
- * `min-width` → `minWidth`. Custom properties (`--brand`) are returned
- * untouched: they are not camelCase in any renderer, and lowercasing the
- * casing-sensitive tail would break `var(--colorTextFaint)` lookups.
+ * `min-width` -> `minWidth`. Custom properties (`--brand`) are returned
+ * untouched to preserve case-sensitive names.
  */
 export const cssNameToStyleKey = (cssName: string): string => {
     const declared = DECLARED_CSS_NAME_TO_STYLE_KEY[cssName];

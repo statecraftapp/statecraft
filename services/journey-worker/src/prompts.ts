@@ -1,17 +1,10 @@
-// System prompts for the agent loop. Two modes:
-//   - survey: enumerate user-facing journeys (no JSX output)
-//   - extract: build a state graph for one named journey, JSX grounded in
-//     the DS scope.
+// System prompts for the journey agent loop:
+// - survey: enumerate user-facing journeys (no JSX output)
+// - extract: build a state graph for one named journey using the DS scope
 //
-// Both prompts intentionally repeat the framework + DS scope so we never
-// rely on the model "inferring" them. If `framework` is unset the prompt
-// builder throws — the worker should never call this without resolving it.
-//
-// v2 (Phase 2 of the journey-import render-feedback work): extract +
-// refinement prompts take a `parsedDs` instead of a flat `scope[]`. When
-// the DS YAML has a `components:` block (with snippet + props + category)
-// the prompt renders the full reference block via `dsReference.ts`,
-// dramatically reducing prop-shape hallucinations.
+// Both builders require `framework` to be set. Extract and refinement prompts
+// render the component reference block via `dsReference.ts` when `parsedDs`
+// includes a `components:` block.
 
 import { renderDsReferenceBlock } from './dsReference.js';
 import type { ParsedDs } from './yamlScope.js';
@@ -55,9 +48,7 @@ export function buildExtractPrompt(args: {
   framework: "react" | "vue";
   journey: { name: string; summary: string };
   parsedDs: ParsedDs | null;
-  // PR-review render children only: the repo-relative paths the pull request
-  // changed. When present, the agent is asked to report `sourceFiles` on every
-  // commit_state so the worker can flag the frames the PR actually touched.
+  // PR-review children only: repo-relative paths changed in the PR.
   prChangedFiles?: string[];
 }): string {
   if (!args.framework)
@@ -73,8 +64,6 @@ export function buildExtractPrompt(args: {
     : renderFallbackScopeBlock();
 
   const stylingMode = args.parsedDs?.stylingMode ?? 'tailwind';
-  // Short phrases reused in the "How to work" steps below, mode-aware so the
-  // agent isn't told to copy className values into a frame that has no Tailwind.
   const readSourceStylesHint =
     stylingMode === 'tailwind'
       ? 'plus the global stylesheet and Tailwind config if present'
@@ -88,18 +77,8 @@ export function buildExtractPrompt(args: {
         ? "the chrome's wrapping template markup on plain HTML elements, styled with inline `:style` bindings translated from the source's style definitions (utility classes will NOT render — this DS has no Tailwind in-frame)"
         : "the chrome's wrapping JSX on plain HTML elements, styled with inline `style` objects translated from the source's style definitions (className utilities will NOT render — this DS has no Tailwind in-frame)";
 
-  // When the bound DS declares a frame wrapper, the canvas already applies the
-  // library's global theme context (provider chain / global stylesheet /
-  // design-token CSS / resets) around every state. Steer the agent away from
-  // reproducing app-wide base styles so it doesn't double or conflict with the
-  // frame. Only emitted when `hasFrame` — for a frameless DS the agent SHOULD
-  // reproduce the page background / base typography, since nothing else will.
-  // PR-review mode: this extract is part of a pull-request preview. Ask the
-  // agent to report, for every frame it commits, which repo files it built the
-  // frame from — and, when any of those are among the PR's changed files, a
-  // one-line note. The WORKER (not the agent) decides the "changed" flag by
-  // intersecting `sourceFiles` with the changed set, so the agent only needs to
-  // report faithfully — it must not judge "importance" or guess.
+  // In PR-review mode, ask the agent to report sourceFiles per state; the
+  // worker computes the changed flag by intersecting with prChangedFiles.
   const prChanged = args.prChangedFiles ?? [];
   const prReviewBlock =
     prChanged.length > 0
@@ -117,6 +96,7 @@ For **every** \`commit_state\` call, additionally pass:
 The system decides which frames to highlight by matching \`sourceFiles\` against the changed list — you do not need to (and must not) set any "changed" flag yourself.`
       : "";
 
+  // When the DS provides a frame wrapper, avoid duplicating app-wide base styles.
   const frameNote = args.parsedDs?.hasFrame
     ? `
 
@@ -175,12 +155,7 @@ Be ruthless about state granularity. "User typing in field" is not a state — i
 Stop when the journey is fully mapped. No need for a summary.`;
 }
 
-// The "Layout context" section teaches the agent how to reproduce the page
-// chrome around the DS components. It branches on whether Tailwind is loaded
-// into the canvas frame: in `tailwind` mode the agent copies the source's
-// className values verbatim; in `inline` mode (CSS-in-JS / vanilla-CSS design
-// systems with no Tailwind in-frame) it must translate the source's styles into
-// inline `style` objects, because utility classes render nothing.
+// Inline-mode layout examples (used when the DS has no Tailwind in-frame).
 const REACT_INLINE_STYLE_EXAMPLE = `\`\`\`jsx
 <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
   <header style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '12px 20px', borderBottom: '1px solid var(--color-border)', background: 'var(--color-bgCard)' }}>
@@ -212,8 +187,6 @@ function renderLayoutContextSection(args: {
 }): string {
   const { stylingMode, frameNote } = args;
   const vue = args.framework === 'vue';
-  // Vue states are template markup, not JSX: `class` rather than
-  // `className`, and a `:style` binding rather than a `style={{…}}` object.
   const markup = vue ? 'template markup' : 'JSX';
   const classAttr = vue ? 'class' : 'className';
   const fence = vue ? 'vue' : 'jsx';
@@ -269,7 +242,6 @@ Note that everything outside the \`<Card>\`s comes from the source, verbatim, on
 ${LAYOUT_TAIL}`;
   }
 
-  // Inline mode.
   return `${head}
 
 **This DS does NOT load Tailwind into the canvas — utility classes won't render.** So you can't copy ${classAttr} values; instead you translate the source's styles into inline ${vue ? '`:style` bindings' : '`style` objects'} on plain HTML elements.
@@ -299,7 +271,6 @@ Note how \`#e6e9f0\` and \`#ffffff\` became \`var(--color-border)\` / \`var(--co
 ${LAYOUT_TAIL}`;
 }
 
-// Shared closing guidance for both styling modes — mode-independent.
 const LAYOUT_TAIL = `**When the chrome itself varies through the journey** (logged-out vs logged-in nav, collapsed vs expanded sidebar, notification badge present, active route highlight shifted, breadcrumb updated), render *that* version, not the default.
 
 **When the state legitimately suppresses chrome** (full-screen modal that fills the viewport, lightbox, focused editor, video player, onboarding wizard), omit it — and say so in the state's description so the designer knows it was deliberate.
@@ -334,9 +305,6 @@ export function buildRefinementPrompt(args: {
     ? renderDsReferenceBlock({ parsedDs: args.parsedDs, framework: args.framework })
     : renderFallbackScopeBlock();
 
-  // Compact current-project rendering. Names + jsx for states, name+endpoints
-  // for transitions. The full jsx is included so the agent can reason about
-  // existing markup before adding/removing/changing states.
   const stateBlock =
     args.currentProject.states.length === 0
       ? "(no states yet)"
@@ -397,9 +365,7 @@ Use the file-system tools (\`list_files\`, \`read_file\`, \`grep\`) if you need 
 Be surgical — do only what the user asked. Do not redo work already in the project. When the requested change is complete, stop. No summary message needed.`;
 }
 
-// Last-resort fallback used only when the DS has neither a `components:`
-// block nor a `scope:` list. Generic enough that simple journeys still
-// extract usefully; the user should fill in their DS for production quality.
+// Fallback when the DS has neither a `components:` block nor a `scope:` list.
 function renderFallbackScopeBlock(): string {
   return `## Available components
 The project's design system doesn't expose a structured component catalog. Use plain HTML elements only:

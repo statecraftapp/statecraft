@@ -1,52 +1,33 @@
-// Pluggable publish target for the outbound proposal agent (issue #208 → the
-// "broaden destinations" work). The agent always produces the SAME artifact —
-// a { title, body } Markdown implementation plan — and the target decides where
-// it lands. Slicing publish here (not inside the tool) is what lets the same
-// loop, project readout, repo grounding, and Markdown document serve every
-// destination:
-//
-//   - github-issue : POST (or PATCH, on refinement) a GitHub issue.
-//   - markdown     : no external system — the plan is stored on the run row
-//                    (planTitle/planMarkdown) for the run view's copy/download.
-//
-// Native connectors (Linear/Notion/Atlassian) slot in as new factories that
-// resolve their own credential and call the provider API; the tool contract
-// (`publish({ title, body }) → { url?, ref? }` + `classifyError`) stays fixed.
+// Publish targets for the outbound proposal agent. Each target receives the
+// { title, body } Markdown plan and handles publishing and error classification:
+// - github-issue: create or update an issue on the repo's tracker
+// - markdown: no external write (plan is stored on the run row)
+// - linear / notion: native provider connectors
 
 import type { IssueRef } from './githubApi.js';
 import type { GitWriteApi } from './gitWriteApi.js';
 import { markdownToNotionBlocks, type NotionBlock } from './notionBlocks.js';
 
 export interface PublishOutcome {
-  // Where the plan landed externally. Undefined for the markdown target (there
-  // is no external system — the plan is persisted on the run row instead).
+  // External URL where the plan was published (undefined for markdown).
   url?: string;
-  // Opaque external id (e.g. a GitHub issue number, a Linear issue id) as a
-  // string. Undefined for the markdown target.
+  // Opaque external ID (e.g. GitHub issue number, Linear issue ID); undefined for markdown.
   ref?: string;
 }
 
 export interface PublishTarget {
   readonly kind: 'github-issue' | 'markdown' | 'linear' | 'notion';
-  // Human label, threaded into the tool description + agent framing.
   readonly label: string;
-  // Publish (or re-publish, on refinement) the finished plan.
   publish(args: { title: string; body: string }): Promise<PublishOutcome>;
-  // Classify a publish() failure. `fatal` means retrying won't help, so the run
-  // should fail with this message rather than let the agent loop on it.
+  // Classify a publish() error; `fatal: true` aborts the run without retrying.
   classifyError(err: unknown): { code: string; message: string; fatal: boolean };
 }
 
-// Thrown by publish() when the provider rejects the request in a way retrying
-// won't fix (bad/expired token, deleted team). The tool marks the run fatal.
+// Non-retryable provider error (e.g. bad/expired token, deleted team).
 export class PublishFatalError extends Error {}
 
-// The repo's issue tracker — GitHub issues or GitLab issues. One target, because
-// "post a titled Markdown body to the tracker" is one operation; the two REST
-// dialects part company inside `GitWriteApi`, not here.
-//
-// `issueState` is seeded from the run row and MUTATED on publish, so the
-// processRun envelope can read the resulting coords back off it.
+// GitHub/GitLab issue target. `issueState` is mutated on publish so the caller
+// can read back the resulting issue number and URL.
 export function makeIssueTarget(args: {
   writeApi: GitWriteApi;
   issueState: { number?: number; url?: string };
@@ -66,15 +47,12 @@ export function makeIssueTarget(args: {
     },
     classifyError(err) {
       const c = args.writeApi.classifyError(err, 'issue');
-      // A 403/401 means the credential can't write issues — retrying won't help.
       return { code: c.code, message: c.message, fatal: c.code === 'forbidden_needs_write' };
     },
   };
 }
 
-// Markdown: no external write. The plan is persisted on the run row by the tool
-// (planTitle/planMarkdown) the same as every other target, so there's nothing
-// to do here — publish just confirms success.
+// No-op target: the tool already persists planTitle/planMarkdown on the run row.
 export function makeMarkdownTarget(): PublishTarget {
   return {
     kind: 'markdown',
@@ -88,10 +66,9 @@ export function makeMarkdownTarget(): PublishTarget {
   };
 }
 
-// -- Linear (native connector) ------------------------------------------------
-// Linear's `description` field takes Markdown directly, so there's no content
-// conversion — the plan body goes straight in. Create on first publish; update
-// the SAME issue by id on refinement.
+// -- Linear -------------------------------------------------------------------
+// Linear's `description` accepts Markdown directly. Creates on first publish,
+// updates `priorRef` on refinement.
 
 const LINEAR_API = 'https://api.linear.app/graphql';
 
@@ -117,8 +94,6 @@ async function linearGraphql(
   const json = (await res.json().catch(() => null)) as
     | { data?: LinearData; errors?: Array<{ message?: string }> }
     | null;
-  // A 401/403 (or an auth-shaped GraphQL error) means the stored token is
-  // bad/expired — retrying won't help, so surface a reconnect message.
   if (res.status === 401 || res.status === 403) {
     throw new PublishFatalError(
       'Linear rejected the request — reconnect Linear on the Integrations page and retry.',
@@ -164,13 +139,10 @@ export function makeLinearTarget(args: { token: string; teamId: string; priorRef
   };
 }
 
-// -- Notion (native connector) ------------------------------------------------
-// Notion's API takes structured blocks, not Markdown, so the plan body is run
-// through markdownToNotionBlocks. Create a sub-page under the chosen parent page
-// on first publish; on refinement, keep the SAME page — update its title,
-// archive its existing blocks, and re-append the fresh ones (Notion has no
-// "replace page content" call). Both create + append cap at 100 blocks/request,
-// so long plans are batched.
+// -- Notion -------------------------------------------------------------------
+// Notion takes structured blocks (via markdownToNotionBlocks) and caps
+// create/append at 100 blocks per request. On refinement, updates the existing
+// page's title, archives its children, and re-appends the new blocks.
 
 const NOTION_API = 'https://api.notion.com';
 const NOTION_VERSION = '2026-03-11';
@@ -243,8 +215,6 @@ export function makeNotionTarget(args: {
     async publish({ title, body }) {
       const blocks = markdownToNotionBlocks(body);
       if (args.priorRef) {
-        // Refinement: keep the same page. Update the title, archive existing
-        // children, then re-append the fresh plan.
         await notionFetch('PATCH', `/v1/pages/${args.priorRef}`, args.token, {
           properties: notionTitleProp(title),
         });
@@ -262,7 +232,6 @@ export function makeNotionTarget(args: {
         await appendNotionBlocks(args.token, args.priorRef, blocks);
         return { url: args.priorUrl, ref: args.priorRef };
       }
-      // First publish: create a sub-page (first 100 blocks inline, rest appended).
       const page = await notionFetch<NotionPage>('POST', '/v1/pages', args.token, {
         parent: { page_id: args.parentId },
         properties: notionTitleProp(title),

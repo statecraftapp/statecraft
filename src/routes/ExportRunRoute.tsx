@@ -27,13 +27,9 @@ import { repoSourceHostLabel } from '../utils/repoSourceLabel';
 import { runWasCancelled } from '../../backend/lib/runCancel';
 
 /**
- * The repo root a folder-served handoff (#244) wrote into, so the result can
- * offer Reveal in Finder.
- *
- * Reveals the repo root rather than a file: the list can be a dozen paths and
- * picking one arbitrarily would imply it mattered most. `writtenFiles` are
- * repo-relative, so the absolute root has to come from the daemon's registry;
- * both native commands here already existed, so this needs no tray release.
+ * Resolves the local repo root for a folder-served handoff so the result card
+ * can offer Reveal in Finder. `writtenFiles` are repo-relative, so the
+ * absolute root comes from the daemon's folder registry.
  */
 function useWrittenRoot(dsId: Id<'designSystems'> | undefined, enabled: boolean): string | null {
   const [root, setRoot] = useState<string | null>(null);
@@ -54,7 +50,7 @@ function useWrittenRoot(dsId: Id<'designSystems'> | undefined, enabled: boolean)
   return root;
 }
 
-/** What a folder-served handoff (#244) wrote into the user's own working tree. */
+/** Lists files written into the local working tree by a folder-served handoff. */
 function WrittenFilesCard({ files }: { files: string[] }) {
   const SHOWN = 12;
   return (
@@ -74,9 +70,8 @@ function WrittenFilesCard({ files }: { files: string[] }) {
 }
 
 /**
- * A command the last verify needs run first, such as `npm install -g corepack`.
- * Shown as text: verify runs in a temporary copy that no allow-list on this
- * computer covers, so there is no Run button.
+ * Displays a prerequisite command needed before verify. Shown without a Run
+ * button because verify runs in a temporary copy outside the local allow-list.
  */
 function VerifySetupCommandCard({ command }: { command: { command: string; reason: string; folder?: string } }) {
   return (
@@ -102,10 +97,8 @@ const LABELS: Record<string, string> = {
 };
 
 function phaseKeyFor(status: string, currentPhase?: string): string {
-  // The local-write phases (#244) occupy the same slot as opening a PR, since
-  // they are the run's publish step. `applying_locally` rides
-  // `status: 'generating'`, so without this the ribbon sat on "Write code"
-  // through the apply and then jumped past "Apply to disk" straight to Done.
+  // Local-write phases share the `pr` stepper slot as the publish step.
+  // `applying_locally` runs under `status: 'generating'`, so map it explicitly.
   if (currentPhase === 'applying_locally' || currentPhase === 'applied_locally') return 'pr';
   switch (status) {
     case 'queued':
@@ -145,12 +138,6 @@ export function ExportRunRoute() {
   const refine = useMutation(api.exportRuns.submitRefinement);
   const followUp = useFollowUpWithAgent(rId, 'export');
 
-  // What this run opens, shown where the user looks to know where they are.
-  // "PR · …" was hardcoded, so it was wrong in two cases: a folder-served run,
-  // which opens nothing (#244, and `targetRepo` carries the folder's label
-  // there rather than an owner/repo), and a GitLab run, which opens a merge
-  // request (#207). The row already knows: `repoSource.gitProvider` is stamped
-  // at create time.
   const crumbLabel = run
     ? run.repoSource?.kind === 'folder'
       ? `${capitalize(folderImportPlace())} · ${run.repoSource.label ?? run.targetRepo}`
@@ -207,8 +194,7 @@ function Detail({
   onCancel: () => Promise<unknown>;
   onRefine: (text: string) => Promise<unknown>;
 }) {
-  // The design this run came from. `'skip'` because a collective component
-  // handoff (#164) has no single source project, so it titles by what it covered.
+  // Skip for collective component handoffs, which have no single source project.
   const project = useQuery(
     api.projects.get,
     run.projectId ? { projectId: run.projectId } : 'skip',
@@ -222,38 +208,28 @@ function Detail({
   const cancelled = runWasCancelled(run);
   const failed = run.status === 'failed' && !cancelled;
   const isLive = !(run.status === 'idle' || run.status === 'done' || run.status === 'failed');
-  // A run cancelled before its PR opened lands idle with no prNumber — it did
-  // NOT open a PR, so the "PR opened" copy + refine affordance must not show.
+  // Runs cancelled before opening a PR land idle without a `prNumber`.
   const hasPr = run.prNumber !== undefined;
-  // Issue #244: a folder-served design system has no repo to open a PR against.
-  // The run ends by writing its verified change into the user's own working
-  // tree, landing `idle` with `writtenFiles` and no `prNumber` — which the old
-  // `terminal && !hasPr` test read as "cancelled", so a SUCCESSFUL local write
-  // announced itself as "Export cancelled." with no result card at all.
+  // Folder-served runs write to the local working tree and land idle with
+  // `writtenFiles` instead of a `prNumber`.
   const isLocalWrite = run.repoSource?.kind === 'folder';
   const writtenFiles = run.writtenFiles ?? [];
 
-  // If the browser reloaded on this page while a local-folder export is still
-  // running, re-arm the confirmation poller so the file-write prompt still
-  // appears when the worker reaches `apply_plan`.
+  // If the browser reloaded while a local-folder export is still running,
+  // re-arm the confirmation poller so the file-write prompt still appears.
   useEffect(() => {
     if (isLive && isLocalWrite && !isDesktop() && canImportFolder()) {
       watchBrowserApplyConfirm();
     }
   }, [isLive, isLocalWrite]);
-  // Gated on isLocalWrite, NOT on writtenFiles alone: the GitHub arm records
-  // `writtenFiles` too, alongside the PR it opened (see the recordPr path in the
-  // worker's export/processRun.ts). Testing the array by itself would make a
-  // perfectly ordinary pull request report itself as "Written to your working
-  // tree."
+  // Gate on `isLocalWrite` because GitHub runs also populate `writtenFiles`
+  // alongside the PR.
   const wrote = isLocalWrite && writtenFiles.length > 0;
   const succeeded = hasPr || wrote;
   const terminal = run.status === 'idle' || run.status === 'done';
   const currentKey = phaseKeyFor(run.status, run.currentPhase);
   const phases = buildRunPhases({
     order: ORDER,
-    // "Apply to disk", not "Write to disk" — the preceding step is already
-    // called "Write code", and two adjacent "write" steps read as a stutter.
     labels: isLocalWrite ? { ...LABELS, pr: 'Apply to disk' } : LABELS,
     currentKey,
     failed: failed || cancelled,
@@ -263,8 +239,6 @@ function Detail({
   const root = useWrittenRoot(run.designSystemId, wrote);
   const prUrl = run.prUrl;
 
-  // The result folds into the card: its status line and the buttons that act
-  // on it.
   let cardStatus = runStatusFromPhases({
     phases,
     isLive,
@@ -277,9 +251,8 @@ function Detail({
           ? (firstLine(run.lastError) ?? 'The export run failed.')
           : 'It is writing code and running your repo’s checks. This updates live.',
   });
-  // The PR link and the written files stay on the card while a refinement
-  // re-runs, as the old result callout did; the status line is the result only
-  // once the run is at rest.
+  // Keep PR/written-file actions visible during refinements; only set the
+  // terminal result status once the run is idle/done.
   let actions: ReactNode = undefined;
   if (prUrl) {
     if (terminal) {
@@ -367,12 +340,8 @@ function Detail({
         placeholder:
           'e.g. "Use the useAuth() hook instead of prop-drilling the user, and add a loading skeleton."',
         onSubmit: async (text) => {
-          // A refined folder run does a SECOND applyToLocalFolder in finalize,
-          // which needs a live apply-mode relay. The daemon is only put there at
-          // create time (useHandoffRun), so without re-arming it here the run
-          // reaches `connecting_folder` and dies on the pairing timeout — a
-          // worse outcome than the hard block this replaced. Same serve-then-go
-          // ordering as PendingEditsSection.startBuild.
+          // Refinements on a folder run execute another `applyToLocalFolder` in
+          // finalize, so re-arm the apply-mode relay before submitting.
           if (isLocalWrite && canImportFolder() && run.designSystemId) {
             try {
               const outcome = await startComponentApply({
@@ -394,7 +363,7 @@ function Detail({
                 }
               }
             } catch {
-              /* Non-fatal — the run page reports whatever the worker hits. */
+              /* Non-fatal: the run page reports worker errors. */
             }
           }
           await onRefine(text);

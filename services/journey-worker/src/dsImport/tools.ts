@@ -1,6 +1,5 @@
-// Tools for the design-system-import agent. Mirrors the journey agent's
-// repo-exploration shape (list_files / read_file / grep) and adds DS-specific
-// config, build, curation, and publish tools.
+// Tools for the design-system-import agent: repo exploration plus DS config,
+// build, curation, and finalize.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -62,45 +61,36 @@ const IGNORE_DIRS = new Set([
   '.pnpm-store', 'coverage', '.vercel', '_site',
 ]);
 
-// Build-output directories listed one level deep without recursing so the agent
-// can check whether prebuilt artifacts exist (e.g. to decide if
-// `workspaceBuildCommand` is needed) without flooding tokens.
+// Build-output dirs listed one level deep without recursing.
 const SHALLOW_DIRS = new Set(['dist', 'build', 'out', 'lib', 'es', 'esm']);
 
-// Prune bulky `.yarn/` subdirs while keeping `.yarn/releases`, plugins, and
-// patches visible (matching `YARN_SERVED_SUBDIRS` in `folder_serve.rs`).
+// Prune bulky `.yarn/` subdirs while keeping releases, plugins, and patches
+// visible (matches `YARN_SERVED_SUBDIRS` in `folder_serve.rs`).
 const YARN_PRUNED_SUBDIRS = new Set([
   'cache', 'unplugged', 'install-state.gz', 'build-state.yml',
 ]);
 
-// Repo-relative entry paths that live inside a build-output directory. These
-// only exist after something builds them, and on a folder import they are never
-// present at all: the daemon's folder server honours `.gitignore`, and every
-// repo gitignores its own build output.
+// Entry paths inside build-output dirs (gitignored, so absent until built).
 const BUILD_OUTPUT_ENTRY = /(^|\/)(dist|build|out|lib|es|esm)\//;
 
-/**
- * Returns a hint when `entry` points at an artifact that does not exist and
- * nothing in the config will create it; `null` when the config is fine.
- */
+/** Returns a hint when `entry` points at a missing build-output file with no `workspaceBuildCommand`, or null. */
 async function checkEntryArtifact(
   repoRoot: string,
   config: { entry?: string; workspaceBuildCommand?: string },
 ): Promise<string | null> {
   const entry = config.entry;
   if (!entry || !BUILD_OUTPUT_ENTRY.test(entry)) return null;
-  // A build command may legitimately produce it. Trust that and let the real
-  // build adjudicate.
+  // workspaceBuildCommand may produce it.
   if (config.workspaceBuildCommand) return null;
   let abs: string;
   try {
     abs = safeResolve(repoRoot, entry);
   } catch {
-    return null; // path-escape is the resolver's error to raise, not ours
+    return null;
   }
   try {
     await fs.access(abs);
-    return null; // it's there: a prebuilt artifact committed to the repo
+    return null;
   } catch {
     return (
       `\`entry\` is \`${entry}\`, which is inside a build-output directory, and that file does not exist in the repo. ` +
@@ -112,11 +102,7 @@ async function checkEntryArtifact(
   }
 }
 
-/**
- * Whether `walk` should descend into a directory, given its repo-relative path.
- * Path-aware on purpose, because a flat basename check cannot express
- * "`.yarn/plugins` yes, `.yarn/cache` no".
- */
+/** Path-aware directory filter so `.yarn/plugins` is included while `.yarn/cache` is pruned. */
 function shouldDescend(relPath: string): boolean {
   const parts = relPath.split(path.sep);
   const name = parts[parts.length - 1];
@@ -124,7 +110,6 @@ function shouldDescend(relPath: string): boolean {
   if (parts[0] === '.yarn') {
     return parts.length === 1 ? true : !YARN_PRUNED_SUBDIRS.has(parts[1]);
   }
-  // Build output: list the directory itself, don't recurse into it.
   if (SHALLOW_DIRS.has(name)) return false;
   return true;
 }
@@ -134,78 +119,40 @@ export interface DsToolContext {
   serviceToken: string;
   runId: Id<'runs'>;
   repoRoot: string;
-  // owner/name string, passed to renderGeneratedManifest's `repo` field so
-  // the generated YAML comments carry the source reference.
+  // owner/name string passed to renderGeneratedManifest.
   repoLabel: string;
   turnIndex: { next: number };
-  // Latest proposed config + components. The tools update these locally as
-  // they fire, and the worker forwards each update to Backend. Tracking them
-  // here lets the manifest-renderer (in processRun) see the most recent state
-  // without re-fetching from Backend.
+  // Local mirror of config and components updated as tools run (avoids re-fetching from Backend).
   proposedConfig: ProposedConfigPatch;
   proposedComponents: ProposedComponent[];
-  // try_build attempts counter, capped at MAX_TRY_BUILD_ATTEMPTS by the worker.
   buildAttemptCount: { current: number };
-  // Classified errors from recent failed try_builds; 3 identical consecutive
-  // entries short-circuit the next try_build. Successes and different errors
-  // reset the streak.
+  // Recent try_build outcomes; MAX_SAME_CAUSE_FAILURES identical errors short-circuit the next build.
   recentClassifiedErrors: { values: string[] };
-  // Set by the `finalize` tool. The processRun loop reads it to know it
-  // should exit the agent loop and call markDsReadyForPublish (which stages
-  // the manifest on the row and lands the run in `idle` for user review).
+  // Set by finalize to exit the agent loop and stage the manifest.
   finalized: { value: boolean };
-  // Rendered + validated manifest cached by `finalize` so processRun does not
-  // re-render; stays null on validation failure so the agent can retry.
+  // Validated manifest cached by finalize; null until validation succeeds.
   generatedManifest: { value: GeneratedManifest | null };
-  // Tracks how many times the agent has tried (and failed) to validate at
-  // finalize. Capped at MAX_FINALIZE_VALIDATION_ATTEMPTS; after that, the
-  // tool surfaces a different shape that tells the agent to stop and give up.
   finalizeValidationAttempts: { current: number };
-  // Render-validation results from the most recent successful try_build (one
-  // entry per included component). processRun persists these to the run row
-  // at stage time so the idle-review UI can badge each component. `null`
-  // until the first successful build that ran a render check; stays the last
-  // known good if a later build fails (failed builds don't render-check).
+  // Per-component render results from the most recent successful try_build (null until first render check).
   lastRenderResults: { value: ComponentRenderResult[] | null };
-  // Set when the most recent render check failed at the bundle level: the
-  // bundle itself could not be evaluated (e.g. it imports a peer the runtime
-  // cannot resolve), so every component fails from one shared cause rather
-  // than N independent render errors. Distinct from per-component
-  // `renderErrors`, which are advisory and frameSource-fixable; a bundle-level
-  // failure is a build blocker the finalize gate refuses to publish over.
-  // `null` when the last render check loaded the bundle cleanly.
+  // Bundle-level load error from the most recent render check; blocks finalize when non-null.
   lastRenderBundleError: { value: string | null };
-  // Local mode only: `repoRoot` is the user's own folder rather than a copy.
-  // `visible` says which relative paths the agent may list and read, the same
-  // set the daemon would serve (see `localFolder.ts`). `buildDir` is a
-  // Statecraft-owned directory outside the folder where try_build writes its
-  // manifest and bundle. The build scratch is in the folder's git-ignored
-  // `.statecraft-live-build/` (see `localScratchDir`).
+  // Local mode: visibility filter matching the daemon and external build output dir (see localFolder.ts).
   localFolder?: { visible: (rel: string) => boolean; buildDir: string };
-  // Local mode only: set when try_build found that the folder needs a command
-  // run in it first, such as a package install. Holds the message for the
-  // user, which names the folder and the commands. The agent loop stops and
-  // the run fails with it, because Statecraft does not change the folder on
-  // its own.
+  // Local mode: user-facing message when the folder requires a manual setup command (stops the run).
   folderSetupNeeded: { value: string | null };
-  // The command that message offers the user to run, if any.
   folderSetupCommand: { value: OfferedSetupCommand | null };
-  // Clean publish-ready staged bundle metadata from the most recent successful
-  // try_build (cleared on a subsequent failed try_build). Consumed by
-  // processRun on finalize to upload stagedBundle for <1s publish.
+  // Publish-ready staged bundle metadata from the last successful try_build (cleared on failure).
   lastStagedBuild: { value: StagedBuildArtifact | null };
 }
 
-/** Whether the agent may see `rel`. Always true outside Local mode. */
 function isVisible(ctx: DsToolContext, rel: string): boolean {
   if (!ctx.localFolder) return true;
   return ctx.localFolder.visible(path.relative(ctx.repoRoot, path.resolve(ctx.repoRoot, rel)).split(path.sep).join('/'));
 }
 
 export const MAX_TRY_BUILD_ATTEMPTS = 5;
-// Max finalize YAML-validation failures before surfacing the error to the user.
 export const MAX_FINALIZE_VALIDATION_ATTEMPTS = 3;
-// Consecutive same-cause try_build failures before short-circuiting.
 export const MAX_SAME_CAUSE_FAILURES = 3;
 
 export function makeDsTools(ctx: DsToolContext) {
@@ -220,8 +167,6 @@ export function makeDsTools(ctx: DsToolContext) {
       const matches = (await walkAndGlob(ctx.repoRoot, pattern, true)).filter((rel) => isVisible(ctx, rel));
       const truncated = matches.length > MAX_LIST_RESULTS;
       const head = matches.slice(0, MAX_LIST_RESULTS);
-      // Paths are repo-authored, so wrap the list; keep the count line
-      // trusted.
       return [
         `Found ${matches.length} match${matches.length === 1 ? '' : 'es'}${truncated ? ` (showing first ${MAX_LIST_RESULTS})` : ''}:`,
         wrapUntrusted('repo file paths', head.join('\n'), { max: MAX_LIST_RESULTS * 400 }),
@@ -248,8 +193,7 @@ export function makeDsTools(ctx: DsToolContext) {
         const buf = await fs.readFile(abs, 'utf8');
         const slice = buf.slice(offset, offset + MAX_FILE_CHARS);
         const truncated = buf.length > offset + MAX_FILE_CHARS;
-        // Body is third-party repo source, so wrap it. `max` is above
-        // MAX_FILE_CHARS so the default 8k cap does not re-truncate.
+        // max exceeds MAX_FILE_CHARS so wrapUntrusted does not re-truncate.
         return [
           `--- ${relPath} (${buf.length} chars${offset > 0 ? `, from ${offset}` : ''}${truncated ? `, truncated` : ''}) ---`,
           wrapUntrusted(`repo file: ${relPath}`, slice, { max: MAX_FILE_CHARS + 200 }),
@@ -270,9 +214,7 @@ export function makeDsTools(ctx: DsToolContext) {
       flags: z.string().optional(),
     }),
     run: async ({ pattern, glob: globPat, flags = 'i' }: { pattern: string; glob?: string; flags?: string }) => {
-      // Only stateless flags. `g` and `y` make the reused RegExp carry
-      // `lastIndex` across the per-line `.test()`, silently skipping matches,
-      // and they add nothing to a per-line boolean scan.
+      // Strip stateful flags (g/y) so the reused RegExp does not advance lastIndex across lines.
       const safeFlags = flags.replace(/[^ims]/g, '');
       let regex: RegExp;
       try {
@@ -301,8 +243,6 @@ export function makeDsTools(ctx: DsToolContext) {
           }
         }
       }
-      // Matched lines are repo-authored, so wrap them; keep the count
-      // trusted.
       return hits.length
         ? `${hits.length} match${hits.length === 1 ? '' : 'es'}${hits.length >= MAX_GREP_RESULTS ? ' (capped)' : ''}:\n${wrapUntrusted('repo grep results', hits.join('\n'), { max: MAX_GREP_RESULTS * 400 })}`
         : 'No matches.';
@@ -341,8 +281,7 @@ export function makeDsTools(ctx: DsToolContext) {
           peerDependencies: pkg.peerDependencies,
           workspaces: pkg.workspaces,
         };
-        // List the lockfiles at the same directory level. They show the repo
-        // layout. They do not choose the package manager.
+        // Report sibling lockfiles for layout context (not used to pick packageManager).
         const pkgDir = path.dirname(abs);
         const lockSignals: string[] = [];
         for (const file of ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
@@ -350,11 +289,9 @@ export function makeDsTools(ctx: DsToolContext) {
             const stat = await fs.stat(path.join(pkgDir, file));
             if (stat.isFile()) lockSignals.push(file);
           } catch {
-            // ignore missing
+            // missing
           }
         }
-        // name/exports/dependency values are repo-controlled, so wrap the
-        // summary.
         return wrapUntrusted(
           `repo package.json: ${relPath}`,
           JSON.stringify({ pkg: subset, lockfiles: lockSignals }, null, 2),
@@ -577,12 +514,7 @@ export function makeDsTools(ctx: DsToolContext) {
         kind: 'tool_use',
         content: JSON.stringify({ tool: 'propose_config', input }),
       });
-      // Return the merged ctx.proposedConfig so the agent can verify what is
-      // actually staged. This catches the case where it called propose_config
-      // but the value silently did not land (the worker hit a validation error
-      // and swallowed it, or the agent misremembers what it last set). Without
-      // it the only signal back to the agent was "Updated proposed config: X",
-      // which echoes the input keys but does not prove they persisted.
+      // Return the merged config so the agent can verify what persisted.
       return JSON.stringify({
         ok: true,
         appliedKeys: Object.keys(input),
@@ -673,8 +605,7 @@ export function makeDsTools(ctx: DsToolContext) {
           hint: `You've used all ${MAX_TRY_BUILD_ATTEMPTS} try_build attempts for this run. Stop attempting builds. If your most recent try_build succeeded, call finalize. Otherwise, end your turn with a plain-text message naming the blocker and the one hint to give in a new import — the run will end as failed.`,
         });
       }
-      // Same-cause guard: short-circuit without consuming an attempt when the
-      // last MAX_SAME_CAUSE_FAILURES failures share the same classifiedError.
+      // Short-circuit without consuming an attempt after MAX_SAME_CAUSE_FAILURES identical errors.
       const recent = ctx.recentClassifiedErrors.values;
       if (
         recent.length >= MAX_SAME_CAUSE_FAILURES &&
@@ -689,8 +620,7 @@ export function makeDsTools(ctx: DsToolContext) {
           hint: `Your last ${MAX_SAME_CAUSE_FAILURES} try_build attempts all failed with the same classified cause (\`${stuckCause}\`). A fourth attempt is unlikely to help — your understanding of one of the proposedConfig fields is probably wrong. Stop calling try_build. End your turn with a plain-text message that names the blocker in plain language and the one hint to give when starting a new import. The run will end as failed — do not imply it will publish.`,
         });
       }
-      // Preflight: fail fast without consuming an attempt if `entry` points to
-      // a missing build-output file and no `workspaceBuildCommand` will create it.
+      // Fail fast without consuming an attempt if entry points to a missing build artifact.
       const missingArtifact = await checkEntryArtifact(ctx.repoRoot, ctx.proposedConfig);
       if (missingArtifact) {
         return JSON.stringify({
@@ -704,8 +634,6 @@ export function makeDsTools(ctx: DsToolContext) {
       const attemptId = `att_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
       ctx.buildAttemptCount.current += 1;
 
-      // Flip status to `building` while the bundler runs so the UI shows
-      // active build progress instead of a stalled "analyzing" state.
       try {
         await ctx.client.updateDsRun(ctx.serviceToken, ctx.runId, {
           status: 'building',
@@ -715,8 +643,7 @@ export function makeDsTools(ctx: DsToolContext) {
         // ignore
       }
 
-      // Poll run status every 5s during long builds so `cancel_requested`
-      // aborts the subprocess instead of waiting for the next turn boundary.
+      // Poll for cancel_requested during long builds to abort the subprocess promptly.
       const cancelController = new AbortController();
       const POLL_INTERVAL_MS = 5_000;
       const cancelPoller = setInterval(() => {
@@ -728,7 +655,7 @@ export function makeDsTools(ctx: DsToolContext) {
             }
           })
           .catch(() => {
-            // ignore: a transient Backend blip shouldn't kill the build
+            // ignore transient polling errors
           });
       }, POLL_INTERVAL_MS);
 
@@ -744,11 +671,7 @@ export function makeDsTools(ctx: DsToolContext) {
         });
       } finally {
         clearInterval(cancelPoller);
-        // Restore `analyzing` regardless of outcome so the agent loop's
-        // next turn (read files / propose corrections) renders correctly.
-        // Skip the restore on cancel: the agent loop will see
-        // cancel_requested at its next boundary check and exit, and
-        // processRun's cancel branch sets the final phase.
+        // Restore analyzing status unless cancelled (the cancel path sets the final status).
         if (!cancelController.signal.aborted) {
           try {
             await ctx.client.updateDsRun(ctx.serviceToken, ctx.runId, {
@@ -760,11 +683,7 @@ export function makeDsTools(ctx: DsToolContext) {
           }
         }
       }
-      // Track this attempt's outcome for the same-cause guard. Push the
-      // classified-error string on failure; push an empty sentinel on success
-      // (or a differently-classified failure), which breaks the streak either
-      // way. We keep the full history rather than just the last 3, so the trim
-      // is the slice in the guard above.
+      // Record outcome for the same-cause streak guard (__ok__ breaks any failure streak).
       ctx.recentClassifiedErrors.values.push(
         outcome.attempt.ok ? '__ok__' : outcome.attempt.classifiedError ?? 'build_failed',
       );
@@ -793,12 +712,7 @@ export function makeDsTools(ctx: DsToolContext) {
           classifiedError: outcome.attempt.classifiedError,
         }),
       });
-      // 0-KB-CSS signal. A successful build that emits no CSS usually
-      // means components will render unstyled, because the global stylesheet
-      // never entered the build graph. We surface it as an advisory rather
-      // than a failure, because a pure runtime CSS-in-JS library legitimately
-      // emits 0 build CSS; suppress the warning when the agent has declared
-      // such an engine via styleCache.
+      // Warn when a successful build emits 0 KB of CSS unless a runtime styleCache is declared.
       const cssBytes = outcome.payload.bytes?.css ?? 0;
       const runtimeCssInJs =
         ctx.proposedConfig.styleCache !== undefined &&
@@ -808,13 +722,7 @@ export function makeDsTools(ctx: DsToolContext) {
           ? "Build succeeded but emitted 0 KB of CSS — components will most likely render UNSTYLED on the canvas. The styling context the entry barrel relies on (a global stylesheet, CSS reset, or theme provider) never entered the bundle. Fix it: for Tailwind, check tailwindMode + tailwindGlobalsCss (+ tailwindContent if classes are being purged); otherwise add a `frameSource` that imports the global stylesheet (e.g. `import './src/styles/globals.css'`) and mounts any provider/injector the app uses. Then re-run try_build and confirm CSS bytes are non-zero. (If this DS injects all styles at runtime via CSS-in-JS, set styleCache and ignore this.)"
           : undefined;
 
-      // Render-validation advisory. The build succeeded and we mounted each
-      // included component (via its palette snippet, wrapped in the bundle's
-      // frameComponent). `renderResults` is full per-component data we stash
-      // for the idle-review UI; the agent only needs the failures as an
-      // advisory. They are not failures, because components that genuinely
-      // need runtime data may throw and the user makes the final call. Strip
-      // the raw arrays from the spread so the tool_result stays focused.
+      // Stash full per-component render results for the UI; surface only failures to the agent.
       const {
         renderResults,
         renderSkipped,
@@ -824,25 +732,16 @@ export function makeDsTools(ctx: DsToolContext) {
         ...buildPayload
       } = outcome.payload;
       if (renderResults) ctx.lastRenderResults.value = renderResults;
-      // Reset (or set) the bundle-level error each successful build that ran a
-      // render check, so the finalize gate reflects the latest attempt rather
-      // than a stale failure the agent has since fixed.
       if (!renderSkipped) ctx.lastRenderBundleError.value = renderBundleError ?? null;
 
-      // Bundle-level load failure is a build blocker (finalize refuses to
-      // publish over it), so surface it as a single error instead of N
-      // per-component errors. Assigning to getter-only window globals
-      // (`navigator`, `location`, `history`, etc.) throws in strict-mode ES
-      // modules (including the canvas), so route it to a dedicated shim hint.
+      // Bundle-level load failures block finalize; detect getter-only window global assignments.
       const readonlyGlobal = /Cannot set property (\w+) of|Attempted to assign to readonly property/.exec(
         renderBundleError ?? '',
       );
       const renderAdvisory = renderBundleError
         ? {
             renderBundleError,
-            // Mapped back through the build's source maps, so it names the
-            // repo's own file rather than a column in an emitted chunk.
-            // Absent on an older CLI that emits no maps.
+            // Mapped via source maps when available.
             renderBundleModule,
             renderHint: readonlyGlobal
               ? 'BUNDLE-LEVEL render failure: your own code assigned to a READ-ONLY browser global' +
@@ -915,12 +814,8 @@ export function makeDsTools(ctx: DsToolContext) {
             };
           })();
 
-      // Free-identifier check. Names read unconditionally at module scope in
-      // statically-imported chunks (`loadFatal`) throw before any component
-      // evaluates, so escalate them to fatal and report the complete set at
-      // once (matching the daemon check; `BUILD_TIME_CONSTANT` only chooses
-      // hint wording). Unbound names inside function bodies or lazy chunks
-      // remain advisory below.
+      // Module-scope free identifiers in static chunks (loadFatal) throw on
+      // import, so fail the build and report all of them at once.
       const usingRepoBundler = Boolean(
         ctx.proposedConfig.bundler && ctx.proposedConfig.bundler !== 'legacy',
       );
@@ -963,13 +858,9 @@ export function makeDsTools(ctx: DsToolContext) {
         });
       }
 
-      // Everything the fatal arm above did not return on. A name in here is
-      // read inside a function body, or only from a lazily-imported chunk. It
-      // is real, but it does not stop the bundle loading.
+      // Non-fatal free identifiers (inside function bodies or lazy chunks).
       const freeNames = (freeIdentifiers?.free ?? []).filter((f) => f.loadFatal !== true);
       const verified = freeIdentifiers?.runtimeVerified === true;
-      // A scan that could not read part of the chunk graph proves nothing when
-      // it comes back empty, so say so rather than staying silent.
       const partialScan =
         outcome.attempt.ok && (freeIdentifiers?.missingChunks ?? 0) > 0
           ? `The free-identifier scan could not read ${freeIdentifiers!.missingChunks} of the bundle's chunks, so it covered only part of it. Treat a clean result here as "not checked".`
@@ -1019,14 +910,10 @@ export function makeDsTools(ctx: DsToolContext) {
     description:
       "Signal that you're done iterating and ready to publish. Internally this renders the design-system YAML from your proposed_config + included proposed_components and validates it against the schema. **If validation fails, the tool returns the structured errors and you must call propose_config / propose_components with corrections, then call finalize again** — the run does NOT publish until validation passes. Only call once try_build has succeeded at least once.",
     inputSchema: z.object({
-      // Optional summary the user sees on the success card. Defaults to a
-      // worker-generated line if absent.
       summary: z.string().optional(),
     }),
     run: async ({ summary }: { summary?: string }) => {
-      // Require at least one successful try_build and a green most-recent build;
-      // otherwise publish (same daemon gate as `--build-only`) fails after the
-      // agent can no longer iterate.
+      // Require a passing most-recent try_build before finalizing.
       const buildHistory = ctx.recentClassifiedErrors.values;
       const everSucceeded = buildHistory.includes('__ok__');
       const lastBuild =
@@ -1052,9 +939,7 @@ export function makeDsTools(ctx: DsToolContext) {
         });
       }
 
-      // Refuse to finalize on catastrophic render failure (bundle-level load
-      // error or 100% of included components failing). Partial per-component
-      // failures remain advisory; skipped render checks leave both signals null.
+      // Block finalize on bundle-level load errors or 100% component render failures.
       const lastResults = ctx.lastRenderResults.value;
       const bundleErr = ctx.lastRenderBundleError.value;
       const allComponentsFailed =
@@ -1083,11 +968,7 @@ export function makeDsTools(ctx: DsToolContext) {
         });
       }
 
-      // Render the manifest from the current ctx state: the same call
-      // processRun would have made post-loop. Rendering here runs the
-      // validator before flipping `finalized`, ensuring the agent gets a
-      // chance to correct YAML-shape errors before the run lands in
-      // `publishing`.
+      // Render and validate YAML before setting finalized so the agent can fix schema errors.
       const included = ctx.proposedComponents.filter((c) => c.included);
       const manifest = renderGeneratedManifest({
         config: ctx.proposedConfig,
@@ -1110,9 +991,6 @@ export function makeDsTools(ctx: DsToolContext) {
           }),
         });
 
-        // Cap reached, so return a different shape that tells the agent to
-        // stop trying. With no manifest staged, the run ends as `failed`
-        // post-loop (processRun's give-up branch); the user starts a new import.
         if (ctx.finalizeValidationAttempts.current >= MAX_FINALIZE_VALIDATION_ATTEMPTS) {
           return JSON.stringify({
             ok: false,
@@ -1140,7 +1018,6 @@ export function makeDsTools(ctx: DsToolContext) {
         });
       }
 
-      // Cache the validated manifest so processRun doesn't have to re-render.
       ctx.generatedManifest.value = manifest;
       ctx.finalized.value = true;
       await ctx.client.appendDsTurn(ctx.serviceToken, ctx.runId, {
@@ -1167,11 +1044,7 @@ export function makeDsTools(ctx: DsToolContext) {
 
 // -- helpers ----
 
-/**
- * `listBuildOutput` is opt-in and only `list_files` sets it. `grep` must not,
- * because its file set is read, and a `dist/` full of multi-MB minified bundles
- * would burn the token budget to say nothing. Existence is a listing question.
- */
+/** `listBuildOutput` is opt-in for `list_files`; `grep` leaves it false to avoid reading minified `dist/` bundles. */
 async function walkAndGlob(
   root: string,
   pattern: string,
@@ -1202,10 +1075,7 @@ async function walk(
     const childRel = rel ? path.join(rel, entry.name) : entry.name;
     if (entry.isDirectory()) {
       if (!shouldDescend(childRel)) {
-        // A build-output directory: list its immediate files but do not
-        // recurse. One level is enough to answer "is there an index.js in
-        // dist/?", which decides whether `workspaceBuildCommand` is required,
-        // and it costs a few entries rather than a subtree.
+        // List build-output dirs one level deep without recursing.
         if (listBuildOutput && SHALLOW_DIRS.has(entry.name)) {
           await listShallow(root, childRel, out, regex);
         }

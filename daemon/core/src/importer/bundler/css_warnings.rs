@@ -179,9 +179,9 @@ pub fn scan_missing_font_faces(
 /// `next/font`). Suppresses `font_family_not_bundled` for repos that only use
 /// named system-font stacks and ship no webfonts at all.
 ///
-/// Intentionally a repo-wide boolean rather than a per-family match: matching
-/// specific family names across `@font-face`, filenames, and `localFont` has
-/// high false-negative risk. Only runs when a family is already missing.
+/// Repo-wide boolean (not per-family) to avoid false negatives across
+/// `@font-face`, filenames, and `localFont`. Only runs when a family is already
+/// missing.
 pub(super) fn repo_ships_a_webfont(repo_root: &Path) -> bool {
     const FONT_EXTS: &[&str] = &["woff2", "woff", "ttf", "otf", "eot"];
     const MAX_ENTRIES: usize = 200_000;
@@ -472,11 +472,11 @@ pub fn scan_manifest_aware_warnings(
 /// Rollup due to `package.json`'s `sideEffects` field (`false` or a list
 /// omitting the importing module's extension).
 ///
-/// Checks CSS declarations (rather than selectors, which minifiers rewrite)
-/// against the emitted CSS. Reports instead of patching Vite config: setting
-/// `moduleSideEffects: true` in `resolveId` is a no-op (Rollup evaluates
-/// `sideEffects` on the importing package before resolving the CSS id), and
-/// overriding `treeshake.moduleSideEffects` disables tree-shaking globally.
+/// Matches CSS declarations (minifiers rewrite selectors) against emitted CSS.
+/// Reports without patching Vite config: setting `moduleSideEffects: true` in
+/// `resolveId` is a no-op (Rollup evaluates `sideEffects` on the importing
+/// package before resolving the CSS id), and overriding
+/// `treeshake.moduleSideEffects` disables tree-shaking globally.
 pub fn scan_dropped_css_imports_for_test(
     css: &[u8],
     repo_root: &Path,
@@ -716,8 +716,8 @@ pub(super) fn side_effect_css_specifiers(source: &str) -> Vec<String> {
 /// Whitespace-stripped `property:value` pairs from a stylesheet, as a
 /// fingerprint that survives minification.
 ///
-/// Declarations rather than selectors: a minifier rewrites `*::before` to
-/// `*:before` and collapses rules, but it never rewrites `box-sizing:inherit`.
+/// Uses declarations because minifiers rewrite selectors (e.g. `*::before` ->
+/// `*:before`) but preserve `property:value` pairs.
 pub(super) fn css_declaration_fingerprints(css: &str) -> Vec<String> {
     const MAX: usize = 40;
     let mut out: Vec<String> = Vec::new();
@@ -893,8 +893,8 @@ pub fn scan_missing_icon_source(
 
 /// Detect SVG glyphs shipped via `data:image/svg+xml` or `.svg` URLs on
 /// glyph-carrying properties (`mask-image`, `-webkit-mask-image`,
-/// `background-image`). Anchored to those properties rather than scanning the
-/// whole stylesheet so decorative `background` shorthands don't silence the check.
+/// `background-image`). Scoped to these properties so decorative `background`
+/// shorthands do not silence the check.
 pub(super) fn css_declares_data_uri_glyphs(css: &str) -> bool {
     const GLYPH_PROPS: &[&str] = &["mask-image", "-webkit-mask-image", "background-image"];
     GLYPH_PROPS.iter().any(|prop| {
@@ -949,8 +949,8 @@ pub(super) fn svg_path_literal_offsets(text: &str) -> Vec<usize> {
 /// Maps each `scope:` name to its local minified binding via the ESM export map
 /// (`export { Fe as Icon }`), then checks whether any whole-word occurrence of
 /// that binding sits within [`ICON_GLYPH_PROXIMITY_BYTES`] of an SVG path
-/// literal. Uses all occurrences rather than declarations alone because mangled
-/// names have no reliable declaration syntax without full parsing.
+/// literal. Checks all occurrences because mangled bindings have no reliable
+/// declaration syntax without full parsing.
 pub(super) fn icon_component_draws_its_own_glyphs(js: &[u8], icon_components: &[&String]) -> bool {
     let Ok(text) = std::str::from_utf8(js) else {
         return false;
@@ -1230,10 +1230,9 @@ pub(super) fn scan_skipped_public_dir(repo_root: &Path) -> Option<BuildWarning> 
 /// Warn when a high fraction of `var(--x)` references in emitted CSS have no
 /// matching declaration and no fallback.
 ///
-/// Uses a ratio rather than a raw count because runtime theme providers and
-/// layout primitives legitimately inject custom properties at runtime (e.g.
-/// `--p-*`, `--radix-*`). References with fallbacks (`var(--x, 1rem)`) are
-/// excluded from the numerator since they are optional hooks.
+/// Uses a ratio because runtime theme providers and layout primitives
+/// legitimately inject some custom properties (e.g. `--p-*`, `--radix-*`).
+/// References with fallbacks (`var(--x, 1rem)`) are excluded from the numerator.
 pub(super) fn scan_undefined_custom_properties(css: &[u8]) -> Option<BuildWarning> {
     let text = std::str::from_utf8(css).ok()?;
     let declared = collect_declared_custom_properties(text);

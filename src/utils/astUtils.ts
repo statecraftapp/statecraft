@@ -433,8 +433,7 @@ export const checkJsxParse = (code: string): unknown | null => {
 };
 
 /**
- * Transforms code by injecting a data-element-id into every JSX element.
- * The ID is the start and end position of the node in the format "start:end".
+ * Injects a `data-element-id` attribute into every JSX element.
  */
 export const injectElementIds = (code: string, stateId: string): string => {
     type Edit = { pos: number; text: string };
@@ -443,12 +442,10 @@ export const injectElementIds = (code: string, stateId: string): string => {
         let elementIndex = 0;
         walkJsx(code, {
             JSXOpeningElement(path) {
-                // Skip fragments
                 if (astTypes.isJSXFragment(path.parent)) return;
 
                 const id = `${stateId}-el-${elementIndex++}`;
 
-                // Check if data-element-id already exists
                 const hasId = path.node.attributes.some(
                     // eslint-disable-next-line @typescript-eslint/no-explicit-any
                     (attr: any) => astTypes.isJSXAttribute(attr) && attr.name?.name === 'data-element-id'
@@ -618,7 +615,6 @@ export const updateElementProp = (
                     return {
                         visitor: {
                             JSXOpeningElement(path: any) {
-                                // Skip fragments
                                 if (t.isJSXFragment(path.parent)) return;
 
                                 const start = path.node.start;
@@ -626,28 +622,18 @@ export const updateElementProp = (
                                 const currentId = `${stateId}-el-${elementIndex++}`;
 
                                 if (currentId === targetId) {
-                                    // `children` is a JSX-syntactic prop: in source it lives
-                                    // between the opening and closing tags, not as an
-                                    // attribute. Writing it as an attribute (the default
-                                    // branch below) produces `<Foo children={...}>existing</Foo>`,
-                                    // where both forms coexist and the output is either
-                                    // wrong or confusingly duplicated. Rewrite the children
-                                    // span directly instead.
+                                    // `children` lives between the opening and closing tags in JSX,
+                                    // not as an attribute, so rewrite the children span directly.
                                     if (propName === 'children') {
                                         const jsxElement = path.parent;
                                         if (t.isJSXElement(jsxElement)) {
                                             const openingEnd = path.node.end;
                                             const closingElement = jsxElement.closingElement;
                                             if (closingElement) {
-                                                // `<Foo>…</Foo>`: replace everything between
-                                                // the opening `>` and the `</Foo>`.
                                                 newCode = code.substring(0, openingEnd)
                                                     + String(newValue)
                                                     + code.substring(closingElement.start);
                                             } else {
-                                                // `<Foo />`: expand into opening + closing
-                                                // form around the new children. Tag name is
-                                                // copied verbatim from the opening element.
                                                 const openingTagText = code.substring(path.node.start, openingEnd);
                                                 const rebuiltOpening = openingTagText.replace(/\s*\/\s*>$/, '>');
                                                 const tagName = String((path.node.name as any).name ?? '');
@@ -670,9 +656,7 @@ export const updateElementProp = (
                                             foundAttr = true;
 
                                             if (newValue === null) {
-                                                // Remove attribute outright. Consume one leading
-                                                // whitespace char if present so the tag doesn't
-                                                // end up with a double space.
+                                                // Remove attribute and one leading whitespace char to avoid double spaces.
                                                 let attrStart = attr.start;
                                                 const attrEnd = attr.end;
                                                 if (attrStart > 0 && /\s/.test(code[attrStart - 1])) attrStart--;
@@ -681,25 +665,19 @@ export const updateElementProp = (
                                                 break;
                                             }
 
-                                            // Handle generating the new value string based on type
                                             let newValueStr = '';
                                             if (valueType === 'string') {
                                                 newValueStr = `"${escapeJsxAttrValue(newValue)}"`;
                                             } else if (valueType === 'expression') {
                                                 newValueStr = `{${newValue}}`;
                                             } else {
-                                                // number or boolean
                                                 newValueStr = `{${newValue}}`;
                                             }
 
-                                            // Replace just the attribute part in the raw code
                                             if (attr.value === null) {
-                                                // It was a shorthand boolean
                                                 if (newValue === false || newValue === "false") {
-                                                    // Remove attribute completely
                                                     newCode = code.substring(0, attr.start) + code.substring(attr.end);
                                                 } else {
-                                                    // Turn shorthand into explicit
                                                     newCode = code.substring(0, attr.end) + `={true}` + code.substring(attr.end);
                                                 }
                                             } else {
@@ -710,10 +688,7 @@ export const updateElementProp = (
                                         }
                                     }
 
-                                    // If attribute not found, we need to add it.
-                                    // Null-clear on a missing attribute is a no-op.
                                     if (!foundAttr && newValue !== null) {
-                                        // Insert right before the closing > or /> of the opening element
                                         const openingTagStr = code.substring(start, end);
                                         const insertPos = start + openingTagStr.lastIndexOf(openingTagStr.endsWith('/>') ? '/' : '>');
 
@@ -743,14 +718,13 @@ export const updateElementProp = (
 };
 
 /**
- * Parses the code and finds the element ID of the deepest JSX element that encompasses the given character index.
+ * Finds the element ID of the deepest JSX element containing `position`.
  */
 export const findElementAtPosition = (code: string, position: number, stateId: string): string | null => {
     let foundId: string | null = null;
     let fallbackId: string | null = null;
 
-    // We want the deepest node that contains the position.
-    // Since Babel visits top-down, the last node we visit that contains the position will be the deepest.
+    // Traversal is top-down, so the last matching node visited is the deepest.
     try {
         let elementIndex = 0;
         runJsxPlugins(code, {
@@ -760,25 +734,18 @@ export const findElementAtPosition = (code: string, position: number, stateId: s
                     return {
                         visitor: {
                             JSXOpeningElement(path: any) {
-                                // Skip fragments
                                 if (t.isJSXFragment(path.parent)) return;
 
                                 const start = path.node.start;
                                 const end = path.node.end;
-
-                                // The JSXOpeningElement represents just `<Button prop="x">`
-                                // We often want to select the element if we click anywhere inside its tag OR its children 
-                                // So we check the parent JSXElement bounds which encompasses `<Button>...children...</Button>`
                                 const fullStart = path.parent.start;
                                 const fullEnd = path.parent.end;
 
                                 const currentId = `${stateId}-el-${elementIndex++}`;
 
-                                // We keep track of the opening tag strictly
                                 if (position >= start && position <= end) {
                                     foundId = currentId;
                                 }
-                                // But also track the general encompassment as a weak fallback
                                 else if (position >= fullStart && position <= fullEnd) {
                                     fallbackId = currentId;
                                 }
@@ -789,7 +756,7 @@ export const findElementAtPosition = (code: string, position: number, stateId: s
             ]
         });
     } catch {
-        // If code is currently invalid/typing, just ignore.
+        // Ignore invalid code while typing.
     }
 
     return foundId || fallbackId;
@@ -805,13 +772,8 @@ export const insertChildElement = (
     stateId: string,
     snippet: string
 ): string | null => {
-    // Foreign-content boundary. Two cleanups before splicing:
-    //   1. Re-mint pids so clipboard/tray-app identity doesn't collide with
-    //      existing elements in this project.
-    //   2. Strip `data-transition`, because a transition record has a single
-    //      carrier element (enforced by setTransitionAttribute), so a pasted
-    //      copy must not claim to source the same transition as the original.
-    //      The user can re-wire a transition to the copy explicitly.
+    // Re-mint pids to avoid collisions with existing elements, and strip
+    // `data-transition` so pasted copies do not claim the original's transition.
     snippet = regeneratePidsInCode(snippet);
     snippet = removeMarker(snippet, 'data-transition');
 
@@ -1616,15 +1578,9 @@ const objectExpressionEntries = (t: any, expr: any, src: string): StylePropMap |
 };
 
 /**
- * Classifies one JSX attribute into the framework-neutral `SnippetAttr` shape.
- *
- * The classification mirrors `getElementInfo` above, attribute for attribute,
- * because `matchTextStyle` compares a parsed snippet against a parsed element
- * and the two have to agree about what a value is. In particular a string
- * literal inside an expression container (`size={'lg'}`) is an *expression*
- * here, exactly as `getElementInfo` reports it — Vue's parser unwraps the
- * equivalent `:size="'lg'"` because Vue's own `getElementInfo` does, and each
- * side mirroring itself is what keeps them comparable.
+ * Classifies one JSX attribute into `SnippetAttr`, matching `getElementInfo`
+ * so `matchTextStyle` can compare parsed snippets against parsed elements.
+ * String literals inside `{...}` stay expressions here, matching `getElementInfo`.
  */
 const classifyJsxAttr = (t: any, a: any, src: string): SnippetAttr => {
     if (!t.isJSXAttribute(a)) {
@@ -1660,9 +1616,7 @@ const classifyJsxAttr = (t: any, a: any, src: string): SnippetAttr => {
             return { ...base, value: { kind: 'literal', value: expr.value }, literalText: String(expr.value) };
         }
         const code = src.slice(expr.start, expr.end);
-        // `literalText` is the decoded string where there is one, so a class list
-        // written as `className={"a b"}` still tokenises — and never tokenises
-        // into the quote characters, which would splice invalid JSX back out.
+        // Decode string literals so `className={"a b"}` tokenises without quotes.
         const literalText = t.isStringLiteral(expr) ? expr.value : null;
         const styleProps = isStyleAttr(name) ? objectExpressionEntries(t, expr, src) : null;
         return { ...base, value: { kind: 'expression', code }, literalText, styleProps };
@@ -1670,19 +1624,14 @@ const classifyJsxAttr = (t: any, a: any, src: string): SnippetAttr => {
     return { ...base, value: { kind: 'expression', code: src.slice(a.value.start, a.value.end) }, literalText: null };
 };
 
-/** Snippets are stable strings and the panel re-reads them on every render, so
- *  the parse is memoised by content. */
+/** Snippets are stable strings and the panel re-reads them on every render, so memoise by content. */
 const snippetOpeningCache = new Map<string, SnippetOpening | null>();
 
 /**
- * Parses a text-style snippet's root opening element. The React half of
- * `textRoles.SnippetParser`; `vueAstUtils.parseVueSnippetOpening` is the other.
- *
- * Per-attribute rather than one raw string, so the class list can be merged
- * token-wise and the inline style property-wise while everything else is written
- * back verbatim. Returns null when the snippet does not open with a JSX element
- * — which is also what a snippet authored for Vue does here, since `:size` is
- * not a valid JSX attribute name.
+ * Parses a text-style snippet's root opening element (React counterpart of
+ * `vueAstUtils.parseVueSnippetOpening`). Attributes are kept structured so
+ * `className` and `style` can merge token/property-wise. Returns null if the
+ * snippet does not open with a valid JSX element.
  */
 export const parseSnippetOpening = (snippet: string): SnippetOpening | null => {
     const cached = snippetOpeningCache.get(snippet);
@@ -1731,15 +1680,12 @@ export const applyTextStyle = (
     governance: TextStyleGovernance,
 ): string | null => {
     const { tagName } = opening;
-    // Guard the replacement so we never splice arbitrary text into source.
     if (!/^[A-Za-z][\w.-]*$/.test(tagName)) return null;
 
     const snippetTokens = snippetClassTokens(opening);
     const snippetStyle = snippetStyleProps(opening);
     const snippetHasStyle = Object.keys(snippetStyle).length > 0;
-    // A spread is never written onto the user's element: it names no fixed
-    // attribute, and inserting one would import a binding from the snippet's
-    // scope that does not exist in theirs.
+    // Skip spreads since they have no fixed attribute name and reference snippet-local bindings.
     const snippetAttrs = opening.attrs.filter(
         a => a.kind !== 'spread' && !(a.name && (isClassAttr(a.name) || isStyleAttr(a.name))),
     );
@@ -1791,10 +1737,7 @@ export const applyTextStyle = (
                                         });
                                         continue;
                                     }
-                                    // Inline style is a bag, so it merges per
-                                    // property rather than being replaced whole:
-                                    // the padding and border-radius the panel's
-                                    // own CSS editors wrote live in here too.
+                                    // Merge inline styles per property to preserve panel CSS edits.
                                     if (name && isStyleAttr(name)) {
                                         styleSeen = true;
                                         if (!snippetHasStyle) continue;
@@ -1819,9 +1762,7 @@ export const applyTextStyle = (
                                         });
                                         continue;
                                     }
-                                    // The outgoing style's own props, and only
-                                    // those. Take the whitespace in front of the
-                                    // attribute with it so no gap is left.
+                                    // Strip outgoing governed props and their leading whitespace.
                                     if (name && governance.propNames.has(name)) {
                                         let ws = attr.start;
                                         while (ws > 0 && /\s/.test(code[ws - 1])) ws--;
@@ -1829,16 +1770,9 @@ export const applyTextStyle = (
                                     }
                                 }
 
-                                // The incoming style's attributes go in last,
-                                // just before the closing `>`, because JSX is
-                                // last-wins: inserted after the tag name they
-                                // would sit before an existing `{...props}`,
-                                // which would then override the style the user
-                                // just picked. `updateElementProp` anchors here
-                                // for the same reason. Nothing they collide with
-                                // can survive to that position — every prop the
-                                // snippet sets is governed, so the element's copy
-                                // was already removed above.
+                                // Insert incoming attributes right before `>` / `/>` so they win
+                                // over any preceding `{...props}` spread (governed props were
+                                // already stripped above).
                                 const inserted = [
                                     ...(classSeen || snippetTokens.length === 0
                                         ? []
@@ -1850,8 +1784,6 @@ export const applyTextStyle = (
                                               .join(', ')} }}`]),
                                     ...snippetAttrs.map(a => a.source),
                                 ];
-                                // The rename is its own edit now that the insert
-                                // has moved away from the tag name.
                                 if (nextTag !== currentTag) {
                                     out.push({
                                         start: path.node.name.start,
@@ -2270,16 +2202,11 @@ export const findTextOccurrencesInSubtree = (
                             JSXText(path: any) {
                                 const node = path.node;
                                 if (!inRoot(node)) return;
-                                // `node.value` is decoded (`&amp;` → `&`), while `node.start/end`
-                                // index the raw source. Mixing the two truncates the replacement
-                                // span mid-entity: editing `Verify &amp; send` used to write
-                                // `Send nowsend`. Derive `text` from the decoded value (it's what
-                                // React renders, and callers match it against DOM text) but derive
-                                // `start`/`end` from the raw source.
+                                // `node.value` is entity-decoded (matching DOM text), while
+                                // `node.start/end` index raw source, so compute `start`/`end`
+                                // from raw source to avoid truncating entities.
                                 const decoded: string = node.value ?? '';
-                                // Mirror React's whitespace handling: if the text contains a newline,
-                                // React trims whitespace-and-newline runs at both edges. A text that
-                                // is only whitespace-with-newlines renders to nothing at all.
+                                // Match React's JSXText newline whitespace trimming.
                                 const trimmed = decoded.replace(/^[ \t]*\n\s*/, '').replace(/\s*\n[ \t]*$/, '');
                                 if (trimmed.length === 0) return;
                                 if (!/\S/.test(trimmed)) return;
@@ -2306,8 +2233,7 @@ export const findTextOccurrencesInSubtree = (
                             ObjectProperty(path: any) {
                                 const node = path.node;
                                 if (!inRoot(node)) return;
-                                // Only interested when we're somewhere inside a JSXExpressionContainer
-                                // in the subtree (i.e. an object literal passed as a prop).
+                                // Only match object literals inside a JSXExpressionContainer (props).
                                 let ancestor = path.parentPath;
                                 let insideExpr = false;
                                 while (ancestor) {
@@ -2404,23 +2330,17 @@ export const getOutermostPid = (code: string): string | null => {
     return found;
 };
 
-// Plain HTML elements that are interactive triggers by nature.
 const INTERACTIVE_HTML_TAGS = new Set([
     'button', 'a', 'input', 'select', 'textarea', 'summary', 'label',
 ]);
-// Component names that are conventionally clickable triggers. Matched
-// case-insensitively against the JSX tag name.
 const INTERACTIVE_COMPONENT_RE = /(?:^|[A-Z])(?:button|link|menuitem|anchor|pressable|chip|tab)$/i;
-// Filler words stripped from a transition label before matching it against
-// element text: command verbs and articles/prepositions that carry no signal.
+// Stopwords stripped from transition labels before matching element text.
 const TRIGGER_LABEL_STOPWORDS = new Set([
     'click', 'tap', 'press', 'select', 'choose', 'open', 'close', 'submit',
     'go', 'goes', 'then', 'the', 'and', 'for', 'your', 'our', 'this', 'that',
     'with', 'from', 'into', 'view', 'see', 'here', 'button', 'link',
 ]);
 
-// Tokenize a transition label into meaningful lowercase terms (len >= 3, minus
-// stopwords) used to score which interactive element it most likely triggers.
 const labelTokens = (label: string | undefined): string[] => {
     if (!label) return [];
     return label
@@ -2466,7 +2386,6 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
                                 const pid = pidOf(opening, t);
                                 if (!pid) return;
                                 if (!outermost) outermost = pid;
-                                // Tag-name signal.
                                 const nameNode = opening.name;
                                 const tagName = t.isJSXIdentifier(nameNode) ? nameNode.name : '';
                                 const tagInteractive =
@@ -2484,7 +2403,6 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
                                     return false;
                                 });
                                 if (!tagInteractive && !attrInteractive) return;
-                                // Collect visible text of this element's subtree.
                                 const text = path.node.children
                                     .filter((c: any) => t.isJSXText(c))
                                     .map((c: any) => c.value)
@@ -2507,9 +2425,7 @@ export const getTriggerPid = (code: string, label?: string): string | null => {
         let bestScore = 0;
         for (const cand of candidates) {
             const score = tokens.reduce((n, tok) => (cand.text.includes(tok) ? n + 1 : n), 0);
-            // `>=` so that on a tie the last matching control wins: action CTAs
-            // ("New issue", "Delete") sit after nav chrome that often shares the
-            // domain noun (a "Issues" nav link also matches the token "issue").
+            // On a tie, prefer the later control (CTAs typically follow nav links).
             if (score > 0 && score >= bestScore) {
                 bestScore = score;
                 best = cand;

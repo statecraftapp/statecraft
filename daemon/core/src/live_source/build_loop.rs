@@ -85,7 +85,7 @@ pub enum BuildOutcome {
         js_size: usize,
         css_size: Option<usize>,
     },
-    /// Build succeeded but produced byte-identical output — no upload needed.
+    /// Build succeeded with byte-identical output; upload skipped.
     NoChange { js_hash: String },
     /// Build was interrupted by shutdown (subprocess group SIGTERMed); treated
     /// as a no-op so the bundle pointer and `_status.md` are untouched.
@@ -199,26 +199,12 @@ pub async fn run_live_build(
         scratch.display(),
     );
 
-    // Per-DS opt-in to lifecycle scripts (manifest's `install.runInstallScripts`)
-    // composes with the build-loop's global default.
     let run_install_scripts = run_install_scripts || inputs.install.run_install_scripts;
 
-    // Mark the build as in-flight so `_status.md` can render
-    // "Status: building — phase `build` (Xm Ys elapsed)" while the
-    // user waits. We don't break out install / workspace-build / vite
-    // into separate phases here; those happen inside
-    // `build_live_bundle` which is opaque from the build_loop's
-    // perspective. A single "build" phase is enough to distinguish
-    // mid-flight from hung. The round-2 / round-3 motivating cases
-    // were 5+ minute first-time installs that left the user staring
-    // at a static "_unchecked_" line for the whole window.
+    // Mark in-flight so `_status.md` shows progress during long installs and builds.
     engine.mark_build_phase(slug, "build");
 
-    // Push the Starting transition to Backend so `statecraft live
-    // status --wait` (and the `--wait` flags on `import` / `live
-    // build`) can detect "build A → build B" via the server-minted
-    // `attemptId`. Fire-and-forget: a Backend write failure here adds
-    // ~100ms latency to the first poll but doesn't break the build.
+    // Record Starting so `--wait` callers observe a new `attemptId`. Best-effort.
     if let Err(e) = start_attempt(engine.client(), &known.id).await {
         warn!(
             "[ws:{}] recording lastBuild start for {slug} failed: {e:#}",
@@ -233,18 +219,15 @@ pub async fn run_live_build(
         // The desktop daemon always publishes what it builds.
         false,
     );
-    // Worked out now because the build takes the spec. Started after a
-    // successful build, so dependencies are installed.
+    // Planned before `build_live_bundle` consumes `spec`; started after a successful build.
     let serve_plan = engine.ds_folder.parent().and_then(|workspace_folder| {
         let folders = crate::importer::dev_server::frame_folders(workspace_folder, &known.id);
         crate::importer::dev_server::plan(&spec, &folders, &known.id)
     });
 
-    // A coding agent's check may be building in the same folder.
+    // Serialize with any concurrent build in the same scratch folder.
     let folder_lock = crate::importer::bundler::lock_live_build(&scratch).await;
     let built = build_live_bundle(spec, run_install_scripts, Some(engine.process_registry())).await;
-    // The repo must be left unchanged: the results move to a folder outside
-    // it, and the build's working files go.
     let kept = crate::importer::bundler::move_live_build_out_of_repo(&scratch);
     drop(folder_lock);
     let artifacts = match built {
@@ -257,20 +240,14 @@ pub async fn run_live_build(
             if let Some(rel) = import_err.log_path.as_deref().and_then(|p| p.strip_prefix(&scratch).ok()) {
                 import_err.log_path = Some(kept.join(rel));
             }
-            // If the tray is shutting down, the SIGTERM we sent to the
-            // build group caused this failure, so it isn't a real build
-            // error the engineer needs to see. Skip the status write and
-            // leave the published bundle pointer untouched. The next
-            // daemon startup will rebuild from the latest source tree.
+            // During tray shutdown, SIGTERM caused this failure; leave status and published bundle untouched.
             if engine.process_registry().shutdown_in_progress() {
                 engine.clear_build_phase(slug);
                 debug!(
                     "[ws:{}] live build cancelled by tray shutdown: slug={slug}",
                     engine.workspace_id
                 );
-                // End the attempt on the server, so neither `--wait` nor the
-                // pages keep showing a build that is no longer running. The
-                // app is quitting, so this gets a short time limit.
+                // Mark the attempt cancelled on the server with a short timeout during shutdown.
                 let cancelled = engine.client().record_build_state(
                     &known.id,
                     BuildStateUpdate::Cancelled { completed_at_ms: now_ms() },
@@ -282,10 +259,7 @@ pub async fn run_live_build(
                 }
                 return Ok(BuildOutcome::CancelledByShutdown);
             }
-            // Publish a failure status so the editor + agents know the
-            // canvas is rendering a stale-but-valid bundle. The bundle
-            // pointer is intentionally untouched, so last-good keeps serving
-            // until the engineer fixes the build.
+            // Publish failure status while keeping the last-good bundle pointer intact.
             engine.clear_build_phase(slug);
             clear_stale_dev_server_if_not_running(engine, slug, &known.id).await;
             publish_build_status(
@@ -302,22 +276,13 @@ pub async fn run_live_build(
     };
 
     warnings.extend(artifacts.warnings.iter().cloned());
-    // The folder watcher ignores these files, so a plugin that writes into
-    // the repo on every build does not start the next one.
+    // Suppress watcher re-triggers for files written by repo plugins during the build.
     crate::live_source::build_echo::record_build_writes(&engine.workspace_id, slug, &artifacts.repo_writes);
 
     ensure_dev_server(engine, slug, &known.id, serve_plan).await;
 
-    // Snapshot bundle exports before the upload moves the bytes. They go
-    // to the server as `bundleExports` metadata for surfacing in
-    // `_design-systems/<slug>.exports.txt` and the editor's available-
-    // exports hint. Pure metadata: never written into the YAML body.
-    // Cheap text scan on the bundle's `export { … }` block.
-    //
-    // Computed here rather than after the hash comparison because
-    // `scan_scope_empty` needs it, and the no-op branch below returns before
-    // that point — a manifest whose bundle is byte-identical still has to
-    // report an empty `scope:`.
+    // Extract named exports before the no-op check (needed by `scan_scope_empty`
+    // even when bundle bytes are unchanged) and before upload consumes `artifacts`.
     let bundle_exports: Vec<String> = match std::str::from_utf8(&artifacts.js_bytes) {
         Ok(s) => scope_detect::extract_named_exports(s),
         Err(_) => Vec::new(),
@@ -345,18 +310,13 @@ pub async fn run_live_build(
     let js_size = artifacts.js_bytes.len();
     let css_size = artifacts.css_bytes.as_ref().map(|b| b.len());
 
-    // The record of npm components is published with the bundle. A build
-    // with the same bytes but a new record, such as the first build by a
-    // newer Statecraft, publishes it.
     let package_exports = crate::importer::bundler::read_package_exports(&artifacts.scratch_dir);
     if build_is_unchanged(&known, &js_hash, css_hash.as_deref(), &package_exports) {
         info!(
             "[ws:{}] local build no-op: slug={slug} hash={js_hash} (skipping upload)",
             engine.workspace_id
         );
-        // Stamp the marker even on no-op: the source tree is now in sync
-        // with the published bundle, so the next daemon startup shouldn't
-        // schedule a redundant rebuild that'll just end up here again.
+        // Update build marker on no-op so startup resume does not rebuild again.
         if let Some(stamp) = source_stamp(&repo_root) {
             if let Err(err) = write_build_marker(&scratch, &stamp) {
                 debug!(
@@ -375,8 +335,6 @@ pub async fn run_live_build(
                 Some(&manifest.yaml),
                 &bundle_exports,
                 has_frame,
-                // Already repo-relative: it is what we joined onto
-                // `repo_root` to load the manifest a few dozen lines up.
                 Some(manifest_path.as_str()),
             )
             .await
@@ -410,7 +368,6 @@ pub async fn run_live_build(
     // Capture CSS byte count before moving artifacts so optimistic state matches server metadata.
     let css_bytes_count: Option<f64> = artifacts.css_bytes.as_ref().map(|b| b.len() as f64);
 
-    // Upload the build output and publish it (`crate::bundle_upload`).
     let client = engine.client();
     let package_exports_ref = package_exports.as_slice();
     let (ds_id, js_hash_ref, css_hash_ref, exports_ref) =
@@ -481,8 +438,7 @@ pub async fn run_live_build(
 
     // Optimistic update of `known.published_bundle` so a follow-up build
     // within the next poll window sees the new hash and short-circuits.
-    // The next pull will overwrite this with the authoritative server
-    // copy (correct `published_by`, etc.).
+    // The next pull overwrites this with the authoritative server copy.
     engine.record_local_publish(
         slug,
         PublishedBundle {
@@ -497,8 +453,7 @@ pub async fn run_live_build(
         package_exports.clone(),
     );
 
-    // Stamp the build marker so resume-on-startup can detect "nothing
-    // changed since last build" and skip the Vite spawn.
+    // Stamp the build marker so resume-on-startup skips unchanged repos.
     if let Some(stamp) = source_stamp(&repo_root) {
         if let Err(err) = write_build_marker(&scratch, &stamp) {
             debug!(
@@ -508,16 +463,7 @@ pub async fn run_live_build(
         }
     }
 
-    // (No scope auto-population — that path was removed alongside
-    // `local catalog generate`. The bundle's named exports were sent to
-    // the server as `bundleExports` above and surface in
-    // `_design-systems/<slug>.exports.txt` for engineers + agents to
-    // copy from when authoring `scope:` by hand.)
-
-    // Publish ok status so any prior build-failure entry clears in
-    // `_status.md` and the editor's status banner. Keeps the in-memory
-    // `known.status` in sync via `record_status` so the same write cycle
-    // regenerates `_status.md` with the fresh verdict.
+    // Publish ok status so prior failures clear and `_status.md` updates immediately.
     publish_build_status(engine, slug, &known.id, BuildStatusUpdate::Ok, "publish", &warnings).await;
 
     if let Err(err) = engine.write_status_md() {
@@ -848,11 +794,6 @@ fn own_build_record(
     }
 }
 
-/// Report a manifest that cannot be used as a failed build attempt: the
-/// editor's row, `statecraft live status` and `_status.md` all show `err`,
-/// and the previous build's result no longer reads as current. Nothing is
-/// reported for a slug the server has not acknowledged yet, or for a
-/// built-in row. Returns the error for the caller to return.
 async fn clear_stale_dev_server_if_not_running(
     engine: &WorkspaceSyncEngine,
     slug: &str,
@@ -864,6 +805,8 @@ async fn clear_stale_dev_server_if_not_running(
     }
 }
 
+/// Report an unusable manifest as a failed build attempt so the editor, CLI,
+/// and `_status.md` show `err`. No-op for unacknowledged slugs or built-in rows.
 async fn report_unusable_manifest(engine: &WorkspaceSyncEngine, slug: &str, err: ImportError) -> BuildError {
     if let Some(known) = engine.known_for_slug(slug).filter(|k| k.builtin_key.is_none()) {
         engine.clear_build_phase(slug);
@@ -907,10 +850,7 @@ async fn publish_build_status(
         );
     }
 
-    // Refresh `_status.md` so the new verdict (FAIL after build error,
-    // back to OK on recovery) lands on disk in the same write cycle as
-    // the Backend publish, so agents tailing the file see the change
-    // without waiting for the next poll-driven regen.
+    // Regenerate `_status.md` immediately so tailing agents do not wait for the next poll.
     if let Err(err) = engine.write_status_md() {
         warn!(
             "[ws:{}] _status.md regen after build status publish failed: {err:#}",
@@ -998,12 +938,7 @@ fn build_status(
             writer_version: None,
         },
         BuildStatusUpdate::Failed(err) => {
-            // Concatenate detail lines into a single message so the
-            // editor's banner can show the actionable bit. The classified
-            // `suggestion` (when present) goes into `hint_suggestion`.
-            // Append the `log_path` when present so agents reading
-            // `_status.md` know where the full Vite output lives without
-            // having to guess at `.statecraft-live-build/<slug>/build.log`.
+            // Include detail and `log_path` so the editor banner and `_status.md` surface the failure.
             let mut message = format!("{}\n{}", err.title, err.detail);
             if let Some(log_path) = &err.log_path {
                 message.push_str(&format!("\n\nFull log: {}", log_path.display()));
@@ -1049,9 +984,7 @@ async fn send_build_status(
     let status = build_status(shared_outcome, &shareable.warnings(warnings), now);
     let status_result = client.update_design_system_status(design_system_id, &status).await;
 
-    // Push terminal `lastBuild` for `--wait` pollers. Independent of the
-    // status write above so a transient network failure on one doesn't
-    // strand the other.
+    // Push terminal `lastBuild` independently so a status write failure does not strand `--wait`.
     let log_path = shared_err
         .as_ref()
         .and_then(|e| e.log_path.as_ref())
@@ -1072,17 +1005,7 @@ async fn send_build_status(
     (status_result, build_state)
 }
 
-/// Resolve `(repo_root, manifest_path)` for `slug` in `workspace_id`.
-/// Splits the registry lookup out so the build path stays
-/// linear and the error messages stay specific.
-/// The scratch directory `run_live_build` would use for this slug, resolved the
-/// same way it does: registry → manifest → manifest dir + `install.installCwd`.
-///
-/// `None` when the registry entry or manifest cannot be read. Callers that are only
-/// checking something (the resume sweep) skip; the build path reports the
-/// underlying error properly instead of coming through here.
-/// Whether the design system builds with the repo's own bundler, and so gets a
-/// dev server. See `importer::dev_server`.
+/// Whether the design system uses the repo's own bundler (and thus runs a dev server).
 fn uses_dev_server(workspace_id: &str, slug: &str) -> bool {
     let Ok((repo_root, manifest_path)) = load_sources(workspace_id, slug) else {
         return false;
@@ -1097,6 +1020,8 @@ fn uses_dev_server(workspace_id: &str, slug: &str) -> bool {
         .is_some_and(|n| n.bundler.is_repo_bundler())
 }
 
+/// Scratch directory `run_live_build` uses for `slug`, or `None` if the
+/// registry entry or manifest cannot be read.
 fn scratch_for_registered_slug(workspace_id: &str, slug: &str) -> Option<PathBuf> {
     let (repo_root, manifest_path) = load_sources(workspace_id, slug).ok()?;
     let manifest = load_manifest(&repo_root.join(&manifest_path)).ok()?;
@@ -1113,6 +1038,7 @@ fn scratch_for_registered_slug(workspace_id: &str, slug: &str) -> Option<PathBuf
     ))
 }
 
+/// Resolve `(repo_root, manifest_path)` for `slug` in `workspace_id`.
 fn load_sources(
     workspace_id: &str,
     slug: &str,
@@ -1331,23 +1257,15 @@ pub fn resume_live_builds_if_needed(engine: &std::sync::Arc<WorkspaceSyncEngine>
 
     for entry in entries {
         if !entry.repo_root.is_dir() {
-            // Stale registry entry (engineer moved the repo). Watcher's
-            // reconcile loop logs the same condition; nothing to do here.
+            // Stale registry entry (repo moved or deleted).
             continue;
         }
-        // Must agree with `run_live_build`'s scratch or the marker is never
-        // found and every slug rebuilds on every daemon start. This once
-        // anchored on `entry.repo_root` while the build anchors on the
-        // manifest's directory: identical for a repo-root `statecraft.yaml`,
-        // different for a subpackage one, where `needs_rebuild` was therefore
-        // always true. `installCwd` moves it again, so both sides now derive
-        // it the same way, from the manifest.
+        // Must match `run_live_build`'s scratch resolution (manifest dir + `installCwd`)
+        // or the build marker will not be found.
         let scratch = match scratch_for_registered_slug(&engine.workspace_id, &entry.slug) {
             Some(s) => s,
             None => {
-                // Sidecar or manifest unreadable. The build path reports that
-                // properly; here it just means "can't tell", so skip rather
-                // than guess a path and rebuild on a marker that isn't ours.
+                // Skip unreadable manifests; the build path reports manifest errors.
                 debug!(
                     "[ws:{}] resume: {} has no readable manifest, skipping",
                     engine.workspace_id, entry.slug
@@ -1807,9 +1725,7 @@ mod tests {
 
     #[test]
     fn the_build_cap_refuses_to_be_configured_to_zero() {
-        // A zero-permit semaphore doesn't throttle builds, it stops them
-        // forever, and `STATECRAFT_MAX_CONCURRENT_BUILDS=0` reads like a way
-        // to turn the cap off rather than a way to wedge the daemon.
+        // Zero permits would deadlock all builds.
         assert_eq!(max_concurrent_builds(Some("0")), DEFAULT_MAX_CONCURRENT_BUILDS);
         assert_eq!(max_concurrent_builds(None), DEFAULT_MAX_CONCURRENT_BUILDS);
         assert_eq!(max_concurrent_builds(Some("")), DEFAULT_MAX_CONCURRENT_BUILDS);
@@ -1826,9 +1742,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_manual_lane_lets_one_build_past_a_saturated_pool() {
-        // The property that matters: with every shared permit taken, a manual
-        // request still starts. Asserted against fresh local semaphores rather
-        // than the process-global ones, which other tests in this binary share.
+        // Use local semaphores to avoid interfering with parallel tests sharing the process-global pools.
         let shared = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
         let manual = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
 

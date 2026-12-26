@@ -7,32 +7,15 @@ import { RepoCombobox, type RepoComboboxEntry } from '../github/RepoCombobox';
 import { Field } from '../../ui';
 import type { FieldLabelLook } from './GitHostSourceFields';
 
-// "Branch or ref", as a picker rather than a text box (issue #207).
-//
-// Both import forms already collected a `ref` and already sent it — but only
-// rendered the input for the GitHub source, so every import from a connected git
-// host silently got the default branch and the value was thrown away. Fixing
-// that by un-hiding the text box was the small version; this is the one worth
-// having, because a branch you have to spell exactly is a clone failure you find
-// out about on the run page.
-//
-// It lists from the git smart-HTTP ref advertisement, which is why one component
-// serves every host — see `backend/lib/refAdvertisement.ts`. Three consequences
-// that shape this component:
-//
-//   - It needs a repo path first, so the list loads AFTER the repo field is
-//     answered, and reloads when it changes.
-//   - It works with no credential, so the list populates for a public repo with
-//     nothing connected.
-//   - It can legitimately fail (private repo, no credential yet, host down) and
-//     that must never block the form. A failure leaves a plain, free-typeable
-//     field — which is exactly what the field used to be.
+// Branch/ref picker backed by git smart-HTTP ref advertisement
+// (`backend/lib/refAdvertisement.ts`). Loads after a valid repo path is
+// entered, works unauthenticated for public repos, and falls back to free-text
+// input if listing fails.
 
 export type RefFieldSource =
   | { kind: 'github'; repo: string }
   | { kind: 'git'; host: string; repoPath: string; connectionId: Id<'gitConnections'> | null };
 
-/** The user is still typing; don't ask the host about a half-written path. */
 const DEBOUNCE_MS = 400;
 
 export function RefField({
@@ -46,7 +29,6 @@ export function RefField({
   value: string;
   onChange: (v: string) => void;
   labelStyle?: FieldLabelLook;
-  /** The input's size. `lg` on the import forms' raised card. */
   size?: 'regular' | 'lg';
 }) {
   const listGitRefs = useAction(api.gitRefs.listGitRefs);
@@ -56,13 +38,9 @@ export function RefField({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // The path is only worth asking about once it parses. `parseRepoPath` is the
-  // same gate the action applies server-side, so this skips exactly the requests
-  // that would have come back empty.
-  //
-  // Serialized rather than kept as an object because the caller rebuilds
-  // `source` every render; a string dep compares by value, so the effect below
-  // re-runs when the repo actually changes and not merely when the form redraws.
+  // Only query once the path passes the same `parseRepoPath` check used
+  // server-side. Serialized so the effect compares by value even though callers
+  // recreate `source` each render.
   const key = useMemo(() => {
     if (!source) return null;
     const path = source.kind === 'github' ? source.repo : source.repoPath;
@@ -95,8 +73,7 @@ export function RefField({
                 r.kind === 'tag' ? 'tag' : r.name === res.defaultBranch ? 'default' : null,
             })),
           );
-          // A failure here is informational, never fatal — the field below stays
-          // typeable, and an empty branch means "the default branch" anyway.
+          // Non-fatal: the field stays editable and blank means the default branch.
           setError(
             res.error === 'unauthorized'
               ? "this credential cannot read that repo"
@@ -141,13 +118,9 @@ export function RefField({
         placeholder={defaultBranch ? `${defaultBranch} (default)` : '(default branch)'}
         manageRepoAccessUrl={null}
         noun={{ singular: 'branch', plural: 'branches' }}
-        // NOT "this repo has no branches" — every repo with a commit has one.
-        // Landing here means we couldn't read them, and saying so keeps the
-        // empty field from looking like a broken picker.
+        // Shown when refs could not be listed rather than claiming the repo has none.
         emptyLabel="Could not list branches — type any branch, tag or SHA"
-        // Filtering happens client-side, so a ref cut by the cap can't be
-        // reached by typing more of its name. Saying the list is partial is the
-        // difference between "type it in full" and "that branch doesn't exist".
+        // Filtering is client-side, so refs beyond the server cap must be typed in full.
         orderNote={truncated ? '(partial list — type a name in full to use it)' : ''}
       />
     </Field>

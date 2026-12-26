@@ -37,38 +37,25 @@ import {
 } from './lib/runEndpointFactories';
 import { bundleUrlsForWorker } from './lib/bundlePeers';
 
-// A Figma import is a `runs` row with `kind: 'figmaImport'`. This module is its
-// public facade: the editor's and the worker's `api.figmaImports.*` paths are
-// unchanged, and every run id is checked to be this kind.
+// Public facade for `runs` rows with `kind: 'figmaImport'`. Every endpoint
+// checks that the run id has this kind.
 const KIND = 'figmaImport' as const;
 type FigmaRun = RunOf<typeof KIND>;
 const runIdArg = v.id('runs');
 
-// -----------------------------------------------------------------------------
-// Import from Figma: run lifecycle (parallels journeyImports.ts).
-//
-//   queued ──(claim, no projectId)──► surveying ──► awaiting_pick
-//                                                        │
-//                                        (markFramesPicked mints one project,
-//                                         sets projectId, back to queued)
-//                                                        ▼
-//   queued ──(claim, projectId set)──► building ──► idle ──► done
-//
-// The pick step mints a single project and re-queues the same run (with
-// projectId now set) for the build phase; the claim uses projectId-presence
-// (not a targetedJourney) to decide surveying-vs-building. This is the
-// deliberate divergence from journey-import, which spawns one child run per
-// pick (→ N projects).
-// -----------------------------------------------------------------------------
+// Run lifecycle:
+//   queued (no projectId) -> surveying -> awaiting_pick
+//   markFramesPicked mints one project, sets projectId, re-queues the same run
+//   queued (projectId set) -> building -> idle -> done
+// Unlike journeyImports (which spawns a child run per pick), Figma imports
+// reuse the same run and use `projectId` presence to distinguish survey vs build.
 
-// Parse a pasted Figma URL (or bare file key) into a file key + optional node
-// id. Accepts both the legacy `/file/:key` and the newer `/design/:key` hosts,
-// and normalizes the `node-id` query param (Figma URLs use `123-456`, the REST
-// API wants `123:456`). Exported for reuse/tests. Returns null if no key.
+// Parses a Figma URL (`/file/:key` or `/design/:key`) or bare file key into a
+// fileKey and optional nodeId (normalizing `123-456` to REST API `123:456`).
 export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string } | null {
   const s = raw.trim();
   if (!s) return null;
-  // Bare file key (Figma keys are alphanumeric, ~22 chars).
+  // Bare file key (alphanumeric, ~22 chars).
   if (/^[A-Za-z0-9]{10,128}$/.test(s)) return { fileKey: s };
   let url: URL;
   try {
@@ -85,26 +72,19 @@ export function parseFigmaUrl(raw: string): { fileKey: string; nodeId?: string }
   return { fileKey, nodeId };
 }
 
-// -----------------------------------------------------------------------------
-// User-facing: create / cancel / mark frames picked
-// -----------------------------------------------------------------------------
-
 export const create = mutation({
   args: {
     workspaceId: v.id('workspaces'),
     designSystemId: v.id('designSystems'),
     framework: v.union(v.literal('react'), v.literal('vue')),
-    // The pasted Figma file URL (or bare key). Parsed server-side.
     figmaUrl: v.string(),
-    // The name of the user's coding agent, when it builds the frames in
-    // place of an Anthropic key. See `localAgentTasks.ts`.
+    // Local coding agent name when building frames without an Anthropic key (see localAgentTasks.ts).
     codingAgent: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     await assertFigmaAccess(ctx);
     const member = await requireMembership(ctx, args.workspaceId, 'editor');
 
-    // Require a connected Figma account (the worker fetches the token by run).
     const conn = await ctx.db
       .query('figmaConnections')
       .withIndex('by_user', (q) => q.eq('userId', member.userId))
@@ -126,7 +106,6 @@ export const create = mutation({
       });
     }
 
-    // Framework / DS coherence: identical to journey-import.
     const ds = await ctx.db.get(args.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     if (ds.workspaceId !== args.workspaceId) {
@@ -169,9 +148,7 @@ export const create = mutation({
 
 export const cancel = makeRunCancel(KIND);
 
-// The divergent pick step: mint one project, mark the picked frames, and
-// re-queue the same run (projectId now set) so the build phase claims it and
-// appends every picked frame into that project.
+// Mints a project for the picked frames and re-queues the run for the build phase.
 export const markFramesPicked = mutation({
   args: {
     runId: runIdArg,
@@ -201,8 +178,6 @@ export const markFramesPicked = mutation({
       });
     }
 
-    // Mint the single project up front (user-authed, same insert shape as
-    // journeyImports.mintProjectForRun, minus the PR-review provenance).
     const now = Date.now();
     const nextFrames = run.frames.map((f) => ({ ...f, picked: idSet.has(f.nodeId) }));
     const name = deriveFigmaProjectName(
@@ -217,31 +192,14 @@ export const markFramesPicked = mutation({
       status: 'queued',
       updatedAt: now,
     });
-    // Re-dispatch a worker for the build phase (the survey worker exited).
     return { projectId };
   },
 });
 
-// The imported project's name, composed from what the survey learned about the
-// Figma file. Deliberately deterministic: the survey phase runs no LLM, and an
-// extra model call to restate strings we already hold would cost tokens for
-// nothing.
-//
-//   whole-file URL     → "Twenty UI"
-//   URL with node-id   → "Twenty UI — Settings"        (the page/section)
-//   exactly one frame  → "Twenty UI — Checkout"        (the frame beats the page)
-//   nothing usable     → "Figma import"
-//
-// `MAX_PROJECT_NAME` mirrors trace's 80-char cap (trace/processRun.ts); Figma
-// names are user-authored and `slugify`/`findAvailableProjectSlug` impose no
-// length limit of their own.
+// Mirrors trace/processRun.ts 80-char cap; slugify imposes no length limit.
 const MAX_PROJECT_NAME = 80;
-// Figma's auto-generated names carry no information, so appending "— Page 1"
-// adds noise rather than a name.
 const GENERIC_FIGMA_NAME = /^(page|frame|group|section|slice|untitled)(\s+\d+)?$/i;
-// Written by pre-fix survey workers into `figmaFileName`. It looks like a real
-// name, which is why it defeated the fallbacks below. Treat it as absent so a
-// run still parked at `awaiting_pick` does not reproduce the bug.
+// Legacy survey workers wrote "Figma file" as a placeholder; treat as absent.
 const LEGACY_PLACEHOLDER = /^figma file$/i;
 
 function cleanFigmaName(raw: string | undefined): string {
@@ -254,17 +212,13 @@ function deriveFigmaProjectName(
   pickedFrames: Array<{ name: string }>,
 ): string {
   const file = cleanFigmaName(run.figmaFileName);
-  // Most specific usable qualifier wins: a single picked frame beats the
-  // page/section it came from. Each candidate has to clear the generic-name
-  // check on its own, so a frame still called "Frame 12" falls through to the
-  // page rather than suppressing the qualifier altogether.
+  // Prefer a single picked frame name over the scope/page name, falling through
+  // if the frame has a generic auto-generated name.
   const detail =
     [pickedFrames.length === 1 ? pickedFrames[0].name : undefined, run.figmaScopeName]
       .map(cleanFigmaName)
       .find((c) => c && !GENERIC_FIGMA_NAME.test(c)) ?? '';
 
-  // With no file name, the detail stands alone: "Settings" beats
-  // "Figma import — Settings".
   const composed = !file
     ? detail || 'Figma import'
     : detail && detail.toLowerCase() !== file.toLowerCase()
@@ -273,9 +227,7 @@ function deriveFigmaProjectName(
   return composed.slice(0, MAX_PROJECT_NAME).trim();
 }
 
-// Shared project-mint used by the pick step. Inserts a `projects` row +
-// seed-snapshots the collaborative log so the doc is non-empty before the
-// worker appends any state.
+// Inserts a `projects` row and seeds its Yjs log so the doc is non-empty before the worker writes.
 async function mintFigmaProject(
   ctx: MutationCtx,
   run: FigmaRun,
@@ -305,17 +257,11 @@ async function mintFigmaProject(
   return projectId;
 }
 
-// -----------------------------------------------------------------------------
-// Queries: frontend / read-side
-// -----------------------------------------------------------------------------
-
 export const getById = makeRunGetById(KIND);
 export const listForWorkspace = makeRunListForWorkspace(KIND);
 export const listTurns = makeRunListTurns(KIND);
 
-// -----------------------------------------------------------------------------
-// Worker-facing (service-token authenticated, reuses the `journey:run` scope).
-// -----------------------------------------------------------------------------
+// Worker-facing endpoints (service-token authenticated, reuses `journey:run` scope).
 
 export const update = mutation({
   args: {
@@ -381,7 +327,6 @@ export const update = mutation({
   },
 });
 
-// DS YAML + bundle info for the run (service-token gated, skips membership).
 export const getDsForRun = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
@@ -390,10 +335,7 @@ export const getDsForRun = query({
     const ds = await ctx.db.get(run.designSystemId);
     if (!ds) throwAppError('NOT_FOUND', { resource: 'design-system' });
     const { bundleJsUrl, bundleCssUrl } = await bundleUrlsForWorker(ctx.storage, ds);
-    // DS bodies moved to the `designSystemBodies` side table, so `ds.yaml` is now
-    // stale/empty; read the live YAML via the shared helper (mirrors
-    // journeyImports.getDsForRun). Without this the build agent sees an empty
-    // scope and recreates every frame as plain HTML instead of DS components.
+    // Live YAML lives in `designSystemBodies`, not `ds.yaml`.
     const dsBody = await readDesignSystemBody(ctx, ds);
     return {
       yaml: dsBody.yaml,
@@ -416,17 +358,10 @@ export const getRunStatus = query({
   },
 });
 
-// Highest turn index written so far, or -1 for a run with no turns yet.
-//
-// A Figma import is two worker invocations of the same run: the survey worker
-// exits at `awaiting_pick`, and `markFramesPicked` dispatches a fresh one for
-// the build. Each starts its own turn counter, so the build phase has to resume
-// the survey's numbering or both write from 0 and `listTurns` (ordered by the
-// `by_run` index on `[runId, turnIndex]`) interleaves them into nonsense.
-//
-// Deliberately its own query rather than a field on `getRunStatus`: that one is
-// polled at the top of every agent loop iteration for cancel checks, and this
-// value is needed exactly once per run.
+// Highest turn index written so far, or -1 if none. The build worker fetches
+// this once on startup to continue the survey worker's turn numbering without
+// interleaving `by_run` indices. Kept separate from `getRunStatus`, which is
+// polled on every loop iteration.
 export const getLastTurnIndex = query({
   args: { serviceToken: v.string(), runId: runIdArg },
   handler: async (ctx, { serviceToken, runId }) => {
@@ -438,16 +373,10 @@ export const getLastTurnIndex = query({
 
 export const appendTurn = makeRunAppendTurn(KIND);
 
-// -----------------------------------------------------------------------------
-// Worker-facing yjs materialization. The project is minted by markFramesPicked
-// (user-authed), so the worker only seeds (idempotent no-op) + appends + flushes.
-// -----------------------------------------------------------------------------
-
+// Worker-facing Yjs writes (project is already minted by markFramesPicked).
 export const { seedYjsForRun, appendYjsUpdate, flushProjectBody } = makeRunYjsWrites(KIND);
 
-// -----------------------------------------------------------------------------
 // Internal test helpers (bypass user auth for smoke tests).
-// -----------------------------------------------------------------------------
 
 export const _devCreateRun = internalMutation({
   args: {
@@ -495,8 +424,6 @@ export const _devGetStatus = internalQuery({
   },
 });
 
-// Dev helper: pick frames without user auth (for smoke tests). Mirrors
-// markFramesPicked's mint + re-queue but skips the membership check.
 export const _devPickFrames = internalMutation({
   args: { runId: runIdArg, frameNodeIds: v.array(v.string()) },
   handler: async (ctx, { runId, frameNodeIds }) => {
