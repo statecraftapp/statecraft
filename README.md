@@ -51,7 +51,7 @@
   with no account or API key required locally.
 
 MIT-licensed, zero telemetry, and stored in embedded SQLite (`node:sqlite`) and
-plain files on disk — there is no hosted service. The editor, built-in peers,
+plain files on disk — run locally or self-hosted. The editor, built-in peers,
 fonts, and repo-backed design systems run completely offline with zero public
 CDN requests (`npm run check-no-cdn`); `esm.sh` is only used if you explicitly
 opt into an npm-only design system (`kind: npm` / `peers:` /
