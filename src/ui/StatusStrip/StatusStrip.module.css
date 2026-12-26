@@ -1,0 +1,64 @@
+.strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2-5);
+  min-height: 36px;
+  padding: var(--space-1-5) var(--space-3);
+  background: var(--ink-1);
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-btn);
+  color: var(--text-1);
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--r-pill);
+  flex-shrink: 0;
+  background: var(--text-3);
+}
+
+.success .dot { background: var(--success); }
+.warning .dot { background: var(--warning); }
+.error .dot { background: var(--error); }
+.accent .dot { background: var(--accent); }
+
+.body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--space-1-5);
+}
+
+.title {
+  font-size: var(--fs-sm);
+  font-weight: var(--fw-regular);
+  line-height: var(--lh-normal);
+  color: var(--text-0);
+}
+
+.note {
+  font-size: var(--fs-xs);
+  line-height: var(--lh-normal);
+  color: var(--text-2);
+}
+
+.actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1-5);
+  flex-shrink: 0;
+}
+
+.dismiss {
+  flex-shrink: 0;
+  margin-right: calc(-1 * var(--space-1));
+  color: var(--text-2);
+}
+
+.dismissMark {
+  font-size: var(--fs-md);
+  line-height: 1;
+}

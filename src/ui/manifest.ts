@@ -265,6 +265,17 @@ export const components: ComponentMeta[] = [
     ],
   },
   {
+    name: 'StatusStrip', label: 'Status strip', category: 'Feedback',
+    snippet: '<StatusStrip title="1 folder was removed on disk and moved to Trash." actions={<Button size="sm" variant="ghost">Undo</Button>} />',
+    description: 'Compact single-line inline status bar for background events.',
+    props: [
+      { name: 'tone', type: 'string', label: 'Tone', group: 'appearance', options: opts('neutral', 'accent', 'success', 'warning', 'error') },
+      { name: 'title', type: 'string', label: 'Title', group: 'content' },
+      { name: 'note', type: 'string', label: 'Note', group: 'content' },
+      { name: 'actions', type: 'expression', label: 'Actions', group: 'content' },
+    ],
+  },
+  {
     name: 'ErrorBlock', label: 'Error block', category: 'Feedback',
     snippet: '<ErrorBlock message="The build failed." hint="Check install.packageManager in statecraft.yaml." />',
     description: 'Why something stopped, in a tinted panel.',

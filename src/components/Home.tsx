@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useNavigate, useParams } from "@tanstack/react-router";
 import { useQuery } from "../../server/runtime/react";
 import { ArchiveIcon, FigmaLogoIcon, CameraIcon } from "@radix-ui/react-icons";
 import { api } from "../../backend/_generated/api";
@@ -10,9 +10,9 @@ import { useWorkspaceRole } from "../hooks/useWorkspaceRole";
 import { useErrorState } from "../hooks/useErrorState";
 import { ErrorBanner } from "./ErrorBanner";
 import { OldSyncNotice } from "./OldSyncNotice";
-import { DeleteProjectDialog, type Deleted } from "./trash/DeleteProjectDialog";
-import { DeletedNotice } from "./trash/DeletedNotice";
+import { DeleteProjectDialog } from "./trash/DeleteProjectDialog";
 import { DiskDeletesNotice } from "./trash/DiskDeletesNotice";
+import { TrashList } from "./trash/TrashList";
 import { FolderImportNotice } from "./folderImport/FolderImportNotice";
 import { prContextLink } from "../utils/repoSourceLabel";
 import { ImportSourceMenuButton } from "./git/ImportSourceMenu";
@@ -22,7 +22,7 @@ import { TraceModal } from "./trace/TraceModal";
 import { projectImportRows } from "./imports/projectImportRows";
 import {
   ActionMenu, Avatar, Badge, Button, Field, Input, Modal, Page, PageHeader,
-  Row, Stack, Table, TableCell, TableRow, Text,
+  Row, SegmentedControl, Stack, Table, TableCell, TableRow, Text,
 } from "../ui";
 
 // Shared grid template for the projects list header + rows:
@@ -80,9 +80,14 @@ export const Home: React.FC = () => {
     return m;
   }, [memberRows]);
 
+  const [view, setView] = useState<"active" | "trash">("active");
   const [searchQuery, setSearchQuery] = useState("");
   // null = "All design systems"; otherwise a designSystemId to filter by.
   const [dsFilter, setDsFilter] = useState<string | null>(null);
+  const trashedProjects = useQuery(
+    api.trash.list,
+    wsId ? { workspaceId: wsId } : "skip",
+  );
   // Component projects (issue #164) belong to a design system, not to the
   // Projects screen — a 25-component system would otherwise bury real work.
   // Excluded once, HERE, rather than inside the search predicate, so the
@@ -108,11 +113,17 @@ export const Home: React.FC = () => {
       return true;
     });
   }, [visibleProjects, searchQuery, dsFilter]);
+  const filteredTrashedProjects = useMemo(() => {
+    const list = trashedProjects ?? [];
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter((p) => p.name.toLowerCase().includes(q));
+  }, [trashedProjects, searchQuery]);
+  const trashedCount = trashedProjects?.length ?? 0;
 
   const [isCreatingProject, setIsCreatingProject] = useState(false);
   const [traceOpen, setTraceOpen] = useState(false);
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
-  const [deleted, setDeleted] = useState<Deleted | null>(null);
   const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
   const [dupName, setDupName] = useState("");
   const [dupGoal, setDupGoal] = useState("");
@@ -167,15 +178,7 @@ export const Home: React.FC = () => {
         title="Projects"
         description="Design and share components, pages and user journeys."
         actions={
-          <>
-          {wsId && (
-            <Button asChild>
-              <Link to="/w/$workspaceId/trash" params={{ workspaceId: wsId }}>
-                Trash
-              </Link>
-            </Button>
-          )}
-          {!readOnly && (
+          !readOnly ? (
             <>
             {/* One Import button, not one per source. The source is chosen
                 HERE, in the button, not on the form — which is what stops the
@@ -240,22 +243,19 @@ export const Home: React.FC = () => {
               {isCreatingProject ? "Creating…" : "New project"}
             </Button>
             </>
-          )}
-          </>
+          ) : undefined
         }
       />
 
-      <Stack gap={6}>
+      <Stack gap={5}>
       <OldSyncNotice />
-      {wsId && deleted && (
-        <DeletedNotice
-          key={deleted.batchId}
+      {wsId && (
+        <DiskDeletesNotice
           workspaceId={wsId}
-          deleted={deleted}
-          onDismiss={() => setDeleted(null)}
+          readOnly={readOnly}
+          onViewTrash={() => setView("trash")}
         />
       )}
-      {wsId && <DiskDeletesNotice workspaceId={wsId} readOnly={readOnly} />}
       {wsId && !readOnly && <FolderImportNotice workspaceId={wsId} />}
       {createErr.error && (
         <ErrorBanner error={createErr.error} onDismiss={createErr.clearError} />
@@ -263,27 +263,42 @@ export const Home: React.FC = () => {
 
       {/* filter toolbar */}
       <Row gap={3}>
-        <Stack grow align="start">
-          {adapters.length > 0 && (
+        <Row gap={3} grow>
+          <SegmentedControl
+            label="Project list view"
+            value={view}
+            onChange={setView}
+            options={[
+              { value: "active", label: "Active" },
+              {
+                value: "trash",
+                label: trashedCount > 0 ? `Trash (${trashedCount})` : "Trash",
+              },
+            ]}
+          />
+          {view === "active" && adapters.length > 0 && (
             <DsFilterDropdown
               adapters={adapters}
               value={dsFilter}
               onChange={setDsFilter}
             />
           )}
-        </Stack>
+        </Row>
         <Stack width={220}>
           <Input
             type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search projects"
-            aria-label="Search projects"
+            placeholder={view === "trash" ? "Search trash" : "Search projects"}
+            aria-label={view === "trash" ? "Search trash" : "Search projects"}
           />
         </Stack>
       </Row>
 
-      {/* borderless list */}
+      {view === "trash" ? (
+        <TrashList projects={filteredTrashedProjects} canEdit={!readOnly} />
+      ) : (
+      /* borderless list */
       <Stack>
         <Table columns={localMode ? LOCAL_PROJECT_COLS : PROJECT_COLS} label="Projects">
           <TableRow header>
@@ -394,6 +409,7 @@ export const Home: React.FC = () => {
           </Stack>
         )}
       </Stack>
+      )}
       </Stack>
 
       {duplicatingId && (
@@ -416,9 +432,8 @@ export const Home: React.FC = () => {
             name: projects.find((p) => p.id === pendingDeleteId)?.name ?? "",
           }}
           onClose={() => setPendingDeleteId(null)}
-          onDeleted={(result) => {
+          onDeleted={() => {
             setPendingDeleteId(null);
-            setDeleted(result);
           }}
         />
       )}
@@ -512,7 +527,7 @@ const ProjectRowMenu: React.FC<{
         { label: "Open", onSelect: onOpen },
         { label: "Duplicate", onSelect: onDuplicate },
         { separator: true },
-        { label: "Delete", danger: true, onSelect: onDelete },
+        { label: "Move to Trash", danger: true, onSelect: onDelete },
       ]}
     />
   </Row>

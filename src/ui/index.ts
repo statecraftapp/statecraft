@@ -13,6 +13,7 @@ export { Field, FieldLabel, Input, Textarea, Select, Checkbox } from './Field/Fi
 export { Card } from './Card/Card'
 export { Badge, CountBadge } from './Badge/Badge'
 export { Callout, ErrorBlock } from './Callout/Callout'
+export { StatusStrip } from './StatusStrip/StatusStrip'
 export { Modal } from './Modal/Modal'
 export { MenuPanel, MenuItem, MenuLabel, MenuSeparator } from './Menu/Menu'
 export { Tabs, TabStrip, TabLinks, TabLink } from './Tabs/Tabs'

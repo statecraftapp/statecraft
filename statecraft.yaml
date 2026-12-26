@@ -53,6 +53,7 @@ scope:
   - Badge
   - CountBadge
   - Callout
+  - StatusStrip
   - ErrorBlock
   - Spinner
   - Spinning
@@ -1098,6 +1099,39 @@ components:
       - name: meta
         type: string
         label: Meta
+        group: content
+      - name: note
+        type: string
+        label: Note
+        group: content
+      - name: actions
+        type: expression
+        label: Actions
+        group: content
+  - label: Status strip
+    tagName: StatusStrip
+    category: Feedback
+    snippet: <StatusStrip title="1 folder was removed on disk and moved to Trash." actions={<Button size="sm" variant="ghost">Undo</Button>} />
+    description: Compact single-line inline status bar for background events.
+    props:
+      - name: tone
+        type: string
+        label: Tone
+        group: appearance
+        options:
+          - label: neutral
+            value: neutral
+          - label: accent
+            value: accent
+          - label: success
+            value: success
+          - label: warning
+            value: warning
+          - label: error
+            value: error
+      - name: title
+        type: string
+        label: Title
         group: content
       - name: note
         type: string

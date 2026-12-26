@@ -42,13 +42,13 @@ export function DeleteProjectDialog({
 
   return (
     <Modal
-      title="Delete project"
+      title="Move project to Trash"
       onClose={onClose}
       footer={
         <>
           <Button onClick={onClose}>Cancel</Button>
-          <Button variant="danger" onClick={() => void confirm()}>
-            {busy ? 'Deleting…' : 'Delete'}
+          <Button variant="primary" disabled={busy} onClick={() => void confirm()}>
+            {busy ? 'Moving…' : 'Move to Trash'}
           </Button>
         </>
       }
@@ -59,7 +59,7 @@ export function DeleteProjectDialog({
             ? `"${project.name}" will move to Trash. Its files will be removed from your sync folder. You can restore both at any time.`
             : `"${project.name}" will move to Trash for everyone in this workspace. Any editor can restore it. Its files will be removed from synced computers.`}
         </Text>
-        {failed && <Callout tone="error" size="sm" title="The project was not deleted. Try again." />}
+        {failed && <Callout tone="error" size="sm" title="The project was not moved to Trash. Try again." />}
       </Stack>
     </Modal>
   )

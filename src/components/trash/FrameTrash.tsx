@@ -6,32 +6,34 @@ import type { TrashedFrame } from '../../collab/frameTrash'
 import { formatDate } from '../../lib/relativeTime'
 import { runtimeConfig } from '../../lib/runtimeConfig'
 import { useProject } from '../../store/ProjectContext'
-import { Button, Callout, Modal, Row, Stack, Text } from '../../ui'
+import { Button, Callout, Modal, Row, Stack, StatusStrip, Text } from '../../ui'
 import { PanelFooter } from '../../ui/Editor/Panels'
 import { deletedFramesText, frameRestoredText } from './trashText'
 
-/** Says that the frames this person just deleted are in Trash, with Undo. */
+/** Compact inline notice saying the frames this person just deleted are in Trash, with Undo. */
 export function DeletedFramesNotice() {
   const { deletedFrameIds, dismissDeletedFrames, framesInTrash, isReadOnly, restoreFrames } = useProject()
   const frames = framesInTrash.filter((f) => deletedFrameIds.includes(f.id))
   const text = deletedFramesText(frames)
   if (!text || isReadOnly) return null
   return (
-    <Callout
-      size="sm"
-      tone="accent"
-      role="status"
+    <StatusStrip
       title={text}
-      actions={<Button size="sm" onClick={() => restoreFrames(frames.map((f) => f.id))}>Undo</Button>}
+      actions={
+        <Button size="sm" variant="secondary" onClick={() => restoreFrames(frames.map((f) => f.id))}>
+          Undo
+        </Button>
+      }
       onDismiss={dismissDeletedFrames}
     />
   )
 }
 
-/** Opens the project's deleted frames, from the foot of the States panel. */
+/** Opens the project's deleted frames, from the foot of the States panel. Hidden when empty. */
 export function FrameTrash({ projectId }: { projectId: string }) {
   const { framesInTrash } = useProject()
   const [open, setOpen] = useState(false)
+  if (framesInTrash.length === 0 && !open) return null
   return (
     <PanelFooter>
       <Button variant="ghost" size="sm" onClick={() => setOpen(true)}>

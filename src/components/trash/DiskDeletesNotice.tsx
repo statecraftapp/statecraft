@@ -3,17 +3,22 @@ import { useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery } from '../../../server/runtime/react'
 import { api } from '../../../backend/_generated/api'
 import type { Id } from '../../../backend/_generated/dataModel'
-import { Button, Callout } from '../../ui'
+import { Button, StatusStrip } from '../../ui'
 import { restoreText } from './trashText'
 
-/** Says which projects and frames are in Trash because their folders or files
- * were deleted on a computer. Each set has 1 Undo. */
+/**
+ * Quiet, single-line strip saying when projects or frames moved to Trash
+ * because their folders or files were deleted on a computer. Multiple batches
+ * collapse into one bar so they never stack and push the projects list down.
+ */
 export function DiskDeletesNotice({
   workspaceId,
   readOnly,
+  onViewTrash,
 }: {
   workspaceId: Id<'workspaces'>
   readOnly: boolean
+  onViewTrash?: () => void
 }) {
   const sets = useQuery(api.trash.diskDeletes, { workspaceId })
   const undoBatch = useMutation(api.trash.undoBatch)
@@ -21,14 +26,17 @@ export function DiskDeletesNotice({
   const navigate = useNavigate()
   const [busy, setBusy] = useState<string | null>(null)
   const [failed, setFailed] = useState<string | null>(null)
-  const [result, setResult] = useState<{ text: string; ok: boolean } | null>(null)
+  const [warning, setWarning] = useState<string | null>(null)
 
   const undo = async (batchId: string) => {
     if (busy) return
     setBusy(batchId)
     setFailed(null)
+    setWarning(null)
     try {
-      setResult(restoreText(await undoBatch({ batchId })))
+      const next = restoreText(await undoBatch({ batchId }))
+      // On full success the restored project reappears immediately; only surface warnings.
+      if (!next.ok) setWarning(next.text)
     } catch (err) {
       console.error(err)
       setFailed(batchId)
@@ -37,47 +45,95 @@ export function DiskDeletesNotice({
     }
   }
 
+  const dismissAll = (ids: Id<'notifications'>[]) => {
+    for (const id of ids) {
+      markRead({ id }).catch((err) => console.error('[app error] markRead', err))
+    }
+  }
+
+  const openTrash = () => {
+    if (onViewTrash) {
+      onViewTrash()
+    } else {
+      void navigate({ to: '/w/$workspaceId/trash', params: { workspaceId } })
+    }
+  }
+
+  const activeSets = sets ?? []
+  const single = activeSets.length === 1 ? activeSets[0] : null
+
   return (
     <>
-      {result && (
-        <Callout
-          takesFocus
-          role="status"
-          tone={result.ok ? 'success' : 'warning'}
-          title={result.text}
-          onDismiss={() => setResult(null)}
+      {warning && (
+        <StatusStrip
+          tone="warning"
+          title={warning}
+          onDismiss={() => setWarning(null)}
         />
       )}
-      {sets?.map((set) => {
-        const view = set.href.endsWith('/trash')
+
+      {single && (() => {
+        const isTrashLink = single.href.endsWith('/trash')
+        const viewLabel = isTrashLink
           ? 'View Trash'
-          : set.href.includes('/p/')
+          : single.href.includes('/p/')
             ? 'Open project'
             : null
-        const note = failed === set.batchId ? 'Nothing was restored. Try again.' : undefined
+        const note = failed === single.batchId
+          ? 'Nothing was restored. Try again.'
+          : readOnly
+            ? 'Ask an editor to restore them.'
+            : undefined
         return (
-          <Callout
-            key={set._id}
-            role="status"
-            tone="accent"
-            title={set.title}
-            note={readOnly ? 'Ask an editor to restore them.' : note}
+          <StatusStrip
+            tone={failed === single.batchId ? 'error' : 'neutral'}
+            title={single.title}
+            note={note}
             actions={
               <>
                 {!readOnly && (
-                  <Button onClick={() => void undo(set.batchId)}>
-                    {busy === set.batchId ? 'Restoring…' : 'Undo'}
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={busy === single.batchId}
+                    onClick={() => void undo(single.batchId)}
+                  >
+                    {busy === single.batchId ? 'Restoring…' : 'Undo'}
                   </Button>
                 )}
-                {view && <Button onClick={() => void navigate({ to: set.href })}>{view}</Button>}
+                {viewLabel && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      if (isTrashLink && onViewTrash) onViewTrash()
+                      else void navigate({ to: single.href })
+                    }}
+                  >
+                    {viewLabel}
+                  </Button>
+                )}
               </>
             }
-            onDismiss={() => {
-              markRead({ id: set._id }).catch((err) => console.error('[app error] markRead', err))
-            }}
+            onDismiss={() => dismissAll([single._id])}
           />
         )
-      })}
+      })()}
+
+      {activeSets.length > 1 && (
+        <StatusStrip
+          tone="neutral"
+          title={`${activeSets.length} sets of files were removed on disk and moved to Trash.`}
+          note={readOnly ? 'Ask an editor to restore them.' : undefined}
+          actions={
+            <Button size="sm" variant="secondary" onClick={openTrash}>
+              Review in Trash
+            </Button>
+          }
+          onDismiss={() => dismissAll(activeSets.map((s) => s._id))}
+          dismissLabel="Dismiss all"
+        />
+      )}
     </>
   )
 }
