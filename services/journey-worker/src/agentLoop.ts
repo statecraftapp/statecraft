@@ -67,7 +67,7 @@ interface ToolDef {
 }
 
 export async function runAgent(opts: {
-  anthropicApiKey: string;
+  anthropicApiKey: import('./runKey.js').RunLlmConfig | string;
   mode: 'survey' | 'extract';
   systemPrompt: string;
   userMessage: string;
@@ -269,11 +269,18 @@ export async function runAgent(opts: {
     let currentToolUseName: string | null = null;
     let currentToolUseId: string | null = null;
     let currentToolUseJson = '';
+    let currentToolUseExtraContent: Record<string, unknown> | undefined;
     let currentBlockType: 'text' | 'thinking' | 'tool_use' | null = null;
     const finishedBlocks: Array<
       | { type: 'text'; text: string }
       | { type: 'thinking'; thinking: string; signature: string }
-      | { type: 'tool_use'; id: string; name: string; input: unknown }
+      | {
+          type: 'tool_use';
+          id: string;
+          name: string;
+          input: unknown;
+          extra_content?: Record<string, unknown>;
+        }
     > = [];
 
     const flushTextOrThinking = async () => {
@@ -352,6 +359,10 @@ export async function runAgent(opts: {
           currentToolUseName = block.name;
           currentToolUseId = block.id;
           currentToolUseJson = '';
+          currentToolUseExtraContent =
+            block.extra_content && typeof block.extra_content === 'object'
+              ? block.extra_content
+              : undefined;
         }
       } else if (ev.type === 'content_block_delta') {
         const d = ev.delta;
@@ -379,10 +390,12 @@ export async function runAgent(opts: {
             id: currentToolUseId,
             name: currentToolUseName,
             input: parsedInput,
+            ...(currentToolUseExtraContent ? { extra_content: currentToolUseExtraContent } : {}),
           });
           currentToolUseName = null;
           currentToolUseId = null;
           currentToolUseJson = '';
+          currentToolUseExtraContent = undefined;
         } else {
           await flushTextOrThinking();
         }

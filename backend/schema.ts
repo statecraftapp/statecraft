@@ -1005,13 +1005,17 @@ export default defineSchema({
     .index('by_project', ['projectId', 'createdAt'])
     .index('by_thread', ['threadId', 'createdAt']),
 
-  // BYO Anthropic key, AES-GCM encrypted (see backend/agentKeys.ts).
+  // BYO LLM provider config & optional API key, AES-GCM encrypted (see backend/agentKeys.ts).
   // Only `last4` reaches the client; the worker receives plaintext over service-token auth.
+  // Legacy rows omit `provider` (defaults to 'anthropic') and always carry ciphertext/iv/last4.
   userAnthropicKeys: defineTable({
     userId: v.id('users'),
-    ciphertext: v.string(),
-    iv: v.string(),
-    last4: v.string(),
+    provider: v.optional(v.string()),
+    ciphertext: v.optional(v.string()),
+    iv: v.optional(v.string()),
+    last4: v.optional(v.string()),
+    model: v.optional(v.string()),
+    baseUrl: v.optional(v.string()),
     createdAt: v.number(),
   }).index('by_user', ['userId']),
 

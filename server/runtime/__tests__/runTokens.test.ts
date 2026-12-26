@@ -165,9 +165,33 @@ test('a run token reaches its own run and nothing else', async (t) => {
           serviceToken: first.runToken,
           runId: first.run._id,
         });
-      assert.deepEqual(await key(), { apiKey: ENV.ANTHROPIC_API_KEY, byoKey: false });
+      const shared = await key();
+      assert.equal(shared.apiKey, ENV.ANTHROPIC_API_KEY);
+      assert.equal(shared.byoKey, false);
+      assert.equal(shared.provider, 'anthropic');
+      assert.equal(shared.configured, true);
+
       await user.action(anyApi.agentKeys.setKey, { apiKey: 'sk-ant-my-own-key-0123456789' });
-      assert.deepEqual(await key(), { apiKey: 'sk-ant-my-own-key-0123456789', byoKey: true });
+      const own = await key();
+      assert.equal(own.apiKey, 'sk-ant-my-own-key-0123456789');
+      assert.equal(own.byoKey, true);
+      assert.equal(own.provider, 'anthropic');
+
+      // Switching from a keyed provider to a keyless provider must erase the
+      // previous API key so it can never leak to the new endpoint.
+      await user.action(anyApi.agentKeys.setKey, {
+        provider: 'custom',
+        baseUrl: 'https://llm.example.com/v1',
+        model: 'my-model',
+      });
+      const switched = await key();
+      assert.equal(switched.provider, 'custom');
+      assert.equal(switched.apiKey, null);
+      assert.equal(switched.byoKey, true);
+      assert.equal(switched.configured, true);
+      assert.equal(switched.baseUrl, 'https://llm.example.com/v1');
+      assert.equal(switched.model, 'my-model');
+      assert.equal(switched.userSuppliedBaseUrl, true);
     });
 
     await t.test('a publish token reaches only the design system it was made for', async () => {

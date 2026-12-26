@@ -23,7 +23,13 @@ export class ProxyError extends Error {
 export type AssistantBlock =
   | { type: 'text'; text: string }
   | { type: 'thinking'; thinking: string; signature: string }
-  | { type: 'tool_use'; id: string; name: string; input: unknown };
+  | {
+      type: 'tool_use';
+      id: string;
+      name: string;
+      input: unknown;
+      extra_content?: Record<string, unknown>;
+    };
 
 export type ToolResultBlock = { type: 'tool_result'; tool_use_id: string; content: string };
 
@@ -124,6 +130,7 @@ async function runTurn(
   let toolName: string | null = null;
   let toolId: string | null = null;
   let toolJson = '';
+  let toolExtraContent: Record<string, unknown> | undefined;
   let stopReason: string | null = null;
 
   const flushTextOrThinking = () => {
@@ -150,6 +157,10 @@ async function runTurn(
           toolName = ev.content_block.name;
           toolId = ev.content_block.id;
           toolJson = '';
+          toolExtraContent =
+            ev.content_block.extra_content && typeof ev.content_block.extra_content === 'object'
+              ? ev.content_block.extra_content
+              : undefined;
         }
         break;
       case 'content_block_delta': {
@@ -175,10 +186,17 @@ async function runTurn(
           } catch {
             input = {};
           }
-          finished.push({ type: 'tool_use', id: toolId, name: toolName, input });
+          finished.push({
+            type: 'tool_use',
+            id: toolId,
+            name: toolName,
+            input,
+            ...(toolExtraContent ? { extra_content: toolExtraContent } : {}),
+          });
           toolName = null;
           toolId = null;
           toolJson = '';
+          toolExtraContent = undefined;
         } else {
           flushTextOrThinking();
         }
@@ -188,7 +206,7 @@ async function runTurn(
         if (ev.delta?.stop_reason) stopReason = ev.delta.stop_reason;
         break;
       case 'error':
-        throw new ProxyError(ev.error?.message ?? 'Anthropic stream error', 502);
+        throw new ProxyError(ev.error?.message ?? 'LLM stream error', 502);
       default:
         break;
     }

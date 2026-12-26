@@ -20,7 +20,7 @@ test('the API key card names the server on a team server only', () => {
   assert.match(anthropicKeyGateLede(false), /runs on this server/)
   assert.equal(
     anthropicKeyGateLede(true),
-    'To import without a coding agent, Statecraft needs an Anthropic API key.',
+    'To import without a coding agent, Statecraft needs an LLM API key.',
   )
   assert.doesNotMatch(anthropicKeyGateLede(true), TEAM_WORDS)
 })
@@ -83,6 +83,6 @@ test('the import form puts the folder picker first for a folder or in Local mode
   assert.equal(folderFirst(true, undefined), true)
   assert.equal(folderFirst(true, 'github'), false)
   assert.equal(folderFirst(false, undefined), false)
-  assert.equal(serverImportMeta(true), 'Needs an Anthropic API key')
+  assert.equal(serverImportMeta(true), 'Needs an LLM API key')
   assert.equal(serverImportMeta(false), 'Runs on the server')
 })

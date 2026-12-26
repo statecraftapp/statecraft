@@ -1,12 +1,9 @@
-import { useState } from 'react';
 import { Link } from '@tanstack/react-router';
-import { useAction, useQuery } from '../../../server/runtime/react';
+import { useQuery } from '../../../server/runtime/react';
 import { api } from '../../../backend/_generated/api';
 import type { Id } from '../../../backend/_generated/dataModel';
 import { runtimeConfig } from '../../lib/runtimeConfig';
-import { useErrorState } from '../../hooks/useErrorState';
-import { ErrorBanner } from '../ErrorBanner';
-import { Button, Card, CopyField, Divider, Input, Row, Stack, Text } from '../../ui';
+import { Button, Card, CopyField, Divider, Row, Stack, Text } from '../../ui';
 import { useAnthropicKeyReady } from './useAnthropicKeyReady';
 import { anthropicKeyGateLede } from '../imports/modeCopy';
 import {
@@ -15,16 +12,16 @@ import {
   canManageLocalMachine,
   localSettingsLabel,
 } from '../../lib/localMachine';
+import { LlmKeyForm } from './LlmKeyForm';
 
 /**
- * Inline Anthropic API key gate for import screens that Statecraft runs itself.
+ * Inline LLM API key gate for import screens that Statecraft runs itself.
  *
- * Renders nothing while key status is loading or once either a user BYO key
- * or an operator `ANTHROPIC_API_KEY` is present. When neither is configured,
- * lets the user paste and encrypt a key in place, or take a path that needs no
- * key: their own coding agent does the import (design system or journey, see
- * `backend/agentRuns.ts`), they register an existing `statecraft.yaml`, or they
- * pick a prebuilt open-source library.
+ * Renders nothing while key status is loading or once either a user BYO
+ * provider or an operator server LLM provider is configured. When neither is
+ * configured, lets the user configure a personal LLM provider in place, or
+ * take a path that needs no key: their own coding agent does the import, they
+ * register an existing `statecraft.yaml`, or they pick a prebuilt library.
  */
 export function InlineAnthropicKeyGate({
   workspaceId,
@@ -36,12 +33,8 @@ export function InlineAnthropicKeyGate({
   /** True on design-system import screens, false on journey import screens. */
   offerManifestPaths?: boolean;
 }) {
-  const { loading, ready } = useAnthropicKeyReady();
+  const { loading, ready, allowPrivateBaseUrl } = useAnthropicKeyReady();
   const workspaces = useQuery(api.workspaces.list, workspaceId ? {} : 'skip');
-  const setKey = useAction(api.agentKeys.setKey);
-  const [value, setValue] = useState('');
-  const [busy, setBusy] = useState(false);
-  const { error, handleError, clearError } = useErrorState();
 
   if (loading || ready) return null;
 
@@ -58,62 +51,21 @@ export function InlineAnthropicKeyGate({
     ? buildMcpImportOneLiner(workspaceRef, workspaces?.length ?? 1)
     : buildMcpJourneyImportOneLiner({ workspaceRef, workspaceCount: workspaces?.length ?? 1 });
 
-  const handleSave = async () => {
-    const trimmed = value.trim();
-    if (!trimmed.startsWith('sk-ant-')) return;
-    setBusy(true);
-    clearError();
-    try {
-      await setKey({ apiKey: trimmed });
-      setValue('');
-    } catch (e) {
-      handleError(e, 'Could not save Anthropic API key');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const hasZeroKeyOptions = Boolean(onUsePlainHtml) || Boolean(workspaceId);
 
   return (
     <Card
       tone="raised"
       padding={4.5}
-      title="Add an Anthropic API key"
+      title="Add an LLM API key"
     >
       <Stack gap={3.5}>
         <Text as="p" size="sm" tone="secondary" lineHeight="relaxed">
-          {anthropicKeyGateLede(runtimeConfig().localMode)} Paste a key that starts
-          with <code>sk-ant-</code>. Statecraft stores it encrypted.
+          {anthropicKeyGateLede(runtimeConfig().localMode)} Choose a provider (Anthropic, OpenAI,
+          Google Gemini, OpenRouter, or an OpenAI-compatible endpoint). Statecraft stores keys encrypted.
         </Text>
 
-        <Row gap={2} wrap>
-          <Stack grow minWidth={240}>
-            <Input
-              type="password"
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault();
-                  void handleSave();
-                }
-              }}
-              placeholder="sk-ant-…"
-              autoComplete="off"
-              aria-label="Anthropic API key"
-            />
-          </Stack>
-          <Button
-            variant="primary"
-            onClick={() => void handleSave()}
-            disabled={busy || !value.trim().startsWith('sk-ant-')}
-          >
-            {busy ? 'Saving…' : 'Save key'}
-          </Button>
-        </Row>
-
-        {error ? <ErrorBanner error={error} onDismiss={clearError} /> : null}
+        <LlmKeyForm allowPrivateBaseUrl={allowPrivateBaseUrl} compact />
 
         {hasZeroKeyOptions ? (
           <Stack gap={3}>

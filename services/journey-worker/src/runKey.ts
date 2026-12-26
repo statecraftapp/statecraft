@@ -1,33 +1,45 @@
-// The Anthropic key for one run.
+// The resolved LLM configuration for one run.
 //
-// The worker holds no key of its own. The server keeps the shared
-// `ANTHROPIC_API_KEY` and gives it out run by run, for the run's own token.
-// The run owner's own key is used first when they have saved one.
+// The worker holds no shared API keys in its environment. The backend keeps
+// the shared provider credentials and user BYO configs, and hands out the
+// resolved config run by run over the run's own service token.
 
+import type { ResolvedLlmConfig } from '../../../backend/lib/llmProvider.js';
 import type { BackendClientWrapper } from './backendClient.js';
 import { describeError } from './errors.js';
 
-export interface RunKey {
-  /** Empty when no key is set. `createAnthropic` then fails with the reason. */
-  apiKey: string;
-  /** True for the run owner's own key. */
-  byoKey: boolean;
-}
+export type RunLlmConfig = ResolvedLlmConfig;
 
-/** Fetch the key, trying twice. Throws when the server does not answer. */
+/** Backwards-compatible alias for `RunLlmConfig`. */
+export type RunKey = RunLlmConfig;
+
+/** Fetch the run's LLM config, trying twice. Throws when the server does not answer. */
 export async function fetchRunKey(
   client: Pick<BackendClientWrapper, 'getAnthropicKeyForRun'>,
   runToken: string,
   runId: string,
-): Promise<RunKey> {
+): Promise<RunLlmConfig> {
   let lastError: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const { apiKey, byoKey } = await client.getAnthropicKeyForRun(runToken, runId);
-      return { apiKey: apiKey ?? '', byoKey };
+      const res = await client.getAnthropicKeyForRun(runToken, runId);
+      const provider = res.provider ?? 'anthropic';
+      return {
+        provider,
+        apiKey: res.apiKey ?? '',
+        baseUrl: res.baseUrl ?? 'https://api.anthropic.com',
+        model: res.model ?? '',
+        explicitModel: res.explicitModel ?? false,
+        requiresApiKey: res.requiresApiKey ?? true,
+        configured: res.configured ?? Boolean(res.apiKey),
+        byoKey: res.byoKey,
+        userSuppliedBaseUrl:
+          res.userSuppliedBaseUrl ??
+          Boolean(res.byoKey && (provider === 'ollama' || provider === 'custom')),
+      };
     } catch (err) {
       lastError = err;
     }
   }
-  throw new Error(`Could not get the Anthropic key for this run: ${describeError(lastError)}`);
+  throw new Error(`Could not get the LLM configuration for this run: ${describeError(lastError)}`);
 }

@@ -1,12 +1,13 @@
 // The model every worker agent loop uses.
 //
-// When a non-Anthropic `LLM_PROVIDER` (openai, openrouter, ollama) is active,
-// returns that provider's configured or default model.
+// When a non-Anthropic `LLM_PROVIDER` (openai, gemini, openrouter, ollama,
+// custom) is active, returns that provider's configured or default model.
 //
-// When Anthropic is active and `ANTHROPIC_MODEL` (or `LLM_MODEL`) is set, every
-// run uses that exact model. Otherwise `resolveWorkerAnthropicModel` queries
-// Anthropic's `/v1/models` catalogue (cached for 1 hour per key) for the latest
-// active Claude Opus model, falling back to `DEFAULT_ANTHROPIC_MODEL`.
+// When Anthropic is active and a model is explicitly configured (user BYO
+// model, `LLM_MODEL`, or `ANTHROPIC_MODEL`), every run uses that exact model.
+// Otherwise `resolveWorkerAnthropicModel` queries Anthropic's `/v1/models`
+// catalogue (cached for 1 hour per key) for the latest active Claude Opus
+// model, falling back to `DEFAULT_ANTHROPIC_MODEL`.
 
 import {
   DEFAULT_ANTHROPIC_MODEL,
@@ -14,7 +15,7 @@ import {
   configuredAnthropicModelFrom,
   resolveAnthropicModel,
 } from '../../../backend/lib/anthropicModel.js';
-import { resolveLlmConfig } from './llmProvider.js';
+import { resolveLlmConfig, type ResolvedLlmConfig } from './llmProvider.js';
 
 export { DEFAULT_ANTHROPIC_MODEL, anthropicModelFrom, configuredAnthropicModelFrom };
 
@@ -22,14 +23,23 @@ export { DEFAULT_ANTHROPIC_MODEL, anthropicModelFrom, configuredAnthropicModelFr
 export const ANTHROPIC_MODEL = anthropicModelFrom(process.env);
 
 /** Resolve the model for a worker run across the configured LLM provider. */
-export async function resolveWorkerAnthropicModel(apiKey?: string | null): Promise<string> {
-  const llm = resolveLlmConfig(apiKey ?? '', process.env);
+export async function resolveWorkerAnthropicModel(
+  configOrKey?: ResolvedLlmConfig | string | null,
+): Promise<string> {
+  const llm: ResolvedLlmConfig =
+    configOrKey && typeof configOrKey === 'object'
+      ? configOrKey
+      : resolveLlmConfig(configOrKey ?? '', process.env);
+
   if (llm.provider !== 'anthropic') {
+    return llm.model;
+  }
+  if (llm.explicitModel && llm.model) {
     return llm.model;
   }
   const explicitModel = process.env.LLM_MODEL?.trim();
   if (explicitModel) {
     return explicitModel;
   }
-  return resolveAnthropicModel({ apiKey, env: process.env });
+  return resolveAnthropicModel({ apiKey: llm.apiKey, env: process.env });
 }

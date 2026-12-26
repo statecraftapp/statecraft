@@ -97,6 +97,68 @@ export function checkUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck 
   return { ok: true };
 }
 
+/**
+ * Guard for user-supplied LLM base URLs (`ollama` / `custom`).
+ * Rejects credentials, query strings, fragments, blocked ports, and
+ * metadata/link-local hosts unconditionally. Requires HTTPS for all public
+ * hosts; plain HTTP is permitted only for private/loopback hosts when
+ * `opts.allowPrivate` is true.
+ */
+export function checkLlmBaseUrlForSsrf(raw: string, opts: SsrfOptions = {}): SsrfCheck {
+  const trimmed = raw.trim();
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'not_a_url', message: 'Enter a valid http(s) base URL.' };
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return {
+      ok: false,
+      reason: 'bad_scheme',
+      message: `LLM base URL must use https:// or http:// (got ${url.protocol}).`,
+    };
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    return {
+      ok: false,
+      reason: 'not_a_url',
+      message: 'LLM base URL must not include credentials, query parameters, or fragments.',
+    };
+  }
+  const host = url.hostname.toLowerCase();
+  if (!host) {
+    return { ok: false, reason: 'no_host', message: 'LLM base URL has no host.' };
+  }
+  if (url.port) {
+    const p = Number(url.port);
+    if (!Number.isInteger(p) || p <= 0 || BLOCKED_PORTS.has(p)) {
+      return {
+        ok: false,
+        reason: 'blocked_port',
+        message: `Port ${url.port} is blocked.`,
+      };
+    }
+  }
+  if (isBlockedHost(host, opts)) {
+    return {
+      ok: false,
+      reason: 'private_host',
+      message: opts.allowPrivate
+        ? `Statecraft cannot connect to ${host}. Cloud metadata and link-local addresses are always blocked.`
+        : `Statecraft cannot connect to ${host}, because this server does not allow private or local LLM endpoints.`,
+    };
+  }
+  if (url.protocol === 'http:' && !isPrivateHost(host)) {
+    return {
+      ok: false,
+      reason: 'insecure_http',
+      message: 'Public LLM endpoints must use https://.',
+    };
+  }
+  return { ok: true };
+}
+
 // Guard for user-supplied git hosts (any port and http allowed for self-hosted
 // servers; SSH only with `allowSsh`). String-only check; resolved IPs are
 // re-checked worker-side in `services/journey-worker/src/repoIngest/git.ts`.
@@ -355,7 +417,7 @@ function repoPathOf(pathname: string): string | null {
 // already-resolved IP too, so the worker can re-run this on the address it got
 // back from DNS.
 export function isPrivateHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, ''); // strip IPv6 brackets
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, ''); // strip IPv6 brackets and trailing FQDN dots
 
   // Obvious internal hostnames (no DNS needed).
   if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal')) {
@@ -415,7 +477,7 @@ export function isPrivateHost(host: string): boolean {
 // Alibaba Cloud's 100.100.100.200, Oracle Cloud's 192.0.0.192, AWS's
 // fd00:ec2::254 and Google Cloud's fd20:ce::254.
 export function isMetadataHost(host: string): boolean {
-  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const h = host.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (h === 'metadata.google.internal' || h === 'metadata' || h.endsWith('.metadata.google.internal')) {
     return true;
   }

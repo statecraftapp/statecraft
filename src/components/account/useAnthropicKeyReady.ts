@@ -7,6 +7,7 @@ export function useAnthropicKeyReady(): {
   hasUserKey: boolean;
   platformKeyConfigured: boolean;
   last4: string | null;
+  allowPrivateBaseUrl: boolean;
 } {
   const keyInfo = useQuery(api.agentKeys.getAnthropicKeyInfo, {});
   if (keyInfo === undefined) {
@@ -16,6 +17,7 @@ export function useAnthropicKeyReady(): {
       hasUserKey: false,
       platformKeyConfigured: false,
       last4: null,
+      allowPrivateBaseUrl: false,
     };
   }
   const ready = keyInfo.hasKey || keyInfo.platformKeyConfigured;
@@ -25,5 +27,6 @@ export function useAnthropicKeyReady(): {
     hasUserKey: keyInfo.hasKey,
     platformKeyConfigured: keyInfo.platformKeyConfigured,
     last4: keyInfo.last4,
+    allowPrivateBaseUrl: keyInfo.allowPrivateBaseUrl,
   };
 }

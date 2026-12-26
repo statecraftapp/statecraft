@@ -8,6 +8,20 @@ import { configuredAnthropicModelFrom, resolveAnthropicModel } from './lib/anthr
 import { isAppErrorData } from './lib/appErrors';
 import { MIN_BINARY_VERSION, SYNC_ROOT_AGENTS_MD } from './agentDocs';
 import { ERROR_CODES, parseErrorCode, type ErrorCode } from './prReviewRuns';
+import { LLM_PROVIDER_REGISTRY } from './lib/llmProvider';
+import {
+  buildProviderHeaders,
+  formatAnthropicSseEvent,
+  readSseLines,
+  sanitizeLlmErrorText,
+  stripUnsignedThinkingBlocks,
+  translateAnthropicRequestToOpenAI,
+  translateOpenAISseToAnthropicEvents,
+  type AnthropicMessageParam,
+  type AnthropicToolParam,
+} from './lib/llmTranslation';
+import { readBoundedText, ssrfSafeFetch } from './lib/llmFetch';
+import { privateHostsAllowed } from './lib/ssrfGuard';
 
 const http = httpRouter();
 
@@ -758,7 +772,7 @@ function editorChatCorsHeaders(req: Request): Record<string, string> {
       'access-control-allow-origin': origin,
       'access-control-allow-methods': 'POST, OPTIONS',
       'access-control-allow-headers': 'authorization, content-type',
-      'access-control-expose-headers': 'x-statecraft-model',
+      'access-control-expose-headers': 'x-statecraft-model, x-statecraft-provider',
       'access-control-max-age': '86400',
       vary: 'Origin',
     };
@@ -833,74 +847,185 @@ http.route({
       });
     }
 
-    const { apiKey } = await ctx.runAction(
-      internal.editorAgent._resolveEditorKey,
+    const llm = await ctx.runAction(
+      internal.editorAgent._resolveEditorLlmConfig,
       { userId },
     );
-    if (!apiKey) {
+    if (!llm.configured) {
       return jsonResponse(402, {
-        error: 'No Anthropic key available — add your own key to use chat',
+        error: 'No LLM provider configured — add an API key in Account → Integrations to use chat',
         action: 'add-byo-key',
       });
     }
 
-    const operatorEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL };
-    const model =
-      configuredAnthropicModelFrom(operatorEnv) ??
-      requestedModel ??
-      (await resolveAnthropicModel({ apiKey, env: operatorEnv }));
+    if (llm.provider === 'anthropic') {
+      const operatorEnv = { ANTHROPIC_MODEL: process.env.ANTHROPIC_MODEL };
+      const model = llm.explicitModel
+        ? llm.model
+        : configuredAnthropicModelFrom(operatorEnv) ??
+          requestedModel ??
+          (await resolveAnthropicModel({ apiKey: llm.apiKey, env: operatorEnv }));
+      const messages = stripUnsignedThinkingBlocks(body.messages as AnthropicMessageParam[]);
+      const baseUrl = llm.baseUrl || LLM_PROVIDER_REGISTRY.anthropic.defaultBaseUrl;
+
+      let upstream: Response;
+      try {
+        upstream = await fetch(`${baseUrl}/v1/messages`, {
+          method: 'POST',
+          headers: {
+            'x-api-key': llm.apiKey,
+            'anthropic-version': '2023-06-01',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            max_tokens: EDITOR_CHAT_MAX_TOKENS,
+            // Explicit `summarized` so Opus 5 doesn't default to `omitted` (empty
+            // thinking blocks in the UI). Matches worker loops; `editorAgentClient.ts`
+            // echoes signed thinking blocks back across turns.
+            thinking: { type: 'adaptive', display: 'summarized' },
+            // Explicit `medium` (API default is `high`), matching worker loops.
+            output_config: { effort: 'medium' },
+            system: [
+              {
+                type: 'text',
+                text: body.system,
+                cache_control: { type: 'ephemeral', ttl: '5m' },
+              },
+            ],
+            tools: body.tools,
+            messages,
+            stream: true,
+          }),
+          signal: req.signal,
+          redirect: 'error',
+        });
+      } catch (err) {
+        return jsonResponse(502, {
+          error: `Upstream request failed: ${sanitizeLlmErrorText(err instanceof Error ? err.message : String(err), 500, llm.apiKey)}`,
+        });
+      }
+
+      if (!upstream.ok || !upstream.body) {
+        const text = await readBoundedText(upstream).catch(() => '');
+        return jsonResponse(upstream.status === 401 ? 502 : upstream.status, {
+          error: `Anthropic error (${upstream.status})`,
+          detail: sanitizeLlmErrorText(text, 500, llm.apiKey),
+        });
+      }
+
+      return secured(
+        new Response(upstream.body, {
+          status: 200,
+          headers: {
+            'content-type': 'text/event-stream; charset=utf-8',
+            'cache-control': 'no-cache, no-transform',
+            'x-statecraft-model': model,
+            'x-statecraft-provider': llm.provider,
+          },
+        }),
+      );
+    }
+
+    // OpenAI-compatible path (OpenAI, Google Gemini, OpenRouter, Ollama, Custom).
+    // Ignore client-supplied `body.model` so callers cannot substitute arbitrary
+    // models against a shared server key.
+    const model = llm.model;
+    const explicitMaxTokens = Number(process.env.LLM_MAX_TOKENS);
+    const openAiBody = translateAnthropicRequestToOpenAI({
+      model,
+      provider: llm.provider,
+      ...(Number.isInteger(explicitMaxTokens) && explicitMaxTokens > 0
+        ? { max_tokens: explicitMaxTokens, explicitMaxTokens: true }
+        : {}),
+      system: body.system,
+      messages: body.messages as AnthropicMessageParam[],
+      tools: body.tools as AnthropicToolParam[],
+      stream: true,
+    });
+
+    const endpoint = `${llm.baseUrl}/chat/completions`;
+    const reqInit = {
+      method: 'POST',
+      headers: buildProviderHeaders({ provider: llm.provider, apiKey: llm.apiKey }),
+      body: JSON.stringify(openAiBody),
+      signal: req.signal,
+    };
 
     let upstream: Response;
     try {
-      upstream = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'x-api-key': apiKey,
-          'anthropic-version': '2023-06-01',
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({
-          model,
-          max_tokens: EDITOR_CHAT_MAX_TOKENS,
-          // Explicit `summarized` so Opus 5 doesn't default to `omitted` (empty
-          // thinking blocks in the UI). Matches worker loops; `editorAgentClient.ts`
-          // echoes signed thinking blocks back across turns.
-          thinking: { type: 'adaptive', display: 'summarized' },
-          // Explicit `medium` (API default is `high`), matching worker loops.
-          output_config: { effort: 'medium' },
-          system: [
-            {
-              type: 'text',
-              text: body.system,
-              cache_control: { type: 'ephemeral', ttl: '5m' },
-            },
-          ],
-          tools: body.tools,
-          messages: body.messages,
-          stream: true,
-        }),
-      });
+      upstream = llm.userSuppliedBaseUrl
+        ? await ssrfSafeFetch(endpoint, reqInit, {
+            allowPrivate: privateHostsAllowed(process.env),
+          })
+        : await fetch(endpoint, { ...reqInit, redirect: 'error' });
     } catch (err) {
       return jsonResponse(502, {
-        error: `Upstream request failed: ${err instanceof Error ? err.message : String(err)}`,
+        error: `Upstream request failed: ${sanitizeLlmErrorText(err instanceof Error ? err.message : String(err), 500, llm.apiKey)}`,
       });
     }
 
     if (!upstream.ok || !upstream.body) {
-      const text = await upstream.text().catch(() => '');
+      const text = await readBoundedText(upstream).catch(() => '');
+      const label = LLM_PROVIDER_REGISTRY[llm.provider].label;
       return jsonResponse(upstream.status === 401 ? 502 : upstream.status, {
-        error: `Anthropic error (${upstream.status})`,
-        detail: text.slice(0, 500),
+        error: `${label} error (${upstream.status})`,
+        detail: sanitizeLlmErrorText(text, 500, llm.apiKey),
       });
     }
 
+    const upstreamBody = upstream.body;
+    const encoder = new TextEncoder();
+    const sseStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          for await (const ev of translateOpenAISseToAnthropicEvents(
+            readSseLines(upstreamBody),
+            model,
+            llm.apiKey,
+          )) {
+            controller.enqueue(encoder.encode(formatAnthropicSseEvent(ev)));
+          }
+          controller.close();
+        } catch (err) {
+          if (!req.signal.aborted) {
+            const ev = {
+              type: 'error',
+              error: {
+                type: 'api_error',
+                message: sanitizeLlmErrorText(
+                  err instanceof Error ? err.message : String(err),
+                  500,
+                  llm.apiKey,
+                ),
+              },
+            };
+            try {
+              controller.enqueue(encoder.encode(formatAnthropicSseEvent(ev)));
+            } catch {
+              /* stream already closed */
+            }
+          }
+          try {
+            controller.close();
+          } catch {
+            /* already closed */
+          }
+        }
+      },
+      async cancel() {
+        await upstreamBody.cancel().catch(() => {});
+      },
+    });
+
     return secured(
-      new Response(upstream.body, {
+      new Response(sseStream, {
         status: 200,
         headers: {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache, no-transform',
           'x-statecraft-model': model,
+          'x-statecraft-provider': llm.provider,
         },
       }),
     );

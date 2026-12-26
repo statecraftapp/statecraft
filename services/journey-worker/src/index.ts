@@ -517,7 +517,8 @@ async function processRun(client: BackendClientWrapper, serviceToken: string, ru
   }
 
   // The run owner's own Anthropic key, or else the server's shared key.
-  const { apiKey: runApiKey, byoKey: runByoKey } = await fetchRunKey(client, serviceToken, run._id);
+  const runApiKey = await fetchRunKey(client, serviceToken, run._id);
+  const runByoKey = runApiKey.byoKey;
 
   // Survey mode: parent rows that have no targetedJourney and no parent of
   // their own. After the agent enumerates journeys, the row transitions to
@@ -1368,7 +1369,7 @@ async function runRenderCheckAndMaybeRefine(args: {
   repoRoot: string;
   source: FileSource;
   targeted: { name: string; summary: string };
-  anthropicApiKey: string;
+  anthropicApiKey: import('./runKey.js').RunLlmConfig | string;
   byoKey: boolean;
   dsCssClassNames?: string[];
 }): Promise<{ finalResults: StateRenderResult[]; refinementPasses: number }> {

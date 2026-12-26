@@ -27,7 +27,17 @@ const ALLOWLIST = [
 // A key surviving the allow-list that still smells like a credential means
 // someone widened the list carelessly, so this fails closed rather than leak.
 const SECRET_KEY_RE = /(TOKEN|KEY|SECRET|PASSWORD|CREDENTIAL)/i;
-export const MUST_BE_ABSENT = ['BACKEND_SERVICE_TOKEN', 'ANTHROPIC_API_KEY', 'BACKEND_URL'];
+export const MUST_BE_ABSENT = [
+  'BACKEND_SERVICE_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENROUTER_API_KEY',
+  'OLLAMA_API_KEY',
+  'LLM_API_KEY',
+  'BACKEND_URL',
+];
 
 /**
  * @param explicit  values this child needs, such as the narrow publish token

@@ -32,6 +32,12 @@ import { auth } from './auth';
 import { throwAppError } from './lib/appErrors';
 import { requireMembershipForUser } from './workspaces';
 import { getLiveProject } from './lib/liveProject';
+import { serverLlmSummary } from './serverSetup';
+import {
+  resolveUserByoLlmConfig,
+  type LlmProviderName,
+  type ResolvedLlmConfig,
+} from './lib/llmProvider';
 
 // -----------------------------------------------------------------------------
 // Shared: resolve the project's workspace + assert the authed user is a member.
@@ -95,26 +101,32 @@ export const _gateEditorChat = internalQuery({
   },
 });
 
-// Resolve the Anthropic key for a turn: the user's BYO key (decrypted) if set,
-// else the deployment's key.
+// Resolve the LLM config for an editor chat turn: the user's BYO config (if
+// set, including keyless Ollama/custom), else the server's configured provider.
 export const _resolveEditorKey = internalAction({
   args: { userId: v.id('users') },
   handler: async (
     ctx,
     { userId },
   ): Promise<{ apiKey: string | null; byoKey: boolean }> => {
-    const { apiKey } = await ctx.runAction(
-      internal.agentKeys.getKeyForUser,
+    const cfg = await ctx.runAction(
+      internal.agentKeys.getLlmConfigForUser,
       { userId },
     );
-    if (apiKey) return { apiKey, byoKey: true };
-    return { apiKey: process.env.ANTHROPIC_API_KEY ?? null, byoKey: false };
+    return { apiKey: cfg.apiKey || null, byoKey: cfg.byoKey };
+  },
+});
+
+export const _resolveEditorLlmConfig = internalAction({
+  args: { userId: v.id('users') },
+  handler: async (ctx, { userId }): Promise<ResolvedLlmConfig> => {
+    return ctx.runAction(internal.agentKeys.getLlmConfigForUser, { userId });
   },
 });
 
 // -----------------------------------------------------------------------------
-// Chat-context query for the panel's empty state: whether a key is available,
-// so the UI can decide between "ready" and "add a key".
+// Chat-context query for the panel's empty state: whether a provider/key is
+// available, so the UI can decide between "ready" and "add a key".
 // -----------------------------------------------------------------------------
 
 export const getEditorChatContext = query({
@@ -124,15 +136,20 @@ export const getEditorChatContext = query({
     { workspaceId },
   ): Promise<{
     keyInfo: { hasKey: boolean; last4: string | null };
-    // Whether the deployment has a platform key configured at all. When false
-    // and the user has no key of their own, chat is unavailable.
+    // Whether the deployment has any server LLM provider configured. When
+    // false and the user has no personal provider config, chat is unavailable.
     platformKeyConfigured: boolean;
+    activeProvider: LlmProviderName;
+    activeModel: string;
   }> => {
+    const serverLlm = serverLlmSummary();
     const userId = await auth.getUserId(ctx);
     if (!userId) {
       return {
         keyInfo: { hasKey: false, last4: null },
-        platformKeyConfigured: !!process.env.ANTHROPIC_API_KEY,
+        platformKeyConfigured: serverLlm.configured,
+        activeProvider: serverLlm.provider,
+        activeModel: serverLlm.model,
       };
     }
     // Touch workspaceId for membership symmetry with the rest of the app,
@@ -143,9 +160,25 @@ export const getEditorChatContext = query({
       .query('userAnthropicKeys')
       .withIndex('by_user', (q) => q.eq('userId', userId))
       .unique();
+    if (keyRow) {
+      const resolved = resolveUserByoLlmConfig({
+        provider: keyRow.provider,
+        apiKey: keyRow.ciphertext && keyRow.iv ? 'placeholder' : '',
+        model: keyRow.model,
+        baseUrl: keyRow.baseUrl,
+      });
+      return {
+        keyInfo: { hasKey: resolved.configured, last4: keyRow.last4 ?? null },
+        platformKeyConfigured: serverLlm.configured,
+        activeProvider: resolved.provider,
+        activeModel: resolved.model,
+      };
+    }
     return {
-      keyInfo: { hasKey: keyRow !== null, last4: keyRow?.last4 ?? null },
-      platformKeyConfigured: !!process.env.ANTHROPIC_API_KEY,
+      keyInfo: { hasKey: false, last4: null },
+      platformKeyConfigured: serverLlm.configured,
+      activeProvider: serverLlm.provider,
+      activeModel: serverLlm.model,
     };
   },
 });
