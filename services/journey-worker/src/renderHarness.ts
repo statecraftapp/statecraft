@@ -963,9 +963,8 @@ function loadBundleScopeOnce(
     });
   }
 
-  // Inert shims for browser APIs missing from jsdom 25.x that component
-  // libraries touch at module scope or in `setup()` during SSR (`CSS.supports`
-  // returns `false` so libraries take their conservative fallback).
+  // Inert shims for browser APIs missing from jsdom 31.x that component
+  // libraries touch at module scope or in `setup()` during SSR.
   class InertObserver {
     observe(): void {}
     unobserve(): void {}
@@ -975,22 +974,8 @@ function loadBundleScopeOnce(
     }
   }
   const browserShims: Record<string, unknown> = {
-    CSS: {
-      supports: () => false,
-      escape: (value: string) => String(value).replace(/[^\w-]/g, (c) => `\\${c}`),
-    },
     ResizeObserver: InertObserver,
     IntersectionObserver: InertObserver,
-    matchMedia: (query: string) => ({
-      matches: false,
-      media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      dispatchEvent: () => false,
-    }),
     // Zeroed visualViewport for overlay/positioning code (no real viewport in jsdom).
     visualViewport: {
       width: 0,

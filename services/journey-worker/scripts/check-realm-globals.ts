@@ -47,10 +47,8 @@ const HISTORICAL_FORWARDS = [
 
 // Mirrors `browserShims` in `renderHarness.ts` (names only).
 const SHIM_NAMES = [
-  'CSS',
   'ResizeObserver',
   'IntersectionObserver',
-  'matchMedia',
   'visualViewport',
   'OffscreenCanvas',
 ];
