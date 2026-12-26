@@ -1228,8 +1228,8 @@ Error: Failed to resolve entry for package "@strapi/design-system". The package 
         let err = classify(log, None, &BTreeSet::new()).expect("should classify");
         assert!(err.title.contains("@strapi/design-system"), "got {}", err.title);
         let suggestion = err.suggestion.unwrap();
-        assert!(suggestion.contains("--entry"), "got {suggestion}");
-        assert!(suggestion.contains("--alias @strapi/design-system="), "got {suggestion}");
+        assert!(suggestion.contains("build.entry"), "got {suggestion}");
+        assert!(suggestion.contains("aliases:") && suggestion.contains("@strapi/design-system"), "got {suggestion}");
         assert!(!suggestion.contains("npm install"), "got {suggestion}");
     }
 

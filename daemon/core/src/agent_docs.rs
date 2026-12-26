@@ -1704,7 +1704,7 @@ scope:
         assert!(md.contains("5 name"), "got {md}");
         assert!(md.contains("`BaseButton`"), "got {md}");
         assert!(md.contains("`FormInput`"), "got {md}");
-        assert!(md.contains("_design-systems/vikunja-ui.yaml"), "got {md}");
+        assert!(md.contains("statecraft.yaml"), "got {md}");
         assert!(md.contains("`components:`"), "got {md}");
     }
 
