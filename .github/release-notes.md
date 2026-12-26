@@ -1,16 +1,11 @@
-## Highlights in v3.2.0
+## Highlights in v3.3.0
 
-### Redesigned Trash UX
-- Moved Trash out of the Projects header into a quiet `Active | Trash` segmented switcher in the filter toolbar, displaying trashed projects inline with a live count.
-- Replaced oversized, layout-shifting Trash banners on the Projects screen with a compact single-line `StatusStrip` (collapsing multiple disk-delete batches into one bar) and zero banners on normal moves to Trash.
-- De-escalated the `Move project to Trash` confirmation dialog to a neutral action, reserving red danger styling strictly for irreversible `Delete for good` and `Empty Trash`.
-- Added inline `Restore` buttons per row and an `Empty Trash` action in Trash, and hid the in-editor `FrameTrash` footer when empty.
+### Broadened Multi-Provider LLM Support
+- Added consistent support for **Anthropic, OpenAI, Google Gemini, OpenRouter, Ollama, and custom OpenAI-compatible endpoints** across in-editor chat, personal BYO API keys, and all server-side worker runs.
+- Built a shared provider registry (`backend/lib/llmProvider.ts`) and OpenAI Chat Completions ↔ Anthropic Messages translator (`backend/lib/llmTranslation.ts`) with Gemini schema sanitization, `thought_signature` round-tripping, parallel `tool_calls` buffering, mid-stream error forwarding, cached token usage mapping, and API key redaction.
+- Added a reusable `LlmKeyForm` across Account → Integrations, inline key gates, and server agent notices, supporting keyless Ollama/custom providers with inline key-shape validation and automatic key erasure when switching to keyless providers.
 
-### Storage, daemon & security fixes
-- Derived the bundle upload ceiling from `STATECRAFT_BUNDLE_*_MAX_MB` and cleaned up stale limit hints.
-- Updated `notify-debouncer-full` to use `RecommendedCache` on macOS and Linux.
-- Upgraded `jsdom` to 31 (`parse5` security fix), `notify` to 9, `getrandom` to 0.4, `nix` to 0.31, `directories` to 6.0, and tuned Dependabot + CI security audits (`cargo audit`).
-
-### Documentation & CI polish
-- Fixed Server Setup OAuth URLs/scopes, extension release environment docs, UI guides, worker agent prompts, manifest keys, and CLI/daemon hints.
-- Built embedded bundles before CI tests and fixed a race in the multi-asset upload mock test.
+### Security & Worker Isolation
+- Added socket-level DNS-pinned `ssrfSafeFetch` with redirect blocking, post-DNS private/public HTTP enforcement, IPv6 special-use range coverage, bounded response reads, and headers/idle timeouts for user-supplied endpoints.
+- Removed shared server LLM API keys from the worker's long-lived environment in favor of per-run scoped handoff over short-lived run tokens.
+- Added bounded base64 PNG inlining (5 MB cap, MIME validation, 15s timeout) for Figma imports on non-Anthropic providers, and wired client-disconnect `AbortSignal` propagation across the HTTP runtime and SSE proxy.
