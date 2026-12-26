@@ -54,7 +54,7 @@ MIT-licensed, zero telemetry, and stored in embedded SQLite (`node:sqlite`) and
 plain files on disk — run locally or self-hosted. The editor, built-in peers,
 fonts, and repo-backed design systems run completely offline with zero public
 CDN requests (`npm run check-no-cdn`); `esm.sh` is only used if you explicitly
-opt into an npm-only design system (`kind: npm` / `peers:` /
+opt into an npm-only design system (`source.npm` / `peers:` /
 `additionalModules:`). Everything works without AI — or connect your local
 coding agent over MCP, or point a team server at Anthropic, OpenAI, OpenRouter,
 or local Ollama.
@@ -213,10 +213,11 @@ key.
 
 ### Server-side LLM providers (Anthropic, OpenAI, OpenRouter, Ollama)
 
-Features that run headlessly on a team server — CI pull request previews,
-server-side repository imports (**Import on this server instead**), and AI
-actions started from a web browser without a local agent — use the server's
-multi-provider LLM registry ([`.env.example`](./.env.example)).
+Features that run headlessly in the server-side worker — CI pull request
+previews, server-side repository imports (**Import on this server instead**),
+and headless agent runs — use the server's multi-provider LLM registry
+([`.env.example`](./.env.example)). In-browser editor chat uses Anthropic
+(`ANTHROPIC_API_KEY` / `ANTHROPIC_MODEL`).
 
 | Provider | Env var | Default model | API key required |
 | --- | --- | --- | --- |
@@ -228,8 +229,8 @@ multi-provider LLM registry ([`.env.example`](./.env.example)).
 Set `LLM_PROVIDER` (`anthropic`, `openai`, `openrouter`, or `ollama`),
 `LLM_MODEL`, and `LLM_BASE_URL` (for custom OpenAI-compatible endpoints) in
 `.env`, or let Statecraft auto-select from the provider key you supply. Users
-can also add a personal key in **Account → Integrations**, which takes
-precedence over the server key.
+can also add a personal Anthropic key in **Account → Integrations**, which takes
+precedence over the server's Anthropic key.
 
 > **Security note:** Agents execute the build and verification commands of the
 > repositories they import on the machine running the worker. Read
@@ -351,6 +352,7 @@ computers.
 
 </details>
 
+<a id="moving-from-version-1"></a><a id="move-from-version-1"></a>
 <details>
 <summary><strong>Moving from version 1</strong></summary>
 

@@ -91,7 +91,7 @@ outputs:
     description: The prReviewRuns id created (or reused) for this PR.
     value: ${{ steps.run.outputs.run-id }}
   status:
-    description: Terminal status of the run (done, failed, cancel_requested).
+    description: Terminal status of the run (done, failed, cancel_requested, timeout).
     value: ${{ steps.run.outputs.status }}
   preview-links-json:
     description: JSON array of {projectId, slug, journeyName, url} for each affected journey.

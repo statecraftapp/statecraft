@@ -7,7 +7,7 @@ harassment-free for everyone, regardless of experience level, gender identity
 and expression, sexual orientation, disability, personal appearance, body size,
 race, ethnicity, age, religion, or nationality.
 
-### Expected behavior
+### Expected behaviour
 
 - Use welcoming, clear, and respectful language.
 - Keep technical feedback constructive, focused on code and architecture rather
@@ -15,10 +15,10 @@ race, ethnicity, age, religion, or nationality.
 - Respect differing viewpoints and experience levels.
 - Accept responsibility for mistakes and correct them promptly.
 
-### Unacceptable behavior
+### Unacceptable behaviour
 
 - Harassment, intimidation, personal attacks, or derogatory comments.
-- Trolling, insulting remarks, or disruptive behavior in issues, pull requests,
+- Trolling, insulting remarks, or disruptive behaviour in issues, pull requests,
   or discussions.
 - Publishing others' private information (physical or electronic addresses)
   without explicit permission.
@@ -33,9 +33,9 @@ representing the project in public spaces.
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the project maintainers via GitHub private reporting or the contact
-listed in [`SECURITY.md`](./SECURITY.md). All reports will be reviewed and
+Instances of abusive, harassing, or otherwise unacceptable behaviour may be
+reported to the project maintainers via GitHub private reporting (see
+[`SECURITY.md`](./SECURITY.md)). All reports will be reviewed and
 addressed promptly and confidentially.
 
 Maintainers reserve the right to remove, edit, or reject comments, commits,

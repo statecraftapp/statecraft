@@ -102,9 +102,8 @@ pub fn npm_template(package: &str, version: &str, name: &str, framework: &str) -
 # "doesn't provide an export named: 'X'"
 #     The library (or a transitive dep) uses CJS `Object.defineProperty`
 #     re-exports that esm.sh's static analyzer can't see. Add the owning
-#     package to `source.external` below, then register an importmap entry
-#     in `index.html` pointing at
-#     `https://esm.sh/<pkg>@<version>{importmap_externals}`.
+#     package to `source.external` below, then declare a `peers:` entry
+#     pointing at `https://esm.sh/<pkg>@<version>{importmap_externals}`.
 #     esm.sh will synthesize the named export from the default.
 #
 # "Named export(s) not found in <pkg>: X"
@@ -126,7 +125,7 @@ source:
   # deps:
   #   "@some/peer": "^1.2.3"
   # Packages to emit as bare-specifier imports so the host importmap can
-  # catch them. Use this alongside an importmap entry with `?exports=…` to
+  # catch them. Use this alongside a `peers:` entry with `?exports=…` to
   # work around the CJS→ESM named-export gap (see above).
   # external: []
   # Subpaths can be appended directly to `npm` (e.g. "@mui/material/styles").
@@ -142,7 +141,7 @@ scope: []
 #
 # additionalModules:
 #   - npm: "@radix-ui/react-icons"
-#     version: "^1.3.0"
+#     version: "1.3.0"
 #     scope: [HeartIcon, StarIcon]
 #     # scopeNamespace: Icons
 

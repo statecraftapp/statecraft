@@ -163,8 +163,8 @@ bundler's dev server for live frames (`core/src/importer/dev_server.rs`):
 - The canvas posts each frame's code to the dev server, so the repo's CSS tool
   sees new class names.
 - A changed stylesheet replaces the old one in the frame.
-- A changed component updates in the frame without a reload. Vite and Nuxt
-  use Vite's own updates. webpack, Rspack and Rsbuild use webpack's hot
+- A changed component updates in the frame without a reload. Vite, Nuxt and
+  Astro use Vite's own updates. webpack, Rspack and Rsbuild use webpack's hot
   updates. Rollup, tsup and tsdown frames import the new build.
 - Next.js frames reload, because Next's copy of webpack cannot write hot
   updates as ES modules.

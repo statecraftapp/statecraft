@@ -7,7 +7,7 @@ name: extension-release
 # Chrome is UNLISTED (in the store, installable by link, not searchable) and
 # Firefox is LISTED on AMO. Both are store-hosted, so users get automatic
 # updates and neither needs developer mode — which is what unblocks deleting the
-# server-side Chromium capture path (see `ARCHITECTURE.md`).
+# server-side Chromium capture path.
 #
 # Visibility is a per-store dashboard setting that persists across API
 # publishes; this workflow never touches it.

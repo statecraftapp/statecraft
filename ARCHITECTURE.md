@@ -55,7 +55,7 @@ Statecraft runs the same core stack in two modes:
 | MIT SQLite Backend | [`server/runtime/`](./server/runtime), [`server/auth/`](./server/auth) | Embedded HTTP/WS server backed by `node:sqlite` (WAL MVCC), reactive query invalidation, binary Yjs room coordinator, file storage, and JWT/OAuth auth |
 | Backend Functions & Schema | [`backend/`](./backend) | Table schema, queries, mutations, actions, HTTP routes, and domain logic executed by `server/runtime/` |
 | Agent Worker | [`services/journey-worker/`](./services/journey-worker) | Executes queued agent runs (imports, handoffs, Trace, Figma import, PR previews), LLM tool loops, and headless render checks |
-| Build Driver | [`services/build-driver/`](./services/build-driver) | Drives a repository's own bundler (`vite`, `webpack`, `nextjs`, `nuxt`, `astro`, `rollup`, `tsup`, `tsdown`) and live dev servers |
+| Build Driver | [`services/build-driver/`](./services/build-driver) | Drives a repository's own bundler (`vite`, `webpack`, `rspack`, `rsbuild`, `nextjs`, `nuxt`, `astro`, `rollup`, `tsup`, `tsdown`) and live dev servers |
 | Folder Relay | [`services/relay/`](./services/relay) | WebSocket relay connecting a team-server worker to a local folder served by `statecraft` |
 | Rust CLI, Daemon & Tray | [`daemon/`](./daemon) | Workspace with `core` (`statecraft-sync-core`), `cli` (`statecraft`), and `tray` (macOS Tauri app): bidirectional `~/Statecraft` sync via `yrs`, MCP server, and design-system build orchestration |
 | Launcher & Bundler | [`scripts/local/stack.mjs`](./scripts/local/stack.mjs), [`scripts/local/build.mjs`](./scripts/local/build.mjs) | Builds `dist-local/` and supervises backend, worker, relay, static servers, and optional local sync |
@@ -88,8 +88,10 @@ distinct origins:
 - **Editor origin** (`editor.localhost:6310` locally, `editor.<domain>` in
   production): holds the session token and talks to the backend API.
 - **Canvas origin** (`canvas.localhost:6311` locally, `canvas.<domain>` in
-  production): renders the infinite canvas, Play mode, component palette tiles,
-  and public `/p/...` links with no auth session.
+  production): renders the infinite canvas, component palette tiles, and
+  single-frame previews with no auth session (Play mode and public `/p/...`
+  links also run on `canvas.<domain>` in production, and on
+  `play.localhost:6310` in local mode).
 
 In Docker team-server deployments, repository installs and bundler processes run
 as per-workspace unprivileged Linux users (`build-20000`–`build-21999`), separate

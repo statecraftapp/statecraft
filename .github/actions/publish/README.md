@@ -1,6 +1,6 @@
 # Statecraft publish action
 
-Build and publish a `kind: live` design-system bundle to Statecraft from CI.
+Build and publish a `source.live: true` design-system bundle to Statecraft from CI.
 
 Your repo's `statecraft.yaml` is the source of truth for the build — entry,
 framework, install command, Tailwind, CSS engine and aliases all come from it.

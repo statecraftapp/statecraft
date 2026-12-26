@@ -60,15 +60,18 @@ npm run build:local
 npm run build:dev
 ```
 
-Each script builds the CLI with the matching `dev` cargo feature first,
-then runs `cargo tauri build`. The dev variant uses
-`src-tauri/tauri.dev.conf.json` for its product name and bundle
-identifier.
+`build:local` builds the local stack (`npm run build:local`), downloads the
+pinned Node.js runtime (`scripts/local/fetch-node.mjs`), builds the release CLI,
+and runs `cargo tauri build`. `build:dev` builds the CLI with `--features dev`
+and runs `cargo tauri build` with `src-tauri/tauri.dev.conf.json` for its
+product name and bundle identifier.
 
 Produces (release):
 - `daemon/target/release/bundle/macos/Statecraft.app`
   - `Contents/MacOS/statecraft-tray` — the tray binary
   - `Contents/Resources/statecraft` — the bundled CLI
+  - `Contents/Resources/local/` — the bundled local stack (`dist-local/`)
+  - `Contents/Resources/node/` — the bundled Node.js runtime (`node-runtime/`)
 - `daemon/target/release/bundle/dmg/Statecraft_<version>_aarch64.dmg`
 
 Produces (dev):

@@ -50,7 +50,7 @@ worker (`services/journey-worker/src/remoteSource.ts`) and daemon
 | `BACKEND_SITE_URL` | yes | — | Statecraft backend HTTP-action origin where `/api/folder-relay/verify` lives |
 | `FOLDER_RELAY_VERIFY_SECRET` | if the backend sets it | — | Shared secret sent with each check. Use the same value on the backend |
 | `PORT` | no | `8787` | Listen port |
-| `HOST` | no | all interfaces | Listen address. The local stack sets `127.0.0.1` |
+| `HOST` | no | all interfaces | Listen address. The team-server launcher (`stack.mjs --server`) sets `127.0.0.1` |
 | `PAIR_TIMEOUT_MS` | no | `120000` | How long a first-arriving side waits for its peer |
 | `RELAY_MAX_FRAME_BYTES` | no | `8388608` | Largest frame |
 | `RELAY_MAX_SOCKETS` | no | `500` | Most open connections |
@@ -59,7 +59,7 @@ worker (`services/journey-worker/src/remoteSource.ts`) and daemon
 Also set, elsewhere, so the two ends know where to dial:
 - Backend: `FOLDER_RELAY_URL=wss://<editor-host>/relay` (read by
   `authorizeFolderServe` and handed to the daemon).
-- Worker: `FOLDER_RELAY_URL=ws://127.0.0.1:3212` inside the container (read by
+- Worker: `FOLDER_RELAY_URL=ws://127.0.0.1:3211` inside the container (read by
   `config.ts`).
 
 ## Run
@@ -71,8 +71,8 @@ BACKEND_SITE_URL=https://editor.statecraft.example.com npm run dev
 
 ## Deploy
 
-The relay runs as part of the one-machine stack (`npm run local`) and inside
-the team-server container. Run one instance only.
+The relay runs inside the team-server container (`stack.mjs --server`). Run one
+instance only.
 
 Pairing is in-memory per process, so a run's serve (daemon) and worker sockets
 must reach the same process. Two instances behind one host name split them

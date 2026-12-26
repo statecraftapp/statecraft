@@ -10,7 +10,7 @@ import type { MutationCtx } from './_generated/server';
 import { serverOwnerId } from './lib/serverAdmin';
 import { localSingleUserEnabled } from './localUser';
 
-const STEPS = 'https://github.com/statecraftapp/statecraft#move-from-version-1';
+const STEPS = 'https://github.com/statecraftapp/statecraft#moving-from-version-1';
 
 /** Send the notice, unless it is not needed or the owner already has it. */
 export async function sendUpgradeNotice(ctx: MutationCtx): Promise<void> {

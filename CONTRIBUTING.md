@@ -38,7 +38,7 @@ cargo build --release -p statecraft
 
 ```sh
 npm run build:local   # builds dist-local/
-npm run local         # runs the backend, worker, relay and editor
+npm run local         # runs the backend, worker and editor
 ```
 
 Open the editor at <http://editor.localhost:6310>. Data is kept in

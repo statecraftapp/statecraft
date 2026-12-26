@@ -1,6 +1,6 @@
 name: Statecraft publish
 description: >
-  Build and publish a `kind: live` design-system bundle to Statecraft from CI.
+  Build and publish a `source.live: true` design-system bundle to Statecraft from CI.
 
   The repo's `statecraft.yaml` is the source of truth for the build — entry,
   framework, install, Tailwind, CSS engine and aliases all come from it, so
@@ -96,7 +96,7 @@ inputs:
       https://editor.statecraft.example.com. The server must serve the editor
       and its backend at this address, as a standard Statecraft server does.
       Required for a publish. Only a `dry-run` can leave it empty.
-    required: true
+    required: false
     default: ''
   statecraft-cli-version:
     description: >

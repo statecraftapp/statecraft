@@ -36,7 +36,7 @@ What limits it:
 - Each install, build, dev server, render check and package check runs in its
   own process with an allow-listed environment. The deployment's secrets are
   not passed to it (`services/journey-worker/src/childEnv.ts`, `INHERITED_ENV`
-  in `scripts/local/stack.mjs`). A build that publishes gets a token that
+  in `scripts/local/lib/childEnv.mjs`). A build that publishes gets a token that
   expires after 45 minutes or less.
 - In the Docker image these processes run under their own account. See
   [Team server](#team-server).
@@ -49,10 +49,10 @@ What limits it:
   branch. The server's agents cannot write to `.github/` or, unless you allow
   it, to lockfiles, `package.json` or tool configuration.
 
-### One machine
+### Local mode
 
-In single-user mode Statecraft trusts the local machine and the account that
-runs it. There is no password. Everything listens on `127.0.0.1`. Requests
+In local (single-user) mode Statecraft trusts the local machine and the account
+that runs it. There is no password. Everything listens on `127.0.0.1`. Requests
 need a per-install secret, because any website can send requests to
 `127.0.0.1`. The editor's servers refuse unknown `Host` headers, which stops
 DNS rebinding.
@@ -87,8 +87,11 @@ as you can read them.
 - The worker gets a separate token for each run. It works for that run only.
   The worker deletes it when the run finishes or times out. A run that has ended
   cannot get an API key or repository access. The token expires after 3 hours.
-- The shared `ANTHROPIC_API_KEY` is not in the worker's environment. The worker
-  asks the server for a key when it starts a run.
+- The shared `ANTHROPIC_API_KEY` is not in the worker's environment; the worker
+  asks the server for a key when it starts a run. When non-Anthropic providers
+  are configured (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `LLM_API_KEY`,
+  `OLLAMA_API_KEY`), those keys are passed into the worker's environment (still
+  isolated from `build-<uid>` processes).
 - Design-system bundles, `additionalModules` and state code never run in the
   editor's origin (`editor.<domain>`). The canvas, single-frame previews
   (Play, the component palette and the design-system pages) and public
@@ -104,12 +107,13 @@ These limits remain on a team server:
 - Builds in one workspace share an account, so they can read and change each
   other's files. Use separate workspaces for teams that must not see each
   other's code.
-- By default, builds have no memory, processor or disk limits. On Linux/Docker,
-  set `STATECRAFT_BUILD_MAX_MEMORY_MB`, `STATECRAFT_BUILD_MAX_CPU_SECONDS`,
-  `STATECRAFT_BUILD_MAX_FILE_MB`, and `STATECRAFT_BUILD_MAX_PROCS` to enforce
-  per-process `prlimit` caps, or deploy the decoupled runner overlay
-  (`deploy/docker-compose.runner.yml`) to isolate builds in a separate container
-  with Docker cgroup limits and no access to `/data`.
+- In the base image, builds have no memory, processor or disk limits by default.
+  On Linux/Docker, set `STATECRAFT_BUILD_MAX_MEMORY_MB`,
+  `STATECRAFT_BUILD_MAX_CPU_SECONDS`, `STATECRAFT_BUILD_MAX_FILE_MB`, and
+  `STATECRAFT_BUILD_MAX_PROCS` to enforce per-process `prlimit` caps, or deploy
+  the decoupled runner overlay (`deploy/docker-compose.runner.yml`) to isolate
+  builds in a separate container with default `prlimit` and Docker cgroup limits
+  and no access to `/data`.
 - A publish token that a person creates works for every design system in its
   workspace.
 - The worker also has a token that claims queued runs, reads every design

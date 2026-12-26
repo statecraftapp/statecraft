@@ -14,7 +14,6 @@ Drop your master SVGs here. The generation pipeline (`npm run generate:icons`) r
 | File | Used for |
 |---|---|
 | `logo-mark-mono.svg` | Single-color square mark used for macOS tray (template image) and mono-dark / mono-light web variants. If missing, the pipeline tries to derive a mono version by replacing `currentColor` in `logo-mark.svg`. If `logo-mark.svg` doesn't use `currentColor`, provide this file explicitly. |
-| `logo-wordmark-mono.svg` | Same idea for the wordmark. |
 
 ## Authoring rules
 
@@ -29,7 +28,6 @@ Drop your master SVGs here. The generation pipeline (`npm run generate:icons`) r
 
 1. Drop `logo-mark.svg` and `logo-wordmark.svg` (and optionally `logo-mark-mono.svg`) into this directory.
 2. Run `npm run generate:icons` from the repo root. The script installs its own deps under `scripts/node_modules`, then writes every platform asset.
-3. Apply the follow-up config edits below.
 
 ## Safe-area insets the pipeline applies
 
@@ -39,6 +37,6 @@ Drop your master SVGs here. The generation pipeline (`npm run generate:icons`) r
 | Windows `.ico` | ~5% |
 | `apple-touch-icon.png` | ~10% |
 | PWA `icon-512.png` maskable | 20% |
-| `favicon.svg` / `favicon.ico` | 2–4% |
+| `favicon.svg` / `favicon.ico` | 12.5% |
 | macOS tray template (22 / 44 / 66) | ~5% |
-| OG image (1200×630) | mark sized at ~40% of height, centered |
+| OG image (1200×630) | wordmark sized at 24% of height, centered |

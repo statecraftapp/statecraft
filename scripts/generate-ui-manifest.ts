@@ -61,7 +61,7 @@ const header = `# statecraft-ui — Statecraft's own component library (src/ui),
 # Do not edit by hand: edit the metadata and run
 #   npx tsx scripts/generate-ui-manifest.ts
 #
-# kind: live. The daemon rebuilds and publishes on every save, so editing a
+# source.live: true. The daemon rebuilds and publishes on every save, so editing a
 # component in src/ui restyles the product and every dogfood state together.
 # build.frame wraps each state in <UiRoot>, which loads the tokens; states are
 # bare components with no class names. No tailwind: block — the library uses

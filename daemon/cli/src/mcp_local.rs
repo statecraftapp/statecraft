@@ -114,7 +114,7 @@ pub fn local_tool_definitions() -> Vec<Value> {
         json!({
             "name": "check_local_design_system",
             "title": "Check local design system",
-            "description": "Validate a local `statecraft.yaml` against the canvas schema, build the Vite bundle (reusing existing `node_modules`), verify `scope:` exports, and headlessly render every component snippet to catch missing providers or broken props before publishing. The check leaves the repository unchanged: it installs no packages and runs no workspace build. When packages are missing it stops with `Folder needs setting up` and the `command` for the user to run.",
+            "description": "Validate a local `statecraft.yaml` against the canvas schema, build the design-system bundle (reusing existing `node_modules`), verify `scope:` exports, and headlessly render every component snippet to catch missing providers or broken props before publishing. The check leaves the repository unchanged: it installs no packages and runs no workspace build. When packages are missing it stops with `Folder needs setting up` and the `command` for the user to run.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

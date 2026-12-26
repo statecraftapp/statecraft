@@ -1398,7 +1398,7 @@ STARTER TEMPLATES (--from):
          Required: --name, --package, --version
          Examples:
            --from npm --package react-bootstrap --version 2.10.0
-           --from npm --package '@mui/material' --version '^5.15.0'
+           --from npm --package '@mui/material' --version 5.15.0
 
   css    CSS-only framework (Bootstrap, Bulma, your own kit). Each
          component you list becomes a small React or Vue component
@@ -1451,8 +1451,8 @@ EXAMPLES:
         /// names: `--package '@mui/material'`.
         #[arg(long)]
         package: Option<String>,
-        /// npm version (required for `--from npm`). Anything esm.sh
-        /// accepts works (`5.15.0`, `^5.15.0`, `latest`).
+        /// Exact npm semver version (required for `--from npm`, e.g. `5.15.0`).
+        /// Ranges (`^`, `~`) and tags (`latest`) are not accepted.
         #[arg(long)]
         version: Option<String>,
         /// Stylesheet URL for `--from css` (required).
@@ -1678,7 +1678,7 @@ A name alone, such as `bazaar-ui`, works when you belong to 1 workspace.
         #[arg(long)]
         no_wait: bool,
     },
-    /// Run the repo's own dev server (Vite, webpack, Rspack, Rsbuild, Next.js, Rollup, tsup or Nuxt) for a design system, in a checkout
+    /// Run the repo's own dev server (Vite, webpack, Rspack, Rsbuild, Next.js, Nuxt, Astro, Rollup, tsup or tsdown) for a design system, in a checkout
     /// that `statecraft design-system publish` has already built. Frames load the design
     /// system from it and see changes without a build. Prints one line,
     /// `STATECRAFT_SERVE_READY <json>`, when the server is ready, and runs

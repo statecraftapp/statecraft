@@ -1009,7 +1009,7 @@ inline it with `build.frameSource:` when no such module exists.\n  \
 • For Tailwind: set the `tailwind.build:` block (`mode` + `globalsCss` + \
 `config` for v3).\n\n\
 Skip this hint if your design system uses a CSS-in-JS runtime (Emotion, \
-styled-components, Vanilla Extract, Stitches, JSS, etc.) — those inject \
+styled-components, Stitches, JSS, etc.) — those inject \
 `<style>` tags at render time, so a 0 KB CSS bundle is expected and the \
 canvas renders correctly without a frame wrapper.",
                     );

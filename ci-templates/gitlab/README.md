@@ -78,6 +78,6 @@ journey your merge request touches.
   there's no second variable to keep in sync. Your Statecraft server must be
   able to reach it over HTTPS.
 - This template and the scripts it fetches are served directly from
-  `statecraftapp/statecraft` at `STATECRAFT_SCRIPTS_REF` (default `v1`, or pin
+  `statecraftapp/statecraft` at `STATECRAFT_SCRIPTS_REF` (default `v3`, or pin
   a release tag). Both hosts run the identical mint → publish → POST → poll →
   comment spine; only the host adapter differs.

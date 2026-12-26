@@ -9,7 +9,7 @@ up without one, set `SIGN_UP_EMAILS` (for example `@yourcompany.com`). To
 connect the command line, run `statecraft login <editor URL>`.
 
 [`../.env.example`](../.env.example) lists every setting, including email,
-sign-in with GitHub, Google or GitLab, and the GitHub App.
+sign-in with GitHub or Google, GitLab repository access, and the GitHub App.
 
 ## Platforms
 
@@ -87,7 +87,7 @@ Per-process `prlimit` caps can also be tuned via `STATECRAFT_BUILD_MAX_MEMORY_MB
 A team server can import from git servers inside your network, over https or
 http and on any port. Settings for your own git servers:
 
-- `GITLAB_URL`: the GitLab that GitLab sign-in uses, if it is not `gitlab.com`.
+- `GITLAB_URL`: the GitLab server used for GitLab OAuth repository access, if it is not `gitlab.com`.
 - `GITHUB_URL` and `GITHUB_API_URL`: your GitHub Enterprise Server.
 - `STATECRAFT_BLOCK_PRIVATE_HOSTS=true`: stop imports from reaching private
   addresses.
@@ -125,8 +125,9 @@ docker build --build-arg WITH_CHROMIUM=1 -t statecraft-with-chromium .
 ```
 
 Then run that image in place of `ghcr.io/statecraftapp/statecraft`. With Docker
-Compose, change the `statecraft` service's `image:` to the `build:` block below,
-then run `docker compose build statecraft` and `docker compose up -d`:
+Compose, replace the `statecraft` service's `image:` and `build: .` lines with
+the `build:` block below, then run `docker compose build statecraft` and
+`docker compose up -d`:
 
 ```yaml
 build:
@@ -221,7 +222,7 @@ After you go back:
 **Statecraft does not read a version 1 database.** A server moved from 1.x starts
 empty, with no accounts or projects. The 1.x database stays in `/data`, and the
 `statecraft:1` image can still open it. People who synced projects to their
-computers can [import the folders](../README.md#move-from-version-1).
+computers can [import the folders](../README.md#moving-from-version-1).
 
 Read the [release notes](https://github.com/statecraftapp/statecraft/releases)
 before moving to a new release. To stay on one release, use its full tag, such

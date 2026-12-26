@@ -30,8 +30,8 @@ The image is based on `node:24-bookworm-slim` (Debian) and includes:
   `Dockerfile`) under BSD-2-Clause. It is a separate program that design-system
   builds call to run a repository's pinned Node version.
 - **Node.js, corepack (pnpm and Yarn), and Debian packages** (`git`, `curl`,
-  `unzip`, `python3`, `make`, `g++`, `tini`), which carry their own licences
-  under `/usr/share/doc/*/copyright` in the image.
+  `unzip`, `python3`, `make`, `g++`, `tini`, `ca-certificates`), which carry
+  their own licences under `/usr/share/doc/*/copyright` in the image.
 
 If you redistribute `ghcr.io/statecraftapp/statecraft` or publish an image built
 from `Dockerfile`, the licence terms of each included component apply to you.
@@ -61,18 +61,21 @@ Inter when Switzer is not installed.
 | `public/builtin-css/heroui.css` | Tailwind output of the HeroUI plugin (`@heroui/react` 2.8.6), built by `scripts/regen-plugin-css.sh` | MIT (HeroUI, Tailwind CSS) |
 | `public/builtin-css/konsta.css` | Tailwind output of Konsta UI (`konsta` 3.1.4), built by `scripts/regen-plugin-css.sh` | MIT (Konsta UI, Tailwind CSS) |
 | `public/vendor/tailwindcss-play-3.4.17.js` | The Tailwind CSS Play CDN script, version 3.4.17, from `https://cdn.tailwindcss.com/3.4.17`. Preview frames load it from their own origin when a design system turns Tailwind on. | MIT (Tailwind CSS, copyright Tailwind Labs, Inc.), plus the licences of the packages it bundles, such as PostCSS (MIT) |
-| `daemon/core/src/*_embedded/*.mjs` | Bundles built from this repository's own scripts, including npm dependencies such as Babel | MIT (Statecraft), plus the licences of the bundled packages |
+
+`daemon/core/src/*_embedded/*.mjs` is built by `npm run build:embedded` from
+this repository's own scripts (including npm dependencies such as Babel) and is
+not committed.
 
 `public/builtin-bundles/` is built by `npm run build:shadcn-bundle` and is not
 committed. It bundles shadcn/ui-based components with Radix UI (MIT) and Lucide
 icons (ISC).
 
-`/vendor/react@18.3.1/`, `/vendor/react-dom@18.3.1/`,
-`/vendor/react-router-dom@7.18.7/` and `/vendor/wouter@3.5.0/` are built from
-the installed npm packages by `vite.vendor-modules.ts` during every editor and
-canvas build, and are not committed. React and ReactDOM are MIT, copyright
-Facebook, Inc. and its affiliates. React Router is MIT, copyright React
-Training LLC, Remix Software Inc. and Shopify Inc. wouter is under the Unlicense.
+The `/vendor/<pkg>@<version>/` bundles (all host-peer packages listed in
+`src/adapters/host-peers.json`, including React, ReactDOM, Vue, routers, and
+CSS-in-JS / styling helpers) are built from the installed npm packages by
+`vite.vendor-modules.ts` during every editor and canvas build, and are not
+committed. Each package carries its own permissive licence (MIT, ISC, or
+Unlicense; see [Full dependency lists](#full-dependency-lists)).
 
 Design systems that name an npm package load it from `esm.sh` at runtime. Statecraft does not redistribute them.
 

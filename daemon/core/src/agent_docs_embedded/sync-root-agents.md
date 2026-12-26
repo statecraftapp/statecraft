@@ -324,7 +324,7 @@ starting point:
   reviews the import and presses Publish in Statecraft. Without the tools,
   write `statecraft.yaml` in the repo, then run
   `statecraft design-system add <folder> --manifest statecraft.yaml`.
-  This adds a `kind: live` design system that the daemon rebuilds and
+  This adds a `source.live: true` design system that the daemon rebuilds and
   publishes on every save. The manifest's `slug:` names the design system.
   Without `--manifest`, `add` asks questions on a terminal. Off a
   terminal it needs `--slug`, `--framework`, `--entry` and
@@ -335,14 +335,13 @@ starting point:
   The npm and CSS starters load code from esm.sh, so they need internet
   access.
   This is the only door to a from-scratch design system — the editor
-  used to offer the same four starter templates as a form and no
+  used to offer the same three starter templates as a form and no
   longer does, because nobody hand-authors a design system in the UI.
   The user can refine the YAML afterwards.
 
-For users who prefer a GUI: the desktop app's *Add a design system…*
-wizard wraps the same pipelines, and the web UI's *Import* button runs
-the DS-import agent against a repo. Neither offers a blank YAML to
-fill in.
+For users who prefer a GUI: the editor's *Import* button runs the
+DS-import agent against a repo. It does not offer a blank YAML to fill
+in.
 
 ### Checking if a design system is usable
 
@@ -364,7 +363,7 @@ mirrors the same state in one-line form. If you're asked "why doesn't
 this component render?" — check `_status.md` first. A FAIL there will
 override anything in `_reference.md`.
 
-The same daemon-side check runs continuously for every `kind: live`
+The same daemon-side check runs continuously for every `source.live: true`
 design system added with `statecraft design-system add`: each save
 re-bundles, re-validates, and rewrites `_status.md`. The canvas keeps
 serving the last-good bundle on a FAIL; always read `_status.md` after
@@ -459,7 +458,7 @@ Restoring it brings them back. Other files in the folder stay.
 **Bringing in a real component library:**
 
 - `statecraft design-system add <folder> --manifest <path> [--workspace <ws>] [--wait]`
-  — add a `kind: live` design system that the daemon rebuilds and
+  — add a `source.live: true` design system that the daemon rebuilds and
   publishes on every save. `<folder>` is required; type `.` for the
   current folder. `--manifest` names the `statecraft.yaml`, which holds
   every build setting. The daemon and `design-system publish` both read
@@ -501,10 +500,10 @@ Restoring it brings them back. Other files in the folder stay.
   — the OTHER door, for when nobody knows the build config. The
   server's import agent reads the codebase, works out framework / entry /
   install / Tailwind / CSS engine / frame, curates the component
-  catalogue, and proves it with real builds. It uses an Anthropic API
-  key (yours, or the server's) and takes minutes, so prefer `design-system add` when
-  you can read the repo and work the config out yourself — that needs no
-  API key and is instant.
+  catalogue, and proves it with real builds. It uses the server's
+  configured LLM provider (or your personal Anthropic key) and takes
+  minutes, so prefer `design-system add` when you can read the repo and
+  work the config out yourself — that needs no API key and is instant.
   `--folder` serves a local checkout from this machine, so the command
   must keep running for the whole import (no git host needed). The run
   parks for review: `import status <run>`, then `import accept <run>`
@@ -518,11 +517,11 @@ Restoring it brings them back. Other files in the folder stay.
 - `statecraft journey import <repo> | --folder <path> --workspace <ws> --design-system <ds> --journey "<name>" --summary "<what it covers>" [--wait]`
   — an agent reads the codebase and rebuilds one user journey as a
   new project, one state per screen, in the design system's framework.
-  It takes minutes. It uses Statecraft's Anthropic key if it has one
-  (yours, or the server's). Without a key, your coding agent (Claude Code
-  or Codex) does the work: the command starts it on this computer and
-  waits until the run ends. Pass `--agent claude-code` or
-  `--agent codex` when both are installed. If you are going to write
+  It takes minutes. It uses the server's configured LLM provider (or
+  your personal Anthropic key) if one is set. Without one, your coding
+  agent (Claude Code or Codex) does the work: the command starts it on
+  this computer and waits until the run ends. Pass `--agent claude-code`
+  or `--agent codex` when both are installed. If you are going to write
   the states yourself, `project create` needs neither.
   `--folder` reads a checkout on this machine. In Local mode
   the command can exit before the run ends. On a team server it sends the
@@ -536,7 +535,7 @@ Restoring it brings them back. Other files in the folder stay.
   coding agent again when the run used it, and wait until it finishes.
 
 - `statecraft design-system list --this-computer | rebuild | status | stop-building`
-  — inspect and manage the `kind: live` design systems this computer
+  — inspect and manage the `source.live: true` design systems this computer
   rebuilds.
   - `list --this-computer` — table (workspace, slug, framework, manifest
     path, folder) of each design system this computer rebuilds, with

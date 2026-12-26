@@ -107,7 +107,7 @@ The action does not read `.nvmrc`, `.node-version`, `engines.node` or lockfiles.
 | Name | Notes |
 |------|-------|
 | `run-id` | The `prReviewRuns` id created (or reused) for this PR. |
-| `status` | Terminal status of the run (`done`, `failed`, `cancel_requested`). |
+| `status` | Terminal status of the run (`done`, `failed`, `cancel_requested`, `timeout`). |
 | `preview-links-json` | JSON array of `{projectId, slug, journeyName, url}` per affected journey. |
 
 ## Event support

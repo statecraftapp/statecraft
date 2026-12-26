@@ -45,7 +45,7 @@ package.
   — a different esbuild patch release produces different bytes.
 - `vendor/` holds the only two build inputs originating outside this folder: the
   design-token CSS (copied from the main Statecraft app) and the webfonts. They
-  are committed precisely so this archive rebuilds standalone and offline.
+  are included in this archive precisely so it rebuilds standalone and offline.
 - The zip writer pins entry timestamps to a fixed date, so archive bytes do not
   depend on the clock.
 

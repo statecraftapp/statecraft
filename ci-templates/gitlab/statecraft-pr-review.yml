@@ -68,7 +68,7 @@ statecraft-pr-review:
     # Pin the scripts to the same ref/tag as the GitHub Action so both hosts run
     # identical logic. The spine (mint → publish → POST → poll → comment) is
     # shared; only the host adapter differs.
-    STATECRAFT_SCRIPTS_REF: v1
+    STATECRAFT_SCRIPTS_REF: v3
   before_script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends git curl jq ca-certificates
     - corepack enable
